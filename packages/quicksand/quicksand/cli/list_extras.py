@@ -71,7 +71,10 @@ def _print_local_images() -> None:
     width = max(len(m.name) for _, m in images)
     for image_dir, manifest in images:
         arch = manifest.arch or "?"
-        print(f"  {manifest.name:<{width}}  {arch:<5}  {manifest.source}  ({image_dir})")
+        kernel = "quicksand-kernel" if manifest.kernel else "bundled"
+        print(
+            f"  {manifest.name:<{width}}  {arch:<5}  {kernel:<16}  {manifest.source}  ({image_dir})"
+        )
 
 
 def _pkg_version(pkg: str) -> str | None:

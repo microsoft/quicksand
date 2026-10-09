@@ -28,6 +28,34 @@ SAVE_VERSION = 6
 # Current local image directory format version
 LOCAL_IMAGE_VERSION = 1
 
+# Manifest ``kernel`` value for images that boot with the quicksand-kernel package.
+QUICKSAND_KERNEL = "quicksand-kernel"
+
+
+def _quicksand_kernel_artifacts(manifest: LocalImageManifest, arch: str) -> tuple[Path, Path]:
+    """Kernel and initramfs from the quicksand-kernel package for a pristine image."""
+    try:
+        from quicksand_kernel import get_kernel
+    except ImportError as e:
+        raise RuntimeError(
+            f"Local image '{manifest.name}' boots with the quicksand-kernel package, "
+            f"which is not installed.\nInstall it with:  quicksand install kernel"
+        ) from e
+    try:
+        artifacts = get_kernel(arch)
+    except FileNotFoundError as e:
+        raise RuntimeError(
+            f"Local image '{manifest.name}' needs quicksand-kernel for {arch}.\n{e}"
+        ) from e
+    if manifest.kernel_version and artifacts.version != manifest.kernel_version:
+        logger.info(
+            "Local image '%s' was built against kernel %s; booting with installed %s",
+            manifest.name,
+            manifest.kernel_version,
+            artifacts.version,
+        )
+    return artifacts.kernel, artifacts.initrd
+
 
 # =====================================================================
 # Local image store helpers (shared by the resolver and the CLI)
@@ -253,6 +281,7 @@ class ImageResolver:
             kernel=parent_resolved.kernel,
             initrd=parent_resolved.initrd,
             guest_arch=image_arch,
+            pristine=parent_resolved.pristine,
         )
 
     # =================================================================
@@ -283,10 +312,6 @@ class ImageResolver:
             )
 
         qcow2 = image_dir / FilePatterns.LOCAL_IMAGE_QCOW2
-        kernel = qcow2.with_suffix(FilePatterns.KERNEL_SUFFIX)
-        initrd = qcow2.with_suffix(FilePatterns.INITRD_SUFFIX)
-        if not kernel.exists():
-            raise ValueError(f"Local image is missing its kernel: {kernel}")
 
         # A local image has exactly one architecture, so a requested arch that
         # differs from it cannot be honored.
@@ -313,13 +338,36 @@ class ImageResolver:
                 host_arch,
             )
 
-        logger.info("Resolved local image: %s (%s)", manifest.name, image_dir)
+        pristine = manifest.kernel == QUICKSAND_KERNEL
+        if pristine:
+            kernel, initrd = _quicksand_kernel_artifacts(
+                manifest, image_arch or host_arch.image_arch
+            )
+        elif manifest.kernel is not None:
+            raise ValueError(
+                f"Local image '{manifest.name}' names an unknown kernel provider "
+                f"{manifest.kernel!r}; only {QUICKSAND_KERNEL!r} is supported."
+            )
+        else:
+            kernel = qcow2.with_suffix(FilePatterns.KERNEL_SUFFIX)
+            initrd_path = qcow2.with_suffix(FilePatterns.INITRD_SUFFIX)
+            if not kernel.exists():
+                raise ValueError(f"Local image is missing its kernel: {kernel}")
+            initrd = initrd_path if initrd_path.exists() else None
+
+        logger.info(
+            "Resolved local image: %s (%s%s)",
+            manifest.name,
+            image_dir,
+            ", quicksand-kernel" if pristine else "",
+        )
         return ResolvedImage(
             name=manifest.name,
             chain=[qcow2],
             kernel=kernel,
-            initrd=initrd if initrd.exists() else None,
+            initrd=initrd,
             guest_arch=guest_arch,
+            pristine=pristine,
         )
 
     # =================================================================

@@ -169,6 +169,8 @@ async with Sandbox(image="py312", memory="2G") as sb:
 
 Alpine and Debian-family images (Debian, Ubuntu, and the official `python`, `node`, and similar images built on them) are supported. Re-running the command is a no-op until the source image changes, and `--rebuild` forces a fresh pull.
 
+With `--pristine` and the `kernel` extra installed, the container filesystem is stored unmodified and booted with quicksand's own kernel and init, so any image works, including distroless and scratch. Pristine images currently need a shell for `execute()` and a `mount` binary for host mounts.
+
 ### Configuration
 
 Here are all of the Sandbox configuration options:

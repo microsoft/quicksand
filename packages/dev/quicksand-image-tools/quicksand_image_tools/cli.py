@@ -137,6 +137,14 @@ def main() -> int:
         help="Store under <workspace>/.quicksand/images/ instead of ~/.quicksand/images/",
     )
     build_parser.add_argument(
+        "--pristine",
+        action="store_true",
+        help=(
+            "With --name: store the filesystem unmodified and boot it with the "
+            "quicksand-kernel package (requires quicksand-kernel)"
+        ),
+    )
+    build_parser.add_argument(
         "-o",
         "--output",
         type=Path,
@@ -375,6 +383,7 @@ def cmd_build_image_named(args: argparse.Namespace) -> int:
             workspace=args.workspace,
             platform=args.platform,
             rebuild=args.rebuild,
+            pristine=args.pristine,
         )
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)

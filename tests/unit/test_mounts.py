@@ -414,9 +414,14 @@ class TestCifsOpts:
         assert result == "username=myuser,password=mypass,sec=ntlmssp,vers=3.0,nosharesock"
 
     def test_cifs_opts_anonymous(self):
-        """Test that cifs_opts produces sec=none for empty password."""
+        """Anonymous access uses sec=none and omits password= entirely.
+
+        The kernel rejects an empty ``password=`` ("Bad value for 'password'")
+        when no mount.cifs helper strips it, as on pristine images.
+        """
         result = MountOptions.cifs_opts("guest", "")
-        assert result == "username=guest,password=,sec=none,vers=3.0,nosharesock"
+        assert result == "username=guest,sec=none,vers=3.0,nosharesock"
+        assert "password" not in result
 
     def test_cifs_opts_shared_socket(self):
         """Shared-socket mode omits nosharesock for single-stream chardev tunnels."""
@@ -549,3 +554,63 @@ class TestSpecialCharsInPath:
 
         mount_cmd = next(c for c in commands if "mount -t 9p" in c)
         assert path in shlex.split(mount_cmd), mount_cmd
+
+
+class TestPristineImagesSkipSudo:
+    """Pristine images (quicksand-kernel) run the agent as root and have no sudo."""
+
+    @pytest.mark.asyncio
+    @patch("quicksand_core.sandbox._mounts.create_smb_server")
+    @patch("quicksand_core.sandbox._mounts.asyncio.sleep", new_callable=AsyncMock)
+    async def test_mount_commands_drop_sudo_for_pristine_image(
+        self, mock_sleep, mock_create_server
+    ):
+        from pathlib import Path
+
+        from quicksand_core._types import ResolvedImage
+
+        commands = []
+
+        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
+            commands.append(cmd)
+            return ExecuteResult(stdout="", stderr="", exit_code=0)
+
+        mock_server = MagicMock()
+        mock_server.add_share.return_value = "QUICKSAND0"
+        mock_server.credentials = ("guest", "")
+        mock_server.supports_byte_range_locks = False
+        mock_server.get_guestfwd_cmd.return_value = "cmd"
+        mock_create_server.return_value = mock_server
+
+        sb = _MockSandbox(mock_execute, [Mount(host="/host/data", guest="/mnt/data")])
+        sb._image = ResolvedImage(name="tiny", chain=[Path("/x.qcow2")], pristine=True)
+        await sb._mount_shares()
+
+        assert commands, "expected mkdir and mount commands"
+        assert all(not c.startswith("sudo ") for c in commands), commands
+        assert any(c.startswith("mkdir -p ") for c in commands)
+        assert any(c.startswith("mount -t cifs ") for c in commands)
+
+    @pytest.mark.asyncio
+    @patch("quicksand_core.sandbox._mounts.create_smb_server")
+    @patch("quicksand_core.sandbox._mounts.asyncio.sleep", new_callable=AsyncMock)
+    async def test_mount_commands_keep_sudo_for_packaged_image(
+        self, mock_sleep, mock_create_server
+    ):
+        commands = []
+
+        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
+            commands.append(cmd)
+            return ExecuteResult(stdout="", stderr="", exit_code=0)
+
+        mock_server = MagicMock()
+        mock_server.add_share.return_value = "QUICKSAND0"
+        mock_server.credentials = ("guest", "")
+        mock_server.supports_byte_range_locks = False
+        mock_server.get_guestfwd_cmd.return_value = "cmd"
+        mock_create_server.return_value = mock_server
+
+        sb = _MockSandbox(mock_execute, [Mount(host="/host/data", guest="/mnt/data")])
+        await sb._mount_shares()
+
+        assert commands and all(c.startswith("sudo ") for c in commands), commands

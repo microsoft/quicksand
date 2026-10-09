@@ -47,8 +47,11 @@ Options:
 | `--platform linux/amd64` | Build for a specific architecture. Defaults to the host. Cross-architecture builds compile the agent under emulation and are slow. The resulting image boots under TCG on a host of a different architecture. |
 | `--rebuild` | Pull and rebuild even if the stored image already matches the source's image ID. Use this when a tag has moved. |
 | `--workspace DIR` | Store under `DIR/.quicksand/images/` instead of `~/.quicksand/images/`. Images in `$CWD/.quicksand/images/` are found before global ones. |
+| `--pristine` | Store the container filesystem unmodified and boot it with the [quicksand-kernel](quicksand-kernel.md) package instead of provisioning a kernel, init system, and agent into it. Any image works, including distroless and scratch. Requires `quicksand install kernel`. The image directory then holds only `image.qcow2` and `manifest.json`, and the manifest records `kernel: quicksand-kernel`. |
 
-Supported source images are Alpine (apk) and Debian-family (apt-get: Debian, Ubuntu, and official images built on them such as `python`, `node`, and `golang`). Other distributions and distroless or scratch images fail with a clear message. For those, write a quicksand-compatible Dockerfile as described below.
+Without `--pristine`, supported source images are Alpine (apk) and Debian-family (apt-get: Debian, Ubuntu, and official images built on them such as `python`, `node`, and `golang`). Other distributions and distroless or scratch images fail with a clear message; use `--pristine` for those.
+
+Pristine images run commands as root with no `sudo` in the guest. The host accounts for that in mount commands. Until the agent gains an argv execute mode and native mounts, `execute()` still needs `/bin/sh` inside the image and host mounts need a `mount` binary, so distroless images boot and connect but cannot run shell commands yet.
 
 Each stored image is a directory:
 

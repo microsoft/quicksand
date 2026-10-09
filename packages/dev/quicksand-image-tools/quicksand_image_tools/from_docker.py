@@ -30,15 +30,16 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from quicksand_core._types import FilePatterns, LocalImageManifest
+from quicksand_core._types import FilePatterns, ImageConfig, LocalImageManifest
 from quicksand_core.host.arch import Architecture
 from quicksand_core.qemu.image_resolver import (
     LOCAL_IMAGE_VERSION,
+    QUICKSAND_KERNEL,
     load_local_image_manifest,
     local_images_root,
 )
 
-from .build import build_image
+from .build import _create_and_export_container, build_image, rootfs_tar_to_qcow2
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +113,7 @@ def build_image_from_docker(
     workspace: Path | None = None,
     platform: str | None = None,
     rebuild: bool = False,
+    pristine: bool = False,
     log: logging.Logger | None = None,
 ) -> Path:
     """Build a local quicksand image from a Docker reference or Dockerfile.
@@ -127,6 +129,10 @@ def build_image_from_docker(
             Defaults to the host platform.
         rebuild: Pull and rebuild even if the stored image matches the
             source's current image ID.
+        pristine: Store the container filesystem unmodified and boot it with
+            the ``quicksand-kernel`` package instead of provisioning a kernel,
+            init system, and agent into it. Works for any image, including
+            distroless and scratch. Requires ``quicksand-kernel`` installed.
         log: Logger for progress output.
 
     Returns:
@@ -139,6 +145,7 @@ def build_image_from_docker(
     log = log or logger
     validate_image_name(name)
     _require_docker()
+    kernel_version = _require_quicksand_kernel(platform) if pristine else None
 
     source_str = str(source)
     source_tag: str | None = None
@@ -159,6 +166,7 @@ def build_image_from_docker(
             workspace=workspace,
             platform=platform,
             rebuild=rebuild,
+            kernel_version=kernel_version,
             log=log,
         )
     finally:
@@ -177,11 +185,19 @@ def _provision_and_store(
     workspace: Path | None,
     platform: str | None,
     rebuild: bool,
+    kernel_version: str | None,
     log: logging.Logger,
 ) -> Path:
-    """Provision *base_ref* (a local Docker image) and store it as *name*."""
+    """Convert *base_ref* (a local Docker image) and store it as *name*.
+
+    With *kernel_version* set the filesystem is stored as is (pristine) and
+    the manifest points at the quicksand-kernel package; otherwise the image
+    is provisioned through the wrapper Dockerfile first.
+    """
+    pristine = kernel_version is not None
     digest = _docker_image_id(base_ref)
     image_arch = _docker_image_arch(base_ref)
+    image_config = _docker_image_config(base_ref)
 
     image_dir = local_images_root(workspace) / name
     if not rebuild and _is_up_to_date(image_dir, digest):
@@ -196,27 +212,30 @@ def _provision_and_store(
     staging.mkdir(parents=True)
 
     try:
-        with tempfile.TemporaryDirectory(
-            prefix="quicksand-from-docker-", ignore_cleanup_errors=True
-        ) as tmp:
-            context = Path(tmp)
-            shutil.copytree(PROVISION_DIR, context / "provision")
-            wrapper = context / "Dockerfile"
-            wrapper.write_text(generate_wrapper_dockerfile(base_ref, digest=digest))
+        qcow2 = staging / FilePatterns.LOCAL_IMAGE_QCOW2
+        if pristine:
+            with tempfile.TemporaryDirectory(
+                prefix="quicksand-from-docker-", ignore_cleanup_errors=True
+            ) as tmp:
+                log.info("Exporting %s unmodified (boots with quicksand-kernel) ...", base_ref)
+                _create_and_export_container(base_ref, Path(tmp), platform=platform)
+                rootfs_tar_to_qcow2(Path(tmp) / "rootfs.tar", qcow2, log=log)
+        else:
+            with tempfile.TemporaryDirectory(
+                prefix="quicksand-from-docker-", ignore_cleanup_errors=True
+            ) as tmp:
+                context = Path(tmp)
+                shutil.copytree(PROVISION_DIR, context / "provision")
+                wrapper = context / "Dockerfile"
+                wrapper.write_text(generate_wrapper_dockerfile(base_ref, digest=digest))
 
-            log.info("Provisioning %s as a quicksand guest ...", base_ref)
-            build_image(
-                wrapper,
-                output_path=staging / FilePatterns.LOCAL_IMAGE_QCOW2,
-                force=True,
-                platform=platform,
-                log=log,
-            )
+                log.info("Provisioning %s as a quicksand guest ...", base_ref)
+                build_image(wrapper, output_path=qcow2, force=True, platform=platform, log=log)
 
-        # build_image leaves a cache sidecar next to explicit outputs; the
-        # manifest's digest is the cache key here, so drop it.
-        sidecar = staging / (FilePatterns.LOCAL_IMAGE_QCOW2 + ".buildhash")
-        sidecar.unlink(missing_ok=True)
+            # build_image leaves a cache sidecar next to explicit outputs; the
+            # manifest's digest is the cache key here, so drop it.
+            sidecar = staging / (FilePatterns.LOCAL_IMAGE_QCOW2 + ".buildhash")
+            sidecar.unlink(missing_ok=True)
 
         manifest = LocalImageManifest(
             version=LOCAL_IMAGE_VERSION,
@@ -225,6 +244,9 @@ def _provision_and_store(
             arch=image_arch,
             digest=digest,
             created=_dt.datetime.now(_dt.UTC).isoformat(timespec="seconds"),
+            kernel=QUICKSAND_KERNEL if pristine else None,
+            kernel_version=kernel_version,
+            config=image_config,
         )
         (staging / FilePatterns.MANIFEST).write_text(
             json.dumps(manifest.model_dump(), indent=2) + "\n"
@@ -244,6 +266,45 @@ def _provision_and_store(
 # =============================================================================
 # Docker helpers
 # =============================================================================
+
+
+def _require_quicksand_kernel(platform: str | None) -> str:
+    """Return the installed quicksand-kernel version for *platform*, or raise."""
+    try:
+        from quicksand_kernel import get_kernel
+    except ImportError as e:
+        raise RuntimeError(
+            "Pristine images boot with the quicksand-kernel package, which is not "
+            "installed.\nInstall it with:  quicksand install kernel"
+        ) from e
+    arch = platform.split("/", 1)[1] if platform and "/" in platform else None
+    try:
+        return get_kernel(arch).version
+    except (FileNotFoundError, ValueError) as e:
+        raise RuntimeError(f"quicksand-kernel is not available for this build: {e}") from e
+
+
+def _docker_image_config(ref: str) -> ImageConfig | None:
+    """Record the image's runtime config (Env, WorkingDir, User, Entrypoint, Cmd)."""
+    try:
+        raw = _docker(
+            ["image", "inspect", "--format", "{{json .Config}}", ref],
+            error=f"Docker image not found: {ref}",
+        )
+        cfg = json.loads(raw) or {}
+    except (RuntimeError, ValueError):
+        return None
+    env: dict[str, str] = {}
+    for item in cfg.get("Env") or []:
+        key, _, value = item.partition("=")
+        env[key] = value
+    return ImageConfig(
+        env=env,
+        workdir=cfg.get("WorkingDir") or None,
+        user=cfg.get("User") or None,
+        entrypoint=list(cfg.get("Entrypoint") or []),
+        cmd=list(cfg.get("Cmd") or []),
+    )
 
 
 def _require_docker() -> None:

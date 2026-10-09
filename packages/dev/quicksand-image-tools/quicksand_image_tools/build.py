@@ -218,14 +218,17 @@ def _run_docker_build(
         raise RuntimeError(f"Docker build failed (exit code {returncode})")
 
 
-def _create_and_export_container(image_tag: str, tmpdir: Path) -> str:
-    """Create a container and export its filesystem."""
-    # Create container
-    result = subprocess.run(
-        ["docker", "create", image_tag],
-        capture_output=True,
-        text=True,
-    )
+def _create_and_export_container(image_tag: str, tmpdir: Path, platform: str | None = None) -> str:
+    """Create a container and export its filesystem to ``tmpdir/rootfs.tar``.
+
+    *platform* selects the variant of a multi-arch tag (``linux/amd64``);
+    without it Docker picks the host's.
+    """
+    cmd = ["docker", "create"]
+    if platform:
+        cmd += ["--platform", platform]
+    cmd.append(image_tag)
+    result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeError(f"Failed to create container: {result.stderr}")
 
@@ -260,29 +263,7 @@ def _tar_to_qcow2(tar_path: Path, qcow2_path: Path, log: logging.Logger = logger
 
     Uses Docker to create the ext4 image, ensuring proper root ownership.
     """
-    # Find qemu-img: prefer bundled from quicksand-core, fall back to system
-    qemu_img: str | None = None
-    try:
-        from quicksand_core.qemu.platform import _find_bundled_runtime
-
-        bundled = _find_bundled_runtime()
-        if bundled and bundled.qemu_img.exists():
-            qemu_img = str(bundled.qemu_img)
-    except ImportError:
-        pass
-
-    if not qemu_img:
-        qemu_img = shutil.which("qemu-img") or shutil.which("qemu-img.exe")
-
-    if not qemu_img:
-        raise RuntimeError(
-            "qemu-img not found. Install QEMU or quicksand-core:\n"
-            "  pip install quicksand-core\n"
-            "  Or install QEMU directly:\n"
-            "    macOS: brew install qemu\n"
-            "    Linux: sudo apt install qemu-utils\n"
-            "    Windows: https://www.qemu.org/download/#windows"
-        )
+    qemu_img = _find_qemu_img()
 
     # ignore_cleanup_errors: the extracted Linux rootfs contains files whose
     # permissions Windows cannot remove, so tolerate rmtree failures on exit
@@ -327,6 +308,74 @@ def _tar_to_qcow2(tar_path: Path, qcow2_path: Path, log: logging.Logger = logger
         if initrd_src:
             initrd_dst = qcow2_path.with_suffix(FilePatterns.INITRD_SUFFIX)
             shutil.copy(initrd_src, initrd_dst)
+
+        _rootfs_to_qcow2(tar_path, rootfs_dir, qcow2_path, qemu_img, log=log)
+
+
+def _find_qemu_img() -> str:
+    """Find qemu-img: prefer the bundled runtime, then the system PATH."""
+    qemu_img: str | None = None
+    try:
+        from quicksand_core.qemu.platform import _find_bundled_runtime
+
+        bundled = _find_bundled_runtime()
+        if bundled and bundled.qemu_img.exists():
+            qemu_img = str(bundled.qemu_img)
+    except ImportError:
+        pass
+
+    if not qemu_img:
+        qemu_img = shutil.which("qemu-img") or shutil.which("qemu-img.exe")
+
+    if not qemu_img:
+        raise RuntimeError(
+            "qemu-img not found. Install QEMU or quicksand-core:\n"
+            "  pip install quicksand-core\n"
+            "  Or install QEMU directly:\n"
+            "    macOS: brew install qemu\n"
+            "    Linux: sudo apt install qemu-utils\n"
+            "    Windows: https://www.qemu.org/download/#windows"
+        )
+    return qemu_img
+
+
+def rootfs_tar_to_qcow2(
+    tar_path: Path, qcow2_path: Path, log: logging.Logger | None = None
+) -> None:
+    """Convert a rootfs tar to a qcow2 disk as is, extracting no kernel.
+
+    Used for pristine images that boot with the quicksand-kernel package, so
+    the tar may contain no ``/boot`` at all.
+    """
+    log = log or logger
+    qemu_img = _find_qemu_img()
+    with tempfile.TemporaryDirectory(
+        prefix="quicksand-convert-", ignore_cleanup_errors=True
+    ) as tmpdir:
+        rootfs_dir = Path(tmpdir) / "rootfs"
+        rootfs_dir.mkdir()
+        result = subprocess.run(
+            ["tar", "-xf", str(tar_path), "-C", str(rootfs_dir)],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"Failed to extract tar: {result.stderr}")
+        _rootfs_to_qcow2(tar_path, rootfs_dir, qcow2_path, qemu_img, log=log)
+
+
+def _rootfs_to_qcow2(
+    tar_path: Path,
+    rootfs_dir: Path,
+    qcow2_path: Path,
+    qemu_img: str,
+    log: logging.Logger = logger,
+) -> None:
+    """Size the filesystem from the extracted tree, build ext4 in Docker, convert."""
+    with tempfile.TemporaryDirectory(
+        prefix="quicksand-ext4-", ignore_cleanup_errors=True
+    ) as tmpdir:
+        tmpdir_path = Path(tmpdir)
 
         # Calculate filesystem size
         rootfs_size = _get_dir_size(rootfs_dir)

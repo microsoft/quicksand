@@ -64,6 +64,15 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         default=None,
         help="Store under <workspace>/.quicksand/images/ instead of ~/.quicksand/images/",
     )
+    build_parser.add_argument(
+        "--pristine",
+        action="store_true",
+        help=(
+            "Store the container filesystem unmodified and boot it with the "
+            "quicksand-kernel package (any image, including distroless). "
+            "Requires: quicksand install kernel"
+        ),
+    )
 
     parser.set_defaults(_dev_parser=parser)
 
@@ -101,6 +110,7 @@ def _cmd_build_image(args: argparse.Namespace) -> int:
             workspace=args.workspace,
             platform=args.platform,
             rebuild=args.rebuild,
+            pristine=args.pristine,
         )
     except (RuntimeError, ValueError) as e:
         print(f"Error: {e}", file=sys.stderr)

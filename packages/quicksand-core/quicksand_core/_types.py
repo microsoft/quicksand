@@ -743,8 +743,14 @@ class MountOptions:
         socket chardev tunnel on Windows ``MOUNTS_ONLY``), omits ``nosharesock``
         so multiple concurrent mounts multiplex cleanly over one TCP connection.
         """
-        sec = "none" if not password else "ntlmssp"
-        opts = f"username={username},password={password},sec={sec},vers=3.0"
+        # An empty ``password=`` is rejected by the kernel's own option parser
+        # ("Bad value for 'password'"). The mount.cifs helper and busybox strip
+        # it, but util-linux mount without a helper (and native mount(2)) do
+        # not, so omit the option entirely for anonymous access.
+        if password:
+            opts = f"username={username},password={password},sec=ntlmssp,vers=3.0"
+        else:
+            opts = f"username={username},sec=none,vers=3.0"
         if not share_socket:
             opts += ",nosharesock"
         return opts
@@ -773,6 +779,10 @@ class ResolvedImage:
     kernel: Path | None = None
     initrd: Path | None = None
     guest_arch: str | None = None
+    # True when the disk is an unmodified container filesystem booted with the
+    # quicksand-kernel initramfs: the agent runs as root from the initramfs and
+    # the guest has no sudo, so guest commands must not be prefixed with it.
+    pristine: bool = False
 
 
 @dataclass(frozen=True)
@@ -1005,6 +1015,22 @@ class SaveManifest(BaseModel):
     arch: str | None = None
 
 
+class ImageConfig(BaseModel):
+    """Runtime defaults recorded from a Docker image's config at build time.
+
+    Mirrors the OCI image config fields quicksand may apply when running
+    commands: ``env`` as a mapping, ``workdir``, ``user``, and the
+    ``entrypoint`` and ``cmd`` argv lists. Recorded for every local image;
+    consumers may ignore them.
+    """
+
+    env: dict[str, str] = {}
+    workdir: str | None = None
+    user: str | None = None
+    entrypoint: list[str] = []
+    cmd: list[str] = []
+
+
 class LocalImageManifest(BaseModel):
     """Manifest stored in a local image directory's ``manifest.json``.
 
@@ -1025,3 +1051,9 @@ class LocalImageManifest(BaseModel):
     arch: str | None = None
     digest: str | None = None
     created: str | None = None
+    # ``"quicksand-kernel"`` when the image has no kernel of its own and boots
+    # with the quicksand-kernel package (a pristine container filesystem).
+    # None means ``image.kernel`` and ``image.initrd`` sit in the directory.
+    kernel: str | None = None
+    kernel_version: str | None = None
+    config: ImageConfig | None = None

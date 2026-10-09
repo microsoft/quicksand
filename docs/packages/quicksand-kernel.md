@@ -73,7 +73,7 @@ The build is a three-stage Dockerfile under `quicksand_kernel/docker/`. Stage 1 
 
 ## Status
 
-This package is the first step of moving quicksand's guest boot path out of the distro images. Nothing in `quicksand-core` consumes it yet. The next steps are a pristine mode for `quicksand dev build-image` that uses this kernel instead of provisioning the image, an argv execute mode in the agent for images without a shell, and agent-native mount and resize so pristine images do not need `sudo`, `mount.cifs`, or `resize2fs`.
+This package is the boot path for pristine images: `quicksand dev build-image <source> --name <name> --pristine` stores a container filesystem unmodified with a manifest that names this package, and the resolver supplies the kernel and initramfs from here at launch. Host mount commands drop `sudo` for such images. Remaining work is an argv execute mode in the agent for images without a shell, and agent-native mount and resize so pristine images need no `mount` or `resize2fs` binaries.
 
 ## License
 

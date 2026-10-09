@@ -178,6 +178,86 @@ class TestResolverLocalImages:
             ImageResolver().resolve("does-not-exist")
 
 
+class TestPristineLocalImages:
+    """Images whose manifest names quicksand-kernel take their kernel from that package."""
+
+    @pytest.fixture
+    def fake_kernel(self, tmp_path, monkeypatch):
+        import sys
+        import types
+
+        kdir = tmp_path / "kernel"
+        kdir.mkdir()
+        (kdir / "quicksand.kernel").write_bytes(b"k")
+        (kdir / "quicksand.initrd").write_bytes(b"i")
+        seen: dict[str, object] = {}
+
+        def get_kernel(arch=None):
+            seen["arch"] = arch
+            return types.SimpleNamespace(
+                kernel=kdir / "quicksand.kernel",
+                initrd=kdir / "quicksand.initrd",
+                version="6.18.55-0-virt",
+                arch=arch,
+            )
+
+        monkeypatch.setitem(
+            sys.modules, "quicksand_kernel", types.SimpleNamespace(get_kernel=get_kernel)
+        )
+        return kdir, seen
+
+    def _write_pristine(self, root: Path, name: str, **extra) -> Path:
+        image_dir = _write_local_image(root, name, initrd=False)
+        (image_dir / "image.kernel").unlink()
+        manifest = json.loads((image_dir / FilePatterns.MANIFEST).read_text())
+        manifest.update({"kernel": "quicksand-kernel", "kernel_version": "6.18.55-0-virt", **extra})
+        (image_dir / FilePatterns.MANIFEST).write_text(json.dumps(manifest))
+        return image_dir
+
+    def test_resolves_kernel_from_package(self, home, workspace, fake_kernel):
+        kdir, seen = fake_kernel
+        image_dir = self._write_pristine(home, "tiny")
+        resolved = ImageResolver().resolve("tiny")
+        assert resolved.pristine is True
+        assert resolved.chain == [image_dir / "image.qcow2"]
+        assert resolved.kernel == kdir / "quicksand.kernel"
+        assert resolved.initrd == kdir / "quicksand.initrd"
+        assert seen["arch"] == HOST_ARCH
+
+    def test_cross_arch_pristine_requests_matching_kernel(self, home, workspace, fake_kernel):
+        _, seen = fake_kernel
+        self._write_pristine(home, "foreign", arch=OTHER_ARCH)
+        resolved = ImageResolver().resolve("foreign")
+        assert resolved.guest_arch == OTHER_ARCH
+        assert seen["arch"] == OTHER_ARCH
+
+    def test_missing_kernel_package_is_actionable(self, home, workspace, monkeypatch):
+        import sys
+
+        monkeypatch.setitem(sys.modules, "quicksand_kernel", None)
+        self._write_pristine(home, "tiny")
+        with pytest.raises(RuntimeError, match="quicksand install kernel"):
+            ImageResolver().resolve("tiny")
+
+    def test_unknown_kernel_provider_is_rejected(self, home, workspace):
+        self._write_pristine(home, "odd", kernel="someone-elses-kernel")
+        with pytest.raises(ValueError, match="unknown kernel provider"):
+            ImageResolver().resolve("odd")
+
+    def test_save_on_pristine_image_stays_pristine(self, home, workspace, fake_kernel):
+        kdir, _ = fake_kernel
+        self._write_pristine(home, "tiny")
+        save_dir = _write_save(workspace, "tiny-plus", parent="tiny")
+        resolved = ImageResolver().resolve("tiny-plus")
+        assert resolved.pristine is True
+        assert resolved.kernel == kdir / "quicksand.kernel"
+        assert resolved.chain[-1] == save_dir / FilePatterns.OVERLAYS_DIR / "0.qcow2"
+
+    def test_packaged_image_is_not_pristine(self, home, workspace):
+        _write_local_image(home, "py312")
+        assert ImageResolver().resolve("py312").pristine is False
+
+
 class TestCleanNamed:
     def test_removes_image_and_save_with_name(self, home, workspace, monkeypatch):
         from quicksand.cli import clean as clean_mod

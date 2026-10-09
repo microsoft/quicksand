@@ -31,6 +31,17 @@ class _MountMixin(_SandboxProtocol):
     mounts via mount()/unmount() on a running sandbox.
     """
 
+    @property
+    def _sudo(self) -> str:
+        """``"sudo "`` for packaged images, empty for pristine ones.
+
+        Pristine images (booted with quicksand-kernel) run the agent as root
+        and ship no sudo, so mount commands run bare there.
+        """
+        if self._image is not None and self._image.pristine:
+            return ""
+        return "sudo "
+
     def _ensure_smb_server(self) -> SMBServer:
         """Lazily start the SMB server on first mount."""
         if self._smb_server is None:
@@ -41,12 +52,12 @@ class _MountMixin(_SandboxProtocol):
     async def _mount_9p_share(self, tag: str, guest_path: str, readonly: bool) -> None:
         """Mount a virtio-9p share inside the guest."""
         await self.execute(
-            f"sudo mkdir -p {shlex.quote(guest_path)}",
+            f"{self._sudo}mkdir -p {shlex.quote(guest_path)}",
             timeout=Timeouts.MOUNT_OPERATION,
         )
         ro_opt = ",ro" if readonly else ""
         result = await self.execute(
-            f"sudo mount -t 9p -o trans=virtio,version=9p2000.L{ro_opt}"
+            f"{self._sudo}mount -t 9p -o trans=virtio,version=9p2000.L{ro_opt}"
             f" {shlex.quote(tag)} {shlex.quote(guest_path)}",
             timeout=Timeouts.MOUNT_OPERATION,
         )
@@ -60,7 +71,7 @@ class _MountMixin(_SandboxProtocol):
         assert self._smb_server is not None
 
         await self.execute(
-            f"sudo mkdir -p {shlex.quote(guest_path)}",
+            f"{self._sudo}mkdir -p {shlex.quote(guest_path)}",
             timeout=Timeouts.MOUNT_OPERATION,
         )
 
@@ -93,7 +104,7 @@ class _MountMixin(_SandboxProtocol):
         if not self._smb_server.supports_byte_range_locks:
             cifs_opts += ",nobrl"
         mount_cmd = (
-            f"sudo mount -t cifs //{gateway}/{shlex.quote(share_name)}"
+            f"{self._sudo}mount -t cifs //{gateway}/{shlex.quote(share_name)}"
             f" {shlex.quote(guest_path)}"
             f" -o {shlex.quote(cifs_opts)},port={port}{ro_opt}"
         )
@@ -158,13 +169,13 @@ class _MountMixin(_SandboxProtocol):
             for guest_path in reversed(mounted_9p):
                 with contextlib.suppress(Exception):
                     await self.execute(
-                        f"sudo umount {shlex.quote(guest_path)}",
+                        f"{self._sudo}umount {shlex.quote(guest_path)}",
                         timeout=Timeouts.MOUNT_OPERATION,
                     )
             for share_name, guest_path in reversed(mounted_cifs):
                 with contextlib.suppress(Exception):
                     await self.execute(
-                        f"sudo umount {shlex.quote(guest_path)}",
+                        f"{self._sudo}umount {shlex.quote(guest_path)}",
                         timeout=Timeouts.MOUNT_OPERATION,
                     )
                 with contextlib.suppress(Exception):
@@ -227,7 +238,7 @@ class _MountMixin(_SandboxProtocol):
             handle: The MountHandle returned by mount().
         """
         result = await self.execute(
-            f"sudo umount {shlex.quote(handle.guest)}",
+            f"{self._sudo}umount {shlex.quote(handle.guest)}",
             timeout=Timeouts.MOUNT_OPERATION,
         )
         if result.exit_code != 0:
@@ -260,7 +271,7 @@ class _MountMixin(_SandboxProtocol):
         for handle in reversed(self._dynamic_mounts):
             with contextlib.suppress(Exception):
                 await self.execute(
-                    f"sudo umount {shlex.quote(handle.guest)}",
+                    f"{self._sudo}umount {shlex.quote(handle.guest)}",
                     timeout=Timeouts.MOUNT_OPERATION,
                 )
         self._dynamic_mounts.clear()
