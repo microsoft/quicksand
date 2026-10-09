@@ -18,6 +18,7 @@ build-backend = "hatchling.build"
 packages = ["quicksand_image_tools"]
 artifacts = [
   "quicksand_image_tools/templates/*",
+  "quicksand_image_tools/provision/*",
   "quicksand_image_tools/quicksand-guest-agent/**/*",
 ]
 exclude = [

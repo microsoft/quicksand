@@ -59,6 +59,7 @@ def build_image(
     output_path: Path | None = None,
     cache_dir: Path | None = None,
     force: bool = False,
+    platform: str | None = None,
     log: logging.Logger | None = None,
 ) -> Path:
     """
@@ -78,6 +79,8 @@ def build_image(
         cache_dir: Directory for cached images. Defaults to ~/.cache/quicksand/images/
         force: Rebuild the image, pull parent images, and bypass Docker's layer cache.
                Also enabled by QUICKSAND_REBUILD_IMAGES=1.
+        platform: Docker platform for the build (e.g. ``linux/amd64``).
+                  Defaults to the host platform.
 
     Returns:
         Path to the built qcow2 image.
@@ -159,7 +162,9 @@ def build_image(
 
             # Build Docker image
             tag = f"quicksand-build:{content_hash}"
-            _run_docker_build(dockerfile_path, context_dir, tag, log=log, force=force)
+            _run_docker_build(
+                dockerfile_path, context_dir, tag, platform=platform, log=log, force=force
+            )
 
             try:
                 log.info("[2/5] Exporting filesystem...")
@@ -190,6 +195,7 @@ def _run_docker_build(
     dockerfile: Path,
     context: Path,
     tag: str,
+    platform: str | None = None,
     log: logging.Logger = logger,
     *,
     force: bool = False,
@@ -198,7 +204,10 @@ def _run_docker_build(
     cmd = ["docker", "build"]
     if force:
         cmd.extend(["--pull", "--no-cache"])
-    cmd.extend(["-f", str(dockerfile), "-t", tag, str(context)])
+    cmd.extend(["-f", str(dockerfile), "-t", tag])
+    if platform:
+        cmd.extend(["--platform", platform])
+    cmd.append(str(context))
 
     process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     assert process.stdout is not None

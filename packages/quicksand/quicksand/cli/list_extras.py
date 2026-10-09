@@ -53,7 +53,25 @@ def cmd(args: argparse.Namespace) -> int:
     if not any_installed and not args.all:
         print("  (no extras installed — use `quicksand install` to add some)")
 
+    _print_local_images()
+
     return 0
+
+
+def _print_local_images() -> None:
+    """Print images built with ``quicksand dev build-image``, if any."""
+    from quicksand_core.qemu.image_resolver import list_local_images
+
+    images = list_local_images()
+    if not images:
+        return
+
+    print()
+    print("Local images (quicksand dev build-image):")
+    width = max(len(m.name) for _, m in images)
+    for image_dir, manifest in images:
+        arch = manifest.arch or "?"
+        print(f"  {manifest.name:<{width}}  {arch:<5}  {manifest.source}  ({image_dir})")
 
 
 def _pkg_version(pkg: str) -> str | None:

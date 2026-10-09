@@ -1,12 +1,14 @@
-"""Image resolution — unified lookup for base images and saves.
+"""Image resolution — unified lookup for base images, local images, and saves.
 
 Resolution order for string image references:
 
-1. Explicit path (file or directory on disk) — load as save
+1. Explicit path (file or directory on disk) — load as save or local image
 2. ``$CWD/.quicksand/sandboxes/{name}/`` — local save
 3. ``~/.quicksand/sandboxes/{name}/`` — global save
-4. Entry points (``quicksand.images`` group) — base image packages
-5. Error
+4. ``$CWD/.quicksand/images/{name}/`` — local image (built from Docker)
+5. ``~/.quicksand/images/{name}/`` — global image (built from Docker)
+6. Entry points (``quicksand.images`` group) — base image packages
+7. Error
 """
 
 from __future__ import annotations
@@ -15,13 +17,81 @@ import logging
 from importlib.metadata import entry_points
 from pathlib import Path
 
-from .._types import FilePatterns, ResolvedImage, SaveManifest
+from .._types import FilePatterns, LocalImageManifest, ResolvedImage, SaveManifest
 from ..host.arch import Architecture, _detect_architecture
 
 logger = logging.getLogger("quicksand.image")
 
 # Current save file format version
 SAVE_VERSION = 6
+
+# Current local image directory format version
+LOCAL_IMAGE_VERSION = 1
+
+
+# =====================================================================
+# Local image store helpers (shared by the resolver and the CLI)
+# =====================================================================
+
+
+def local_images_root(workspace: Path | None = None) -> Path:
+    """Return the image store directory for *workspace* (``<ws>/.quicksand/images``).
+
+    Defaults to the global store under the home directory.
+    """
+    base = Path(workspace) if workspace is not None else Path.home()
+    return base / ".quicksand" / FilePatterns.LOCAL_IMAGES_DIR
+
+
+def local_image_search_dirs() -> list[Path]:
+    """Image store directories in lookup order: workspace-local, then global."""
+    return [local_images_root(Path.cwd()), local_images_root()]
+
+
+def is_local_image_dir(path: Path) -> bool:
+    """True if *path* holds a local image (manifest plus ``image.qcow2``)."""
+    return (
+        path.is_dir()
+        and (path / FilePatterns.MANIFEST).is_file()
+        and (path / FilePatterns.LOCAL_IMAGE_QCOW2).is_file()
+    )
+
+
+def find_local_image_dir(name: str) -> Path | None:
+    """Find a local image named *name* in the workspace or global store."""
+    for root in local_image_search_dirs():
+        candidate = root / name
+        if is_local_image_dir(candidate):
+            return candidate
+    return None
+
+
+def list_local_images() -> list[tuple[Path, LocalImageManifest]]:
+    """List every local image in the workspace and global stores.
+
+    Returns ``(directory, manifest)`` pairs, workspace entries first.
+    Directories whose manifest cannot be parsed are skipped.
+    """
+    found: list[tuple[Path, LocalImageManifest]] = []
+    for root in local_image_search_dirs():
+        if not root.is_dir():
+            continue
+        for candidate in sorted(root.iterdir()):
+            if not is_local_image_dir(candidate):
+                continue
+            try:
+                found.append((candidate, load_local_image_manifest(candidate)))
+            except Exception:
+                logger.debug("Skipping unreadable local image: %s", candidate, exc_info=True)
+    return found
+
+
+def load_local_image_manifest(image_dir: Path) -> LocalImageManifest:
+    """Load and parse ``manifest.json`` from a local image directory."""
+    manifest_path = image_dir / FilePatterns.MANIFEST
+    if not manifest_path.exists():
+        raise ValueError(f"Missing {FilePatterns.MANIFEST} in local image: {image_dir}")
+    return LocalImageManifest.model_validate_json(manifest_path.read_text())
 
 
 class ImageResolver:
@@ -39,7 +109,8 @@ class ImageResolver:
         """Resolve an image reference to concrete paths.
 
         Args:
-            image: Image name (``"ubuntu"``), save name, or filesystem path.
+            image: Image name (``"ubuntu"``), local image name, save name,
+                or filesystem path.
             arch: Force a specific image architecture (e.g. ``"amd64"``).
                   When set, the sandbox will use TCG emulation if the host
                   architecture differs.
@@ -49,7 +120,12 @@ class ImageResolver:
         if save_dir is not None:
             return self._resolve_save(save_dir)
 
-        # 4. Entry points (quicksand.images)
+        # 1, 4-5. Local images: explicit path, workspace store, global store
+        image_dir = self._find_local_image_dir(image)
+        if image_dir is not None:
+            return self._resolve_local_image(image_dir, arch=arch)
+
+        # 6. Entry points (quicksand.images)
         result = self._resolve_base_by_name(image, arch=arch)
         if result is None and not image.startswith("quicksand-"):
             result = self._resolve_base_by_name(f"quicksand-{image}", arch=arch)
@@ -68,11 +144,13 @@ class ImageResolver:
                     )
             return result
 
-        # 5. Fail
+        # 7. Fail
         raise RuntimeError(
             f"Image not found: '{image}'\n"
-            f"Not a local/global save and no matching entry point.\n"
-            f"Install it with: quicksand install {image}"
+            f"Not a save, a local image, or an installed image package.\n"
+            f"Install a packaged image with:  quicksand install {image}\n"
+            f"Or build one from a Docker image or Dockerfile with:\n"
+            f"  quicksand dev build-image <docker-tag-or-Dockerfile> --name {image}"
         )
 
     # =================================================================
@@ -156,6 +234,7 @@ class ImageResolver:
                 f"Base image '{parent_name}'{arch_msg} not installed.\n"
                 f"Install it with: quicksand install {parent_name}"
                 + (f" --arch {image_arch}" if image_arch else "")
+                + f"\nOr rebuild it with: quicksand dev build-image <source> --name {parent_name}"
             )
 
         # Merge: parent's full chain + this save's overlays
@@ -177,12 +256,87 @@ class ImageResolver:
         )
 
     # =================================================================
-    # Internal: base image resolution
+    # Internal: local image resolution
     # =================================================================
 
     @staticmethod
-    def _resolve_base_by_name(name: str, *, arch: str | None = None) -> ResolvedImage | None:
-        """Look up a base image by name via quicksand.images entry points."""
+    def _find_local_image_dir(image: str) -> Path | None:
+        """Check the explicit path, then the workspace and global image stores."""
+        explicit = Path(image)
+        if is_local_image_dir(explicit):
+            logger.info("Found local image directory: %s", explicit)
+            return explicit
+        found = find_local_image_dir(image)
+        if found is not None:
+            logger.info("Found local image: %s", found)
+        return found
+
+    @staticmethod
+    def _resolve_local_image(image_dir: Path, *, arch: str | None = None) -> ResolvedImage:
+        """Resolve a local image directory to its qcow2, kernel, and initrd."""
+        manifest = load_local_image_manifest(image_dir)
+
+        if manifest.version > LOCAL_IMAGE_VERSION:
+            raise ValueError(
+                f"Local image version {manifest.version} is newer than supported "
+                f"version {LOCAL_IMAGE_VERSION}"
+            )
+
+        qcow2 = image_dir / FilePatterns.LOCAL_IMAGE_QCOW2
+        kernel = qcow2.with_suffix(FilePatterns.KERNEL_SUFFIX)
+        initrd = qcow2.with_suffix(FilePatterns.INITRD_SUFFIX)
+        if not kernel.exists():
+            raise ValueError(f"Local image is missing its kernel: {kernel}")
+
+        # A local image has exactly one architecture, so a requested arch that
+        # differs from it cannot be honored.
+        host_arch = _detect_architecture()
+        image_arch = manifest.arch
+        if arch is not None and image_arch is not None:
+            requested = Architecture.from_str(arch).image_arch
+            if requested != image_arch:
+                raise RuntimeError(
+                    f"Local image '{manifest.name}' is {image_arch}, but {requested} was "
+                    f"requested.\nRebuild it for that architecture with:\n"
+                    f"  quicksand dev build-image {manifest.source} --name {manifest.name} "
+                    f"--platform linux/{requested} --rebuild"
+                )
+
+        guest_arch: str | None = None
+        if image_arch is not None and image_arch != host_arch.image_arch:
+            guest_arch = image_arch
+            logger.warning(
+                "Local image '%s' is %s but host is %s. "
+                "Running in TCG (software emulation) — performance will be degraded.",
+                manifest.name,
+                image_arch,
+                host_arch,
+            )
+
+        logger.info("Resolved local image: %s (%s)", manifest.name, image_dir)
+        return ResolvedImage(
+            name=manifest.name,
+            chain=[qcow2],
+            kernel=kernel,
+            initrd=initrd if initrd.exists() else None,
+            guest_arch=guest_arch,
+        )
+
+    # =================================================================
+    # Internal: base image resolution
+    # =================================================================
+
+    @classmethod
+    def _resolve_base_by_name(cls, name: str, *, arch: str | None = None) -> ResolvedImage | None:
+        """Look up a base image by name: local image store first, then entry points.
+
+        Local images are checked first so that a save built on a local image
+        reloads against the same disk.
+        """
+        image_dir = find_local_image_dir(name)
+        if image_dir is not None:
+            return cls._resolve_local_image(image_dir, arch=arch)
+
         for ep in entry_points(group="quicksand.images"):
             if ep.name != name:
                 continue
@@ -213,13 +367,15 @@ class ImageResolver:
     def _find_save_dir(image: str) -> Path | None:
         """Check filesystem locations for a save matching the image name.
 
-        Checks in order: explicit path, local saves, global saves.
+        Checks in order: explicit path, local saves, global saves. A save
+        directory holds a manifest and an ``overlays/`` subdirectory, which
+        distinguishes it from a local image directory.
         Tar files are not supported — raises an error if encountered.
         """
         candidates = [
             Path(image),  # 1. Explicit path
-            Path.cwd() / ".quicksand" / "sandboxes" / image,  # 2. Local save
-            Path.home() / ".quicksand" / "sandboxes" / image,  # 3. Global save
+            Path.cwd() / ".quicksand" / FilePatterns.SAVES_DIR / image,  # 2. Local save
+            Path.home() / ".quicksand" / FilePatterns.SAVES_DIR / image,  # 3. Global save
         ]
         for candidate in candidates:
             if candidate.is_file():
@@ -230,7 +386,11 @@ class ImageResolver:
                     )
                 # Not a tar — skip (not a save directory)
                 continue
-            if candidate.is_dir() and (candidate / FilePatterns.MANIFEST).exists():
+            if (
+                candidate.is_dir()
+                and (candidate / FilePatterns.MANIFEST).exists()
+                and (candidate / FilePatterns.OVERLAYS_DIR).is_dir()
+            ):
                 logger.info("Found save directory: %s", candidate)
                 return candidate
         return None

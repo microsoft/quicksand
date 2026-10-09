@@ -104,23 +104,48 @@ def main() -> int:
     # build-image command
     build_parser = subparsers.add_parser(
         "build-image",
-        help="Build a VM image from a Dockerfile",
+        help="Build a VM image from a Docker image or Dockerfile",
+        description=(
+            "With --name, SOURCE may be any Docker image reference (python:3.12) or a "
+            "Dockerfile with any FROM. The image is provisioned as a quicksand guest and "
+            "stored under .quicksand/images/<name>/, ready for Sandbox(image=<name>). "
+            "Without --name, SOURCE must be a Dockerfile that already installs a kernel "
+            "and the quicksand agent, and the raw qcow2 is written to -o/--output."
+        ),
     )
     build_parser.add_argument(
-        "dockerfile",
+        "source",
+        metavar="SOURCE",
+        help="Docker image reference or path to a Dockerfile",
+    )
+    build_parser.add_argument(
+        "--name",
+        help="Store the result as a named local image (enables Docker-image sources)",
+    )
+    build_parser.add_argument(
+        "--platform",
+        help="Docker platform, e.g. linux/amd64 or linux/arm64 (default: host)",
+    )
+    build_parser.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="Re-pull and rebuild even if the stored image is up to date",
+    )
+    build_parser.add_argument(
+        "--workspace",
         type=Path,
-        help="Path to Dockerfile",
+        help="Store under <workspace>/.quicksand/images/ instead of ~/.quicksand/images/",
     )
     build_parser.add_argument(
         "-o",
         "--output",
         type=Path,
-        help="Output path for the qcow2 image (default: auto-generated in cache)",
+        help="Raw mode only: output path for the qcow2 image (default: cache)",
     )
     build_parser.add_argument(
         "--cache-dir",
         type=Path,
-        help="Directory for cached images",
+        help="Raw mode only: directory for cached images",
     )
 
     # package subcommand
@@ -303,24 +328,63 @@ def cmd_build_base(args: argparse.Namespace) -> int:
 def cmd_build_image(args: argparse.Namespace) -> int:
     """Handle the build-image command.
 
-    The Dockerfile should use a multi-stage build to compile the Rust agent.
-    See the quicksand-ubuntu or quicksand-alpine packages for examples.
+    With ``--name``, any Docker image or Dockerfile is provisioned as a
+    quicksand guest and stored in the local image store. Without it, the
+    Dockerfile must already produce a quicksand-compatible image (kernel plus
+    agent service) and the raw qcow2 is written out.
     """
-    if not args.dockerfile.exists():
-        print(f"Error: Dockerfile not found: {args.dockerfile}", file=sys.stderr)
+    if args.name:
+        return cmd_build_image_named(args)
+
+    dockerfile = Path(args.source)
+    if not dockerfile.is_file():
+        print(
+            f"Error: Dockerfile not found: {dockerfile}\n"
+            f"To build from a Docker image reference, pass --name:\n"
+            f"  quicksand-image-tools build-image {args.source} --name <name>",
+            file=sys.stderr,
+        )
         return 1
 
     try:
         output_path = build_image(
-            args.dockerfile,
+            dockerfile,
             output_path=args.output,
             cache_dir=args.cache_dir,
+            platform=args.platform,
         )
         print(f"Built image: {output_path}")
         return 0
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
+
+
+def cmd_build_image_named(args: argparse.Namespace) -> int:
+    """Build SOURCE into the local image store as ``--name``."""
+    from .from_docker import build_image_from_docker
+
+    if args.output or args.cache_dir:
+        print("Error: -o/--output and --cache-dir cannot be combined with --name", file=sys.stderr)
+        return 1
+
+    try:
+        image_dir = build_image_from_docker(
+            args.source,
+            args.name,
+            workspace=args.workspace,
+            platform=args.platform,
+            rebuild=args.rebuild,
+        )
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+    print(f"Built image '{args.name}' at {image_dir}")
+    print("Launch it with:")
+    print(f"  quicksand run {args.name}")
+    print(f'  Sandbox(image="{args.name}")')
+    return 0
 
 
 def cmd_package_init(args: argparse.Namespace) -> int:

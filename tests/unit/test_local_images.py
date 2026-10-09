@@ -1,0 +1,193 @@
+"""Unit tests for the local image store: resolver lookup and CLI helpers."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from quicksand_core._types import FilePatterns, LocalImageManifest, SandboxConfig, SaveManifest
+from quicksand_core.host.arch import _detect_architecture
+from quicksand_core.qemu.image_resolver import (
+    LOCAL_IMAGE_VERSION,
+    SAVE_VERSION,
+    ImageResolver,
+    find_local_image_dir,
+    is_local_image_dir,
+    list_local_images,
+    local_images_root,
+)
+
+HOST_ARCH = _detect_architecture().image_arch
+OTHER_ARCH = "amd64" if HOST_ARCH == "arm64" else "arm64"
+
+
+def _write_local_image(
+    root: Path,
+    name: str,
+    *,
+    arch: str | None = HOST_ARCH,
+    initrd: bool = True,
+    digest: str = "sha256:abc",
+) -> Path:
+    image_dir = root / ".quicksand" / FilePatterns.LOCAL_IMAGES_DIR / name
+    image_dir.mkdir(parents=True)
+    (image_dir / FilePatterns.LOCAL_IMAGE_QCOW2).write_bytes(b"qcow2")
+    (image_dir / "image.kernel").write_bytes(b"kernel")
+    if initrd:
+        (image_dir / "image.initrd").write_bytes(b"initrd")
+    manifest = LocalImageManifest(
+        version=LOCAL_IMAGE_VERSION,
+        name=name,
+        source="python:3.12",
+        arch=arch,
+        digest=digest,
+    )
+    (image_dir / FilePatterns.MANIFEST).write_text(json.dumps(manifest.model_dump()))
+    return image_dir
+
+
+def _write_save(root: Path, name: str, *, parent: str) -> Path:
+    save_dir = root / ".quicksand" / FilePatterns.SAVES_DIR / name
+    overlays = save_dir / FilePatterns.OVERLAYS_DIR
+    overlays.mkdir(parents=True)
+    (overlays / "0.qcow2").write_bytes(b"overlay")
+    manifest = SaveManifest(
+        version=SAVE_VERSION,
+        config=SandboxConfig(image=parent),
+        arch=str(_detect_architecture()),
+    )
+    (save_dir / FilePatterns.MANIFEST).write_text(manifest.model_dump_json())
+    return save_dir
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    """Isolated home directory (global store) for the test."""
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home_dir))
+    return home_dir
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    """Isolated working directory (workspace store) for the test."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.chdir(ws)
+    return ws
+
+
+class TestStoreHelpers:
+    def test_local_images_root_defaults_to_home(self, home):
+        assert local_images_root() == home / ".quicksand" / "images"
+
+    def test_local_images_root_for_workspace(self, tmp_path):
+        assert local_images_root(tmp_path) == tmp_path / ".quicksand" / "images"
+
+    def test_is_local_image_dir_requires_manifest_and_qcow2(self, home):
+        image_dir = _write_local_image(home, "py312")
+        assert is_local_image_dir(image_dir)
+        (image_dir / FilePatterns.LOCAL_IMAGE_QCOW2).unlink()
+        assert not is_local_image_dir(image_dir)
+
+    def test_find_prefers_workspace_over_global(self, home, workspace):
+        global_dir = _write_local_image(home, "py312")
+        local_dir = _write_local_image(workspace, "py312")
+        assert find_local_image_dir("py312") == local_dir
+        assert find_local_image_dir("other") is None
+        assert global_dir != local_dir
+
+    def test_list_local_images_skips_incomplete_dirs(self, home, workspace):
+        _write_local_image(workspace, "a")
+        _write_local_image(home, "b")
+        incomplete = home / ".quicksand" / "images" / "broken"
+        incomplete.mkdir()
+        (incomplete / FilePatterns.MANIFEST).write_text("{}")
+        names = [m.name for _, m in list_local_images()]
+        assert names == ["a", "b"]
+
+
+class TestResolverLocalImages:
+    def test_resolves_by_name_from_global_store(self, home, workspace):
+        image_dir = _write_local_image(home, "py312")
+        resolved = ImageResolver().resolve("py312")
+        assert resolved.name == "py312"
+        assert resolved.chain == [image_dir / "image.qcow2"]
+        assert resolved.kernel == image_dir / "image.kernel"
+        assert resolved.initrd == image_dir / "image.initrd"
+        assert resolved.guest_arch is None
+
+    def test_resolves_by_explicit_path(self, home, workspace):
+        image_dir = _write_local_image(workspace, "tool")
+        resolved = ImageResolver().resolve(str(image_dir))
+        assert resolved.chain == [image_dir / "image.qcow2"]
+
+    def test_missing_initrd_is_optional(self, home, workspace):
+        _write_local_image(home, "noinitrd", initrd=False)
+        resolved = ImageResolver().resolve("noinitrd")
+        assert resolved.initrd is None
+
+    def test_missing_kernel_is_an_error(self, home, workspace):
+        image_dir = _write_local_image(home, "nokernel")
+        (image_dir / "image.kernel").unlink()
+        with pytest.raises(ValueError, match="kernel"):
+            ImageResolver().resolve("nokernel")
+
+    def test_cross_arch_image_sets_guest_arch(self, home, workspace):
+        _write_local_image(home, "foreign", arch=OTHER_ARCH)
+        resolved = ImageResolver().resolve("foreign")
+        assert resolved.guest_arch == OTHER_ARCH
+
+    def test_requested_arch_mismatch_is_an_error(self, home, workspace):
+        _write_local_image(home, "py312", arch=HOST_ARCH)
+        with pytest.raises(RuntimeError, match="--platform"):
+            ImageResolver().resolve("py312", arch=OTHER_ARCH)
+
+    def test_newer_manifest_version_is_rejected(self, home, workspace):
+        image_dir = _write_local_image(home, "future")
+        manifest = json.loads((image_dir / FilePatterns.MANIFEST).read_text())
+        manifest["version"] = LOCAL_IMAGE_VERSION + 1
+        (image_dir / FilePatterns.MANIFEST).write_text(json.dumps(manifest))
+        with pytest.raises(ValueError, match="newer"):
+            ImageResolver().resolve("future")
+
+    def test_save_on_top_of_local_image_resolves_full_chain(self, home, workspace):
+        image_dir = _write_local_image(home, "py312")
+        save_dir = _write_save(workspace, "py312-numpy", parent="py312")
+        resolved = ImageResolver().resolve("py312-numpy")
+        assert resolved.name == "py312"
+        assert resolved.chain == [
+            image_dir / "image.qcow2",
+            save_dir / FilePatterns.OVERLAYS_DIR / "0.qcow2",
+        ]
+        assert resolved.kernel == image_dir / "image.kernel"
+
+    def test_save_dir_is_not_mistaken_for_an_image(self, home, workspace):
+        # A save and an image with the same name: the save wins, and the
+        # resolver still finds its parent image.
+        image_dir = _write_local_image(home, "py312")
+        save_dir = _write_save(home, "py312", parent="py312")
+        resolved = ImageResolver().resolve("py312")
+        assert resolved.chain[-1] == save_dir / FilePatterns.OVERLAYS_DIR / "0.qcow2"
+        assert resolved.chain[0] == image_dir / "image.qcow2"
+
+    def test_unknown_image_error_mentions_build_image(self, home, workspace):
+        with pytest.raises(RuntimeError, match="quicksand dev build-image"):
+            ImageResolver().resolve("does-not-exist")
+
+
+class TestCleanNamed:
+    def test_removes_image_and_save_with_name(self, home, workspace, monkeypatch):
+        from quicksand.cli import clean as clean_mod
+
+        monkeypatch.setattr(clean_mod, "LOCAL_DIR", workspace / ".quicksand")
+        monkeypatch.setattr(clean_mod, "GLOBAL_DIR", home / ".quicksand")
+        image_dir = _write_local_image(home, "py312")
+        save_dir = _write_save(workspace, "py312", parent="py312")
+
+        assert clean_mod.clean_named("py312") is True
+        assert not image_dir.exists()
+        assert not save_dir.exists()
+        assert clean_mod.clean_named("py312") is False

@@ -4,6 +4,16 @@ All notable changes to the quicksand project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Added
+- **quicksand-image-tools / quick-sandbox:** `quicksand dev build-image <docker-tag-or-Dockerfile> --name <name>` turns any Alpine or Debian-family Docker image (or a Dockerfile with any `FROM`) into a sandbox image. The image is provisioned with a kernel, init system, networking, the `quicksand` user, and the guest agent, then stored under `.quicksand/images/<name>/`. `--platform`, `--rebuild`, and `--workspace` control the architecture, cache, and store location. Requires Docker.
+- **quicksand-core:** `Sandbox(image=...)` resolves local images from `$CWD/.quicksand/images/<name>/` and `~/.quicksand/images/<name>/`, or from an explicit path to such a directory. Saves made on a local image reload against it.
+- **quick-sandbox:** `quicksand list` shows local images, and `quicksand clean <name>` removes one local image or save by name.
+
+### Changed
+- **quicksand-image-tools:** `build_image()` accepts `platform=` and the `build-image` CLI takes `--platform`. The raw `build-image <Dockerfile> -o out.qcow2` mode is unchanged.
+
 ## [quicksand-qemu v0.5.13, quicksand-core v0.14.3, quick-sandbox v0.13.3, quicksand-smb v0.5.5, quicksand-build-tools v0.6.1] - 2026-12-01
 
 Cross-platform display and Windows mounting fixes across Linux x86_64 and Windows hosts.

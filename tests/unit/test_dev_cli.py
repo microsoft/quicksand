@@ -350,7 +350,9 @@ class TestCmdBuildImage:
         dockerfile = tmp_dir / "Dockerfile"
         dockerfile.write_text("FROM quicksand/ubuntu-base:24.04.0\n")
 
-        args = argparse.Namespace(dockerfile=dockerfile, output=None, cache_dir=tmp_dir / "cache")
+        args = argparse.Namespace(
+            source=dockerfile, name=None, platform=None, output=None, cache_dir=tmp_dir / "cache"
+        )
 
         with patch("quicksand_image_tools.cli.build_image") as mock_build:
             mock_build.return_value = tmp_dir / "output.qcow2"
@@ -362,12 +364,15 @@ class TestCmdBuildImage:
                 dockerfile,
                 output_path=None,
                 cache_dir=tmp_dir / "cache",
+                platform=None,
             )
 
     def test_error_when_dockerfile_not_found(self, tmp_dir, capsys):
         """Test error when Dockerfile doesn't exist."""
         dockerfile = tmp_dir / "nonexistent" / "Dockerfile"
-        args = argparse.Namespace(dockerfile=dockerfile, output=None, cache_dir=None)
+        args = argparse.Namespace(
+            source=dockerfile, name=None, platform=None, output=None, cache_dir=None
+        )
 
         result = cmd_build_image(args)
 
@@ -380,7 +385,9 @@ class TestCmdBuildImage:
         dockerfile = tmp_dir / "Dockerfile"
         dockerfile.write_text("FROM quicksand/ubuntu-base:24.04.0\n")
 
-        args = argparse.Namespace(dockerfile=dockerfile, output=None, cache_dir=tmp_dir / "cache")
+        args = argparse.Namespace(
+            source=dockerfile, name=None, platform=None, output=None, cache_dir=tmp_dir / "cache"
+        )
 
         with patch("quicksand_image_tools.cli.build_image", side_effect=Exception("Build failed")):
             result = cmd_build_image(args)
@@ -395,7 +402,9 @@ class TestCmdBuildImage:
         dockerfile.write_text("FROM quicksand/ubuntu-base:24.04.0\n")
         output = tmp_dir / "custom.qcow2"
 
-        args = argparse.Namespace(dockerfile=dockerfile, output=output, cache_dir=None)
+        args = argparse.Namespace(
+            source=dockerfile, name=None, platform=None, output=output, cache_dir=None
+        )
 
         with patch("quicksand_image_tools.cli.build_image") as mock_build:
             mock_build.return_value = output
@@ -406,6 +415,7 @@ class TestCmdBuildImage:
                 dockerfile,
                 output_path=output,
                 cache_dir=None,
+                platform=None,
             )
 
 
@@ -476,7 +486,8 @@ class TestMainArgumentParsing:
             main()
 
             args = mock_build.call_args[0][0]
-            assert args.dockerfile == Path("Dockerfile")
+            assert args.source == "Dockerfile"
+            assert args.name is None
             assert args.output == Path("out.qcow2")
 
     def test_verbose_flag(self):

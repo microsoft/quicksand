@@ -151,6 +151,24 @@ async with Sandbox(image="ubuntu-desktop", enable_display=True) as sb:
     await sb.mouse_click("left")
 ```
 
+### Bring your own Docker image
+
+Turn any Docker image or Dockerfile into a sandbox image. This needs Docker and the `dev` extra (`pip install 'quick-sandbox[dev]'`). The image is pulled, provisioned with a kernel, an init system, and the quicksand guest agent, and stored under `~/.quicksand/images/<name>/`.
+
+```bash
+quicksand dev build-image python:3.12 --name py312      # from a Docker tag
+quicksand dev build-image ./Dockerfile --name my-tool   # from a Dockerfile with any FROM
+```
+
+Then launch it by name like any other image. Saves, checkpoints, mounts, and port forwards all work.
+
+```python
+async with Sandbox(image="py312", memory="2G") as sb:
+    result = await sb.execute("python --version")
+```
+
+Alpine and Debian-family images (Debian, Ubuntu, and the official `python`, `node`, and similar images built on them) are supported. Re-running the command is a no-op until the source image changes, and `--rebuild` forces a fresh pull.
+
 ### Configuration
 
 Here are all of the Sandbox configuration options:

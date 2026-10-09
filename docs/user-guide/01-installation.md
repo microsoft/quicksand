@@ -104,6 +104,26 @@ contain one architecture; emulated x86_64 Python selects the x64 wheel rather
 than the ARM64 binaries needed by the host. Linux quicksand-qemu 0.5.12 wheels require
 glibc 2.38 or newer; use a compatible system QEMU on older Linux distributions.
 
+## Custom images from Docker
+
+Any Docker image or Dockerfile can become a sandbox image. This needs Docker and the `dev` extra:
+
+```bash
+pip install 'quick-sandbox[qemu,dev]'
+quicksand dev build-image python:3.12 --name py312
+```
+
+The image is stored under `~/.quicksand/images/py312/` and launches like any other:
+
+```python
+async with Sandbox(image="py312") as sb:
+    result = await sb.execute("python --version")
+```
+
+Alpine and Debian-family images are supported. See the
+[quicksand-image-tools](../packages/quicksand-image-tools.md) page for options, the
+on-disk layout, and how to write a fully custom Dockerfile.
+
 ## Using system QEMU
 
 If you already have QEMU installed, Quicksand will find it on `PATH` as a fallback. But the bundled QEMU (`quicksand install qemu`) is recommended. It's tested and includes the right firmware files.

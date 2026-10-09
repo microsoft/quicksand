@@ -2,19 +2,21 @@
 
 Example for Persona 2: "I Want My Own Image"
 
-Build a custom image from a Dockerfile using quicksand-image-tools CLI.
-Install with: pip install 'quicksand[dev,ubuntu]'
+Build a sandbox image from any Docker image or Dockerfile, then launch it by
+name. Requires Docker and the dev extra:
 
-Prerequisites (run once):
-    # Initialize build directory (creates Dockerfile, builds base if needed)
-    quicksand-image-tools init ./my-image ubuntu
+    pip install 'quick-sandbox[qemu,dev]'
 
-Then customize ./my-image/Dockerfile:
-    FROM quicksand/ubuntu-base
-    RUN apt-get update && apt-get install -y nodejs && rm -rf /var/lib/apt/lists/*
+Build once (pulls the image, provisions it as a quicksand guest, and stores it
+under ~/.quicksand/images/py312/):
 
-And build:
-    quicksand-image-tools build-image ./my-image/Dockerfile -o my-image.qcow2
+    quicksand dev build-image python:3.12 --name py312
+
+Or from a Dockerfile whose FROM can be anything:
+
+    quicksand dev build-image ./Dockerfile --name my-tool
+
+Then run this script.
 """
 
 import asyncio
@@ -23,14 +25,18 @@ from quicksand import Sandbox
 
 
 async def main():
-    # Use a pre-built custom image
-    async with Sandbox(image="my-image", memory="2G", cpus=4) as sb:
-        # Node.js is available because we installed it in the Dockerfile
-        result = await sb.execute("node --version")
-        print(f"Node version: {result.stdout}")
+    # "py312" resolves to ~/.quicksand/images/py312/ built by the command above.
+    async with Sandbox(image="py312", memory="2G", cpus=4) as sb:
+        result = await sb.execute("python --version")
+        print(f"Python version: {result.stdout.strip()}")
 
-        result = await sb.execute("python3 --version")
-        print(f"Python version: {result.stdout}")
+        # The image is a full VM: install more, then save it as a new image.
+        await sb.execute("pip install --quiet requests")
+        await sb.save("py312-requests")
+
+    async with Sandbox(image="py312-requests") as sb:
+        result = await sb.execute("python -c 'import requests; print(requests.__version__)'")
+        print(f"requests version: {result.stdout.strip()}")
 
 
 asyncio.run(main())

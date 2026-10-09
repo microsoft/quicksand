@@ -523,6 +523,11 @@ class FilePatterns:
     SAVE_EXT = ".tar.gz"
     SAVE_EXT_LEGACY = ".tar"
     CONSOLE_LOG = "console.log"
+    # Local image store: ``.quicksand/images/<name>/`` holds a base disk built
+    # from a Docker image or Dockerfile (see ``quicksand dev build-image``).
+    LOCAL_IMAGES_DIR = "images"
+    SAVES_DIR = "sandboxes"
+    LOCAL_IMAGE_QCOW2 = "image.qcow2"
 
 
 class KernelParams:
@@ -998,3 +1003,25 @@ class SaveManifest(BaseModel):
     version: int
     config: SandboxConfig
     arch: str | None = None
+
+
+class LocalImageManifest(BaseModel):
+    """Manifest stored in a local image directory's ``manifest.json``.
+
+    A local image is a base disk (``image.qcow2`` plus ``image.kernel`` and an
+    optional ``image.initrd``) built from a Docker image or Dockerfile with
+    ``quicksand dev build-image``. It lives under ``.quicksand/images/<name>/``
+    and resolves by ``name`` exactly like an installed base image package.
+
+    ``source`` is the Docker reference or Dockerfile path the image was built
+    from. ``digest`` is the Docker image ID of that source, used to skip
+    rebuilds when the source has not changed. ``arch`` is the guest
+    architecture (``amd64`` or ``arm64``).
+    """
+
+    version: int
+    name: str
+    source: str
+    arch: str | None = None
+    digest: str | None = None
+    created: str | None = None
