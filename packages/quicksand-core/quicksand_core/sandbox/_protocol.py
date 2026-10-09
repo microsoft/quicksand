@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -69,9 +69,11 @@ class _SandboxProtocol(Protocol):
     @property
     def is_running(self) -> bool: ...
 
+    async def _guest_sync(self, *, timeout: float = 30.0, trim: bool = False) -> None: ...
+
     async def execute(
         self,
-        command: str,
+        command: str | Sequence[str],
         timeout: float = Timeouts.GUEST_AGENT_REQUEST,
         cwd: str | None = None,
         shell: str = "",

@@ -9,6 +9,7 @@ fn request(command: &str) -> ExecutionRequest {
     ExecutionRequest {
         stdin_id: ID.into(),
         command: command.into(),
+        argv: None,
         shell: "/bin/sh".into(),
         cwd: None,
         user: None,

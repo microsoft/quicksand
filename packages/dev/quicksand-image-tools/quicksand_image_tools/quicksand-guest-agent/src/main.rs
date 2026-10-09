@@ -3,6 +3,7 @@
 //! Minimal HTTP API running inside the guest VM to handle commands from the host.
 //! Reads configuration (token, port) from kernel command line.
 
+mod native_ops;
 mod stdin_execution;
 
 use axum::{
@@ -87,6 +88,17 @@ struct AuthRequest {
     token: String,
 }
 
+/// Features this agent advertises on authentication. Hosts gate new
+/// behavior on these so older guest images keep working unchanged.
+///
+/// - `stdin_streaming`: execute_stream with stdin_id, /stdin, /cancel
+/// - `argv`: execute with an `argv` array, run directly without a shell
+/// - `shell`: the `shell` field of execute is honored (older agents ignored it)
+/// - `mount`: /mount and /unmount via mount(2)/umount2(2)
+/// - `resize_fs`: /resize_fs grows ext4 online via ioctl
+/// - `sync`: /sync and /fstrim via sync(2) and FITRIM
+const CAPABILITIES: &[&str] = &["stdin_streaming", "argv", "shell", "mount", "resize_fs", "sync"];
+
 #[derive(Serialize)]
 struct AuthResponse {
     authenticated: bool,
@@ -99,7 +111,7 @@ impl AuthResponse {
         Self {
             authenticated,
             capabilities: if authenticated {
-                vec!["stdin_streaming"]
+                CAPABILITIES.to_vec()
             } else {
                 Vec::new()
             },
@@ -109,7 +121,13 @@ impl AuthResponse {
 
 #[derive(Deserialize)]
 struct ExecuteRequest {
+    /// Shell command line, run as `<shell> -c <command>`. Ignored when `argv` is set.
+    #[serde(default)]
     command: String,
+    /// Program and arguments to run directly, with no shell involved. Lets
+    /// images without /bin/sh (distroless, scratch) run commands.
+    #[serde(default)]
+    argv: Option<Vec<String>>,
     #[serde(default = "default_timeout")]
     timeout: f64,
     cwd: Option<String>,
@@ -130,6 +148,7 @@ impl ExecuteRequest {
         ExecutionRequest {
             stdin_id: self.stdin_id.expect("stdin_id was checked"),
             command: self.command,
+            argv: self.argv,
             shell: self.shell.unwrap_or_else(|| "/bin/sh".into()),
             cwd: self.cwd,
             user: self.user,
@@ -427,6 +446,31 @@ fn configure_user(cmd: &mut Command, cwd: Option<&str>, user_pw: Option<&(String
     }
 }
 
+/// Resolve what to spawn: an explicit `argv` (program plus arguments, no
+/// shell) or `<shell> -c <command>` with `/bin/sh` as the default shell.
+pub(crate) fn command_spec(
+    argv: Option<&[String]>,
+    shell: Option<&str>,
+    command: &str,
+) -> Result<(String, Vec<String>), String> {
+    match argv {
+        Some(argv) if !argv.is_empty() => Ok((argv[0].clone(), argv[1..].to_vec())),
+        Some(_) => Err("argv must contain at least the program to run".into()),
+        None => Ok((
+            shell.unwrap_or("/bin/sh").to_string(),
+            vec!["-c".to_string(), command.to_string()],
+        )),
+    }
+}
+
+/// Parse an optional `argv` array out of a virtio-serial params object.
+fn argv_param(params: &serde_json::Value) -> Option<Vec<String>> {
+    params
+        .get("argv")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+}
+
 // ============================================================================
 // Handlers
 // ============================================================================
@@ -455,6 +499,10 @@ async fn execute(
     // bad username can't leave the lock claimed.
     let user_pw = match resolve_user(&req.user) {
         Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(ErrorResponse { detail: e })).into_response(),
+    };
+    let (program, args) = match command_spec(req.argv.as_deref(), req.shell.as_deref(), &req.command) {
+        Ok(spec) => spec,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(ErrorResponse { detail: e })).into_response(),
     };
 
@@ -489,8 +537,8 @@ async fn execute(
     let timeout_duration = Duration::from_secs_f64(req.timeout);
 
     let result = timeout(timeout_duration, async {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c").arg(&req.command);
+        let mut cmd = Command::new(&program);
+        cmd.args(&args);
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
@@ -556,6 +604,10 @@ async fn execute_stream(
         Ok(v) => v,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(ErrorResponse { detail: e })).into_response(),
     };
+    let (program, args) = match command_spec(req.argv.as_deref(), req.shell.as_deref(), &req.command) {
+        Ok(spec) => spec,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(ErrorResponse { detail: e })).into_response(),
+    };
 
     // Reject if an exclusive command is already running.
     if state.exclusive_busy.load(Ordering::SeqCst) {
@@ -592,8 +644,8 @@ async fn execute_stream(
 
     tokio::spawn(async move {
         let result = timeout(timeout_duration, async {
-            let mut cmd = tokio::process::Command::new("/bin/sh");
-            cmd.arg("-c").arg(&req.command);
+            let mut cmd = tokio::process::Command::new(&program);
+            cmd.args(&args);
             cmd.stdout(Stdio::piped());
             cmd.stderr(Stdio::piped());
 
@@ -722,6 +774,67 @@ async fn cancel(
     Json(serde_json::json!({"cancelled": cancelled})).into_response()
 }
 
+fn native_response(result: Result<serde_json::Value, String>) -> axum::response::Response {
+    match result {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ErrorResponse { detail: e })).into_response(),
+    }
+}
+
+async fn mount_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<native_ops::MountRequest>,
+) -> axum::response::Response {
+    if let Err(e) = verify_token(&headers, &state.token) {
+        return e.into_response();
+    }
+    native_response(tokio::task::spawn_blocking(move || native_ops::mount(&req)).await.unwrap())
+}
+
+async fn unmount_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<native_ops::UnmountRequest>,
+) -> axum::response::Response {
+    if let Err(e) = verify_token(&headers, &state.token) {
+        return e.into_response();
+    }
+    native_response(tokio::task::spawn_blocking(move || native_ops::unmount(&req)).await.unwrap())
+}
+
+async fn resize_fs_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<native_ops::ResizeRequest>,
+) -> axum::response::Response {
+    if let Err(e) = verify_token(&headers, &state.token) {
+        return e.into_response();
+    }
+    native_response(tokio::task::spawn_blocking(move || native_ops::resize_fs(&req)).await.unwrap())
+}
+
+async fn sync_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    if let Err(e) = verify_token(&headers, &state.token) {
+        return e.into_response();
+    }
+    native_response(Ok(tokio::task::spawn_blocking(native_ops::sync).await.unwrap()))
+}
+
+async fn fstrim_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<native_ops::FstrimRequest>,
+) -> axum::response::Response {
+    if let Err(e) = verify_token(&headers, &state.token) {
+        return e.into_response();
+    }
+    native_response(tokio::task::spawn_blocking(move || native_ops::fstrim(&req)).await.unwrap())
+}
+
 async fn ping(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -787,7 +900,8 @@ struct ExecResult {
 }
 
 async fn run_command(
-    command: &str,
+    program: &str,
+    args: &[String],
     timeout_secs: f64,
     cwd: Option<&str>,
     user_pw: Option<&(String, PwEntry)>,
@@ -795,8 +909,8 @@ async fn run_command(
     let timeout_duration = Duration::from_secs_f64(timeout_secs);
 
     let result = timeout(timeout_duration, async {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c").arg(command);
+        let mut cmd = Command::new(program);
+        cmd.args(args);
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
         configure_user(&mut cmd, cwd, user_pw);
@@ -1038,9 +1152,18 @@ async fn serve_virtio_serial(
                 let cwd = params.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
                 let user = params.get("user").and_then(|v| v.as_str()).map(|s| s.to_string());
                 let is_exclusive = params.get("exclusive").and_then(|v| v.as_bool()).unwrap_or(false);
+                let argv = argv_param(&params);
+                let shell = params.get("shell").and_then(|v| v.as_str()).map(|s| s.to_string());
 
                 let user_pw = match resolve_user(&user) {
                     Ok(v) => v,
+                    Err(e) => {
+                        send_frame(&tx, serde_json::json!({"id": id, "result": {"stdout": "", "stderr": e, "exit_code": -1}}));
+                        continue;
+                    }
+                };
+                let (program, args) = match command_spec(argv.as_deref(), shell.as_deref(), &command) {
+                    Ok(spec) => spec,
                     Err(e) => {
                         send_frame(&tx, serde_json::json!({"id": id, "result": {"stdout": "", "stderr": e, "exit_code": -1}}));
                         continue;
@@ -1064,7 +1187,7 @@ async fn serve_virtio_serial(
                 let exclusive_busy = Arc::clone(&exclusive_busy);
                 tokio::spawn(async move {
                     let result =
-                        run_command(&command, timeout_secs, cwd.as_deref(), user_pw.as_ref()).await;
+                        run_command(&program, &args, timeout_secs, cwd.as_deref(), user_pw.as_ref()).await;
 
                     if is_exclusive {
                         exclusive_busy.store(false, Ordering::SeqCst);
@@ -1116,10 +1239,20 @@ async fn serve_virtio_serial(
                 let cwd = params.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
                 let user = params.get("user").and_then(|v| v.as_str()).map(|s| s.to_string());
                 let is_exclusive = params.get("exclusive").and_then(|v| v.as_bool()).unwrap_or(false);
+                let argv = argv_param(&params);
+                let shell = params.get("shell").and_then(|v| v.as_str()).map(|s| s.to_string());
 
                 // Resolve the target user before claiming the exclusive lock.
                 let user_pw = match resolve_user(&user) {
                     Ok(v) => v,
+                    Err(e) => {
+                        send_frame(&tx, serde_json::json!({"id": id, "stream": "stderr", "data": format!("{}\n", e)}));
+                        send_frame(&tx, serde_json::json!({"id": id, "stream": "exit", "exit_code": -1}));
+                        continue;
+                    }
+                };
+                let (program, args) = match command_spec(argv.as_deref(), shell.as_deref(), &command) {
+                    Ok(spec) => spec,
                     Err(e) => {
                         send_frame(&tx, serde_json::json!({"id": id, "stream": "stderr", "data": format!("{}\n", e)}));
                         send_frame(&tx, serde_json::json!({"id": id, "stream": "exit", "exit_code": -1}));
@@ -1146,8 +1279,8 @@ async fn serve_virtio_serial(
                     let timeout_duration = Duration::from_secs_f64(timeout_secs);
 
                     let result = timeout(timeout_duration, async {
-                        let mut cmd = tokio::process::Command::new("/bin/sh");
-                        cmd.arg("-c").arg(&command);
+                        let mut cmd = tokio::process::Command::new(&program);
+                        cmd.args(&args);
                         cmd.stdout(Stdio::piped());
                         cmd.stderr(Stdio::piped());
                         configure_user(cmd.as_std_mut(), cwd.as_deref(), user_pw.as_ref());
@@ -1253,6 +1386,26 @@ async fn serve_virtio_serial(
                 };
                 send_frame(&tx, resp);
             }
+            "mount" | "unmount" | "resize_fs" | "sync" | "fstrim" if authenticated => {
+                let tx = tx.clone();
+                let method = method.to_string();
+                tokio::spawn(async move {
+                    let result = tokio::task::spawn_blocking(move || match method.as_str() {
+                        "mount" => native_ops::parse(params).and_then(|r| native_ops::mount(&r)),
+                        "unmount" => native_ops::parse(params).and_then(|r| native_ops::unmount(&r)),
+                        "resize_fs" => native_ops::parse(params).and_then(|r| native_ops::resize_fs(&r)),
+                        "fstrim" => native_ops::parse(params).and_then(|r| native_ops::fstrim(&r)),
+                        _ => Ok(native_ops::sync()),
+                    })
+                    .await
+                    .unwrap();
+                    let frame = match result {
+                        Ok(value) => serde_json::json!({"id": id, "result": value}),
+                        Err(e) => serde_json::json!({"id": id, "error": {"message": e}}),
+                    };
+                    send_frame(&tx, frame);
+                });
+            }
             _ if !authenticated => {
                 send_frame(&tx, serde_json::json!({"id": id, "error": {"message": "Not authenticated"}}));
             }
@@ -1286,6 +1439,11 @@ fn http_router(state: AppState) -> Router {
         .route("/cancel", post(cancel))
         .route("/create_user", post(create_user_handler))
         .route("/delete_user", post(delete_user_handler))
+        .route("/mount", post(mount_handler))
+        .route("/unmount", post(unmount_handler))
+        .route("/resize_fs", post(resize_fs_handler))
+        .route("/sync", post(sync_handler))
+        .route("/fstrim", post(fstrim_handler))
         .route("/ping", get(ping))
         .with_state(state)
 }

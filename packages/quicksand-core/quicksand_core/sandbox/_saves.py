@@ -16,7 +16,7 @@ import logging
 import time
 from pathlib import Path
 
-from .._types import GuestCommands, SaveManifest
+from .._types import SaveManifest
 from ._protocol import _SandboxProtocol
 
 logger = logging.getLogger("quicksand.sandbox")
@@ -91,11 +91,9 @@ class _SaveMixin(_SandboxProtocol):
         assert self._temp_dir is not None
         assert self._image is not None
 
-        # 1. Sync guest filesystem buffers.
-        await self.execute(GuestCommands.SYNC, timeout=30.0, exclusive=True)
-
-        # 1b. TRIM freed blocks so QEMU can deallocate qcow2 clusters.
-        await self.execute(GuestCommands.FSTRIM, timeout=60.0, exclusive=True)
+        # 1. Sync guest filesystem buffers and TRIM freed blocks so QEMU can
+        #    deallocate qcow2 clusters. Native through the agent when it can.
+        await self._guest_sync(timeout=60.0, trim=True)
 
         # 2. Delete checkpoint snapshots if requested.
         assert self._qmp_client is not None

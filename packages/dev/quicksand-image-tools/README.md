@@ -51,7 +51,7 @@ Options:
 
 Without `--pristine`, supported source images are Alpine (apk) and Debian-family (apt-get: Debian, Ubuntu, and official images built on them such as `python`, `node`, and `golang`). Other distributions and distroless or scratch images fail with a clear message; use `--pristine` for those.
 
-Pristine images run commands as root with no `sudo` in the guest. The host accounts for that in mount commands. Until the agent gains an argv execute mode and native mounts, `execute()` still needs `/bin/sh` inside the image and host mounts need a `mount` binary, so distroless images boot and connect but cannot run shell commands yet.
+Pristine images run commands as root and carry no `sudo`, `mount`, or `resize2fs`. The guest agent mounts shares, grows the root filesystem, and flushes disks through syscalls, so host mounts, `disk_size`, and `save()` all work. Images without `/bin/sh` run commands through the list form, `execute(["/usr/bin/python3", "-c", "..."])`, which runs the program directly.
 
 Each stored image is a directory:
 

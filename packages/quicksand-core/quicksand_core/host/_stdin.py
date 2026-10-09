@@ -15,6 +15,15 @@ logger = logging.getLogger("quicksand.stdin")
 
 STDIN_CHUNK_SIZE = 64 * 1024
 STDIN_CAPABILITY = "stdin_streaming"
+
+
+def parse_capabilities(raw: object) -> frozenset[str]:
+    """Normalize the ``capabilities`` field of an authenticate reply."""
+    if isinstance(raw, list):
+        return frozenset(c for c in raw if isinstance(c, str))
+    return frozenset()
+
+
 STDIN_UNSUPPORTED = (
     "This guest image does not support streaming stdin. "
     "Update or rebuild the image with a guest agent that supports stdin_streaming."

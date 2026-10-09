@@ -63,17 +63,36 @@ components:
           items:
             type: string
           description: |
-            Successful authentication includes "stdin_streaming". Older guest
-            images omit this field; clients must not assume support when absent.
+            Capabilities this agent supports. Current agents advertise
+            stdin_streaming, argv (execute with an argv array, no shell),
+            shell (the shell field is honored), mount (/mount, /unmount),
+            resize_fs (/resize_fs), and sync (/sync, /fstrim). Older guest
+            images omit entries or the whole field; clients must not assume
+            support when absent and must fall back to shell commands.
 
     ExecuteRequest:
       type: object
-      required:
-        - command
       properties:
         command:
           type: string
-          description: Shell command to execute
+          description: |
+            Shell command line, run as `<shell> -c <command>`. Ignored when
+            argv is given.
+        argv:
+          type: array
+          items:
+            type: string
+          minItems: 1
+          description: |
+            Program and arguments to run directly, with no shell. Lets images
+            without /bin/sh run commands. Requires the argv capability. An
+            empty array is rejected (400 over HTTP, exit_code -1 over serial).
+        shell:
+          type: string
+          default: /bin/sh
+          description: |
+            Interpreter for command strings, invoked with -c. Honored by agents
+            advertising the shell capability; older agents always use /bin/sh.
         timeout:
           type: number
           format: float
@@ -512,6 +531,96 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '401':
           description: Invalid or missing token
+
+  /mount:
+    post:
+      summary: Mount a filesystem inside the guest via mount(2)
+      description: |
+        Creates the target directory and calls mount(2) with the given type and
+        option string. Used for CIFS and 9p host shares on images that ship no
+        mount binary or sudo. Requires the mount capability.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [source, target, fstype]
+              properties:
+                source: {type: string}
+                target: {type: string}
+                fstype: {type: string, example: cifs}
+                options: {type: string, default: ""}
+                readonly: {type: boolean, default: false}
+      responses:
+        '200':
+          description: Mounted
+        '400':
+          description: mount(2) failed; detail carries the errno text
+
+  /unmount:
+    post:
+      summary: Unmount a path inside the guest via umount2(2)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [target]
+              properties:
+                target: {type: string}
+                lazy: {type: boolean, default: false, description: Use MNT_DETACH}
+      responses:
+        '200':
+          description: Unmounted
+        '400':
+          description: umount2(2) failed
+
+  /resize_fs:
+    post:
+      summary: Grow the root ext4 filesystem to fill its block device
+      description: |
+        Reads the device size (BLKGETSIZE64), the filesystem block size
+        (statfs), and issues EXT4_IOC_RESIZE_FS online. Replaces growpart and
+        resize2fs for quicksand's whole-disk ext4 images. Requires the
+        resize_fs capability.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mountpoint: {type: string, default: "/"}
+                device: {type: string, default: /dev/vda}
+      responses:
+        '200':
+          description: Resized, or already at full size (resized false)
+        '400':
+          description: ioctl failed
+
+  /sync:
+    post:
+      summary: Flush all filesystem buffers via sync(2)
+      responses:
+        '200':
+          description: '{"synced": true}'
+
+  /fstrim:
+    post:
+      summary: Discard unused blocks of a mounted filesystem via FITRIM
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mountpoint: {type: string, default: "/"}
+      responses:
+        '200':
+          description: '{"trimmed": true, "bytes": n}'
+        '400':
+          description: FITRIM failed
 
   /ping:
     get:

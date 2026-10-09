@@ -125,7 +125,7 @@ async fn http_capability_gating_and_control_authentication() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response_json(response).await,
-        json!({"authenticated": true, "capabilities": ["stdin_streaming"]})
+        json!({"authenticated": true, "capabilities": ["stdin_streaming", "argv", "shell", "mount", "resize_fs", "sync"]})
     );
     let response = post_json(&app, "/authenticate", json!({"token": "wrong"}), false).await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
@@ -503,7 +503,7 @@ impl SerialTest {
         self.send(1, "authenticate", json!({"token": TOKEN})).await;
         assert_eq!(
             self.recv().await,
-            json!({"id": 1, "result": {"authenticated": true, "capabilities": ["stdin_streaming"]}})
+            json!({"id": 1, "result": {"authenticated": true, "capabilities": ["stdin_streaming", "argv", "shell", "mount", "resize_fs", "sync"]}})
         );
     }
 
@@ -965,5 +965,145 @@ async fn serial_disconnect_cancels_active_stdin_executions() {
         .await;
     assert_eq!(serial.recv().await, json!({"id": 2, "stream": "ready"}));
     assert!(serial.busy.load(Ordering::SeqCst));
+    serial.disconnect().await;
+}
+
+
+#[tokio::test]
+async fn http_argv_runs_without_a_shell_and_shell_field_is_honored() {
+    let app = http_router(state());
+    // Capabilities advertise the new behavior.
+    let response = post_json(&app, "/authenticate", json!({"token": TOKEN}), false).await;
+    let caps = response_json(response).await["capabilities"].clone();
+    for cap in ["stdin_streaming", "argv", "shell", "mount", "resize_fs", "sync"] {
+        assert!(caps.as_array().unwrap().contains(&json!(cap)), "missing {cap}");
+    }
+
+    // argv: no shell expansion happens, the literal $x reaches printf.
+    let response = post_json(
+        &app,
+        "/execute",
+        json!({"argv": ["printf", "%s-%s", "a$x", "b"]}),
+        true,
+    )
+    .await;
+    assert_eq!(
+        response_json(response).await,
+        json!({"stdout": "a$x-b", "stderr": "", "exit_code": 0})
+    );
+
+    // An empty argv is rejected before anything runs.
+    let response = post_json(&app, "/execute", json!({"argv": []}), true).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // A missing program reports a spawn failure, not a shell error.
+    let response = post_json(
+        &app,
+        "/execute",
+        json!({"argv": ["/nonexistent/program"]}),
+        true,
+    )
+    .await;
+    let body = response_json(response).await;
+    assert_eq!(body["exit_code"], -1);
+    assert!(body["stderr"].as_str().unwrap().contains("No such file"));
+
+    // The shell field selects the interpreter for command strings.
+    let response = post_json(
+        &app,
+        "/execute",
+        json!({"command": "printf via-shell", "shell": "/bin/sh"}),
+        true,
+    )
+    .await;
+    assert_eq!(response_json(response).await["stdout"], "via-shell");
+
+    // Streaming honors argv too.
+    let response = post_json(
+        &app,
+        "/execute_stream",
+        json!({"argv": ["printf", "streamed\\n"]}),
+        true,
+    )
+    .await;
+    let mut output = response.into_body().into_data_stream();
+    assert_eq!(
+        sse_next(&mut output).await,
+        json!({"stream": "stdout", "data": "streamed\n"})
+    );
+    assert_eq!(
+        sse_next(&mut output).await,
+        json!({"stream": "exit", "exit_code": 0})
+    );
+}
+
+#[tokio::test]
+async fn http_native_ops_are_authenticated_and_report_errors() {
+    let app = http_router(state());
+    let response = post_json(&app, "/sync", json!({}), false).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let response = post_json(&app, "/sync", json!({}), true).await;
+    assert_eq!(response_json(response).await, json!({"synced": true}));
+
+    // Unmounting a path that is not a mount point fails with a message, not a panic.
+    let response = post_json(
+        &app,
+        "/unmount",
+        json!({"target": "/definitely/not/mounted"}),
+        true,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(response_json(response).await["detail"].is_string());
+
+    // Malformed requests are rejected by deserialization.
+    let response = post_json(&app, "/mount", json!({"source": "x"}), true).await;
+    assert_ne!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn serial_argv_execution_and_native_ops() {
+    let serial = SerialTest::new();
+    serial.authenticate().await;
+
+    serial
+        .send(30, "execute", json!({"argv": ["printf", "%s", "no-shell"]}))
+        .await;
+    assert_eq!(
+        serial.recv().await,
+        json!({"id": 30, "result": {"stdout": "no-shell", "stderr": "", "exit_code": 0}})
+    );
+
+    serial.send(31, "execute", json!({"argv": []})).await;
+    let reply = serial.recv().await;
+    assert_eq!(reply["id"], 31);
+    assert_eq!(reply["result"]["exit_code"], -1);
+
+    serial
+        .send(32, "execute_stream", json!({"argv": ["printf", "line\\n"]}))
+        .await;
+    assert_eq!(
+        serial.recv().await,
+        json!({"id": 32, "stream": "stdout", "data": "line\n"})
+    );
+    assert_eq!(
+        serial.recv().await,
+        json!({"id": 32, "stream": "exit", "exit_code": 0})
+    );
+
+    serial.send(33, "sync", json!({})).await;
+    assert_eq!(
+        serial.recv().await,
+        json!({"id": 33, "result": {"synced": true}})
+    );
+
+    serial
+        .send(34, "unmount", json!({"target": "/definitely/not/mounted"}))
+        .await;
+    let reply = serial.recv().await;
+    assert_eq!(reply["id"], 34);
+    assert!(reply["error"]["message"].is_string());
+
     serial.disconnect().await;
 }

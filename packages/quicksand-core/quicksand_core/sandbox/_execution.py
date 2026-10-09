@@ -5,10 +5,11 @@ Analogous to an API router: groups the 'commands' concern.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict
 
 from .._types import (
+    AgentCapability,
     AgentErrorBody,
     ExecuteParams,
     ExecuteResponseResult,
@@ -18,6 +19,7 @@ from .._types import (
     StdinSource,
     Timeouts,
 )
+from ._capabilities import agent_supports
 from ._protocol import _SandboxProtocol
 
 
@@ -30,7 +32,7 @@ class _ExecutionMixin(_SandboxProtocol):
 
     async def execute(
         self,
-        command: str,
+        command: str | Sequence[str],
         timeout: float = Timeouts.GUEST_AGENT_REQUEST,
         cwd: str | None = None,
         shell: str = GuestCommands.SHELL,
@@ -45,11 +47,16 @@ class _ExecutionMixin(_SandboxProtocol):
         Execute a shell command inside the sandbox.
 
         Args:
-            command: The shell command to execute.
+            command: A shell command line, run as ``<shell> -c <command>``, or
+                     a list of program and arguments run directly with no
+                     shell (``["python3", "-c", "print(1)"]``). The list form
+                     works in images without ``/bin/sh`` and requires a guest
+                     agent that advertises the ``argv`` capability.
             timeout: Maximum execution time in seconds.
             cwd: Working directory for the command.
-            shell: Shell to use for execution (default: /bin/sh).
-                   Common options: /bin/sh, /bin/bash, /bin/zsh
+            shell: Shell to use for a command string (default: /bin/sh).
+                   Common options: /bin/sh, /bin/bash, /bin/zsh. Ignored for
+                   the list form.
             on_stdout: Optional callback invoked with each chunk of stdout
                        as it arrives. When provided, the command is executed
                        in streaming mode over the active agent transport.
@@ -75,9 +82,33 @@ class _ExecutionMixin(_SandboxProtocol):
         if not self.is_running:
             raise RuntimeError("Sandbox is not running")
 
-        params = ExecuteParams(
-            command=command, timeout=timeout, shell=shell, cwd=cwd, exclusive=exclusive, user=user
-        )
+        if isinstance(command, str):
+            params = ExecuteParams(
+                command=command,
+                timeout=timeout,
+                shell=shell,
+                cwd=cwd,
+                exclusive=exclusive,
+                user=user,
+            )
+        else:
+            argv = [str(a) for a in command]
+            if not argv:
+                raise ValueError("execute() argv must contain at least the program to run")
+            if not agent_supports(self._agent_client, AgentCapability.ARGV):
+                raise RuntimeError(
+                    "This image's guest agent does not support argv execution; "
+                    "pass a command string, or rebuild the image with a current agent."
+                )
+            params = ExecuteParams(
+                command="",
+                timeout=timeout,
+                shell=shell,
+                cwd=cwd,
+                exclusive=exclusive,
+                user=user,
+                argv=argv,
+            )
         params_dict = {k: v for k, v in asdict(params).items() if v is not None}
 
         if stdin is not None or on_stdout is not None or on_stderr is not None:
@@ -187,7 +218,7 @@ class SandboxUser:
 
     async def execute(
         self,
-        command: str,
+        command: str | Sequence[str],
         timeout: float = Timeouts.GUEST_AGENT_REQUEST,
         cwd: str | None = None,
         shell: str = GuestCommands.SHELL,

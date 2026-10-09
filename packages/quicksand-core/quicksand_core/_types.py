@@ -505,6 +505,27 @@ class QuicksandGuestAgentMethod(StrEnum):
     AUTHENTICATE = "authenticate"
     CREATE_USER = "create_user"
     DELETE_USER = "delete_user"
+    # Native guest operations (agents advertising the matching capability).
+    MOUNT = "mount"
+    UNMOUNT = "unmount"
+    RESIZE_FS = "resize_fs"
+    SYNC = "sync"
+    FSTRIM = "fstrim"
+
+
+class AgentCapability:
+    """Capability names a guest agent may advertise on authentication.
+
+    The host gates new behavior on these so images with older agents keep
+    working through the shell-command paths.
+    """
+
+    STDIN_STREAMING = "stdin_streaming"
+    ARGV = "argv"  # execute with an argv list, no shell
+    SHELL = "shell"  # the ``shell`` field of execute is honored
+    MOUNT = "mount"  # mount/unmount via syscalls
+    RESIZE_FS = "resize_fs"  # grow ext4 online via ioctl
+    SYNC = "sync"  # sync/fstrim via syscalls
 
 
 # =============================================================================
@@ -673,7 +694,11 @@ StdinSource = AsyncIterable[bytes] | bytes | str
 
 @dataclass
 class ExecuteParams:
-    """Parameters for an execute request to the guest agent."""
+    """Parameters for an execute request to the guest agent.
+
+    Exactly one of ``command`` (run as ``<shell> -c``) or ``argv`` (run
+    directly, no shell) is meaningful; ``argv`` wins when both are present.
+    """
 
     command: str
     timeout: float
@@ -681,6 +706,7 @@ class ExecuteParams:
     cwd: str | None = None
     exclusive: bool = False
     user: str | None = None
+    argv: list[str] | None = None
 
 
 @dataclass

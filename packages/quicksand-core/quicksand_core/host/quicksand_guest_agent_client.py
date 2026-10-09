@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import random
@@ -13,7 +14,13 @@ from uuid import uuid4
 import httpx
 
 from .._types import NetworkConstants, QuicksandGuestAgentMethod, StdinSource, Timeouts
-from ._stdin import STDIN_CAPABILITY, STDIN_UNSUPPORTED, run_with_stdin, validate_stdin
+from ._stdin import (
+    STDIN_CAPABILITY,
+    STDIN_UNSUPPORTED,
+    parse_capabilities,
+    run_with_stdin,
+    validate_stdin,
+)
 
 logger = logging.getLogger("quicksand.quicksand_guest_agent")
 
@@ -74,6 +81,7 @@ class QuicksandGuestAgentClient:
         self._token = token
         self._client: httpx.AsyncClient | None = None
         self._supports_stdin = False
+        self._capabilities: frozenset[str] = frozenset()
         # Lazy-init: asyncio.Lock() binds to the current event loop at creation
         # time, so we must not create it in __init__ (which may run outside any loop).
         self._lock: asyncio.Lock | None = None
@@ -86,6 +94,14 @@ class QuicksandGuestAgentClient:
     @property
     def supports_stdin(self) -> bool:
         return self._supports_stdin
+
+    @property
+    def capabilities(self) -> frozenset[str]:
+        """Capabilities the agent advertised on authentication."""
+        return self._capabilities
+
+    def supports(self, capability: str) -> bool:
+        return capability in self._capabilities
 
     async def connect(
         self,
@@ -138,10 +154,8 @@ class QuicksandGuestAgentClient:
                 if response.status_code == 200:
                     data = response.json()
                     if data.get("authenticated"):
-                        capabilities = data.get("capabilities", [])
-                        self._supports_stdin = (
-                            isinstance(capabilities, list) and STDIN_CAPABILITY in capabilities
-                        )
+                        self._capabilities = parse_capabilities(data.get("capabilities", []))
+                        self._supports_stdin = STDIN_CAPABILITY in self._capabilities
                         logger.debug("Quicksand guest agent authentication successful")
                         return  # Success!
                     raise RuntimeError("Authentication rejected by quicksand guest agent")
@@ -202,6 +216,11 @@ class QuicksandGuestAgentClient:
                 QuicksandGuestAgentMethod.PING: "/ping",
                 QuicksandGuestAgentMethod.CREATE_USER: "/create_user",
                 QuicksandGuestAgentMethod.DELETE_USER: "/delete_user",
+                QuicksandGuestAgentMethod.MOUNT: "/mount",
+                QuicksandGuestAgentMethod.UNMOUNT: "/unmount",
+                QuicksandGuestAgentMethod.RESIZE_FS: "/resize_fs",
+                QuicksandGuestAgentMethod.SYNC: "/sync",
+                QuicksandGuestAgentMethod.FSTRIM: "/fstrim",
             }
 
             endpoint = endpoint_map.get(method)
@@ -223,7 +242,11 @@ class QuicksandGuestAgentClient:
                     return {"error": {"message": "Authentication failed"}}
 
                 if response.status_code != 200:
-                    return {"error": {"message": f"HTTP {response.status_code}"}}
+                    detail = ""
+                    with contextlib.suppress(ValueError):
+                        detail = response.json().get("detail", "")
+                    message = f"HTTP {response.status_code}" + (f": {detail}" if detail else "")
+                    return {"error": {"message": message}}
 
                 return {"result": response.json()}
 

@@ -296,9 +296,25 @@ class _LifecycleMixin(_SandboxProtocol):
         )
 
     async def _expand_guest_filesystem(self) -> None:
-        from .._types import GuestCommands
+        from .._types import AgentCapability, GuestCommands, QuicksandGuestAgentMethod
+        from ._capabilities import agent_supports
 
         logger.debug("Expanding guest filesystem")
+        if agent_supports(self._agent_client, AgentCapability.RESIZE_FS):
+            # Quicksand disks are whole-disk ext4: the agent grows the root
+            # filesystem online with no guest tooling.
+            response = await self._send_request(
+                QuicksandGuestAgentMethod.RESIZE_FS,
+                {"mountpoint": "/", "device": "/dev/vda"},
+                timeout=60.0,
+            )
+            if "error" not in response:
+                logger.debug("Native filesystem resize: %s", response.get("result"))
+                return
+            logger.debug("Native resize failed, trying guest tools: %s", response["error"])
+            if self._image is not None and self._image.pristine:
+                raise RuntimeError(f"Filesystem resize failed: {response['error']}")
+
         result = await self.execute(GuestCommands.DETECT_DISK_LAYOUT, timeout=30.0)
         disk_layout = result.stdout.strip()
         logger.debug(f"Disk layout: {disk_layout}")
@@ -463,14 +479,31 @@ class _LifecycleMixin(_SandboxProtocol):
                 stacklevel=2,
             )
 
+    async def _guest_sync(self, *, timeout: float = 30.0, trim: bool = False) -> None:
+        """Flush guest filesystems, natively when the agent supports it.
+
+        With *trim*, also discard freed blocks so the host qcow2 can shrink.
+        """
+        from .._types import AgentCapability, GuestCommands, QuicksandGuestAgentMethod
+        from ._capabilities import agent_supports
+
+        if agent_supports(self._agent_client, AgentCapability.SYNC):
+            await self._send_request(QuicksandGuestAgentMethod.SYNC, {}, timeout=timeout)
+            if trim:
+                await self._send_request(
+                    QuicksandGuestAgentMethod.FSTRIM, {"mountpoint": "/"}, timeout=timeout
+                )
+            return
+        await self.execute(GuestCommands.SYNC, timeout=timeout, exclusive=True)
+        if trim:
+            await self.execute(GuestCommands.FSTRIM, timeout=timeout, exclusive=True)
+
     async def _graceful_shutdown(self) -> None:
         if not self._is_running:
             return
 
-        from .._types import GuestCommands
-
         with contextlib.suppress(Exception):
-            await self.execute(GuestCommands.SYNC, timeout=Timeouts.MOUNT_OPERATION)
+            await self._guest_sync(timeout=Timeouts.MOUNT_OPERATION)
 
         if self._agent_client is not None:
             with contextlib.suppress(Exception):

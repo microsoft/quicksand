@@ -17,6 +17,11 @@
 //!   7. move /dev, /proc, /sys into the new root and switch root
 //!   8. spawn the agent, reap zombies, restart it if it exits
 
+// The init is Linux-only. On other targets (host-side `cargo test` builds)
+// it compiles to a stub so the crate's test suite still builds.
+#[cfg(target_os = "linux")]
+mod imp {
+
 use std::ffi::CString;
 use std::fs;
 use std::io::Write;
@@ -341,7 +346,7 @@ fn run_agent_forever() -> ! {
     }
 }
 
-fn main() {
+pub fn main() {
     let t0 = Instant::now();
     mount_pseudo_fs();
     log("quicksand-init starting");
@@ -374,4 +379,16 @@ fn main() {
     }
     log(&format!("switched root in {:?}", t0.elapsed()));
     run_agent_forever();
+}
+}
+
+#[cfg(target_os = "linux")]
+fn main() {
+    imp::main();
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("quicksand-init only runs as PID 1 inside a Linux guest");
+    std::process::exit(1);
 }

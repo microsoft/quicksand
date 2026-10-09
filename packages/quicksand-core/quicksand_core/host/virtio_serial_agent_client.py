@@ -26,7 +26,13 @@ from typing import Any
 from uuid import uuid4
 
 from .._types import QuicksandGuestAgentMethod, StdinSource, Timeouts
-from ._stdin import STDIN_CAPABILITY, STDIN_UNSUPPORTED, run_with_stdin, validate_stdin
+from ._stdin import (
+    STDIN_CAPABILITY,
+    STDIN_UNSUPPORTED,
+    parse_capabilities,
+    run_with_stdin,
+    validate_stdin,
+)
 
 logger = logging.getLogger("quicksand.virtio_agent")
 
@@ -85,6 +91,7 @@ class VirtioSerialAgentClient:
         self._pending_streams: dict[int, asyncio.Queue[dict]] = {}
         self._request_id = 0
         self._supports_stdin = False
+        self._capabilities: frozenset[str] = frozenset()
 
     @property
     def is_connected(self) -> bool:
@@ -93,6 +100,14 @@ class VirtioSerialAgentClient:
     @property
     def supports_stdin(self) -> bool:
         return self._supports_stdin
+
+    @property
+    def capabilities(self) -> frozenset[str]:
+        """Capabilities the agent advertised on authentication."""
+        return self._capabilities
+
+    def supports(self, capability: str) -> bool:
+        return capability in self._capabilities
 
     def _next_id(self) -> int:
         self._request_id += 1
@@ -176,10 +191,8 @@ class VirtioSerialAgentClient:
                 auth_writes_pending -= 1
                 result = response.get("result", {})
                 if result.get("authenticated"):
-                    capabilities = result.get("capabilities", [])
-                    self._supports_stdin = (
-                        isinstance(capabilities, list) and STDIN_CAPABILITY in capabilities
-                    )
+                    self._capabilities = parse_capabilities(result.get("capabilities", []))
+                    self._supports_stdin = STDIN_CAPABILITY in self._capabilities
                     logger.debug("Virtio-serial agent authentication successful")
                     # Drain replies to any earlier auth writes that timed out.
                     # By the time we got our successful reply, those replies
@@ -310,6 +323,11 @@ class VirtioSerialAgentClient:
             QuicksandGuestAgentMethod.CANCEL: "cancel",
             QuicksandGuestAgentMethod.CREATE_USER: "create_user",
             QuicksandGuestAgentMethod.DELETE_USER: "delete_user",
+            QuicksandGuestAgentMethod.MOUNT: "mount",
+            QuicksandGuestAgentMethod.UNMOUNT: "unmount",
+            QuicksandGuestAgentMethod.RESIZE_FS: "resize_fs",
+            QuicksandGuestAgentMethod.SYNC: "sync",
+            QuicksandGuestAgentMethod.FSTRIM: "fstrim",
         }
         method_name = method_map.get(method)
         if method_name is None:
