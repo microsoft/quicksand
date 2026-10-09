@@ -983,6 +983,7 @@ cua = [
 dev = [
     { name = "quicksand-base-scaffold" },
     { name = "quicksand-image-tools" },
+    { name = "quicksand-kernel" },
     { name = "quicksand-overlay-scaffold" },
 ]
 kernel = [
@@ -1014,6 +1015,7 @@ requires-dist = [
     { name = "quicksand-image-tools", marker = "extra == 'all'", editable = "packages/dev/quicksand-image-tools" },
     { name = "quicksand-image-tools", marker = "extra == 'dev'", editable = "packages/dev/quicksand-image-tools" },
     { name = "quicksand-kernel", marker = "extra == 'all'", editable = "packages/contrib/quicksand-kernel" },
+    { name = "quicksand-kernel", marker = "extra == 'dev'", editable = "packages/contrib/quicksand-kernel" },
     { name = "quicksand-kernel", marker = "extra == 'kernel'", editable = "packages/contrib/quicksand-kernel" },
     { name = "quicksand-overlay-scaffold", marker = "extra == 'dev'", editable = "packages/dev/quicksand-overlay-scaffold" },
     { name = "quicksand-qemu", marker = "extra == 'all'", editable = "packages/quicksand-qemu" },

@@ -139,7 +139,9 @@ def fake_docker(monkeypatch):
 class TestBuildImageFromDocker:
     def test_builds_from_tag_into_workspace_store(self, tmp_path, fake_docker):
         calls, _ = fake_docker
-        image_dir = build_image_from_docker("python:3.12", "py312", workspace=tmp_path)
+        image_dir = build_image_from_docker(
+            "python:3.12", "py312", workspace=tmp_path, pristine=False
+        )
 
         assert image_dir == tmp_path / ".quicksand" / "images" / "py312"
         assert (image_dir / "image.qcow2").read_bytes() == b"qcow2"
@@ -171,7 +173,9 @@ class TestBuildImageFromDocker:
     def test_pulls_when_missing_locally(self, tmp_path, fake_docker):
         calls, state = fake_docker
         state["exists"] = False
-        build_image_from_docker("python:3.12", "py312", workspace=tmp_path, platform="linux/amd64")
+        build_image_from_docker(
+            "python:3.12", "py312", workspace=tmp_path, platform="linux/amd64", pristine=False
+        )
         assert calls["pull"] == [("python:3.12", "linux/amd64")]
         _, _, kwargs = calls["image_build"][0]
         assert kwargs["platform"] == "linux/amd64"
@@ -180,7 +184,9 @@ class TestBuildImageFromDocker:
         calls, _ = fake_docker
         dockerfile = tmp_path / "Dockerfile"
         dockerfile.write_text("FROM debian:bookworm-slim\nRUN echo hi\n")
-        image_dir = build_image_from_docker(dockerfile, "mytool", workspace=tmp_path)
+        image_dir = build_image_from_docker(
+            dockerfile, "mytool", workspace=tmp_path, pristine=False
+        )
 
         assert calls["build"] == [(dockerfile.resolve(), None)]
         dockerfile_text, _, _ = calls["image_build"][0]
@@ -190,29 +196,35 @@ class TestBuildImageFromDocker:
 
     def test_skips_rebuild_when_digest_matches(self, tmp_path, fake_docker):
         calls, _ = fake_docker
-        build_image_from_docker("python:3.12", "py312", workspace=tmp_path)
-        build_image_from_docker("python:3.12", "py312", workspace=tmp_path)
+        build_image_from_docker("python:3.12", "py312", workspace=tmp_path, pristine=False)
+        build_image_from_docker("python:3.12", "py312", workspace=tmp_path, pristine=False)
         assert len(calls["image_build"]) == 1
 
     def test_rebuilds_when_digest_changes(self, tmp_path, fake_docker):
         calls, state = fake_docker
-        build_image_from_docker("python:3.12", "py312", workspace=tmp_path)
+        build_image_from_docker("python:3.12", "py312", workspace=tmp_path, pristine=False)
         state["id"] = "sha256:222"
-        image_dir = build_image_from_docker("python:3.12", "py312", workspace=tmp_path)
+        image_dir = build_image_from_docker(
+            "python:3.12", "py312", workspace=tmp_path, pristine=False
+        )
         assert len(calls["image_build"]) == 2
         manifest = json.loads((image_dir / FilePatterns.MANIFEST).read_text())
         assert manifest["digest"] == "sha256:222"
 
     def test_rebuild_flag_forces_pull_and_build(self, tmp_path, fake_docker):
         calls, _ = fake_docker
-        build_image_from_docker("python:3.12", "py312", workspace=tmp_path)
-        build_image_from_docker("python:3.12", "py312", workspace=tmp_path, rebuild=True)
+        build_image_from_docker("python:3.12", "py312", workspace=tmp_path, pristine=False)
+        build_image_from_docker(
+            "python:3.12", "py312", workspace=tmp_path, rebuild=True, pristine=False
+        )
         assert len(calls["image_build"]) == 2
         assert calls["pull"] == [("python:3.12", None)]
 
     def test_failed_build_leaves_previous_image_intact(self, tmp_path, fake_docker):
         _, state = fake_docker
-        image_dir = build_image_from_docker("python:3.12", "py312", workspace=tmp_path)
+        image_dir = build_image_from_docker(
+            "python:3.12", "py312", workspace=tmp_path, pristine=False
+        )
         state["id"] = "sha256:333"
 
         def boom(*args, **kwargs):
@@ -222,7 +234,7 @@ class TestBuildImageFromDocker:
             patch.object(from_docker, "build_image", boom),
             pytest.raises(RuntimeError, match="docker exploded"),
         ):
-            build_image_from_docker("python:3.12", "py312", workspace=tmp_path)
+            build_image_from_docker("python:3.12", "py312", workspace=tmp_path, pristine=False)
 
         assert (image_dir / "image.qcow2").exists()
         manifest = json.loads((image_dir / FilePatterns.MANIFEST).read_text())
@@ -232,13 +244,65 @@ class TestBuildImageFromDocker:
     def test_invalid_name_is_rejected_before_docker(self, tmp_path, fake_docker):
         calls, _ = fake_docker
         with pytest.raises(ValueError, match="Invalid image name"):
-            build_image_from_docker("python:3.12", "bad name", workspace=tmp_path)
+            build_image_from_docker("python:3.12", "bad name", workspace=tmp_path, pristine=False)
         assert calls["image_build"] == []
 
     def test_requires_docker(self, tmp_path, monkeypatch):
         monkeypatch.setattr("shutil.which", lambda name: None)
         with pytest.raises(RuntimeError, match="Docker is required"):
-            build_image_from_docker("python:3.12", "py312", workspace=tmp_path)
+            build_image_from_docker("python:3.12", "py312", workspace=tmp_path, pristine=False)
+
+
+class TestDefaultMode:
+    """Without an explicit choice, pristine is used when quicksand-kernel is available."""
+
+    def test_defaults_to_pristine_when_kernel_available(self, tmp_path, fake_docker):
+        calls, _ = fake_docker
+        image_dir = build_image_from_docker("alpine:3.21", "auto", workspace=tmp_path)
+        assert calls["image_build"] == []
+        assert calls["pristine_convert"]
+        manifest = json.loads((image_dir / FilePatterns.MANIFEST).read_text())
+        assert manifest["kernel"] == "quicksand-kernel"
+
+    def test_defaults_to_provisioning_without_kernel(self, tmp_path, fake_docker, monkeypatch):
+        calls, _ = fake_docker
+
+        def missing(platform):
+            raise RuntimeError("not installed")
+
+        monkeypatch.setattr(from_docker, "_require_quicksand_kernel", missing)
+        image_dir = build_image_from_docker("alpine:3.21", "auto", workspace=tmp_path)
+        assert len(calls["image_build"]) == 1
+        assert calls["pristine_convert"] == []
+        manifest = json.loads((image_dir / FilePatterns.MANIFEST).read_text())
+        assert manifest["kernel"] is None
+
+    def test_explicit_pristine_without_kernel_fails(self, tmp_path, fake_docker, monkeypatch):
+        def missing(platform):
+            raise RuntimeError("quicksand install kernel")
+
+        monkeypatch.setattr(from_docker, "_require_quicksand_kernel", missing)
+        with pytest.raises(RuntimeError, match="quicksand install kernel"):
+            build_image_from_docker("alpine:3.21", "auto", workspace=tmp_path, pristine=True)
+
+    def test_cli_flags_map_to_tristate(self, tmp_path, monkeypatch):
+        import argparse
+
+        from quicksand.cli import dev
+
+        seen = []
+
+        def fake_build(source, name, *, workspace, platform, rebuild, pristine):
+            seen.append(pristine)
+            return tmp_path / name
+
+        monkeypatch.setattr(from_docker, "build_image_from_docker", fake_build)
+        parser = argparse.ArgumentParser()
+        dev.register(parser.add_subparsers(dest="command"))
+        for extra in ([], ["--pristine"], ["--provision"]):
+            args = parser.parse_args(["dev", "build-image", "x:1", "--name", "x", *extra])
+            assert dev.cmd(args) == 0
+        assert seen == [None, True, False]
 
 
 class TestPristineMode:

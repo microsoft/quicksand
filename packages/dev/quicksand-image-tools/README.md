@@ -47,9 +47,12 @@ Options:
 | `--platform linux/amd64` | Build for a specific architecture. Defaults to the host. Cross-architecture builds compile the agent under emulation and are slow. The resulting image boots under TCG on a host of a different architecture. |
 | `--rebuild` | Pull and rebuild even if the stored image already matches the source's image ID. Use this when a tag has moved. |
 | `--workspace DIR` | Store under `DIR/.quicksand/images/` instead of `~/.quicksand/images/`. Images in `$CWD/.quicksand/images/` are found before global ones. |
-| `--pristine` | Store the container filesystem unmodified and boot it with the [quicksand-kernel](quicksand-kernel.md) package instead of provisioning a kernel, init system, and agent into it. Any image works, including distroless and scratch. Requires `quicksand install kernel`. The image directory then holds only `image.qcow2` and `manifest.json`, and the manifest records `kernel: quicksand-kernel`. |
+| `--pristine` | Store the container filesystem unmodified and boot it with the [quicksand-kernel](quicksand-kernel.md) package. This is the default whenever `quicksand-kernel` is installed (it is part of the `dev` extra). Any image works, including distroless and scratch. The image directory holds only `image.qcow2` and `manifest.json`, and the manifest records `kernel: quicksand-kernel`. |
+| `--provision` | Install a kernel, init system, networking, the `quicksand` sudo user, and the agent into the image instead. Alpine (apk) and Debian-family (apt-get) images only. Used automatically when `quicksand-kernel` is not installed. |
 
-Without `--pristine`, supported source images are Alpine (apk) and Debian-family (apt-get: Debian, Ubuntu, and official images built on them such as `python`, `node`, and `golang`). Other distributions and distroless or scratch images fail with a clear message; use `--pristine` for those.
+With `--provision`, supported source images are Alpine (apk) and Debian-family (apt-get: Debian, Ubuntu, and official images built on them such as `python`, `node`, and `golang`). Other distributions and distroless or scratch images need the default pristine mode.
+
+For every local image the manifest records the Docker image's `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, and `CMD`. `execute()` applies `ENV` and uses `WORKDIR` as the default working directory. `USER` is recorded but not applied, since images often set it to a bare uid; pass `user=` explicitly to run as an account that exists in the image.
 
 Pristine images run commands as root and carry no `sudo`, `mount`, or `resize2fs`. The guest agent mounts shares, grows the root filesystem, and flushes disks through syscalls, so host mounts, `disk_size`, and `save()` all work. Images without `/bin/sh` run commands through the list form, `execute(["/usr/bin/python3", "-c", "..."])`, which runs the program directly.
 

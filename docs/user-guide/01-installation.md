@@ -120,7 +120,7 @@ async with Sandbox(image="py312") as sb:
     result = await sb.execute("python --version")
 ```
 
-Alpine and Debian-family images are supported. See the
+Any image works, including distroless. See the
 [quicksand-image-tools](../packages/quicksand-image-tools.md) page for options, the
 on-disk layout, and how to write a fully custom Dockerfile.
 

@@ -28,7 +28,7 @@ pytestmark = [pytest.mark.docker, pytest.mark.integration, skip_no_docker, skip_
     ],
 )
 async def test_build_from_docker_tag_and_boot(dev_tmp_dir, source, name, probe, expected):
-    """A stock distro image is provisioned, stored by name, and boots with a working agent."""
+    """A stock distro image is provisioned (--provision), stored by name, and boots."""
     workspace = dev_tmp_dir / "ws"
     workspace.mkdir(exist_ok=True)
 
@@ -44,6 +44,7 @@ async def test_build_from_docker_tag_and_boot(dev_tmp_dir, source, name, probe, 
             name,
             "--workspace",
             str(workspace),
+            "--provision",
         ],
         capture_output=True,
         text=True,

@@ -53,6 +53,7 @@ pub struct ExecutionRequest {
     pub command: String,
     /// Program and arguments to run directly instead of `<shell> -c <command>`.
     pub argv: Option<Vec<String>>,
+    pub env: Option<std::collections::HashMap<String, String>>,
     pub shell: String,
     pub cwd: Option<String>,
     pub user: Option<String>,
@@ -74,6 +75,7 @@ impl ExecutionRequest {
             .stderr(Stdio::piped())
             .process_group(0)
             .kill_on_drop(true);
+        crate::apply_env(command.as_std_mut(), self.env.as_ref());
         crate::configure_user(command.as_std_mut(), self.cwd.as_deref(), user_pw.as_ref());
         Ok(command)
     }

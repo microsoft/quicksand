@@ -42,6 +42,7 @@ class _ExecutionMixin(_SandboxProtocol):
         user: str | None = None,
         *,
         stdin: StdinSource | None = None,
+        env: dict[str, str] | None = None,
     ) -> ExecuteResult:
         """
         Execute a shell command inside the sandbox.
@@ -75,12 +76,39 @@ class _ExecutionMixin(_SandboxProtocol):
                    chunks. Iterable exhaustion closes stdin. Input is consumed
                    incrementally and stops when the command exits. Requires
                    an image with a stdin-capable guest agent.
+            env: Extra environment variables for the command. Merged over the
+                 source Docker image's ``ENV`` for images built with
+                 ``quicksand dev build-image``. Requires a guest agent with the
+                 ``env`` capability; image defaults are skipped silently on
+                 older agents, explicit values raise.
+
+        Image defaults: for images built from a Docker image, ``cwd`` falls
+        back to the image's ``WORKDIR`` (unless ``user`` is given) and the
+        image's ``ENV`` is applied under any explicit ``env``.
 
         Returns:
             ExecuteResult with stdout, stderr, and exit_code.
         """
         if not self.is_running:
             raise RuntimeError("Sandbox is not running")
+
+        image_config = self._image.config if self._image is not None else None
+        if cwd is None and user is None and image_config is not None and image_config.workdir:
+            cwd = image_config.workdir
+        merged_env: dict[str, str] = {}
+        if image_config is not None:
+            merged_env.update(image_config.env)
+        if env:
+            merged_env.update(env)
+        send_env: dict[str, str] | None = None
+        if merged_env:
+            if agent_supports(self._agent_client, AgentCapability.ENV):
+                send_env = merged_env
+            elif env:
+                raise RuntimeError(
+                    "This image's guest agent does not support execute(env=...); "
+                    "rebuild the image with a current agent."
+                )
 
         if isinstance(command, str):
             params = ExecuteParams(
@@ -90,6 +118,7 @@ class _ExecutionMixin(_SandboxProtocol):
                 cwd=cwd,
                 exclusive=exclusive,
                 user=user,
+                env=send_env,
             )
         else:
             argv = [str(a) for a in command]
@@ -108,6 +137,7 @@ class _ExecutionMixin(_SandboxProtocol):
                 exclusive=exclusive,
                 user=user,
                 argv=argv,
+                env=send_env,
             )
         params_dict = {k: v for k, v in asdict(params).items() if v is not None}
 
@@ -227,6 +257,7 @@ class SandboxUser:
         exclusive: bool = False,
         *,
         stdin: StdinSource | None = None,
+        env: dict[str, str] | None = None,
     ) -> ExecuteResult:
         """Execute a command as this user. See :meth:`Sandbox.execute`."""
         return await self._sandbox.execute(
@@ -239,6 +270,7 @@ class SandboxUser:
             exclusive=exclusive,
             user=self.name,
             stdin=stdin,
+            env=env,
         )
 
     def __repr__(self) -> str:

@@ -167,9 +167,9 @@ async with Sandbox(image="py312", memory="2G") as sb:
     result = await sb.execute("python --version")
 ```
 
-Alpine and Debian-family images (Debian, Ubuntu, and the official `python`, `node`, and similar images built on them) are supported. Re-running the command is a no-op until the source image changes, and `--rebuild` forces a fresh pull.
+Re-running the command is a no-op until the source image changes, and `--rebuild` forces a fresh pull. Pass `--provision` to instead install a kernel, init system, and agent into the image, which works for Alpine and Debian-family images and gives the guest a `quicksand` user with sudo.
 
-With `--pristine` and the `kernel` extra installed, the container filesystem is stored unmodified and booted with quicksand's own kernel and init, so any image works, including distroless and scratch. Mounts, disk growth, and saves work with no tooling in the guest because the agent performs them directly. Images without a shell run commands through the list form:
+By default the container filesystem is stored unmodified and booted with quicksand's own kernel and init, so any image works, including distroless and scratch. Mounts, disk growth, and saves work with no tooling in the guest because the agent performs them directly, and the image's `ENV` and `WORKDIR` apply to `execute()`. Images without a shell run commands through the list form:
 
 ```python
 async with Sandbox(image="tiny") as sb:   # built from gcr.io/distroless/python3-debian12

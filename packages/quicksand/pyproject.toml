@@ -16,7 +16,7 @@ ubuntu-desktop = ["quicksand-ubuntu-desktop>=0.9.12"]
 agent = ["quicksand-agent>=0.4.12"]
 cua = ["quicksand-cua>=0.3.14"]
 kernel = ["quicksand-kernel>=0.1.0"]
-dev = ["quicksand-image-tools>=0.6.2", "quicksand-overlay-scaffold>=0.3.13", "quicksand-base-scaffold>=0.3.13"]
+dev = ["quicksand-image-tools>=0.6.2", "quicksand-overlay-scaffold>=0.3.13", "quicksand-base-scaffold>=0.3.13", "quicksand-kernel>=0.1.0"]
 all = [
     "quicksand-qemu>=0.4.3",
     "quicksand-ubuntu>=0.10.2",

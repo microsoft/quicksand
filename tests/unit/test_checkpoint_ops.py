@@ -209,6 +209,7 @@ class TestHotSave:
                 user=None,
                 *,
                 stdin=None,
+                env=None,
             ):
                 return MagicMock(stdout="", stderr="", exit_code=0)
 
@@ -378,6 +379,7 @@ class TestCheckpointRevert:
                 user=None,
                 *,
                 stdin=None,
+                env=None,
             ):
                 return MagicMock(stdout="", stderr="", exit_code=0)
 

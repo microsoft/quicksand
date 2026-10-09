@@ -113,7 +113,7 @@ def build_image_from_docker(
     workspace: Path | None = None,
     platform: str | None = None,
     rebuild: bool = False,
-    pristine: bool = False,
+    pristine: bool | None = None,
     log: logging.Logger | None = None,
 ) -> Path:
     """Build a local quicksand image from a Docker reference or Dockerfile.
@@ -130,9 +130,11 @@ def build_image_from_docker(
         rebuild: Pull and rebuild even if the stored image matches the
             source's current image ID.
         pristine: Store the container filesystem unmodified and boot it with
-            the ``quicksand-kernel`` package instead of provisioning a kernel,
-            init system, and agent into it. Works for any image, including
-            distroless and scratch. Requires ``quicksand-kernel`` installed.
+            the ``quicksand-kernel`` package (True), or provision a kernel,
+            init system, and agent into the image (False). ``None`` picks
+            pristine when ``quicksand-kernel`` is installed and provisioning
+            otherwise. Pristine works for any image, including distroless and
+            scratch; provisioning needs apk or apt-get in the image.
         log: Logger for progress output.
 
     Returns:
@@ -145,7 +147,16 @@ def build_image_from_docker(
     log = log or logger
     validate_image_name(name)
     _require_docker()
-    kernel_version = _require_quicksand_kernel(platform) if pristine else None
+    kernel_version: str | None = None
+    if pristine is None:
+        kernel_version = _quicksand_kernel_version(platform)
+        if kernel_version is None:
+            log.info(
+                "quicksand-kernel is not installed; provisioning the image instead of "
+                "storing it pristine (install with: quicksand install kernel)"
+            )
+    elif pristine:
+        kernel_version = _require_quicksand_kernel(platform)
 
     source_str = str(source)
     source_tag: str | None = None
@@ -266,6 +277,14 @@ def _provision_and_store(
 # =============================================================================
 # Docker helpers
 # =============================================================================
+
+
+def _quicksand_kernel_version(platform: str | None) -> str | None:
+    """The installed quicksand-kernel version for *platform*, or None if unavailable."""
+    try:
+        return _require_quicksand_kernel(platform)
+    except RuntimeError:
+        return None
 
 
 def _require_quicksand_kernel(platform: str | None) -> str:

@@ -138,10 +138,21 @@ def main() -> int:
     )
     build_parser.add_argument(
         "--pristine",
+        dest="pristine",
         action="store_true",
+        default=None,
         help=(
-            "With --name: store the filesystem unmodified and boot it with the "
-            "quicksand-kernel package (requires quicksand-kernel)"
+            "Store the container filesystem unmodified and boot it with the quicksand-kernel "
+            "package. This is the default when quicksand-kernel is installed."
+        ),
+    )
+    build_parser.add_argument(
+        "--provision",
+        dest="pristine",
+        action="store_false",
+        help=(
+            "Install a kernel, init system, and agent into the image instead (Alpine and "
+            "Debian-family images only)."
         ),
     )
     build_parser.add_argument(

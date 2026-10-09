@@ -148,6 +148,15 @@ async def test_distroless_runs_argv_without_a_shell(pristine_distroless, tmp_pat
         )
         assert out.stdout.strip() == "True"
 
+        # The image's ENV (distroless sets LANG) applies by default; env= merges over it.
+        out = await sb.execute(["/usr/bin/python3", "-c", "import os; print(os.environ['LANG'])"])
+        assert out.stdout.strip() == "C.UTF-8", out.stderr
+        out = await sb.execute(
+            ["/usr/bin/python3", "-c", "import os; print(os.environ['QS_X'], os.environ['LANG'])"],
+            env={"QS_X": "set"},
+        )
+        assert out.stdout.strip() == "set C.UTF-8", out.stderr
+
         handle = await sb.mount(str(tmp_path), "/mnt/data")
         out = await sb.execute(
             ["/usr/bin/python3", "-c", "print(open('/mnt/data/data.txt').read())"]

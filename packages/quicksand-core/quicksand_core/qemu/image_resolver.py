@@ -282,6 +282,7 @@ class ImageResolver:
             initrd=parent_resolved.initrd,
             guest_arch=image_arch,
             pristine=parent_resolved.pristine,
+            config=parent_resolved.config,
         )
 
     # =================================================================
@@ -368,6 +369,7 @@ class ImageResolver:
             initrd=initrd,
             guest_arch=guest_arch,
             pristine=pristine,
+            config=manifest.config,
         )
 
     # =================================================================

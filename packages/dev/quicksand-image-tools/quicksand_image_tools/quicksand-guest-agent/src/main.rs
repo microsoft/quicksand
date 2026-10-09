@@ -97,7 +97,9 @@ struct AuthRequest {
 /// - `mount`: /mount and /unmount via mount(2)/umount2(2)
 /// - `resize_fs`: /resize_fs grows ext4 online via ioctl
 /// - `sync`: /sync and /fstrim via sync(2) and FITRIM
-const CAPABILITIES: &[&str] = &["stdin_streaming", "argv", "shell", "mount", "resize_fs", "sync"];
+/// - `env`: execute applies an `env` map of extra environment variables
+const CAPABILITIES: &[&str] =
+    &["stdin_streaming", "argv", "shell", "mount", "resize_fs", "sync", "env"];
 
 #[derive(Serialize)]
 struct AuthResponse {
@@ -128,6 +130,10 @@ struct ExecuteRequest {
     /// images without /bin/sh (distroless, scratch) run commands.
     #[serde(default)]
     argv: Option<Vec<String>>,
+    /// Extra environment variables for the command. Applied before any
+    /// user-specific variables (HOME, USER, LOGNAME), which take precedence.
+    #[serde(default)]
+    env: Option<std::collections::HashMap<String, String>>,
     #[serde(default = "default_timeout")]
     timeout: f64,
     cwd: Option<String>,
@@ -149,6 +155,7 @@ impl ExecuteRequest {
             stdin_id: self.stdin_id.expect("stdin_id was checked"),
             command: self.command,
             argv: self.argv,
+            env: self.env,
             shell: self.shell.unwrap_or_else(|| "/bin/sh".into()),
             cwd: self.cwd,
             user: self.user,
@@ -463,6 +470,22 @@ pub(crate) fn command_spec(
     }
 }
 
+/// Apply extra environment variables to a command. Called before
+/// `configure_user` so the user's HOME/USER/LOGNAME win.
+pub(crate) fn apply_env(cmd: &mut Command, env: Option<&std::collections::HashMap<String, String>>) {
+    if let Some(env) = env {
+        cmd.envs(env);
+    }
+}
+
+/// Parse an optional `env` object out of a virtio-serial params object.
+fn env_param(params: &serde_json::Value) -> Option<std::collections::HashMap<String, String>> {
+    params
+        .get("env")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+}
+
 /// Parse an optional `argv` array out of a virtio-serial params object.
 fn argv_param(params: &serde_json::Value) -> Option<Vec<String>> {
     params
@@ -542,6 +565,7 @@ async fn execute(
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
+        apply_env(&mut cmd, req.env.as_ref());
         configure_user(&mut cmd, req.cwd.as_deref(), user_pw.as_ref());
 
         cmd.output()
@@ -649,6 +673,7 @@ async fn execute_stream(
             cmd.stdout(Stdio::piped());
             cmd.stderr(Stdio::piped());
 
+            apply_env(cmd.as_std_mut(), req.env.as_ref());
             configure_user(cmd.as_std_mut(), req.cwd.as_deref(), user_pw.as_ref());
 
             let mut child = match cmd.spawn() {
@@ -904,6 +929,7 @@ async fn run_command(
     args: &[String],
     timeout_secs: f64,
     cwd: Option<&str>,
+    env: Option<&std::collections::HashMap<String, String>>,
     user_pw: Option<&(String, PwEntry)>,
 ) -> ExecResult {
     let timeout_duration = Duration::from_secs_f64(timeout_secs);
@@ -913,6 +939,7 @@ async fn run_command(
         cmd.args(args);
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
+        apply_env(&mut cmd, env);
         configure_user(&mut cmd, cwd, user_pw);
         cmd.output()
     })
@@ -1154,6 +1181,7 @@ async fn serve_virtio_serial(
                 let is_exclusive = params.get("exclusive").and_then(|v| v.as_bool()).unwrap_or(false);
                 let argv = argv_param(&params);
                 let shell = params.get("shell").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let env = env_param(&params);
 
                 let user_pw = match resolve_user(&user) {
                     Ok(v) => v,
@@ -1187,7 +1215,7 @@ async fn serve_virtio_serial(
                 let exclusive_busy = Arc::clone(&exclusive_busy);
                 tokio::spawn(async move {
                     let result =
-                        run_command(&program, &args, timeout_secs, cwd.as_deref(), user_pw.as_ref()).await;
+                        run_command(&program, &args, timeout_secs, cwd.as_deref(), env.as_ref(), user_pw.as_ref()).await;
 
                     if is_exclusive {
                         exclusive_busy.store(false, Ordering::SeqCst);
@@ -1241,6 +1269,7 @@ async fn serve_virtio_serial(
                 let is_exclusive = params.get("exclusive").and_then(|v| v.as_bool()).unwrap_or(false);
                 let argv = argv_param(&params);
                 let shell = params.get("shell").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let env = env_param(&params);
 
                 // Resolve the target user before claiming the exclusive lock.
                 let user_pw = match resolve_user(&user) {
@@ -1283,6 +1312,7 @@ async fn serve_virtio_serial(
                         cmd.args(&args);
                         cmd.stdout(Stdio::piped());
                         cmd.stderr(Stdio::piped());
+                        apply_env(cmd.as_std_mut(), env.as_ref());
                         configure_user(cmd.as_std_mut(), cwd.as_deref(), user_pw.as_ref());
 
                         let mut child = match cmd.spawn() {

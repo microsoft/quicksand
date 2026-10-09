@@ -67,6 +67,7 @@ class _MockSandbox(_MountMixin):
         user=None,
         *,
         stdin=None,
+        env=None,
     ):
         return self._execute_fn(command, timeout)
 

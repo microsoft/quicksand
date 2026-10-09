@@ -526,6 +526,7 @@ class AgentCapability:
     MOUNT = "mount"  # mount/unmount via syscalls
     RESIZE_FS = "resize_fs"  # grow ext4 online via ioctl
     SYNC = "sync"  # sync/fstrim via syscalls
+    ENV = "env"  # execute applies an env map
 
 
 # =============================================================================
@@ -707,6 +708,7 @@ class ExecuteParams:
     exclusive: bool = False
     user: str | None = None
     argv: list[str] | None = None
+    env: dict[str, str] | None = None
 
 
 @dataclass
@@ -809,6 +811,9 @@ class ResolvedImage:
     # quicksand-kernel initramfs: the agent runs as root from the initramfs and
     # the guest has no sudo, so guest commands must not be prefixed with it.
     pristine: bool = False
+    # Runtime defaults recorded from the source Docker image (local images
+    # only). ``execute`` applies ``env`` and ``workdir`` unless overridden.
+    config: ImageConfig | None = None
 
 
 @dataclass(frozen=True)

@@ -125,7 +125,7 @@ async fn http_capability_gating_and_control_authentication() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response_json(response).await,
-        json!({"authenticated": true, "capabilities": ["stdin_streaming", "argv", "shell", "mount", "resize_fs", "sync"]})
+        json!({"authenticated": true, "capabilities": ["stdin_streaming", "argv", "shell", "mount", "resize_fs", "sync", "env"]})
     );
     let response = post_json(&app, "/authenticate", json!({"token": "wrong"}), false).await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
@@ -503,7 +503,7 @@ impl SerialTest {
         self.send(1, "authenticate", json!({"token": TOKEN})).await;
         assert_eq!(
             self.recv().await,
-            json!({"id": 1, "result": {"authenticated": true, "capabilities": ["stdin_streaming", "argv", "shell", "mount", "resize_fs", "sync"]}})
+            json!({"id": 1, "result": {"authenticated": true, "capabilities": ["stdin_streaming", "argv", "shell", "mount", "resize_fs", "sync", "env"]}})
         );
     }
 
@@ -975,7 +975,7 @@ async fn http_argv_runs_without_a_shell_and_shell_field_is_honored() {
     // Capabilities advertise the new behavior.
     let response = post_json(&app, "/authenticate", json!({"token": TOKEN}), false).await;
     let caps = response_json(response).await["capabilities"].clone();
-    for cap in ["stdin_streaming", "argv", "shell", "mount", "resize_fs", "sync"] {
+    for cap in ["stdin_streaming", "argv", "shell", "mount", "resize_fs", "sync", "env"] {
         assert!(caps.as_array().unwrap().contains(&json!(cap)), "missing {cap}");
     }
 
@@ -1105,5 +1105,40 @@ async fn serial_argv_execution_and_native_ops() {
     assert_eq!(reply["id"], 34);
     assert!(reply["error"]["message"].is_string());
 
+    serial.disconnect().await;
+}
+
+
+#[tokio::test]
+async fn http_and_serial_execute_apply_env() {
+    let app = http_router(state());
+    let response = post_json(
+        &app,
+        "/execute",
+        json!({"command": "printf %s \"$QS_TEST_VAR\"", "env": {"QS_TEST_VAR": "from-env"}}),
+        true,
+    )
+    .await;
+    assert_eq!(response_json(response).await["stdout"], "from-env");
+
+    // argv form sees it too, with no shell involved.
+    let response = post_json(
+        &app,
+        "/execute",
+        json!({"argv": ["/bin/sh", "-c", "printf %s \"$QS_TEST_VAR\""], "env": {"QS_TEST_VAR": "argv-env"}}),
+        true,
+    )
+    .await;
+    assert_eq!(response_json(response).await["stdout"], "argv-env");
+
+    let serial = SerialTest::new();
+    serial.authenticate().await;
+    serial
+        .send(40, "execute", json!({"command": "printf %s \"$QS_TEST_VAR\"", "env": {"QS_TEST_VAR": "serial-env"}}))
+        .await;
+    assert_eq!(
+        serial.recv().await,
+        json!({"id": 40, "result": {"stdout": "serial-env", "stderr": "", "exit_code": 0}})
+    );
     serial.disconnect().await;
 }
