@@ -1,0 +1,4 @@
+images/*.kernel
+images/*.initrd
+images/*.version
+docker/agent/

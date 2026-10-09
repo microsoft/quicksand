@@ -37,6 +37,7 @@ ALIASES: dict[str, list[str]] = {
     "ubuntu-desktop": ["quicksand-ubuntu-desktop"],
     "agent": ["quicksand-agent"],
     "cua": ["quicksand-cua"],
+    "kernel": ["quicksand-kernel"],
     "dev": ["quicksand-image-tools", "quicksand-overlay-scaffold", "quicksand-base-scaffold"],
 }
 

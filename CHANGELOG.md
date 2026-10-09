@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ## [Unreleased]
 
 ### Added
+- **quicksand-kernel v0.1.0 (new):** A pre-built Linux kernel (Alpine `linux-virt`) and an initramfs carrying `quicksand-init`, the guest agent, and the virtio, ext4, 9p, and cifs modules. With it, an unmodified container filesystem boots as a quicksand guest with no init system, shell, or agent inside the image. `get_kernel()` returns the artifact paths. Install with `quicksand install kernel` or the `kernel` extra. Nothing in `quicksand-core` consumes it yet.
+- **quicksand-image-tools:** The guest-agent crate gains a second binary, `quicksand-init`, a libc-only static PID 1 used by the quicksand-kernel initramfs.
 - **quicksand-image-tools / quick-sandbox:** `quicksand dev build-image <docker-tag-or-Dockerfile> --name <name>` turns any Alpine or Debian-family Docker image (or a Dockerfile with any `FROM`) into a sandbox image. The image is provisioned with a kernel, init system, networking, the `quicksand` user, and the guest agent, then stored under `.quicksand/images/<name>/`. `--platform`, `--rebuild`, and `--workspace` control the architecture, cache, and store location. Requires Docker.
 - **quicksand-core:** `Sandbox(image=...)` resolves local images from `$CWD/.quicksand/images/<name>/` and `~/.quicksand/images/<name>/`, or from an explicit path to such a directory. Saves made on a local image reload against it.
 - **quick-sandbox:** `quicksand list` shows local images, and `quicksand clean <name>` removes one local image or save by name.

@@ -1,0 +1,162 @@
+"""Unit tests for the quicksand-kernel package (no Docker required)."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+import quicksand_kernel
+from quicksand_core.host.arch import _detect_architecture
+from quicksand_kernel import KernelArtifacts, get_kernel
+
+HOST_ARCH = _detect_architecture().image_arch
+OTHER_ARCH = "amd64" if HOST_ARCH == "arm64" else "arm64"
+
+
+def _write_artifacts(images_dir: Path, arch: str, version: str = "6.18.55-0-virt") -> None:
+    images_dir.mkdir(parents=True, exist_ok=True)
+    (images_dir / f"quicksand-{arch}.kernel").write_bytes(b"vmlinuz")
+    (images_dir / f"quicksand-{arch}.initrd").write_bytes(b"cpio")
+    (images_dir / f"quicksand-{arch}.version").write_text(version + "\n")
+
+
+@pytest.fixture
+def images_dir(tmp_path, monkeypatch):
+    d = tmp_path / "images"
+    monkeypatch.setattr(quicksand_kernel, "_IMAGES_DIR", d)
+    monkeypatch.setattr("quicksand_core._auto_install.auto_install_images", lambda *a, **k: False)
+    return d
+
+
+class TestGetKernel:
+    def test_defaults_to_host_arch(self, images_dir):
+        _write_artifacts(images_dir, HOST_ARCH)
+        k = get_kernel()
+        assert isinstance(k, KernelArtifacts)
+        assert k.arch == HOST_ARCH
+        assert k.kernel == images_dir / f"quicksand-{HOST_ARCH}.kernel"
+        assert k.initrd == images_dir / f"quicksand-{HOST_ARCH}.initrd"
+        assert k.version == "6.18.55-0-virt"
+
+    @pytest.mark.parametrize("alias", ["amd64", "x86_64", "x64"])
+    def test_arch_aliases_normalize(self, images_dir, alias):
+        _write_artifacts(images_dir, "amd64")
+        assert get_kernel(alias).arch == "amd64"
+
+    def test_missing_arch_lists_available(self, images_dir):
+        _write_artifacts(images_dir, HOST_ARCH)
+        with pytest.raises(FileNotFoundError, match=f"quicksand-{HOST_ARCH}.kernel"):
+            get_kernel(OTHER_ARCH)
+
+    def test_nothing_installed(self, images_dir):
+        with pytest.raises(FileNotFoundError, match="quicksand install kernel"):
+            get_kernel()
+
+    def test_unknown_arch(self, images_dir):
+        with pytest.raises(ValueError):
+            get_kernel("riscv")
+
+    def test_version_unknown_when_file_missing(self, images_dir):
+        _write_artifacts(images_dir, HOST_ARCH)
+        (images_dir / f"quicksand-{HOST_ARCH}.version").unlink()
+        assert get_kernel().version == "unknown"
+
+
+def _load_hook_module():
+    hook_path = (
+        Path(__file__).parents[2] / "packages" / "contrib" / "quicksand-kernel" / "hatch_build.py"
+    )
+    spec = importlib.util.spec_from_file_location("kernel_build_hook", hook_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class TestBuildHook:
+    def test_skips_build_when_artifacts_exist(self, tmp_path):
+        module = _load_hook_module()
+        package_dir = tmp_path / "quicksand_kernel"
+        (package_dir / "docker").mkdir(parents=True)
+        (package_dir / "__init__.py").write_text('ALPINE_VERSION = "3.23"\n')
+        _write_artifacts(package_dir / "images", "arm64")
+        hook = module.KernelBuildHook(
+            root=str(tmp_path),
+            config={},
+            build_config=MagicMock(),
+            metadata=MagicMock(),
+            directory=str(tmp_path),
+            target_name="wheel",
+            app=MagicMock(),
+        )
+        with (
+            patch("quicksand_image_tools.build_utils.set_platform_wheel_tag", return_value=True),
+            patch("quicksand_image_tools.build_utils.get_image_arch", return_value="arm64"),
+            patch.object(hook, "_build") as build,
+        ):
+            hook.initialize("standard", {})
+        build.assert_not_called()
+
+    def test_builds_when_artifacts_missing(self, tmp_path):
+        module = _load_hook_module()
+        package_dir = tmp_path / "quicksand_kernel"
+        (package_dir / "docker").mkdir(parents=True)
+        (package_dir / "__init__.py").write_text('ALPINE_VERSION = "3.23"\n')
+        hook = module.KernelBuildHook(
+            root=str(tmp_path),
+            config={},
+            build_config=MagicMock(),
+            metadata=MagicMock(),
+            directory=str(tmp_path),
+            target_name="wheel",
+            app=MagicMock(),
+        )
+        with (
+            patch("quicksand_image_tools.build_utils.set_platform_wheel_tag", return_value=True),
+            patch("quicksand_image_tools.build_utils.get_image_arch", return_value="amd64"),
+            patch.object(hook, "_build") as build,
+        ):
+            hook.initialize("standard", {})
+        build.assert_called_once_with(
+            package_dir / "docker", package_dir / "images", "amd64", "3.23"
+        )
+
+    def test_build_kernel_requires_docker(self, tmp_path):
+        module = _load_hook_module()
+        with (
+            patch("shutil.which", return_value=None),
+            pytest.raises(RuntimeError, match="Docker is required"),
+        ):
+            module.build_kernel(tmp_path, tmp_path / "images", "arm64", alpine_version="3.23")
+
+    def test_build_kernel_copies_artifacts_and_cleans_agent(self, tmp_path, monkeypatch):
+        module = _load_hook_module()
+        docker_dir = tmp_path / "docker"
+        docker_dir.mkdir()
+        images_dir = tmp_path / "images"
+        agent_src = tmp_path / "agent-src"
+        (agent_src / "src").mkdir(parents=True)
+        (agent_src / "Cargo.toml").write_text("[package]\n")
+        monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/docker")
+        monkeypatch.setattr("quicksand_image_tools.get_agent_source_dir", lambda: agent_src)
+
+        class FakeProc:
+            def __init__(self, cmd, **kwargs):
+                out_dir = Path(cmd[cmd.index("-o") + 1])
+                assert (docker_dir / "agent" / "Cargo.toml").exists(), "agent not in context"
+                assert "--platform" in cmd and cmd[cmd.index("--platform") + 1] == "linux/arm64"
+                for suffix in (".kernel", ".initrd", ".version"):
+                    (out_dir / f"quicksand-arm64{suffix}").write_text("x")
+                self.stdout = iter(["building\n"])
+
+            def wait(self):
+                return 0
+
+        monkeypatch.setattr("subprocess.Popen", FakeProc)
+        kernel = module.build_kernel(docker_dir, images_dir, "arm64", alpine_version="3.23")
+        assert kernel == images_dir / "quicksand-arm64.kernel"
+        assert (images_dir / "quicksand-arm64.initrd").exists()
+        assert (images_dir / "quicksand-arm64.version").exists()
+        assert not (docker_dir / "agent").exists()

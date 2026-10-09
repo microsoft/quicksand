@@ -95,7 +95,8 @@ packages/
 ├── quicksand-ubuntu/        # Bundled Ubuntu 24.04 image
 ├── quicksand-alpine/        # Bundled Alpine 3.23 image
 ├── quicksand-ubuntu-desktop/# Ubuntu 24.04 + Xfce4 desktop image
-└── quicksand-alpine-desktop/# Alpine 3.23 + Xfce4 desktop image
+├── quicksand-alpine-desktop/# Alpine 3.23 + Xfce4 desktop image
+└── quicksand-kernel/        # Kernel + initramfs for booting unmodified container images
 ```
 
 **quicksand-core** — fundamental implementation. `Sandbox` class, host platform detection (`host/`), QEMU-specific subsystems (`qemu/`), and general utilities (`utils/`). No hard dependency on `quicksand-qemu`. QEMU binaries are located at runtime via `quicksand_qemu.get_bin_dir()` with a fallback to system QEMU.
@@ -109,6 +110,8 @@ packages/
 **quicksand** — user-facing package that re-exports from core and conditionally from image packages. The `quicksand install` CLI downloads and installs extras from GitHub releases: `quicksand install ubuntu`, `quicksand install alpine-desktop`, etc.
 
 **quicksand-ubuntu / quicksand-alpine** — optional packages bundling pre-built headless VM images. Each provides `<Distro>Sandbox` (a `Sandbox` subclass that accepts `**kwargs`).
+
+**quicksand-kernel** — Alpine's `linux-virt` kernel plus an initramfs holding `quicksand-init`, the guest agent, and the virtio, ext4, 9p, and cifs modules. Boots a root disk that contains no kernel, init system, or agent, so any container image can be a guest. Not yet consumed by quicksand-core.
 
 **quicksand-ubuntu-desktop / quicksand-alpine-desktop** — optional packages bundling desktop VM images with Xfce4 + LightDM auto-login. Extend the headless images with a full graphical desktop, enabling GUI input (keyboard, mouse) and screenshot capture. Ubuntu Desktop uses systemd. Alpine Desktop uses OpenRC.
 

@@ -20,6 +20,7 @@ Quicksand is a monorepo with 15 packages organized into four groups.
 | [quicksand-ubuntu-desktop](quicksand-ubuntu-desktop.md) | Ubuntu 24.04 + Xfce4 + Firefox |
 | [quicksand-alpine-desktop](quicksand-alpine-desktop.md) | Alpine 3.23 + Xfce4 + Chromium |
 | [quicksand-agent](quicksand-agent.md) | Ubuntu + Python 3.12, uv, build tools |
+| [quicksand-kernel](quicksand-kernel.md) | Linux kernel + initramfs (init, agent, modules) for booting unmodified container images |
 | [quicksand-cua](quicksand-cua.md) | Agent Sandbox + Playwright, Chromium |
 
 ## Dev tools
