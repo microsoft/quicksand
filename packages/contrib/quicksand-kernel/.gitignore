@@ -1,4 +1,4 @@
-images/*.kernel
-images/*.initrd
-images/*.version
-docker/agent/
+quicksand_kernel/images/*.kernel
+quicksand_kernel/images/*.initrd
+quicksand_kernel/images/*.version
+quicksand_kernel/docker/agent/
