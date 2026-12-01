@@ -120,7 +120,7 @@ sb = Sandbox(
 )
 ```
 
-9p mounts are configured at launch time and can't be hot-added. They use a virtual device instead of the network stack.
+9p mounts are configured at launch time and can't be hot-added. They use a virtual device instead of the network stack. 9p is supported on macOS and Linux only; on Windows, use CIFS (the default).
 
 ## Which mount type to use
 
@@ -129,4 +129,5 @@ sb = Sandbox(
 | Hot-mountable | Yes | No (boot-time only) |
 | Works with `NONE` | No | Yes |
 | Works with `MOUNTS_ONLY` / `FULL` | Yes | Yes |
+| Platforms | macOS, Linux, Windows | macOS, Linux |
 | Protocol | Network (SMB3) | Virtual device |

@@ -344,6 +344,13 @@ class PlatformConfig:
         if not plan9_mounts:
             return []
 
+        if self.os.os_type is OS.WINDOWS:
+            raise ValueError(
+                "virtio-9p mounts (type='9p') are not supported on Windows because "
+                "QEMU for Windows does not include 9pfs support. "
+                "Use type='cifs' (the default) instead."
+            )
+
         # MMIO machines (virt/ARM64) use virtio-*-device; PCI machines (q35) use virtio-*-pci
         use_mmio = self.arch.machine_type == MachineType.VIRT
         device_type = "virtio-9p-device" if use_mmio else "virtio-9p-pci"

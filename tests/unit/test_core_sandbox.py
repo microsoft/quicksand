@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from quicksand_core import Forward, Guest, Host, Sandbox, SandboxConfig
+from quicksand_core import Forward, Guest, Host, Mount, Sandbox, SandboxConfig
 from quicksand_core._types import NetworkMode
 from quicksand_core.host import Accelerator, LinuxConfig, WindowsConfig
 from quicksand_core.host.quicksand_guest_agent_client import _retry_on_transient_error
@@ -533,6 +533,18 @@ class TestPlatformFixes:
         assert "restrict=on" in args[1]
         assert "guestfwd=tcp:10.0.2.100:445-tcp:127.0.0.1:54321" in args[1]
         assert "-cmd:" not in args[1]
+
+    def test_windows_rejects_9p_mounts(self, tmp_path):
+        """9p mounts fail fast on Windows with guidance to use CIFS (#32)."""
+        config = SandboxConfig(
+            image="alpine",
+            network_mode=NetworkMode.NONE,
+            mounts=[Mount(host=str(tmp_path), guest="/mnt/data", type="9p")],
+        )
+        platform_config = PlatformConfig(arch=X86_64Config(), os=WindowsConfig())
+
+        with pytest.raises(ValueError, match="not supported on Windows"):
+            platform_config._build_9p_args(config)
 
     def test_process_manager_caches_stderr_across_calls(self):
         """Repeated check_exited/get_stderr calls retain QEMU stderr (#72)."""
