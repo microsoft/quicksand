@@ -9,6 +9,7 @@ Reference: [MS-SMB2] Sections 2.2.13-2.2.20.
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import struct
 import time
@@ -81,12 +82,46 @@ FILE_ATTRIBUTE_NORMAL = 0x00000080
 FILE_READ_DATA = 0x00000001
 FILE_WRITE_DATA = 0x00000002
 FILE_APPEND_DATA = 0x00000004
+FILE_WRITE_EA = 0x00000010
+FILE_DELETE_CHILD = 0x00000040
 FILE_READ_ATTRIBUTES = 0x00000080
+FILE_WRITE_ATTRIBUTES = 0x00000100
+DELETE = 0x00010000
+WRITE_DAC = 0x00040000
+WRITE_OWNER = 0x00080000
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
 GENERIC_ALL = 0x10000000
-DELETE = 0x00010000
 MAXIMUM_ALLOWED = 0x02000000
+
+_FD_WRITE_ACCESS_MASK = FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL
+_WRITE_ACCESS_MASK = (
+    _FD_WRITE_ACCESS_MASK
+    | FILE_WRITE_EA
+    | FILE_DELETE_CHILD
+    | FILE_WRITE_ATTRIBUTES
+    | DELETE
+    | WRITE_DAC
+    | WRITE_OWNER
+)
+_VALID_DISPOSITIONS = frozenset(
+    {
+        FILE_SUPERSEDE,
+        FILE_OPEN,
+        FILE_CREATE,
+        FILE_OPEN_IF,
+        FILE_OVERWRITE,
+        FILE_OVERWRITE_IF,
+    }
+)
+_MUTATING_DISPOSITIONS = frozenset(
+    {
+        FILE_SUPERSEDE,
+        FILE_CREATE,
+        FILE_OVERWRITE,
+        FILE_OVERWRITE_IF,
+    }
+)
 
 # CreateAction values (returned in response)
 FILE_OPENED = 0x00000001
@@ -130,12 +165,19 @@ class HandleManager:
     def remove(self, file_id: bytes) -> HandleInfo | None:
         return self.handles.pop(file_id, None)
 
-    def close_all(self) -> None:
-        for info in self.handles.values():
+    def close_all(self, tree_id: int | None = None) -> None:
+        """Release handles, optionally for one tree, without delete-on-close effects."""
+        for file_id, info in list(self.handles.items()):
+            if tree_id is not None and info.tree_id != tree_id:
+                continue
+            del self.handles[file_id]
             if info.fd >= 0:
-                with contextlib.suppress(OSError):
+                try:
                     os.close(info.fd)
-        self.handles.clear()
+                except OSError as exc:
+                    logging.getLogger("quicksand.smb").warning("Cannot close SMB handle: %s", exc)
+                finally:
+                    info.fd = -1
 
 
 def _resolve_path(share_root: Path, filename: str) -> Path | None:
@@ -235,19 +277,25 @@ def handle_create(
     if target is None:
         return build_error_response(req.header, STATUS_ACCESS_DENIED)
 
-    # Check readonly
-    wants_write = desired_access & (
-        FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL | DELETE
-    )
-    if share_readonly and wants_write and create_disposition not in (FILE_OPEN,):
-        return build_error_response(req.header, STATUS_ACCESS_DENIED)
+    if create_disposition not in _VALID_DISPOSITIONS:
+        return build_error_response(req.header, STATUS_INVALID_PARAMETER)
 
     is_dir_request = bool(create_options & FILE_DIRECTORY_FILE)
     is_nondir_request = bool(create_options & FILE_NON_DIRECTORY_FILE)
     delete_on_close = bool(create_options & FILE_DELETE_ON_CLOSE)
 
+    # Check readonly before any filesystem side effects
+    wants_write = desired_access & _WRITE_ACCESS_MASK
+    if share_readonly and (
+        wants_write or delete_on_close or create_disposition in _MUTATING_DISPOSITIONS
+    ):
+        return build_error_response(req.header, STATUS_ACCESS_DENIED)
+
     target_exists = target.exists()
     target_is_dir = target.is_dir() if target_exists else False
+
+    if share_readonly and create_disposition == FILE_OPEN_IF and not target_exists:
+        return build_error_response(req.header, STATUS_ACCESS_DENIED)
 
     # Validate directory constraints
     if target_exists:
@@ -308,7 +356,7 @@ def handle_create(
     is_dir = target.is_dir()
     if not is_dir:
         flags = os.O_RDONLY
-        if not share_readonly and wants_write:
+        if not share_readonly and (desired_access & _FD_WRITE_ACCESS_MASK):
             flags = os.O_RDWR
         try:
             fd = os.open(str(target), flags | _O_BINARY)
@@ -406,7 +454,7 @@ def handle_close(req: SMBRequest, handles: HandleManager) -> bytes:
             os.close(info.fd)
 
     # Delete on close
-    if info.delete_on_close:
+    if info.delete_on_close and not info.readonly:
         try:
             if info.is_dir:
                 info.path.rmdir()

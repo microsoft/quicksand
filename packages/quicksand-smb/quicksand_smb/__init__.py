@@ -20,14 +20,15 @@ Public API:
 
 from __future__ import annotations
 
-import json
 import logging
 import socket
 import struct
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from contextlib import ExitStack
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from ._config import ShareConfig, SMBConfig, config_lock
 from ._files import (
     HandleManager,
     handle_close,
@@ -51,7 +52,14 @@ from ._protocol import (
     write_frame_to_sock,
 )
 from ._query import handle_query_directory, handle_query_info, handle_set_info
-from ._status import STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS
+from ._status import (
+    STATUS_ACCESS_DENIED,
+    STATUS_INVALID_HANDLE,
+    STATUS_INVALID_PARAMETER,
+    STATUS_NETWORK_NAME_DELETED,
+    STATUS_NOT_IMPLEMENTED,
+    STATUS_SUCCESS,
+)
 from ._tree import handle_tree_connect, handle_tree_disconnect
 
 try:
@@ -64,42 +72,15 @@ except Exception:
 logger = logging.getLogger("quicksand.smb")
 
 
-@dataclass
-class ShareConfig:
-    """Configuration for a single SMB share."""
-
-    host_path: str
-    readonly: bool = False
-
-
-@dataclass
-class SMBConfig:
-    """Configuration for the SMB3 server."""
-
-    shares: dict[str, ShareConfig] = field(default_factory=dict)
-
-    @classmethod
-    def from_json_file(cls, path: str) -> SMBConfig:
-        with open(path) as f:
-            data = json.load(f)
-        shares = {}
-        for name, info in data.get("shares", {}).items():
-            if isinstance(info, dict):
-                shares[name] = ShareConfig(
-                    host_path=info["host_path"],
-                    readonly=info.get("readonly", False),
-                )
-            else:
-                shares[name] = ShareConfig(host_path=str(info))
-        return cls(shares=shares)
-
-    def to_dict(self) -> dict:
-        return {
-            "shares": {
-                name: {"host_path": sc.host_path, "readonly": sc.readonly}
-                for name, sc in self.shares.items()
-            }
-        }
+_FILE_ID_OFFSETS: dict[int, int] = {
+    Command.CLOSE: 8,
+    Command.READ: 16,
+    Command.WRITE: 16,
+    Command.FLUSH: 8,
+    Command.QUERY_INFO: 24,
+    Command.SET_INFO: 16,
+    Command.QUERY_DIRECTORY: 8,
+}
 
 
 @dataclass
@@ -112,23 +93,64 @@ class SMBSession:
     session_id: int = 0
     next_tree_id: int = 1
     tree_map: dict[int, str] = field(default_factory=dict)  # tree_id → share_name
+    tree_grants: dict[int, ShareConfig] = field(default_factory=dict)
     handles: HandleManager = field(default_factory=HandleManager)
 
     def reload_config(self) -> None:
-        """Reload shares from config file (picks up dynamic mounts)."""
+        """Refresh authority and discard trees and handles whose grants changed."""
         if self.config_path:
             self.config = SMBConfig.from_json_file(self.config_path)
+        for tree_id, name in list(self.tree_map.items()):
+            if name == "IPC$":
+                continue
+            share = self.config.shares.get(name)
+            if share is None or self.tree_grants.get(tree_id) != share:
+                self.close_tree(tree_id)
+
+    def close_tree(self, tree_id: int) -> None:
+        """Discard a tree without executing pending file deletions."""
+        self.handles.close_all(tree_id)
+        self.tree_map.pop(tree_id, None)
+        self.tree_grants.pop(tree_id, None)
+
+    def close(self) -> None:
+        self.handles.close_all()
+        self.tree_map.clear()
+        self.tree_grants.clear()
 
     @property
     def shares_dict(self) -> dict[str, dict]:
         """Return shares as plain dicts for internal use."""
-        return {
-            name: {"host_path": sc.host_path, "readonly": sc.readonly}
-            for name, sc in self.config.shares.items()
-        }
+        return self.config.to_dict()["shares"]
 
 
 def _dispatch(session: SMBSession, req: SMBRequest) -> bytes:
+    """Authorize and execute one operation atomically with respect to revocation."""
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(config_lock(session.config_path))
+            session.reload_config()
+        except (OSError, ValueError, KeyError) as exc:
+            logger.error("Cannot refresh SMB share authorization: %s", exc)
+            session.close()
+            return build_error_response(req.header, STATUS_ACCESS_DENIED)
+
+        cmd = req.header.command
+        if cmd == Command.CREATE or cmd in _FILE_ID_OFFSETS:
+            if req.header.tree_id not in session.tree_grants:
+                return build_error_response(req.header, STATUS_NETWORK_NAME_DELETED)
+            if cmd in _FILE_ID_OFFSETS:
+                offset = _FILE_ID_OFFSETS[cmd]
+                if len(req.payload) < offset + 16:
+                    return build_error_response(req.header, STATUS_INVALID_PARAMETER)
+                info = session.handles.get(req.payload[offset : offset + 16])
+                if info is None or info.tree_id != req.header.tree_id:
+                    return build_error_response(req.header, STATUS_INVALID_HANDLE)
+
+        return _dispatch_authorized(session, req)
+
+
+def _dispatch_authorized(session: SMBSession, req: SMBRequest) -> bytes:
     """Dispatch a single SMB request to the appropriate handler."""
     cmd = req.header.command
     try:
@@ -154,30 +176,29 @@ def _dispatch(session: SMBSession, req: SMBRequest) -> bytes:
         return handle_session_setup(req, session.session_id)
 
     elif cmd == Command.LOGOFF:
+        session.close()
         body = struct.pack("<HH", 4, 0)
         from ._protocol import build_response_header
 
         return build_response_header(req.header, STATUS_SUCCESS, len(body)) + body
 
     elif cmd == Command.TREE_CONNECT:
-        # Reload config to pick up dynamically added shares
-        session.reload_config()
         response, tree_id = handle_tree_connect(
             req, session.shares_dict, session.tree_map, session.next_tree_id
         )
         if tree_id is not None:
             session.next_tree_id = tree_id + 1
+            name = session.tree_map[tree_id]
+            if name != "IPC$":
+                session.tree_grants[tree_id] = replace(session.config.shares[name])
         return response
 
     elif cmd == Command.TREE_DISCONNECT:
+        session.close_tree(req.header.tree_id)
         return handle_tree_disconnect(req, session.tree_map)
 
     elif cmd == Command.CREATE:
-        share_name = session.tree_map.get(req.header.tree_id)
-        if share_name is None or share_name not in session.shares_dict:
-            from ._status import STATUS_NETWORK_NAME_DELETED
-
-            return build_error_response(req.header, STATUS_NETWORK_NAME_DELETED)
+        share_name = session.tree_map[req.header.tree_id]
         share = session.shares_dict[share_name]
         return handle_create(
             req,
@@ -271,7 +292,7 @@ def _serve_loop(
                     # Compound related operations: inherit FileId/TreeId from
                     # the previous response in the chain
                     if req.header.flags & 0x04:  # SMB2_FLAGS_RELATED_OPERATIONS
-                        if req.header.tree_id == 0:
+                        if req.header.tree_id in (0, 0xFFFFFFFF):
                             req.header.tree_id = last_tree_id
                         # Replace sentinel FileId (0xFFFF...) in payload
                         sentinel = b"\xff" * 16
@@ -322,7 +343,7 @@ def _serve_loop(
                 write_frame_fn(b"".join(parts))
     finally:
         # Cleanup
-        session.handles.close_all()
+        session.close()
 
 
 def serve_stdio(config: SMBConfig, config_path: str | None = None) -> None:

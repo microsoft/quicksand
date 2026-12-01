@@ -25,6 +25,8 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from quicksand_smb import ShareConfig, SMBConfig, config_lock
+
 if TYPE_CHECKING:
     pass
 
@@ -106,16 +108,17 @@ class _ConfigBackedSMBServer(SMBServer):
     """Shared base for the pure-Python SMB servers.
 
     Holds the share state and the JSON config file that ``quicksand_smb`` reads
-    (re-read on every TREE_CONNECT, so shares can be added/removed on a running
-    server). Subclasses add the transport: ``QuicksandSMBServer`` is spawned per
+    (re-read under a shared lock before every SMB operation). Subclasses add
+    the transport: ``QuicksandSMBServer`` is spawned per
     connection by QEMU guestfwd; ``QuicksandSMBTCPServer`` runs a persistent
     loopback TCP listener.
     """
 
     def __init__(self) -> None:
-        self._shares: dict[str, dict] = {}
+        self._shares: dict[str, ShareConfig] = {}
         self._config_path: Path | None = None
         self._temp_dir: Path | None = None
+        self._lock = threading.RLock()
 
     @property
     def credentials(self) -> tuple[str, str]:
@@ -126,56 +129,60 @@ class _ConfigBackedSMBServer(SMBServer):
         return False
 
     def start(self) -> None:
-        self._temp_dir = Path(tempfile.mkdtemp(prefix="quicksand-smb-"))
-        self._config_path = self._temp_dir / "smb_config.json"
-        self._write_config()
+        with self._lock:
+            self._temp_dir = Path(tempfile.mkdtemp(prefix="quicksand-smb-"))
+            self._config_path = self._temp_dir / "smb_config.json"
+            self._write_config(self._shares)
 
     def stop(self) -> None:
-        if self._temp_dir is not None and self._temp_dir.exists():
-            import shutil
+        with self._lock:
+            self._write_config({})
+            self._shares.clear()
+            if self._temp_dir is not None and self._temp_dir.exists():
+                import shutil
 
-            shutil.rmtree(self._temp_dir, ignore_errors=True)
-            self._temp_dir = None
-        self._config_path = None
-        self._shares.clear()
+                shutil.rmtree(self._temp_dir, ignore_errors=True)
+                self._temp_dir = None
+            self._config_path = None
 
     def add_share(self, host_path: str, readonly: bool = False) -> str:
         share_name = f"QUICKSAND_{secrets.token_hex(8)}"
         Path(host_path).mkdir(parents=True, exist_ok=True)
-        self._shares[share_name] = {"host_path": host_path, "readonly": readonly}
-        self._write_config()
+        with self._lock:
+            shares = {
+                **self._shares,
+                share_name: ShareConfig(host_path=host_path, readonly=readonly),
+            }
+            self._write_config(shares)
+            self._shares = shares
         logger.info("Added share %s -> %s (readonly=%s)", share_name, host_path, readonly)
         return share_name
 
     def remove_share(self, share_name: str) -> None:
-        self._shares.pop(share_name, None)
-        self._write_config()
+        with self._lock:
+            shares = {name: share for name, share in self._shares.items() if name != share_name}
+            self._write_config(shares)
+            self._shares = shares
         logger.info("Removed share %s", share_name)
 
     def list_shares(self) -> list[dict]:
-        return [
-            {"share_name": name, "host_path": info["host_path"], "readonly": info["readonly"]}
-            for name, info in self._shares.items()
-        ]
+        with self._lock:
+            return [
+                {"share_name": name, "host_path": info.host_path, "readonly": info.readonly}
+                for name, info in self._shares.items()
+            ]
 
-    def _write_config(self) -> None:
-        """Atomically write the shares config JSON file."""
+    def _write_config(self, shares: dict[str, ShareConfig]) -> None:
+        """Publish config only after previously authorized SMB operations finish."""
         if self._config_path is None:
             return
 
         import json
 
-        data = {
-            "shares": {
-                name: {"host_path": info["host_path"], "readonly": info["readonly"]}
-                for name, info in self._shares.items()
-            }
-        }
-
-        # Atomic write: write to temp file then rename
-        tmp_path = self._config_path.with_suffix(".tmp")
-        tmp_path.write_text(json.dumps(data))
-        os.replace(str(tmp_path), str(self._config_path))
+        with config_lock(self._config_path):
+            tmp_path = self._config_path.with_suffix(".tmp")
+            tmp_path.write_text(json.dumps(SMBConfig(shares=shares).to_dict()))
+            os.replace(str(tmp_path), str(self._config_path))
 
 
 class WindowsSMBServer(SMBServer):

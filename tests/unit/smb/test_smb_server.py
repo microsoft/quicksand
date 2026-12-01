@@ -89,6 +89,13 @@ def _get_status(response: bytes) -> int:
     return struct.unpack_from("<I", response, 8)[0]
 
 
+def _tree_connect(session: SMBSession, share_name: str) -> bytes:
+    path = f"\\\\10.0.2.100\\{share_name}".encode("utf-16-le")
+    body = struct.pack("<HHHH", 9, 0, 64 + 8, len(path)) + path
+    header = _smb_header(Command.TREE_CONNECT, session_id=1)
+    return _dispatch(session, parse_request(header + body))
+
+
 class TestNegotiate:
     """Test NEGOTIATE + SESSION_SETUP flow."""
 
@@ -196,8 +203,7 @@ class TestFileOperations:
         )
         session = SMBSession(config=config)
         session.session_id = 1
-        session.tree_map[1] = "SHARE"
-        session.next_tree_id = 2
+        assert _get_status(_tree_connect(session, "SHARE")) == STATUS_SUCCESS
         return session
 
     def _create_file(
@@ -442,7 +448,7 @@ class TestPathTraversal:
         )
         session = SMBSession(config=config)
         session.session_id = 1
-        session.tree_map[1] = "SHARE"
+        assert _get_status(_tree_connect(session, "SHARE")) == STATUS_SUCCESS
         return session
 
     def _try_create(self, session: SMBSession, filename: str) -> int:
@@ -678,7 +684,7 @@ class TestDirectoryOperations:
         )
         session = SMBSession(config=config)
         session.session_id = 1
-        session.tree_map[1] = "SHARE"
+        assert _get_status(_tree_connect(session, "SHARE")) == STATUS_SUCCESS
         return session
 
     def _open_dir(self, session: SMBSession, path: str = "") -> bytes:
@@ -1006,8 +1012,7 @@ class TestDynamicConfig:
         config = SMBConfig(shares={"SHARE1": ShareConfig(host_path=str(share1))})
         session = SMBSession(config=config)
         session.session_id = 1
-        session.tree_map[1] = "SHARE1"
-        session.next_tree_id = 2
+        assert _get_status(_tree_connect(session, "SHARE1")) == STATUS_SUCCESS
 
         # Access first share
         name_bytes = "file1.txt".encode("utf-16-le")
@@ -1042,7 +1047,7 @@ class TestDynamicConfig:
 
         # Dynamically add second share
         session.config.shares["SHARE2"] = ShareConfig(host_path=str(share2))
-        session.tree_map[2] = "SHARE2"
+        assert _get_status(_tree_connect(session, "SHARE2")) == STATUS_SUCCESS
 
         # Access second share
         name_bytes = "file2.txt".encode("utf-16-le")
@@ -1175,3 +1180,213 @@ class TestBuildDirEntryStat:
         out = _build_dir_entry(entry, FILE_BOTH_DIRECTORY_INFORMATION)
         assert out is not None
         assert "doc.txt".encode("utf-16-le") in out
+
+
+class TestReadonlyEnforcement:
+    """Security regression tests for read-only share enforcement in CREATE/CLOSE."""
+
+    def _setup_session(self, share_dir: Path, *, readonly: bool = True) -> SMBSession:
+        config = SMBConfig(
+            shares={"SHARE": ShareConfig(host_path=str(share_dir), readonly=readonly)}
+        )
+        session = SMBSession(config=config)
+        session.session_id = 1
+        assert _get_status(_tree_connect(session, "SHARE")) == STATUS_SUCCESS
+        return session
+
+    def _create(
+        self,
+        session: SMBSession,
+        filename: str,
+        *,
+        disposition: int,
+        options: int = 0,
+        access: int,
+    ) -> tuple[int, bytes]:
+        name_bytes = filename.encode("utf-16-le")
+        body = (
+            struct.pack(
+                "<HBBIqQIIIIIHHII",
+                57,
+                0,
+                0,
+                0,
+                0,
+                0,
+                access,
+                0x80,
+                0x07,
+                disposition,
+                options,
+                64 + 56,
+                len(name_bytes),
+                0,
+                0,
+            )
+            + name_bytes
+        )
+        resp = _dispatch(
+            session, parse_request(_smb_header(Command.CREATE, tree_id=1, session_id=1) + body)
+        )
+        status = _get_status(resp)
+        return status, (resp[64 + 64 : 64 + 80] if status == STATUS_SUCCESS else b"")
+
+    def _close(self, session: SMBSession, file_id: bytes) -> int:
+        body = struct.pack("<HH4x", 24, 0) + file_id
+        resp = _dispatch(
+            session, parse_request(_smb_header(Command.CLOSE, tree_id=1, session_id=1) + body)
+        )
+        return _get_status(resp)
+
+    def _write(self, session: SMBSession, file_id: bytes, data: bytes) -> int:
+        body = (
+            struct.pack("<HHIQ16sIIHHI", 49, 64 + 48, len(data), 0, file_id, 0, 0, 0, 0, 0) + data
+        )
+        resp = _dispatch(
+            session, parse_request(_smb_header(Command.WRITE, tree_id=1, session_id=1) + body)
+        )
+        return _get_status(resp)
+
+    @pytest.mark.parametrize("access", [0x00010000, 0x00000080])  # DELETE, FILE_READ_ATTRIBUTES
+    @pytest.mark.parametrize("is_dir", [False, True])
+    def test_delete_on_close_denied_on_readonly_share(self, tmp_path, access, is_dir):
+        from quicksand_smb._files import FILE_DELETE_ON_CLOSE, FILE_DIRECTORY_FILE, FILE_OPEN
+
+        target = tmp_path / ("keep_dir" if is_dir else "keep.txt")
+        if is_dir:
+            target.mkdir()
+        else:
+            target.write_text("important host data")
+
+        session = self._setup_session(tmp_path, readonly=True)
+        options = FILE_DELETE_ON_CLOSE | (FILE_DIRECTORY_FILE if is_dir else 0)
+        status, fid = self._create(
+            session, target.name, disposition=FILE_OPEN, options=options, access=access
+        )
+        assert status == STATUS_ACCESS_DENIED
+        assert fid == b""
+        assert target.exists()
+
+    def test_close_refuses_delete_on_readonly_handle_defense_in_depth(self, tmp_path):
+        from quicksand_smb._files import FILE_OPEN, FILE_READ_ATTRIBUTES
+
+        target = tmp_path / "keep.txt"
+        target.write_text("protected")
+        session = self._setup_session(tmp_path, readonly=True)
+        status, fid = self._create(
+            session, target.name, disposition=FILE_OPEN, access=FILE_READ_ATTRIBUTES
+        )
+        assert status == STATUS_SUCCESS
+        info = session.handles.get(fid)
+        assert info is not None
+        info.delete_on_close = True
+
+        assert self._close(session, fid) == STATUS_SUCCESS
+        assert target.read_text() == "protected"
+
+    @pytest.mark.parametrize(
+        "disposition", [0x02, 0x03, 0x05, 0x00]
+    )  # CREATE, OPEN_IF, OVERWRITE_IF, SUPERSEDE
+    @pytest.mark.parametrize("is_dir", [False, True])
+    def test_create_new_entry_with_no_write_access_denied_on_readonly_share(
+        self, tmp_path, disposition, is_dir
+    ):
+        from quicksand_smb._files import FILE_DIRECTORY_FILE, FILE_READ_ATTRIBUTES
+
+        session = self._setup_session(tmp_path, readonly=True)
+        options = FILE_DIRECTORY_FILE if is_dir else 0
+        status, fid = self._create(
+            session,
+            "planted",
+            disposition=disposition,
+            options=options,
+            access=FILE_READ_ATTRIBUTES,
+        )
+        assert status == STATUS_ACCESS_DENIED
+        assert fid == b""
+        assert not (tmp_path / "planted").exists()
+
+    @pytest.mark.parametrize(
+        "disposition", [0x04, 0x05, 0x00]
+    )  # OVERWRITE, OVERWRITE_IF, SUPERSEDE
+    def test_truncate_existing_file_with_no_write_access_denied_on_readonly_share(
+        self, tmp_path, disposition
+    ):
+        from quicksand_smb._files import FILE_READ_ATTRIBUTES
+
+        target = tmp_path / "data.txt"
+        target.write_bytes(b"A" * 4096)
+        session = self._setup_session(tmp_path, readonly=True)
+        status, fid = self._create(
+            session, target.name, disposition=disposition, access=FILE_READ_ATTRIBUTES
+        )
+        assert status == STATUS_ACCESS_DENIED
+        assert fid == b""
+        assert target.read_bytes() == b"A" * 4096
+
+    @pytest.mark.parametrize(
+        "access",
+        [
+            0x00000002,  # FILE_WRITE_DATA
+            0x00000004,  # FILE_APPEND_DATA
+            0x00000010,  # FILE_WRITE_EA
+            0x00000040,  # FILE_DELETE_CHILD
+            0x00000100,  # FILE_WRITE_ATTRIBUTES
+            0x00010000,  # DELETE
+            0x00040000,  # WRITE_DAC
+            0x00080000,  # WRITE_OWNER
+            0x40000000,  # GENERIC_WRITE
+            0x10000000,  # GENERIC_ALL
+        ],
+    )
+    def test_file_open_with_write_or_delete_access_denied_on_readonly_share(self, tmp_path, access):
+        from quicksand_smb._files import FILE_OPEN
+
+        target = tmp_path / "existing.txt"
+        target.write_text("hello")
+        session = self._setup_session(tmp_path, readonly=True)
+        status, fid = self._create(session, target.name, disposition=FILE_OPEN, access=access)
+        assert status == STATUS_ACCESS_DENIED
+        assert fid == b""
+
+    @pytest.mark.parametrize("disposition", [0x01, 0x03])  # FILE_OPEN, FILE_OPEN_IF
+    @pytest.mark.parametrize(
+        "access", [0x00120089, 0x02000000]
+    )  # FILE_GENERIC_READ, MAXIMUM_ALLOWED
+    def test_readonly_share_allows_read_open_and_denies_write(self, tmp_path, disposition, access):
+        target = tmp_path / "readable.txt"
+        target.write_text("hello")
+        session = self._setup_session(tmp_path, readonly=True)
+        status, fid = self._create(session, target.name, disposition=disposition, access=access)
+        assert status == STATUS_SUCCESS
+        assert self._write(session, fid, b"evil") == STATUS_ACCESS_DENIED
+        assert self._close(session, fid) == STATUS_SUCCESS
+        assert target.read_text() == "hello"
+
+    def test_delete_on_close_still_works_on_writable_share(self, tmp_path):
+        from quicksand_smb._files import DELETE, FILE_DELETE_ON_CLOSE, FILE_OPEN
+
+        target = tmp_path / "temp.txt"
+        target.write_text("deleteme")
+        session = self._setup_session(tmp_path, readonly=False)
+        status, fid = self._create(
+            session,
+            target.name,
+            disposition=FILE_OPEN,
+            options=FILE_DELETE_ON_CLOSE,
+            access=DELETE,
+        )
+        assert status == STATUS_SUCCESS
+        assert self._close(session, fid) == STATUS_SUCCESS
+        assert not target.exists()
+
+    def test_invalid_create_disposition_rejected(self, tmp_path):
+        from quicksand_smb._files import FILE_READ_ATTRIBUTES
+
+        (tmp_path / "existing.txt").write_text("hello")
+        session = self._setup_session(tmp_path, readonly=True)
+        status, fid = self._create(
+            session, "existing.txt", disposition=0x99, access=FILE_READ_ATTRIBUTES
+        )
+        assert status == STATUS_INVALID_PARAMETER
+        assert fid == b""

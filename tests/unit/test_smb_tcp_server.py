@@ -118,6 +118,15 @@ class TestShareConfig:
         tcp_server.add_share(str(target), readonly=False)
         assert target.is_dir()
 
+    def test_failed_revocation_is_not_reported_as_removed(self, tcp_server, tmp_path):
+        name = tcp_server.add_share(str(tmp_path))
+        with (
+            patch("quicksand_core.host.smb.os.replace", side_effect=OSError("write failed")),
+            pytest.raises(OSError, match="write failed"),
+        ):
+            tcp_server.remove_share(name)
+        assert [share["share_name"] for share in tcp_server.list_shares()] == [name]
+
 
 class TestServeSocket:
     def test_negotiate_round_trip(self, tcp_server, tmp_path):

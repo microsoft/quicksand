@@ -70,7 +70,9 @@ The Reserved(4) field in class 38 between EaSize and FileId is easy to miss — 
 
 ### Dynamic Mount Config Reload
 
-The CIFS client reuses existing TCP connections for new mounts. The server process reads the config file once at startup, so `reload_config()` must re-read the config file on each TREE_CONNECT to pick up dynamically added shares.
+The CIFS client reuses existing TCP connections for new mounts. Before every dispatched operation, `reload_config()` refreshes the config and discards trees and handles whose share grants changed. Hold `config_lock()` across this refresh and the operation; config writers use the same lock when publishing changes so removal waits for in-flight I/O.
+
+Each share grant has a unique `generation`. Preserve it for unchanged shares, and issue a new one when granting access again or changing a share's path or permissions. Revocation cleanup closes descriptors without applying pending deletions. Legacy configs without generations conservatively revoke all their trees on any config-file change.
 
 ## Mandatory Verification Process
 
