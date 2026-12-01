@@ -13,7 +13,9 @@ Usage:
     python -m quicksand_smb --config /path/to/config.json
 
 Public API:
+    ShareConfig   — per-share grant configuration
     SMBConfig     — share configuration
+    config_lock   — shared lock for config updates and SMB operations
     serve_stdio   — serve one connection over stdin/stdout
     serve_socket  — serve one connection over a connected socket
 """

@@ -4,6 +4,15 @@ All notable changes to the quicksand project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [quicksand-smb v0.5.4, quicksand-core v0.14.2, quick-sandbox v0.13.2] - 2026-12-01
+
+Hardened host-guest SMB3 share authorization for dynamic unmounts and read-only mounts.
+
+### Security
+- **quicksand-smb v0.5.4:** Refresh share authorization under a shared lock before every dispatched SMB operation and immediately revoke existing trees and open handles (without executing pending delete-on-close actions) when a share is removed or its permissions change.
+- **quicksand-smb v0.5.4:** Enforce read-only share checks across mutating `CREATE` dispositions (`FILE_SUPERSEDE`, `FILE_CREATE`, `FILE_OVERWRITE`, `FILE_OVERWRITE_IF`, and `FILE_OPEN_IF` on missing targets), `FILE_DELETE_ON_CLOSE`, and write/delete/metadata `DesiredAccess` flags, with a defense-in-depth read-only check in `CLOSE`.
+- **quicksand-core v0.14.2 / quick-sandbox v0.13.2:** Publish share configuration updates with per-grant generations under the shared lock and raise dependency minimums to require `quicksand-smb>=0.5.4` and `quicksand-core>=0.14.2`.
+
 ## [quicksand-core v0.14.1, quick-sandbox v0.13.1, quicksand-image-tools v0.6.2] - 2026-11-02
 
 Security hardening for the eMudhra/emSign intermediate-CA incident.
