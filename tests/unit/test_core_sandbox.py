@@ -9,9 +9,9 @@ import httpx
 import pytest
 from quicksand_core import Forward, Guest, Host, Sandbox, SandboxConfig
 from quicksand_core._types import NetworkMode
-from quicksand_core.host import Accelerator, LinuxConfig
+from quicksand_core.host import Accelerator, LinuxConfig, WindowsConfig
 from quicksand_core.host.quicksand_guest_agent_client import _retry_on_transient_error
-from quicksand_core.qemu.arch import X86_64Config
+from quicksand_core.qemu.arch import ARM64Config, X86_64Config
 from quicksand_core.qemu.platform import PlatformConfig, RuntimeInfo
 from quicksand_core.qemu.process import VMProcessManager
 
@@ -494,6 +494,35 @@ class TestRetryLogic:
 
 class TestPlatformFixes:
     """Focused tests for platform command generation and process diagnostics."""
+
+    def test_vnc_passes_explicit_keymap_when_bundled(self, tmp_path):
+        """Passing -k <abs>/keymaps/en-us prevents CWD 'en-us' dir shadowing (#71)."""
+        data_dir = tmp_path / "share" / "qemu"
+        keymap = data_dir / "keymaps" / "en-us"
+        keymap.parent.mkdir(parents=True)
+        keymap.write_text("# test keymap\n")
+
+        runtime = RuntimeInfo(
+            qemu_binary=tmp_path / "qemu-system-aarch64.exe",
+            qemu_img=tmp_path / "qemu-img.exe",
+            runtime_dir=tmp_path,
+            data_dir=data_dir,
+        )
+        platform_config = PlatformConfig(arch=ARM64Config(), os=WindowsConfig())
+        cmd = platform_config.build_qemu_command(
+            runtime_info=runtime,
+            overlay_path=tmp_path / "overlay.qcow2",
+            kernel_path=None,
+            initrd_path=None,
+            config=SandboxConfig(image="alpine", enable_display=True),
+            agent_port=12345,
+            agent_token="tok",
+            accelerator=Accelerator.TCG,
+            vnc_port=5901,
+        )
+
+        k_idx = cmd.index("-k")
+        assert cmd[k_idx + 1] == str(keymap)
 
     def test_process_manager_caches_stderr_across_calls(self):
         """Repeated check_exited/get_stderr calls retain QEMU stderr (#72)."""

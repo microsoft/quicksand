@@ -200,6 +200,17 @@ class PlatformConfig:
                     gpu_device,
                     "-display",
                     f"vnc=127.0.0.1:{vnc_display}",
+                ]
+            )
+            # QEMU's qemu_find_file() checks the working directory before -L;
+            # on Windows (e.g. C:\Windows\System32) an 'en-us' directory in CWD
+            # shadows the bundled keymap and fails with EACCES.
+            if data_dir is not None:
+                keymap_path = data_dir / "keymaps" / "en-us"
+                if keymap_path.is_file():
+                    cmd.extend(["-k", str(keymap_path)])
+            cmd.extend(
+                [
                     # USB tablet provides absolute mouse coordinates for input-send-event.
                     # Without it, QEMU has no absolute input handler and rejects abs events.
                     "-device",
