@@ -368,3 +368,65 @@ def test_base_image_hook_checks_existing_image_inputs(tmp_path, distro, hook_nam
         hook.initialize("standard", {})
 
     build.assert_called_once_with(package_dir / "docker" / "Dockerfile", image_path)
+
+
+def test_qemu_hook_bundles_x86_vgabios_and_linux_display_modules(tmp_path):
+    """x86_64 builds bundle vgabios-virtio.bin and Linux virtio display modules (#72)."""
+    hook_path = Path(__file__).parents[2] / "packages" / "quicksand-qemu" / "hatch_build.py"
+    spec = importlib.util.spec_from_file_location("qemu_build_hook", hook_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    hook = module.RuntimeBuildHook(
+        root=str(tmp_path),
+        config={},
+        build_config=MagicMock(),
+        metadata=MagicMock(),
+        directory=str(tmp_path),
+        target_name="wheel",
+        app=MagicMock(),
+    )
+
+    fake_prefix = tmp_path / "usr"
+    fake_qemu = fake_prefix / "bin" / "qemu-system-x86_64"
+    fake_qemu.parent.mkdir(parents=True)
+    fake_qemu.touch()
+
+    share_dir = fake_prefix / "share" / "qemu"
+    (share_dir / "keymaps").mkdir(parents=True)
+    (share_dir / "keymaps" / "en-us").write_text("# keymap\n")
+    for rom in ("bios-256k.bin", "linuxboot_dma.bin", "vgabios-virtio.bin"):
+        (share_dir / rom).write_bytes(b"rom")
+
+    src_modules = fake_prefix / "lib" / "x86_64-linux-gnu" / "qemu"
+    src_modules.mkdir(parents=True)
+    for mod in (
+        "accel-tcg-x86_64.so",
+        "hw-display-virtio-gpu.so",
+        "hw-display-virtio-gpu-pci.so",
+        "hw-display-virtio-vga.so",
+        "hw-display-virtio-gpu-gl.so",
+    ):
+        (src_modules / mod).write_bytes(b"\x7fELF")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    bundler = MagicMock()
+
+    with (
+        patch.object(module, "_detect_native_machine", return_value="x86_64"),
+        patch.object(module.platform, "system", return_value="Linux"),
+    ):
+        hook._bundle_qemu_data_files(bin_dir, str(fake_qemu))
+        hook._bundle_qemu_modules(bin_dir, str(fake_qemu), bundler)
+
+    assert (bin_dir / "share" / "qemu" / "vgabios-virtio.bin").is_file()
+    bundled_modules = sorted(p.name for p in (bin_dir / "lib" / "qemu").glob("*.so"))
+    assert bundled_modules == [
+        "accel-tcg-x86_64.so",
+        "hw-display-virtio-gpu-pci.so",
+        "hw-display-virtio-gpu.so",
+        "hw-display-virtio-vga.so",
+    ]
+    assert bundler.bundle_linux_module.call_count == 4

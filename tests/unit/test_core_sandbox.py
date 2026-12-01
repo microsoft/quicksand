@@ -13,6 +13,7 @@ from quicksand_core.host import Accelerator, LinuxConfig
 from quicksand_core.host.quicksand_guest_agent_client import _retry_on_transient_error
 from quicksand_core.qemu.arch import X86_64Config
 from quicksand_core.qemu.platform import PlatformConfig, RuntimeInfo
+from quicksand_core.qemu.process import VMProcessManager
 
 
 class TestSandboxInit:
@@ -489,3 +490,58 @@ class TestRetryLogic:
         result = await _retry_on_transient_error(flaky_func, max_retries=3, base_delay=0.01)
         assert result == "success"
         assert call_count == 2
+
+
+class TestPlatformFixes:
+    """Focused tests for platform command generation and process diagnostics."""
+
+    def test_process_manager_caches_stderr_across_calls(self):
+        """Repeated check_exited/get_stderr calls retain QEMU stderr (#72)."""
+        import io
+
+        pm = VMProcessManager()
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = 1
+        fake_proc.returncode = 1
+        fake_proc.stderr = io.BytesIO(b"qemu: 'virtio-vga' is not a valid device\n")
+        pm._process = fake_proc
+
+        exited1, msg1 = pm.check_exited()
+        exited2, msg2 = pm.check_exited()
+        assert exited1 is True
+        assert exited2 is True
+        assert "virtio-vga" in msg1
+        assert "virtio-vga" in msg2
+        assert "virtio-vga" in pm.get_stderr()
+
+    @pytest.mark.asyncio
+    async def test_wait_for_guest_agent_does_not_fallback_after_qemu_exit(self, tmp_path):
+        """If QEMU exits during virtio-serial wait, raise instead of HTTP fallback (#72)."""
+        from quicksand_core._types import ResolvedAccelerator
+
+        sb = Sandbox(image="alpine")
+        sb._agent_port = 12345
+        sb._agent_token = "tok"
+        sb._accel = ResolvedAccelerator(accel=Accelerator.TCG)
+        sb._agent_socket_path = tmp_path / "agent.sock"
+
+        # Process appears running at entry, then exits while virtio-serial connects.
+        running_states = iter([True, False])
+        pm = MagicMock()
+        type(pm).is_running = property(lambda _self: next(running_states))
+        sb._process_manager = pm
+
+        with (
+            patch(
+                "quicksand_core.host.virtio_serial_agent_client.VirtioSerialAgentClient.connect",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("VM process exited unexpectedly: virtio-vga"),
+            ),
+            patch(
+                "quicksand_core.sandbox._lifecycle.QuicksandGuestAgentClient",
+            ) as mock_http_cls,
+            pytest.raises(RuntimeError, match="virtio-vga"),
+        ):
+            await sb._wait_for_guest_agent()
+
+        mock_http_cls.assert_not_called()

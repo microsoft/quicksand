@@ -591,6 +591,31 @@ class BinaryBundler:
             check=True,
         )
 
+    def bundle_linux_module(self, module: Path, bin_dir: Path) -> None:
+        """Bundle shared library dependencies for a loadable module under bin_dir/lib/.
+
+        Copies any non-system dependencies into ``bin_dir/lib/``, sets the
+        module's RPATH relative to ``bin_dir/lib/`` (e.g. ``$ORIGIN/..`` for
+        ``bin/lib/qemu/*.so``), and verifies no system libraries leak.
+        """
+        if not shutil.which("patchelf"):
+            raise RuntimeError(
+                "patchelf is required to bundle Linux shared libraries for QEMU modules."
+            )
+
+        lib_dir = bin_dir / "lib"
+        lib_dir.mkdir(exist_ok=True)
+
+        self._process_linux_libs(module, lib_dir, set())
+
+        rel_lib = os.path.relpath(lib_dir, module.parent)
+        rpath = "$ORIGIN" if rel_lib == "." else f"$ORIGIN/{rel_lib}"
+        subprocess.run(
+            ["patchelf", "--set-rpath", rpath, str(module)],
+            check=True,
+        )
+        self._verify_linux_isolation(module, bin_dir)
+
     def _process_linux_libs(self, binary: Path, lib_dir: Path, processed: set[str]) -> None:
         """Recursively process shared library dependencies for a Linux binary."""
         if str(binary) in processed:

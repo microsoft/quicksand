@@ -34,6 +34,7 @@ class VMProcessManager:
         self._command: list[str] | None = None
         self._console_log: Path | None = None
         self._console_file: IO[str] | None = None
+        self._stderr_cache: str | None = None
 
     @property
     def is_running(self) -> bool:
@@ -79,6 +80,7 @@ class VMProcessManager:
         self._command = list(command)
         self._console_log = console_log_path
         self._console_file = self._console_log.open("w")
+        self._stderr_cache = None
 
         # Spawn QEMU through the reaper so it dies when we die. The parent's
         # write end of the stdin pipe is what keeps the reaper alive: when
@@ -136,10 +138,18 @@ class VMProcessManager:
         return ""
 
     def get_stderr(self) -> str:
-        """Get stderr output from the process."""
+        """Get stderr output from the process.
+
+        Caches output once read so repeated callers (e.g. ``check_exited``
+        followed by timeout/error reporting) still see QEMU's diagnostics
+        after the stderr pipe has been drained.
+        """
+        if self._stderr_cache is not None:
+            return self._stderr_cache
         if self._process and self._process.stderr:
             try:
-                return self._process.stderr.read().decode()
+                self._stderr_cache = self._process.stderr.read().decode(errors="replace")
+                return self._stderr_cache
             except Exception:
                 pass
         return ""

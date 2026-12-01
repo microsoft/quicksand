@@ -373,6 +373,8 @@ class _LifecycleMixin(_SandboxProtocol):
                 logger.debug("Connected to agent via virtio-serial")
                 return
             except (TimeoutError, RuntimeError, OSError, NotImplementedError) as e:
+                if not self._process_manager.is_running:
+                    raise
                 logger.debug("Virtio-serial connection failed, falling back to HTTP: %s", e)
 
         # Fallback: HTTP via hostfwd

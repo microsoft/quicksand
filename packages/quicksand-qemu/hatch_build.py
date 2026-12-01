@@ -90,7 +90,7 @@ class RuntimeBuildHook(BuildHookInterface):
         if _detect_native_machine() in ("arm64", "aarch64"):
             return
 
-        # Required files for x86_64 direct kernel boot
+        # Required files for x86_64 direct kernel boot and virtual display
         required_files = {
             "bios-256k.bin": [
                 Path("/usr/share/seabios/bios-256k.bin"),  # Ubuntu seabios
@@ -103,6 +103,12 @@ class RuntimeBuildHook(BuildHookInterface):
                 qemu_share_dir_linux / "linuxboot_dma.bin",  # macOS/Linux
                 Path("/usr/share/qemu/linuxboot_dma.bin"),
                 Path("/usr/lib/ipxe/qemu/linuxboot_dma.bin"),  # Ubuntu ipxe-qemu
+            ],
+            "vgabios-virtio.bin": [
+                Path("/usr/share/seabios/vgabios-virtio.bin"),  # Ubuntu seabios
+                qemu_share_dir_windows / "vgabios-virtio.bin",  # Windows (Stefan Weil)
+                qemu_share_dir_linux / "vgabios-virtio.bin",  # macOS/Linux
+                Path("/usr/share/qemu/vgabios-virtio.bin"),
             ],
         }
 
@@ -801,8 +807,8 @@ class RuntimeBuildHook(BuildHookInterface):
 
         path.write_text("\n".join(lines))
 
-    def _bundle_qemu_modules(self, bin_dir: Path, qemu_binary: str) -> None:
-        """Bundle QEMU accelerator modules (Linux only)."""
+    def _bundle_qemu_modules(self, bin_dir: Path, qemu_binary: str, bundler: BinaryBundler) -> None:
+        """Bundle QEMU accelerator and display modules (Linux only)."""
         if platform.system() != "Linux":
             return
 
@@ -811,6 +817,7 @@ class RuntimeBuildHook(BuildHookInterface):
         module_search_paths = [
             qemu_path.parent.parent / "lib" / "qemu",
             qemu_path.parent.parent / "lib" / "x86_64-linux-gnu" / "qemu",
+            qemu_path.parent.parent / "lib" / "aarch64-linux-gnu" / "qemu",
             qemu_path.parent.parent / "libexec" / "qemu",
             Path("/usr/lib/qemu"),
             Path("/usr/lib/x86_64-linux-gnu/qemu"),
@@ -831,17 +838,27 @@ class RuntimeBuildHook(BuildHookInterface):
         module_dir = bin_dir / "lib" / "qemu"
         module_dir.mkdir(parents=True, exist_ok=True)
 
-        accel_patterns = ["accel-*.so"]
+        module_patterns = [
+            "accel-*.so",
+            # Debian/Ubuntu splits virtio display devices into loadable modules.
+            "hw-display-virtio-gpu.so",
+            "hw-display-virtio-gpu-pci.so",
+            "hw-display-virtio-vga.so",
+        ]
         count = 0
-        for pattern in accel_patterns:
-            for module in source_dir.glob(pattern):
-                shutil.copy2(module, module_dir / module.name)
+        for pattern in module_patterns:
+            for module in sorted(source_dir.glob(pattern)):
+                dest = module_dir / module.name
+                shutil.copy2(module, dest)
+                dest.chmod(dest.stat().st_mode | 0o755)
+                bundler.bundle_linux_module(dest, bin_dir)
                 self.app.display_info(f"Bundled module: {module.name}")
                 count += 1
 
         if count == 0:
             self.app.display_warning(
-                f"No accelerator modules found in {source_dir}. TCG may be built-in on this system."
+                f"No accelerator or display modules found in {source_dir}. "
+                "They may be built-in on this system."
             )
 
     # -----------------------------------------------------------------
@@ -1179,7 +1196,7 @@ class RuntimeBuildHook(BuildHookInterface):
 
         # QEMU-specific data files
         self._bundle_qemu_data_files(bin_dir, qemu_binary)
-        self._bundle_qemu_modules(bin_dir, qemu_binary)
+        self._bundle_qemu_modules(bin_dir, qemu_binary, bundler)
         self._bundle_upstream_licenses(bin_dir, qemu_binary)
         self._generate_sources_md(bin_dir, qemu_binary)
 
