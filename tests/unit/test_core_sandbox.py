@@ -202,8 +202,24 @@ class TestSandboxNetworkArgs:
         assert "hostfwd=tcp:127.0.0.1:8080-:80" in netdev
         assert "guestfwd=tcp:10.0.2.101:3128-cmd:" in netdev
         assert "guestfwd=tcp:10.0.2.102:5000-cmd:" in netdev
-        assert "_tcp_relay.py 127.0.0.1 9090" in netdev
-        assert "_tcp_relay.py localhost 5001" in netdev
+        import shlex
+
+        cmd1 = next(
+            opt.split("-cmd:", 1)[1]
+            for opt in netdev.split(",")
+            if opt.startswith("guestfwd=tcp:10.0.2.101:3128-cmd:")
+        )
+        cmd2 = next(
+            opt.split("-cmd:", 1)[1]
+            for opt in netdev.split(",")
+            if opt.startswith("guestfwd=tcp:10.0.2.102:5000-cmd:")
+        )
+        tokens1 = shlex.split(cmd1)
+        tokens2 = shlex.split(cmd2)
+        assert tokens1[-3].endswith("_tcp_relay.py")
+        assert tokens1[-2:] == ["127.0.0.1", "9090"]
+        assert tokens2[-3].endswith("_tcp_relay.py")
+        assert tokens2[-2:] == ["localhost", "5001"]
         # Never the single-connection chardev form.
         assert "-tcp:" not in netdev
 
