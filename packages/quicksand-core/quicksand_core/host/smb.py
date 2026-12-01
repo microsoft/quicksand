@@ -16,6 +16,7 @@ import contextlib
 import logging
 import os
 import secrets
+import shlex
 import socket
 import subprocess
 import sys
@@ -290,22 +291,23 @@ class QuicksandSMBServer(_ConfigBackedSMBServer):
     def get_guestfwd_cmd(self) -> str:
         """Return the command string for QEMU guestfwd to spawn the SMB server."""
         assert self._config_path is not None
-        return f"{sys.executable} -m quicksand_smb --config {self._config_path}"
+        return (
+            f"{shlex.quote(sys.executable)} -m quicksand_smb "
+            f"--config {shlex.quote(str(self._config_path))}"
+        )
 
 
 class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
     """Pure-Python SMB3 server running as a persistent loopback TCP listener.
 
-    Used on Windows, where QEMU's guestfwd ``cmd:`` does not reliably spawn a
-    per-connection helper and the native ``New-SmbShare`` path requires
-    Administrator. Binds ``127.0.0.1:<random>`` and serves each accepted
-    connection on its own daemon thread via ``quicksand_smb.serve_socket``. The
-    guest reaches it through QEMU's slirp gateway (``10.0.2.2:<port>``) in FULL
-    network mode, so no host port is exposed beyond loopback and no privileges
-    are required.
-
-    ``get_guestfwd_cmd`` returns ``None`` so the mount path uses the slirp
-    gateway + this server's ``port`` rather than a guestfwd tunnel.
+    Used on Windows, where QEMU's guestfwd ``cmd:`` does not work and the
+    native ``New-SmbShare`` path requires Administrator. Binds
+    ``127.0.0.1:<random>`` and serves each accepted connection on its own
+    daemon thread via ``quicksand_smb.serve_socket``. The guest reaches it
+    through QEMU's slirp gateway (``10.0.2.2:<port>``) in FULL mode or through
+    a QEMU socket chardev (``guestfwd=tcp:10.0.2.100:445-tcp:127.0.0.1:<port>``)
+    in MOUNTS_ONLY mode, so no host port is exposed beyond loopback and no
+    privileges are required.
     """
 
     def __init__(self) -> None:

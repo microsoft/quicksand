@@ -524,6 +524,16 @@ class TestPlatformFixes:
         k_idx = cmd.index("-k")
         assert cmd[k_idx + 1] == str(keymap)
 
+    def test_windows_mounts_only_uses_tcp_chardev_guestfwd(self):
+        """Windows MOUNTS_ONLY forwards SMB via QEMU socket chardev, not -cmd: (#33)."""
+        config = SandboxConfig(image="alpine", network_mode=NetworkMode.MOUNTS_ONLY)
+        platform_config = PlatformConfig(arch=X86_64Config(), os=WindowsConfig())
+
+        args = platform_config._build_network_args(config, 12345, smb_port=54321)
+        assert "restrict=on" in args[1]
+        assert "guestfwd=tcp:10.0.2.100:445-tcp:127.0.0.1:54321" in args[1]
+        assert "-cmd:" not in args[1]
+
     def test_process_manager_caches_stderr_across_calls(self):
         """Repeated check_exited/get_stderr calls retain QEMU stderr (#72)."""
         import io

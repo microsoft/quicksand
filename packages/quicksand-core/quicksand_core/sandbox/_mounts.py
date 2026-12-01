@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import logging
 import shlex
+import sys
 
 from .._types import MountHandle, MountOptions, NetworkConstants, NetworkMode, Timeouts
 from ..host.smb import SMBServer, create_smb_server
@@ -80,7 +81,15 @@ class _MountMixin(_SandboxProtocol):
             port = self._smb_server.port
 
         username, password = self._smb_server.credentials
-        cifs_opts = MountOptions.cifs_opts(username, password)
+        # Windows MOUNTS_ONLY forwards guestfwd over QEMU's single-stream socket
+        # chardev (-tcp:127.0.0.1:<port>); sharing the CIFS TCP connection lets
+        # concurrent mounts multiplex over that single stream.
+        share_socket = (
+            not uses_guestfwd
+            and self.config.network_mode is NetworkMode.MOUNTS_ONLY
+            and sys.platform == "win32"
+        )
+        cifs_opts = MountOptions.cifs_opts(username, password, share_socket=share_socket)
         if not self._smb_server.supports_byte_range_locks:
             cifs_opts += ",nobrl"
         mount_cmd = (

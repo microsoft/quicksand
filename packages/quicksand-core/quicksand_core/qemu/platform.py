@@ -10,6 +10,7 @@ Performance optimizations applied automatically:
 
 from __future__ import annotations
 
+import shlex
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -17,6 +18,7 @@ from typing import TYPE_CHECKING
 
 from .._types import KernelParams, NetworkConstants, NetworkMode
 from ..host.os_ import (
+    OS,
     Accelerator,
     AcceleratorStatus,
     BaseOSConfig,
@@ -389,9 +391,18 @@ class PlatformConfig:
         if guestfwd_cmd is not None:
             guestfwd = f",guestfwd=tcp:{guestfwd_ip}:{guestfwd_port}-cmd:{guestfwd_cmd}"
         elif config.network_mode is NetworkMode.MOUNTS_ONLY and smb_port is not None:
-            guestfwd = self._relay_guestfwd(
-                guestfwd_ip, guestfwd_port, NetworkConstants.LOCALHOST, smb_port
-            )
+            if self.os.os_type is OS.WINDOWS:
+                # libslirp's cmd: spawning does not work on Windows (passes a
+                # Winsock SOCKET to GLib's spawn helper). Use QEMU's native
+                # socket chardev to forward directly to the loopback SMB port.
+                guestfwd = (
+                    f",guestfwd=tcp:{guestfwd_ip}:{guestfwd_port}-"
+                    f"tcp:{NetworkConstants.LOCALHOST}:{smb_port}"
+                )
+            else:
+                guestfwd = self._relay_guestfwd(
+                    guestfwd_ip, guestfwd_port, NetworkConstants.LOCALHOST, smb_port
+                )
 
         # User-requested guest forwards: host services exposed inside the guest.
         # Each uses the same per-connection TCP relay as the SMB tunnel above
@@ -426,7 +437,7 @@ class PlatformConfig:
         relay_script = str(Path(__file__).resolve().parent.parent / "_tcp_relay.py")
         return (
             f",guestfwd=tcp:{guest_ip}:{guest_port}-"
-            f"cmd:{sys.executable} {relay_script} {host} {host_port}"
+            f"cmd:{shlex.quote(sys.executable)} {shlex.quote(relay_script)} {host} {host_port}"
         )
 
 

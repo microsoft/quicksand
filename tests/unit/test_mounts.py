@@ -418,6 +418,45 @@ class TestCifsOpts:
         result = MountOptions.cifs_opts("guest", "")
         assert result == "username=guest,password=,sec=none,vers=3.0,nosharesock"
 
+    def test_cifs_opts_shared_socket(self):
+        """Shared-socket mode omits nosharesock for single-stream chardev tunnels."""
+        result = MountOptions.cifs_opts("guest", "", share_socket=True)
+        assert result == "username=guest,password=,sec=none,vers=3.0"
+
+    @pytest.mark.parametrize(
+        ("platform_name", "network_mode", "expect_nosharesock"),
+        [
+            ("win32", NetworkMode.MOUNTS_ONLY, False),
+            ("win32", NetworkMode.FULL, True),
+            ("linux", NetworkMode.MOUNTS_ONLY, True),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_windows_mounts_only_shares_cifs_socket(
+        self, platform_name, network_mode, expect_nosharesock
+    ):
+        """Only Windows MOUNTS_ONLY over TCP SMB omits nosharesock (#33)."""
+        commands = []
+
+        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
+            commands.append(cmd)
+            return ExecuteResult(stdout="", stderr="", exit_code=0)
+
+        server = MagicMock(spec=SMBServer)
+        server.credentials = ("guest", "")
+        server.port = 54321
+        server.supports_byte_range_locks = False
+        server.get_guestfwd_cmd.return_value = None
+
+        sb = _MockSandbox(mock_execute, [], network_mode=network_mode)
+        sb._smb_server = server
+        with patch("quicksand_core.sandbox._mounts.sys.platform", platform_name):
+            await sb._mount_cifs_share("QUICKSAND0", "/mnt/data", False)
+
+        mount_cmd = next(c for c in commands if "mount -t cifs" in c)
+        options = shlex.split(mount_cmd)[-1].split(",")
+        assert ("nosharesock" in options) is expect_nosharesock
+
 
 _PATHS_WITH_SPECIAL_CHARS = [
     "/sessions/1/mounts/path with whitespace",

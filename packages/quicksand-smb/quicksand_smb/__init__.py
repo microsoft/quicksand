@@ -169,6 +169,7 @@ def _dispatch_authorized(session: SMBSession, req: SMBRequest) -> bytes:
     )
 
     if cmd == Command.NEGOTIATE:
+        session.close()
         response, state = handle_negotiate(req)
         session.negotiate_state = state
         return response

@@ -125,6 +125,22 @@ class TestNegotiate:
         assert _get_status(response) == STATUS_SUCCESS
         assert state.dialect == 0x0300
 
+    def test_negotiate_clears_prior_session_state(self, tmp_path):
+        """A fresh NEGOTIATE discards stale trees/handles on a reused connection."""
+        cfg = SMBConfig(shares={"SHARE": ShareConfig(host_path=str(tmp_path))})
+        session = SMBSession(config=cfg)
+        resp = _tree_connect(session, "SHARE")
+        assert _get_status(resp) == STATUS_SUCCESS
+        assert session.tree_map
+        assert session.tree_grants
+
+        dialects = struct.pack("<H", 0x0300)
+        body = struct.pack("<HHHHI16sIHH", 36, 1, 0, 0, 0, b"\x00" * 16, 0, 0, 0)[:36] + dialects
+        neg_resp = _dispatch(session, parse_request(_smb_header(Command.NEGOTIATE) + body))
+        assert _get_status(neg_resp) == STATUS_SUCCESS
+        assert session.tree_map == {}
+        assert session.tree_grants == {}
+
     def test_session_setup_accepts_guest(self):
         """SESSION_SETUP should accept any auth and return IS_GUEST."""
         body = struct.pack(

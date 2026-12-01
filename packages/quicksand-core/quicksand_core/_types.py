@@ -727,20 +727,22 @@ class MountOptions:
     RETRY_DELAY = 1.0  # seconds between mount retries
 
     @staticmethod
-    def cifs_opts(username: str, password: str) -> str:
+    def cifs_opts(username: str, password: str, *, share_socket: bool = False) -> str:
         """Return CIFS mount options string.
 
         Uses sec=none for guest/anonymous access, sec=ntlmssp for authenticated.
 
-        ``nosharesock`` forces a dedicated TCP connection per mount instead of
-        reusing one keyed by server address. The pure-Python SMB server serves
-        one session per connection and closes it on unmount; without
-        ``nosharesock`` a subsequent mount to the same host tries to resume the
-        just-closed session and fails with ``mount error(115) Operation now in
-        progress`` (a mount/unmount/mount cycle then wedges).
+        By default (``share_socket=False``), includes ``nosharesock`` to force a
+        dedicated TCP connection per mount instead of reusing one keyed by
+        server address. When ``share_socket=True`` (used over QEMU's single-stream
+        socket chardev tunnel on Windows ``MOUNTS_ONLY``), omits ``nosharesock``
+        so multiple concurrent mounts multiplex cleanly over one TCP connection.
         """
         sec = "none" if not password else "ntlmssp"
-        return f"username={username},password={password},sec={sec},vers=3.0,nosharesock"
+        opts = f"username={username},password={password},sec={sec},vers=3.0"
+        if not share_socket:
+            opts += ",nosharesock"
+        return opts
 
 
 # =============================================================================
