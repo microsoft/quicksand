@@ -948,7 +948,7 @@ wheels = [
 
 [[package]]
 name = "quick-sandbox"
-version = "0.13.3"
+version = "0.13.4.dev0"
 source = { editable = "packages/quicksand" }
 dependencies = [
     { name = "packaging" },
@@ -1087,12 +1087,12 @@ requires-dist = [
 
 [[package]]
 name = "quicksand-build-tools"
-version = "0.6.1"
+version = "0.6.2.dev0"
 source = { editable = "packages/dev/quicksand-build-tools" }
 
 [[package]]
 name = "quicksand-core"
-version = "0.14.3"
+version = "0.14.4.dev0"
 source = { editable = "packages/quicksand-core" }
 dependencies = [
     { name = "certifi" },
@@ -1175,12 +1175,12 @@ requires-dist = [
 
 [[package]]
 name = "quicksand-qemu"
-version = "0.5.13"
+version = "0.5.14.dev0"
 source = { editable = "packages/quicksand-qemu" }
 
 [[package]]
 name = "quicksand-smb"
-version = "0.5.5"
+version = "0.5.6.dev0"
 source = { editable = "packages/quicksand-smb" }
 
 [[package]]
