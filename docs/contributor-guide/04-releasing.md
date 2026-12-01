@@ -28,12 +28,13 @@ Each package gets its own GitHub release (`quicksand-core/v0.13.0`, `quicksand-q
 
 ## Runners and package indexes
 
-Runner assignments live in `[tool.uvr.runners]` in `pyproject.toml`. The Windows
-ARM64 QEMU build uses GitHub's `windows-11-arm` runner. Linux and Windows x64
-builds use the configured Azure VMs, and ARM64 image builds use the local macOS
-runner. Set `AZURE_SUBSCRIPTION_ID` to the intended subscription before running
-`uv run quicksand-runners start`; this command manages Azure VMs, not the macOS
-runner.
+Runner assignments live in `[tool.uvr.runners]` in `pyproject.toml`. All QEMU
+wheels, pure-Python packages, x64 images, and ARM64 base images build on
+GitHub-hosted runners (`ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`,
+`windows-2025`, and `windows-11-arm`). Only ARM64 overlay builds
+(`quicksand-agent`, `quicksand-cua`, `quicksand-ubuntu-desktop`, and
+`quicksand-alpine-desktop`) require the self-hosted macOS ARM64 runner because
+hosted ARM64 runners do not expose hardware virtualization.
 
 Build jobs use uv 0.12.13 and install `quick-sandbox`, its extras, and the explicit
 `dev` group containing the release CLI. Azure runner-management dependencies are
