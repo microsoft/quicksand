@@ -4,6 +4,17 @@ All notable changes to the quicksand project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [quicksand-qemu v0.5.13, quicksand-core v0.14.3, quick-sandbox v0.13.3, quicksand-smb v0.5.5, quicksand-build-tools v0.6.1] - 2026-12-01
+
+Cross-platform display and Windows mounting fixes across Linux x86_64 and Windows hosts.
+
+### Fixed
+- **quicksand-qemu v0.5.13 / quicksand-build-tools v0.6.1:** Bundle `vgabios-virtio.bin` (x86_64) and Linux virtio display modules (`hw-display-virtio-gpu.so`, `hw-display-virtio-gpu-pci.so`, `hw-display-virtio-vga.so`) with bundled shared libraries and `$ORIGIN/..` RPATH so desktop images boot cleanly on Linux x86_64. (#72)
+- **quicksand-core v0.14.3:** Cache QEMU stderr across `VMProcessManager.get_stderr()` calls and stop falling back to the HTTP guest agent after QEMU has already exited so startup failures report real QEMU errors. (#72)
+- **quicksand-core v0.14.3:** Pass an explicit `-k <data_dir>/keymaps/en-us` keymap path when VNC display is enabled so a local `en-us` directory in the working directory (e.g. `C:\Windows\System32\en-us`) cannot shadow the bundled keymap. (#71)
+- **quicksand-core v0.14.3 / quicksand-smb v0.5.5:** Enable CIFS mounts on Windows in the default `NetworkMode.MOUNTS_ONLY` mode by forwarding SMB over QEMU's native socket chardev (`-tcp:127.0.0.1:<port>`), sharing the CIFS TCP connection on that single-stream path, quoting Unix `guestfwd` commands, and resetting `SMBSession` state on `NEGOTIATE`. (#33)
+- **quicksand-core v0.14.3:** Fail fast with a clear `ValueError` when `type="9p"` mounts are requested on Windows, directing users to CIFS, and document 9p platform support. (#32)
+
 ## [quicksand-smb v0.5.4, quicksand-core v0.14.2, quick-sandbox v0.13.2] - 2026-12-01
 
 Hardened host-guest SMB3 share authorization for dynamic unmounts and read-only mounts.
