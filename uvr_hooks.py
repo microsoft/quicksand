@@ -13,10 +13,12 @@ from uv_release.dependencies.release.plan import Plan
 from uv_release.dependencies.shared.hooks import Hooks as ReleaseHook
 
 # Canonical runner per architecture — retag only runs on these.
-# x64 images are built natively on Linux; arm64 images are built on
-# macOS because the Linux arm64 runners lack KVM for overlay builds.
+# x64 images are built natively on hosted Linux; arm64 base images are built
+# on hosted Linux arm64; arm64 overlays are built on macOS because hosted
+# Linux arm64 runners lack KVM.
 RETAG_RUNNERS: list[list[str]] = [
     ["ubuntu-24.04"],
+    ["ubuntu-24.04-arm"],
     ["self-hosted", "macos", "arm64"],
 ]
 

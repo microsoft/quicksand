@@ -14,17 +14,19 @@ If the project has existing CI checks (tests, linting, etc.) that aren't yet wir
 
 ## 0. Runners
 
-Checks and x64 builds use GitHub-hosted `ubuntu-24.04`. ARM64 image builds use
-the local macOS runner with labels `self-hosted, macos, arm64`; GitHub-hosted
-ARM64 Macs do not support the nested virtualization these builds require.
-The release workflow verifies Docker and KVM access on hosted Ubuntu and reports
-available disk space before building.
+Checks, pure-Python packages, x64 builds, ARM64 base images (`quicksand-ubuntu`,
+`quicksand-alpine`), and all `quicksand-qemu` wheels use GitHub-hosted runners
+(`ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`, `windows-2025`, and
+`windows-11-arm`). Only ARM64 overlay builds (`quicksand-agent`, `quicksand-cua`,
+`quicksand-ubuntu-desktop`, `quicksand-alpine-desktop`) use the local macOS
+runner with labels `self-hosted, macos, arm64`, because GitHub-hosted ARM64
+runners do not expose hardware virtualization.
+The release workflow verifies Docker and KVM access on `ubuntu-24.04`, Docker
+access on `ubuntu-24.04-arm`, and reports available disk space before building.
 
-Before dispatching, confirm the local runner is online and has sufficient free
-disk space. `quicksand-runners start` manages Azure VMs only; it does not start
-the local runner. Do not restore retired Azure VMs for an image-only release.
-QEMU releases still have separate Windows x64 and Linux ARM64 runner mappings
-that must be checked before dispatching.
+Before dispatching an overlay release, confirm the local macOS runner is online
+and has sufficient free disk space. Non-overlay releases (including QEMU and base
+images) require no self-hosted runners. Do not start retired Azure runner VMs.
 
 **Troubleshooting:**
 - **Deleted registration**: Re-register the local runner using an account with

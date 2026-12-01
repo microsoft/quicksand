@@ -260,7 +260,10 @@ def test_overlay_build_respects_release_rebuild_request(tmp_path, monkeypatch, p
     ("runner", "retag_expected", "pure_expected"),
     [
         (["ubuntu-24.04"], True, True),
+        (["ubuntu-24.04-arm"], True, False),
         (["self-hosted", "macos", "arm64"], True, False),
+        (["macos-15"], False, False),
+        (["windows-2025"], False, False),
         (["windows-11-arm"], False, False),
     ],
 )
