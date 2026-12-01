@@ -7,7 +7,16 @@
 
 ![Quicksand](docs/banner-light.png)
 
-Quicksand is an async Python API to launch, control, and snapshot [QEMU](https://www.qemu.org) virtual machines with a particular focus on sandboxing AI agents. Quicksand provides pre-built Linux VMs for Ubuntu and Alpine distros and supports x86_64 and ARM64 across macOS, Linux, and Windows. Running sandboxes needs no root privileges or Docker; install the QEMU and image extras for a bundled runtime on supported platforms.
+**Quicksand is Linux on wheels.** Python wheels, that is: `pip install 'quick-sandbox[qemu,alpine]'` gives you a real Linux VM on macOS, Windows, or Linux with a friendly, async Python API. No Docker or root privileges required.
+
+Built for sandboxing AI agents, Quicksand lets you launch, control, and snapshot pre-built Alpine and Ubuntu [QEMU](https://www.qemu.org) VMs across x86_64 and ARM64.
+
+## Notable Projects
+
+Projects using Quicksand:
+
+- **[external-sandbox](https://github.com/prime-radiant-inc/external-sandbox):** Tools for running coding agents against external sandboxes.
+- **[MagenticLite](https://github.com/microsoft/magentic-ui):** An experimental agent that works across the browser and local file system.
 
 ## 🚀 Recent Releases
 
