@@ -82,9 +82,7 @@ class TestGetKernel:
 
 
 def _load_hook_module():
-    hook_path = (
-        Path(__file__).parents[2] / "packages" / "contrib" / "quicksand-kernel" / "hatch_build.py"
-    )
+    hook_path = Path(__file__).parents[2] / "packages" / "quicksand-kernel" / "hatch_build.py"
     spec = importlib.util.spec_from_file_location("kernel_build_hook", hook_path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)

@@ -81,14 +81,14 @@ The project is a monorepo with 16 packages:
 packages/
 ├── quicksand-core/                 # Core VM sandbox implementation
 ├── quicksand-qemu/                 # Bundled QEMU binaries (per-platform)
+├── quicksand-kernel/               # Kernel + initramfs for unmodified container images
 ├── quicksand-smb/                  # Pure-Python SMB3 server for host-guest mounts
 ├── quicksand/                      # User-facing wrapper (re-exports core + images)
-├── contrib/                        # Image & kernel packages
+├── contrib/                        # Image packages
 │   ├── quicksand-ubuntu/           # Bundled Ubuntu 24.04 image
 │   ├── quicksand-alpine/           # Bundled Alpine 3.23 image
 │   ├── quicksand-ubuntu-desktop/   # Ubuntu 24.04 + Xfce4 desktop image
 │   ├── quicksand-alpine-desktop/   # Alpine 3.23 + Xfce4 desktop image
-│   ├── quicksand-kernel/           # Kernel + initramfs for unmodified container images
 │   ├── quicksand-agent/            # Ubuntu + Python 3.12, uv, build tools
 │   └── quicksand-cua/              # Agent Sandbox + Playwright, Chromium
 └── dev/                            # Dev/build/release packages

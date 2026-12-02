@@ -183,9 +183,13 @@ _TEST_PACKAGES = {
     "quicksand-ubuntu",
     "quicksand-alpine",
     "quicksand-core",
+    "quicksand-kernel",
     "quicksand-qemu",
     "quicksand-smb",
 }
+
+# Packages that bundle GPL/LGPL artifacts checked by verify_licenses.py.
+_LICENSE_VERIFIED_PACKAGES = {"quicksand-qemu", "quicksand-kernel"}
 
 
 class Hooks(ReleaseHook):
@@ -194,7 +198,7 @@ class Hooks(ReleaseHook):
         changed = {r.name for r in plan.releases}
         if "test" not in plan.skip and not (changed & _TEST_PACKAGES):
             plan.skip.append("test")
-        if "verify-licenses" not in plan.skip and "quicksand-qemu" not in changed:
+        if "verify-licenses" not in plan.skip and not (changed & _LICENSE_VERIFIED_PACKAGES):
             plan.skip.append("verify-licenses")
 
         # Inject a platform-filter command after dep downloads.  uv

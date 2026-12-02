@@ -29,7 +29,7 @@ from tests.conftest import skip_no_docker, skip_no_qemu
 pytestmark = [pytest.mark.docker, pytest.mark.integration, skip_no_docker, skip_no_qemu]
 
 REPO = Path(__file__).parents[3]
-KERNEL_PKG = REPO / "packages" / "contrib" / "quicksand-kernel"
+KERNEL_PKG = REPO / "packages" / "quicksand-kernel"
 
 
 @pytest.fixture(scope="module")

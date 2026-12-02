@@ -9,6 +9,7 @@ Quicksand is a monorepo with 16 packages organized into three groups.
 | [quicksand](quicksand.md) | User-facing wrapper — re-exports core + images, CLI |
 | [quicksand-core](quicksand-core.md) | Core VM sandbox implementation |
 | [quicksand-qemu](quicksand-qemu.md) | Bundled QEMU binaries (per-platform) |
+| [quicksand-kernel](quicksand-kernel.md) | Linux kernel + initramfs (init, agent, modules) for booting unmodified container images |
 | [quicksand-smb](quicksand-smb.md) | Pure-Python SMB3 server for host-guest mounts |
 
 ## Images
@@ -20,7 +21,6 @@ Quicksand is a monorepo with 16 packages organized into three groups.
 | [quicksand-ubuntu-desktop](quicksand-ubuntu-desktop.md) | Ubuntu 24.04 + Xfce4 + Firefox |
 | [quicksand-alpine-desktop](quicksand-alpine-desktop.md) | Alpine 3.23 + Xfce4 + Chromium |
 | [quicksand-agent](quicksand-agent.md) | Ubuntu + Python 3.12, uv, build tools |
-| [quicksand-kernel](quicksand-kernel.md) | Linux kernel + initramfs (init, agent, modules) for booting unmodified container images |
 | [quicksand-cua](quicksand-cua.md) | Agent Sandbox + Playwright, Chromium |
 
 ## Dev tools

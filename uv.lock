@@ -1014,9 +1014,9 @@ requires-dist = [
     { name = "quicksand-cua", marker = "extra == 'cua'", editable = "packages/contrib/quicksand-cua" },
     { name = "quicksand-image-tools", marker = "extra == 'all'", editable = "packages/dev/quicksand-image-tools" },
     { name = "quicksand-image-tools", marker = "extra == 'dev'", editable = "packages/dev/quicksand-image-tools" },
-    { name = "quicksand-kernel", marker = "extra == 'all'", editable = "packages/contrib/quicksand-kernel" },
-    { name = "quicksand-kernel", marker = "extra == 'dev'", editable = "packages/contrib/quicksand-kernel" },
-    { name = "quicksand-kernel", marker = "extra == 'kernel'", editable = "packages/contrib/quicksand-kernel" },
+    { name = "quicksand-kernel", marker = "extra == 'all'", editable = "packages/quicksand-kernel" },
+    { name = "quicksand-kernel", marker = "extra == 'dev'", editable = "packages/quicksand-kernel" },
+    { name = "quicksand-kernel", marker = "extra == 'kernel'", editable = "packages/quicksand-kernel" },
     { name = "quicksand-overlay-scaffold", marker = "extra == 'dev'", editable = "packages/dev/quicksand-overlay-scaffold" },
     { name = "quicksand-qemu", marker = "extra == 'all'", editable = "packages/quicksand-qemu" },
     { name = "quicksand-qemu", marker = "extra == 'qemu'", editable = "packages/quicksand-qemu" },
@@ -1168,7 +1168,7 @@ requires-dist = [{ name = "quicksand-core", editable = "packages/quicksand-core"
 [[package]]
 name = "quicksand-kernel"
 version = "0.1.0.dev0"
-source = { editable = "packages/contrib/quicksand-kernel" }
+source = { editable = "packages/quicksand-kernel" }
 dependencies = [
     { name = "quicksand-core" },
 ]
