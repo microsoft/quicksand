@@ -244,16 +244,22 @@ const UID_MAX: u32 = 60000;
 /// (the agent multiplexes requests) can't produce a torn /etc/passwd write.
 static USER_MGMT_LOCK: Mutex<()> = Mutex::new(());
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PwEntry {
     uid: u32,
     gid: u32,
     home: String,
+    /// True when the account came from `/etc/passwd` (safe to pass to `initgroups`).
+    from_passwd: bool,
 }
 
-/// Look up an existing user in /etc/passwd. Returns None if absent.
+/// Look up an existing user in /etc/passwd by name. Returns None if absent.
 fn lookup_user(name: &str) -> Option<PwEntry> {
     let content = fs::read_to_string("/etc/passwd").ok()?;
+    parse_passwd_by_name(&content, name)
+}
+
+fn parse_passwd_by_name(content: &str, name: &str) -> Option<PwEntry> {
     for line in content.lines() {
         let f: Vec<&str> = line.split(':').collect();
         if f.len() >= 7 && f[0] == name {
@@ -261,7 +267,36 @@ fn lookup_user(name: &str) -> Option<PwEntry> {
                 uid: f[2].parse().ok()?,
                 gid: f[3].parse().ok()?,
                 home: f[5].to_string(),
+                from_passwd: true,
             });
+        }
+    }
+    None
+}
+
+fn parse_passwd_by_uid(content: &str, uid: u32) -> Option<(String, PwEntry)> {
+    for line in content.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() >= 7 && f[2].parse::<u32>().ok() == Some(uid) {
+            return Some((
+                f[0].to_string(),
+                PwEntry {
+                    uid,
+                    gid: f[3].parse().ok()?,
+                    home: f[5].to_string(),
+                    from_passwd: true,
+                },
+            ));
+        }
+    }
+    None
+}
+
+fn parse_group_gid(content: &str, group: &str) -> Option<u32> {
+    for line in content.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() >= 3 && f[0] == group {
+            return f[2].parse().ok();
         }
     }
     None
@@ -382,7 +417,12 @@ fn create_user(name: &str) -> Result<PwEntry, String> {
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("chmod {}: {}", home, e))?;
 
-    Ok(PwEntry { uid: id, gid: id, home })
+    Ok(PwEntry {
+        uid: id,
+        gid: id,
+        home,
+        from_passwd: true,
+    })
 }
 
 /// Delete a user: kill its processes, strip account-file entries, optionally
@@ -407,22 +447,73 @@ fn delete_user(name: &str, remove_home: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Resolve an optional username into a `PwEntry`, returning an error string if
-/// the user is requested but doesn't exist.
+/// Resolve a user spec (`name`, `uid`, `name:group`, `uid:gid`) against
+/// `/etc/passwd` and `/etc/group` contents.
+fn resolve_user_spec(spec: &str, passwd: &str, group_file: &str) -> Result<(String, PwEntry), String> {
+    let (user_part, group_part) = match spec.split_once(':') {
+        Some((u, g)) => (u, Some(g)),
+        None => (spec, None),
+    };
+    if user_part.is_empty() {
+        return Err(format!("Invalid user specification: {}", spec));
+    }
+
+    let (name, mut pw) = if let Some(pw) = parse_passwd_by_name(passwd, user_part) {
+        (user_part.to_string(), pw)
+    } else if let Ok(uid) = user_part.parse::<u32>() {
+        if let Some(found) = parse_passwd_by_uid(passwd, uid) {
+            found
+        } else {
+            (
+                uid.to_string(),
+                PwEntry {
+                    uid,
+                    gid: uid,
+                    home: "/".to_string(),
+                    from_passwd: false,
+                },
+            )
+        }
+    } else {
+        return Err(format!("No such user: {}", user_part));
+    };
+
+    if let Some(g) = group_part {
+        if g.is_empty() {
+            return Err(format!("Invalid group specification: {}", spec));
+        }
+        let gid = if let Some(gid) = parse_group_gid(group_file, g) {
+            gid
+        } else if let Ok(gid) = g.parse::<u32>() {
+            gid
+        } else {
+            return Err(format!("No such group: {}", g));
+        };
+        pw.gid = gid;
+    }
+
+    Ok((name, pw))
+}
+
+/// Resolve an optional username or `uid[:gid]` spec into a `PwEntry`,
+/// returning an error string if the user or group doesn't exist.
 fn resolve_user(user: &Option<String>) -> Result<Option<(String, PwEntry)>, String> {
     match user {
         None => Ok(None),
-        Some(u) => match lookup_user(u) {
-            Some(pw) => Ok(Some((u.clone(), pw))),
-            None => Err(format!("No such user: {}", u)),
-        },
+        Some(u) => {
+            let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
+            let group_file = fs::read_to_string("/etc/group").unwrap_or_default();
+            resolve_user_spec(u, &passwd, &group_file).map(Some)
+        }
     }
 }
 
 /// Configure std commands and tokio commands (via `as_std_mut`) identically:
 /// explicit cwd overrides the user's home, and the child joins supplementary
-/// groups before dropping gid and uid. The privilege drop happens only in
-/// pre_exec, while the forked child is still root.
+/// groups before dropping gid and uid. For bare numeric UIDs absent from
+/// `/etc/passwd`, supplementary groups are cleared instead of calling
+/// `initgroups`. The privilege drop happens only in pre_exec, while the forked
+/// child is still root.
 fn configure_user(cmd: &mut Command, cwd: Option<&str>, user_pw: Option<&(String, PwEntry)>) {
     if let Some(cwd) = cwd {
         cmd.current_dir(cwd);
@@ -432,13 +523,18 @@ fn configure_user(cmd: &mut Command, cwd: Option<&str>, user_pw: Option<&(String
     if let Some((name, pw)) = user_pw {
         let uid = pw.uid;
         let gid = pw.gid;
+        let from_passwd = pw.from_passwd;
         let name_c = CString::new(name.as_str()).expect("validated username");
         cmd.env("HOME", &pw.home).env("USER", name).env("LOGNAME", name);
         unsafe {
             cmd.pre_exec(move || {
                 // `as _` adapts to the target's libc types (e.g. initgroups'
                 // basegroup is gid_t on Linux but c_int on macOS).
-                if libc::initgroups(name_c.as_ptr(), gid as _) != 0 {
+                if from_passwd {
+                    if libc::initgroups(name_c.as_ptr(), gid as _) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                } else if libc::setgroups(0 as _, std::ptr::null()) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 if libc::setgid(gid as _) != 0 {

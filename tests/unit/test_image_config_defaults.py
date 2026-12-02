@@ -94,3 +94,57 @@ async def test_argv_form_gets_defaults_too():
     assert params["argv"] == ["/usr/bin/python3", "-V"]
     assert params["cwd"] == "/srv"
     assert params["env"] == {"PYTHONUNBUFFERED": "1"}
+
+
+def test_image_config_default_command_and_sandbox_property():
+    cfg = ImageConfig(
+        entrypoint=["/usr/bin/python3"],
+        cmd=["-m", "http.server"],
+        user="65532",
+    )
+    assert cfg.default_command == ["/usr/bin/python3", "-m", "http.server"]
+    assert ImageConfig(cmd=["/bin/sh"]).default_command == ["/bin/sh"]
+    assert ImageConfig().default_command == []
+
+    sb = _sandbox(AsyncMock(return_value=OK), set(), cfg)
+    assert sb.image_config is cfg
+
+    unstarted = Sandbox(image="alpine")
+    assert unstarted.image_config is None
+
+
+def test_network_mode_none_passes_kernel_cmdline_flag():
+    from quicksand_core import NetworkMode, RuntimeInfo, SandboxConfig
+    from quicksand_core.qemu.platform import get_platform_config
+
+    pc = get_platform_config()
+    runtime = RuntimeInfo(
+        runtime_dir=Path("/usr"),
+        qemu_binary=Path("/usr/bin/qemu"),
+        qemu_img=Path("/usr/bin/qemu-img"),
+    )
+    cmd_none = pc.build_qemu_command(
+        config=SandboxConfig(image="alpine", network_mode=NetworkMode.NONE),
+        runtime_info=runtime,
+        kernel_path=Path("/tmp/vmlinuz"),
+        initrd_path=Path("/tmp/initrd"),
+        overlay_path=Path("/tmp/disk.qcow2"),
+        agent_port=8080,
+        agent_token="tok",
+        accelerator=None,
+    )
+    append_none = cmd_none[cmd_none.index("-append") + 1]
+    assert "quicksand.net=none" in append_none
+
+    cmd_full = pc.build_qemu_command(
+        config=SandboxConfig(image="alpine", network_mode=NetworkMode.FULL),
+        runtime_info=runtime,
+        kernel_path=Path("/tmp/vmlinuz"),
+        initrd_path=Path("/tmp/initrd"),
+        overlay_path=Path("/tmp/disk.qcow2"),
+        agent_port=8080,
+        agent_token="tok",
+        accelerator=None,
+    )
+    append_full = cmd_full[cmd_full.index("-append") + 1]
+    assert "quicksand.net=none" not in append_full

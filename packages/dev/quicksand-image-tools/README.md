@@ -52,7 +52,7 @@ Options:
 
 With `--provision`, supported source images are Alpine (apk) and Debian-family (apt-get: Debian, Ubuntu, and official images built on them such as `python`, `node`, and `golang`). Other distributions and distroless or scratch images need the default pristine mode.
 
-For every local image the manifest records the Docker image's `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, and `CMD`. `execute()` applies `ENV` and uses `WORKDIR` as the default working directory. `USER` is recorded but not applied, since images often set it to a bare uid; pass `user=` explicitly to run as an account that exists in the image.
+For every local image the manifest records the Docker image's `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, and `CMD`, available on a running sandbox as `sb.image_config` (including `sb.image_config.default_command`). `execute()` applies `ENV` and uses `WORKDIR` as the default working directory. `USER` is recorded rather than applied automatically; pass `user=` explicitly (accepting usernames, numeric UIDs, or `user:group` / `uid:gid` pairs, e.g. `user=sb.image_config.user`) to drop privileges.
 
 Pristine images run commands as root and carry no `sudo`, `mount`, or `resize2fs`. The guest agent mounts shares, grows the root filesystem, and flushes disks through syscalls, so host mounts, `disk_size`, and `save()` all work. Images without `/bin/sh` run commands through the list form, `execute(["/usr/bin/python3", "-c", "..."])`, which runs the program directly.
 

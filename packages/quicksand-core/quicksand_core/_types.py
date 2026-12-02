@@ -1061,6 +1061,11 @@ class ImageConfig(BaseModel):
     entrypoint: list[str] = []
     cmd: list[str] = []
 
+    @property
+    def default_command(self) -> list[str]:
+        """Effective OCI default command (``entrypoint + cmd``)."""
+        return [*self.entrypoint, *self.cmd]
+
 
 class LocalImageManifest(BaseModel):
     """Manifest stored in a local image directory's ``manifest.json``.

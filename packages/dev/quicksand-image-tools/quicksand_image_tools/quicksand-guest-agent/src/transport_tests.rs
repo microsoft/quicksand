@@ -14,6 +14,53 @@ const TOKEN: &str = "test-token";
 const MISSING_USER: &str = "quicksand-no-such-stdin-user";
 
 #[test]
+fn resolve_user_spec_handles_names_numeric_uids_and_groups() {
+    let passwd = "\
+root:x:0:0:root:/root:/bin/sh
+alice:x:1000:1000:Alice:/home/alice:/bin/sh
+nonroot:x:65532:65532:nonroot:/home/nonroot:/sbin/nologin
+";
+    let group = "\
+root:x:0:
+alice:x:1000:
+staff:x:50:
+";
+
+    // Named user
+    let (name, pw) = resolve_user_spec("alice", passwd, group).unwrap();
+    assert_eq!(name, "alice");
+    assert_eq!((pw.uid, pw.gid, pw.from_passwd), (1000, 1000, true));
+    assert_eq!(pw.home, "/home/alice");
+
+    // Numeric UID present in /etc/passwd inherits passwd metadata
+    let (name, pw) = resolve_user_spec("65532", passwd, group).unwrap();
+    assert_eq!(name, "nonroot");
+    assert_eq!((pw.uid, pw.gid, pw.from_passwd), (65532, 65532, true));
+    assert_eq!(pw.home, "/home/nonroot");
+
+    // Bare numeric UID absent from /etc/passwd (e.g. scratch/minimal container)
+    let (name, pw) = resolve_user_spec("1234", passwd, group).unwrap();
+    assert_eq!(name, "1234");
+    assert_eq!((pw.uid, pw.gid, pw.from_passwd), (1234, 1234, false));
+    assert_eq!(pw.home, "/");
+
+    // Numeric uid:gid override
+    let (name, pw) = resolve_user_spec("65532:50", passwd, group).unwrap();
+    assert_eq!(name, "nonroot");
+    assert_eq!((pw.uid, pw.gid, pw.from_passwd), (65532, 50, true));
+
+    // Named user:group override
+    let (name, pw) = resolve_user_spec("alice:staff", passwd, group).unwrap();
+    assert_eq!(name, "alice");
+    assert_eq!((pw.uid, pw.gid, pw.from_passwd), (1000, 50, true));
+
+    // Unknown named user or group fails
+    assert!(resolve_user_spec("nobody_here", passwd, group).is_err());
+    assert!(resolve_user_spec("alice:nogroup", passwd, group).is_err());
+    assert!(resolve_user_spec("", passwd, group).is_err());
+}
+
+#[test]
 fn stdin_request_conversion_preserves_user_and_execution_options() {
     let request: ExecuteRequest = serde_json::from_value(json!({
         "stdin_id": ID,

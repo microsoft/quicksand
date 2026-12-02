@@ -9,6 +9,7 @@ current agent.
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,7 @@ def workspace():
     pytest.importorskip("quicksand_kernel")
     path = Path(tempfile.mkdtemp(prefix="quicksand-native-ops-"))
     yield path
+    shutil.rmtree(path, ignore_errors=True)
 
 
 @pytest.fixture(scope="module")
@@ -156,6 +158,10 @@ async def test_distroless_runs_argv_without_a_shell(pristine_distroless, tmp_pat
             env={"QS_X": "set"},
         )
         assert out.stdout.strip() == "set C.UTF-8", out.stderr
+
+        # Recorded Docker image config (ENTRYPOINT/CMD/USER/ENV) is exposed on the sandbox.
+        assert sb.image_config is not None
+        assert sb.image_config.default_command, "distroless python3 sets ENTRYPOINT"
 
         handle = await sb.mount(str(tmp_path), "/mnt/data")
         out = await sb.execute(

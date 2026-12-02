@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Unpack
 from .._types import (
     BootTiming,
     ExecuteResult,
+    ImageConfig,
     QuicksandGuestAgentMethod,
     ResolvedAccelerator,
     ResolvedImage,
@@ -111,6 +112,11 @@ class Sandbox(
     @property
     def is_running(self) -> bool:
         return self._is_running and self._process_manager.is_running
+
+    @property
+    def image_config(self) -> ImageConfig | None:
+        """Recorded OCI image config (``env``, ``workdir``, ``user``, ``entrypoint``, ``cmd``)."""
+        return self._image.config if self._image is not None else None
 
     @property
     def accelerator(self):
