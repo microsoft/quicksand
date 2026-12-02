@@ -268,3 +268,26 @@ class TestNativeResizeAndSync:
         sb = _running_sandbox(send, {AgentCapability.SYNC})
         with pytest.raises(RuntimeError, match="exclusive busy"):
             await sb._guest_sync()
+
+    @pytest.mark.asyncio
+    async def test_unsupported_fstrim_does_not_abort_sync(self):
+        send = AsyncMock(
+            side_effect=[
+                {"result": {"synced": True}},
+                {"error": {"message": "FITRIM: Operation not supported (os error 95)"}},
+            ]
+        )
+        sb = _running_sandbox(send, {AgentCapability.SYNC})
+        await sb._guest_sync(trim=True)
+
+    @pytest.mark.asyncio
+    async def test_non_eopnotsupp_fstrim_error_still_raises(self):
+        send = AsyncMock(
+            side_effect=[
+                {"result": {"synced": True}},
+                {"error": {"message": "Exclusive command in progress"}},
+            ]
+        )
+        sb = _running_sandbox(send, {AgentCapability.SYNC})
+        with pytest.raises(RuntimeError, match="Exclusive command in progress"):
+            await sb._guest_sync(trim=True)

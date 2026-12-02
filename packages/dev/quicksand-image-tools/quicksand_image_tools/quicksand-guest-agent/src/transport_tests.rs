@@ -1107,6 +1107,16 @@ async fn http_native_ops_are_authenticated_and_report_errors() {
     // Malformed requests are rejected by deserialization.
     let response = post_json(&app, "/mount", json!({"source": "x"}), true).await;
     assert_ne!(response.status(), StatusCode::OK);
+
+    // Sync and fstrim return 503 + ErrorResponse { detail } while an exclusive command is active.
+    let busy_state = state();
+    busy_state.exclusive_busy.store(true, Ordering::SeqCst);
+    let busy_app = http_router(busy_state);
+    for path in ["/sync", "/fstrim"] {
+        let response = post_json(&busy_app, path, json!({}), true).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response_json(response).await["detail"].is_string());
+    }
 }
 
 #[tokio::test]

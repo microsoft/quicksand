@@ -127,9 +127,9 @@ See `examples/custom_image.py` for a complete working example.
 
 ## CLI Reference
 
-### `quicksand-image-tools build-image <source> --name <name> [--platform P] [--rebuild] [--workspace DIR]`
+### `quicksand-image-tools build-image <source> --name <name> [--platform P] [--rebuild] [--workspace DIR] [--pristine | --provision]`
 
-Provision a Docker image reference or a Dockerfile as a quicksand guest and store it in the local image store. Also available as `quicksand dev build-image`.
+Convert a Docker image reference or a Dockerfile into a local quicksand image. Also available as `quicksand dev build-image`. Stores the container filesystem unmodified (pristine) by default when `quicksand-kernel` is installed; pass `--pristine` to require it or `--provision` to install a kernel, init system, and guest agent inside the image instead.
 
 ### `quicksand-image-tools build-image <dockerfile> [-o output] [--cache-dir dir] [--platform P]`
 
@@ -149,7 +149,7 @@ Build base Docker images locally. Creates versioned images (e.g., `quicksand/ubu
 
 ## Python API Reference
 
-### `build_image_from_docker(source, name, *, workspace=None, platform=None, rebuild=False)`
+### `build_image_from_docker(source, name, *, workspace=None, platform=None, rebuild=False, pristine=None, log=None)`
 
 Build a local image from a Docker reference or Dockerfile path.
 
@@ -158,16 +158,22 @@ Build a local image from a Docker reference or Dockerfile path.
 - `workspace`: Parent directory for the store (default: home directory)
 - `platform`: Docker platform such as `linux/amd64`
 - `rebuild`: Force a pull and rebuild
+- `pristine`: `True` to store the filesystem unmodified and boot with `quicksand-kernel`, `False` to provision inside the image, or `None` (default) to pick pristine when `quicksand-kernel` is installed
+- `log`: Optional logger for progress output
 
 Returns the `Path` to the image directory.
 
-### `build_image(dockerfile, output_path=None, cache_dir=None, force=False, platform=None)`
+### `build_image(dockerfile, output_path=None, cache_dir=None, force=False, log=None, *, platform=None, pull=None)`
 
 Build a VM image from a quicksand-compatible Dockerfile.
 
 - `dockerfile`: Path to a Dockerfile
 - `output_path`: Where to save the qcow2 image (default: cached by hash)
 - `cache_dir`: Cache directory (default: `~/.cache/quicksand/images/`)
+- `force`: Rebuild and bypass Docker's layer cache
+- `log`: Optional logger for progress output
+- `platform`: Docker platform such as `linux/amd64`
+- `pull`: Whether to pass `--pull` to `docker build` (defaults to `force`)
 
 Returns the `Path` to the built qcow2 image.
 
@@ -177,11 +183,8 @@ Returns the `Path` to the Rust agent source directory (`quicksand-guest-agent/`)
 
 ## How It Works
 
-1. With `--name`, generates a wrapper Dockerfile: `FROM <your image>`, then runs `provision/provision.sh`, which detects apk or apt-get and installs the kernel, init system, networking, sudo user, and agent service. The agent is compiled in a `rust:alpine` stage as a static binary.
-2. Builds the Docker image
-3. Creates a container and exports its filesystem
-4. Extracts kernel and initrd from `/boot`
-5. Converts the filesystem to a bootable qcow2 VM image
+1. **Pristine mode (default with `--name` when `quicksand-kernel` is installed):** pulls the Docker image (or builds your Dockerfile), exports its container filesystem untouched, converts it to a qcow2 disk, and writes a manifest recording the image's Docker config (`ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, `CMD`) and `kernel: "quicksand-kernel"`. At boot, `quicksand-kernel` supplies the Linux kernel, `quicksand-init`, guest agent, and on-demand modules outside the root disk.
+2. **Provisioned mode (`--provision`, or fallback when `quicksand-kernel` is absent):** generates a wrapper Dockerfile (`FROM <your image>`) that compiles the static Rust guest agent in a `rust:alpine` stage and runs `provision/provision.sh` (Alpine/Debian-family) to install a kernel, init system, networking, sudo user, and agent service, then exports the filesystem, extracts `/boot` kernel/initrd, and converts the rootfs to qcow2.
 
 ## Requirements
 

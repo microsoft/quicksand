@@ -107,8 +107,9 @@ def main() -> int:
         help="Build a VM image from a Docker image or Dockerfile",
         description=(
             "With --name, SOURCE may be any Docker image reference (python:3.12) or a "
-            "Dockerfile with any FROM. The image is provisioned as a quicksand guest and "
-            "stored under .quicksand/images/<name>/, ready for Sandbox(image=<name>). "
+            "Dockerfile with any FROM. Stores the filesystem unmodified (pristine) by "
+            "default when quicksand-kernel is installed, or provisions it with "
+            "--provision, under .quicksand/images/<name>/ ready for Sandbox(image=<name>). "
             "Without --name, SOURCE must be a Dockerfile that already installs a kernel "
             "and the quicksand agent, and the raw qcow2 is written to -o/--output."
         ),

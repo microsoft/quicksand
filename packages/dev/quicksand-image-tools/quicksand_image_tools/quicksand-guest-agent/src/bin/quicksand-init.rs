@@ -26,6 +26,25 @@
 const GUEST_DNS: &str = "10.0.2.3";
 const DEFAULT_HOSTNAME: &str = "quicksand";
 
+/// Create standard Linux procfs stdio symlinks inside a freshly mounted `/dev`.
+///
+/// Mounting devtmpfs hides any `/dev` entries shipped in the container image,
+/// and pristine guests have no udev or container runtime to recreate these.
+#[cfg(unix)]
+fn create_dev_stdio_symlinks(dev: &std::path::Path) {
+    for (name, target) in [
+        ("fd", "/proc/self/fd"),
+        ("stdin", "/proc/self/fd/0"),
+        ("stdout", "/proc/self/fd/1"),
+        ("stderr", "/proc/self/fd/2"),
+    ] {
+        let link = dev.join(name);
+        if std::fs::symlink_metadata(&link).is_err() {
+            let _ = std::os::unix::fs::symlink(target, &link);
+        }
+    }
+}
+
 /// Populate `/etc/resolv.conf` and `/etc/hosts` inside the guest rootfs.
 ///
 /// Unlinks any existing or dangling symlink before writing (systemd images
@@ -137,8 +156,8 @@ fn resolve_module_targets(
 #[cfg(target_os = "linux")]
 mod imp {
     use super::{
-        DEFAULT_HOSTNAME, cmdline_has_token, normalize_mod_name, parse_modprobe_args,
-        resolve_module_targets, write_etc_defaults,
+        DEFAULT_HOSTNAME, cmdline_has_token, create_dev_stdio_symlinks, normalize_mod_name,
+        parse_modprobe_args, resolve_module_targets, write_etc_defaults,
     };
     use std::collections::{HashMap, HashSet};
     use std::ffi::CString;
@@ -329,6 +348,7 @@ mod imp {
                 log(&format!("warning: {}", e));
             }
         }
+        create_dev_stdio_symlinks(Path::new("/dev"));
     }
 
     // -----------------------------------------------------------------------
@@ -382,12 +402,15 @@ mod imp {
     // Step 3: device symlinks udev would normally create
     // -----------------------------------------------------------------------
 
-    fn link_virtio_ports() {
+    fn link_virtio_ports_once() -> (usize, usize) {
         let Ok(entries) = fs::read_dir("/sys/class/virtio-ports") else {
-            return;
+            return (0, 0);
         };
         let _ = fs::create_dir_all("/dev/virtio-ports");
+        let mut total = 0;
+        let mut linked = 0;
         for entry in entries.flatten() {
+            total += 1;
             let port = entry.file_name().to_string_lossy().to_string();
             let name_path = entry.path().join("name");
             if let Ok(name) = fs::read_to_string(&name_path) {
@@ -396,12 +419,33 @@ mod imp {
                     continue;
                 }
                 let link = format!("/dev/virtio-ports/{}", name);
-                let _ = fs::remove_file(&link);
+                if fs::symlink_metadata(&link).is_ok() {
+                    linked += 1;
+                    continue;
+                }
                 match std::os::unix::fs::symlink(format!("../{}", port), &link) {
-                    Ok(()) => log(&format!("linked {} -> /dev/{}", link, port)),
+                    Ok(()) => {
+                        log(&format!("linked {} -> /dev/{}", link, port));
+                        linked += 1;
+                    }
                     Err(e) => log(&format!("symlink {}: {}", link, e)),
                 }
             }
+        }
+        (total, linked)
+    }
+
+    fn link_virtio_ports(timeout: Duration) {
+        // QEMU delivers VIRTIO_CONSOLE_PORT_NAME asynchronously over the
+        // control virtqueue; poll briefly if vport entries exist but have not
+        // yet received their names (0ms overhead when already named or absent).
+        let start = Instant::now();
+        loop {
+            let (total, linked) = link_virtio_ports_once();
+            if total == 0 || linked == total || start.elapsed() >= timeout {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -739,7 +783,7 @@ mod imp {
         log("quicksand-init starting");
 
         load_boot_modules();
-        link_virtio_ports();
+        link_virtio_ports(Duration::from_secs(2));
 
         bring_up_loopback();
         let net_disabled = network_disabled();
@@ -758,6 +802,8 @@ mod imp {
                 thread::sleep(Duration::from_secs(3600));
             }
         }
+        // Re-scan once in case a virtio-serial port appeared while mounting root.
+        link_virtio_ports(Duration::ZERO);
         if let Err(e) = stage_agent(net_disabled) {
             log(&format!("FATAL: {}", e));
             loop {
@@ -783,6 +829,8 @@ fn main() {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
+    #[cfg(unix)]
+    let _ = create_dev_stdio_symlinks;
     let _ = (
         write_etc_defaults,
         normalize_mod_name,
@@ -895,6 +943,37 @@ mod tests {
         );
         assert!(!dir.join("resolv.conf").exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_dev_stdio_symlinks_populates_standard_links() {
+        let dir = std::env::temp_dir().join(format!(
+            "quicksand-init-dev-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        create_dev_stdio_symlinks(&dir);
+
+        assert_eq!(
+            std::fs::read_link(dir.join("fd")).unwrap(),
+            std::path::PathBuf::from("/proc/self/fd")
+        );
+        assert_eq!(
+            std::fs::read_link(dir.join("stdin")).unwrap(),
+            std::path::PathBuf::from("/proc/self/fd/0")
+        );
+        assert_eq!(
+            std::fs::read_link(dir.join("stdout")).unwrap(),
+            std::path::PathBuf::from("/proc/self/fd/1")
+        );
+        assert_eq!(
+            std::fs::read_link(dir.join("stderr")).unwrap(),
+            std::path::PathBuf::from("/proc/self/fd/2")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

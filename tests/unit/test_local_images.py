@@ -29,19 +29,24 @@ def _write_local_image(
     arch: str | None = HOST_ARCH,
     initrd: bool = True,
     digest: str = "sha256:abc",
+    kernel: str | None = None,
+    config=None,
 ) -> Path:
     image_dir = root / ".quicksand" / FilePatterns.LOCAL_IMAGES_DIR / name
     image_dir.mkdir(parents=True)
     (image_dir / FilePatterns.LOCAL_IMAGE_QCOW2).write_bytes(b"qcow2")
-    (image_dir / "image.kernel").write_bytes(b"kernel")
-    if initrd:
-        (image_dir / "image.initrd").write_bytes(b"initrd")
+    if kernel is None:
+        (image_dir / "image.kernel").write_bytes(b"kernel")
+        if initrd:
+            (image_dir / "image.initrd").write_bytes(b"initrd")
     manifest = LocalImageManifest(
         version=LOCAL_IMAGE_VERSION,
         name=name,
         source="python:3.12",
         arch=arch,
         digest=digest,
+        kernel=kernel,
+        config=config,
     )
     (image_dir / FilePatterns.MANIFEST).write_text(json.dumps(manifest.model_dump()))
     return image_dir
@@ -288,7 +293,18 @@ class TestGetKernelErrors:
 
 
 class TestCleanNamed:
-    def test_removes_image_and_save_with_name(self, home, workspace, monkeypatch):
+    def test_removes_single_match(self, home, workspace, monkeypatch):
+        from quicksand.cli import clean as clean_mod
+
+        monkeypatch.setattr(clean_mod, "LOCAL_DIR", workspace / ".quicksand")
+        monkeypatch.setattr(clean_mod, "GLOBAL_DIR", home / ".quicksand")
+        image_dir = _write_local_image(home, "py312")
+
+        assert clean_mod.clean_named("py312") is True
+        assert not image_dir.exists()
+        assert clean_mod.clean_named("py312") is False
+
+    def test_refuses_ambiguous_matches_unless_global_or_all(self, home, workspace, monkeypatch):
         from quicksand.cli import clean as clean_mod
 
         monkeypatch.setattr(clean_mod, "LOCAL_DIR", workspace / ".quicksand")
@@ -296,7 +312,52 @@ class TestCleanNamed:
         image_dir = _write_local_image(home, "py312")
         save_dir = _write_save(workspace, "py312", parent="py312")
 
-        assert clean_mod.clean_named("py312") is True
+        with pytest.raises(ValueError, match="Multiple images/saves named 'py312'"):
+            clean_mod.clean_named("py312")
+        assert image_dir.exists()
+        assert save_dir.exists()
+
+        # --global narrows to ~/.quicksand/ only
+        assert clean_mod.clean_named("py312", global_=True) is True
+        assert not image_dir.exists()
+        assert save_dir.exists()
+
+        # Recreate global image and remove both with --all
+        image_dir = _write_local_image(home, "py312")
+        assert clean_mod.clean_named("py312", all_=True) is True
         assert not image_dir.exists()
         assert not save_dir.exists()
-        assert clean_mod.clean_named("py312") is False
+
+
+class TestCrossArchResolutionAndSave:
+    def test_step6_preserves_pristine_and_config_for_local_quicksand_prefixed_image(
+        self, home, workspace, monkeypatch
+    ):
+        from quicksand_core._types import ImageConfig
+        from quicksand_core.host.arch import Architecture
+        from quicksand_core.qemu import image_resolver
+
+        other = "amd64" if Architecture.from_str("arm64") == Architecture.ARM64 else "arm64"
+        monkeypatch.setattr(image_resolver, "_detect_architecture", lambda: Architecture.ARM64)
+        fake_kernel = home / "vmlinuz"
+        fake_initrd = home / "initrd"
+        fake_kernel.touch()
+        fake_initrd.touch()
+        monkeypatch.setattr(
+            image_resolver,
+            "_quicksand_kernel_artifacts",
+            lambda manifest, arch: (fake_kernel, fake_initrd),
+        )
+        _write_local_image(
+            home,
+            "quicksand-custom",
+            arch=other,
+            kernel=image_resolver.QUICKSAND_KERNEL,
+            config=ImageConfig(env={"FOO": "bar"}, workdir="/app"),
+        )
+
+        resolved = ImageResolver().resolve("custom", arch=other)
+        assert resolved.guest_arch == other
+        assert resolved.pristine is True
+        assert resolved.config is not None
+        assert resolved.config.workdir == "/app"

@@ -960,8 +960,10 @@ async fn sync_handler(
     }
     let Some(_guard) = ExclusiveGuard::try_acquire(&state.exclusive_busy) else {
         return (
-            axum::http::StatusCode::CONFLICT,
-            Json(serde_json::json!({"error": "Another exclusive operation is in progress"})),
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse {
+                detail: "Exclusive command in progress".to_string(),
+            }),
         )
             .into_response();
     };
@@ -978,8 +980,10 @@ async fn fstrim_handler(
     }
     let Some(_guard) = ExclusiveGuard::try_acquire(&state.exclusive_busy) else {
         return (
-            axum::http::StatusCode::CONFLICT,
-            Json(serde_json::json!({"error": "Another exclusive operation is in progress"})),
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse {
+                detail: "Exclusive command in progress".to_string(),
+            }),
         )
             .into_response();
     };

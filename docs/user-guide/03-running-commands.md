@@ -21,7 +21,7 @@ Pass a list of strings to execute a program directly via `execvp`, bypassing `/b
 result = await sb.execute(["/usr/bin/python3", "-c", "print('hi')"])
 ```
 
-This avoids shell quoting issues and works on pristine distroless or scratch images that do not ship `/bin/sh`. The `shell=` parameter applies only to string commands and raises `ValueError` when combined with a list.
+This avoids shell quoting issues and works on pristine distroless or scratch images that do not ship `/bin/sh`. The `shell=` parameter applies only to string commands and is ignored when a list is passed.
 
 ## Docker image ENV, WORKDIR, and `image_config`
 

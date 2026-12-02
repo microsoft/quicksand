@@ -13,6 +13,7 @@ import json
 import logging
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -132,19 +133,23 @@ async def test_pristine_rootfs_boots_with_quicksand_kernel(pristine_alpine):
         assert "quicksand-guest-agent" in out.stdout
         assert "/run/quicksand/modprobe" in out.stdout
 
-        # /dev/pts, /dev/shm, hostname, loopback, and eth0 are configured by init.
+        # /dev/pts, /dev/shm, /dev/{fd,stdin,stdout,stderr}, hostname, loopback, and eth0.
         out = await sb.execute(
             "grep -q ' /dev/pts devpts ' /proc/mounts && "
             "grep -q ' /dev/shm tmpfs ' /proc/mounts && "
+            "test -L /dev/fd && test -L /dev/stdin && "
+            "test -L /dev/stdout && test -L /dev/stderr && "
+            "echo ok > /dev/stdout && "
             "hostname && "
             "ip -4 addr show lo | grep -c 127.0.0.1 && "
             "ip -4 addr show eth0 | grep -c 10.0.2.15"
         )
         assert out.exit_code == 0, out.stderr
         lines = out.stdout.strip().splitlines()
-        assert lines[0] == "quicksand"
-        assert lines[1] == "1"
+        assert lines[0] == "ok"
+        assert lines[1] == "quicksand"
         assert lines[2] == "1"
+        assert lines[3] == "1"
 
         out = await sb.execute("cat /etc/resolv.conf")
         assert "10.0.2.3" in out.stdout
@@ -158,11 +163,28 @@ async def test_pristine_rootfs_boots_with_quicksand_kernel(pristine_alpine):
     assert elapsed < 30, f"boot took {elapsed:.1f}s"
 
 
-async def test_ondemand_cifs_and_9p_mounts(pristine_alpine, tmp_path):
-    """CIFS and 9p load their kernel modules on demand via /run/quicksand/modprobe."""
+async def test_ondemand_cifs_mount(pristine_alpine, tmp_path):
+    """CIFS loads its kernel modules on demand via /run/quicksand/modprobe."""
     cifs_dir = tmp_path / "cifs"
     cifs_dir.mkdir()
     (cifs_dir / "hello.txt").write_text("hello cifs\n")
+
+    async with Sandbox(image=str(pristine_alpine), memory="512M") as sb:
+        handle = await sb.mount(str(cifs_dir), "/mnt/cifs")
+        out = await sb.execute("cat /mnt/cifs/hello.txt && echo cifsback > /mnt/cifs/back.txt")
+        assert out.exit_code == 0, out.stderr
+        assert "hello cifs" in out.stdout
+        await sb.unmount(handle)
+
+        out = await sb.execute("cut -d' ' -f1 /proc/modules")
+        assert "cifs" in set(out.stdout.split())
+
+    assert (cifs_dir / "back.txt").read_text().strip() == "cifsback"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="9p mounts are not supported on Windows")
+async def test_ondemand_9p_mount(pristine_alpine, tmp_path):
+    """9p loads its kernel modules on demand via /run/quicksand/modprobe."""
     p9_dir = tmp_path / "p9"
     p9_dir.mkdir()
     (p9_dir / "hello.txt").write_text("hello 9p\n")
@@ -176,18 +198,9 @@ async def test_ondemand_cifs_and_9p_mounts(pristine_alpine, tmp_path):
         assert out.exit_code == 0, out.stderr
         assert "hello 9p" in out.stdout
 
-        handle = await sb.mount(str(cifs_dir), "/mnt/cifs")
-        out = await sb.execute("cat /mnt/cifs/hello.txt && echo cifsback > /mnt/cifs/back.txt")
-        assert out.exit_code == 0, out.stderr
-        assert "hello cifs" in out.stdout
-        await sb.unmount(handle)
-
         out = await sb.execute("cut -d' ' -f1 /proc/modules")
-        loaded = set(out.stdout.split())
-        assert "cifs" in loaded
-        assert "9p" in loaded
+        assert "9p" in set(out.stdout.split())
 
-    assert (cifs_dir / "back.txt").read_text().strip() == "cifsback"
     assert (p9_dir / "back.txt").read_text().strip() == "p9back"
 
 

@@ -316,7 +316,7 @@ Cross-platform SMB file sharing. `SMBServer` is the abstract base class. `Quicks
 
 Minimal Rust binary running inside the VM (alongside `src/bin/quicksand-init.rs` for pristine container images):
 - Virtio-serial JSON-RPC listener (primary) and Axum HTTP server fallback (~1MB static binary)
-- Bearer token authentication (token passed via kernel cmdline, read from `/proc/cmdline`), advertising supported capabilities (`stdin_streaming`, `argv`, `mount`, `resize_fs`, `sync`)
+- Bearer token authentication (token passed via kernel cmdline, read from `/proc/cmdline`), advertising supported capabilities (`stdin_streaming`, `argv`, `shell`, `env`, `mount`, `resize_fs`, `sync`)
 - Multi-threaded tokio runtime for concurrent request handling
 - Compiled during Docker image and `quicksand-kernel` builds via a multi-stage build
 

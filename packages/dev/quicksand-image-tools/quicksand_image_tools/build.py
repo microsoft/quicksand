@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import uuid
 from pathlib import Path
 
 from quicksand_core._types import FilePatterns
@@ -60,9 +61,10 @@ def build_image(
     output_path: Path | None = None,
     cache_dir: Path | None = None,
     force: bool = False,
-    pull: bool | None = None,
-    platform: str | None = None,
     log: logging.Logger | None = None,
+    *,
+    platform: str | None = None,
+    pull: bool | None = None,
 ) -> Path:
     """
     Build a VM image from a Dockerfile.
@@ -81,8 +83,10 @@ def build_image(
         cache_dir: Directory for cached images. Defaults to ~/.cache/quicksand/images/
         force: Rebuild the image, pull parent images, and bypass Docker's layer cache.
                Also enabled by QUICKSAND_REBUILD_IMAGES=1.
+        log: Optional logger for progress output.
         platform: Docker platform for the build (e.g. ``linux/amd64``).
                   Defaults to the host platform.
+        pull: Whether to pass ``--pull`` to ``docker build`` (defaults to *force*).
 
     Returns:
         Path to the built qcow2 image.
@@ -110,11 +114,12 @@ def build_image(
     dockerfile_content = dockerfile_path.read_text()
     context_dir = dockerfile_path.parent
 
-    # Compute hash for caching. Includes the agent source because the
-    # Dockerfile compiles the agent from a build-context copy that the
-    # Dockerfile text doesn't reference — so agent changes must bust the cache.
+    # Compute hash for caching. Includes the agent source (compiled from a
+    # build-context copy not referenced in the Dockerfile text) and the target
+    # platform so sequential builds for different CPUs cannot reuse each other.
+    platform_key = f"\0platform={platform.strip()}" if platform else ""
     content_hash = hashlib.sha256(
-        dockerfile_content.encode() + _agent_source_hash().encode()
+        dockerfile_content.encode() + _agent_source_hash().encode() + platform_key.encode()
     ).hexdigest()[:16]
 
     explicit_output = output_path is not None
@@ -162,8 +167,9 @@ def build_image(
         ) as tmpdir:
             tmpdir_path = Path(tmpdir)
 
-            # Build Docker image
-            tag = f"quicksand-build:{content_hash}"
+            # Build Docker image with a unique per-invocation tag so concurrent
+            # builds never overwrite or delete each other's intermediate image.
+            tag = f"quicksand-build:{content_hash}-{uuid.uuid4().hex[:8]}"
             _run_docker_build(
                 dockerfile_path,
                 context_dir,
@@ -176,7 +182,7 @@ def build_image(
 
             try:
                 log.info("[2/5] Exporting filesystem...")
-                _create_and_export_container(tag, tmpdir_path)
+                _create_and_export_container(tag, tmpdir_path, platform=platform)
 
                 log.info("[3/5] Converting to VM image...")
                 tar_path = tmpdir_path / "rootfs.tar"
@@ -233,12 +239,13 @@ def _create_and_export_container(image_tag: str, tmpdir: Path, platform: str | N
     """Create a container and export its filesystem to ``tmpdir/rootfs.tar``.
 
     *platform* selects the variant of a multi-arch tag (``linux/amd64``);
-    without it Docker picks the host's.
+    without it Docker picks the host's. Supplies a placeholder command so
+    filesystem-only images without ``CMD`` or ``ENTRYPOINT`` can be created.
     """
     cmd = ["docker", "create"]
     if platform:
         cmd += ["--platform", platform]
-    cmd.append(image_tag)
+    cmd.extend([image_tag, "/quicksand-noop"])
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeError(f"Failed to create container: {result.stderr}")
@@ -257,8 +264,8 @@ def _create_and_export_container(image_tag: str, tmpdir: Path, platform: str | N
         if result.returncode != 0:
             raise RuntimeError(f"Failed to export container: {result.stderr.decode()}")
     finally:
-        # Remove container
-        subprocess.run(["docker", "rm", "-f", container_id], capture_output=True)
+        # Remove container and any anonymous volumes declared by VOLUME.
+        subprocess.run(["docker", "rm", "-f", "-v", container_id], capture_output=True)
 
     return container_id
 
@@ -350,14 +357,29 @@ def _find_qemu_img() -> str:
     return qemu_img
 
 
-def _tar_unpacked_size(tar_path: Path) -> int:
-    """Compute the unpacked regular-file size of a tar archive without extracting it."""
-    total = 0
+def _tar_unpacked_stats(tar_path: Path) -> tuple[int, int]:
+    """Return ``(regular_file_bytes, entry_count)`` from tar headers without extracting."""
+    total_bytes = 0
+    entry_count = 0
     with tarfile.open(tar_path, "r:*") as tf:
         for member in tf:
+            entry_count += 1
             if member.isfile():
-                total += member.size
-    return total
+                total_bytes += member.size
+    return total_bytes, entry_count
+
+
+def _get_dir_stats(path: Path) -> tuple[int, int]:
+    """Return ``(regular_file_bytes, entry_count)`` for an extracted rootfs tree."""
+    total_bytes = 0
+    entry_count = 0
+    for root, dirs, files in os.walk(path):
+        entry_count += len(dirs) + len(files)
+        for name in files:
+            fp = Path(root) / name
+            if not fp.is_symlink():
+                total_bytes += fp.stat().st_size
+    return total_bytes, entry_count
 
 
 def rootfs_tar_to_qcow2(
@@ -371,8 +393,10 @@ def rootfs_tar_to_qcow2(
     """
     log = log or logger
     qemu_img = _find_qemu_img()
-    rootfs_size = _tar_unpacked_size(tar_path)
-    _rootfs_size_to_qcow2(tar_path, rootfs_size, qcow2_path, qemu_img, log=log)
+    rootfs_size, entry_count = _tar_unpacked_stats(tar_path)
+    _rootfs_size_to_qcow2(
+        tar_path, rootfs_size, qcow2_path, qemu_img, entry_count=entry_count, log=log
+    )
 
 
 def _rootfs_to_qcow2(
@@ -383,7 +407,27 @@ def _rootfs_to_qcow2(
     log: logging.Logger = logger,
 ) -> None:
     """Size the filesystem from the extracted tree, build ext4 in Docker, convert."""
-    _rootfs_size_to_qcow2(tar_path, _get_dir_size(rootfs_dir), qcow2_path, qemu_img, log=log)
+    rootfs_size, entry_count = _get_dir_stats(rootfs_dir)
+    _rootfs_size_to_qcow2(
+        tar_path, rootfs_size, qcow2_path, qemu_img, entry_count=entry_count, log=log
+    )
+
+
+def _ext4_sizing(rootfs_size: int, entry_count: int = 0) -> tuple[int, int | None]:
+    """Return ``(fs_size_mb, explicit_inodes)`` for an ext4 rootfs image.
+
+    Accounts for both file payload and inode count so small-file-heavy images
+    do not exhaust the default 16 KiB-per-inode table on a 1 GiB disk.
+    """
+    min_inodes = max(65536, int(entry_count * 1.5) + 4096)
+    inode_headroom = min_inodes * 2048
+    fs_size_bytes = max(int(rootfs_size * 1.5) + inode_headroom, 1024 * 1024 * 1024)
+    fs_size_bytes = ((fs_size_bytes + 256 * 1024 * 1024 - 1) // (256 * 1024 * 1024)) * (
+        256 * 1024 * 1024
+    )
+    default_inodes = fs_size_bytes // 16384
+    explicit_inodes = min_inodes if min_inodes > default_inodes else None
+    return fs_size_bytes // (1024 * 1024), explicit_inodes
 
 
 def _rootfs_size_to_qcow2(
@@ -391,6 +435,8 @@ def _rootfs_size_to_qcow2(
     rootfs_size: int,
     qcow2_path: Path,
     qemu_img: str,
+    *,
+    entry_count: int = 0,
     log: logging.Logger = logger,
 ) -> None:
     """Build ext4 in Docker for *rootfs_size* bytes of content, then convert to qcow2."""
@@ -399,16 +445,11 @@ def _rootfs_size_to_qcow2(
     ) as tmpdir:
         tmpdir_path = Path(tmpdir)
 
-        # Calculate filesystem size
-        fs_size_bytes = max(int(rootfs_size * 1.5), 1024 * 1024 * 1024)
-        fs_size_bytes = ((fs_size_bytes + 256 * 1024 * 1024 - 1) // (256 * 1024 * 1024)) * (
-            256 * 1024 * 1024
-        )
-        fs_size_mb = fs_size_bytes // (1024 * 1024)
+        fs_size_mb, explicit_inodes = _ext4_sizing(rootfs_size, entry_count)
 
         # Create ext4 image inside Docker to preserve root ownership
         raw_path = tmpdir_path / "rootfs.ext4"
-        _create_ext4_in_docker(tar_path, raw_path, fs_size_mb, log=log)
+        _create_ext4_in_docker(tar_path, raw_path, fs_size_mb, inodes=explicit_inodes, log=log)
 
         # Convert to qcow2
         log.debug("Converting to qcow2 (compressed)...")
@@ -432,7 +473,12 @@ def _rootfs_size_to_qcow2(
 
 
 def _create_ext4_in_docker(
-    tar_path: Path, output_path: Path, size_mb: int, log: logging.Logger = logger
+    tar_path: Path,
+    output_path: Path,
+    size_mb: int,
+    *,
+    inodes: int | None = None,
+    log: logging.Logger = logger,
 ) -> None:
     """Create an ext4 filesystem image from a tar file using Docker.
 
@@ -441,9 +487,8 @@ def _create_ext4_in_docker(
     don't exist on the Docker host where the daemon runs.
     """
     builder_image = "ubuntu:24.04"
-    import time as _time
-
-    container_name = f"quicksand-builder-{int(_time.time())}"
+    container_name = f"quicksand-builder-{uuid.uuid4().hex[:12]}"
+    inode_flag = f"-N {inodes} " if inodes is not None else ""
 
     # Use /tmp which always exists in the container
     build_script = f"""#!/bin/bash
@@ -452,14 +497,12 @@ apt-get update -qq
 apt-get install -y -qq e2fsprogs zerofree >/dev/null
 mkdir -p /rootfs
 tar -xf /tmp/rootfs.tar -C /rootfs
-mke2fs -q -t ext4 -d /rootfs -L rootfs -O ^metadata_csum,^64bit /tmp/rootfs.ext4 {size_mb}M
+mke2fs -q -t ext4 {inode_flag}-d /rootfs -L rootfs \\
+  -O ^metadata_csum,^64bit /tmp/rootfs.ext4 {size_mb}M
 zerofree /tmp/rootfs.ext4
 """
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    # Remove any leftover container from a previous failed build
-    subprocess.run(["docker", "rm", "-f", container_name], capture_output=True)
 
     # Create container (but don't start it yet)
     result = subprocess.run(
@@ -504,8 +547,8 @@ zerofree /tmp/rootfs.ext4
             raise RuntimeError(f"Failed to copy ext4 from container:\n{result.stderr}")
 
     finally:
-        # Always clean up the container
-        subprocess.run(["docker", "rm", "-f", container_name], capture_output=True)
+        # Always clean up the container and any anonymous volumes
+        subprocess.run(["docker", "rm", "-f", "-v", container_name], capture_output=True)
 
     if not output_path.exists():
         raise RuntimeError(f"Docker build completed but output file not found: {output_path}")

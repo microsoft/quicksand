@@ -74,27 +74,43 @@ def _validate_clean_name(name: str) -> str:
     return name
 
 
-def clean_named(name: str) -> bool:
+def clean_named(name: str, *, global_: bool = False, all_: bool = False) -> bool:
     """Remove the local image or save called *name*.
 
-    Looks in the workspace ``.quicksand/`` first, then ``~/.quicksand/``, under
-    both ``images/`` and ``sandboxes/``. Returns True if anything was removed.
+    Searches the workspace ``.quicksand/`` and ``~/.quicksand/`` (or only
+    ``~/.quicksand/`` when *global_* is True) under both ``images/`` and
+    ``sandboxes/``. If multiple targets match and *all_* is False, raises
+    ``ValueError`` listing the matching paths rather than silently deleting
+    more than one copy. Returns True if anything was removed.
     """
     from quicksand_core._types import FilePatterns
 
     _validate_clean_name(name)
 
-    removed = False
-    for root in (LOCAL_DIR, GLOBAL_DIR):
+    roots = (GLOBAL_DIR,) if global_ else (LOCAL_DIR, GLOBAL_DIR)
+    matches: list[Path] = []
+    seen: set[Path] = set()
+    for root in roots:
         for sub in (FilePatterns.LOCAL_IMAGES_DIR, FilePatterns.SAVES_DIR):
             base = (root / sub).resolve()
             target = (root / sub / name).resolve()
-            if target.parent != base:
+            if target.parent != base or target in seen:
                 continue
             if target.is_dir():
-                _remove(target)
-                removed = True
-    return removed
+                matches.append(target)
+                seen.add(target)
+
+    if not matches:
+        return False
+    if len(matches) > 1 and not all_:
+        listed = "\n".join(f"  - {p}" for p in matches)
+        raise ValueError(
+            f"Multiple images/saves named {name!r} found:\n{listed}\n"
+            f"Pass --all to remove all of them, or --global to target ~/.quicksand/ only."
+        )
+    for target in matches:
+        _remove(target)
+    return True
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
@@ -113,7 +129,13 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         "--global",
         dest="global_",
         action="store_true",
-        help="Also remove ~/.quicksand/ (ignored when NAME is given)",
+        help="Also remove ~/.quicksand/ (or limit NAME lookup to ~/.quicksand/)",
+    )
+    parser.add_argument(
+        "--all",
+        dest="all_",
+        action="store_true",
+        help="When NAME matches multiple images/saves, remove all matches",
     )
 
 
@@ -121,7 +143,11 @@ def cmd(args: argparse.Namespace) -> int:
     """Clean quicksand data directories."""
     if args.name:
         try:
-            removed = clean_named(args.name)
+            removed = clean_named(
+                args.name,
+                global_=getattr(args, "global_", False),
+                all_=getattr(args, "all_", False),
+            )
         except ValueError as e:
             print(f"Error: {e}")
             return 1

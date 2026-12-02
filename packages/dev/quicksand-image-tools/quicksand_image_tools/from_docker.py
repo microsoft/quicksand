@@ -24,10 +24,13 @@ import datetime as _dt
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
 import tempfile
+import uuid
+from collections.abc import Iterator
 from pathlib import Path
 
 from quicksand_core._types import FilePatterns, ImageConfig, LocalImageManifest
@@ -164,7 +167,9 @@ def build_image_from_docker(
         dockerfile = Path(source).resolve()
         source_str = str(dockerfile)
         log.info("Building Dockerfile %s ...", dockerfile)
-        base_ref = source_tag = _build_user_dockerfile(dockerfile, platform=platform, log=log)
+        base_ref = source_tag = _build_user_dockerfile(
+            dockerfile, platform=platform, pull=rebuild, log=log
+        )
     else:
         base_ref = source_str
         _ensure_pulled(base_ref, platform=platform, force=rebuild, log=log)
@@ -220,18 +225,22 @@ def _provision_and_store(
             kernel_version = _quicksand_kernel_version(f"linux/{image_arch}")
 
     pristine = kernel_version is not None
+    # Preserve the image's actual architecture for downstream Docker operations
+    # (especially provisioned mode's rust:alpine agent build) even when the
+    # caller imported a local cross-arch tag without passing --platform.
+    effective_platform = platform or (f"linux/{image_arch}" if image_arch else None)
 
     image_dir = local_images_root(workspace) / name
     if not rebuild and _is_up_to_date(image_dir, digest, pristine=pristine, arch=image_arch):
         log.info("Image '%s' is up to date (source %s); skipping build.", name, digest)
         return image_dir
 
-    # Build into a staging directory and swap it in only on success, so a
-    # failed rebuild never leaves a half-written image under the real name.
-    staging = image_dir.with_name(image_dir.name + ".building")
-    if staging.exists():
-        shutil.rmtree(staging)
-    staging.mkdir(parents=True)
+    # Build into a private per-invocation staging directory outside the public
+    # image namespace (dot-prefixed dirs cannot collide with valid image names)
+    # on the same filesystem so publication is an atomic rename.
+    staging_root = image_dir.parent / ".staging"
+    staging_root.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f"{name}.", dir=staging_root))
 
     try:
         qcow2 = staging / FilePatterns.LOCAL_IMAGE_QCOW2
@@ -240,7 +249,7 @@ def _provision_and_store(
                 prefix="quicksand-from-docker-", ignore_cleanup_errors=True
             ) as tmp:
                 log.info("Exporting %s unmodified (boots with quicksand-kernel) ...", base_ref)
-                _create_and_export_container(base_ref, Path(tmp), platform=platform)
+                _create_and_export_container(base_ref, Path(tmp), platform=effective_platform)
                 rootfs_tar_to_qcow2(Path(tmp) / "rootfs.tar", qcow2, log=log)
         else:
             with tempfile.TemporaryDirectory(
@@ -258,9 +267,9 @@ def _provision_and_store(
                     wrapper,
                     output_path=qcow2,
                     force=True,
-                    pull=False,
-                    platform=platform,
                     log=log,
+                    platform=effective_platform,
+                    pull=False,
                 )
 
             # build_image leaves a cache sidecar next to explicit outputs; the
@@ -283,7 +292,7 @@ def _provision_and_store(
             json.dumps(manifest.model_dump(), indent=2) + "\n"
         )
 
-        _swap_directory(staging, image_dir)
+        _swap_directory(staging, image_dir, staging_root=staging_root)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
@@ -292,22 +301,49 @@ def _provision_and_store(
     return image_dir
 
 
-def _swap_directory(staging: Path, target: Path) -> None:
+@contextlib.contextmanager
+def _publish_lock(lock_path: Path) -> Iterator[None]:
+    """Serialize concurrent directory swaps for the same target image name."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+") as fh:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)  # type: ignore[attr-defined]
+            try:
+                yield
+            finally:
+                fh.seek(0)
+                with contextlib.suppress(OSError):
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _swap_directory(staging: Path, target: Path, *, staging_root: Path | None = None) -> None:
     """Replace *target* with *staging*, rolling back *target* if the rename fails."""
-    backup = target.with_name(target.name + ".old")
-    if backup.exists():
-        shutil.rmtree(backup)
-    had_existing = target.exists()
-    if had_existing:
-        target.rename(backup)
-    try:
-        staging.rename(target)
-    except BaseException:
-        if had_existing and backup.exists() and not target.exists():
-            backup.rename(target)
-        raise
-    if had_existing:
-        shutil.rmtree(backup, ignore_errors=True)
+    root = staging_root if staging_root is not None else target.parent / ".staging"
+    root.mkdir(parents=True, exist_ok=True)
+    with _publish_lock(root / f"{target.name}.lock"):
+        backup = root / f"{target.name}.{uuid.uuid4().hex[:8]}.old"
+        had_existing = target.exists()
+        if had_existing:
+            target.rename(backup)
+        try:
+            staging.rename(target)
+        except BaseException:
+            if had_existing and backup.exists() and not target.exists():
+                backup.rename(target)
+            raise
+        if had_existing:
+            shutil.rmtree(backup, ignore_errors=True)
 
 
 # =============================================================================
@@ -424,11 +460,20 @@ def _ensure_pulled(ref: str, *, platform: str | None, force: bool, log: logging.
         )
 
 
-def _build_user_dockerfile(dockerfile: Path, *, platform: str | None, log: logging.Logger) -> str:
-    """Build the user's Dockerfile to a local tag and return that tag."""
+def _build_user_dockerfile(
+    dockerfile: Path,
+    *,
+    platform: str | None,
+    pull: bool = False,
+    log: logging.Logger,
+) -> str:
+    """Build the user's Dockerfile to a unique local tag and return that tag."""
     content = dockerfile.read_bytes()
-    tag = f"quicksand-source:{hashlib.sha256(content).hexdigest()[:16]}"
-    cmd = ["docker", "build", "-f", str(dockerfile), "-t", tag]
+    tag = f"quicksand-source:{hashlib.sha256(content).hexdigest()[:12]}-{uuid.uuid4().hex[:8]}"
+    cmd = ["docker", "build"]
+    if pull:
+        cmd.append("--pull")
+    cmd.extend(["-f", str(dockerfile), "-t", tag])
     if platform:
         cmd += ["--platform", platform]
     cmd.append(str(dockerfile.parent))
@@ -449,16 +494,20 @@ def _docker_image_id(ref: str) -> str:
 
 
 def _docker_image_arch(ref: str) -> str | None:
-    """Return the image architecture as ``amd64``/``arm64``, or None if unknown."""
+    """Return the image architecture as ``amd64``/``arm64``, or None if unreported."""
     raw = _docker(
         ["image", "inspect", "--format", "{{.Architecture}}", ref],
         error=f"Docker image not found: {ref}",
     )
+    if not raw:
+        return None
     try:
         return Architecture.from_str(raw).image_arch
-    except ValueError:
-        logger.warning("Unrecognized Docker image architecture %r for %s", raw, ref)
-        return None
+    except ValueError as e:
+        raise RuntimeError(
+            f"Unsupported Docker image architecture {raw!r} for {ref}. "
+            f"Quicksand supports amd64 and arm64 images."
+        ) from e
 
 
 def _is_up_to_date(

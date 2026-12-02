@@ -21,17 +21,20 @@ Then run this script.
 
 import asyncio
 
-from quicksand import Sandbox
+from quicksand import NetworkMode, Sandbox
 
 
 async def main():
     # "py312" resolves to ~/.quicksand/images/py312/ built by the command above.
-    async with Sandbox(image="py312", memory="2G", cpus=4) as sb:
+    # Use NetworkMode.FULL for the install step so pip can reach PyPI.
+    async with Sandbox(image="py312", memory="2G", cpus=4, network_mode=NetworkMode.FULL) as sb:
         result = await sb.execute("python --version")
         print(f"Python version: {result.stdout.strip()}")
 
         # The image is a full VM: install more, then save it as a new image.
-        await sb.execute("pip install --quiet requests")
+        install = await sb.execute("pip install --quiet requests")
+        if install.exit_code != 0:
+            raise RuntimeError(f"pip install failed: {install.stderr}")
         await sb.save("py312-requests")
 
     async with Sandbox(image="py312-requests") as sb:

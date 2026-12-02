@@ -498,7 +498,16 @@ class _LifecycleMixin(_SandboxProtocol):
                     QuicksandGuestAgentMethod.FSTRIM, {"mountpoint": "/"}, timeout=timeout
                 )
                 if "error" in trim_resp:
-                    raise RuntimeError(f"Guest fstrim failed: {trim_resp['error']}")
+                    err_text = str(trim_resp["error"])
+                    if any(
+                        tok in err_text.lower()
+                        for tok in ("not supported", "eopnotsupp", "inappropriate ioctl", "enotty")
+                    ):
+                        logger.debug(
+                            "Guest fstrim unsupported; continuing without trim: %s", err_text
+                        )
+                    else:
+                        raise RuntimeError(f"Guest fstrim failed: {trim_resp['error']}")
             return
         await self.execute(GuestCommands.SYNC, timeout=timeout, exclusive=True)
         if trim:

@@ -162,13 +162,15 @@ class ImageResolver:
             if arch is not None:
                 host_arch = _detect_architecture()
                 image_arch = Architecture.from_str(arch).image_arch
-                if image_arch != str(host_arch):
+                if image_arch != host_arch.image_arch:
                     result = ResolvedImage(
                         name=result.name,
                         chain=result.chain,
                         kernel=result.kernel,
                         initrd=result.initrd,
                         guest_arch=image_arch,
+                        pristine=result.pristine,
+                        config=result.config,
                     )
             return result
 
@@ -243,7 +245,7 @@ class ImageResolver:
         save_arch = manifest.arch
         image_arch: str | None = None
 
-        if save_arch is not None and save_arch != str(host_arch):
+        if save_arch is not None and Architecture.from_str(save_arch) != host_arch:
             image_arch = Architecture.from_str(save_arch).image_arch
             logger.warning(
                 "Save was created on %s but host is %s. "

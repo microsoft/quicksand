@@ -65,10 +65,11 @@ components:
           description: |
             Capabilities this agent supports. Current agents advertise
             stdin_streaming, argv (execute with an argv array, no shell),
-            shell (the shell field is honored), mount (/mount, /unmount),
-            resize_fs (/resize_fs), and sync (/sync, /fstrim). Older guest
-            images omit entries or the whole field; clients must not assume
-            support when absent and must fall back to shell commands.
+            shell (the shell field is honored), env (per-command environment
+            variables), mount (/mount, /unmount), resize_fs (/resize_fs),
+            and sync (/sync, /fstrim). Older guest images omit entries or
+            the whole field; clients must not assume support when absent
+            and must fall back to shell commands.
 
     ExecuteRequest:
       type: object
@@ -93,6 +94,15 @@ components:
           description: |
             Interpreter for command strings, invoked with -c. Honored by agents
             advertising the shell capability; older agents always use /bin/sh.
+        env:
+          type: object
+          additionalProperties:
+            type: string
+          nullable: true
+          description: |
+            Extra environment variables to set for the spawned process
+            (applied before user-specific HOME/USER/LOGNAME overrides).
+            Honored by agents advertising the env capability.
         timeout:
           type: number
           format: float

@@ -183,7 +183,11 @@ mod imp {
             minlen: 0,
         };
         if unsafe { libc::ioctl(dir.as_raw_fd(), FITRIM as _, &mut range) } != 0 {
-            return Err(errno_err("FITRIM"));
+            let err = std::io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOTTY)) {
+                return Ok(json!({"trimmed": false, "bytes": 0, "unsupported": true}));
+            }
+            return Err(format!("FITRIM: {err}"));
         }
         Ok(json!({"trimmed": true, "bytes": range.len}))
     }

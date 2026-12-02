@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from quicksand_core._types import FilePatterns, ImageConfig, LocalImageManifest
@@ -118,7 +118,7 @@ def fake_docker(monkeypatch):
         if force or not state["exists"]:
             calls["pull"].append((ref, platform))
 
-    def fake_user_build(dockerfile, *, platform, log):
+    def fake_user_build(dockerfile, *, platform, pull=False, log):
         calls["build"].append((dockerfile, platform))
         return "quicksand-source:deadbeef"
 
@@ -316,7 +316,7 @@ class TestPristineMode:
 
         # No wrapper Dockerfile build, no provisioning; the export was converted as is.
         assert calls["image_build"] == []
-        assert calls["export"] == [("gcr.io/distroless/static", None)]
+        assert calls["export"] == [("gcr.io/distroless/static", "linux/arm64")]
         assert calls["pristine_convert"] == [b"tar"]
         assert (image_dir / "image.qcow2").read_bytes() == b"qcow2-pristine"
         assert not (image_dir / "image.kernel").exists()
@@ -420,11 +420,11 @@ class TestPristineMode:
         )
         assert pulled == [["docker", "pull", "--platform", "linux/amd64", "alpine:3.21"]]
 
-    def test_tar_unpacked_size_reads_headers_without_extracting(self, tmp_path):
+    def test_tar_unpacked_stats_reads_headers_without_extracting(self, tmp_path):
         import io
         import tarfile
 
-        from quicksand_image_tools.build import _tar_unpacked_size
+        from quicksand_image_tools.build import _tar_unpacked_stats
 
         tar_path = tmp_path / "rootfs.tar"
         with tarfile.open(tar_path, "w") as tf:
@@ -437,7 +437,7 @@ class TestPristineMode:
             link.linkname = "../nonexistent"
             tf.addfile(link)
 
-        assert _tar_unpacked_size(tar_path) == len(data)
+        assert _tar_unpacked_stats(tar_path) == (len(data), 2)
 
     def test_image_config_parsing(self, monkeypatch):
         raw = (
@@ -527,3 +527,166 @@ class TestQuicksandDevCli:
         monkeypatch.setattr("sys.argv", ["quicksand-image-tools", "build-image", "python:3.12"])
         assert cli.main() == 1
         assert "--name" in capsys.readouterr().err
+
+
+class TestDockerBuildHardening:
+    def test_building_app_does_not_delete_sibling_building_or_old_images(
+        self, tmp_path, fake_docker, monkeypatch
+    ):
+        monkeypatch.setattr(from_docker, "_quicksand_kernel_version", lambda platform: "0.1.0")
+        monkeypatch.setattr(from_docker, "_require_quicksand_kernel", lambda platform: "0.1.0")
+        monkeypatch.setattr(
+            from_docker,
+            "_create_and_export_container",
+            lambda ref, tmpdir, platform=None: (tmpdir / "rootfs.tar").write_bytes(b"tar"),
+        )
+        monkeypatch.setattr(
+            from_docker,
+            "rootfs_tar_to_qcow2",
+            lambda tar, qcow2, log=None: qcow2.write_bytes(b"qcow2"),
+        )
+
+        images_root = tmp_path / ".quicksand" / "images"
+        sibling_building = images_root / "app.building"
+        sibling_old = images_root / "app.old"
+        sibling_building.mkdir(parents=True)
+        sibling_old.mkdir(parents=True)
+        (sibling_building / "keep").write_text("do not delete")
+        (sibling_old / "keep").write_text("do not delete")
+
+        from_docker.build_image_from_docker("alpine:3.23", "app", workspace=tmp_path)
+        from_docker.build_image_from_docker("alpine:3.23", "app", workspace=tmp_path, rebuild=True)
+
+        assert (sibling_building / "keep").read_text() == "do not delete"
+        assert (sibling_old / "keep").read_text() == "do not delete"
+
+    def test_cross_arch_provisioned_forwards_effective_platform(
+        self, tmp_path, fake_docker, monkeypatch
+    ):
+        _, state = fake_docker
+        state["arch"] = "amd64"
+        seen_platform: list[str | None] = []
+
+        def fake_build_image(dockerfile, output_path=None, **kwargs):
+            seen_platform.append(kwargs.get("platform"))
+            assert output_path is not None
+            output_path.write_bytes(b"qcow2")
+            output_path.with_suffix(".kernel").write_bytes(b"k")
+            return output_path
+
+        monkeypatch.setattr(from_docker, "build_image", fake_build_image)
+        from_docker.build_image_from_docker(
+            "alpine:3.23", "cross", workspace=tmp_path, pristine=False
+        )
+        assert seen_platform == ["linux/amd64"]
+
+    def test_unsupported_docker_arch_raises(self, monkeypatch):
+        monkeypatch.setattr(from_docker, "_docker", lambda args, error: "riscv64")
+        with pytest.raises(RuntimeError, match="Unsupported Docker image architecture"):
+            from_docker._docker_image_arch("riscv-img:latest")
+
+    def test_dockerfile_rebuild_passes_pull(self, tmp_path, monkeypatch):
+        df = tmp_path / "Dockerfile"
+        df.write_text("FROM alpine:3.23\n")
+        cmds: list[list[str]] = []
+
+        class _Proc:
+            stdout = iter([])
+
+            def wait(self):
+                return 0
+
+        def fake_popen(cmd, **kwargs):
+            cmds.append(list(cmd))
+            return _Proc()
+
+        monkeypatch.setattr(from_docker.subprocess, "Popen", fake_popen)
+        tag1 = from_docker._build_user_dockerfile(
+            df, platform=None, pull=True, log=from_docker.logger
+        )
+        tag2 = from_docker._build_user_dockerfile(
+            df, platform=None, pull=False, log=from_docker.logger
+        )
+        assert "--pull" in cmds[0]
+        assert "--pull" not in cmds[1]
+        assert tag1 != tag2
+
+    def test_export_uses_placeholder_command_and_removes_volumes(self, tmp_path, monkeypatch):
+        from quicksand_image_tools import build as build_mod
+
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            out = "cid123\n" if cmd[:2] == ["docker", "create"] else ""
+            return MagicMock(returncode=0, stdout=out, stderr="")
+
+        monkeypatch.setattr(build_mod.subprocess, "run", fake_run)
+        build_mod._create_and_export_container("scratch:img", tmp_path, platform="linux/amd64")
+        assert calls[0] == [
+            "docker",
+            "create",
+            "--platform",
+            "linux/amd64",
+            "scratch:img",
+            "/quicksand-noop",
+        ]
+        assert calls[-1] == ["docker", "rm", "-f", "-v", "cid123"]
+
+    def test_build_image_preserves_positional_log_and_platform_cache_key(
+        self, tmp_path, monkeypatch
+    ):
+        import logging
+
+        from quicksand_image_tools import build as build_mod
+
+        df = tmp_path / "Dockerfile"
+        df.write_text("FROM alpine:3.23\n")
+        cache = tmp_path / "cache"
+        custom_log = logging.getLogger("test.positional.log")
+        recorded: list[tuple[object, object, object]] = []
+
+        monkeypatch.setattr(build_mod.shutil, "which", lambda name: "/usr/bin/docker")
+        monkeypatch.setattr(build_mod, "_agent_source_hash", lambda: "abc")
+        monkeypatch.setattr(
+            build_mod,
+            "_run_docker_build",
+            lambda df_p, ctx, tag, platform=None, log=None, force=False, pull=None: recorded.append(
+                (platform, log, pull)
+            ),
+        )
+        monkeypatch.setattr(
+            build_mod,
+            "_create_and_export_container",
+            lambda tag, tmpdir, platform=None: (tmpdir / "rootfs.tar").write_bytes(b"tar"),
+        )
+        monkeypatch.setattr(
+            build_mod,
+            "_tar_to_qcow2",
+            lambda tar, out, log=None: out.write_bytes(b"qcow2"),
+        )
+        monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
+
+        out_default = build_mod.build_image(df, None, cache, False, custom_log)
+        out_amd64 = build_mod.build_image(
+            df, None, cache, False, custom_log, platform="linux/amd64"
+        )
+        out_arm64 = build_mod.build_image(
+            df, None, cache, False, custom_log, platform="linux/arm64"
+        )
+
+        assert len({out_default, out_amd64, out_arm64}) == 3
+        assert recorded[0] == (None, custom_log, False)
+        assert recorded[1] == ("linux/amd64", custom_log, False)
+        assert recorded[2] == ("linux/arm64", custom_log, False)
+
+    def test_ext4_sizing_handles_many_small_files(self):
+        from quicksand_image_tools import build as build_mod
+
+        size_mb, inodes = build_mod._ext4_sizing(10 * 1024 * 1024, entry_count=100_000)
+        assert size_mb >= 1024
+        assert inodes is not None and inodes >= 150_000
+
+        small_mb, small_inodes = build_mod._ext4_sizing(5 * 1024 * 1024, entry_count=1_000)
+        assert small_mb == 1024
+        assert small_inodes is None

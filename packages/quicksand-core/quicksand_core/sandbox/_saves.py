@@ -83,7 +83,7 @@ class _SaveMixin(_SandboxProtocol):
         delete_checkpoints: bool,
     ) -> SaveManifest:
         """Save using QMP blockdev-snapshot-sync — VM keeps running."""
-        from ..host.arch import _detect_architecture
+        from ..host.arch import Architecture, _detect_architecture
         from ..qemu.image_resolver import SAVE_VERSION
         from ..qemu.save import SaveWriter
 
@@ -146,10 +146,15 @@ class _SaveMixin(_SandboxProtocol):
             prev = p
 
         save_config = self.config.model_copy(update={"image": self._image.name, "mounts": []})
+        save_arch = (
+            str(Architecture.from_str(self._image.guest_arch))
+            if self._image.guest_arch
+            else str(_detect_architecture())
+        )
         manifest = SaveManifest(
             version=SAVE_VERSION,
             config=save_config,
-            arch=str(_detect_architecture()),
+            arch=save_arch,
         )
 
         writer = SaveWriter(name, workspace=workspace)
