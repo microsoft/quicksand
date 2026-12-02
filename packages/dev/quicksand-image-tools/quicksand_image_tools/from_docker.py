@@ -177,6 +177,7 @@ def build_image_from_docker(
             workspace=workspace,
             platform=platform,
             rebuild=rebuild,
+            pristine_requested=pristine,
             kernel_version=kernel_version,
             log=log,
         )
@@ -196,6 +197,7 @@ def _provision_and_store(
     workspace: Path | None,
     platform: str | None,
     rebuild: bool,
+    pristine_requested: bool | None,
     kernel_version: str | None,
     log: logging.Logger,
 ) -> Path:
@@ -205,13 +207,22 @@ def _provision_and_store(
     the manifest points at the quicksand-kernel package; otherwise the image
     is provisioned through the wrapper Dockerfile first.
     """
-    pristine = kernel_version is not None
     digest = _docker_image_id(base_ref)
     image_arch = _docker_image_arch(base_ref)
     image_config = _docker_image_config(base_ref)
 
+    # If the user imported a local cross-arch tag without --platform, verify
+    # quicksand-kernel against the image's actual architecture rather than host.
+    if platform is None and image_arch is not None:
+        if pristine_requested is True:
+            kernel_version = _require_quicksand_kernel(f"linux/{image_arch}")
+        elif pristine_requested is None:
+            kernel_version = _quicksand_kernel_version(f"linux/{image_arch}")
+
+    pristine = kernel_version is not None
+
     image_dir = local_images_root(workspace) / name
-    if not rebuild and _is_up_to_date(image_dir, digest):
+    if not rebuild and _is_up_to_date(image_dir, digest, pristine=pristine, arch=image_arch):
         log.info("Image '%s' is up to date (source %s); skipping build.", name, digest)
         return image_dir
 
@@ -241,7 +252,16 @@ def _provision_and_store(
                 wrapper.write_text(generate_wrapper_dockerfile(base_ref, digest=digest))
 
                 log.info("Provisioning %s as a quicksand guest ...", base_ref)
-                build_image(wrapper, output_path=qcow2, force=True, platform=platform, log=log)
+                # pull=False: base_ref is already pulled or built locally
+                # (e.g. a user Dockerfile tag), so --pull would fail on it.
+                build_image(
+                    wrapper,
+                    output_path=qcow2,
+                    force=True,
+                    pull=False,
+                    platform=platform,
+                    log=log,
+                )
 
             # build_image leaves a cache sidecar next to explicit outputs; the
             # manifest's digest is the cache key here, so drop it.
@@ -263,9 +283,7 @@ def _provision_and_store(
             json.dumps(manifest.model_dump(), indent=2) + "\n"
         )
 
-        if image_dir.exists():
-            shutil.rmtree(image_dir)
-        staging.rename(image_dir)
+        _swap_directory(staging, image_dir)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
@@ -274,9 +292,39 @@ def _provision_and_store(
     return image_dir
 
 
+def _swap_directory(staging: Path, target: Path) -> None:
+    """Replace *target* with *staging*, rolling back *target* if the rename fails."""
+    backup = target.with_name(target.name + ".old")
+    if backup.exists():
+        shutil.rmtree(backup)
+    had_existing = target.exists()
+    if had_existing:
+        target.rename(backup)
+    try:
+        staging.rename(target)
+    except BaseException:
+        if had_existing and backup.exists() and not target.exists():
+            backup.rename(target)
+        raise
+    if had_existing:
+        shutil.rmtree(backup, ignore_errors=True)
+
+
 # =============================================================================
 # Docker helpers
 # =============================================================================
+
+
+def _parse_platform_arch(platform: str | None) -> str | None:
+    """Extract normalized ``amd64``/``arm64`` from a Docker platform string.
+
+    Handles both 2-part (``linux/arm64``) and 3-part (``linux/arm64/v8``) forms.
+    """
+    if not platform:
+        return None
+    parts = platform.split("/")
+    raw = parts[1] if len(parts) >= 2 else parts[0]
+    return Architecture.from_str(raw).image_arch
 
 
 def _quicksand_kernel_version(platform: str | None) -> str | None:
@@ -296,8 +344,8 @@ def _require_quicksand_kernel(platform: str | None) -> str:
             "Pristine images boot with the quicksand-kernel package, which is not "
             "installed.\nInstall it with:  quicksand install kernel"
         ) from e
-    arch = platform.split("/", 1)[1] if platform and "/" in platform else None
     try:
+        arch = _parse_platform_arch(platform)
         return get_kernel(arch).version
     except (FileNotFoundError, ValueError) as e:
         raise RuntimeError(f"quicksand-kernel is not available for this build: {e}") from e
@@ -349,10 +397,17 @@ def _docker_image_exists(ref: str) -> bool:
 
 
 def _ensure_pulled(ref: str, *, platform: str | None, force: bool, log: logging.Logger) -> None:
-    """Pull *ref* unless it is already present locally (or *force* is set)."""
+    """Pull *ref* unless it is already present locally for *platform* (or *force* is set)."""
     if not force and _docker_image_exists(ref):
-        log.info("Using local Docker image %s", ref)
-        return
+        expected_arch = _parse_platform_arch(platform)
+        if expected_arch is None or _docker_image_arch(ref) == expected_arch:
+            log.info("Using local Docker image %s", ref)
+            return
+        log.info(
+            "Local Docker image %s does not match requested platform %s; pulling ...",
+            ref,
+            platform,
+        )
     cmd = ["docker", "pull"]
     if platform:
         cmd += ["--platform", platform]
@@ -406,12 +461,25 @@ def _docker_image_arch(ref: str) -> str | None:
         return None
 
 
-def _is_up_to_date(image_dir: Path, digest: str) -> bool:
-    """True if *image_dir* holds a complete image built from *digest*."""
-    if not (image_dir / FilePatterns.LOCAL_IMAGE_QCOW2).is_file():
+def _is_up_to_date(
+    image_dir: Path,
+    digest: str,
+    *,
+    pristine: bool,
+    arch: str | None = None,
+) -> bool:
+    """True if *image_dir* holds a complete image built from *digest* in the same mode."""
+    qcow2 = image_dir / FilePatterns.LOCAL_IMAGE_QCOW2
+    if not qcow2.is_file():
+        return False
+    if not pristine and not qcow2.with_suffix(FilePatterns.KERNEL_SUFFIX).is_file():
         return False
     try:
         manifest = load_local_image_manifest(image_dir)
     except Exception:
         return False
-    return manifest.digest == digest
+    if manifest.digest != digest:
+        return False
+    if (manifest.kernel == QUICKSAND_KERNEL) != pristine:
+        return False
+    return arch is None or manifest.arch == arch

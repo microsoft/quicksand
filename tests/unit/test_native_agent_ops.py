@@ -261,3 +261,10 @@ class TestNativeResizeAndSync:
         await sb._guest_sync(trim=True)
         assert commands[0] == "sync"
         assert commands[1].startswith("fstrim")
+
+    @pytest.mark.asyncio
+    async def test_sync_error_from_agent_raises(self):
+        send = AsyncMock(return_value={"error": {"message": "exclusive busy"}})
+        sb = _running_sandbox(send, {AgentCapability.SYNC})
+        with pytest.raises(RuntimeError, match="exclusive busy"):
+            await sb._guest_sync()

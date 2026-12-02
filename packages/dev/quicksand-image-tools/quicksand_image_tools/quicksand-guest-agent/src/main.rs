@@ -935,6 +935,22 @@ async fn resize_fs_handler(
     native_response(tokio::task::spawn_blocking(move || native_ops::resize_fs(&req)).await.unwrap())
 }
 
+struct ExclusiveGuard(Arc<AtomicBool>);
+
+impl ExclusiveGuard {
+    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self(Arc::clone(flag)))
+    }
+}
+
+impl Drop for ExclusiveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 async fn sync_handler(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -942,6 +958,13 @@ async fn sync_handler(
     if let Err(e) = verify_token(&headers, &state.token) {
         return e.into_response();
     }
+    let Some(_guard) = ExclusiveGuard::try_acquire(&state.exclusive_busy) else {
+        return (
+            axum::http::StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "Another exclusive operation is in progress"})),
+        )
+            .into_response();
+    };
     native_response(Ok(tokio::task::spawn_blocking(native_ops::sync).await.unwrap()))
 }
 
@@ -953,6 +976,13 @@ async fn fstrim_handler(
     if let Err(e) = verify_token(&headers, &state.token) {
         return e.into_response();
     }
+    let Some(_guard) = ExclusiveGuard::try_acquire(&state.exclusive_busy) else {
+        return (
+            axum::http::StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "Another exclusive operation is in progress"})),
+        )
+            .into_response();
+    };
     native_response(tokio::task::spawn_blocking(move || native_ops::fstrim(&req)).await.unwrap())
 }
 
@@ -1513,9 +1543,27 @@ async fn serve_virtio_serial(
                 send_frame(&tx, resp);
             }
             "mount" | "unmount" | "resize_fs" | "sync" | "fstrim" if authenticated => {
+                let guard = if matches!(method, "sync" | "fstrim") {
+                    match ExclusiveGuard::try_acquire(&exclusive_busy) {
+                        Some(g) => Some(g),
+                        None => {
+                            send_frame(
+                                &tx,
+                                serde_json::json!({
+                                    "id": id,
+                                    "error": {"message": "Another exclusive operation is in progress"}
+                                }),
+                            );
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let tx = tx.clone();
                 let method = method.to_string();
                 tokio::spawn(async move {
+                    let _guard = guard;
                     let result = tokio::task::spawn_blocking(move || match method.as_str() {
                         "mount" => native_ops::parse(params).and_then(|r| native_ops::mount(&r)),
                         "unmount" => native_ops::parse(params).and_then(|r| native_ops::unmount(&r)),

@@ -106,7 +106,7 @@ def _cmd_build_image(args: argparse.Namespace) -> int:
     except ImportError:
         print(
             "Error: quicksand-image-tools is not installed.\n\n"
-            "Install with: pip install 'quicksand[dev]'  (or: quicksand install dev)",
+            "Install with: pip install 'quick-sandbox[dev]'  (or: quicksand install dev)",
             file=sys.stderr,
         )
         return 1

@@ -23,6 +23,31 @@
 //! usermode helper (/proc/sys/kernel/modprobe) to resolve module names and
 //! aliases from /run/quicksand/modules on demand.
 
+const GUEST_DNS: &str = "10.0.2.3";
+const DEFAULT_HOSTNAME: &str = "quicksand";
+
+/// Populate `/etc/resolv.conf` and `/etc/hosts` inside the guest rootfs.
+///
+/// Unlinks any existing or dangling symlink before writing (systemd images
+/// commonly ship `/etc/resolv.conf` as a symlink to `/run/systemd/resolve/...`),
+/// and writes `/etc/hosts` when missing or empty (`docker export` leaves a
+/// 0-byte `/etc/hosts` placeholder).
+fn write_etc_defaults(etc: &std::path::Path, net_disabled: bool) {
+    if !net_disabled {
+        let resolv = etc.join("resolv.conf");
+        let _ = std::fs::remove_file(&resolv);
+        let _ = std::fs::write(&resolv, format!("nameserver {}\n", GUEST_DNS));
+    }
+    let hosts = etc.join("hosts");
+    let needs_hosts = std::fs::read_to_string(&hosts)
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true);
+    if needs_hosts {
+        let _ = std::fs::remove_file(&hosts);
+        let _ = std::fs::write(&hosts, format!("127.0.0.1\tlocalhost {}\n", DEFAULT_HOSTNAME));
+    }
+}
+
 /// Normalize a Linux kernel module name (`-` and `_` are equivalent).
 fn normalize_mod_name(name: &str) -> String {
     name.replace('-', "_")
@@ -112,7 +137,8 @@ fn resolve_module_targets(
 #[cfg(target_os = "linux")]
 mod imp {
     use super::{
-        cmdline_has_token, normalize_mod_name, parse_modprobe_args, resolve_module_targets,
+        DEFAULT_HOSTNAME, cmdline_has_token, normalize_mod_name, parse_modprobe_args,
+        resolve_module_targets, write_etc_defaults,
     };
     use std::collections::{HashMap, HashSet};
     use std::ffi::CString;
@@ -137,8 +163,6 @@ mod imp {
     const GUEST_IP: &str = "10.0.2.15";
     const GUEST_MASK: &str = "255.255.255.0";
     const GUEST_GW: &str = "10.0.2.2";
-    const GUEST_DNS: &str = "10.0.2.3";
-    const DEFAULT_HOSTNAME: &str = "quicksand";
 
     static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -515,18 +539,7 @@ mod imp {
         // Resolver config for slirp DNS. Only when the image has /etc.
         let etc = format!("{}/etc", NEWROOT);
         if Path::new(&etc).is_dir() {
-            if !net_disabled {
-                let _ = fs::write(
-                    format!("{}/resolv.conf", etc),
-                    format!("nameserver {}\n", GUEST_DNS),
-                );
-            }
-            if !Path::new(&format!("{}/hosts", etc)).exists() {
-                let _ = fs::write(
-                    format!("{}/hosts", etc),
-                    format!("127.0.0.1\tlocalhost {}\n", DEFAULT_HOSTNAME),
-                );
-            }
+            write_etc_defaults(Path::new(&etc), net_disabled);
         }
         Ok(())
     }
@@ -771,6 +784,7 @@ fn main() {
 #[cfg(not(target_os = "linux"))]
 fn main() {
     let _ = (
+        write_etc_defaults,
         normalize_mod_name,
         glob_match,
         cmdline_has_token,
@@ -840,5 +854,47 @@ mod tests {
             vec!["kernel/net/9p/9pnet_virtio.ko"]
         );
         assert!(resolve_module_targets("crypto-cmac(aes)", &by_name, &aliases).is_empty());
+    }
+
+    #[test]
+    fn write_etc_defaults_populates_empty_hosts_and_replaces_dangling_resolv() {
+        let dir = std::env::temp_dir().join(format!(
+            "quicksand-init-etc-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Simulate docker export: 0-byte /etc/hosts + dangling /etc/resolv.conf symlink
+        std::fs::write(dir.join("hosts"), "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            "../run/systemd/resolve/stub-resolv.conf",
+            dir.join("resolv.conf"),
+        )
+        .unwrap();
+
+        write_etc_defaults(&dir, false);
+
+        assert_eq!(
+            std::fs::read_to_string(dir.join("resolv.conf")).unwrap(),
+            format!("nameserver {}\n", GUEST_DNS)
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("hosts")).unwrap(),
+            format!("127.0.0.1\tlocalhost {}\n", DEFAULT_HOSTNAME)
+        );
+
+        // Non-empty /etc/hosts is preserved; net_disabled leaves resolv.conf untouched.
+        std::fs::write(dir.join("hosts"), "127.0.0.1 custom\n").unwrap();
+        std::fs::remove_file(dir.join("resolv.conf")).unwrap();
+        write_etc_defaults(&dir, true);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("hosts")).unwrap(),
+            "127.0.0.1 custom\n"
+        );
+        assert!(!dir.join("resolv.conf").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

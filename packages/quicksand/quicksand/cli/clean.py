@@ -58,6 +58,22 @@ def clean(*, global_: bool = False) -> None:
         _remove(GLOBAL_DIR)
 
 
+def _validate_clean_name(name: str) -> str:
+    """Ensure *name* is a single safe directory component (no path traversal)."""
+    if (
+        not name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or Path(name).name != name
+        or Path(name).is_absolute()
+    ):
+        raise ValueError(
+            f"Invalid image or save name {name!r}: must be a single name with no path separators."
+        )
+    return name
+
+
 def clean_named(name: str) -> bool:
     """Remove the local image or save called *name*.
 
@@ -66,10 +82,15 @@ def clean_named(name: str) -> bool:
     """
     from quicksand_core._types import FilePatterns
 
+    _validate_clean_name(name)
+
     removed = False
     for root in (LOCAL_DIR, GLOBAL_DIR):
         for sub in (FilePatterns.LOCAL_IMAGES_DIR, FilePatterns.SAVES_DIR):
-            target = root / sub / name
+            base = (root / sub).resolve()
+            target = (root / sub / name).resolve()
+            if target.parent != base:
+                continue
             if target.is_dir():
                 _remove(target)
                 removed = True
@@ -99,7 +120,12 @@ def register(subparsers: argparse._SubParsersAction) -> None:
 def cmd(args: argparse.Namespace) -> int:
     """Clean quicksand data directories."""
     if args.name:
-        if not clean_named(args.name):
+        try:
+            removed = clean_named(args.name)
+        except ValueError as e:
+            print(f"Error: {e}")
+            return 1
+        if not removed:
             print(f"No local image or save named '{args.name}' found.")
             return 1
         return 0

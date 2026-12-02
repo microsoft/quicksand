@@ -257,6 +257,35 @@ class TestPristineLocalImages:
         _write_local_image(home, "py312")
         assert ImageResolver().resolve("py312").pristine is False
 
+    def test_save_on_cross_arch_local_image_preserves_guest_arch(self, home, workspace):
+        _write_local_image(home, "foreign", arch=OTHER_ARCH)
+        _write_save(workspace, "foreign-save", parent="foreign")
+        resolved = ImageResolver().resolve("foreign-save")
+        assert resolved.guest_arch == OTHER_ARCH
+
+
+class TestCleanNamedSecurity:
+    @pytest.mark.parametrize("bad", ["", ".", "..", "../outside", "a/b", "a\\b", "/tmp/x"])
+    def test_rejects_path_traversal_names(self, bad):
+        from quicksand.cli.clean import clean_named
+
+        with pytest.raises(ValueError, match="Invalid image or save name"):
+            clean_named(bad)
+
+
+class TestGetKernelErrors:
+    def test_partial_kernel_without_initrd_does_not_recurse(self, tmp_path, monkeypatch):
+        import quicksand_kernel
+
+        monkeypatch.setattr(quicksand_kernel, "_IMAGES_DIR", tmp_path)
+        (tmp_path / f"quicksand-{HOST_ARCH}.kernel").write_bytes(b"k")
+        monkeypatch.setattr(
+            "quicksand_core._auto_install.auto_install_images", lambda *a, **kw: True
+        )
+        with pytest.raises(FileNotFoundError, match="quicksand install kernel") as exc:
+            quicksand_kernel.get_kernel()
+        assert "--arch" not in str(exc.value)
+
 
 class TestCleanNamed:
     def test_removes_image_and_save_with_name(self, home, workspace, monkeypatch):

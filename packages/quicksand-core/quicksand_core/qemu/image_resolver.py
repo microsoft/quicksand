@@ -280,7 +280,7 @@ class ImageResolver:
             chain=full_chain,
             kernel=parent_resolved.kernel,
             initrd=parent_resolved.initrd,
-            guest_arch=image_arch,
+            guest_arch=image_arch or parent_resolved.guest_arch,
             pristine=parent_resolved.pristine,
             config=parent_resolved.config,
         )

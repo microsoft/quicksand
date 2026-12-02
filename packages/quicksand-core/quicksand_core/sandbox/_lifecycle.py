@@ -488,11 +488,17 @@ class _LifecycleMixin(_SandboxProtocol):
         from ._capabilities import agent_supports
 
         if agent_supports(self._agent_client, AgentCapability.SYNC):
-            await self._send_request(QuicksandGuestAgentMethod.SYNC, {}, timeout=timeout)
+            sync_resp = await self._send_request(
+                QuicksandGuestAgentMethod.SYNC, {}, timeout=timeout
+            )
+            if "error" in sync_resp:
+                raise RuntimeError(f"Guest sync failed: {sync_resp['error']}")
             if trim:
-                await self._send_request(
+                trim_resp = await self._send_request(
                     QuicksandGuestAgentMethod.FSTRIM, {"mountpoint": "/"}, timeout=timeout
                 )
+                if "error" in trim_resp:
+                    raise RuntimeError(f"Guest fstrim failed: {trim_resp['error']}")
             return
         await self.execute(GuestCommands.SYNC, timeout=timeout, exclusive=True)
         if trim:

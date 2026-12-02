@@ -192,9 +192,10 @@ def main() -> int:
     if not GPL2_SOURCE_TEXT.exists():
         print(f"missing GPL-2.0 license text at {GPL2_SOURCE_TEXT}", file=sys.stderr)
         return 1
+    apk_pkg = _detect_apk_package("linux-virt")
     shutil.copy(GPL2_SOURCE_TEXT, licenses_out / "COPYING")
     (licenses_out / "SOURCES.md").write_text(
-        _format_sources_md(kver=kver, alpine_version=alpine_version, arch=arch)
+        _format_sources_md(kver=kver, alpine_version=alpine_version, arch=arch, apk_pkg=apk_pkg)
     )
 
     for p in sorted(out.iterdir()):
@@ -203,7 +204,17 @@ def main() -> int:
     return 0
 
 
-def _format_sources_md(*, kver: str, alpine_version: str, arch: str) -> str:
+def _detect_apk_package(name: str) -> str:
+    """Return the exact installed Alpine package name-version (e.g. linux-virt-6.18.66-r0)."""
+    res = subprocess.run(["apk", "info", "-e", name], capture_output=True, text=True)
+    if res.returncode == 0 and res.stdout.strip():
+        return res.stdout.strip().splitlines()[0]
+    return name
+
+
+def _format_sources_md(
+    *, kver: str, alpine_version: str, arch: str, apk_pkg: str = "linux-virt"
+) -> str:
     upstream_ver = kver.split("-", 1)[0]
     major = upstream_ver.split(".", 1)[0]
     kernel_url = f"https://cdn.kernel.org/pub/linux/kernel/v{major}.x/linux-{upstream_ver}.tar.xz"
@@ -213,11 +224,12 @@ def _format_sources_md(*, kver: str, alpine_version: str, arch: str) -> str:
     )
     return (
         "# Bundled Open Source Components\n\n"
-        f"Architecture: `{arch}` (Alpine `{alpine_version}` `linux-virt`)\n\n"
+        f"Architecture: `{arch}` (Alpine `{alpine_version}` `{apk_pkg}`)\n\n"
         "| Component | Version | License | Source URL |\n"
         "| --- | --- | --- | --- |\n"
         f"| Linux kernel (linux-virt) | {kver} | GPL-2.0-only | {kernel_url} |\n"
-        f"| Alpine linux-virt packaging | {alpine_version} | GPL-2.0-only | {aports_url} |\n"
+        f"| Alpine linux-virt packaging | {apk_pkg} (Alpine {alpine_version})"
+        f" | GPL-2.0-only | {aports_url} |\n"
     )
 
 

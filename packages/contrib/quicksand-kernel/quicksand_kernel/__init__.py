@@ -74,17 +74,16 @@ def get_kernel(arch: str | None = None) -> KernelArtifacts:
     if not (kernel.exists() and initrd.exists()):
         from quicksand_core._auto_install import auto_install_images
 
-        if auto_install_images("quicksand-kernel", _IMAGES_DIR) and kernel.exists():
-            return get_kernel(arch)
+        auto_install_images("quicksand-kernel", _IMAGES_DIR)
 
+    if not (kernel.exists() and initrd.exists()):
         available = (
             sorted(p.name for p in _IMAGES_DIR.glob("*.kernel")) if _IMAGES_DIR.exists() else []
         )
         if available:
             raise FileNotFoundError(
                 f"quicksand-kernel for {image_arch} not found. Available: {', '.join(available)}\n"
-                f"Reinstall with:  quicksand install kernel"
-                + (f" --arch {image_arch}" if arch else "")
+                "Reinstall with:  quicksand install kernel"
             )
         raise FileNotFoundError(
             "No quicksand-kernel artifacts found. If you installed from PyPI, download them with:\n"

@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 import subprocess
+import tarfile
 import tempfile
 from pathlib import Path
 
@@ -59,6 +60,7 @@ def build_image(
     output_path: Path | None = None,
     cache_dir: Path | None = None,
     force: bool = False,
+    pull: bool | None = None,
     platform: str | None = None,
     log: logging.Logger | None = None,
 ) -> Path:
@@ -163,7 +165,13 @@ def build_image(
             # Build Docker image
             tag = f"quicksand-build:{content_hash}"
             _run_docker_build(
-                dockerfile_path, context_dir, tag, platform=platform, log=log, force=force
+                dockerfile_path,
+                context_dir,
+                tag,
+                platform=platform,
+                log=log,
+                force=force,
+                pull=force if pull is None else pull,
             )
 
             try:
@@ -199,11 +207,14 @@ def _run_docker_build(
     log: logging.Logger = logger,
     *,
     force: bool = False,
+    pull: bool | None = None,
 ) -> None:
     """Build a Docker image, streaming output to the caller's logger."""
     cmd = ["docker", "build"]
+    if force if pull is None else pull:
+        cmd.append("--pull")
     if force:
-        cmd.extend(["--pull", "--no-cache"])
+        cmd.append("--no-cache")
     cmd.extend(["-f", str(dockerfile), "-t", tag])
     if platform:
         cmd.extend(["--platform", platform])
@@ -339,29 +350,29 @@ def _find_qemu_img() -> str:
     return qemu_img
 
 
+def _tar_unpacked_size(tar_path: Path) -> int:
+    """Compute the unpacked regular-file size of a tar archive without extracting it."""
+    total = 0
+    with tarfile.open(tar_path, "r:*") as tf:
+        for member in tf:
+            if member.isfile():
+                total += member.size
+    return total
+
+
 def rootfs_tar_to_qcow2(
     tar_path: Path, qcow2_path: Path, log: logging.Logger | None = None
 ) -> None:
     """Convert a rootfs tar to a qcow2 disk as is, extracting no kernel.
 
     Used for pristine images that boot with the quicksand-kernel package, so
-    the tar may contain no ``/boot`` at all.
+    the tar may contain no ``/boot`` at all. Sizes the filesystem directly from
+    the tar headers without extracting Linux files onto the host filesystem.
     """
     log = log or logger
     qemu_img = _find_qemu_img()
-    with tempfile.TemporaryDirectory(
-        prefix="quicksand-convert-", ignore_cleanup_errors=True
-    ) as tmpdir:
-        rootfs_dir = Path(tmpdir) / "rootfs"
-        rootfs_dir.mkdir()
-        result = subprocess.run(
-            ["tar", "-xf", str(tar_path), "-C", str(rootfs_dir)],
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            raise RuntimeError(f"Failed to extract tar: {result.stderr}")
-        _rootfs_to_qcow2(tar_path, rootfs_dir, qcow2_path, qemu_img, log=log)
+    rootfs_size = _tar_unpacked_size(tar_path)
+    _rootfs_size_to_qcow2(tar_path, rootfs_size, qcow2_path, qemu_img, log=log)
 
 
 def _rootfs_to_qcow2(
@@ -372,13 +383,23 @@ def _rootfs_to_qcow2(
     log: logging.Logger = logger,
 ) -> None:
     """Size the filesystem from the extracted tree, build ext4 in Docker, convert."""
+    _rootfs_size_to_qcow2(tar_path, _get_dir_size(rootfs_dir), qcow2_path, qemu_img, log=log)
+
+
+def _rootfs_size_to_qcow2(
+    tar_path: Path,
+    rootfs_size: int,
+    qcow2_path: Path,
+    qemu_img: str,
+    log: logging.Logger = logger,
+) -> None:
+    """Build ext4 in Docker for *rootfs_size* bytes of content, then convert to qcow2."""
     with tempfile.TemporaryDirectory(
         prefix="quicksand-ext4-", ignore_cleanup_errors=True
     ) as tmpdir:
         tmpdir_path = Path(tmpdir)
 
         # Calculate filesystem size
-        rootfs_size = _get_dir_size(rootfs_dir)
         fs_size_bytes = max(int(rootfs_size * 1.5), 1024 * 1024 * 1024)
         fs_size_bytes = ((fs_size_bytes + 256 * 1024 * 1024 - 1) // (256 * 1024 * 1024)) * (
             256 * 1024 * 1024

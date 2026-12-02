@@ -365,8 +365,79 @@ class TestPristineMode:
         )
         assert from_docker._require_quicksand_kernel("linux/amd64") == "6.18.55-0-virt"
         assert seen["arch"] == "amd64"
+        assert from_docker._require_quicksand_kernel("linux/arm64/v8") == "6.18.55-0-virt"
+        assert seen["arch"] == "arm64"
         assert from_docker._require_quicksand_kernel(None) == "6.18.55-0-virt"
         assert seen["arch"] is None
+
+    def test_provision_passes_pull_false_so_local_bases_work(self, tmp_path, fake_docker):
+        calls, _ = fake_docker
+        dockerfile = tmp_path / "Dockerfile"
+        dockerfile.write_text("FROM alpine:3.21\n")
+        build_image_from_docker(dockerfile, "custom", workspace=tmp_path, pristine=False)
+        assert len(calls["image_build"]) == 1
+        _, _, kwargs = calls["image_build"][0]
+        assert kwargs["pull"] is False
+
+    def test_switching_pristine_and_provision_rebuilds(self, tmp_path, fake_docker):
+        calls, _ = fake_docker
+        build_image_from_docker("alpine:3.21", "alp", workspace=tmp_path, pristine=True)
+        assert len(calls["pristine_convert"]) == 1
+        assert len(calls["image_build"]) == 0
+
+        # Switching to --provision with the same digest must NOT be treated as up-to-date.
+        build_image_from_docker("alpine:3.21", "alp", workspace=tmp_path, pristine=False)
+        assert len(calls["image_build"]) == 1
+
+        # Switching back to --pristine must also rebuild.
+        build_image_from_docker("alpine:3.21", "alp", workspace=tmp_path, pristine=True)
+        assert len(calls["pristine_convert"]) == 2
+
+    def test_ensure_pulled_pulls_when_local_arch_differs_from_platform(self, monkeypatch):
+        import logging
+
+        pulled: list[list[str]] = []
+
+        class _FakeProc:
+            stdout = iter([])
+
+            def wait(self) -> int:
+                return 0
+
+        def fake_popen(cmd, **kwargs):
+            pulled.append(cmd)
+            return _FakeProc()
+
+        monkeypatch.setattr(from_docker, "_docker_image_exists", lambda ref: True)
+        monkeypatch.setattr(from_docker, "_docker_image_arch", lambda ref: "arm64")
+        monkeypatch.setattr(from_docker.subprocess, "Popen", fake_popen)
+
+        from_docker._ensure_pulled(
+            "alpine:3.21",
+            platform="linux/amd64",
+            force=False,
+            log=logging.getLogger("test"),
+        )
+        assert pulled == [["docker", "pull", "--platform", "linux/amd64", "alpine:3.21"]]
+
+    def test_tar_unpacked_size_reads_headers_without_extracting(self, tmp_path):
+        import io
+        import tarfile
+
+        from quicksand_image_tools.build import _tar_unpacked_size
+
+        tar_path = tmp_path / "rootfs.tar"
+        with tarfile.open(tar_path, "w") as tf:
+            data = b"hello world"
+            info = tarfile.TarInfo("etc/hello")
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+            link = tarfile.TarInfo("etc/dangling")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "../nonexistent"
+            tf.addfile(link)
+
+        assert _tar_unpacked_size(tar_path) == len(data)
 
     def test_image_config_parsing(self, monkeypatch):
         raw = (
