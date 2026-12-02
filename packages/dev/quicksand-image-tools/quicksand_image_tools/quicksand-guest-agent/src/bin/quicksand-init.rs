@@ -1,4 +1,5 @@
-//! quicksand-init: PID 1 for guests booted from the quicksand-kernel initramfs.
+//! quicksand-init: PID 1 (and on-demand modprobe) for guests booted from the
+//! quicksand-kernel initramfs.
 //!
 //! The initramfs built by the `quicksand-kernel` package contains this binary
 //! as /init, the guest agent, and the kernel modules quicksand needs. Running
@@ -9,377 +10,757 @@
 //!
 //! Boot sequence:
 //!   1. mount /proc, /sys, /dev (devtmpfs)
-//!   2. load kernel modules listed in /modules/modules.load (virtio, ext4, 9p, cifs)
+//!   2. load boot-critical modules listed in /modules/boot.load (virtio, ext4)
 //!   3. create /dev/virtio-ports/<name> symlinks (normally udev's job)
-//!   4. configure eth0 for QEMU user networking (10.0.2.15/24 via 10.0.2.2)
+//!   4. bring up lo; configure eth0 unless `quicksand.net=none` is on cmdline
 //!   5. mount /dev/vda on /newroot
-//!   6. stage the agent on a tmpfs at /newroot/run/quicksand
-//!   7. move /dev, /proc, /sys into the new root and switch root
-//!   8. spawn the agent, reap zombies, restart it if it exits
+//!   6. stage the agent, modprobe binary, and on-demand modules at /newroot/run/quicksand
+//!   7. move /dev, /proc, /sys into /newroot, free initramfs files, switch root
+//!   8. mount /dev/pts and /dev/shm, register /run/quicksand/modprobe, set hostname
+//!   9. spawn the agent, reap zombies, restart on crash, power off on SIGTERM/SIGINT
+//!
+//! When invoked with argv[0] ending in `modprobe`, runs as the kernel's
+//! usermode helper (/proc/sys/kernel/modprobe) to resolve module names and
+//! aliases from /run/quicksand/modules on demand.
+
+/// Normalize a Linux kernel module name (`-` and `_` are equivalent).
+fn normalize_mod_name(name: &str) -> String {
+    name.replace('-', "_")
+}
+
+/// Match a kernel module alias glob pattern (`*` and `?`) against `text`.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star_p, mut star_t) = (None, 0);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// True if `cmdline` contains a whitespace-delimited token equal to `token`.
+fn cmdline_has_token(cmdline: &str, token: &str) -> bool {
+    cmdline.split_whitespace().any(|part| part == token)
+}
+
+/// Extract module/alias arguments from a `modprobe` invocation, skipping flags.
+fn parse_modprobe_args<I: IntoIterator<Item = String>>(args: I) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut after_dashdash = false;
+    for arg in args {
+        if after_dashdash {
+            out.push(arg);
+            continue;
+        }
+        if arg == "--" {
+            after_dashdash = true;
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        out.push(arg);
+    }
+    out
+}
+
+/// Resolve `query` (module name or alias) to one or more relative `.ko` paths
+/// in `deps` (mapping `rel_path -> [dep_rel_paths]`).
+fn resolve_module_targets(
+    query: &str,
+    by_name: &std::collections::HashMap<String, String>,
+    aliases: &[(String, String)],
+) -> Vec<String> {
+    let norm = normalize_mod_name(query);
+    if let Some(rel) = by_name.get(&norm) {
+        return vec![rel.clone()];
+    }
+    let mut matched = Vec::new();
+    for (pattern, mod_name) in aliases {
+        if glob_match(pattern, query) || glob_match(pattern, &norm) {
+            if let Some(rel) = by_name.get(&normalize_mod_name(mod_name)) {
+                if !matched.contains(rel) {
+                    matched.push(rel.clone());
+                }
+            }
+        }
+    }
+    matched
+}
 
 // The init is Linux-only. On other targets (host-side `cargo test` builds)
 // it compiles to a stub so the crate's test suite still builds.
 #[cfg(target_os = "linux")]
 mod imp {
-
-use std::ffi::CString;
-use std::fs;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::AsRawFd;
-use std::path::Path;
-use std::process::Command;
-use std::thread;
-use std::time::{Duration, Instant};
-
-const AGENT_SRC: &str = "/quicksand-guest-agent";
-const AGENT_RUN_DIR: &str = "/run/quicksand";
-const MODULES_DIR: &str = "/modules";
-const NEWROOT: &str = "/newroot";
-
-const GUEST_IP: &str = "10.0.2.15";
-const GUEST_MASK: &str = "255.255.255.0";
-const GUEST_GW: &str = "10.0.2.2";
-const GUEST_DNS: &str = "10.0.2.3";
-
-fn log(msg: &str) {
-    if let Ok(mut console) = fs::OpenOptions::new().write(true).open("/dev/console") {
-        let _ = writeln!(console, "[quicksand-init] {}", msg);
-    } else {
-        eprintln!("[quicksand-init] {}", msg);
-    }
-}
-
-fn cstr(s: &str) -> CString {
-    CString::new(s).expect("no NUL in string")
-}
-
-fn mount(src: &str, target: &str, fstype: &str, flags: libc::c_ulong, data: &str) -> Result<(), String> {
-    let _ = fs::create_dir_all(target);
-    let (src, target, fstype, data) = (cstr(src), cstr(target), cstr(fstype), cstr(data));
-    let rc = unsafe {
-        libc::mount(
-            src.as_ptr(),
-            target.as_ptr(),
-            fstype.as_ptr(),
-            flags,
-            data.as_ptr() as *const libc::c_void,
-        )
+    use super::{
+        cmdline_has_token, normalize_mod_name, parse_modprobe_args, resolve_module_targets,
     };
-    if rc != 0 {
-        return Err(format!(
-            "mount {} on {} ({}): {}",
-            src.to_string_lossy(),
-            target.to_string_lossy(),
-            fstype.to_string_lossy(),
-            std::io::Error::last_os_error()
-        ));
+    use std::collections::{HashMap, HashSet};
+    use std::ffi::CString;
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::io::AsRawFd;
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const AGENT_SRC: &str = "/quicksand-guest-agent";
+    const INIT_SRC: &str = "/init";
+    const AGENT_RUN_DIR: &str = "/run/quicksand";
+    const MODULES_DIR: &str = "/modules";
+    const STAGED_MODULES_DIR: &str = "/run/quicksand/modules";
+    const STAGED_MODPROBE: &str = "/run/quicksand/modprobe";
+    const NEWROOT: &str = "/newroot";
+
+    const GUEST_IP: &str = "10.0.2.15";
+    const GUEST_MASK: &str = "255.255.255.0";
+    const GUEST_GW: &str = "10.0.2.2";
+    const GUEST_DNS: &str = "10.0.2.3";
+    const DEFAULT_HOSTNAME: &str = "quicksand";
+
+    static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+        SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
     }
-    Ok(())
-}
 
-fn mount_move(from: &str, to: &str) -> Result<(), String> {
-    let _ = fs::create_dir_all(to);
-    mount(from, to, "", libc::MS_MOVE, "")
-}
-
-// ---------------------------------------------------------------------------
-// Step 1: pseudo filesystems
-// ---------------------------------------------------------------------------
-
-fn mount_pseudo_fs() {
-    for (src, target, fstype, data) in [
-        ("proc", "/proc", "proc", ""),
-        ("sysfs", "/sys", "sysfs", ""),
-        ("devtmpfs", "/dev", "devtmpfs", "mode=0755"),
-    ] {
-        if let Err(e) = mount(src, target, fstype, libc::MS_NOSUID | libc::MS_NOEXEC, data) {
-            log(&format!("warning: {}", e));
+    fn log(msg: &str) {
+        if let Ok(mut console) = fs::OpenOptions::new().write(true).open("/dev/console") {
+            let _ = writeln!(console, "[quicksand-init] {}", msg);
+        } else {
+            eprintln!("[quicksand-init] {}", msg);
         }
     }
-    let _ = mount("tmpfs", "/run", "tmpfs", libc::MS_NOSUID | libc::MS_NODEV, "mode=0755");
-}
 
-// ---------------------------------------------------------------------------
-// Step 2: kernel modules
-// ---------------------------------------------------------------------------
+    fn cstr(s: &str) -> CString {
+        CString::new(s).expect("no NUL in string")
+    }
 
-fn load_modules() {
-    let list = match fs::read_to_string(format!("{}/modules.load", MODULES_DIR)) {
-        Ok(s) => s,
-        Err(e) => {
-            log(&format!("no module list ({}), assuming built-in drivers", e));
-            return;
-        }
-    };
-    let start = Instant::now();
-    let mut loaded = 0;
-    for rel in list.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        let path = format!("{}/{}", MODULES_DIR, rel);
-        let file = match fs::File::open(&path) {
-            Ok(f) => f,
-            Err(e) => {
-                log(&format!("module {}: open failed: {}", rel, e));
-                continue;
-            }
+    fn mount(
+        src: &str,
+        target: &str,
+        fstype: &str,
+        flags: libc::c_ulong,
+        data: &str,
+    ) -> Result<(), String> {
+        let _ = fs::create_dir_all(target);
+        let (src, target, fstype, data) = (cstr(src), cstr(target), cstr(fstype), cstr(data));
+        let rc = unsafe {
+            libc::mount(
+                src.as_ptr(),
+                target.as_ptr(),
+                fstype.as_ptr(),
+                flags,
+                data.as_ptr() as *const libc::c_void,
+            )
         };
+        if rc != 0 {
+            return Err(format!(
+                "mount {} on {} ({}): {}",
+                src.to_string_lossy(),
+                target.to_string_lossy(),
+                fstype.to_string_lossy(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    fn mount_move(from: &str, to: &str) -> Result<(), String> {
+        let _ = fs::create_dir_all(to);
+        mount(from, to, "", libc::MS_MOVE, "")
+    }
+
+    fn finit_module_file(path: &Path) -> Result<bool, String> {
+        let file = fs::File::open(path).map_err(|e| format!("open {}: {}", path.display(), e))?;
         let params = cstr("");
-        let rc = unsafe { libc::syscall(libc::SYS_finit_module, file.as_raw_fd(), params.as_ptr(), 0) };
+        let rc = unsafe {
+            libc::syscall(libc::SYS_finit_module, file.as_raw_fd(), params.as_ptr(), 0)
+        };
         if rc != 0 {
             let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EEXIST) {
-                log(&format!("module {}: {}", rel, err));
+            if err.raw_os_error() == Some(libc::EEXIST) {
+                return Ok(false);
             }
-        } else {
-            loaded += 1;
+            return Err(format!("{}: {}", path.display(), err));
         }
+        Ok(true)
     }
-    log(&format!("loaded {} modules in {:?}", loaded, start.elapsed()));
-}
 
-fn wait_for(path: &str, timeout: Duration) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if Path::new(path).exists() {
-            return true;
+    // -----------------------------------------------------------------------
+    // Multi-call modprobe mode (invoked by the kernel via /proc/sys/kernel/modprobe)
+    // -----------------------------------------------------------------------
+
+    fn load_dep_map(path: &Path) -> (HashMap<String, Vec<String>>, HashMap<String, String>) {
+        let mut deps = HashMap::new();
+        let mut by_name = HashMap::new();
+        let Ok(content) = fs::read_to_string(path) else {
+            return (deps, by_name);
+        };
+        for line in content.lines() {
+            let Some((key, rest)) = line.split_once(':') else {
+                continue;
+            };
+            let rel = key.trim().to_string();
+            let dep_list: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+            if let Some(fname) = Path::new(&rel).file_name().and_then(|n| n.to_str()) {
+                let stem = fname.split('.').next().unwrap_or(fname);
+                by_name.insert(normalize_mod_name(stem), rel.clone());
+            }
+            deps.insert(rel, dep_list);
         }
-        thread::sleep(Duration::from_millis(10));
+        (deps, by_name)
     }
-    false
-}
 
-// ---------------------------------------------------------------------------
-// Step 3: device symlinks udev would normally create
-// ---------------------------------------------------------------------------
-
-fn link_virtio_ports() {
-    let Ok(entries) = fs::read_dir("/sys/class/virtio-ports") else {
-        return;
-    };
-    let _ = fs::create_dir_all("/dev/virtio-ports");
-    for entry in entries.flatten() {
-        let port = entry.file_name().to_string_lossy().to_string();
-        let name_path = entry.path().join("name");
-        if let Ok(name) = fs::read_to_string(&name_path) {
-            let name = name.trim();
-            if name.is_empty() {
+    fn load_alias_list(path: &Path) -> Vec<(String, String)> {
+        let Ok(content) = fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        let mut aliases = Vec::new();
+        for line in content.lines() {
+            let mut parts = line.split_whitespace();
+            if parts.next() != Some("alias") {
                 continue;
             }
-            let link = format!("/dev/virtio-ports/{}", name);
-            let _ = fs::remove_file(&link);
-            match std::os::unix::fs::symlink(format!("../{}", port), &link) {
-                Ok(()) => log(&format!("linked {} -> /dev/{}", link, port)),
-                Err(e) => log(&format!("symlink {}: {}", link, e)),
+            if let (Some(pat), Some(mod_name)) = (parts.next(), parts.next()) {
+                aliases.push((pat.to_string(), mod_name.to_string()));
+            }
+        }
+        aliases
+    }
+
+    fn load_with_deps(
+        rel: &str,
+        mod_root: &Path,
+        deps: &HashMap<String, Vec<String>>,
+        visited: &mut HashSet<String>,
+    ) -> Result<(), String> {
+        if !visited.insert(rel.to_string()) {
+            return Ok(());
+        }
+        if let Some(dep_list) = deps.get(rel) {
+            for dep in dep_list {
+                load_with_deps(dep, mod_root, deps, visited)?;
+            }
+        }
+        finit_module_file(&mod_root.join(rel))?;
+        Ok(())
+    }
+
+    fn modprobe_main() -> i32 {
+        let queries = parse_modprobe_args(std::env::args().skip(1));
+        if queries.is_empty() {
+            return 0;
+        }
+        let mod_root = Path::new(STAGED_MODULES_DIR);
+        let (deps, by_name) = load_dep_map(&mod_root.join("modules.dep"));
+        let aliases = load_alias_list(&mod_root.join("modules.alias"));
+        let mut visited = HashSet::new();
+        let mut any_ok = false;
+
+        for query in &queries {
+            let targets = resolve_module_targets(query, &by_name, &aliases);
+            for rel in targets {
+                if load_with_deps(&rel, mod_root, &deps, &mut visited).is_ok() {
+                    any_ok = true;
+                }
+            }
+        }
+        if any_ok { 0 } else { 1 }
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 1: pseudo filesystems
+    // -----------------------------------------------------------------------
+
+    fn mount_pseudo_fs() {
+        for (src, target, fstype, data) in [
+            ("proc", "/proc", "proc", ""),
+            ("sysfs", "/sys", "sysfs", ""),
+            ("devtmpfs", "/dev", "devtmpfs", "mode=0755"),
+        ] {
+            if let Err(e) = mount(src, target, fstype, libc::MS_NOSUID | libc::MS_NOEXEC, data) {
+                log(&format!("warning: {}", e));
             }
         }
     }
-}
 
-// ---------------------------------------------------------------------------
-// Step 4: networking via the classic ioctl interface (no netlink library)
-// ---------------------------------------------------------------------------
+    // -----------------------------------------------------------------------
+    // Step 2: boot-critical kernel modules
+    // -----------------------------------------------------------------------
 
-fn sockaddr_in(ip: &str) -> libc::sockaddr {
-    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    sa.sin_family = libc::AF_INET as libc::sa_family_t;
-    let octets: Vec<u8> = ip.split('.').map(|o| o.parse().unwrap()).collect();
-    sa.sin_addr.s_addr = u32::from_ne_bytes([octets[0], octets[1], octets[2], octets[3]]);
-    unsafe { std::mem::transmute::<libc::sockaddr_in, libc::sockaddr>(sa) }
-}
-
-fn ifreq_for(name: &str) -> libc::ifreq {
-    let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
-    for (i, b) in name.bytes().enumerate().take(libc::IFNAMSIZ - 1) {
-        req.ifr_name[i] = b as libc::c_char;
-    }
-    req
-}
-
-fn configure_network(iface: &str) -> Result<(), String> {
-    if !wait_for(&format!("/sys/class/net/{}", iface), Duration::from_secs(5)) {
-        return Err(format!("{} did not appear", iface));
-    }
-    let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
-    if sock < 0 {
-        return Err(format!("socket: {}", std::io::Error::last_os_error()));
-    }
-    let check = |rc: libc::c_int, what: &str| -> Result<(), String> {
-        if rc < 0 {
-            Err(format!("{}: {}", what, std::io::Error::last_os_error()))
-        } else {
-            Ok(())
-        }
-    };
-
-    unsafe {
-        let mut req = ifreq_for(iface);
-        req.ifr_ifru.ifru_addr = sockaddr_in(GUEST_IP);
-        check(libc::ioctl(sock, libc::SIOCSIFADDR as _, &req), "SIOCSIFADDR")?;
-
-        let mut req = ifreq_for(iface);
-        req.ifr_ifru.ifru_netmask = sockaddr_in(GUEST_MASK);
-        check(libc::ioctl(sock, libc::SIOCSIFNETMASK as _, &req), "SIOCSIFNETMASK")?;
-
-        let mut req = ifreq_for(iface);
-        check(libc::ioctl(sock, libc::SIOCGIFFLAGS as _, &mut req), "SIOCGIFFLAGS")?;
-        req.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
-        check(libc::ioctl(sock, libc::SIOCSIFFLAGS as _, &req), "SIOCSIFFLAGS")?;
-
-        // Default route via the slirp gateway.
-        let mut rt: libc::rtentry = std::mem::zeroed();
-        rt.rt_dst = sockaddr_in("0.0.0.0");
-        rt.rt_genmask = sockaddr_in("0.0.0.0");
-        rt.rt_gateway = sockaddr_in(GUEST_GW);
-        rt.rt_flags = (libc::RTF_UP | libc::RTF_GATEWAY) as libc::c_ushort;
-        check(libc::ioctl(sock, libc::SIOCADDRT as _, &rt), "SIOCADDRT")?;
-
-        // Loopback up too; many programs expect it.
-        let mut lo = ifreq_for("lo");
-        if libc::ioctl(sock, libc::SIOCGIFFLAGS as _, &mut lo) == 0 {
-            lo.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
-            let _ = libc::ioctl(sock, libc::SIOCSIFFLAGS as _, &lo);
-        }
-        libc::close(sock);
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Steps 5 to 7: root filesystem and switch_root
-// ---------------------------------------------------------------------------
-
-fn mount_root() -> Result<(), String> {
-    if !wait_for("/dev/vda", Duration::from_secs(10)) {
-        return Err("/dev/vda did not appear".into());
-    }
-    mount("/dev/vda", NEWROOT, "ext4", 0, "")
-}
-
-fn stage_agent() -> Result<(), String> {
-    let run_dir = format!("{}{}", NEWROOT, AGENT_RUN_DIR);
-    fs::create_dir_all(&run_dir).map_err(|e| format!("mkdir {}: {}", run_dir, e))?;
-    mount("tmpfs", &run_dir, "tmpfs", libc::MS_NOSUID | libc::MS_NODEV, "mode=0755")?;
-    let dst = format!("{}/quicksand-guest-agent", run_dir);
-    fs::copy(AGENT_SRC, &dst).map_err(|e| format!("copy agent: {}", e))?;
-    fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-
-    // Make the module tree available after switch_root (for on-demand loads).
-    let mod_dst = format!("{}/modules", run_dir);
-    copy_dir(Path::new(MODULES_DIR), Path::new(&mod_dst))?;
-
-    // Resolver config for the slirp DNS. Only when the image has /etc.
-    let etc = format!("{}/etc", NEWROOT);
-    if Path::new(&etc).is_dir() {
-        let _ = fs::write(format!("{}/resolv.conf", etc), format!("nameserver {}\n", GUEST_DNS));
-        if !Path::new(&format!("{}/hosts", etc)).exists() {
-            let _ = fs::write(format!("{}/hosts", etc), "127.0.0.1\tlocalhost\n");
-        }
-    }
-    Ok(())
-}
-
-fn copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst).map_err(|e| e.to_string())?;
-    for entry in fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
-        let target = dst.join(entry.file_name());
-        if entry.path().is_dir() {
-            copy_dir(&entry.path(), &target)?;
-        } else {
-            fs::copy(entry.path(), &target).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
-}
-
-fn switch_root() -> Result<(), String> {
-    for sub in ["dev", "proc", "sys", "run"] {
-        let _ = fs::create_dir_all(format!("{}/{}", NEWROOT, sub));
-    }
-    mount_move("/dev", &format!("{}/dev", NEWROOT))?;
-    mount_move("/proc", &format!("{}/proc", NEWROOT))?;
-    mount_move("/sys", &format!("{}/sys", NEWROOT))?;
-
-    std::env::set_current_dir(NEWROOT).map_err(|e| format!("chdir: {}", e))?;
-    mount(".", "/", "", libc::MS_MOVE, "")?;
-    let dot = cstr(".");
-    if unsafe { libc::chroot(dot.as_ptr()) } != 0 {
-        return Err(format!("chroot: {}", std::io::Error::last_os_error()));
-    }
-    std::env::set_current_dir("/").map_err(|e| format!("chdir /: {}", e))?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Step 8: supervise the agent
-// ---------------------------------------------------------------------------
-
-fn run_agent_forever() -> ! {
-    let agent = format!("{}/quicksand-guest-agent", AGENT_RUN_DIR);
-    loop {
-        log("starting guest agent");
-        let mut child = match Command::new(&agent)
-            .env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
-            .spawn()
+    fn load_boot_modules() {
+        let boot_list = format!("{}/boot.load", MODULES_DIR);
+        let legacy_list = format!("{}/modules.load", MODULES_DIR);
+        let list = match fs::read_to_string(&boot_list).or_else(|_| fs::read_to_string(&legacy_list))
         {
-            Ok(c) => c,
+            Ok(s) => s,
             Err(e) => {
-                log(&format!("spawn agent: {}", e));
-                thread::sleep(Duration::from_secs(1));
-                continue;
+                log(&format!("no module list ({}), assuming built-in drivers", e));
+                return;
             }
         };
-        let agent_pid = child.id() as libc::pid_t;
-        // Reap every child (we are PID 1) until the agent itself exits.
-        loop {
-            let mut status: libc::c_int = 0;
-            let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
-            if pid == agent_pid {
-                log(&format!("agent exited with status {}; restarting", status));
-                break;
+        let start = Instant::now();
+        let mut loaded = 0;
+        for rel in list
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            let path = Path::new(MODULES_DIR).join(rel);
+            match finit_module_file(&path) {
+                Ok(true) => loaded += 1,
+                Ok(false) => {}
+                Err(e) => log(&format!("module {}: {}", rel, e)),
             }
-            if pid < 0 {
-                thread::sleep(Duration::from_millis(100));
+        }
+        log(&format!(
+            "loaded {} boot modules in {:?}",
+            loaded,
+            start.elapsed()
+        ));
+    }
+
+    fn wait_for(path: &str, timeout: Duration) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            if Path::new(path).exists() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 3: device symlinks udev would normally create
+    // -----------------------------------------------------------------------
+
+    fn link_virtio_ports() {
+        let Ok(entries) = fs::read_dir("/sys/class/virtio-ports") else {
+            return;
+        };
+        let _ = fs::create_dir_all("/dev/virtio-ports");
+        for entry in entries.flatten() {
+            let port = entry.file_name().to_string_lossy().to_string();
+            let name_path = entry.path().join("name");
+            if let Ok(name) = fs::read_to_string(&name_path) {
+                let name = name.trim();
+                if name.is_empty() {
+                    continue;
+                }
+                let link = format!("/dev/virtio-ports/{}", name);
+                let _ = fs::remove_file(&link);
+                match std::os::unix::fs::symlink(format!("../{}", port), &link) {
+                    Ok(()) => log(&format!("linked {} -> /dev/{}", link, port)),
+                    Err(e) => log(&format!("symlink {}: {}", link, e)),
+                }
             }
         }
-        let _ = child.wait();
-        thread::sleep(Duration::from_millis(200));
-    }
-}
-
-pub fn main() {
-    let t0 = Instant::now();
-    mount_pseudo_fs();
-    log("quicksand-init starting");
-
-    load_modules();
-    link_virtio_ports();
-
-    match configure_network("eth0") {
-        Ok(()) => log(&format!("eth0 configured {}/24 via {}", GUEST_IP, GUEST_GW)),
-        Err(e) => log(&format!("network setup failed: {}", e)),
     }
 
-    if let Err(e) = mount_root() {
-        log(&format!("FATAL: {}", e));
+    // -----------------------------------------------------------------------
+    // Step 4: networking via the classic ioctl interface (no netlink library)
+    // -----------------------------------------------------------------------
+
+    fn sockaddr_in(ip: &str) -> libc::sockaddr {
+        let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        sa.sin_family = libc::AF_INET as libc::sa_family_t;
+        let octets: Vec<u8> = ip.split('.').map(|o| o.parse().unwrap()).collect();
+        sa.sin_addr.s_addr = u32::from_ne_bytes([octets[0], octets[1], octets[2], octets[3]]);
+        unsafe { std::mem::transmute::<libc::sockaddr_in, libc::sockaddr>(sa) }
+    }
+
+    fn ifreq_for(name: &str) -> libc::ifreq {
+        let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
+        for (i, b) in name.bytes().enumerate().take(libc::IFNAMSIZ - 1) {
+            req.ifr_name[i] = b as libc::c_char;
+        }
+        req
+    }
+
+    fn bring_up_loopback() {
+        let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+        if sock < 0 {
+            return;
+        }
+        unsafe {
+            let mut lo = ifreq_for("lo");
+            if libc::ioctl(sock, libc::SIOCGIFFLAGS as _, &mut lo) == 0 {
+                lo.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
+                let _ = libc::ioctl(sock, libc::SIOCSIFFLAGS as _, &lo);
+            }
+            libc::close(sock);
+        }
+    }
+
+    fn network_disabled() -> bool {
+        fs::read_to_string("/proc/cmdline")
+            .map(|c| cmdline_has_token(&c, "quicksand.net=none"))
+            .unwrap_or(false)
+    }
+
+    fn configure_network(iface: &str) -> Result<(), String> {
+        if !wait_for(&format!("/sys/class/net/{}", iface), Duration::from_secs(5)) {
+            return Err(format!("{} did not appear", iface));
+        }
+        let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+        if sock < 0 {
+            return Err(format!("socket: {}", std::io::Error::last_os_error()));
+        }
+        let check = |rc: libc::c_int, what: &str| -> Result<(), String> {
+            if rc < 0 {
+                Err(format!("{}: {}", what, std::io::Error::last_os_error()))
+            } else {
+                Ok(())
+            }
+        };
+
+        let res = unsafe {
+            let mut req = ifreq_for(iface);
+            req.ifr_ifru.ifru_addr = sockaddr_in(GUEST_IP);
+            check(libc::ioctl(sock, libc::SIOCSIFADDR as _, &req), "SIOCSIFADDR")
+                .and_then(|()| {
+                    let mut req = ifreq_for(iface);
+                    req.ifr_ifru.ifru_netmask = sockaddr_in(GUEST_MASK);
+                    check(
+                        libc::ioctl(sock, libc::SIOCSIFNETMASK as _, &req),
+                        "SIOCSIFNETMASK",
+                    )
+                })
+                .and_then(|()| {
+                    let mut req = ifreq_for(iface);
+                    check(
+                        libc::ioctl(sock, libc::SIOCGIFFLAGS as _, &mut req),
+                        "SIOCGIFFLAGS",
+                    )?;
+                    req.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+                    check(libc::ioctl(sock, libc::SIOCSIFFLAGS as _, &req), "SIOCSIFFLAGS")
+                })
+                .and_then(|()| {
+                    let mut rt: libc::rtentry = std::mem::zeroed();
+                    rt.rt_dst = sockaddr_in("0.0.0.0");
+                    rt.rt_genmask = sockaddr_in("0.0.0.0");
+                    rt.rt_gateway = sockaddr_in(GUEST_GW);
+                    rt.rt_flags = (libc::RTF_UP | libc::RTF_GATEWAY) as libc::c_ushort;
+                    check(libc::ioctl(sock, libc::SIOCADDRT as _, &rt), "SIOCADDRT")
+                })
+        };
+        unsafe { libc::close(sock) };
+        res
+    }
+
+    // -----------------------------------------------------------------------
+    // Steps 5 to 7: root filesystem, staging, and switch_root
+    // -----------------------------------------------------------------------
+
+    fn mount_root() -> Result<(), String> {
+        if !wait_for("/dev/vda", Duration::from_secs(10)) {
+            return Err("/dev/vda did not appear".into());
+        }
+        mount("/dev/vda", NEWROOT, "ext4", 0, "")
+    }
+
+    fn stage_agent(net_disabled: bool) -> Result<(), String> {
+        let run_dir = format!("{}{}", NEWROOT, AGENT_RUN_DIR);
+        fs::create_dir_all(&run_dir).map_err(|e| format!("mkdir {}: {}", run_dir, e))?;
+        mount(
+            "tmpfs",
+            &run_dir,
+            "tmpfs",
+            libc::MS_NOSUID | libc::MS_NODEV,
+            "mode=0755",
+        )?;
+
+        let agent_dst = format!("{}/quicksand-guest-agent", run_dir);
+        fs::copy(AGENT_SRC, &agent_dst).map_err(|e| format!("copy agent: {}", e))?;
+        fs::set_permissions(&agent_dst, fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+
+        // Stage ourselves as /run/quicksand/modprobe so the kernel can load
+        // cifs, 9p, crypto, and NLS modules on demand after switch_root.
+        let modprobe_dst = format!("{}/modprobe", run_dir);
+        fs::copy(INIT_SRC, &modprobe_dst).map_err(|e| format!("copy modprobe: {}", e))?;
+        fs::set_permissions(&modprobe_dst, fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+
+        // Copy on-demand modules + metadata into tmpfs so initramfs can be freed.
+        let mod_dst = format!("{}/modules", run_dir);
+        if Path::new(MODULES_DIR).is_dir() {
+            copy_dir(Path::new(MODULES_DIR), Path::new(&mod_dst))?;
+        }
+
+        // Resolver config for slirp DNS. Only when the image has /etc.
+        let etc = format!("{}/etc", NEWROOT);
+        if Path::new(&etc).is_dir() {
+            if !net_disabled {
+                let _ = fs::write(
+                    format!("{}/resolv.conf", etc),
+                    format!("nameserver {}\n", GUEST_DNS),
+                );
+            }
+            if !Path::new(&format!("{}/hosts", etc)).exists() {
+                let _ = fs::write(
+                    format!("{}/hosts", etc),
+                    format!("127.0.0.1\tlocalhost {}\n", DEFAULT_HOSTNAME),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
+        fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+        for entry in fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
+            let target = dst.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_dir(&entry.path(), &target)?;
+            } else {
+                fs::copy(entry.path(), &target).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Recursively unlink entries on the initramfs filesystem (`root_dev`) so
+    /// the kernel reclaims initramfs memory after switch_root.
+    fn clean_initramfs(dir: &Path, root_dev: u64) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.dev() != root_dev {
+                continue;
+            }
+            if meta.is_dir() {
+                clean_initramfs(&path, root_dev);
+                let _ = fs::remove_dir(&path);
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+
+    fn switch_root() -> Result<(), String> {
+        for sub in ["dev", "proc", "sys", "run"] {
+            let _ = fs::create_dir_all(format!("{}/{}", NEWROOT, sub));
+        }
+        mount_move("/dev", &format!("{}/dev", NEWROOT))?;
+        mount_move("/proc", &format!("{}/proc", NEWROOT))?;
+        mount_move("/sys", &format!("{}/sys", NEWROOT))?;
+
+        if let Ok(root_meta) = fs::symlink_metadata("/") {
+            clean_initramfs(Path::new("/"), root_meta.dev());
+        }
+
+        std::env::set_current_dir(NEWROOT).map_err(|e| format!("chdir: {}", e))?;
+        mount(".", "/", "", libc::MS_MOVE, "")?;
+        let dot = cstr(".");
+        if unsafe { libc::chroot(dot.as_ptr()) } != 0 {
+            return Err(format!("chroot: {}", std::io::Error::last_os_error()));
+        }
+        std::env::set_current_dir("/").map_err(|e| format!("chdir /: {}", e))?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 8: post-switch_root setup (devpts, shm, modprobe, hostname)
+    // -----------------------------------------------------------------------
+
+    fn setup_post_switch_root() {
+        if let Err(e) = mount(
+            "devpts",
+            "/dev/pts",
+            "devpts",
+            libc::MS_NOSUID | libc::MS_NOEXEC,
+            "mode=620,ptmxmode=0666",
+        ) {
+            log(&format!("warning: {}", e));
+        }
+        if let Err(e) = mount(
+            "tmpfs",
+            "/dev/shm",
+            "tmpfs",
+            libc::MS_NOSUID | libc::MS_NODEV,
+            "mode=1777",
+        ) {
+            log(&format!("warning: {}", e));
+        }
+
+        if let Err(e) = fs::write("/proc/sys/kernel/modprobe", format!("{}\n", STAGED_MODPROBE)) {
+            log(&format!("warning: set modprobe helper: {}", e));
+        }
+
+        let hostname = fs::read_to_string("/etc/hostname")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_HOSTNAME.to_string());
+        unsafe {
+            let _ = libc::sethostname(hostname.as_ptr() as *const libc::c_char, hostname.len());
+        }
+    }
+
+    fn install_signal_handlers() {
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = handle_shutdown_signal as *const () as libc::sighandler_t;
+            libc::sigemptyset(&mut sa.sa_mask);
+            // Do NOT set SA_RESTART so waitpid() wakes immediately on signal.
+            sa.sa_flags = 0;
+            libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+            libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+            libc::sigaction(libc::SIGUSR2, &sa, std::ptr::null_mut());
+        }
+    }
+
+    fn power_off(agent_pid: Option<libc::pid_t>) -> ! {
+        log("shutdown requested; stopping agent and powering off");
+        if let Some(pid) = agent_pid {
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let mut status: libc::c_int = 0;
+                let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+                if rc == pid || rc < 0 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        unsafe {
+            libc::sync();
+            libc::reboot(libc::RB_POWER_OFF);
+        }
         loop {
             thread::sleep(Duration::from_secs(3600));
         }
     }
-    if let Err(e) = stage_agent() {
-        log(&format!("FATAL: {}", e));
+
+    // -----------------------------------------------------------------------
+    // Step 9: supervise the agent
+    // -----------------------------------------------------------------------
+
+    fn run_agent_forever() -> ! {
+        install_signal_handlers();
+        let agent = format!("{}/quicksand-guest-agent", AGENT_RUN_DIR);
         loop {
-            thread::sleep(Duration::from_secs(3600));
+            if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+                power_off(None);
+            }
+            log("starting guest agent");
+            let mut child = match Command::new(&agent)
+                .env(
+                    "PATH",
+                    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                )
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    log(&format!("spawn agent: {}", e));
+                    thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
+            };
+            let agent_pid = child.id() as libc::pid_t;
+            // Reap every child (we are PID 1) until the agent itself exits.
+            loop {
+                if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+                    power_off(Some(agent_pid));
+                }
+                let mut status: libc::c_int = 0;
+                let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
+                if pid == agent_pid {
+                    log(&format!("agent exited with status {}; restarting", status));
+                    break;
+                }
+                if pid < 0 {
+                    if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+                        power_off(Some(agent_pid));
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+            let _ = child.wait();
+            thread::sleep(Duration::from_millis(200));
         }
     }
-    if let Err(e) = switch_root() {
-        log(&format!("FATAL: {}", e));
-        loop {
-            thread::sleep(Duration::from_secs(3600));
+
+    pub fn main() {
+        let argv0 = std::env::args().next().unwrap_or_default();
+        if Path::new(&argv0).file_name().and_then(|n| n.to_str()) == Some("modprobe") {
+            std::process::exit(modprobe_main());
         }
+
+        let t0 = Instant::now();
+        mount_pseudo_fs();
+        log("quicksand-init starting");
+
+        load_boot_modules();
+        link_virtio_ports();
+
+        bring_up_loopback();
+        let net_disabled = network_disabled();
+        if net_disabled {
+            log("network disabled (quicksand.net=none); skipping eth0");
+        } else {
+            match configure_network("eth0") {
+                Ok(()) => log(&format!("eth0 configured {}/24 via {}", GUEST_IP, GUEST_GW)),
+                Err(e) => log(&format!("network setup failed: {}", e)),
+            }
+        }
+
+        if let Err(e) = mount_root() {
+            log(&format!("FATAL: {}", e));
+            loop {
+                thread::sleep(Duration::from_secs(3600));
+            }
+        }
+        if let Err(e) = stage_agent(net_disabled) {
+            log(&format!("FATAL: {}", e));
+            loop {
+                thread::sleep(Duration::from_secs(3600));
+            }
+        }
+        if let Err(e) = switch_root() {
+            log(&format!("FATAL: {}", e));
+            loop {
+                thread::sleep(Duration::from_secs(3600));
+            }
+        }
+        setup_post_switch_root();
+        log(&format!("switched root in {:?}", t0.elapsed()));
+        run_agent_forever();
     }
-    log(&format!("switched root in {:?}", t0.elapsed()));
-    run_agent_forever();
-}
 }
 
 #[cfg(target_os = "linux")]
@@ -389,6 +770,75 @@ fn main() {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
+    let _ = (
+        normalize_mod_name,
+        glob_match,
+        cmdline_has_token,
+        parse_modprobe_args::<Vec<String>>,
+        resolve_module_targets,
+    );
     eprintln!("quicksand-init only runs as PID 1 inside a Linux guest");
     std::process::exit(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn glob_matches_kernel_aliases() {
+        assert!(glob_match("virtio:d00000009v*", "virtio:d00000009v00001AF4"));
+        assert!(!glob_match("virtio:d00000009v*", "virtio:d00000001v00001AF4"));
+        assert!(glob_match("fs-cifs", "fs-cifs"));
+        assert!(glob_match("crypto-*", "crypto-cmac"));
+        assert!(glob_match("a?c", "abc"));
+        assert!(!glob_match("a?c", "abbc"));
+        assert!(glob_match("*", ""));
+    }
+
+    #[test]
+    fn cmdline_token_matching_is_word_bounded() {
+        assert!(cmdline_has_token("root=/dev/vda quicksand.net=none quiet", "quicksand.net=none"));
+        assert!(!cmdline_has_token("root=/dev/vda quicksand.net=none2", "quicksand.net=none"));
+        assert!(!cmdline_has_token("root=/dev/vda quiet", "quicksand.net=none"));
+    }
+
+    #[test]
+    fn modprobe_arg_parsing_skips_flags() {
+        let args = vec![
+            "-q".into(),
+            "-b".into(),
+            "--".into(),
+            "fs-cifs".into(),
+            "nls_utf8".into(),
+        ];
+        assert_eq!(parse_modprobe_args(args), vec!["fs-cifs", "nls_utf8"]);
+    }
+
+    #[test]
+    fn resolves_direct_name_and_alias() {
+        let mut by_name = HashMap::new();
+        by_name.insert("cifs".into(), "kernel/fs/smb/client/cifs.ko".into());
+        by_name.insert("9pnet_virtio".into(), "kernel/net/9p/9pnet_virtio.ko".into());
+        let aliases = vec![
+            ("fs-cifs".into(), "cifs".into()),
+            ("9p-virtio".into(), "9pnet_virtio".into()),
+            ("virtio:d00000009v*".into(), "9pnet_virtio".into()),
+        ];
+
+        assert_eq!(
+            resolve_module_targets("fs-cifs", &by_name, &aliases),
+            vec!["kernel/fs/smb/client/cifs.ko"]
+        );
+        assert_eq!(
+            resolve_module_targets("9pnet-virtio", &by_name, &aliases),
+            vec!["kernel/net/9p/9pnet_virtio.ko"]
+        );
+        assert_eq!(
+            resolve_module_targets("virtio:d00000009v00001AF4", &by_name, &aliases),
+            vec!["kernel/net/9p/9pnet_virtio.ko"]
+        );
+        assert!(resolve_module_targets("crypto-cmac(aes)", &by_name, &aliases).is_empty());
+    }
 }

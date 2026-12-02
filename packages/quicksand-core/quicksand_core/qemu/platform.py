@@ -286,6 +286,8 @@ class PlatformConfig:
             f"{KernelParams.TOKEN}={agent_token} "
             f"{KernelParams.PORT}={agent_port}"
         )
+        if config.network_mode is NetworkMode.NONE:
+            kernel_args += " quicksand.net=none"
 
         for param in self.os.extra_kernel_params:
             kernel_args += f" {param}"

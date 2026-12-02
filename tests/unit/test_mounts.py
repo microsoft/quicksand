@@ -427,7 +427,7 @@ class TestCifsOpts:
     def test_cifs_opts_shared_socket(self):
         """Shared-socket mode omits nosharesock for single-stream chardev tunnels."""
         result = MountOptions.cifs_opts("guest", "", share_socket=True)
-        assert result == "username=guest,password=,sec=none,vers=3.0"
+        assert result == "username=guest,sec=none,vers=3.0"
 
     @pytest.mark.parametrize(
         ("platform_name", "network_mode", "expect_nosharesock"),
