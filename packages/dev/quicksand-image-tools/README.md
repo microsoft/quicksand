@@ -13,7 +13,7 @@ Docker must be installed and running for every command below.
 
 ## Build from a Docker image or Dockerfile
 
-The simplest way to get a custom image is to start from any Docker image. The tool pulls it, provisions it as a quicksand guest (kernel, init system, networking, the `quicksand` user, and the guest agent service), converts it to a qcow2 disk, and stores it under `~/.quicksand/images/<name>/`.
+The simplest way to get a custom image is to start from any Docker image. By default (when `quicksand-kernel` is installed), the tool pulls the image, exports its root filesystem unmodified to a qcow2 disk, and stores it under `~/.quicksand/images/<name>/` to boot with quicksand's external kernel and init. Pass `--provision` (or omit `quicksand-kernel`) to instead install a distro kernel, init system, networking, `quicksand` user, and guest agent inside the image.
 
 ```bash
 # From a Docker tag
@@ -47,7 +47,7 @@ Options:
 | `--platform linux/amd64` | Build for a specific architecture. Defaults to the host. Cross-architecture builds compile the agent under emulation and are slow. The resulting image boots under TCG on a host of a different architecture. |
 | `--rebuild` | Pull and rebuild even if the stored image already matches the source's image ID. Use this when a tag has moved. |
 | `--workspace DIR` | Store under `DIR/.quicksand/images/` instead of `~/.quicksand/images/`. Images in `$CWD/.quicksand/images/` are found before global ones. |
-| `--pristine` | Store the container filesystem unmodified and boot it with the [quicksand-kernel](quicksand-kernel.md) package. This is the default whenever `quicksand-kernel` is installed (it is part of the `dev` extra). Any image works, including distroless and scratch. The image directory holds only `image.qcow2` and `manifest.json`, and the manifest records `kernel: quicksand-kernel`. |
+| `--pristine` | Store the container filesystem unmodified and boot it with the `quicksand-kernel` package. This is the default whenever `quicksand-kernel` is installed (it is part of the `dev` extra). Any image works, including distroless and scratch. The image directory holds only `image.qcow2` and `manifest.json`, and the manifest records `kernel: quicksand-kernel`. |
 | `--provision` | Install a kernel, init system, networking, the `quicksand` sudo user, and the agent into the image instead. Alpine (apk) and Debian-family (apt-get) images only. Used automatically when `quicksand-kernel` is not installed. |
 
 With `--provision`, supported source images are Alpine (apk) and Debian-family (apt-get: Debian, Ubuntu, and official images built on them such as `python`, `node`, and `golang`). Other distributions and distroless or scratch images need the default pristine mode.
@@ -60,10 +60,10 @@ Each stored image is a directory:
 
 ```
 ~/.quicksand/images/py312/
-├── manifest.json     # name, source, Docker image ID, architecture
+├── manifest.json     # name, source, Docker image ID, architecture, config, kernel provider
 ├── image.qcow2       # root filesystem
-├── image.kernel      # kernel extracted from the image
-└── image.initrd      # initrd, if the distro ships one
+├── image.kernel      # (--provision only) kernel extracted from the image
+└── image.initrd      # (--provision only) initrd, if the distro ships one
 ```
 
 ## Build from a quicksand base Dockerfile

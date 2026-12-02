@@ -106,14 +106,16 @@ glibc 2.38 or newer; use a compatible system QEMU on older Linux distributions.
 
 ## Custom images from Docker
 
-Any Docker image or Dockerfile can become a sandbox image. This needs Docker and the `dev` extra:
+Any Docker image or Dockerfile can become a sandbox image. This needs Docker and the `dev` extra (which includes `quicksand-kernel`):
 
 ```bash
 pip install 'quick-sandbox[qemu,dev]'
 quicksand dev build-image python:3.12 --name py312
 ```
 
-The image is stored under `~/.quicksand/images/py312/` and launches like any other:
+To install just the external kernel and initramfs package for booting existing pristine local images (without Docker build tools), run `quicksand install kernel` (or `pip install 'quick-sandbox[kernel]'`).
+
+The image is stored under `~/.quicksand/images/py312/` and launches like any other (remove it later with `quicksand clean py312`):
 
 ```python
 async with Sandbox(image="py312") as sb:

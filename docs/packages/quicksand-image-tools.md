@@ -13,7 +13,7 @@ Docker must be installed and running for every command below.
 
 ## Build from a Docker image or Dockerfile
 
-The simplest way to get a custom image is to start from any Docker image. The tool pulls it, provisions it as a quicksand guest (kernel, init system, networking, the `quicksand` user, and the guest agent service), converts it to a qcow2 disk, and stores it under `~/.quicksand/images/<name>/`.
+The simplest way to get a custom image is to start from any Docker image. By default (when `quicksand-kernel` is installed), the tool pulls the image, exports its root filesystem unmodified to a qcow2 disk, and stores it under `~/.quicksand/images/<name>/` to boot with quicksand's external kernel and init. Pass `--provision` (or omit `quicksand-kernel`) to instead install a distro kernel, init system, networking, `quicksand` user, and guest agent inside the image.
 
 ```bash
 # From a Docker tag
@@ -60,10 +60,10 @@ Each stored image is a directory:
 
 ```
 ~/.quicksand/images/py312/
-├── manifest.json     # name, source, Docker image ID, architecture
+├── manifest.json     # name, source, Docker image ID, architecture, config, kernel provider
 ├── image.qcow2       # root filesystem
-├── image.kernel      # kernel extracted from the image
-└── image.initrd      # initrd, if the distro ships one
+├── image.kernel      # (--provision only) kernel extracted from the image
+└── image.initrd      # (--provision only) initrd, if the distro ships one
 ```
 
 ## Build from a quicksand base Dockerfile

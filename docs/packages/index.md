@@ -1,6 +1,6 @@
 # Packages
 
-Quicksand is a monorepo with 15 packages organized into four groups.
+Quicksand is a monorepo with 16 packages organized into three groups.
 
 ## Runtime
 

@@ -11,7 +11,28 @@ print(result.stderr)      # "" (empty if no errors)
 print(result.exit_code)   # 0
 ```
 
-`execute()` runs a shell command inside the VM and waits for it to finish. It returns an `ExecuteResult` with `stdout`, `stderr`, and `exit_code`.
+`execute()` runs a command inside the VM and waits for it to finish. It returns an `ExecuteResult` with `stdout`, `stderr`, and `exit_code`.
+
+## Running without a shell (argv form)
+
+Pass a list of strings to execute a program directly via `execvp`, bypassing `/bin/sh`:
+
+```python
+result = await sb.execute(["/usr/bin/python3", "-c", "print('hi')"])
+```
+
+This avoids shell quoting issues and works on pristine distroless or scratch images that do not ship `/bin/sh`. The `shell=` parameter applies only to string commands and raises `ValueError` when combined with a list.
+
+## Docker image ENV, WORKDIR, and `image_config`
+
+For local images built with `quicksand dev build-image`, Quicksand records the Docker image's `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, and `CMD` in the manifest and exposes them on the running sandbox as `sb.image_config`:
+
+```python
+if sb.image_config and sb.image_config.default_command:
+    result = await sb.execute(sb.image_config.default_command)
+```
+
+`execute()` automatically applies the image's `ENV` variables (merged with any explicit `env=`) and defaults `cwd` to the image's `WORKDIR`. `USER` is recorded rather than applied automatically — pass `user=sb.image_config.user` (or any username, numeric UID, or `user:group` / `uid:gid` pair such as `"1000"` or `"65532:65532"`) to drop privileges.
 
 ## Options
 
