@@ -21,13 +21,14 @@ RUN cargo build --release --bins \
 
 # ---- Stage 2: kernel + modules + assembly -----------------------------------
 FROM alpine:${ALPINE_VERSION} AS kernel
-RUN apk add --no-cache linux-virt python3 cpio
+ARG ALPINE_VERSION=3.23
+RUN apk add --no-cache linux-virt python3 cpio spdx-licenses-text
 WORKDIR /work
 COPY --from=builder /build/target/release/quicksand-init ./init
 COPY --from=builder /build/target/release/quicksand-guest-agent ./quicksand-guest-agent
 COPY assemble_initramfs.py ./
 ARG IMAGE_ARCH
-RUN python3 assemble_initramfs.py "$IMAGE_ARCH"
+RUN python3 assemble_initramfs.py "$IMAGE_ARCH" "$ALPINE_VERSION"
 
 # ---- Stage 3: export --------------------------------------------------------
 FROM scratch

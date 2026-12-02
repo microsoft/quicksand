@@ -26,50 +26,35 @@ print(k.version)          # 6.18.55-0-virt
 | `quicksand-<arch>.kernel` | Alpine's `linux-virt` kernel (`vmlinuz`). About 10 MB. |
 | `quicksand-<arch>.initrd` | gzip newc cpio with `/init`, the guest agent, and modules. About 3 MB. |
 | `quicksand-<arch>.version` | The Linux release string. |
+| `licenses/COPYING`, `licenses/SOURCES.md` | GPL-2.0 license text and upstream kernel / Alpine aports source URLs. |
 
-Modules shipped: virtio-mmio, virtio-pci, virtio-blk, virtio-net, ext4, 9p with the virtio transport, cifs, and the crypto and NLS modules cifs requests. They are stored decompressed so the init can load them with `finit_module` without in-kernel decompression.
+Boot-critical modules (`virtio_mmio`, `virtio_pci`, `virtio_console`, `virtio_blk`, `virtio_net`, `ext4`) are listed in `/modules/boot.load` and loaded eagerly by `/init`. Share, crypto, and NLS modules (`9pnet_virtio`, `9p`, `cifs`, `crypto/*`, `nls/*`) are shipped alongside filtered `modules.dep` and `modules.alias` tables and loaded on demand by `/run/quicksand/modprobe` (a multi-call entry point of `quicksand-init`). Modules are stored decompressed so `finit_module` loads them without in-kernel decompression.
 
 ## Boot sequence
 
 QEMU is given the kernel and initramfs exactly as it is for packaged images. `/init` then:
 
 1. Mounts `/proc`, `/sys`, and devtmpfs on `/dev`.
-2. Loads the modules listed in `/modules/modules.load`, in dependency order.
+2. Loads the boot-critical modules listed in `/modules/boot.load` in dependency order.
 3. Creates `/dev/virtio-ports/<name>` symlinks from sysfs, which udev would normally do. The agent's virtio-serial transport depends on this.
-4. Configures `eth0` with the QEMU user-mode address (10.0.2.15/24 via 10.0.2.2) using the classic ioctl interface, and brings up `lo`.
+4. Brings up `lo` unconditionally. Unless `quicksand.net=none` is set on the kernel command line (`NetworkMode.NONE`), configures `eth0` with the QEMU user-mode address (`10.0.2.15/24` via `10.0.2.2`) using the classic ioctl interface.
 5. Mounts `/dev/vda` on `/newroot` as ext4.
-6. Mounts a tmpfs at `/newroot/run/quicksand` and copies the agent and module tree there. Writes `/etc/resolv.conf` (nameserver 10.0.2.3) and a minimal `/etc/hosts` into the root overlay when `/etc` exists.
-7. Moves `/dev`, `/proc`, and `/sys` into the new root and switches root.
-8. Runs the agent from `/run/quicksand`, stays PID 1, reaps zombies, and restarts the agent if it exits.
+6. Mounts a tmpfs at `/newroot/run/quicksand`, copies the agent, `/init` (as `modprobe`), and the module tree there, and writes `/etc/resolv.conf` (unless `quicksand.net=none`) and a minimal `/etc/hosts` when `/etc` exists.
+7. Frees the initramfs files, moves `/dev`, `/proc`, and `/sys` into `/newroot`, and switches root.
+8. Mounts `/dev/pts` (`devpts`) and `/dev/shm` (`tmpfs`), sets `/proc/sys/kernel/modprobe` to `/run/quicksand/modprobe`, sets the hostname from `/etc/hostname` (defaulting to `quicksand`), and installs `SIGTERM`/`SIGINT`/`SIGUSR2` handlers for clean power-off.
+9. Runs the agent from `/run/quicksand`, stays PID 1, reaps zombies, and restarts the agent if it exits.
 
-The init is `src/bin/quicksand-init.rs` in the guest-agent crate, about 300 lines of Rust with no dependency beyond libc, statically linked against musl.
-
-## Measurements
-
-From the design spike on Apple Silicon with HVF, five runs each, boot plus one command:
-
-| Image | Median boot |
-|-------|-------------|
-| Provisioned Alpine base (OpenRC) | 0.37 s |
-| Provisioned Debian base (systemd) | 0.98 s |
-| Pristine `alpine:3.21` with this kernel | 0.41 s |
-| Pristine `gcr.io/distroless/python3-debian12` with this kernel | 0.40 s |
-
-Of the init's own 215 ms, about 208 ms is eagerly loading the 147 crypto and NLS modules that cifs may request. Loading those on demand through a modprobe helper would bring the init under 30 ms. That optimization is deliberately deferred.
-
-CIFS mounts through the unmodified host mount path work on a pristine image with the shipped modules.
-
-The x86_64 build was verified by booting a pristine amd64 `alpine:3.21` under TCG emulation on an Apple Silicon host. The init, networking, and modules behave the same there; the `q35` machine uses virtio-pci, which is built into that kernel, so the amd64 initramfs carries two fewer boot modules.
+The init is `src/bin/quicksand-init.rs` in the guest-agent crate, statically linked against musl with no dependency beyond `libc`.
 
 ## Building
 
-The wheel build hook (`hatch_build.py`) runs the build in Docker when the artifacts are missing:
+The wheel build hook (`hatch_build.py`) runs the build in Docker when artifacts or licenses are missing, inputs have changed (tracked via `.buildhash`), or `QUICKSAND_REBUILD_IMAGES=1` is set:
 
 ```bash
 uv build --package quicksand-kernel
 ```
 
-The build is a three-stage Dockerfile under `quicksand_kernel/docker/`. Stage 1 compiles the init and agent on `rust:alpine`. Stage 2 installs `linux-virt` on Alpine and runs `assemble_initramfs.py`. Stage 3 exports the artifacts. One architecture is built per invocation, selected from the host, and the wheel is tagged for that platform. The kernel is Linux, GPL-2.0; the exact Alpine package is recorded in the `.version` file and its source is available from Alpine's aports.
+The build is a three-stage Dockerfile under `quicksand_kernel/docker/`. Stage 1 compiles the init and agent on `rust:alpine`. Stage 2 installs `linux-virt` and `spdx-licenses-text` on Alpine and runs `assemble_initramfs.py`. Stage 3 exports the artifacts and `licenses/{COPYING,SOURCES.md}`. One architecture is built per invocation, selected from the host, and the wheel is tagged for that platform. The kernel is Linux, GPL-2.0; `licenses/COPYING` and `licenses/SOURCES.md` are bundled in every platform wheel.
 
 ## Status
 

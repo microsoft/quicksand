@@ -76,11 +76,11 @@ def verify_wheel(wheel_path: Path) -> bool:
     return ok
 
 
-def _verify_sources_md(content: str) -> bool:
+def _verify_sources_md(content: str, *, required_component: str = "QEMU") -> bool:
     """Validate that SOURCES.md is well-formed and non-trivial."""
     ok = True
 
-    # Must have the header row and at least QEMU
+    # Must have the header row and at least the primary component
     lines = [ln for ln in content.splitlines() if ln.startswith("|") and "---" not in ln]
     # First line is header, rest are data rows
     data_rows = lines[1:] if len(lines) > 1 else []
@@ -89,9 +89,8 @@ def _verify_sources_md(content: str) -> bool:
         print("  FAIL: SOURCES.md contains no component entries")
         return False
 
-    # QEMU itself must be listed
-    if not any("QEMU" in row for row in data_rows):
-        print("  FAIL: SOURCES.md does not list QEMU")
+    if not any(required_component in row for row in data_rows):
+        print(f"  FAIL: SOURCES.md does not list {required_component}")
         ok = False
 
     # Every row must have a source URL (non-empty 4th column)
@@ -112,6 +111,33 @@ def _verify_sources_md(content: str) -> bool:
     return ok
 
 
+def verify_kernel_wheel(wheel_path: Path) -> bool:
+    """Check that GPL-2.0 COPYING and SOURCES.md exist in a platform kernel wheel."""
+    ok = True
+    with zipfile.ZipFile(wheel_path) as zf:
+        names = zf.namelist()
+        license_files = [n for n in names if "/licenses/" in n]
+
+        print(f"\n{wheel_path.name}:")
+        print(f"  License files found: {[Path(f).name for f in license_files]}")
+
+        if not any(Path(f).name == "COPYING" for f in license_files):
+            print("  FAIL: Missing required license file: COPYING")
+            ok = False
+        else:
+            print("  OK: Required license file COPYING present")
+
+        sources_files = [n for n in license_files if n.endswith("SOURCES.md")]
+        if not sources_files:
+            print("  FAIL: SOURCES.md not found in licenses/")
+            ok = False
+        else:
+            content = zf.read(sources_files[0]).decode()
+            ok = _verify_sources_md(content, required_component="Linux") and ok
+
+    return ok
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("Usage: verify_licenses.py <wheel> [wheel ...]")
@@ -119,13 +145,24 @@ def main() -> int:
 
     wheels = [Path(p) for p in sys.argv[1:]]
     qemu_wheels = [w for w in wheels if "quicksand_qemu" in w.name or "quicksand-qemu" in w.name]
+    kernel_wheels = [
+        w
+        for w in wheels
+        if ("quicksand_kernel" in w.name or "quicksand-kernel" in w.name)
+        and not w.name.endswith("-any.whl")
+    ]
 
-    if not qemu_wheels:
-        print("No quicksand-qemu wheels found to verify.")
+    if not qemu_wheels and not kernel_wheels:
+        print("No quicksand-qemu or platform quicksand-kernel wheels found to verify.")
         return 0
 
-    print(f"Verifying {len(qemu_wheels)} quicksand-qemu wheel(s)...")
-    results = [verify_wheel(w) for w in qemu_wheels]
+    results: list[bool] = []
+    if qemu_wheels:
+        print(f"Verifying {len(qemu_wheels)} quicksand-qemu wheel(s)...")
+        results.extend(verify_wheel(w) for w in qemu_wheels)
+    if kernel_wheels:
+        print(f"Verifying {len(kernel_wheels)} quicksand-kernel wheel(s)...")
+        results.extend(verify_kernel_wheel(w) for w in kernel_wheels)
 
     print(f"\n{'=' * 60}")
     passed = sum(results)
