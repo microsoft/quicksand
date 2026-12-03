@@ -748,6 +748,110 @@ def test_build_image_excludes_in_context_cache_dir(tmp_path, monkeypatch):
     assert len(docker_builds) == 1
 
 
+def test_dockerignore_char_class_matches_go_semantics(tmp_path):
+    """Go/Docker `[!a]*.txt` matches `!` or `a`, NOT `b.txt` (`^` negates, not `!`)."""
+    from quicksand_image_tools.build import _context_hash, _is_dockerignored, _stage_build_context
+
+    rules = [(False, "[!a]*.txt")]
+    assert _is_dockerignored("a.txt", rules) is True
+    assert _is_dockerignored("!x.txt", rules) is True
+    assert _is_dockerignored("b.txt", rules) is False
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\nCOPY b.txt /app/\n")
+    (ctx / ".dockerignore").write_text("[!a]*.txt\n")
+    (ctx / "a.txt").write_text("ignored")
+    b = ctx / "b.txt"
+    b.write_text("v1")
+
+    h1 = _context_hash(ctx, dockerfile=df)
+    b.write_text("v2")
+    h2 = _context_hash(ctx, dockerfile=df)
+    assert h1 != h2
+
+    staged = tmp_path / "staged"
+    _stage_build_context(ctx, staged, dockerfile=df, extra_context_files={"extra": b"1"})
+    assert (staged / "b.txt").read_text() == "v2"
+    assert not (staged / "a.txt").exists()
+
+
+def test_build_image_restores_cached_manifest_on_cache_hit(tmp_path, monkeypatch):
+    """A -> B -> A with fixed manifest_path restores A's OCI config on cache hit."""
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    cache = tmp_path / "cache"
+    manifest = tmp_path / "out" / "manifest.json"
+    builds: list[str] = []
+
+    def _fake_docker_build(df_p, build_ctx, tag, **kw):
+        builds.append(df_p.read_text().strip())
+
+    def _fake_inspect(tag, platform=None):
+        mode = "a" if "MODE=a" in df.read_text() else "b"
+        return {"env": {"MODE": mode}}
+
+    monkeypatch.setattr(build_mod.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(build_mod, "_run_docker_build", _fake_docker_build)
+    monkeypatch.setattr(build_mod, "_inspect_oci_config", _fake_inspect)
+    monkeypatch.setattr(
+        build_mod,
+        "_create_and_export_container",
+        lambda tag, tmpdir, platform=None: (tmpdir / "rootfs.tar").write_bytes(b"tar"),
+    )
+    monkeypatch.setattr(
+        build_mod,
+        "rootfs_tar_to_qcow2",
+        lambda tar, out, log=None, **kw: out.write_bytes(b"qcow2"),
+    )
+    monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
+
+    df.write_text("FROM scratch\nENV MODE=a\n")
+    out_a1 = build_mod.build_image(df, cache_dir=cache, manifest_path=manifest)
+    assert json.loads(manifest.read_text())["config"]["env"] == {"MODE": "a"}
+
+    df.write_text("FROM scratch\nENV MODE=b\n")
+    build_mod.build_image(df, cache_dir=cache, manifest_path=manifest)
+    assert json.loads(manifest.read_text())["config"]["env"] == {"MODE": "b"}
+
+    df.write_text("FROM scratch\nENV MODE=a\n")
+    out_a2 = build_mod.build_image(df, cache_dir=cache, manifest_path=manifest)
+    assert out_a2 == out_a1
+    assert len(builds) == 2
+    assert json.loads(manifest.read_text())["config"]["env"] == {"MODE": "a"}
+
+
+def test_resolve_packaged_image_skips_auto_install_for_foreign_arch(tmp_path, monkeypatch):
+    """Cross-arch request with native qcow2 present does not trigger auto-install."""
+    from quicksand_core import resolve_packaged_image
+    from quicksand_core.host.arch import Architecture
+
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    (images_dir / "agent-arm64.qcow2").write_bytes(b"arm64")
+
+    auto_called = False
+
+    def _fail_if_called(*args, **kwargs):
+        nonlocal auto_called
+        auto_called = True
+        return False
+
+    monkeypatch.setattr(
+        "quicksand_core.qemu.platform.get_platform_config",
+        lambda: MagicMock(arch=MagicMock(arch_type=Architecture.ARM64)),
+    )
+    monkeypatch.setattr("quicksand_core._auto_install.auto_install_images", _fail_if_called)
+
+    with pytest.raises(FileNotFoundError, match=r"for amd64 not found.*agent-arm64\.qcow2"):
+        resolve_packaged_image("agent", "quicksand-agent", images_dir, arch="amd64")
+    assert auto_called is False
+
+
 def test_agent_source_hash_ignores_ancestor_target_directory(tmp_path, monkeypatch):
     """_agent_source_hash only excludes `target/` relative to agent_dir, not ancestor dirs."""
     from quicksand_image_tools import build as build_mod

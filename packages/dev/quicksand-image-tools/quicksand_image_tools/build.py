@@ -99,7 +99,7 @@ def _dockerignore_pattern_to_regex(pattern: str):
             i += 1
         elif c == "[":
             j = i + 1
-            if j < n and pattern[j] in ("!", "^"):
+            if j < n and pattern[j] == "^":
                 j += 1
             if j < n and pattern[j] == "]":
                 j += 1
@@ -110,8 +110,6 @@ def _dockerignore_pattern_to_regex(pattern: str):
                 i += 1
             else:
                 cls = pattern[i + 1 : j]
-                if cls.startswith("!"):
-                    cls = "^" + cls[1:]
                 out.append(f"[{cls}]")
                 i = j + 1
         else:
@@ -430,6 +428,7 @@ def build_image(
     if output_path is not None:
         exclude_paths.add(output_path)
         exclude_paths.add(output_path.with_name(output_path.name + ".buildhash"))
+        exclude_paths.add(output_path.with_name(output_path.name + ".manifest.json"))
     else:
         exclude_paths.add(cache)
     if manifest_path is not None:
@@ -450,10 +449,16 @@ def build_image(
         output_path = cache / f"custom-{content_hash}.qcow2"
 
     hash_sidecar = output_path.with_name(output_path.name + ".buildhash")
+    manifest_sidecar = output_path.with_name(output_path.name + ".manifest.json")
 
     # Check cache
     if output_path.exists():
-        manifest_ok = manifest_path is None or manifest_path.exists()
+        manifest_ok = (
+            manifest_path is None
+            or manifest_sidecar.exists()
+            or (explicit_output and manifest_path.exists())
+        )
+
         if explicit_output:
             cached_hash = hash_sidecar.read_text().strip() if hash_sidecar.exists() else None
             stale = cached_hash != content_hash or not manifest_ok
@@ -464,6 +469,9 @@ def build_image(
             log.info("Rebuilding image (%s): %s", reason, output_path)
             output_path.unlink()
         else:
+            if manifest_path is not None and manifest_sidecar.exists():
+                manifest_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(manifest_sidecar, manifest_path)
             log.info("Using cached image: %s", output_path)
             return output_path
 
@@ -522,8 +530,11 @@ def build_image(
             rootfs_tar_to_qcow2(tar_path, output_path, log=log, min_fs_size_mb=min_fs_size_mb)
 
             if manifest_path is not None:
+                manifest_json = json.dumps({"config": oci_config or {}}, indent=2) + "\n"
+                manifest_sidecar.parent.mkdir(parents=True, exist_ok=True)
+                manifest_sidecar.write_text(manifest_json)
                 manifest_path.parent.mkdir(parents=True, exist_ok=True)
-                manifest_path.write_text(json.dumps({"config": oci_config or {}}, indent=2) + "\n")
+                manifest_path.write_text(manifest_json)
 
         finally:
             log.info("[4/5] Cleaning up...")

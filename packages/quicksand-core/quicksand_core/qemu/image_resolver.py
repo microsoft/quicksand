@@ -104,7 +104,7 @@ def _load_packaged_image_config(images_dir: Path, *, arch: str | None = None) ->
             return ImageConfig.model_validate(data["config"])
         return ImageConfig.model_validate(data)
     except Exception:
-        logger.debug("Ignoring unreadable image config in %s", manifest_path, exc_info=True)
+        logger.warning("Ignoring unreadable image config in %s", manifest_path, exc_info=True)
         return ImageConfig()
 
 
@@ -128,24 +128,23 @@ def resolve_packaged_image(
     """
     from .platform import get_platform_config
 
-    if arch is None:
-        config = get_platform_config()
-        resolved_arch = "arm64" if config.arch.arch_type == Architecture.ARM64 else "amd64"
-    else:
-        resolved_arch = Architecture.from_str(arch).image_arch
+    host_config = get_platform_config()
+    host_arch = "arm64" if host_config.arch.arch_type == Architecture.ARM64 else "amd64"
+    resolved_arch = host_arch if arch is None else Architecture.from_str(arch).image_arch
 
     resolved_filename = filename.format(arch=resolved_arch) if filename is not None else None
     image_path = _find_packaged_qcow2(images_dir, name, resolved_arch, filename=resolved_filename)
-    if image_path is None:
+    available = list(images_dir.glob("*.qcow2")) if images_dir.exists() else []
+    if image_path is None and not available and resolved_arch == host_arch:
         from .._auto_install import auto_install_images
 
         if auto_install_images(package_name, images_dir):
             image_path = _find_packaged_qcow2(
                 images_dir, name, resolved_arch, filename=resolved_filename
             )
+            available = list(images_dir.glob("*.qcow2")) if images_dir.exists() else []
 
     if image_path is None:
-        available = list(images_dir.glob("*.qcow2")) if images_dir.exists() else []
         if available:
             available_str = ", ".join(p.name for p in available)
             from ..host.arch import _is_emulated
@@ -853,7 +852,7 @@ class ImageResolver:
         cls, name: str, *, arch: str | None = None
     ) -> ResolvedImage | None:
         """Look up a packaged base image by entry-point name."""
-        last_runtime_error: RuntimeError | None = None
+        last_error: RuntimeError | FileNotFoundError | None = None
         for ep in entry_points(group="quicksand.images"):
             if ep.name != name:
                 continue
@@ -864,17 +863,18 @@ class ImageResolver:
                     result = dataclasses.replace(result, name=name, source="package")
                 logger.info("Resolved base image via entry point: %s", name)
                 return result
-            except RuntimeError as exc:
-                # Preserve actionable runtime errors (e.g. missing quicksand-kernel)
-                # rather than hiding them behind a generic "Image not found" error.
-                last_runtime_error = exc
-                logger.debug("Entry point %s raised RuntimeError: %s", ep.name, exc)
+            except (RuntimeError, FileNotFoundError) as exc:
+                # Preserve actionable resolution errors (e.g. missing quicksand-kernel
+                # or cross-arch wheel mismatch) rather than hiding them behind
+                # a generic "Image not found" error.
+                last_error = exc
+                logger.debug("Entry point %s raised %s: %s", ep.name, type(exc).__name__, exc)
                 continue
             except Exception:
                 logger.debug("Failed to load entry point %s", ep.name, exc_info=True)
                 continue
-        if last_runtime_error is not None:
-            raise last_runtime_error
+        if last_error is not None:
+            raise last_error
         return None
 
     @classmethod

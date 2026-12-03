@@ -993,6 +993,8 @@ mod imp {
             }
         }
         setup_post_switch_root();
+        // Install before spawn_boot_hook() so boot-hook children are reaped immediately;
+        // run_agent_forever() also calls install_signal_handlers() (idempotent).
         install_signal_handlers();
         spawn_boot_hook();
         log(&format!("switched root in {:?}", t0.elapsed()));
