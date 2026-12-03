@@ -481,14 +481,21 @@ class TestDockerBuildHardening:
         custom_log = logging.getLogger("test.positional.log")
         recorded: list[tuple[object, object, object]] = []
 
+        def _fake_docker_build(
+            df_p,
+            ctx,
+            tag,
+            platform=None,
+            log=None,
+            force=False,
+            pull=None,
+            no_cache=None,
+            secrets=None,
+        ):
+            recorded.append((platform, log, pull))
+
         monkeypatch.setattr(build_mod.shutil, "which", lambda name: "/usr/bin/docker")
-        monkeypatch.setattr(
-            build_mod,
-            "_run_docker_build",
-            lambda df_p, ctx, tag, platform=None, log=None, force=False, pull=None, no_cache=None, secrets=None: (
-                recorded.append((platform, log, pull))
-            ),
-        )
+        monkeypatch.setattr(build_mod, "_run_docker_build", _fake_docker_build)
         monkeypatch.setattr(
             build_mod,
             "_create_and_export_container",

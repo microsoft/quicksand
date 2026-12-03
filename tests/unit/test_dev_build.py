@@ -251,7 +251,7 @@ def test_base_image_hook_checks_existing_image_inputs(tmp_path, distro, hook_nam
     images_dir.mkdir(parents=True)
     (package_dir / "__init__.py").write_text('DISTRO_VERSION = "1.0"\n')
     image_path = images_dir / f"{distro}-1.0-arm64.qcow2"
-    manifest_path = images_dir / "manifest.json"
+    manifest_path = images_dir / "manifest-arm64.json"
     image_path.touch()
     hook = hook_class(
         root=str(tmp_path),
@@ -309,7 +309,64 @@ def test_context_hash_tracks_dockerfile_and_file_mode(tmp_path):
     assert h_a != h_b
 
     boot.chmod(0o755)
-    assert _context_hash(ctx, dockerfile=df_a) != h_a
+    h_mode = _context_hash(ctx, dockerfile=df_a)
+    assert h_mode != h_a
+
+    # Empty directory addition changes hash
+    (ctx / "empty_dir").mkdir()
+    h_dir = _context_hash(ctx, dockerfile=df_a)
+    assert h_dir != h_mode
+
+    # Switching a symlink between two equal-content files changes hash
+    (ctx / "one.txt").write_text("same")
+    (ctx / "two.txt").write_text("same")
+    link = ctx / "current"
+    link.symlink_to("one.txt")
+    h_link1 = _context_hash(ctx, dockerfile=df_a)
+    link.unlink()
+    link.symlink_to("two.txt")
+    assert _context_hash(ctx, dockerfile=df_a) != h_link1
+
+
+def test_build_image_staging_preserves_symlinks_and_rejects_escape(tmp_path):
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM alpine:3.23\n")
+    (ctx / "dangling").symlink_to("/nonexistent/target")
+    (ctx / "dirlink").symlink_to(tmp_path)
+    out = tmp_path / "out.qcow2"
+
+    seen_symlink: list[bool] = []
+
+    def fake_popen(cmd, **kwargs):
+        staged = Path(cmd[-1])
+        seen_symlink.append((staged / "dangling").is_symlink())
+        proc = MagicMock()
+        proc.stdout = ["ok\n"]
+        proc.wait.return_value = 0
+        return proc
+
+    with (
+        patch("quicksand_image_tools.build.shutil.which", return_value="/usr/bin/docker"),
+        patch("quicksand_image_tools.build.subprocess.Popen", side_effect=fake_popen),
+        patch("quicksand_image_tools.build._create_and_export_container"),
+        patch("quicksand_image_tools.build._remove_docker_image"),
+        patch(
+            "quicksand_image_tools.build.rootfs_tar_to_qcow2",
+            side_effect=lambda tar, path, **kwargs: path.write_bytes(b"qcow2"),
+        ),
+    ):
+        build_image(df, output_path=out, extra_context_files={"safe.txt": b"ok"})
+        assert seen_symlink == [True]
+
+        with pytest.raises(ValueError, match="Invalid extra context path"):
+            build_image(df, output_path=out, force=True, extra_context_files={"../escape": b"x"})
+
+        with pytest.raises(ValueError, match="symlink"):
+            build_image(
+                df, output_path=out, force=True, extra_context_files={"dirlink/escape": b"x"}
+            )
 
 
 def test_inspect_oci_config_raises_on_docker_failure():

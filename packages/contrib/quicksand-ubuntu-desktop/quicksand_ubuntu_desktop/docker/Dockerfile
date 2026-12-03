@@ -13,7 +13,7 @@ RUN apt-get update --error-on=any && apt-get install -y --no-install-recommends 
         sudo curl ca-certificates \
         cifs-utils e2fsprogs \
         udev \
-        xserver-xorg-core xserver-xorg-video-modesetting xserver-xorg-input-libinput \
+        xserver-xorg-core xserver-xorg-video-modesetting xserver-xorg-input-libinput xauth \
         xfce4-session xfce4-panel xfce4-terminal xfce4-settings \
         xfwm4 xfdesktop4 thunar \
         dbus dbus-x11 libgl1-mesa-dri fonts-dejavu-core \

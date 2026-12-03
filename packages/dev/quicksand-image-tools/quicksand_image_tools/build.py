@@ -50,16 +50,20 @@ def _context_hash(
             df_rel = dockerfile.name
         h.update(f"dockerfile={df_rel}\0".encode())
     for p in sorted(context_dir.rglob("*")):
-        if not p.is_file():
-            continue
         rel = p.relative_to(context_dir)
         if "__pycache__" in rel.parts or p.suffix in {".qcow2", ".buildhash"}:
             continue
-        mode = stat.S_IMODE(p.stat().st_mode)
-        h.update(rel.as_posix().encode())
-        h.update(f"\0mode={mode:04o}\0".encode())
-        h.update(p.read_bytes())
-        h.update(b"\0")
+        st = p.lstat()
+        mode = stat.S_IMODE(st.st_mode)
+        if stat.S_ISLNK(st.st_mode):
+            target = os.readlink(p)
+            h.update(f"link:{rel.as_posix()}\0mode={mode:04o}\0target={target}\0".encode())
+        elif stat.S_ISDIR(st.st_mode):
+            h.update(f"dir:{rel.as_posix()}\0mode={mode:04o}\0".encode())
+        elif stat.S_ISREG(st.st_mode):
+            h.update(f"file:{rel.as_posix()}\0mode={mode:04o}\0".encode())
+            h.update(p.read_bytes())
+            h.update(b"\0")
     if extra_files:
         for name in sorted(extra_files):
             h.update(b"extra:")
@@ -123,10 +127,17 @@ def _inspect_oci_config(tag: str, *, platform: str | None = None) -> dict:
     }
 
 
+_PYTHON_INDEX_VARIABLES = (
+    "PIP_INDEX_URL",
+    "PIP_EXTRA_INDEX_URL",
+    "UV_DEFAULT_INDEX",
+    "UV_INDEX_URL",
+    "UV_EXTRA_INDEX_URL",
+)
+
+
 def _write_python_index_secret(tmpdir: Path) -> Path | None:
     """Write configured host Python index variables to a BuildKit secret file."""
-    from .build_utils import _PYTHON_INDEX_VARIABLES
-
     lines = [
         f"export {name}={shlex.quote(os.environ[name])}"
         for name in _PYTHON_INDEX_VARIABLES
@@ -238,10 +249,27 @@ def build_image(
 
         if extra_context_files:
             build_context = tmpdir_path / "context"
-            shutil.copytree(context_dir, build_context)
+            shutil.copytree(context_dir, build_context, symlinks=True)
+            resolved_root = build_context.resolve()
             for rel_path, content in extra_context_files.items():
-                dest = build_context / rel_path
-                dest.parent.mkdir(parents=True, exist_ok=True)
+                rel = Path(rel_path)
+                if rel.is_absolute() or ".." in rel.parts:
+                    raise ValueError(f"Invalid extra context path: {rel_path!r}")
+                cur = build_context
+                for part in rel.parts[:-1]:
+                    cur = cur / part
+                    if cur.is_symlink():
+                        raise ValueError(
+                            f"Refusing to stage extra context file through symlink: {rel_path!r}"
+                        )
+                    cur.mkdir(exist_ok=True)
+                dest = cur / rel.name
+                if dest.is_symlink():
+                    raise ValueError(
+                        f"Refusing to overwrite symlink in staged context: {rel_path!r}"
+                    )
+                if not dest.parent.resolve().is_relative_to(resolved_root):
+                    raise ValueError(f"Extra context path escapes build context: {rel_path!r}")
                 dest.write_bytes(content)
             effective_dockerfile = build_context / dockerfile_path.name
         else:

@@ -95,7 +95,7 @@ exclude = [
     "{pkg_under}/docker",
     "{pkg_under}/images/*.qcow2",
     "{pkg_under}/images/*.buildhash",
-    "{pkg_under}/images/manifest.json",
+    "{pkg_under}/images/manifest*.json",
 ]
 
 [tool.hatch.build.targets.wheel.hooks.custom]
@@ -151,7 +151,7 @@ class ImageBuildHook(BuildHookInterface):
         pkg_dir = Path(self.root) / "{pkg_under}"
         images_dir = pkg_dir / "images"
         image_path = images_dir / f"{image_name}-{{arch}}.qcow2"
-        manifest_path = images_dir / "manifest.json"
+        manifest_path = images_dir / f"manifest-{{arch}}.json"
         dockerfile_path = pkg_dir / "docker" / "Dockerfile"
 
         logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
@@ -244,7 +244,7 @@ __all__ = [
 """
     )
 
-    (images_dir / ".gitignore").write_text("*.qcow2\n*.buildhash\nmanifest.json\n")
+    (images_dir / ".gitignore").write_text("*.qcow2\n*.buildhash\nmanifest*.json\n")
 
     print(f"Scaffolded pristine image package: {dest}")
     print()

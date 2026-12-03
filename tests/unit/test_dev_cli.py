@@ -152,25 +152,28 @@ class TestMainArgumentParsing:
             assert args.output_dir is None
 
     def test_package_init_with_from_and_output_dir(self):
-        """Test parsing package init with --from and --output-dir."""
-        with (
-            patch("quicksand_image_tools.cli.cmd_package_init", return_value=0) as mock_pkg_init,
-            patch(
-                "sys.argv",
-                [
-                    "quicksand-image-tools",
-                    "package",
-                    "init",
-                    "quicksand-mylinux",
-                    "--from",
-                    "alpine:3.23",
-                    "--output-dir",
-                    "/tmp/pkg",
-                ],
-            ),
-        ):
-            main()
+        """Test parsing package init with --from and --output-dir/-o."""
+        for flag in ("--output-dir", "-o"):
+            with (
+                patch(
+                    "quicksand_image_tools.cli.cmd_package_init", return_value=0
+                ) as mock_pkg_init,
+                patch(
+                    "sys.argv",
+                    [
+                        "quicksand-image-tools",
+                        "package",
+                        "init",
+                        "quicksand-mylinux",
+                        "--from",
+                        "alpine:3.23",
+                        flag,
+                        "/tmp/pkg",
+                    ],
+                ),
+            ):
+                main()
 
-            args = mock_pkg_init.call_args[0][0]
-            assert args.base_image == "alpine:3.23"
-            assert args.output_dir == Path("/tmp/pkg")
+                args = mock_pkg_init.call_args[0][0]
+                assert args.base_image == "alpine:3.23"
+                assert args.output_dir == Path("/tmp/pkg")

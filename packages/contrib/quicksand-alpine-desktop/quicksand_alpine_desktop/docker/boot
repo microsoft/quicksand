@@ -24,11 +24,22 @@ if [ ! -e /dev/dri/card0 ]; then
     exit 0
 fi
 
+rm -rf /run/dbus
 mkdir -p /run/dbus
 if command -v dbus-uuidgen >/dev/null 2>&1; then
     dbus-uuidgen --ensure || echo "quicksand-boot: warning: dbus-uuidgen failed"
 fi
 dbus-daemon --system --fork || echo "quicksand-boot: warning: dbus-daemon failed"
+
+XAUTH_FILE=/home/quicksand/.Xauthority
+rm -f "$XAUTH_FILE"
+COOKIE=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+touch "$XAUTH_FILE"
+chown quicksand:quicksand "$XAUTH_FILE"
+chmod 0600 "$XAUTH_FILE"
+xauth -f "$XAUTH_FILE" add :0 . "$COOKIE"
+chown quicksand:quicksand "$XAUTH_FILE"
+chmod 0600 "$XAUTH_FILE"
 
 keep_alive() {
     name="$1"
@@ -41,18 +52,19 @@ keep_alive() {
     done
 }
 
-keep_alive Xorg /usr/bin/Xorg :0 vt1 -nolisten tcp -noreset &
+keep_alive Xorg /usr/bin/Xorg :0 vt1 -nolisten tcp -noreset -auth "$XAUTH_FILE" &
 
-i=0
-while [ ! -S /tmp/.X11-unix/X0 ] && [ "$i" -lt 300 ]; do
-    sleep 0.1
-    i=$((i + 1))
-done
+run_xfce() {
+    waited=0
+    while [ ! -S /tmp/.X11-unix/X0 ]; do
+        sleep 0.1
+        waited=$((waited + 1))
+        if [ $((waited % 300)) -eq 0 ]; then
+            echo "quicksand-boot: still waiting for /tmp/.X11-unix/X0 ($((waited / 10))s)"
+        fi
+    done
+    su - quicksand -c "DISPLAY=:0 XAUTHORITY=$XAUTH_FILE LIBGL_ALWAYS_SOFTWARE=1 dbus-run-session startxfce4"
+}
 
-if [ ! -S /tmp/.X11-unix/X0 ]; then
-    echo "quicksand-boot: Xorg socket /tmp/.X11-unix/X0 did not appear after 30s"
-    exit 1
-fi
-
-keep_alive xfce4 su - quicksand -c "DISPLAY=:0 LIBGL_ALWAYS_SOFTWARE=1 dbus-run-session startxfce4" &
+keep_alive xfce4 run_xfce &
 wait

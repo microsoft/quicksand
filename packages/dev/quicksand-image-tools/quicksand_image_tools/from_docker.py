@@ -210,7 +210,6 @@ def _export_and_store(
                 created=_dt.datetime.now(_dt.UTC).isoformat(timespec="seconds"),
                 kernel=QUICKSAND_KERNEL,
                 kernel_version=kernel_version,
-                provision_hash=provision_hash,
                 config=image_config,
             )
             (staging / FilePatterns.MANIFEST).write_text(
@@ -667,24 +666,11 @@ def _docker_image_arch(ref: str, *, platform: str | None = None) -> str | None:
         ) from e
 
 
-def _provision_recipe_hash() -> str:
-    """Content hash of provisioning scripts + guest agent source."""
-    h = hashlib.sha256()
-    if PROVISION_DIR.is_dir():
-        for p in sorted(PROVISION_DIR.rglob("*")):
-            if p.is_file():
-                rel = p.relative_to(PROVISION_DIR).as_posix()
-                h.update(rel.encode() + b"\0" + p.read_bytes() + b"\0")
-    h.update(_agent_source_hash().encode())
-    return h.hexdigest()[:16]
-
-
 def _is_up_to_date(
     image_dir: Path,
     digest: str,
     *,
     arch: str | None = None,
-    provision_hash: str | None = None,
 ) -> bool:
     """True if *image_dir* holds a complete pristine image built from *digest*."""
     qcow2 = image_dir / FilePatterns.LOCAL_IMAGE_QCOW2
@@ -697,7 +683,5 @@ def _is_up_to_date(
     if manifest.digest != digest:
         return False
     if manifest.kernel != QUICKSAND_KERNEL:
-        return False
-    if not pristine and provision_hash is not None and manifest.provision_hash != provision_hash:
         return False
     return arch is None or manifest.arch == arch

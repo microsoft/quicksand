@@ -49,7 +49,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
 
 If the image needs background services at boot (such as Xorg/Xfce4 or Xvfb/Chromium), install an executable script at `/etc/quicksand/boot`. `quicksand-init` spawns `/etc/quicksand/boot` in the background after `switch_root` and logs to `/var/log/quicksand-boot.log`.
 
-OCI `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, and `CMD` from the Dockerfile are captured in `manifest.json` during build and applied automatically at runtime.
+OCI `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, and `CMD` from the Dockerfile are captured in `manifest.json` during build and exposed on `sb.image_config`. `ENV` and `WORKDIR` are applied automatically to `execute()` calls, while `USER`, `ENTRYPOINT`, and `CMD` are recorded as metadata (pass `user=sb.image_config.user` explicitly if you want to drop privileges).
 
 ## Python API (__init__.py)
 
@@ -66,22 +66,26 @@ Must export:
 name = "quicksand-{name}"
 version = "0.1.0"
 dependencies = [
-    "quicksand-core>=0.14.1,<0.15.0",
+    "quicksand-core>=0.14.4,<0.15.0",
     "quicksand-kernel>=0.1.0,<0.2.0",
 ]
 
 [build-system]
-requires = ["hatchling", "quicksand-image-tools", "quicksand-core", "quicksand-qemu"]
+requires = [
+    "hatchling",
+    "quicksand-image-tools>=0.6.3,<0.7.0",
+    "quicksand-core>=0.14.4,<0.15.0",
+    "quicksand-qemu",
+]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["quicksand_{name}"]
-artifacts = [
-    "quicksand_{name}/images/*.qcow2",
-    "quicksand_{name}/images/manifest.json",
-]
 exclude = [
     "quicksand_{name}/docker",
+    "quicksand_{name}/images/*.qcow2",
+    "quicksand_{name}/images/*.buildhash",
+    "quicksand_{name}/images/manifest*.json",
 ]
 
 [tool.hatch.build.targets.wheel.hooks.custom]
@@ -90,32 +94,26 @@ exclude = [
 {name} = "quicksand_{name}:image"
 ```
 
-[tool.hatch.build.targets.wheel.hooks.custom]
-
-[project.entry-points."quicksand.images"]
-{distro} = "quicksand_{distro}:image"
-```
-
 ## hatch_build.py
 
-Reference: `packages/contrib/quicksand-ubuntu/hatch_build.py`
+Reference: `packages/contrib/quicksand-ubuntu/hatch_build.py` and `packages/dev/quicksand-image-tools/quicksand_image_tools/scaffold.py`.
 
-The build hook detects architecture, sets platform-specific wheel tags, and builds the Docker image if the qcow2 doesn't exist yet.
+The build hook calls `set_platform_wheel_tag(...)`; for fat wheels, it builds `<name>-<arch>.qcow2` and `manifest-<arch>.json` with `platform=f"linux/{arch}"` and adds both to `build_data["force_include"]` (mapping `manifest-<arch>.json` to `quicksand_{name}/images/manifest.json`). Pure-wheel builds (`QUICKSAND_PURE_WHEEL=1`) skip building and leave `force_include` untouched so no fat artifacts leak into the `py3-none-any` stub.
 
 ## Release
 
-The release pipeline automatically discovers base image packages via `provider.type = "base"` on the `quicksand.images` entry point. No manual registration needed.
+The release pipeline discovers image packages via `provider.type = "pristine"` on the `quicksand.images` entry point and builds all x64 and ARM64 wheels via Docker on GitHub-hosted runners.
 
 ## Testing
 
 ```bash
-uv build --package quicksand-{distro}
+uv build --package quicksand-{name}
 ```
 
 ```python
-from quicksand_{distro} import {Distro}Sandbox
+from quicksand_{name} import {Name}Sandbox
 
-async with {Distro}Sandbox() as sb:
+async with {Name}Sandbox() as sb:
     result = await sb.execute("cat /etc/os-release")
     print(result.stdout)
 ```

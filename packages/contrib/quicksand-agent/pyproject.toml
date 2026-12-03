@@ -20,7 +20,7 @@ exclude = [
     "quicksand_agent/docker",
     "quicksand_agent/images/*.qcow2",
     "quicksand_agent/images/*.buildhash",
-    "quicksand_agent/images/manifest.json",
+    "quicksand_agent/images/manifest*.json",
 ]
 
 [project.entry-points."quicksand.images"]

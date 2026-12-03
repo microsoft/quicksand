@@ -40,7 +40,7 @@ class AlpineImageBuildHook(BuildHookInterface):
         pkg_dir = Path(self.root) / "quicksand_alpine"
         images_dir = pkg_dir / "images"
         image_path = images_dir / f"alpine-{distro_version}-{arch}.qcow2"
-        manifest_path = images_dir / "manifest.json"
+        manifest_path = images_dir / f"manifest-{arch}.json"
         dockerfile_path = pkg_dir / "docker" / "Dockerfile"
 
         self.app.display_info(f"Ensuring image is up to date: {image_path.name}")

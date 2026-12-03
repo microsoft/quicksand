@@ -23,7 +23,7 @@ exclude = [
     "quicksand_ubuntu_desktop/docker",
     "quicksand_ubuntu_desktop/images/*.qcow2",
     "quicksand_ubuntu_desktop/images/*.buildhash",
-    "quicksand_ubuntu_desktop/images/manifest.json",
+    "quicksand_ubuntu_desktop/images/manifest*.json",
 ]
 
 [tool.hatch.build.targets.wheel.hooks.custom]

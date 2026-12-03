@@ -641,23 +641,20 @@ Starts the QMP server on a random free port alongside QEMU. TCP transport is use
 
 ### Headless
 
-1. QEMU loads kernel and initrd directly (no bootloader) — either from the image package/provisioned image or from `quicksand-kernel` for pristine container images
-2. For packaged/provisioned images, the distro initrd mounts the qcow2 overlay as root and systemd/OpenRC starts the guest agent. For pristine images, `quicksand-init` in the initramfs loads boot-critical modules, brings up `lo`/`eth0`, mounts `/dev/vda`, stages the guest agent and on-demand `modprobe` into `/run/quicksand`, switches root, and supervises the agent directly as PID 1
+1. QEMU loads the shared kernel and initrd directly (no bootloader) from `quicksand-kernel`
+2. `quicksand-init` in the initramfs loads boot-critical modules, brings up `lo`/`eth0`, mounts `/dev/vda`, stages the guest agent and on-demand `modprobe` into `/run/quicksand`, switches root, spawns `/etc/quicksand/boot` in the background if present, and supervises the agent directly as PID 1
 3. Agent reads `quicksand_token` (and `quicksand_port` for HTTP fallback) from `/proc/cmdline` and listens on virtio-serial (or HTTP)
 4. QMP server starts alongside QEMU
 5. Host connects and authenticates with the guest agent and QMPClient
-6. Host starts SMB server and mounts configured shares via native agent `mount` RPCs (falling back to shell `mount` for older agents)
+6. Host starts SMB server and mounts configured shares via native agent `mount` RPCs
 7. Sandbox ready
 
 ### Desktop
 
 1-6. Same as headless
-7. Host connects and authenticates with the guest agent
-8. Host connects QMPClient to the QMP port
-9. Host starts SMB server, mounts CIFS shares in guest (if mounts configured)
-10. VNC port is recorded from QEMU launch args
-11. LightDM starts Xfce4 session (auto-login, no password)
-12. Sandbox ready. `screenshot()`, `type_text()`, and `mouse_*()` are now available
+7. VNC port is recorded from QEMU launch args
+8. `/etc/quicksand/boot` loads GPU/input modules via `/run/quicksand/modprobe`, starts udev, dbus, Xorg (with per-boot MIT-MAGIC-COOKIE), and Xfce4
+9. Sandbox ready. `screenshot()`, `type_text()`, and `mouse_*()` are now available
 
 ---
 

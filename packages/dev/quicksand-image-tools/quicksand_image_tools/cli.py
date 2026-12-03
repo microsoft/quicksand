@@ -103,6 +103,7 @@ def main() -> int:
         help="Docker FROM image for the starter Dockerfile (default: ubuntu:24.04)",
     )
     pkg_init_parser.add_argument(
+        "-o",
         "--output-dir",
         type=Path,
         default=None,

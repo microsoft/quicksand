@@ -25,7 +25,7 @@ class AlpineDesktopImageBuildHook(BuildHookInterface):
         pkg_dir = Path(self.root) / "quicksand_alpine_desktop"
         images_dir = pkg_dir / "images"
         image_path = images_dir / f"alpine-desktop-{arch}.qcow2"
-        manifest_path = images_dir / "manifest.json"
+        manifest_path = images_dir / f"manifest-{arch}.json"
         dockerfile_path = pkg_dir / "docker" / "Dockerfile"
 
         logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")

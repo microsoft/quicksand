@@ -25,7 +25,7 @@ class CuaImageBuildHook(BuildHookInterface):
         pkg_dir = Path(self.root) / "quicksand_cua"
         images_dir = pkg_dir / "images"
         image_path = images_dir / f"quicksand-cua-{arch}.qcow2"
-        manifest_path = images_dir / "manifest.json"
+        manifest_path = images_dir / f"manifest-{arch}.json"
         dockerfile_path = pkg_dir / "docker" / "Dockerfile"
 
         logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")

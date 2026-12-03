@@ -77,7 +77,7 @@ Customize the generated `Dockerfile` and build with `uv build`, or build a raw q
 quicksand-image-tools build-image ./my-image/Dockerfile -o my-image.qcow2
 ```
 
-The raw qcow2 (plus sibling `manifest.json`) is written to `-o`. This mode does not register the image by name, so pass `--name` instead of `-o` when you want to launch it with `Sandbox(image=...)`.
+The raw qcow2 is written to `-o`. This mode does not write a `manifest.json` or register the image by name, so pass `--name` instead of `-o` when you want to launch it with `Sandbox(image=...)`.
 
 ## Python API
 
@@ -97,7 +97,7 @@ async def main():
 asyncio.run(main())
 ```
 
-`build_image(dockerfile, output_path=None)` is the lower-level call that builds any standard Dockerfile to a raw pristine qcow2 and sibling `manifest.json`.
+`build_image(dockerfile, output_path=None, *, manifest_path=None)` is the lower-level call that builds any standard Dockerfile to a raw pristine qcow2 (and writes an OCI `manifest.json` when `manifest_path` is provided).
 
 ## CLI Reference
 
@@ -107,7 +107,7 @@ Convert a Docker image reference or a Dockerfile into a local pristine quicksand
 
 ### `quicksand-image-tools build-image <dockerfile> [-o output] [--cache-dir dir] [--platform P]`
 
-Raw mode. Build a Dockerfile to a pristine qcow2 file and sibling `manifest.json`.
+Raw mode. Build a Dockerfile to a pristine qcow2 file.
 
 ### `quicksand-image-tools package init <name> [--from IMAGE] [-o DIR]`
 
