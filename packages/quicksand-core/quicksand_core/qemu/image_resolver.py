@@ -140,33 +140,39 @@ def _find_packaged_qcow2(
     return None
 
 
-def _verify_packaged_image_sha256(image_path: Path, expected_sha: str, manifest_path: Path) -> None:
-    """Verify *image_path* matches *expected_sha* (retrying once on concurrent publish)."""
-    import json
-    import time
+_VERIFIED_PACKAGED_DIGESTS: set[tuple[Path, int, int, int, int, int, str]] = set()
 
-    for attempt in range(2):
-        with image_path.open("rb") as f:
-            actual_sha = hashlib.file_digest(f, "sha256").hexdigest()
-        if actual_sha == expected_sha:
-            return
-        if attempt == 0:
-            # Tolerate a concurrent build_image() between disk and manifest rename.
-            time.sleep(0.05)
-            try:
-                refreshed = json.loads(manifest_path.read_text())
-                if isinstance(refreshed, dict) and isinstance(refreshed.get("image_sha256"), str):
-                    new_expected = refreshed["image_sha256"].strip().lower()
-                    if new_expected:
-                        expected_sha = new_expected
-            except Exception:
-                # Re-reading manifest failed; fall through to raise with last known digest.
-                pass
-    raise RuntimeError(
-        f"Packaged image {image_path} does not match manifest {manifest_path} "
-        f"(expected sha256 {expected_sha[:12]}..., got {actual_sha[:12]}...). "
-        "Rebuild or reinstall the image package."
+
+def _verify_packaged_image_sha256(image_path: Path, expected_sha: str) -> str:
+    """Return the verified SHA-256 hex digest of *image_path*, using a re-stat cache."""
+    resolved_path = image_path.resolve()
+    st_before = image_path.stat()
+    cache_key = (
+        resolved_path,
+        st_before.st_dev,
+        st_before.st_ino,
+        st_before.st_size,
+        st_before.st_mtime_ns,
+        st_before.st_ctime_ns,
+        expected_sha,
     )
+    if cache_key in _VERIFIED_PACKAGED_DIGESTS:
+        return expected_sha
+    with image_path.open("rb") as f:
+        actual_sha = hashlib.file_digest(f, "sha256").hexdigest()
+    if actual_sha == expected_sha:
+        st_after = image_path.stat()
+        if (
+            st_after.st_dev == st_before.st_dev
+            and st_after.st_ino == st_before.st_ino
+            and st_after.st_size == st_before.st_size
+            and st_after.st_mtime_ns == st_before.st_mtime_ns
+            and st_after.st_ctime_ns == st_before.st_ctime_ns
+        ):
+            if len(_VERIFIED_PACKAGED_DIGESTS) >= 256:
+                _VERIFIED_PACKAGED_DIGESTS.clear()
+            _VERIFIED_PACKAGED_DIGESTS.add(cache_key)
+    return actual_sha
 
 
 def _load_packaged_image_config(
@@ -176,50 +182,68 @@ def _load_packaged_image_config(
     image_path: Path | None = None,
 ) -> ImageConfig:
     """Load optional OCI image config from ``manifest.json`` (or ``manifest-<arch>.json``)."""
+    import json
+    import time
+
     candidates: list[Path] = []
     if arch:
         candidates.append(images_dir / f"manifest-{arch}.json")
     candidates.append(images_dir / FilePatterns.MANIFEST)
-    manifest_path = next((p for p in candidates if p.is_file()), None)
-    if manifest_path is None:
-        return ImageConfig()
-    try:
-        import json
 
-        data = json.loads(manifest_path.read_text())
-    except Exception:
-        logger.warning("Ignoring unreadable image config in %s", manifest_path, exc_info=True)
-        return ImageConfig()
-
-    if isinstance(data, dict) and arch and manifest_path.name == FilePatterns.MANIFEST:
-        declared = data.get("arch")
-        norm_declared = _normalize_declared_arch(declared)
-        if norm_declared is not None and norm_declared != arch:
-            logger.warning(
-                "Ignoring %s config declared for arch %r when resolving arch %r",
-                manifest_path,
-                declared,
-                arch,
-            )
+    for attempt in range(2):
+        manifest_path = next((p for p in candidates if p.is_file()), None)
+        if manifest_path is None:
+            return ImageConfig()
+        try:
+            data = json.loads(manifest_path.read_text())
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.05)
+                continue
+            logger.warning("Ignoring unreadable image config in %s", manifest_path, exc_info=True)
             return ImageConfig()
 
-    if (
-        isinstance(data, dict)
-        and image_path is not None
-        and isinstance(data.get("image_sha256"), str)
-        and data["image_sha256"].strip()
-    ):
-        _verify_packaged_image_sha256(
-            image_path, data["image_sha256"].strip().lower(), manifest_path
-        )
+        if isinstance(data, dict) and arch and manifest_path.name == FilePatterns.MANIFEST:
+            declared = data.get("arch")
+            norm_declared = _normalize_declared_arch(declared)
+            if norm_declared is not None and norm_declared != arch:
+                logger.warning(
+                    "Ignoring %s config declared for arch %r when resolving arch %r",
+                    manifest_path,
+                    declared,
+                    arch,
+                )
+                return ImageConfig()
 
-    try:
-        if isinstance(data, dict) and "config" in data and isinstance(data["config"], dict):
-            return ImageConfig.model_validate(data["config"])
-        return ImageConfig.model_validate(data)
-    except Exception:
-        logger.warning("Ignoring unreadable image config in %s", manifest_path, exc_info=True)
-        return ImageConfig()
+        if (
+            isinstance(data, dict)
+            and image_path is not None
+            and isinstance(data.get("image_sha256"), str)
+            and data["image_sha256"].strip()
+        ):
+            expected_sha = data["image_sha256"].strip().lower()
+            actual_sha = _verify_packaged_image_sha256(image_path, expected_sha)
+            if actual_sha != expected_sha:
+                if attempt == 0:
+                    # Tolerate a concurrent build_image() between disk and manifest rename;
+                    # retry the entire manifest read, arch check, digest check, and config parse.
+                    time.sleep(0.05)
+                    continue
+                raise RuntimeError(
+                    f"Packaged image {image_path} does not match manifest {manifest_path} "
+                    f"(expected sha256 {expected_sha[:12]}..., got {actual_sha[:12]}...). "
+                    "Rebuild or reinstall the image package."
+                )
+
+        try:
+            if isinstance(data, dict) and "config" in data and isinstance(data["config"], dict):
+                return ImageConfig.model_validate(data["config"])
+            return ImageConfig.model_validate(data)
+        except Exception:
+            logger.warning("Ignoring unreadable image config in %s", manifest_path, exc_info=True)
+            return ImageConfig()
+
+    return ImageConfig()
 
 
 def resolve_packaged_image(
@@ -617,8 +641,10 @@ class ImageResolver:
                 try:
                     cwd_root = local_images_root(Path.cwd()).resolve()
                     if image_dir.parent.resolve() == cwd_root:
-                        pkg_shadowed = self._resolve_package_by_name(image, arch=arch)
-                        if pkg_shadowed is not None:
+                        ep_names = {ep.name for ep in entry_points(group="quicksand.images")}
+                        if image in ep_names or (
+                            not image.startswith("quicksand-") and f"quicksand-{image}" in ep_names
+                        ):
                             logger.warning(
                                 "Workspace local image %s shadows installed package image %r.",
                                 image_dir,

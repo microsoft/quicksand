@@ -703,6 +703,33 @@ def _write_text_atomic(path: Path, text: str) -> None:
         raise
 
 
+def _validate_guest_platform(platform_str: str) -> str:
+    """Validate *platform_str* as a supported Linux guest platform and return its image arch."""
+    from quicksand_core.host.arch import Architecture
+
+    parts = [p.strip().lower() for p in platform_str.split("/") if p.strip()]
+    if not parts or len(parts) > 3:
+        raise ValueError(
+            f"Unsupported guest platform {platform_str!r}: expected linux/amd64 or linux/arm64"
+        )
+    if len(parts) >= 2:
+        os_name, arch_part = parts[0], parts[1]
+        if os_name != "linux":
+            raise ValueError(
+                f"Unsupported guest OS {os_name!r} in platform {platform_str!r}: "
+                "quicksand only supports Linux guests (linux/amd64, linux/arm64)"
+            )
+    else:
+        arch_part = parts[0]
+    try:
+        return Architecture.from_str(arch_part).image_arch
+    except ValueError as exc:
+        raise ValueError(
+            f"Unsupported guest architecture {arch_part!r} in platform {platform_str!r}: "
+            "quicksand supports linux/amd64 and linux/arm64"
+        ) from exc
+
+
 def _platform_image_arch(platform_str: str) -> str | None:
     """Extract normalized image arch (``amd64`` / ``arm64``) from a Docker platform string."""
     parts = [p.strip().lower() for p in platform_str.split("/") if p.strip()]
@@ -970,7 +997,7 @@ def build_image(
     effective_platform = (
         platform or os.environ.get("DOCKER_DEFAULT_PLATFORM") or ""
     ).strip() or _default_host_platform()
-    target_arch = _platform_image_arch(effective_platform)
+    target_arch = _validate_guest_platform(effective_platform)
 
     def _file_sha256(path: Path) -> str:
         with path.open("rb") as f:
@@ -1160,18 +1187,10 @@ def build_image(
                         rootfs_tar_to_qcow2(
                             tar_path, staged_output, log=log, min_fs_size_mb=min_fs_size_mb
                         )
-                        built_sha256 = _file_sha256(staged_output)
-                        if manifest_path is not None:
-                            manifest_path.parent.mkdir(parents=True, exist_ok=True)
-                            staged_manifest = manifest_path.with_name(
-                                f".{manifest_path.name}.{nonce}.tmp"
-                            )
-                            staged_manifest.write_text(
-                                _manifest_payload(oci_config or {}, image_sha256=built_sha256)
-                            )
 
-                        # Check whether the context mutated mid-build BEFORE publishing in
-                        # default-cache mode so we never expose a stale disk or manifest.
+                        # Check whether the context mutated mid-build BEFORE staging an
+                        # in-context manifest or publishing so we neither hash our own
+                        # temporary manifest file nor expose a stale disk or manifest.
                         if (
                             not sensitive_python_index
                             and not explicit_output
@@ -1179,6 +1198,16 @@ def build_image(
                         ):
                             context_mutated_before_publish = True
                         else:
+                            built_sha256 = _file_sha256(staged_output)
+                            if manifest_path is not None:
+                                manifest_path.parent.mkdir(parents=True, exist_ok=True)
+                                staged_manifest = manifest_path.with_name(
+                                    f".{manifest_path.name}.{nonce}.tmp"
+                                )
+                                staged_manifest.write_text(
+                                    _manifest_payload(oci_config or {}, image_sha256=built_sha256)
+                                )
+
                             # Invalidate any prior sidecar before publishing the new disk/manifest
                             # pair so a crash before recertification cannot certify the new disk
                             # under the old hash/config.

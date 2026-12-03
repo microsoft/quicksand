@@ -112,9 +112,9 @@ uv build --package quicksand-{name}
 ```
 
 ```python
-from quicksand_{name} import {Name}Sandbox
+from quicksand_{name} import Quicksand{Name}Sandbox
 
-async with {Name}Sandbox() as sb:
+async with Quicksand{Name}Sandbox() as sb:
     result = await sb.execute("cat /etc/os-release")
     print(result.stdout)
 ```

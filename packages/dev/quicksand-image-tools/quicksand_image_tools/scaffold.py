@@ -126,6 +126,28 @@ def scaffold(
     docker_dir.mkdir(parents=True, exist_ok=True)
     images_dir.mkdir(parents=True, exist_ok=True)
 
+    def _compatible_range(dist_name: str, fallback: str) -> str:
+        try:
+            from importlib.metadata import version
+
+            raw = version(dist_name)
+        except Exception:
+            return fallback
+        parts = raw.split(".")
+        if len(parts) < 2:
+            return fallback
+        try:
+            major = int(parts[0])
+            minor = int(parts[1])
+        except ValueError:
+            return fallback
+        upper = f"{major}.{minor + 1}.0" if major == 0 else f"{major + 1}.0.0"
+        return f"{dist_name}>={raw},<{upper}"
+
+    core_dep = _compatible_range("quicksand-core", "quicksand-core>=0.14.4,<0.15.0")
+    kernel_dep = _compatible_range("quicksand-kernel", "quicksand-kernel>=0.1.0,<0.2.0")
+    tools_dep = _compatible_range("quicksand-image-tools", "quicksand-image-tools>=0.7.0,<0.8.0")
+
     (dest / "pyproject.toml").write_text(
         f"""[project]
 name = "{name}"
@@ -135,15 +157,15 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 dependencies = [
-    "quicksand-core>=0.14.4,<0.15.0",
-    "quicksand-kernel>=0.1.0,<0.2.0",
+    "{core_dep}",
+    "{kernel_dep}",
 ]
 
 [build-system]
 requires = [
     "hatchling",
-    "quicksand-image-tools>=0.7.0,<0.8.0",
-    "quicksand-core>=0.14.4,<0.15.0",
+    "{tools_dep}",
+    "{core_dep}",
 ]
 build-backend = "hatchling.build"
 

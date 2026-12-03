@@ -465,12 +465,18 @@ def _swap_directory(staging: Path, target: Path, *, staging_root: Path | None = 
 def _parse_platform_arch(platform: str | None) -> str | None:
     """Extract normalized ``amd64``/``arm64`` from a Docker platform string.
 
-    Handles both 2-part (``linux/arm64``) and 3-part (``linux/arm64/v8``) forms.
+    Handles both 2-part (``linux/arm64``) and 3-part (``linux/arm64/v8``) forms
+    and rejects non-Linux guest OS values.
     """
     if not platform:
         return None
-    parts = platform.split("/")
-    raw = parts[1] if len(parts) >= 2 else parts[0]
+    parts = [p.strip().lower() for p in platform.split("/") if p.strip()]
+    if len(parts) >= 2 and parts[0] != "linux":
+        raise ValueError(
+            f"Unsupported guest OS {parts[0]!r} in platform {platform!r}: "
+            "quicksand only supports Linux guests (linux/amd64, linux/arm64)"
+        )
+    raw = parts[1] if len(parts) >= 2 else (parts[0] if parts else "")
     return Architecture.from_str(raw).image_arch
 
 

@@ -194,6 +194,7 @@ class Sandbox(
                 and self._image is not None
                 and self._image.source == "package"
                 and self._image.pristine
+                and self._image.base_chain_len is None
                 and self._image.name in {"ubuntu-desktop", "alpine-desktop"}
             ):
                 await self._wait_for_shipped_desktop()

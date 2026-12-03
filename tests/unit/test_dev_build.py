@@ -1992,7 +1992,9 @@ async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(mon
             pass
 
         def _fake_resolve():
-            sb._image = SimpleNamespace(name=resolved_name, source=source, pristine=pristine)
+            sb._image = SimpleNamespace(
+                name=resolved_name, source=source, pristine=pristine, base_chain_len=None
+            )
 
         monkeypatch.setattr(sb, "_resolve_image", _fake_resolve)
         monkeypatch.setattr(sb, "_detect_accelerator", lambda: None)
@@ -2687,3 +2689,212 @@ def test_reject_ignore_file_overrides_handles_symlinked_dockerfile(tmp_path):
     for blocked in ("Dockerfile.dockerignore", "recipes/base.dockerignore"):
         with pytest.raises(ValueError, match="cannot override the active ignore file"):
             build_mod._reject_ignore_file_overrides(ctx, link, {blocked: b""})
+
+
+def test_build_image_in_context_manifest_with_default_cache_does_not_false_mutate(
+    tmp_path, monkeypatch
+):
+    """Staging an in-context manifest does not trigger mid-build mutation retries."""
+    import json
+
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\n")
+    cache_dir = tmp_path / "cache"
+    manifest = ctx / "manifest.json"
+    build_calls = 0
+
+    def _fake_docker_build(*a, **kw):
+        nonlocal build_calls
+        build_calls += 1
+
+    monkeypatch.setattr(build_mod, "_run_docker_build", _fake_docker_build)
+    monkeypatch.setattr(build_mod, "_inspect_oci_config", lambda *a, **kw: {"env": ["A=1"]})
+    monkeypatch.setattr(
+        build_mod,
+        "_create_and_export_container",
+        lambda tag, tmpdir, platform=None: (tmpdir / "rootfs.tar").write_bytes(b"tar"),
+    )
+    monkeypatch.setattr(
+        build_mod,
+        "rootfs_tar_to_qcow2",
+        lambda tar, target, log=None, min_fs_size_mb=None: target.write_bytes(b"qcow2"),
+    )
+    monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
+
+    out = build_mod.build_image(
+        df, cache_dir=cache_dir, manifest_path=manifest, platform="linux/amd64"
+    )
+    assert build_calls == 1
+    assert out.is_file()
+    assert json.loads(manifest.read_text())["config"]["env"] == ["A=1"]
+
+
+def test_build_image_rejects_unsupported_guest_platforms(tmp_path, monkeypatch):
+    """Raw build_image() rejects unsupported OS/arch platforms before invoking Docker."""
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\n")
+    monkeypatch.setattr(build_mod.shutil, "which", lambda cmd: "/usr/bin/docker")
+    monkeypatch.setattr(
+        build_mod,
+        "_run_docker_build",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Docker must not be invoked")),
+    )
+
+    for bad_platform in ("linux/s390x", "windows/amd64", "darwin/arm64"):
+        with pytest.raises(ValueError, match="Unsupported guest"):
+            build_mod.build_image(df, cache_dir=tmp_path / "cache", platform=bad_platform)
+
+    monkeypatch.setenv("DOCKER_DEFAULT_PLATFORM", "linux/s390x")
+    with pytest.raises(ValueError, match="Unsupported guest"):
+        build_mod.build_image(df, cache_dir=tmp_path / "cache")
+
+
+def test_load_packaged_image_config_retries_full_manifest_on_concurrent_swap(tmp_path, monkeypatch):
+    """Concurrent publish swap reloads both digest and OCI config from the new manifest."""
+    import hashlib
+    import json
+
+    from quicksand_core.qemu import image_resolver as ir
+
+    ir._VERIFIED_PACKAGED_DIGESTS.clear()
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    disk = images_dir / "demo-amd64.qcow2"
+    disk.write_bytes(b"new-generation-disk")
+    new_sha = hashlib.sha256(b"new-generation-disk").hexdigest()
+
+    manifest = images_dir / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "arch": "amd64",
+                "image_sha256": "0" * 64,
+                "config": {"env": {"GEN": "old"}, "workdir": "/old"},
+            }
+        )
+    )
+
+    orig_verify = ir._verify_packaged_image_sha256
+    calls = 0
+
+    def _swap_during_first_verify(image_path, expected_sha):
+        nonlocal calls
+        calls += 1
+        actual = orig_verify(image_path, expected_sha)
+        if calls == 1:
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "arch": "amd64",
+                        "image_sha256": new_sha,
+                        "config": {"env": {"GEN": "new"}, "workdir": "/new"},
+                    }
+                )
+            )
+        return actual
+
+    monkeypatch.setattr(ir, "_verify_packaged_image_sha256", _swap_during_first_verify)
+    cfg = ir._load_packaged_image_config(images_dir, arch="amd64", image_path=disk)
+    assert calls == 2
+    assert cfg.env == {"GEN": "new"}
+    assert cfg.workdir == "/new"
+
+
+def test_resolve_packaged_image_caches_verified_sha256_until_file_changes(tmp_path, monkeypatch):
+    """Second resolve of an unchanged packaged qcow2 does not re-hash; modifying it does."""
+    import hashlib
+    import json
+    import struct
+
+    from quicksand_core.qemu import image_resolver as ir
+
+    ir._VERIFIED_PACKAGED_DIGESTS.clear()
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    disk = images_dir / "demo-amd64.qcow2"
+    hdr = bytearray(104)
+    hdr[0:4] = b"QFI\xfb"
+    struct.pack_into(">I", hdr, 4, 3)
+    disk.write_bytes(bytes(hdr))
+    sha = hashlib.sha256(bytes(hdr)).hexdigest()
+    (images_dir / "manifest.json").write_text(
+        json.dumps({"arch": "amd64", "image_sha256": sha, "config": {}})
+    )
+    monkeypatch.setattr(
+        ir, "_get_quicksand_kernel", lambda name, arch: (tmp_path / "vmlinuz", tmp_path / "initrd")
+    )
+
+    hash_calls = 0
+    orig_file_digest = hashlib.file_digest
+
+    def _counting_digest(fileobj, digest):
+        nonlocal hash_calls
+        hash_calls += 1
+        return orig_file_digest(fileobj, digest)
+
+    monkeypatch.setattr(ir.hashlib, "file_digest", _counting_digest)
+
+    ir.resolve_packaged_image("demo", "quicksand-demo", images_dir, arch="amd64")
+    ir.resolve_packaged_image("demo", "quicksand-demo", images_dir, arch="amd64")
+    assert hash_calls == 1
+
+    # Modifying the disk changes its stat identity and must trigger re-hashing.
+    disk.write_bytes(bytes(hdr) + b"extra")
+    with pytest.raises(RuntimeError, match="does not match manifest"):
+        ir.resolve_packaged_image("demo", "quicksand-demo", images_dir, arch="amd64")
+    assert hash_calls >= 2
+
+
+@pytest.mark.asyncio
+async def test_sandbox_start_skips_shipped_desktop_wait_for_restored_save(tmp_path, monkeypatch):
+    """Restoring a save on ubuntu-desktop does not force-wait for the stock Xfce marker."""
+    from types import SimpleNamespace
+
+    from quicksand_core._types import ResolvedImage
+    from quicksand_core.sandbox._sandbox import Sandbox
+
+    sb = Sandbox(image="ubuntu-desktop", enable_display=True)
+    save_resolved = ResolvedImage(
+        name="ubuntu-desktop",
+        chain=[tmp_path / "base.qcow2", tmp_path / "overlay-001.qcow2"],
+        kernel=tmp_path / "vmlinuz",
+        initrd=tmp_path / "initrd",
+        pristine=True,
+        source="package",
+        base_chain_len=1,
+    )
+
+    monkeypatch.setattr(sb, "_resolve_image", lambda: setattr(sb, "_image", save_resolved))
+    monkeypatch.setattr(sb, "_detect_accelerator", lambda: None)
+    monkeypatch.setattr(sb, "_load_runtime", lambda: None)
+    monkeypatch.setattr(sb, "_setup_disk", lambda: None)
+    monkeypatch.setattr(sb, "_launch_process", lambda: None)
+
+    async def _noop(*a, **kw):
+        return None
+
+    monkeypatch.setattr(sb, "_connect_to_guest_agent", _noop)
+    monkeypatch.setattr(sb, "_get_console_output", lambda max_bytes=16000: "")
+    monkeypatch.setattr(sb, "_parse_boot_sub_phases", lambda timing: None)
+    monkeypatch.setattr(sb, "_connect_to_qmp", _noop)
+    monkeypatch.setattr(sb, "_verify_live_base_after_boot", lambda: None)
+    monkeypatch.setattr(sb, "_post_boot_setup", _noop)
+
+    exec_called = False
+
+    async def _unexpected_exec(*a, **kw):
+        nonlocal exec_called
+        exec_called = True
+        return SimpleNamespace(exit_code=0, stdout="", stderr="")
+
+    monkeypatch.setattr(sb, "execute", _unexpected_exec)
+    await sb.start()
+    assert not exec_called
