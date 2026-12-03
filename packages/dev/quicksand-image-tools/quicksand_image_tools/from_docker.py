@@ -212,9 +212,9 @@ def _provision_and_store(
     the manifest points at the quicksand-kernel package; otherwise the image
     is provisioned through the wrapper Dockerfile first.
     """
-    digest = _docker_image_id(base_ref)
-    image_arch = _docker_image_arch(base_ref)
-    image_config = _docker_image_config(base_ref)
+    digest = _docker_image_id(base_ref, platform=platform)
+    image_arch = _docker_image_arch(base_ref, platform=platform)
+    image_config = _docker_image_config(base_ref, platform=platform)
 
     # If the user imported a local cross-arch tag without --platform, verify
     # quicksand-kernel against the image's actual architecture rather than host.
@@ -235,12 +235,12 @@ def _provision_and_store(
         log.info("Image '%s' is up to date (source %s); skipping build.", name, digest)
         return image_dir
 
-    # Build into a private per-invocation staging directory outside the public
-    # image namespace (dot-prefixed dirs cannot collide with valid image names)
-    # on the same filesystem so publication is an atomic rename.
-    staging_root = image_dir.parent / ".staging"
-    staging_root.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f"{name}.", dir=staging_root))
+    # Build into a private per-invocation immutable generation directory under
+    # .generations/ on the same filesystem so publication can atomically flip a
+    # relative symlink (zero window where the public image path is missing).
+    generations_root = image_dir.parent / ".generations"
+    generations_root.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f"{name}.", dir=generations_root))
 
     try:
         qcow2 = staging / FilePatterns.LOCAL_IMAGE_QCOW2
@@ -292,7 +292,7 @@ def _provision_and_store(
             json.dumps(manifest.model_dump(), indent=2) + "\n"
         )
 
-        _swap_directory(staging, image_dir, staging_root=staging_root)
+        _publish_generation(staging, image_dir, generations_root=generations_root)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
@@ -327,23 +327,94 @@ def _publish_lock(lock_path: Path) -> Iterator[None]:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
+def _publish_generation(
+    generation: Path, target: Path, *, generations_root: Path | None = None
+) -> None:
+    """Atomically publish *generation* at *target* via a relative symlink.
+
+    On POSIX (and Windows with symlink privileges), replacing a symlink with
+    ``os.replace`` is atomic, so concurrent readers never observe a missing
+    image and an interrupted swap leaves either the previous complete
+    generation or the new one. Falls back to a locked directory swap when
+    symlinks cannot be created.
+    """
+    gen_root = generations_root if generations_root is not None else target.parent / ".generations"
+    staging_root = target.parent / ".staging"
+    gen_root.mkdir(parents=True, exist_ok=True)
+    staging_root.mkdir(parents=True, exist_ok=True)
+
+    with _publish_lock(staging_root / f"{target.name}.lock"):
+        rel_target = Path(gen_root.name) / generation.name
+        tmp_link = staging_root / f"{target.name}.{uuid.uuid4().hex[:8]}.link"
+        try:
+            tmp_link.symlink_to(rel_target, target_is_directory=True)
+        except OSError:
+            # Windows without Developer Mode / symlink privilege: fall back to
+            # a locked directory swap with rollback.
+            tmp_link.unlink(missing_ok=True)
+            _swap_directory_unlocked(generation, target, staging_root=staging_root)
+            return
+
+        old_gen: Path | None = None
+        if target.is_symlink():
+            resolved = target.resolve()
+            if resolved.parent == gen_root.resolve() and resolved != generation.resolve():
+                old_gen = resolved
+            try:
+                os.replace(tmp_link, target)
+            except BaseException:
+                tmp_link.unlink(missing_ok=True)
+                raise
+            if old_gen is not None:
+                shutil.rmtree(old_gen, ignore_errors=True)
+            return
+
+        if target.exists():
+            # Migrating a pre-existing real directory to a generation symlink.
+            backup = staging_root / f"{target.name}.{uuid.uuid4().hex[:8]}.old"
+            target.rename(backup)
+            try:
+                os.replace(tmp_link, target)
+            except BaseException:
+                tmp_link.unlink(missing_ok=True)
+                if backup.exists() and not target.exists():
+                    backup.rename(target)
+                raise
+            shutil.rmtree(backup, ignore_errors=True)
+            return
+
+        try:
+            os.replace(tmp_link, target)
+        except BaseException:
+            tmp_link.unlink(missing_ok=True)
+            raise
+
+
+def _swap_directory_unlocked(staging: Path, target: Path, *, staging_root: Path) -> None:
+    """Replace *target* with *staging* (caller holds ``_publish_lock``)."""
+    backup = staging_root / f"{target.name}.{uuid.uuid4().hex[:8]}.old"
+    had_existing = target.exists() or target.is_symlink()
+    if had_existing:
+        target.rename(backup)
+    try:
+        staging.rename(target)
+    except BaseException:
+        if had_existing and (backup.exists() or backup.is_symlink()) and not target.exists():
+            backup.rename(target)
+        raise
+    if had_existing:
+        if backup.is_symlink():
+            backup.unlink(missing_ok=True)
+        else:
+            shutil.rmtree(backup, ignore_errors=True)
+
+
 def _swap_directory(staging: Path, target: Path, *, staging_root: Path | None = None) -> None:
     """Replace *target* with *staging*, rolling back *target* if the rename fails."""
     root = staging_root if staging_root is not None else target.parent / ".staging"
     root.mkdir(parents=True, exist_ok=True)
     with _publish_lock(root / f"{target.name}.lock"):
-        backup = root / f"{target.name}.{uuid.uuid4().hex[:8]}.old"
-        had_existing = target.exists()
-        if had_existing:
-            target.rename(backup)
-        try:
-            staging.rename(target)
-        except BaseException:
-            if had_existing and backup.exists() and not target.exists():
-                backup.rename(target)
-            raise
-        if had_existing:
-            shutil.rmtree(backup, ignore_errors=True)
+        _swap_directory_unlocked(staging, target, staging_root=root)
 
 
 # =============================================================================
@@ -387,11 +458,13 @@ def _require_quicksand_kernel(platform: str | None) -> str:
         raise RuntimeError(f"quicksand-kernel is not available for this build: {e}") from e
 
 
-def _docker_image_config(ref: str) -> ImageConfig | None:
+def _docker_image_config(ref: str, *, platform: str | None = None) -> ImageConfig | None:
     """Record the image's runtime config (Env, WorkingDir, User, Entrypoint, Cmd)."""
     try:
-        raw = _docker(
-            ["image", "inspect", "--format", "{{json .Config}}", ref],
+        raw = _docker_inspect(
+            ref,
+            platform=platform,
+            fmt="{{json .Config}}",
             error=f"Docker image not found: {ref}",
         )
         cfg = json.loads(raw) or {}
@@ -427,16 +500,42 @@ def _docker(args: list[str], *, error: str) -> str:
     return result.stdout.strip()
 
 
-def _docker_image_exists(ref: str) -> bool:
+def _docker_inspect(
+    ref: str, *, platform: str | None = None, fmt: str | None = None, error: str
+) -> str:
+    """Run ``docker image inspect`` for *ref*, passing ``--platform`` when supported."""
+    base_args = ["image", "inspect"]
+    if fmt:
+        base_args += ["--format", fmt]
+    if platform:
+        try:
+            return _docker([*base_args, "--platform", platform, ref], error=error)
+        except RuntimeError as e:
+            if "unknown flag" not in str(e).lower():
+                raise
+    return _docker([*base_args, ref], error=error)
+
+
+def _docker_image_exists(ref: str, *, platform: str | None = None) -> bool:
+    if platform:
+        result = subprocess.run(
+            ["docker", "image", "inspect", "--platform", platform, ref],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 0:
+            return True
+        if "unknown flag" not in (result.stderr or "").lower():
+            return False
     result = subprocess.run(["docker", "image", "inspect", ref], capture_output=True)
     return result.returncode == 0
 
 
 def _ensure_pulled(ref: str, *, platform: str | None, force: bool, log: logging.Logger) -> None:
     """Pull *ref* unless it is already present locally for *platform* (or *force* is set)."""
-    if not force and _docker_image_exists(ref):
+    if not force and _docker_image_exists(ref, platform=platform):
         expected_arch = _parse_platform_arch(platform)
-        if expected_arch is None or _docker_image_arch(ref) == expected_arch:
+        if expected_arch is None or _docker_image_arch(ref, platform=platform) == expected_arch:
             log.info("Using local Docker image %s", ref)
             return
         log.info(
@@ -486,17 +585,21 @@ def _build_user_dockerfile(
     return tag
 
 
-def _docker_image_id(ref: str) -> str:
-    return _docker(
-        ["image", "inspect", "--format", "{{.Id}}", ref],
+def _docker_image_id(ref: str, *, platform: str | None = None) -> str:
+    return _docker_inspect(
+        ref,
+        platform=platform,
+        fmt="{{.Id}}",
         error=f"Docker image not found: {ref}",
     )
 
 
-def _docker_image_arch(ref: str) -> str | None:
+def _docker_image_arch(ref: str, *, platform: str | None = None) -> str | None:
     """Return the image architecture as ``amd64``/``arm64``, or None if unreported."""
-    raw = _docker(
-        ["image", "inspect", "--format", "{{.Architecture}}", ref],
+    raw = _docker_inspect(
+        ref,
+        platform=platform,
+        fmt="{{.Architecture}}",
         error=f"Docker image not found: {ref}",
     )
     if not raw:

@@ -84,7 +84,7 @@ class _SaveMixin(_SandboxProtocol):
     ) -> SaveManifest:
         """Save using QMP blockdev-snapshot-sync — VM keeps running."""
         from ..host.arch import Architecture, _detect_architecture
-        from ..qemu.image_resolver import SAVE_VERSION
+        from ..qemu.image_resolver import SAVE_VERSION, _sha256_file
         from ..qemu.save import SaveWriter
 
         assert self._overlay_path is not None
@@ -155,6 +155,7 @@ class _SaveMixin(_SandboxProtocol):
             version=SAVE_VERSION,
             config=save_config,
             arch=save_arch,
+            base_sha256=_sha256_file(base),
         )
 
         writer = SaveWriter(name, workspace=workspace)

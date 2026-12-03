@@ -63,18 +63,23 @@ def get_kernel(arch: str | None = None) -> KernelArtifacts:
     """
     from quicksand_core.host.arch import Architecture, _detect_architecture
 
-    image_arch = (
-        Architecture.from_str(arch).image_arch if arch else _detect_architecture().image_arch
-    )
+    host_arch = _detect_architecture().image_arch
+    image_arch = Architecture.from_str(arch).image_arch if arch else host_arch
 
     kernel = _IMAGES_DIR / f"quicksand-{image_arch}.kernel"
     initrd = _IMAGES_DIR / f"quicksand-{image_arch}.initrd"
     version_file = _IMAGES_DIR / f"quicksand-{image_arch}.version"
 
     if not (kernel.exists() and initrd.exists()):
-        from quicksand_core._auto_install import auto_install_images
+        available = (
+            sorted(p.name for p in _IMAGES_DIR.glob("*.kernel")) if _IMAGES_DIR.exists() else []
+        )
+        # Only auto-install when the package is a stub (no kernel artifacts yet)
+        # and the requested architecture matches the host wheel pip would fetch.
+        if not available and image_arch == host_arch:
+            from quicksand_core._auto_install import auto_install_images
 
-        auto_install_images("quicksand-kernel", _IMAGES_DIR)
+            auto_install_images("quicksand-kernel", _IMAGES_DIR)
 
     if not (kernel.exists() and initrd.exists()):
         available = (

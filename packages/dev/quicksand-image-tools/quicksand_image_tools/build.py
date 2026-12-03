@@ -370,15 +370,25 @@ def _tar_unpacked_stats(tar_path: Path) -> tuple[int, int]:
 
 
 def _get_dir_stats(path: Path) -> tuple[int, int]:
-    """Return ``(regular_file_bytes, entry_count)`` for an extracted rootfs tree."""
+    """Return ``(regular_file_bytes, entry_count)`` for an extracted rootfs tree.
+
+    Unstattable entries (such as Linux device nodes extracted on Windows) are
+    skipped rather than aborting the size estimate.
+    """
+    import stat
+
     total_bytes = 0
     entry_count = 0
     for root, dirs, files in os.walk(path):
         entry_count += len(dirs) + len(files)
         for name in files:
             fp = Path(root) / name
-            if not fp.is_symlink():
-                total_bytes += fp.stat().st_size
+            try:
+                st = fp.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                total_bytes += st.st_size
     return total_bytes, entry_count
 
 
@@ -406,8 +416,9 @@ def _rootfs_to_qcow2(
     qemu_img: str,
     log: logging.Logger = logger,
 ) -> None:
-    """Size the filesystem from the extracted tree, build ext4 in Docker, convert."""
-    rootfs_size, entry_count = _get_dir_stats(rootfs_dir)
+    """Size the filesystem from the tar headers, build ext4 in Docker, convert."""
+    del rootfs_dir
+    rootfs_size, entry_count = _tar_unpacked_stats(tar_path)
     _rootfs_size_to_qcow2(
         tar_path, rootfs_size, qcow2_path, qemu_img, entry_count=entry_count, log=log
     )
@@ -416,12 +427,17 @@ def _rootfs_to_qcow2(
 def _ext4_sizing(rootfs_size: int, entry_count: int = 0) -> tuple[int, int | None]:
     """Return ``(fs_size_mb, explicit_inodes)`` for an ext4 rootfs image.
 
-    Accounts for both file payload and inode count so small-file-heavy images
-    do not exhaust the default 16 KiB-per-inode table on a 1 GiB disk.
+    Accounts for file payload, 4 KiB ext4 block rounding per entry, inode table
+    overhead, and journal/reserved blocks so small-file-heavy images exhaust
+    neither inodes nor data blocks during ``mke2fs -d``.
     """
     min_inodes = max(65536, int(entry_count * 1.5) + 4096)
-    inode_headroom = min_inodes * 2048
-    fs_size_bytes = max(int(rootfs_size * 1.5) + inode_headroom, 1024 * 1024 * 1024)
+    # Each non-empty file occupies at least one 4 KiB block on ext4; add
+    # per-inode metadata (256 B inode + bitmaps/dirs/xattrs) and journal room.
+    block_padded_data = rootfs_size + entry_count * 4096
+    inode_and_meta = min_inodes * 512 + 64 * 1024 * 1024
+    estimated_bytes = max(int(rootfs_size * 1.5), int(block_padded_data * 1.35)) + inode_and_meta
+    fs_size_bytes = max(estimated_bytes, 1024 * 1024 * 1024)
     fs_size_bytes = ((fs_size_bytes + 256 * 1024 * 1024 - 1) // (256 * 1024 * 1024)) * (
         256 * 1024 * 1024
     )
@@ -496,7 +512,8 @@ set -e
 apt-get update -qq
 apt-get install -y -qq e2fsprogs zerofree >/dev/null
 mkdir -p /rootfs
-tar -xf /tmp/rootfs.tar -C /rootfs
+tar --xattrs --xattrs-include='*' --xattrs-exclude='security.selinux' \\
+  --xattrs-exclude='trusted.*' -xf /tmp/rootfs.tar -C /rootfs
 mke2fs -q -t ext4 {inode_flag}-d /rootfs -L rootfs \\
   -O ^metadata_csum,^64bit /tmp/rootfs.ext4 {size_mb}M
 zerofree /tmp/rootfs.ext4
@@ -589,19 +606,9 @@ def _find_initrd(rootfs: Path) -> Path | None:
 
 
 def _get_dir_size(path: Path) -> int:
-    """Get the total size of a directory in bytes.
+    """Get the total size of regular files in a directory in bytes.
 
-    Entries that cannot be stat-ed are skipped. On Windows the rootfs is
-    extracted from a Linux tar, so some entries (device nodes, restricted
-    directories) raise OSError on stat; they are irrelevant to the size
-    estimate, which only needs a rough lower bound (the caller pads it and
-    rounds up when allocating the ext4 image).
+    Entries that cannot be stat-ed are skipped (e.g. Linux device nodes or
+    restricted entries extracted on Windows).
     """
-    total = 0
-    for entry in path.rglob("*"):
-        try:
-            if entry.is_file() and not entry.is_symlink():
-                total += entry.stat().st_size
-        except OSError:
-            continue
-    return total
+    return _get_dir_stats(path)[0]

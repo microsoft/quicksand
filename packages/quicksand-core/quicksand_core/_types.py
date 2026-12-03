@@ -1044,6 +1044,7 @@ class SaveManifest(BaseModel):
     version: int
     config: SandboxConfig
     arch: str | None = None
+    base_sha256: str | None = None
 
 
 class ImageConfig(BaseModel):

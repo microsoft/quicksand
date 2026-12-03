@@ -93,13 +93,19 @@ def fake_docker(monkeypatch):
     state = {"exists": True, "id": "sha256:111", "arch": "arm64"}
 
     monkeypatch.setattr(from_docker, "_require_docker", lambda: None)
-    monkeypatch.setattr(from_docker, "_docker_image_exists", lambda ref: state["exists"])
-    monkeypatch.setattr(from_docker, "_docker_image_id", lambda ref: state["id"])
-    monkeypatch.setattr(from_docker, "_docker_image_arch", lambda ref: state["arch"])
+    monkeypatch.setattr(
+        from_docker, "_docker_image_exists", lambda ref, *, platform=None: state["exists"]
+    )
+    monkeypatch.setattr(from_docker, "_docker_image_id", lambda ref, *, platform=None: state["id"])
+    monkeypatch.setattr(
+        from_docker, "_docker_image_arch", lambda ref, *, platform=None: state["arch"]
+    )
     monkeypatch.setattr(
         from_docker,
         "_docker_image_config",
-        lambda ref: ImageConfig(env={"PATH": "/usr/bin"}, workdir="/app", cmd=["python3"]),
+        lambda ref, *, platform=None: ImageConfig(
+            env={"PATH": "/usr/bin"}, workdir="/app", cmd=["python3"]
+        ),
     )
     monkeypatch.setattr(from_docker, "_require_quicksand_kernel", lambda platform: "6.18.55-0-virt")
 
@@ -408,8 +414,10 @@ class TestPristineMode:
             pulled.append(cmd)
             return _FakeProc()
 
-        monkeypatch.setattr(from_docker, "_docker_image_exists", lambda ref: True)
-        monkeypatch.setattr(from_docker, "_docker_image_arch", lambda ref: "arm64")
+        monkeypatch.setattr(from_docker, "_docker_image_exists", lambda ref, *, platform=None: True)
+        monkeypatch.setattr(
+            from_docker, "_docker_image_arch", lambda ref, *, platform=None: "arm64"
+        )
         monkeypatch.setattr(from_docker.subprocess, "Popen", fake_popen)
 
         from_docker._ensure_pulled(
@@ -687,6 +695,62 @@ class TestDockerBuildHardening:
         assert size_mb >= 1024
         assert inodes is not None and inodes >= 150_000
 
+        # 400,000 one-byte files need >1,562 MiB in 4 KiB ext4 data blocks alone
+        # plus inode table and journal overhead.
+        tiny_mb, tiny_inodes = build_mod._ext4_sizing(400_000, entry_count=400_000)
+        assert tiny_mb >= 2048
+        assert tiny_inodes is not None and tiny_inodes >= 600_000
+
         small_mb, small_inodes = build_mod._ext4_sizing(5 * 1024 * 1024, entry_count=1_000)
         assert small_mb == 1024
         assert small_inodes is None
+
+    def test_docker_inspect_passes_platform_and_falls_back_on_unknown_flag(self, monkeypatch):
+        seen: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            seen.append(list(cmd))
+            if "--platform" in cmd:
+                return MagicMock(returncode=125, stdout="", stderr="unknown flag: --platform")
+            return MagicMock(returncode=0, stdout="amd64\n", stderr="")
+
+        monkeypatch.setattr(from_docker.subprocess, "run", fake_run)
+        assert from_docker._docker_image_arch("multi:latest", platform="linux/amd64") == "amd64"
+        assert "--platform" in seen[0]
+        assert "--platform" not in seen[1]
+
+    def test_ensure_pulled_uses_local_matching_platform_variant(self, monkeypatch):
+        monkeypatch.setattr(from_docker, "_docker_image_exists", lambda ref, *, platform=None: True)
+        monkeypatch.setattr(
+            from_docker, "_docker_image_arch", lambda ref, *, platform=None: "amd64"
+        )
+        monkeypatch.setattr(
+            from_docker.subprocess,
+            "Popen",
+            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not pull")),
+        )
+        from_docker._ensure_pulled(
+            "local-multi:tag", platform="linux/amd64", force=False, log=from_docker.logger
+        )
+
+    def test_atomic_generation_rebuild_replaces_symlink_and_cleans_old_gen(
+        self, tmp_path, fake_docker
+    ):
+        _, state = fake_docker
+        first = from_docker.build_image_from_docker(
+            "alpine:3.23", "atomic-img", workspace=tmp_path, pristine=True
+        )
+        assert first.is_symlink()
+        gen1 = first.resolve()
+        assert gen1.parent == (tmp_path / ".quicksand" / "images" / ".generations").resolve()
+
+        state["id"] = "sha256:222"
+        second = from_docker.build_image_from_docker(
+            "alpine:3.23", "atomic-img", workspace=tmp_path, pristine=True
+        )
+        assert second == first
+        assert second.is_symlink()
+        gen2 = second.resolve()
+        assert gen2 != gen1
+        assert gen2.exists()
+        assert not gen1.exists()

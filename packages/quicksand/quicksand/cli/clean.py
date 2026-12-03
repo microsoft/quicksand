@@ -74,6 +74,29 @@ def _validate_clean_name(name: str) -> str:
     return name
 
 
+def _remove_named(entry: Path, base: Path) -> None:
+    """Remove a single named image/save entry without following user symlinks."""
+    if entry.is_symlink():
+        target = entry.resolve()
+        generations_dir = (base / ".generations").resolve()
+        is_managed_generation = target.is_dir() and target.parent == generations_dir
+        entry.unlink()
+        if is_managed_generation:
+            still_referenced = any(
+                p.is_symlink() and p.resolve() == target
+                for p in base.iterdir()
+                if p.name != ".generations"
+            )
+            if not still_referenced:
+                size = _dir_size(target)
+                shutil.rmtree(target)
+                print(f"  Removed {entry} ({_fmt_size(size)})")
+                return
+        print(f"  Removed symlink {entry}")
+        return
+    _remove(entry)
+
+
 def clean_named(name: str, *, global_: bool = False, all_: bool = False) -> bool:
     """Remove the local image or save called *name*.
 
@@ -88,28 +111,31 @@ def clean_named(name: str, *, global_: bool = False, all_: bool = False) -> bool
     _validate_clean_name(name)
 
     roots = (GLOBAL_DIR,) if global_ else (LOCAL_DIR, GLOBAL_DIR)
-    matches: list[Path] = []
+    matches: list[tuple[Path, Path]] = []
     seen: set[Path] = set()
     for root in roots:
         for sub in (FilePatterns.LOCAL_IMAGES_DIR, FilePatterns.SAVES_DIR):
-            base = (root / sub).resolve()
-            target = (root / sub / name).resolve()
-            if target.parent != base or target in seen:
+            parent = root / sub
+            if not parent.is_dir():
                 continue
-            if target.is_dir():
-                matches.append(target)
-                seen.add(target)
+            base = parent.resolve()
+            entry = base / name
+            if entry.parent != base or entry in seen:
+                continue
+            if entry.is_symlink() or (entry.is_dir() and entry.resolve().parent == base):
+                matches.append((entry, base))
+                seen.add(entry)
 
     if not matches:
         return False
     if len(matches) > 1 and not all_:
-        listed = "\n".join(f"  - {p}" for p in matches)
+        listed = "\n".join(f"  - {entry}" for entry, _ in matches)
         raise ValueError(
             f"Multiple images/saves named {name!r} found:\n{listed}\n"
             f"Pass --all to remove all of them, or --global to target ~/.quicksand/ only."
         )
-    for target in matches:
-        _remove(target)
+    for entry, base in matches:
+        _remove_named(entry, base)
     return True
 
 
@@ -141,7 +167,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
 
 def cmd(args: argparse.Namespace) -> int:
     """Clean quicksand data directories."""
-    if args.name:
+    if args.name is not None:
         try:
             removed = clean_named(
                 args.name,

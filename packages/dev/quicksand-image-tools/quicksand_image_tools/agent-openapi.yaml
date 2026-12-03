@@ -167,8 +167,8 @@ components:
               type: string
               default: /bin/sh
               description: |
-                Shell executable for stdin-enabled execution, invoked with -c.
-                Without stdin_id, execution retains the legacy /bin/sh behavior.
+                Shell executable invoked with -c when running string commands
+                (both with and without stdin_id). Ignored when argv is provided.
 
     StdinRequest:
       oneOf:

@@ -435,14 +435,22 @@ mod imp {
         (total, linked)
     }
 
-    fn link_virtio_ports(timeout: Duration) {
+    const AGENT_VIRTIO_PORT: &str = "/dev/virtio-ports/quicksand.agent.0";
+
+    fn link_virtio_ports(timeout: Duration, require_agent_port: bool) {
         // QEMU delivers VIRTIO_CONSOLE_PORT_NAME asynchronously over the
-        // control virtqueue; poll briefly if vport entries exist but have not
-        // yet received their names (0ms overhead when already named or absent).
+        // control virtqueue. When networking is disabled (serial-only boot),
+        // wait until the agent port itself appears even if no vport* entries
+        // exist yet; otherwise only wait for already-present ports to be named.
         let start = Instant::now();
         loop {
             let (total, linked) = link_virtio_ports_once();
-            if total == 0 || linked == total || start.elapsed() >= timeout {
+            let done = if require_agent_port {
+                Path::new(AGENT_VIRTIO_PORT).exists() && linked == total
+            } else {
+                total == 0 || linked == total
+            };
+            if done || start.elapsed() >= timeout {
                 return;
             }
             thread::sleep(Duration::from_millis(10));
@@ -733,6 +741,8 @@ mod imp {
             if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
                 power_off(None);
             }
+            // Refresh virtio-port symlinks in case a port finished naming late.
+            link_virtio_ports_once();
             log("starting guest agent");
             let mut child = match Command::new(&agent)
                 .env(
@@ -783,10 +793,15 @@ mod imp {
         log("quicksand-init starting");
 
         load_boot_modules();
-        link_virtio_ports(Duration::from_secs(2));
+        let net_disabled = network_disabled();
+        let port_timeout = if net_disabled {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(2)
+        };
+        link_virtio_ports(port_timeout, net_disabled);
 
         bring_up_loopback();
-        let net_disabled = network_disabled();
         if net_disabled {
             log("network disabled (quicksand.net=none); skipping eth0");
         } else {
@@ -802,8 +817,15 @@ mod imp {
                 thread::sleep(Duration::from_secs(3600));
             }
         }
-        // Re-scan once in case a virtio-serial port appeared while mounting root.
-        link_virtio_ports(Duration::ZERO);
+        // Re-scan in case a virtio-serial port appeared while mounting root.
+        link_virtio_ports(
+            if net_disabled {
+                Duration::from_secs(2)
+            } else {
+                Duration::ZERO
+            },
+            net_disabled,
+        );
         if let Err(e) = stage_agent(net_disabled) {
             log(&format!("FATAL: {}", e));
             loop {

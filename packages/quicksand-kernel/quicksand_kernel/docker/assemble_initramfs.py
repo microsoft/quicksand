@@ -192,10 +192,16 @@ def main() -> int:
     if not GPL2_SOURCE_TEXT.exists():
         print(f"missing GPL-2.0 license text at {GPL2_SOURCE_TEXT}", file=sys.stderr)
         return 1
-    apk_pkg = _detect_apk_package("linux-virt")
+    apk_pkg, apk_origin = _detect_apk_package("linux-virt")
     shutil.copy(GPL2_SOURCE_TEXT, licenses_out / "COPYING")
     (licenses_out / "SOURCES.md").write_text(
-        _format_sources_md(kver=kver, alpine_version=alpine_version, arch=arch, apk_pkg=apk_pkg)
+        _format_sources_md(
+            kver=kver,
+            alpine_version=alpine_version,
+            arch=arch,
+            apk_pkg=apk_pkg,
+            apk_origin=apk_origin,
+        )
     )
 
     for p in sorted(out.iterdir()):
@@ -204,31 +210,51 @@ def main() -> int:
     return 0
 
 
-def _detect_apk_package(name: str) -> str:
-    """Return the exact installed Alpine package name-version (e.g. linux-virt-6.18.66-r0)."""
-    res = subprocess.run(["apk", "info", "-e", name], capture_output=True, text=True)
+def _detect_apk_package(name: str) -> tuple[str, str]:
+    """Return ``(pkg_with_version, aports_origin)`` for an installed Alpine package.
+
+    For example ``("linux-virt-6.18.66-r0", "linux-lts")`` because Alpine builds
+    ``linux-virt`` as a subpackage of ``main/linux-lts/APKBUILD``.
+    """
+    pkg = name
+    res = subprocess.run(["apk", "info", "-e", "-v", name], capture_output=True, text=True)
     if res.returncode == 0 and res.stdout.strip():
-        return res.stdout.strip().splitlines()[0]
-    return name
+        pkg = res.stdout.strip().splitlines()[0].strip()
+
+    origin = "linux-lts"
+    listed = subprocess.run(["apk", "list", "-I", name], capture_output=True, text=True)
+    if listed.returncode == 0:
+        for line in listed.stdout.splitlines():
+            if "{" in line and "}" in line:
+                candidate = line.split("{", 1)[1].split("}", 1)[0].strip()
+                if candidate:
+                    origin = candidate
+                    break
+    return pkg, origin
 
 
 def _format_sources_md(
-    *, kver: str, alpine_version: str, arch: str, apk_pkg: str = "linux-virt"
+    *,
+    kver: str,
+    alpine_version: str,
+    arch: str,
+    apk_pkg: str = "linux-virt",
+    apk_origin: str = "linux-lts",
 ) -> str:
     upstream_ver = kver.split("-", 1)[0]
     major = upstream_ver.split(".", 1)[0]
     kernel_url = f"https://cdn.kernel.org/pub/linux/kernel/v{major}.x/linux-{upstream_ver}.tar.xz"
     aports_url = (
-        f"https://gitlab.alpinelinux.org/alpine/aports/-/tree/"
-        f"{alpine_version}-stable/main/linux-virt"
+        f"https://gitlab.alpinelinux.org/alpine/aports/-/blob/"
+        f"{alpine_version}-stable/main/{apk_origin}/APKBUILD"
     )
     return (
         "# Bundled Open Source Components\n\n"
-        f"Architecture: `{arch}` (Alpine `{alpine_version}` `{apk_pkg}`)\n\n"
+        f"Architecture: `{arch}` (Alpine `{alpine_version}` `{apk_pkg}`, origin `{apk_origin}`)\n\n"
         "| Component | Version | License | Source URL |\n"
         "| --- | --- | --- | --- |\n"
         f"| Linux kernel (linux-virt) | {kver} | GPL-2.0-only | {kernel_url} |\n"
-        f"| Alpine linux-virt packaging | {apk_pkg} (Alpine {alpine_version})"
+        f"| Alpine {apk_origin} packaging (linux-virt flavor) | {apk_pkg} (Alpine {alpine_version})"
         f" | GPL-2.0-only | {aports_url} |\n"
     )
 

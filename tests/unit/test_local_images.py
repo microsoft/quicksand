@@ -328,8 +328,82 @@ class TestCleanNamed:
         assert not image_dir.exists()
         assert not save_dir.exists()
 
+    def test_empty_name_does_not_wipe_directories(self, home, workspace, monkeypatch):
+        import argparse
+
+        from quicksand.cli import clean as clean_mod
+
+        monkeypatch.setattr(clean_mod, "LOCAL_DIR", workspace / ".quicksand")
+        monkeypatch.setattr(clean_mod, "GLOBAL_DIR", home / ".quicksand")
+        image_dir = _write_local_image(workspace, "keepme")
+
+        parser = argparse.ArgumentParser()
+        clean_mod.register(parser.add_subparsers(dest="command"))
+        args = parser.parse_args(["clean", ""])
+        assert clean_mod.cmd(args) == 1
+        assert image_dir.exists()
+
+    def test_symlink_to_sibling_unlinks_alias_only(self, home, workspace, monkeypatch):
+        from quicksand.cli import clean as clean_mod
+
+        monkeypatch.setattr(clean_mod, "LOCAL_DIR", workspace / ".quicksand")
+        monkeypatch.setattr(clean_mod, "GLOBAL_DIR", home / ".quicksand")
+        real_dir = _write_local_image(workspace, "real")
+        alias = real_dir.parent / "alias"
+        alias.symlink_to("real", target_is_directory=True)
+
+        assert clean_mod.clean_named("alias") is True
+        assert not alias.is_symlink()
+        assert real_dir.exists()
+        assert (real_dir / "image.qcow2").exists()
+
+    def test_managed_generation_symlink_removes_generation_dir(self, home, workspace, monkeypatch):
+        from quicksand.cli import clean as clean_mod
+
+        monkeypatch.setattr(clean_mod, "LOCAL_DIR", workspace / ".quicksand")
+        monkeypatch.setattr(clean_mod, "GLOBAL_DIR", home / ".quicksand")
+        images_dir = workspace / ".quicksand" / FilePatterns.LOCAL_IMAGES_DIR
+        gen_dir = images_dir / ".generations" / "genimg.abc123"
+        gen_dir.mkdir(parents=True)
+        (gen_dir / "image.qcow2").write_bytes(b"qcow2")
+        link = images_dir / "genimg"
+        link.symlink_to(Path(".generations") / gen_dir.name, target_is_directory=True)
+
+        assert clean_mod.clean_named("genimg") is True
+        assert not link.is_symlink()
+        assert not gen_dir.exists()
+
 
 class TestCrossArchResolutionAndSave:
+    def test_list_local_images_deduplicates_when_cwd_is_home(self, home, monkeypatch):
+        from quicksand_core.qemu.image_resolver import list_local_images
+
+        monkeypatch.chdir(home)
+        _write_local_image(home, "solo")
+        names = [m.name for _, m in list_local_images()]
+        assert names == ["solo"]
+
+    def test_save_rejects_mismatched_base_disk_sha256(self, home, workspace):
+        from quicksand_core.qemu.image_resolver import _sha256_file
+
+        image_dir = _write_local_image(workspace, "rebuilt")
+        orig_sha = _sha256_file(image_dir / FilePatterns.LOCAL_IMAGE_QCOW2)
+
+        save_dir = _write_save(workspace, "snap", parent="rebuilt")
+        manifest_path = save_dir / FilePatterns.MANIFEST
+        manifest = SaveManifest.model_validate_json(manifest_path.read_text())
+        manifest = manifest.model_copy(update={"base_sha256": orig_sha})
+        manifest_path.write_text(manifest.model_dump_json())
+
+        # Matches original disk -> loads cleanly
+        resolved = ImageResolver().resolve("snap")
+        assert resolved.chain[0] == image_dir / FilePatterns.LOCAL_IMAGE_QCOW2
+
+        # Rebuild base disk with different contents -> must refuse to attach overlay
+        (image_dir / FilePatterns.LOCAL_IMAGE_QCOW2).write_bytes(b"different-ext4-disk")
+        with pytest.raises(RuntimeError, match="does not match the base disk"):
+            ImageResolver().resolve("snap")
+
     def test_step6_preserves_pristine_and_config_for_local_quicksand_prefixed_image(
         self, home, workspace, monkeypatch
     ):

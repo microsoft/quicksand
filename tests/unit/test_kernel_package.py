@@ -62,10 +62,40 @@ class TestGetKernel:
         _write_artifacts(images_dir, "amd64")
         assert get_kernel(alias).arch == "amd64"
 
-    def test_missing_arch_lists_available(self, images_dir):
+    def test_missing_arch_lists_available_without_auto_install(self, images_dir, monkeypatch):
         _write_artifacts(images_dir, HOST_ARCH)
+        called = []
+        monkeypatch.setattr(
+            "quicksand_core._auto_install.auto_install_images",
+            lambda *a, **k: called.append(a),
+        )
         with pytest.raises(FileNotFoundError, match=f"quicksand-{HOST_ARCH}.kernel"):
             get_kernel(OTHER_ARCH)
+        assert called == []
+
+    def test_sources_md_links_linux_lts_apkbuild_with_package_revision(self):
+        assemble_path = (
+            Path(__file__).parents[2]
+            / "packages"
+            / "quicksand-kernel"
+            / "quicksand_kernel"
+            / "docker"
+            / "assemble_initramfs.py"
+        )
+        spec = importlib.util.spec_from_file_location("assemble_initramfs_mod", assemble_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        md = mod._format_sources_md(
+            kver="6.18.66-0-virt",
+            alpine_version="3.23",
+            arch="arm64",
+            apk_pkg="linux-virt-6.18.66-r0",
+            apk_origin="linux-lts",
+        )
+        assert "3.23-stable/main/linux-lts/APKBUILD" in md
+        assert "linux-virt-6.18.66-r0" in md
 
     def test_nothing_installed(self, images_dir):
         with pytest.raises(FileNotFoundError, match="quicksand install kernel"):

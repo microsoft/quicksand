@@ -13,6 +13,7 @@ Resolution order for string image references:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from importlib.metadata import entry_points
 from pathlib import Path
@@ -71,9 +72,19 @@ def local_images_root(workspace: Path | None = None) -> Path:
     return base / ".quicksand" / FilePatterns.LOCAL_IMAGES_DIR
 
 
+def _sha256_file(path: Path) -> str:
+    """Return ``sha256:<hex>`` digest of *path* for backing-disk verification."""
+    with open(path, "rb") as fh:
+        return f"sha256:{hashlib.file_digest(fh, 'sha256').hexdigest()}"
+
+
 def local_image_search_dirs() -> list[Path]:
     """Image store directories in lookup order: workspace-local, then global."""
-    return [local_images_root(Path.cwd()), local_images_root()]
+    cwd_root = local_images_root(Path.cwd())
+    home_root = local_images_root()
+    if cwd_root.resolve() == home_root.resolve():
+        return [home_root]
+    return [cwd_root, home_root]
 
 
 def is_local_image_dir(path: Path) -> bool:
@@ -105,7 +116,7 @@ def list_local_images() -> list[tuple[Path, LocalImageManifest]]:
         if not root.is_dir():
             continue
         for candidate in sorted(root.iterdir()):
-            if not is_local_image_dir(candidate):
+            if candidate.name.startswith(".") or not is_local_image_dir(candidate):
                 continue
             try:
                 found.append((candidate, load_local_image_manifest(candidate)))
@@ -266,6 +277,17 @@ class ImageResolver:
                 + (f" --arch {image_arch}" if image_arch else "")
                 + f"\nOr rebuild it with: quicksand dev build-image <source> --name {parent_name}"
             )
+
+        if manifest.base_sha256 is not None:
+            actual_sha256 = _sha256_file(parent_resolved.chain[0])
+            if actual_sha256 != manifest.base_sha256:
+                raise RuntimeError(
+                    f"Base image '{parent_name}' ({parent_resolved.chain[0]}) does not match "
+                    f"the base disk this save was created from.\n"
+                    f"Expected {manifest.base_sha256}, found {actual_sha256}.\n"
+                    f"The base image was rebuilt, updated, or shadowed by another image with "
+                    f"the same name; refusing to attach the save overlay to a different disk."
+                )
 
         # Merge: parent's full chain + this save's overlays
         full_chain = list(parent_resolved.chain) + overlays
