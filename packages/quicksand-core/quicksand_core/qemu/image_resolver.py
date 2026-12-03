@@ -140,6 +140,26 @@ def _find_packaged_qcow2(
     return None
 
 
+_VERIFIED_IMAGE_SHA256: set[tuple[str, int, int, int, int, str]] = set()
+
+
+def _verify_packaged_image_sha256(image_path: Path, expected_sha: str, manifest_path: Path) -> None:
+    """Verify *image_path* matches *expected_sha*, caching by stat identity within the process."""
+    st = image_path.stat()
+    cache_key = (str(image_path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, expected_sha)
+    if cache_key in _VERIFIED_IMAGE_SHA256:
+        return
+    with image_path.open("rb") as f:
+        actual_sha = hashlib.file_digest(f, "sha256").hexdigest()
+    if actual_sha != expected_sha:
+        raise RuntimeError(
+            f"Packaged image {image_path} does not match manifest {manifest_path} "
+            f"(expected sha256 {expected_sha[:12]}..., got {actual_sha[:12]}...). "
+            "Rebuild or reinstall the image package."
+        )
+    _VERIFIED_IMAGE_SHA256.add(cache_key)
+
+
 def _load_packaged_image_config(
     images_dir: Path,
     *,
@@ -154,6 +174,7 @@ def _load_packaged_image_config(
     manifest_path = next((p for p in candidates if p.is_file()), None)
     if manifest_path is None:
         return ImageConfig()
+    expected_sha: str | None = None
     try:
         import json
 
@@ -171,27 +192,21 @@ def _load_packaged_image_config(
                 return ImageConfig()
         if (
             isinstance(data, dict)
-            and image_path is not None
             and isinstance(data.get("image_sha256"), str)
-            and data["image_sha256"]
+            and data["image_sha256"].strip()
         ):
             expected_sha = data["image_sha256"].strip().lower()
-            with image_path.open("rb") as f:
-                actual_sha = hashlib.file_digest(f, "sha256").hexdigest()
-            if actual_sha != expected_sha:
-                raise RuntimeError(
-                    f"Packaged image {image_path} does not match manifest {manifest_path} "
-                    f"(expected sha256 {expected_sha[:12]}..., got {actual_sha[:12]}...). "
-                    "Rebuild or reinstall the image package."
-                )
         if isinstance(data, dict) and "config" in data and isinstance(data["config"], dict):
-            return ImageConfig.model_validate(data["config"])
-        return ImageConfig.model_validate(data)
-    except RuntimeError:
-        raise
+            config = ImageConfig.model_validate(data["config"])
+        else:
+            config = ImageConfig.model_validate(data)
     except Exception:
         logger.warning("Ignoring unreadable image config in %s", manifest_path, exc_info=True)
         return ImageConfig()
+
+    if expected_sha is not None and image_path is not None:
+        _verify_packaged_image_sha256(image_path, expected_sha, manifest_path)
+    return config
 
 
 def resolve_packaged_image(

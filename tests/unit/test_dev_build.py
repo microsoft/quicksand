@@ -1050,7 +1050,7 @@ def test_build_image_serializes_concurrent_publication_for_same_output(tmp_path,
 
     assert max_concurrent == 1
     final_disk = out_qcow2.read_bytes().decode()
-    final_hash, _ = build_mod._read_buildhash(out_qcow2.with_name(out_qcow2.name + ".buildhash"))
+    final_hash, _, _ = build_mod._read_buildhash(out_qcow2.with_name(out_qcow2.name + ".buildhash"))
     expected_hash = hash_a if final_disk == "a" else hash_b
     assert final_hash == expected_hash
 
@@ -2518,14 +2518,16 @@ def test_python_index_redactions_scrub_path_tokenized_urls(monkeypatch):
     )
 
     redactions = build_mod._python_index_redactions()
-    line = (
+    for line in (
         "Looking in indexes: https://pypi.org/simple, "
-        "https://dl.cloudsmith.io/SECRET_ENTITLEMENT_TOKEN/org/repo/python/simple"
-    )
-    for secret, repl in redactions:
-        line = line.replace(secret, repl)
-    assert "SECRET_ENTITLEMENT_TOKEN" not in line
-    assert "https://dl.cloudsmith.io/<redacted>" in line
+        "https://dl.cloudsmith.io/SECRET_ENTITLEMENT_TOKEN/org/repo/python/simple",
+        "Retrying (Retry(total=4)) after connection broken: "
+        "/SECRET_ENTITLEMENT_TOKEN/org/repo/python/simple/pkg/",
+        "Downloading https://dl.cloudsmith.io/SECRET_ENTITLEMENT_TOKEN/org/repo/python/files/pkg.whl",
+    ):
+        for secret, repl in redactions:
+            line = line.replace(secret, repl)
+        assert "SECRET_ENTITLEMENT_TOKEN" not in line
 
 
 def test_stage_build_context_rejects_dockerignore_override(tmp_path):
@@ -2578,3 +2580,56 @@ def test_resolve_packaged_image_checks_standalone_qcow2_and_manifest_sha256(tmp_
 
     with pytest.raises(ValueError, match="backing"):
         ir.resolve_packaged_image("demo", "quicksand-demo", images_dir, arch="amd64")
+
+    # OSError during sha256 verification must propagate, not fall back to empty config.
+    disk.write_bytes(bytes(standalone_hdr))
+    monkeypatch.setattr(
+        ir,
+        "_verify_packaged_image_sha256",
+        lambda *a, **kw: (_ for _ in ()).throw(OSError("disk I/O error")),
+    )
+    with pytest.raises(OSError, match="disk I/O error"):
+        ir.resolve_packaged_image("demo", "quicksand-demo", images_dir, arch="amd64")
+
+
+def test_build_image_rebuilds_when_cached_disk_bytes_are_replaced(tmp_path, monkeypatch):
+    """Replacing a cached qcow2 while keeping .buildhash rebuilds instead of blessing it."""
+    import json
+
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    (ctx / "Dockerfile").write_text("FROM scratch\n")
+    out = tmp_path / "out" / "image.qcow2"
+    manifest = tmp_path / "out" / "manifest.json"
+    build_calls = 0
+
+    def _fake_docker_build(*a, **kw):
+        nonlocal build_calls
+        build_calls += 1
+
+    monkeypatch.setattr(build_mod, "_run_docker_build", _fake_docker_build)
+    monkeypatch.setattr(build_mod, "_inspect_oci_config", lambda *a, **kw: {"env": ["OK=1"]})
+    monkeypatch.setattr(
+        build_mod,
+        "_create_and_export_container",
+        lambda tag, tmpdir, platform=None: (tmpdir / "rootfs.tar").write_bytes(b"tar"),
+    )
+    monkeypatch.setattr(
+        build_mod,
+        "rootfs_tar_to_qcow2",
+        lambda tar, target, log=None, min_fs_size_mb=None: target.write_bytes(b"good-qcow2"),
+    )
+    monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
+
+    build_mod.build_image(ctx, output_path=out, manifest_path=manifest, platform="linux/amd64")
+    assert build_calls == 1
+    orig_sha = json.loads(manifest.read_text())["image_sha256"]
+
+    # Tamper with the cached qcow2 while leaving .buildhash and manifest intact.
+    out.write_bytes(b"tampered-qcow2")
+    build_mod.build_image(ctx, output_path=out, manifest_path=manifest, platform="linux/amd64")
+    assert build_calls == 2
+    assert out.read_bytes() == b"good-qcow2"
+    assert json.loads(manifest.read_text())["image_sha256"] == orig_sha

@@ -358,6 +358,7 @@ def _reject_ignore_file_overrides(
         df_rel = dockerfile.resolve().relative_to(context_dir.resolve()).as_posix()
         blocked.add(f"{df_rel}.dockerignore")
     except ValueError:
+        # Dockerfile lives outside context_dir; only root .dockerignore applies.
         pass
     for rel_path in extra_context_files:
         norm = posixpath.normpath(rel_path.replace("\\", "/")).lstrip("/")
@@ -817,35 +818,47 @@ def _output_lock(output_path: Path):
     return _cm()
 
 
-def _read_buildhash(path: Path) -> tuple[str | None, dict | None]:
-    """Read ``(content_hash, cached_oci_config)`` from a ``.buildhash`` sidecar."""
+def _read_buildhash(path: Path) -> tuple[str | None, dict | None, str | None]:
+    """Read ``(content_hash, cached_oci_config, image_sha256)`` from a ``.buildhash`` sidecar."""
     import json
 
     if not path.is_file():
-        return None, None
+        return None, None, None
     raw = path.read_text().strip()
     if not raw:
-        return None, None
+        return None, None, None
     if raw.startswith("{"):
         try:
             data = json.loads(raw)
         except ValueError:
-            return None, None
+            return None, None, None
         if isinstance(data, dict):
             h = data.get("hash")
             cfg = data.get("config")
-            return (h if isinstance(h, str) else None), (cfg if isinstance(cfg, dict) else None)
-        return None, None
-    return raw, None
+            sha = data.get("image_sha256")
+            return (
+                h if isinstance(h, str) else None,
+                cfg if isinstance(cfg, dict) else None,
+                sha if isinstance(sha, str) and sha else None,
+            )
+        return None, None, None
+    return raw, None, None
 
 
-def _write_buildhash(path: Path, content_hash: str, oci_config: dict | None = None) -> None:
-    """Atomically write ``.buildhash`` with the build hash and optional OCI config."""
+def _write_buildhash(
+    path: Path,
+    content_hash: str,
+    oci_config: dict | None = None,
+    image_sha256: str | None = None,
+) -> None:
+    """Atomically write ``.buildhash`` with build hash, image digest, and optional OCI config."""
     import json
 
     payload: dict[str, object] = {"hash": content_hash}
     if oci_config is not None:
         payload["config"] = oci_config
+    if image_sha256 is not None:
+        payload["image_sha256"] = image_sha256
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.stem}.{uuid.uuid4().hex[:8]}{path.suffix}")
     try:
@@ -953,12 +966,12 @@ def build_image(
         with path.open("rb") as f:
             return hashlib.file_digest(f, "sha256").hexdigest()
 
-    def _manifest_payload(cfg: dict, *, image_path: Path | None = None) -> str:
+    def _manifest_payload(cfg: dict, *, image_sha256: str | None = None) -> str:
         payload: dict[str, object] = {"config": cfg}
         if target_arch is not None:
             payload["arch"] = target_arch
-        if image_path is not None and image_path.is_file():
-            payload["image_sha256"] = _file_sha256(image_path)
+        if image_sha256 is not None:
+            payload["image_sha256"] = image_sha256
         return json.dumps(payload, indent=2) + "\n"
 
     _reject_ignore_file_overrides(context_dir, dockerfile_path, extra_context_files)
@@ -1018,13 +1031,21 @@ def build_image(
                 )
                 continue
 
-            # Check cache: require matching .buildhash (and cached OCI config if requested).
+            # Check cache: require matching .buildhash (and cached OCI config/digest if requested).
             # Credentialed/query Python indexes bypass disk-cache reuse so switching
             # accounts or query parameters on the same mirror cannot return stale packages.
             if target_output.exists():
-                cached_hash, cached_config = _read_buildhash(hash_sidecar)
-                manifest_ok = manifest_path is None or cached_config is not None
-                stale = sensitive_python_index or cached_hash != content_hash or not manifest_ok
+                cached_hash, cached_config, cached_sha256 = _read_buildhash(hash_sidecar)
+                manifest_ok = manifest_path is None or (
+                    cached_config is not None and cached_sha256 is not None
+                )
+                disk_ok = cached_sha256 is None or _file_sha256(target_output) == cached_sha256
+                stale = (
+                    sensitive_python_index
+                    or cached_hash != content_hash
+                    or not manifest_ok
+                    or not disk_ok
+                )
                 if force or stale:
                     reason = (
                         "forced"
@@ -1032,7 +1053,7 @@ def build_image(
                         else (
                             "credentialed python index"
                             if sensitive_python_index
-                            else "inputs changed"
+                            else ("output disk changed" if not disk_ok else "inputs changed")
                         )
                     )
                     log.info("Rebuilding image (%s): %s", reason, target_output)
@@ -1040,7 +1061,7 @@ def build_image(
                     if manifest_path is not None:
                         _write_text_atomic(
                             manifest_path,
-                            _manifest_payload(cached_config or {}, image_path=target_output),
+                            _manifest_payload(cached_config or {}, image_sha256=cached_sha256),
                         )
                     log.info("Using cached image: %s", target_output)
                     return target_output
@@ -1123,17 +1144,19 @@ def build_image(
                     staged_manifest: Path | None = None
                     backup_output: Path | None = None
                     keep_backup = False
+                    built_sha256: str | None = None
                     try:
                         rootfs_tar_to_qcow2(
                             tar_path, staged_output, log=log, min_fs_size_mb=min_fs_size_mb
                         )
+                        built_sha256 = _file_sha256(staged_output)
                         if manifest_path is not None:
                             manifest_path.parent.mkdir(parents=True, exist_ok=True)
                             staged_manifest = manifest_path.with_name(
                                 f".{manifest_path.name}.{nonce}.tmp"
                             )
                             staged_manifest.write_text(
-                                _manifest_payload(oci_config or {}, image_path=staged_output)
+                                _manifest_payload(oci_config or {}, image_sha256=built_sha256)
                             )
 
                         # Invalidate any prior sidecar before publishing the new disk/manifest pair
@@ -1188,6 +1211,7 @@ def build_image(
                     hash_sidecar,
                     content_hash,
                     oci_config=(oci_config or {}) if manifest_path is not None else None,
+                    image_sha256=built_sha256,
                 )
             elif not explicit_output:
                 target_output.unlink(missing_ok=True)
@@ -1229,11 +1253,38 @@ def _python_index_redactions() -> list[tuple[str, str]]:
                 port = f":{parsed.port}" if parsed.port else ""
             except ValueError:
                 port = ""
-            # Always redact the full URL (including path tokens like Cloudsmith URLs) to host-only.
+            # Always redact the full URL, relative path, and non-generic path segments
+            # (for path-tokenized indexes like Cloudsmith in pip retry/download logs).
             host_only = f"{parsed.scheme}://{host}{port}/<redacted>"
             pairs.append((url, host_only))
             if url.endswith("/"):
                 pairs.append((url.rstrip("/"), host_only))
+            raw_path = parsed.path or ""
+            stripped_path = raw_path.strip("/")
+            if stripped_path and stripped_path not in ("simple", "pypi", "packages"):
+                pairs.append((raw_path, "/<redacted>"))
+                if raw_path.endswith("/"):
+                    pairs.append((raw_path.rstrip("/"), "/<redacted>"))
+                _generic_segments = {
+                    "simple",
+                    "pypi",
+                    "packages",
+                    "python",
+                    "legacy",
+                    "upload",
+                    "repository",
+                    "artifactory",
+                    "api",
+                    "v1",
+                    "v2",
+                    "files",
+                    "public",
+                    "private",
+                }
+                for seg in stripped_path.split("/"):
+                    for candidate in (seg, unquote(seg)):
+                        if len(candidate) >= 8 and candidate.lower() not in _generic_segments:
+                            pairs.append((candidate, "<redacted>"))
             if parsed.username is not None or parsed.password is not None or parsed.query:
                 if parsed.query:
                     pairs.append((f"?{parsed.query}", "?<redacted>"))
