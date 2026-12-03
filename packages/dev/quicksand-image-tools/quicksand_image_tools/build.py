@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import shlex
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -35,19 +37,27 @@ def get_agent_source_dir() -> Path:
 def _context_hash(
     context_dir: Path,
     *,
+    dockerfile: Path | None = None,
     extra_files: dict[str, bytes] | None = None,
     platform: str | None = None,
 ) -> str:
-    """Hash all build-context files, extra files, and target platform."""
+    """Hash all build-context files, modes, selected Dockerfile, extra files, and platform."""
     h = hashlib.sha256()
+    if dockerfile is not None:
+        try:
+            df_rel = dockerfile.resolve().relative_to(context_dir.resolve()).as_posix()
+        except ValueError:
+            df_rel = dockerfile.name
+        h.update(f"dockerfile={df_rel}\0".encode())
     for p in sorted(context_dir.rglob("*")):
         if not p.is_file():
             continue
         rel = p.relative_to(context_dir)
         if "__pycache__" in rel.parts or p.suffix in {".qcow2", ".buildhash"}:
             continue
+        mode = stat.S_IMODE(p.stat().st_mode)
         h.update(rel.as_posix().encode())
-        h.update(b"\0")
+        h.update(f"\0mode={mode:04o}\0".encode())
         h.update(p.read_bytes())
         h.update(b"\0")
     if extra_files:
@@ -96,7 +106,9 @@ def _inspect_oci_config(tag: str, *, platform: str | None = None) -> dict:
             text=True,
         )
     if result.returncode != 0:
-        return {}
+        raise RuntimeError(
+            f"Failed to inspect OCI config for {tag}: {result.stderr.strip() or 'unknown error'}"
+        )
     cfg = json.loads(result.stdout) or {}
     env: dict[str, str] = {}
     for item in cfg.get("Env") or []:
@@ -111,6 +123,23 @@ def _inspect_oci_config(tag: str, *, platform: str | None = None) -> dict:
     }
 
 
+def _write_python_index_secret(tmpdir: Path) -> Path | None:
+    """Write configured host Python index variables to a BuildKit secret file."""
+    from .build_utils import _PYTHON_INDEX_VARIABLES
+
+    lines = [
+        f"export {name}={shlex.quote(os.environ[name])}"
+        for name in _PYTHON_INDEX_VARIABLES
+        if name in os.environ
+    ]
+    if not lines:
+        return None
+    secret_path = tmpdir / "python_indexes.env"
+    secret_path.write_text("\n".join(lines) + "\n")
+    secret_path.chmod(0o600)
+    return secret_path
+
+
 def build_image(
     dockerfile: str | Path,
     output_path: Path | None = None,
@@ -123,6 +152,7 @@ def build_image(
     no_cache: bool | None = None,
     manifest_path: Path | None = None,
     extra_context_files: dict[str, bytes] | None = None,
+    forward_python_indexes: bool = False,
 ) -> Path:
     """Build a pristine VM rootfs qcow2 image from a Dockerfile.
 
@@ -170,7 +200,12 @@ def build_image(
         raise RuntimeError(f"Dockerfile not found: {dockerfile_path}")
 
     context_dir = dockerfile_path.parent
-    content_hash = _context_hash(context_dir, extra_files=extra_context_files, platform=platform)
+    content_hash = _context_hash(
+        context_dir,
+        dockerfile=dockerfile_path,
+        extra_files=extra_context_files,
+        platform=platform,
+    )
 
     explicit_output = output_path is not None
     if output_path is None:
@@ -213,6 +248,12 @@ def build_image(
             build_context = context_dir
             effective_dockerfile = dockerfile_path
 
+        secrets: dict[str, Path] | None = None
+        if forward_python_indexes:
+            secret_file = _write_python_index_secret(tmpdir_path)
+            if secret_file is not None:
+                secrets = {"python_indexes": secret_file}
+
         tag = f"quicksand-build:{content_hash}-{uuid.uuid4().hex[:8]}"
         _run_docker_build(
             effective_dockerfile,
@@ -223,6 +264,7 @@ def build_image(
             force=force,
             pull=force if pull is None else pull,
             no_cache=force if no_cache is None else no_cache,
+            secrets=secrets,
         )
 
         try:
@@ -263,6 +305,7 @@ def _run_docker_build(
     force: bool = False,
     pull: bool | None = None,
     no_cache: bool | None = None,
+    secrets: dict[str, Path] | None = None,
 ) -> None:
     """Build a Docker image, streaming output to the caller's logger."""
     cmd = ["docker", "build"]
@@ -273,9 +316,17 @@ def _run_docker_build(
     cmd.extend(["-f", str(dockerfile), "-t", tag])
     if platform:
         cmd.extend(["--platform", platform])
+    env: dict[str, str] | None = None
+    if secrets:
+        for secret_id, secret_path in sorted(secrets.items()):
+            cmd.extend(["--secret", f"id={secret_id},src={secret_path}"])
+        env = {**os.environ, "DOCKER_BUILDKIT": "1"}
     cmd.append(str(context))
 
-    process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    popen_kwargs: dict = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "text": True}
+    if env is not None:
+        popen_kwargs["env"] = env
+    process = subprocess.Popen(cmd, **popen_kwargs)
     assert process.stdout is not None
     for line in process.stdout:
         log.info("%s", line.rstrip())

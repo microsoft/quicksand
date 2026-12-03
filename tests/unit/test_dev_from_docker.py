@@ -485,7 +485,7 @@ class TestDockerBuildHardening:
         monkeypatch.setattr(
             build_mod,
             "_run_docker_build",
-            lambda df_p, ctx, tag, platform=None, log=None, force=False, pull=None, no_cache=None: (
+            lambda df_p, ctx, tag, platform=None, log=None, force=False, pull=None, no_cache=None, secrets=None: (
                 recorded.append((platform, log, pull))
             ),
         )

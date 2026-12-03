@@ -76,6 +76,14 @@ def main() -> int:
 
     deps = parse_modules_dep(mod_root / "modules.dep")
     by_name = {normalize_mod_name(Path(k).name.split(".")[0]): k for k in deps}
+    builtin_path = mod_root / "modules.builtin"
+    builtin_names: set[str] | None = None
+    if builtin_path.is_file():
+        builtin_names = {
+            normalize_mod_name(Path(line.strip()).name.split(".")[0])
+            for line in builtin_path.read_text().splitlines()
+            if line.strip()
+        }
 
     boot_ordered: list[str] = []
     all_shipped: list[str] = []
@@ -112,9 +120,15 @@ def main() -> int:
             all_shipped.append(rel)
 
     for name in ONDEMAND_MODULES:
-        rel = by_name.get(normalize_mod_name(name))
+        norm = normalize_mod_name(name)
+        rel = by_name.get(norm)
         if rel is None:
-            print(f"note: on-demand module {name} not found, assuming built in")
+            if builtin_names is not None and norm not in builtin_names:
+                raise RuntimeError(
+                    f"Required on-demand module {name!r} is neither a loadable module "
+                    f"nor listed in {builtin_path}"
+                )
+            print(f"note: on-demand module {name} built in")
             continue
         visit_ondemand(rel)
 

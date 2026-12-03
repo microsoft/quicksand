@@ -74,7 +74,7 @@ releases. First boot is slower due to cold cache.
 `quicksand install` accepts multiple names, for example
 `quicksand install qemu ubuntu alpine`.
 
-Alpine is smaller and boots faster. Ubuntu has a larger package ecosystem. Desktop images are overlays on their base image and add a graphical environment for screenshot/keyboard/mouse interaction. The agent sandbox images are pre-configured agent environments with Python 3.12, browser automation tools, and common AI agent dependencies.
+Alpine is smaller and boots faster. Ubuntu has a larger package ecosystem. Desktop images add a graphical Xfce4 environment for screenshot/keyboard/mouse interaction. The agent sandbox images are pre-configured agent environments with Python 3.12, browser automation tools, and common AI agent dependencies. All shipped images are standalone pristine rootfs packages that share `quicksand-kernel` at boot.
 
 ## Verify the installation
 

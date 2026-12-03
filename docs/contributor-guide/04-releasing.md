@@ -29,12 +29,10 @@ Each package gets its own GitHub release (`quicksand-core/v0.13.0`, `quicksand-q
 ## Runners and package indexes
 
 Runner assignments live in `[tool.uvr.runners]` in `pyproject.toml`. All QEMU
-wheels, pure-Python packages, x64 images, and ARM64 base images build on
-GitHub-hosted runners (`ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`,
-`windows-2025`, and `windows-11-arm`). Only ARM64 overlay builds
-(`quicksand-agent`, `quicksand-cua`, `quicksand-ubuntu-desktop`, and
-`quicksand-alpine-desktop`) require the self-hosted macOS ARM64 runner because
-hosted ARM64 runners do not expose hardware virtualization.
+wheels, pure-Python packages, `quicksand-kernel`, and all x64 and ARM64 image
+packages build on GitHub-hosted runners (`ubuntu-24.04`, `ubuntu-24.04-arm`,
+`macos-15`, `windows-2025`, and `windows-11-arm`) because all images build
+purely via Docker without requiring hardware virtualization.
 
 Build jobs use uv 0.12.13 and install `quick-sandbox`, its extras, and the explicit
 `dev` group containing the release CLI. Azure runner-management dependencies are
@@ -47,11 +45,11 @@ cache can silently install an earlier wheel when an unreleased version is rebuil
 Disabling the setup action's cache does not disable a self-hosted runner's local
 uv cache. Docker's build cache remains available across attempts.
 
-Agent and CUA overlay Python installs inherit the host's `PIP_INDEX_URL`,
+Agent and CUA Docker builds inherit the host's `PIP_INDEX_URL`,
 `PIP_EXTRA_INDEX_URL`, `UV_DEFAULT_INDEX`, `UV_INDEX_URL`, and
-`UV_EXTRA_INDEX_URL` through `run_python_install()` in the image tools. The guest
-requires Python 3 and a stdin-capable agent. Settings are passed over stdin,
-apply only to the installer process, and are not saved in the image. This lets
+`UV_EXTRA_INDEX_URL` via a BuildKit secret (`id=python_indexes`) enabled by
+`forward_python_indexes=True` in `build_image()`. The secret is mounted only
+during the `RUN` step and is not persisted in the image filesystem. This lets
 release builds use the configured package mirror without changing users'
 runtime package-index defaults.
 

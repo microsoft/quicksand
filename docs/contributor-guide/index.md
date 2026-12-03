@@ -5,8 +5,8 @@ See also: [User Guide](../user-guide/) (Python API) and [Under the Hood](../unde
 ## Requirements
 
 - **Python 3.11+** and **uv** for the workspace and all packages
-- **Docker** is required for building base images (Dockerfiles are compiled into qcow2 VM images)
-- **QEMU** is required for integration tests and building overlay images (overlays boot a real VM). Install the bundled version with `quicksand install qemu`, or use a system QEMU on `PATH`.
+- **Docker** is required for building images (Dockerfiles are exported into pristine qcow2 VM images)
+- **QEMU** is required for integration tests. Install the bundled version with `quicksand install qemu`, or use a system QEMU on `PATH`.
 
 Lint, type checking, and unit tests (`poe ci`) work without Docker or QEMU.
 

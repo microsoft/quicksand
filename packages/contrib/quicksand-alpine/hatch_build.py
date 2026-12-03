@@ -44,11 +44,21 @@ class AlpineImageBuildHook(BuildHookInterface):
         dockerfile_path = pkg_dir / "docker" / "Dockerfile"
 
         self.app.display_info(f"Ensuring image is up to date: {image_path.name}")
-        self._build_image(dockerfile_path, image_path, manifest_path)
+        self._build_image(dockerfile_path, image_path, manifest_path, platform=f"linux/{arch}")
 
+        force_include = build_data.setdefault("force_include", {})
+        force_include[str(image_path)] = f"quicksand_alpine/images/{image_path.name}"
+        force_include[str(manifest_path)] = "quicksand_alpine/images/manifest.json"
         self.app.display_info(f"Including image: {image_path}")
 
-    def _build_image(self, dockerfile: Path, output: Path, manifest_path: Path) -> None:
+    def _build_image(
+        self,
+        dockerfile: Path,
+        output: Path,
+        manifest_path: Path,
+        *,
+        platform: str | None = None,
+    ) -> None:
         """Build the pristine rootfs VM image using quicksand-image-tools."""
         try:
             from quicksand_image_tools import build_image
@@ -57,7 +67,13 @@ class AlpineImageBuildHook(BuildHookInterface):
             build_log = logging.getLogger("quicksand-alpine")
 
             output.parent.mkdir(parents=True, exist_ok=True)
-            build_image(dockerfile, output_path=output, manifest_path=manifest_path, log=build_log)
+            build_image(
+                dockerfile,
+                output_path=output,
+                manifest_path=manifest_path,
+                platform=platform,
+                log=build_log,
+            )
 
         except ImportError as e:
             raise RuntimeError(

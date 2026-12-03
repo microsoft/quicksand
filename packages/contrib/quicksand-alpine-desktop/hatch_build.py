@@ -34,7 +34,11 @@ class AlpineDesktopImageBuildHook(BuildHookInterface):
             dockerfile_path,
             output_path=image_path,
             manifest_path=manifest_path,
+            platform=f"linux/{arch}",
             extra_context_files=chromium_ca_distrust_files(),
             log=logging.getLogger("alpine-desktop"),
         )
+        force_include = build_data.setdefault("force_include", {})
+        force_include[str(image_path)] = f"quicksand_alpine_desktop/images/{image_path.name}"
+        force_include[str(manifest_path)] = "quicksand_alpine_desktop/images/manifest.json"
         self.app.display_info(f"Including image: {image_path}")

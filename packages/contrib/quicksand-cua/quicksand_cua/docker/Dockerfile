@@ -1,18 +1,22 @@
+# syntax=docker/dockerfile:1
 # Quicksand CUA (Computer Use Agent) Pristine Image
 #
 # Ubuntu 24.04 rootfs with Python 3.12, uv, Playwright, Chromium, Xvfb,
 # x11vnc, and noVNC. Booted with quicksand-kernel; /etc/quicksand/boot starts
 # Xvfb, x11vnc, Chromium, and noVNC at VM boot.
+# Note: keep base Ubuntu/Python security pins in sync with quicksand-ubuntu and quicksand-agent.
 
 FROM ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=secret,id=python_indexes \
+    if [ -f /run/secrets/python_indexes ]; then . /run/secrets/python_indexes; fi \
+    && apt-get update && apt-get install -y --no-install-recommends \
         iproute2 iputils-ping \
         sudo curl ca-certificates \
         cifs-utils e2fsprogs \
-        build-essential xz-utils \
+        python3 build-essential xz-utils \
         xvfb x11vnc xauth fonts-liberation fonts-noto-color-emoji \
         novnc websockify socat rsync findutils file \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge 20260816ubuntu0.24.04.1 \
@@ -27,6 +31,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         'pip>=26.2.2' 'certifi>=2026.10.19' \
     && find /opt/python/bin -maxdepth 1 \( -type f -o -type l \) -executable \
         -exec ln -sf {} /usr/local/bin/ \; \
+    && mkdir -p /usr/lib/python3/dist-packages \
     && echo /opt/python/lib/python3.12/site-packages \
         > /usr/lib/python3/dist-packages/quicksand-venv.pth \
     && printf 'export VIRTUAL_ENV=/opt/python\nexport PATH=/opt/python/bin:$PATH\n' \

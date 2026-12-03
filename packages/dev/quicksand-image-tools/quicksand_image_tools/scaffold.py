@@ -6,7 +6,11 @@ from a standard Dockerfile and boots it with ``quicksand-kernel``.
 
 from __future__ import annotations
 
+import keyword
+import re
 from pathlib import Path
+
+_VALID_PACKAGE_NAME = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
 
 
 def _to_under(name: str) -> str:
@@ -40,12 +44,19 @@ def scaffold(
     name = name.lower().strip()
     if not name or "/" in name or "\\" in name:
         raise ValueError("name must be a plain package name, not a path")
+    if not _VALID_PACKAGE_NAME.match(name):
+        raise ValueError(
+            f"Invalid package name {name!r}: must start with a letter and contain only "
+            "lowercase letters, digits, and single hyphens"
+        )
+    pkg_under = _to_under(name)
+    if not pkg_under.isidentifier() or keyword.iskeyword(pkg_under):
+        raise ValueError(f"Invalid Python package identifier derived from {name!r}: {pkg_under!r}")
 
     dest = output_dir if output_dir is not None else Path(name)
     if dest.exists() and any(dest.iterdir()):
         raise FileExistsError(f"{dest} already exists and is non-empty")
 
-    pkg_under = _to_under(name)
     title = _to_title(name)
     image_name = name.removeprefix("quicksand-") or name
     class_name = f"{title}Sandbox"
@@ -65,27 +76,26 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 dependencies = [
-    "quicksand-core>=0.14.1,<0.15.0",
+    "quicksand-core>=0.14.4,<0.15.0",
     "quicksand-kernel>=0.1.0,<0.2.0",
 ]
 
 [build-system]
 requires = [
     "hatchling",
-    "quicksand-image-tools>=0.6.2,<0.7.0",
-    "quicksand-core>=0.14.1,<0.15.0",
+    "quicksand-image-tools>=0.6.3,<0.7.0",
+    "quicksand-core>=0.14.4,<0.15.0",
     "quicksand-qemu>=0.5.10,<0.6.0",
 ]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["{pkg_under}"]
-artifacts = [
-    "{pkg_under}/images/*.qcow2",
-    "{pkg_under}/images/manifest.json",
-]
 exclude = [
     "{pkg_under}/docker",
+    "{pkg_under}/images/*.qcow2",
+    "{pkg_under}/images/*.buildhash",
+    "{pkg_under}/images/manifest.json",
 ]
 
 [tool.hatch.build.targets.wheel.hooks.custom]
@@ -150,8 +160,12 @@ class ImageBuildHook(BuildHookInterface):
             dockerfile_path,
             output_path=image_path,
             manifest_path=manifest_path,
+            platform=f"linux/{{arch}}",
             log=logging.getLogger("{name}"),
         )
+        force_include = build_data.setdefault("force_include", {{}})
+        force_include[str(image_path)] = f"{pkg_under}/images/{{image_path.name}}"
+        force_include[str(manifest_path)] = "{pkg_under}/images/manifest.json"
         self.app.display_info(f"Including image: {{image_path}}")
 '''
     )

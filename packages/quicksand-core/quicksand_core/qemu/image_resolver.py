@@ -66,10 +66,15 @@ def _quicksand_kernel_artifacts(manifest: LocalImageManifest, arch: str) -> tupl
     return _get_quicksand_kernel(manifest.name, arch, expected_version=manifest.kernel_version)
 
 
-def _find_packaged_qcow2(images_dir: Path, name: str, arch: str) -> Path | None:
+def _find_packaged_qcow2(
+    images_dir: Path, name: str, arch: str, *, filename: str | None = None
+) -> Path | None:
     """Locate the qcow2 rootfs image for *arch* inside a package's ``images/`` dir."""
     if not images_dir.is_dir():
         return None
+    if filename is not None:
+        explicit = images_dir / filename
+        return explicit if explicit.is_file() else None
     exact = images_dir / f"{name}-{arch}.qcow2"
     if exact.is_file():
         return exact
@@ -105,6 +110,7 @@ def resolve_packaged_image(
     images_dir: Path,
     *,
     arch: str | None = None,
+    filename: str | None = None,
 ) -> ResolvedImage:
     """Resolve a packaged pristine rootfs image booted with ``quicksand-kernel``.
 
@@ -113,6 +119,8 @@ def resolve_packaged_image(
         package_name: Distribution package name for auto-install fallback.
         images_dir: Path to the package's ``images/`` directory.
         arch: Target image architecture (``"amd64"`` or ``"arm64"``). Defaults to host.
+        filename: Optional exact qcow2 filename (or template containing ``{arch}``)
+            inside *images_dir* (e.g. ``"ubuntu-24.04-{arch}.qcow2"``).
     """
     from .platform import get_platform_config
 
@@ -122,12 +130,15 @@ def resolve_packaged_image(
     else:
         resolved_arch = Architecture.from_str(arch).image_arch
 
-    image_path = _find_packaged_qcow2(images_dir, name, resolved_arch)
+    resolved_filename = filename.format(arch=resolved_arch) if filename is not None else None
+    image_path = _find_packaged_qcow2(images_dir, name, resolved_arch, filename=resolved_filename)
     if image_path is None:
         from .._auto_install import auto_install_images
 
         if auto_install_images(package_name, images_dir):
-            image_path = _find_packaged_qcow2(images_dir, name, resolved_arch)
+            image_path = _find_packaged_qcow2(
+                images_dir, name, resolved_arch, filename=resolved_filename
+            )
 
     if image_path is None:
         available = list(images_dir.glob("*.qcow2")) if images_dir.exists() else []
@@ -583,6 +594,18 @@ class ImageResolver:
 
         if mismatch is not None:
             raise RuntimeError(mismatch)
+
+        if (
+            manifest.base_sha256 is None
+            and manifest.base_source != "local"
+            and parent_resolved.pristine
+        ):
+            raise RuntimeError(
+                f"Save was created with an older pre-digest '{parent_name}' image package "
+                f"and cannot be safely attached to the new pristine '{parent_name}' disk "
+                f"({parent_resolved.chain[0]}).\n"
+                "Restore this save using the original package versions that created it."
+            )
 
         # Merge: parent's full chain + this save's overlays
         full_chain = list(parent_resolved.chain) + overlays

@@ -795,18 +795,26 @@ mod imp {
             return;
         }
         let mut cmd = Command::new(hook);
-        cmd.env(
+        cmd.stdin(std::process::Stdio::null()).env(
             "PATH",
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         );
-        if let Ok(log_file) = fs::OpenOptions::new()
+        let _ = fs::create_dir_all("/var/log");
+        match fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open("/var/log/quicksand-boot.log")
+            .and_then(|log_file| Ok((log_file.try_clone()?, log_file)))
         {
-            if let Ok(stderr_file) = log_file.try_clone() {
+            Ok((stderr_file, log_file)) => {
                 cmd.stdout(std::process::Stdio::from(log_file))
                     .stderr(std::process::Stdio::from(stderr_file));
+            }
+            Err(e) => {
+                log(&format!(
+                    "warning: open /var/log/quicksand-boot.log: {} (logging boot hook to console)",
+                    e
+                ));
             }
         }
         match cmd.spawn() {
@@ -985,6 +993,7 @@ mod imp {
             }
         }
         setup_post_switch_root();
+        install_signal_handlers();
         spawn_boot_hook();
         log(&format!("switched root in {:?}", t0.elapsed()));
         run_agent_forever();
