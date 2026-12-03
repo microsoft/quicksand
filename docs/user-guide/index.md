@@ -1,6 +1,6 @@
 # Quicksand: User Guide
 
-Install directly from PyPI and boot any OCI or Docker container image in a real hardware-isolated Linux VM from Python — **no Docker daemon and no root required**. Each sandbox runs its own Linux kernel (`quicksand-kernel`), isolated filesystem, and optionally a full graphical desktop. You can run container workloads, install software, browse the web, run tests, edit files, take screenshots, and drive the mouse and keyboard, all through an async Python API.
+Quicksand lets you boot any OCI or Docker container image in a real hardware-isolated Linux VM on macOS, Windows, or Linux — installed directly from PyPI, with **no Docker daemon and no root required**. Each sandbox runs its own Linux kernel (`quicksand-kernel`), isolated filesystem, and optionally a full graphical desktop. You can run container workloads, install software, browse the web, run tests, edit files, take screenshots, and drive the mouse and keyboard, all through an async Python API.
 
 The key capabilities:
 

@@ -1,6 +1,6 @@
 # Quicksand
 
-Quicksand is a VM harness for AI agents that works on macOS, Linux, and Windows. Install directly from PyPI and boot any OCI or Docker container image in a real hardware-isolated Linux VM — no Docker daemon and no root required — or use lightweight pre-built Alpine and Ubuntu images.
+Quicksand lets you boot any OCI or Docker container image in a real hardware-isolated Linux VM on macOS, Windows, or Linux — installed directly from PyPI, with no Docker daemon and no root required — or use lightweight pre-built Alpine and Ubuntu images.
 
 ## Quick Start
 
