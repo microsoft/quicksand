@@ -143,36 +143,39 @@ def _find_packaged_qcow2(
 _VERIFIED_PACKAGED_DIGESTS: set[tuple[Path, int, int, int, int, int, str]] = set()
 
 
-def _verify_packaged_image_sha256(image_path: Path, expected_sha: str) -> str:
-    """Return the verified SHA-256 hex digest of *image_path*, using a re-stat cache."""
+def _verify_packaged_image_sha256(
+    image_path: Path, expected_sha: str
+) -> tuple[str | None, tuple[int, int, int, int] | None]:
+    """Return ``(actual_sha, stat_identity)`` for *image_path*, using a re-stat cache.
+
+    Returns ``(None, None)`` if the file's stat metadata changed mid-hash so
+    callers can retry the full manifest+disk verification as one unit.
+    Note: on POSIX ``st_ctime_ns`` is inode-change time; on Windows it is
+    creation time, so the process cache is best-effort against deliberate
+    same-size, mtime-preserving in-place rewrites on Windows.
+    """
     resolved_path = image_path.resolve()
     st_before = image_path.stat()
-    cache_key = (
-        resolved_path,
-        st_before.st_dev,
-        st_before.st_ino,
-        st_before.st_size,
-        st_before.st_mtime_ns,
-        st_before.st_ctime_ns,
-        expected_sha,
-    )
+    stat_id = (st_before.st_dev, st_before.st_ino, st_before.st_size, st_before.st_mtime_ns)
+    cache_key = (resolved_path, *stat_id, st_before.st_ctime_ns, expected_sha)
     if cache_key in _VERIFIED_PACKAGED_DIGESTS:
-        return expected_sha
+        return expected_sha, stat_id
     with image_path.open("rb") as f:
         actual_sha = hashlib.file_digest(f, "sha256").hexdigest()
+    st_after = image_path.stat()
+    if (
+        st_after.st_dev != st_before.st_dev
+        or st_after.st_ino != st_before.st_ino
+        or st_after.st_size != st_before.st_size
+        or st_after.st_mtime_ns != st_before.st_mtime_ns
+        or st_after.st_ctime_ns != st_before.st_ctime_ns
+    ):
+        return None, None
     if actual_sha == expected_sha:
-        st_after = image_path.stat()
-        if (
-            st_after.st_dev == st_before.st_dev
-            and st_after.st_ino == st_before.st_ino
-            and st_after.st_size == st_before.st_size
-            and st_after.st_mtime_ns == st_before.st_mtime_ns
-            and st_after.st_ctime_ns == st_before.st_ctime_ns
-        ):
-            if len(_VERIFIED_PACKAGED_DIGESTS) >= 256:
-                _VERIFIED_PACKAGED_DIGESTS.clear()
-            _VERIFIED_PACKAGED_DIGESTS.add(cache_key)
-    return actual_sha
+        if len(_VERIFIED_PACKAGED_DIGESTS) >= 256:
+            _VERIFIED_PACKAGED_DIGESTS.clear()
+        _VERIFIED_PACKAGED_DIGESTS.add(cache_key)
+    return actual_sha, stat_id
 
 
 def _load_packaged_image_config(
@@ -180,6 +183,9 @@ def _load_packaged_image_config(
     *,
     arch: str | None = None,
     image_path: Path | None = None,
+    require_manifest: bool = False,
+    package_name: str | None = None,
+    verified_stats_out: dict[Path, tuple[int, int, int, int]] | None = None,
 ) -> ImageConfig:
     """Load optional OCI image config from ``manifest.json`` (or ``manifest-<arch>.json``)."""
     import json
@@ -193,6 +199,14 @@ def _load_packaged_image_config(
     for attempt in range(2):
         manifest_path = next((p for p in candidates if p.is_file()), None)
         if manifest_path is None:
+            if require_manifest:
+                pkg_hint = f" '{package_name}'" if package_name else ""
+                install_hint = f" (e.g. `quicksand install {package_name}`)" if package_name else ""
+                raise RuntimeError(
+                    f"Packaged image {image_path or images_dir} is missing its manifest.json "
+                    "(it may be a legacy pre-pristine build artifact). "
+                    f"Rebuild or reinstall{pkg_hint}{install_hint}."
+                )
             return ImageConfig()
         try:
             data = json.loads(manifest_path.read_text())
@@ -222,18 +236,25 @@ def _load_packaged_image_config(
             and data["image_sha256"].strip()
         ):
             expected_sha = data["image_sha256"].strip().lower()
-            actual_sha = _verify_packaged_image_sha256(image_path, expected_sha)
-            if actual_sha != expected_sha:
+            actual_sha, verified_stat = _verify_packaged_image_sha256(image_path, expected_sha)
+            if actual_sha is None or actual_sha != expected_sha:
                 if attempt == 0:
                     # Tolerate a concurrent build_image() between disk and manifest rename;
                     # retry the entire manifest read, arch check, digest check, and config parse.
                     time.sleep(0.05)
                     continue
+                if actual_sha is None:
+                    raise RuntimeError(
+                        f"Packaged image {image_path} changed concurrently during SHA-256 "
+                        f"verification against {manifest_path}."
+                    )
                 raise RuntimeError(
                     f"Packaged image {image_path} does not match manifest {manifest_path} "
                     f"(expected sha256 {expected_sha[:12]}..., got {actual_sha[:12]}...). "
                     "Rebuild or reinstall the image package."
                 )
+            if verified_stats_out is not None and verified_stat is not None:
+                verified_stats_out[image_path] = verified_stat
 
         try:
             if isinstance(data, dict) and "config" in data and isinstance(data["config"], dict):
@@ -253,6 +274,7 @@ def resolve_packaged_image(
     *,
     arch: str | None = None,
     filename: str | None = None,
+    require_manifest: bool = False,
 ) -> ResolvedImage:
     """Resolve a packaged pristine rootfs image booted with ``quicksand-kernel``.
 
@@ -332,8 +354,14 @@ def resolve_packaged_image(
 
     _validate_standalone_qcow2(image_path)
     kernel, initrd = _get_quicksand_kernel(name, resolved_arch)
+    verified_stats: dict[Path, tuple[int, int, int, int]] = {}
     image_config = _load_packaged_image_config(
-        images_dir, arch=resolved_arch, image_path=image_path
+        images_dir,
+        arch=resolved_arch,
+        image_path=image_path,
+        require_manifest=require_manifest,
+        package_name=package_name,
+        verified_stats_out=verified_stats,
     )
     return ResolvedImage(
         name=name,
@@ -343,6 +371,7 @@ def resolve_packaged_image(
         pristine=True,
         config=image_config,
         source="package",
+        verified_base_stats=verified_stats or None,
     )
 
 

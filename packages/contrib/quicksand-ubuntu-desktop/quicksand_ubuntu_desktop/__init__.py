@@ -47,7 +47,9 @@ class _UbuntuDesktopImageProvider:
     images_dir = _IMAGES_DIR
 
     def resolve(self, arch: str | None = None) -> ResolvedImage:
-        return resolve_packaged_image(self.name, "quicksand-ubuntu-desktop", _IMAGES_DIR, arch=arch)
+        return resolve_packaged_image(
+            self.name, "quicksand-ubuntu-desktop", _IMAGES_DIR, arch=arch, require_manifest=True
+        )
 
 
 # Module-level instance — registered as quicksand.images entry point

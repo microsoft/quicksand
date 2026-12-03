@@ -27,7 +27,9 @@ class _CuaSandboxImageProvider:
     images_dir = IMAGES_DIR
 
     def resolve(self, arch: str | None = None) -> ResolvedImage:
-        return resolve_packaged_image(self.name, "quicksand-cua", IMAGES_DIR, arch=arch)
+        return resolve_packaged_image(
+            self.name, "quicksand-cua", IMAGES_DIR, arch=arch, require_manifest=True
+        )
 
 
 # Module-level instance — registered as quicksand.images entry point

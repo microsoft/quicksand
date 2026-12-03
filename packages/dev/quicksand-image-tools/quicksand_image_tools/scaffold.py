@@ -133,16 +133,14 @@ def scaffold(
             raw = version(dist_name)
         except Exception:
             return fallback
-        parts = raw.split(".")
-        if len(parts) < 2:
+        match = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?", raw)
+        if not match:
             return fallback
-        try:
-            major = int(parts[0])
-            minor = int(parts[1])
-        except ValueError:
-            return fallback
+        major, minor = int(match.group(1)), int(match.group(2))
+        patch = int(match.group(3)) if match.group(3) is not None else 0
+        floor = f"{major}.{minor}.{patch}"
         upper = f"{major}.{minor + 1}.0" if major == 0 else f"{major + 1}.0.0"
-        return f"{dist_name}>={raw},<{upper}"
+        return f"{dist_name}>={floor},<{upper}"
 
     core_dep = _compatible_range("quicksand-core", "quicksand-core>=0.14.4,<0.15.0")
     kernel_dep = _compatible_range("quicksand-kernel", "quicksand-kernel>=0.1.0,<0.2.0")
@@ -219,6 +217,7 @@ async with {class_name}() as sb:
 from __future__ import annotations
 
 import logging
+import shutil
 from pathlib import Path
 
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
@@ -230,8 +229,11 @@ class ImageBuildHook(BuildHookInterface):
     PLUGIN_NAME = "{name}-image"
 
     def initialize(self, version: str, build_data: dict) -> None:
-        from quicksand_image_tools import build_image
-        from quicksand_image_tools.build_utils import get_image_arch, set_platform_wheel_tag
+        from quicksand_image_tools.build_utils import (
+            get_image_arch,
+            set_platform_wheel_tag,
+            stage_wheel_image,
+        )
 
         if not set_platform_wheel_tag(build_data, target_name=self.target_name, version=version):
             return
@@ -245,17 +247,22 @@ class ImageBuildHook(BuildHookInterface):
 
         logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
         self.app.display_info(f"Ensuring image is up to date: {{image_path.name}}")
-        build_image(
-            dockerfile_path,
-            output_path=image_path,
+        self._snapshot_dir = stage_wheel_image(
+            build_data,
+            pkg_under="{pkg_under}",
+            dockerfile=dockerfile_path,
+            image_path=image_path,
             manifest_path=manifest_path,
             platform=f"linux/{{arch}}",
             log=logging.getLogger("{name}"),
         )
-        force_include = build_data.setdefault("force_include", {{}})
-        force_include[str(image_path)] = f"{pkg_under}/images/{{image_path.name}}"
-        force_include[str(manifest_path)] = "{pkg_under}/images/manifest.json"
         self.app.display_info(f"Including image: {{image_path}}")
+
+    def finalize(self, version: str, build_data: dict, artifact_path: str) -> None:
+        snap = getattr(self, "_snapshot_dir", None)
+        if snap is not None:
+            shutil.rmtree(snap, ignore_errors=True)
+            self._snapshot_dir = None
 ''',
         encoding="utf-8",
     )

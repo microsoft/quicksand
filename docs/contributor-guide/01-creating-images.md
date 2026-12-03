@@ -26,7 +26,7 @@ This creates `quicksand-mylinux/` with a starter `Dockerfile`, `hatch_build.py`,
 
 ## Customize the Dockerfile
 
-Edit `quicksand_mylinux/docker/Dockerfile`. No kernel, init system, or guest agent is needed — `quicksand-kernel` supplies them at boot:
+Edit `quicksand-mylinux/quicksand_mylinux/docker/Dockerfile`. No kernel, init system, or guest agent is needed — `quicksand-kernel` supplies them at boot:
 
 ```dockerfile
 FROM ubuntu:24.04

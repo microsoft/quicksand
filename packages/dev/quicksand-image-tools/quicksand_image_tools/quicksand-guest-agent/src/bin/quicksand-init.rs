@@ -890,18 +890,32 @@ mod imp {
     // -----------------------------------------------------------------------
 
     fn root_home() -> String {
-        if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
-            for line in passwd.lines() {
-                let mut fields = line.split(':');
-                let _name = fields.next();
-                let _pw = fields.next();
-                let uid = fields.next();
-                let _gid = fields.next();
-                let _gecos = fields.next();
-                let home = fields.next();
-                if uid == Some("0") {
-                    if let Some(h) = home.filter(|s| !s.is_empty()) {
-                        return h.to_string();
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        const MAX_PASSWD_BYTES: u64 = 64 * 1024;
+        if let Ok(file) = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/etc/passwd")
+        {
+            if file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                let mut buf = Vec::new();
+                if file.take(MAX_PASSWD_BYTES).read_to_end(&mut buf).is_ok() {
+                    let passwd = String::from_utf8_lossy(&buf);
+                    for line in passwd.lines() {
+                        let mut fields = line.split(':');
+                        let _name = fields.next();
+                        let _pw = fields.next();
+                        let uid = fields.next();
+                        let _gid = fields.next();
+                        let _gecos = fields.next();
+                        let home = fields.next();
+                        if uid == Some("0") {
+                            if let Some(h) = home.filter(|s| !s.is_empty()) {
+                                return h.to_string();
+                            }
+                        }
                     }
                 }
             }

@@ -272,32 +272,35 @@ def test_base_image_hook_checks_existing_image_inputs(tmp_path, distro, hook_nam
     )
 
     build_data: dict[str, object] = {}
+    snap_dir = tmp_path / "snap"
+    snap_dir.mkdir()
     with (
         patch("quicksand_image_tools.build_utils.set_platform_wheel_tag", return_value=True),
         patch("quicksand_image_tools.build_utils.get_image_arch", return_value="arm64"),
-        patch.object(hook, "_build_image") as build,
+        patch(
+            "quicksand_image_tools.build_utils.stage_wheel_image", return_value=snap_dir
+        ) as stage,
     ):
         hook.initialize("standard", build_data)
 
-    build.assert_called_once_with(
-        package_dir / "docker" / "Dockerfile",
-        image_path,
-        manifest_path,
-        platform="linux/arm64",
-    )
-    assert build_data["force_include"] == {
-        str(image_path): f"quicksand_{distro}/images/{image_path.name}",
-        str(manifest_path): f"quicksand_{distro}/images/manifest.json",
-    }
+    stage.assert_called_once()
+    kwargs = stage.call_args.kwargs
+    assert kwargs["dockerfile"] == package_dir / "docker" / "Dockerfile"
+    assert kwargs["image_path"] == image_path
+    assert kwargs["manifest_path"] == manifest_path
+    assert kwargs["platform"] == "linux/arm64"
+    assert kwargs["pkg_under"] == f"quicksand_{distro}"
+    hook.finalize("standard", build_data, "dummy.whl")
+    assert not snap_dir.exists()
 
     pure_build_data: dict[str, object] = {}
     with (
         patch("quicksand_image_tools.build_utils.set_platform_wheel_tag", return_value=False),
-        patch.object(hook, "_build_image") as pure_build,
+        patch("quicksand_image_tools.build_utils.stage_wheel_image") as pure_stage,
     ):
         hook.initialize("standard", pure_build_data)
 
-    pure_build.assert_not_called()
+    pure_stage.assert_not_called()
     assert "force_include" not in pure_build_data
 
 
@@ -2898,3 +2901,195 @@ async def test_sandbox_start_skips_shipped_desktop_wait_for_restored_save(tmp_pa
     monkeypatch.setattr(sb, "execute", _unexpected_exec)
     await sb.start()
     assert not exec_called
+
+
+def test_resolve_packaged_image_retries_when_disk_replaced_mid_hash(tmp_path, monkeypatch):
+    """Disk replacement mid-hash triggers a full retry and records verified stats."""
+    import hashlib
+    import json
+    import struct
+
+    from quicksand_core.qemu import image_resolver as ir
+
+    ir._VERIFIED_PACKAGED_DIGESTS.clear()
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    disk = images_dir / "demo-amd64.qcow2"
+    hdr1 = bytearray(104)
+    hdr1[0:4] = b"QFI\xfb"
+    struct.pack_into(">I", hdr1, 4, 3)
+    hdr2 = bytes(hdr1) + b"gen2"
+    disk.write_bytes(bytes(hdr1))
+    sha1 = hashlib.sha256(bytes(hdr1)).hexdigest()
+    sha2 = hashlib.sha256(hdr2).hexdigest()
+    manifest = images_dir / "manifest.json"
+    manifest.write_text(
+        json.dumps({"arch": "amd64", "image_sha256": sha1, "config": {"env": {"GEN": "1"}}})
+    )
+    monkeypatch.setattr(
+        ir, "_get_quicksand_kernel", lambda name, arch: (tmp_path / "vmlinuz", tmp_path / "initrd")
+    )
+
+    orig_digest = hashlib.file_digest
+    swapped = False
+
+    def _swap_after_first_read(fh, alg):
+        nonlocal swapped
+        res = orig_digest(fh, alg)
+        if not swapped:
+            swapped = True
+            disk.write_bytes(hdr2)
+            manifest.write_text(
+                json.dumps({"arch": "amd64", "image_sha256": sha2, "config": {"env": {"GEN": "2"}}})
+            )
+        return res
+
+    monkeypatch.setattr(ir.hashlib, "file_digest", _swap_after_first_read)
+    resolved = ir.resolve_packaged_image("demo", "quicksand-demo", images_dir, arch="amd64")
+    assert swapped
+    assert resolved.config is not None
+    assert resolved.config.env == {"GEN": "2"}
+    assert resolved.verified_base_stats is not None
+    assert disk in resolved.verified_base_stats
+
+
+def test_resolve_packaged_image_require_manifest_rejects_legacy_disk(tmp_path, monkeypatch):
+    """require_manifest=True rejects a disk without manifest.json (legacy pre-pristine artifact)."""
+    import struct
+
+    from quicksand_core.qemu import image_resolver as ir
+
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    disk = images_dir / "ubuntu-24.04-amd64.qcow2"
+    hdr = bytearray(104)
+    hdr[0:4] = b"QFI\xfb"
+    struct.pack_into(">I", hdr, 4, 3)
+    disk.write_bytes(bytes(hdr))
+    monkeypatch.setattr(
+        ir, "_get_quicksand_kernel", lambda name, arch: (tmp_path / "vmlinuz", tmp_path / "initrd")
+    )
+
+    with pytest.raises(RuntimeError, match=r"missing its manifest\.json"):
+        ir.resolve_packaged_image(
+            "ubuntu",
+            "quicksand-ubuntu",
+            images_dir,
+            arch="amd64",
+            filename="ubuntu-24.04-{arch}.qcow2",
+            require_manifest=True,
+        )
+
+    # Custom providers (require_manifest=False default) still succeed without a manifest.
+    resolved = ir.resolve_packaged_image(
+        "ubuntu",
+        "quicksand-ubuntu",
+        images_dir,
+        arch="amd64",
+        filename="ubuntu-24.04-{arch}.qcow2",
+    )
+    assert resolved.chain == [disk]
+
+
+def test_stage_wheel_image_isolates_snapshot_from_subsequent_overwrites(tmp_path, monkeypatch):
+    """stage_wheel_image captures an isolated pair so later overwrites cannot mix disk/manifest."""
+    import json
+    import logging
+    import shutil
+
+    from quicksand_image_tools import build as build_mod
+    from quicksand_image_tools.build_utils import stage_wheel_image
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\n")
+    images_dir = tmp_path / "pkg" / "images"
+    image_path = images_dir / "demo-amd64.qcow2"
+    manifest_path = images_dir / "manifest-amd64.json"
+
+    monkeypatch.setattr(build_mod, "_run_docker_build", lambda *a, **kw: None)
+    monkeypatch.setattr(build_mod, "_inspect_oci_config", lambda *a, **kw: {"env": {"V": "1"}})
+    monkeypatch.setattr(
+        build_mod,
+        "_create_and_export_container",
+        lambda tag, tmpdir, platform=None: (tmpdir / "rootfs.tar").write_bytes(b"tar"),
+    )
+    monkeypatch.setattr(
+        build_mod,
+        "rootfs_tar_to_qcow2",
+        lambda tar, target, log=None, min_fs_size_mb=None: target.write_bytes(b"gen1-qcow2"),
+    )
+    monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
+
+    build_data: dict = {}
+    snap_dir = stage_wheel_image(
+        build_data,
+        pkg_under="quicksand_demo",
+        dockerfile=df,
+        image_path=image_path,
+        manifest_path=manifest_path,
+        platform="linux/amd64",
+        log=logging.getLogger("test"),
+    )
+    try:
+        force_include = build_data["force_include"]
+        snap_paths = {v: Path(k) for k, v in force_include.items()}
+        snap_disk = snap_paths["quicksand_demo/images/demo-amd64.qcow2"]
+        snap_manifest = snap_paths["quicksand_demo/images/manifest.json"]
+        assert snap_disk.parent == snap_dir
+        assert snap_manifest.parent == snap_dir
+
+        # Simulate a concurrent overlapping rebuild replacing the live outputs via atomic replace.
+        tmp_new_disk = image_path.with_suffix(".new")
+        tmp_new_disk.write_bytes(b"gen2-qcow2")
+        tmp_new_disk.replace(image_path)
+        tmp_new_manifest = manifest_path.with_suffix(".new")
+        tmp_new_manifest.write_text(json.dumps({"image_sha256": "f" * 64, "config": {}}))
+        tmp_new_manifest.replace(manifest_path)
+
+        # Snapshot still has the exact consistent gen1 pair!
+        assert snap_disk.read_bytes() == b"gen1-qcow2"
+        assert json.loads(snap_manifest.read_text())["config"]["env"] == {"V": "1"}
+    finally:
+        shutil.rmtree(snap_dir, ignore_errors=True)
+
+
+def test_stage_build_context_materializes_external_dockerignore_symlink(tmp_path):
+    """An active .dockerignore symlink pointing outside context is materialized in staging."""
+    from quicksand_image_tools import build as build_mod
+
+    outside = tmp_path / "shared.dockerignore"
+    outside.write_text("secret.txt\n")
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\n")
+    (ctx / ".dockerignore").symlink_to("../shared.dockerignore")
+
+    staged = tmp_path / "staged"
+    build_mod._stage_build_context(
+        ctx, staged, dockerfile=df, extra_context_files={"secret.txt": b"x"}
+    )
+    staged_ignore = staged / ".dockerignore"
+    assert not staged_ignore.is_symlink()
+    assert staged_ignore.read_text() == "secret.txt\n"
+
+
+def test_scaffold_strips_local_and_dev_version_suffixes(tmp_path, monkeypatch):
+    """scaffold() emits valid PEP 440 release floors even from dev/local installed versions."""
+    import importlib.metadata
+
+    from quicksand_image_tools.scaffold import scaffold
+
+    fake_versions = {
+        "quicksand-core": "0.14.4+g1a2b3c",
+        "quicksand-kernel": "0.1.0.dev0",
+        "quicksand-image-tools": "1.2.3rc1",
+    }
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: fake_versions[name])
+    dest = scaffold("quicksand-demo", output_dir=tmp_path / "quicksand-demo")
+    pyproject = (dest / "pyproject.toml").read_text()
+    assert '"quicksand-core>=0.14.4,<0.15.0"' in pyproject
+    assert '"quicksand-kernel>=0.1.0,<0.2.0"' in pyproject
+    assert '"quicksand-image-tools>=1.2.3,<2.0.0"' in pyproject

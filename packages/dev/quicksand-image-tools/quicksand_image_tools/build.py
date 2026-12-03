@@ -392,6 +392,8 @@ def _stage_build_context(
     dest_dir.mkdir(parents=True, exist_ok=True)
     dir_meta: list[tuple[Path, Path, int]] = []
     seen_inodes: dict[tuple[int, int], Path] = {}
+    resolved_ctx = context_dir.resolve()
+    active_ignore = _resolve_dockerignore_file(context_dir, dockerfile)
     for src in _walk_context_entries(
         context_dir, dockerfile=dockerfile, exclude_paths=exclude_paths
     ):
@@ -400,10 +402,14 @@ def _stage_build_context(
         st = src.lstat()
         if stat.S_ISLNK(st.st_mode):
             dst.parent.mkdir(parents=True, exist_ok=True)
-            if (
+            if src == active_ignore and src.is_file():
+                # Materialize a symlinked active ignore file so relative/external links
+                # never dangle in the staged tree.
+                shutil.copy2(src.resolve(), dst)
+            elif (
                 src == dockerfile
                 and src.is_file()
-                and not src.resolve().is_relative_to(context_dir.resolve())
+                and not src.resolve().is_relative_to(resolved_ctx)
             ):
                 # Materialize an out-of-context symlinked Dockerfile so relative links never dangle.
                 shutil.copy2(src.resolve(), dst)
@@ -730,17 +736,6 @@ def _validate_guest_platform(platform_str: str) -> str:
         ) from exc
 
 
-def _platform_image_arch(platform_str: str) -> str | None:
-    """Extract normalized image arch (``amd64`` / ``arm64``) from a Docker platform string."""
-    parts = [p.strip().lower() for p in platform_str.split("/") if p.strip()]
-    arch = parts[1] if len(parts) >= 2 else (parts[0] if parts else "")
-    if arch in ("arm64", "aarch64"):
-        return "arm64"
-    if arch in ("amd64", "x86_64"):
-        return "amd64"
-    return arch or None
-
-
 def _default_host_platform() -> str:
     """Return the concrete Linux Docker platform for the current native host."""
     from quicksand_core.host.arch import _detect_architecture
@@ -919,6 +914,7 @@ def build_image(
     extra_context_files: dict[str, bytes] | None = None,
     forward_python_indexes: bool = False,
     min_fs_size_mb: int | None = None,
+    snapshot_dir: Path | None = None,
 ) -> Path:
     """Build a pristine VM rootfs qcow2 image from a Dockerfile.
 
@@ -981,6 +977,8 @@ def build_image(
         exclude_paths.add(cache)
     if manifest_path is not None:
         exclude_paths.add(manifest_path)
+    if snapshot_dir is not None:
+        exclude_paths.add(snapshot_dir)
     exclude_paths.add(_default_lock_dir())
 
     if output_path is not None and output_path.parent.resolve().is_relative_to(resolved_ctx):
@@ -1002,6 +1000,20 @@ def build_image(
     def _file_sha256(path: Path) -> str:
         with path.open("rb") as f:
             return hashlib.file_digest(f, "sha256").hexdigest()
+
+    def _snapshot_outputs(disk_path: Path) -> None:
+        if snapshot_dir is None:
+            return
+        snapshot_dir.mkdir(parents=True, exist_ok=True)
+        for src in (disk_path, manifest_path):
+            if src is None or not src.exists():
+                continue
+            dst = snapshot_dir / src.name
+            dst.unlink(missing_ok=True)
+            try:
+                os.link(src, dst)
+            except OSError:
+                shutil.copy2(src, dst)
 
     def _manifest_payload(cfg: dict, *, image_sha256: str | None = None) -> str:
         payload: dict[str, object] = {"config": cfg}
@@ -1100,6 +1112,7 @@ def build_image(
                             manifest_path,
                             _manifest_payload(cached_config or {}, image_sha256=cached_sha256),
                         )
+                    _snapshot_outputs(target_output)
                     log.info("Using cached image: %s", target_output)
                     return target_output
 
@@ -1289,6 +1302,7 @@ def build_image(
                     target_output,
                 )
             final_size_mb = target_output.stat().st_size / (1024 * 1024)
+            _snapshot_outputs(target_output)
             log.info("Output: %s (%.1f MB)", target_output, final_size_mb)
             return target_output
 

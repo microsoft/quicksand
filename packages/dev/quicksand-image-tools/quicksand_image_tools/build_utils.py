@@ -6,8 +6,10 @@ previously duplicated across every ``hatch_build.py`` in the monorepo.
 
 from __future__ import annotations
 
+import logging
 import os
 import sysconfig
+from pathlib import Path
 
 _X86_NAMES = {"x86_64", "amd64", "x64"}
 _ARM_NAMES = {"arm64", "aarch64"}
@@ -61,3 +63,59 @@ def set_platform_wheel_tag(
 
     build_data["tag"] = f"py3-none-{platform_tag}"
     return True
+
+
+def stage_wheel_image(
+    build_data: dict,
+    *,
+    pkg_under: str,
+    dockerfile: Path,
+    image_path: Path,
+    manifest_path: Path,
+    platform: str,
+    log: logging.Logger,
+    extra_context_files: dict[str, bytes] | None = None,
+    forward_python_indexes: bool = False,
+    min_fs_size_mb: int | None = None,
+) -> Path:
+    """Build *image_path* + *manifest_path* and capture an isolated snapshot for Hatch.
+
+    Captures the disk/manifest pair into a per-invocation snapshot directory
+    while ``build_image()`` still holds its output lock, so overlapping wheel
+    builds for the same architecture cannot archive a disk from one build with
+    a manifest from another. Returns the snapshot directory so the caller's
+    ``finalize()`` hook can remove it (an ``atexit`` handler also cleans it up).
+    """
+    import atexit
+    import shutil
+    import uuid
+
+    from quicksand_image_tools.build import DEFAULT_CACHE_DIR, build_image
+
+    snap_root = DEFAULT_CACHE_DIR.parent / "wheel-snapshots"
+    snap_root.mkdir(parents=True, exist_ok=True)
+    snap_dir = snap_root / f"{pkg_under}-{uuid.uuid4().hex[:8]}"
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    atexit.register(shutil.rmtree, snap_dir, ignore_errors=True)
+    try:
+        build_image(
+            dockerfile,
+            output_path=image_path,
+            manifest_path=manifest_path,
+            platform=platform,
+            extra_context_files=extra_context_files,
+            forward_python_indexes=forward_python_indexes,
+            min_fs_size_mb=min_fs_size_mb,
+            snapshot_dir=snap_dir,
+            log=log,
+        )
+    except BaseException:
+        shutil.rmtree(snap_dir, ignore_errors=True)
+        raise
+
+    snap_image = snap_dir / image_path.name
+    snap_manifest = snap_dir / manifest_path.name
+    force_include = build_data.setdefault("force_include", {})
+    force_include[str(snap_image)] = f"{pkg_under}/images/{image_path.name}"
+    force_include[str(snap_manifest)] = f"{pkg_under}/images/manifest.json"
+    return snap_dir

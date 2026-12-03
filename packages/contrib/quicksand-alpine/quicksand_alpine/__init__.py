@@ -60,6 +60,7 @@ class _AlpineImageProvider:
             _IMAGES_DIR,
             arch=arch,
             filename=f"alpine-{DISTRO_VERSION}-{{arch}}.qcow2",
+            require_manifest=True,
         )
 
 

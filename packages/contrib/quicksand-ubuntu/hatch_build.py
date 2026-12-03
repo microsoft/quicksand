@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import shutil
 from pathlib import Path
 
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
@@ -28,7 +29,11 @@ class UbuntuImageBuildHook(BuildHookInterface):
 
     def initialize(self, version: str, build_data: dict) -> None:
         """Verify the image exists (building if needed) and set platform-specific wheel tags."""
-        from quicksand_image_tools.build_utils import get_image_arch, set_platform_wheel_tag
+        from quicksand_image_tools.build_utils import (
+            get_image_arch,
+            set_platform_wheel_tag,
+            stage_wheel_image,
+        )
 
         if not set_platform_wheel_tag(build_data, target_name=self.target_name, version=version):
             return
@@ -43,46 +48,26 @@ class UbuntuImageBuildHook(BuildHookInterface):
         manifest_path = images_dir / f"manifest-{arch}.json"
         dockerfile_path = pkg_dir / "docker" / "Dockerfile"
 
+        logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
         self.app.display_info(f"Ensuring image is up to date: {image_path.name}")
-        self._build_image(dockerfile_path, image_path, manifest_path, platform=f"linux/{arch}")
-
-        force_include = build_data.setdefault("force_include", {})
-        force_include[str(image_path)] = f"quicksand_ubuntu/images/{image_path.name}"
-        force_include[str(manifest_path)] = "quicksand_ubuntu/images/manifest.json"
-        self.app.display_info(f"Including image: {image_path}")
-
-    def _build_image(
-        self,
-        dockerfile: Path,
-        output: Path,
-        manifest_path: Path,
-        *,
-        platform: str | None = None,
-    ) -> None:
-        """Build the pristine rootfs VM image using quicksand-image-tools."""
         try:
-            from quicksand_image_tools import build_image
-
-            logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
-            build_log = logging.getLogger("quicksand-ubuntu")
-
-            output.parent.mkdir(parents=True, exist_ok=True)
-            build_image(
-                dockerfile,
-                output_path=output,
+            self._snapshot_dir = stage_wheel_image(
+                build_data,
+                pkg_under="quicksand_ubuntu",
+                dockerfile=dockerfile_path,
+                image_path=image_path,
                 manifest_path=manifest_path,
-                platform=platform,
-                log=build_log,
+                platform=f"linux/{arch}",
+                log=logging.getLogger("quicksand-ubuntu"),
             )
-
-        except ImportError as e:
-            raise RuntimeError(
-                f"quicksand-image-tools is required to build images but failed to import: {e}\n\n"
-                f"This should be installed automatically as a build dependency.\n"
-                f"If building manually, install it first:\n"
-                f"  pip install quicksand-image-tools"
-            ) from e
         except Exception as e:
             raise RuntimeError(
                 f"Failed to build image: {e}\n\nMake sure Docker is running and accessible."
             ) from e
+        self.app.display_info(f"Including image: {image_path}")
+
+    def finalize(self, version: str, build_data: dict, artifact_path: str) -> None:
+        snap = getattr(self, "_snapshot_dir", None)
+        if snap is not None:
+            shutil.rmtree(snap, ignore_errors=True)
+            self._snapshot_dir = None
