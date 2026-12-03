@@ -87,6 +87,25 @@ _PURE_WHEEL_RUNNER: list[str] = ["ubuntu-24.04"]
 # PyPI per-file size limit.
 _PYPI_MAX_SIZE = 100 * 1024 * 1024  # 100 MB
 
+# GitHub Release per-asset size limit (2 GiB).
+_GITHUB_RELEASE_MAX_SIZE = 2 * 1024 * 1024 * 1024
+
+
+def _validate_wheel_sizes(dist: Path, *, max_bytes: int = _GITHUB_RELEASE_MAX_SIZE) -> None:
+    """Report built wheel sizes and fail before release publication if any exceed *max_bytes*."""
+    oversized: list[tuple[str, int]] = []
+    for whl in sorted(dist.glob("*.whl")):
+        size = whl.stat().st_size
+        print(f"  {whl.name}: {size / (1024 * 1024):.1f} MiB")
+        if size >= max_bytes:
+            oversized.append((whl.name, size))
+    if oversized:
+        details = ", ".join(f"{name} ({sz / (1024 * 1024):.1f} MiB)" for name, sz in oversized)
+        limit_mib = max_bytes / (1024 * 1024)
+        raise RuntimeError(
+            f"Release wheel(s) exceed GitHub Release asset limit ({limit_mib:.0f} MiB): {details}"
+        )
+
 
 def _discover_contrib_packages() -> dict[str, str]:
     """Return ``{dist_name: package_path}`` for contrib packages with custom build hooks."""
@@ -295,9 +314,14 @@ class Hooks(ReleaseHook):
             _filter_wheels_for_pypi(Path("dist"))
 
     def retag(self) -> None:
-        """Retag platform-specific wheels for cross-OS distribution."""
+        """Validate wheel sizes and retag platform-specific wheels for cross-OS distribution."""
         import json
         import os
+
+        dist = Path("dist")
+        if dist.is_dir():
+            print("Checking built wheel sizes against GitHub Release asset limit...")
+            _validate_wheel_sizes(dist)
 
         runner_json = os.environ.get("UVR_RUNNER")
         if not runner_json:
@@ -306,11 +330,11 @@ class Hooks(ReleaseHook):
         if runner not in RETAG_RUNNERS:
             return
         print(f"Retagging wheels for cross-platform (runner: {runner})")
-        _retag_wheels(Path("dist"))
+        _retag_wheels(dist)
 
         if runner == _PURE_WHEEL_RUNNER:
             print("Building pure wheels for contrib packages...")
-            _build_pure_wheels(Path("dist"))
+            _build_pure_wheels(dist)
 
     def post_build(self) -> None:
         """Local builds — delegate to retag."""

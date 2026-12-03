@@ -1009,24 +1009,29 @@ def build_image(
         with path.open("rb") as f:
             return hashlib.file_digest(f, "sha256").hexdigest()
 
-    def _snapshot_outputs(disk_path: Path) -> None:
+    def _snapshot_outputs(disk_path: Path, manifest_text: str | None = None) -> None:
         if snapshot_dir is None:
             return
         snapshot_dir.mkdir(parents=True, exist_ok=True)
-        for src in (disk_path, manifest_path):
-            if src is None or not src.exists():
-                continue
-            dst = snapshot_dir / src.name
-            if dst.resolve() == src.resolve():
+        if disk_path.exists():
+            dst = snapshot_dir / disk_path.name
+            if dst.resolve() == disk_path.resolve():
                 raise ValueError(
-                    f"snapshot_dir ({snapshot_dir}) must not overlap output file ({src})"
+                    f"snapshot_dir ({snapshot_dir}) must not overlap output file ({disk_path})"
                 )
             dst.unlink(missing_ok=True)
             try:
-                os.link(src, dst)
+                os.link(disk_path, dst)
             except OSError:
-                log.debug("Hard-linking %s to %s failed; falling back to copy", src, dst)
-                shutil.copy2(src, dst)
+                log.debug("Hard-linking %s to %s failed; falling back to copy", disk_path, dst)
+                shutil.copy2(disk_path, dst)
+        if manifest_path is not None and manifest_text is not None:
+            dst_manifest = snapshot_dir / manifest_path.name
+            if dst_manifest.resolve() == manifest_path.resolve():
+                raise ValueError(
+                    f"snapshot_dir ({snapshot_dir}) must not overlap output file ({manifest_path})"
+                )
+            _write_text_atomic(dst_manifest, manifest_text)
 
     def _manifest_payload(cfg: dict, *, image_sha256: str | None = None) -> str:
         payload: dict[str, object] = {"config": cfg}
@@ -1134,12 +1139,14 @@ def build_image(
                     )
                     log.info("Rebuilding image (%s): %s", reason, target_output)
                 else:
-                    if manifest_path is not None:
-                        _write_text_atomic(
-                            manifest_path,
-                            _manifest_payload(cached_config or {}, image_sha256=cached_sha256),
-                        )
-                    _snapshot_outputs(target_output)
+                    cached_manifest_text = (
+                        _manifest_payload(cached_config or {}, image_sha256=cached_sha256)
+                        if manifest_path is not None
+                        else None
+                    )
+                    if manifest_path is not None and cached_manifest_text is not None:
+                        _write_text_atomic(manifest_path, cached_manifest_text)
+                    _snapshot_outputs(target_output, manifest_text=cached_manifest_text)
                     log.info("Using cached image: %s", target_output)
                     return target_output
 
@@ -1222,6 +1229,7 @@ def build_image(
                     backup_output: Path | None = None
                     keep_backup = False
                     built_sha256: str | None = None
+                    built_manifest_text: str | None = None
                     context_mutated_before_publish = False
                     try:
                         rootfs_tar_to_qcow2(
@@ -1244,9 +1252,10 @@ def build_image(
                                 staged_manifest = manifest_path.with_name(
                                     f".{manifest_path.name}.{nonce}.tmp"
                                 )
-                                staged_manifest.write_text(
-                                    _manifest_payload(oci_config or {}, image_sha256=built_sha256)
+                                built_manifest_text = _manifest_payload(
+                                    oci_config or {}, image_sha256=built_sha256
                                 )
+                                staged_manifest.write_text(built_manifest_text)
 
                             # Invalidate any prior sidecar before publishing the new disk/manifest
                             # pair so a crash before recertification cannot certify the new disk
@@ -1329,7 +1338,7 @@ def build_image(
                     target_output,
                 )
             final_size_mb = target_output.stat().st_size / (1024 * 1024)
-            _snapshot_outputs(target_output)
+            _snapshot_outputs(target_output, manifest_text=built_manifest_text)
             log.info("Output: %s (%.1f MB)", target_output, final_size_mb)
             return target_output
 

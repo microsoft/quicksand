@@ -3227,3 +3227,77 @@ def test_scaffold_rejects_windows_reserved_names_and_requires_manifest(tmp_path)
     dest = scaffold("quicksand-demo", output_dir=tmp_path / "quicksand-demo")
     init_text = (dest / "quicksand_demo" / "__init__.py").read_text()
     assert "require_manifest=True" in init_text
+
+
+def test_build_image_snapshot_uses_own_manifest_payload_under_shared_manifest_path(
+    tmp_path, monkeypatch
+):
+    """snapshot_dir gets THIS build's manifest even if another build overwrites manifest_path."""
+    import hashlib
+    import json
+
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\n")
+    out_a = tmp_path / "out-amd64.qcow2"
+    shared_manifest = tmp_path / "manifest.json"
+    snap_a = tmp_path / "snap-a"
+
+    monkeypatch.setattr(build_mod.shutil, "which", lambda cmd: "/usr/bin/docker")
+    monkeypatch.setattr(build_mod, "_run_docker_build", lambda *a, **kw: None)
+    monkeypatch.setattr(build_mod, "_inspect_oci_config", lambda *a, **kw: {"env": {"ARCH": "a"}})
+    monkeypatch.setattr(
+        build_mod,
+        "_create_and_export_container",
+        lambda tag, tmpdir, **kw: (tmpdir / "rootfs.tar").write_bytes(b"tar"),
+    )
+    monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
+    monkeypatch.setattr(
+        build_mod,
+        "rootfs_tar_to_qcow2",
+        lambda tar, out, **kw: out.write_bytes(b"disk-a-bytes"),
+    )
+
+    orig_replace = build_mod.os.replace
+
+    def _clobber_shared_manifest(src, dst):
+        orig_replace(src, dst)
+        if Path(dst) == shared_manifest:
+            # Simulate concurrent build B overwriting the shared manifest_path before A snapshots.
+            shared_manifest.write_text(
+                json.dumps(
+                    {"arch": "arm64", "image_sha256": "b" * 64, "config": {"env": {"B": "1"}}}
+                )
+            )
+
+    monkeypatch.setattr(build_mod.os, "replace", _clobber_shared_manifest)
+
+    build_mod.build_image(
+        df,
+        output_path=out_a,
+        manifest_path=shared_manifest,
+        snapshot_dir=snap_a,
+        platform="linux/amd64",
+    )
+    snap_manifest = json.loads((snap_a / "manifest.json").read_text())
+    expected_sha = hashlib.sha256(b"disk-a-bytes").hexdigest()
+    assert snap_manifest["arch"] == "amd64"
+    assert snap_manifest["image_sha256"] == expected_sha
+    assert snap_manifest["config"] == {"env": {"ARCH": "a"}}
+
+
+def test_uvr_hooks_validate_wheel_sizes_rejects_oversized_github_asset(tmp_path):
+    """_validate_wheel_sizes fails before publication when a wheel meets/exceeds the asset limit."""
+    import uvr_hooks
+
+    ok_whl = tmp_path / "quicksand_alpine-0.1.0-py3-none-manylinux_2_17_x86_64.whl"
+    ok_whl.write_bytes(b"x" * 100)
+    uvr_hooks._validate_wheel_sizes(tmp_path, max_bytes=1024)
+
+    big_whl = tmp_path / "quicksand_cua-0.1.0-py3-none-manylinux_2_17_x86_64.whl"
+    big_whl.write_bytes(b"x" * 1024)
+    with pytest.raises(RuntimeError, match="exceed GitHub Release asset limit"):
+        uvr_hooks._validate_wheel_sizes(tmp_path, max_bytes=1024)
