@@ -2,7 +2,7 @@
 
 This package provides development tools for building custom VM images from Dockerfiles, exporting portable `.qsi` archives, and scaffolding publishable image packages for the [quicksand](https://github.com/microsoft/quicksand) agent harness.
 
-> **Just want to boot an existing registry image?** You don't need this package or Docker — install `quick-sandbox[qemu,kernel]` and pass `Sandbox(image="docker://python:3.12-slim")` directly to pull and boot OCI images without Docker. Use `quicksand-image-tools` when building from a custom `Dockerfile`, exporting `.qsi` archives, or authoring an image package.
+> **Just want to boot an existing registry image?** You don't need this package or Docker. Install `quick-sandbox[qemu,kernel]` and pass `Sandbox(image="docker://python:3.12-slim")` directly to pull and boot OCI images without Docker. Use `quicksand-image-tools` when building from a custom `Dockerfile`, exporting `.qsi` archives, or authoring an image package.
 
 ## Installation
 

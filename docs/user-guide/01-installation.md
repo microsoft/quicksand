@@ -4,13 +4,13 @@
 
 ## Install quicksand
 
-Install directly from PyPI to boot any OCI or Docker container image in a real hardware-isolated Linux VM — no Docker daemon and no root required:
+Install directly from PyPI to boot any OCI or Docker container image in a real hardware-isolated Linux VM. No Docker daemon and no root required:
 
 ```bash
 pip install 'quick-sandbox[qemu,kernel]'
 ```
 
-Or include pre-built offline base images (`alpine` ~8 MB, `ubuntu` ~48 MB — both pull `quicksand-kernel` automatically):
+Or include pre-built offline base images (`alpine` ~8 MB, `ubuntu` ~48 MB. Both pull `quicksand-kernel` automatically):
 
 ```bash
 pip install 'quick-sandbox[qemu,alpine,ubuntu]'
@@ -46,7 +46,7 @@ See [Requirements](#requirements) for platform compatibility.
 
 ```bash
 quicksand install qemu       # Bundled QEMU (~15-44 MB depending on platform)
-quicksand install kernel     # Shared Linux kernel + initramfs (~15 MB) — unlocks OCI container images
+quicksand install kernel     # Shared Linux kernel + initramfs (~15 MB). Unlocks OCI container images.
 quicksand install alpine     # Alpine 3.23 headless (~8 MB, pulls kernel)
 quicksand install ubuntu     # Ubuntu 24.04 headless (~48 MB, pulls kernel)
 ```
@@ -125,7 +125,7 @@ glibc 2.38 or newer; use a compatible system QEMU on older Linux distributions.
 
 ## Building from a local Dockerfile
 
-To run existing registry images, you only need `quick-sandbox[qemu,kernel]` — no Docker daemon and no root required.
+To run existing registry images, you only need `quick-sandbox[qemu,kernel]`. No Docker daemon and no root required.
 
 To build from a local `Dockerfile` (or export an image to a single-file `.qsi` archive), install the `dev` extra (which requires Docker on the host):
 

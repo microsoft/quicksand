@@ -1,6 +1,6 @@
 # Docker & OCI Images
 
-Install Quicksand directly from PyPI and boot any OCI or Docker container image in a real hardware-isolated Linux VM — **no Docker daemon and no root required**.
+Quicksand lets you boot any OCI or Docker container image in a real hardware-isolated Linux VM on macOS, Windows, or Linux. Install directly from PyPI. **No Docker daemon and no root required.**
 
 Quicksand runs unmodified container filesystems from Docker Hub, GHCR, MCR, ECR, or any OCI registry on top of a shared Linux kernel (`quicksand-kernel`) and minimal initramfs (`quicksand-init` + static guest agent). Because the kernel, init, and guest agent live outside the root disk, you don't need Docker installed, you don't need root privileges, you don't need to modify your images, and even minimal, distroless, or `scratch` containers boot cleanly.
 
@@ -36,7 +36,7 @@ quicksand run docker://alpine:3.23
 
 On the first launch of a registry image, Quicksand:
 
-1. Pulls the OCI manifest and layers over HTTPS directly from the registry (Docker Hub, GHCR, MCR, ECR, or any OCI Distribution v2 registry) — selecting the matching `linux/amd64` or `linux/arm64` variant automatically.
+1. Pulls the OCI manifest and layers over HTTPS directly from the registry (Docker Hub, GHCR, MCR, ECR, or any OCI Distribution v2 registry). It selects the matching `linux/amd64` or `linux/arm64` variant automatically.
 2. Merges layers and OCI whiteouts in pure Python (without extracting onto the host filesystem).
 3. Boots a brief one-shot `quicksand-kernel` VM to format and populate a sparse ext4 `image.qcow2` disk.
 4. Caches the resulting image under `~/.quicksand/cache/oci/`.
@@ -59,7 +59,7 @@ Pinning a manifest digest (`docker://alpine@sha256:...`) skips registry checks c
 
 ### Private registries
 
-If `~/.docker/config.json` (or `$DOCKER_CONFIG/config.json`) contains `auths` credentials for a registry, Quicksand reads them automatically when authenticating against private repositories. Credential helpers (`credsStore` / `credHelpers`) are not invoked — static `auth` entries or public registries work out of the box.
+If `~/.docker/config.json` (or `$DOCKER_CONFIG/config.json`) contains `auths` credentials for a registry, Quicksand reads them automatically when authenticating against private repositories. Credential helpers (`credsStore` / `credHelpers`) are not invoked. Static `auth` entries and public registries work out of the box.
 
 ### Minimal, distroless, and `scratch` images
 
@@ -72,7 +72,7 @@ Container images do not need a shell, init system, `sudo`, or guest utilities:
       print(result.stdout)  # 4
   ```
 - **Image metadata (`ENV` and `WORKDIR`)**: OCI `ENV` entries and `WORKDIR` are imported automatically into every `execute()` call and exposed on `sb.image_config`.
-- **Mounts, disk resize, and saves**: host mounts (`9p` and `cifs`), disk resizing (`disk_size`), checkpoints, and `save()`/`Sandbox(save=...)` work natively through kernel syscalls in the guest agent — no guest `mount` or `resize2fs` binary required.
+- **Mounts, disk resize, and saves**: host mounts (`9p` and `cifs`), disk resizing (`disk_size`), checkpoints, and `save()`/`Sandbox(save=...)` work natively through kernel syscalls in the guest agent. No guest `mount` or `resize2fs` binary is required.
 
 ### Pre-pulling from Python
 

@@ -109,7 +109,7 @@ packages/
 
 **quicksand-ubuntu / quicksand-alpine** — optional packages bundling pre-built headless VM images. Each provides `<Distro>Sandbox` (a `Sandbox` subclass that accepts `**kwargs`).
 
-**quicksand-kernel** — Alpine's `linux-virt` kernel plus an initramfs holding `quicksand-init`, the static guest agent, `/sbin/mke2fs` (for Dockerless `docker://` OCI ext4 creation via `quicksand.mkfs=1`), and the virtio (including GPU/input for desktops), ext4, 9p, and cifs modules (with on-demand `modprobe`). Shared boot path for all `docker://` OCI images, `.qsi` archives, local images built with `quicksand dev build-image`, and shipped pristine image packages, so any container image can run without an embedded kernel, init system, or agent.
+**quicksand-kernel**: Alpine's `linux-virt` kernel plus an initramfs holding `quicksand-init`, the static guest agent, `/sbin/mke2fs` (for Dockerless `docker://` OCI ext4 creation via `quicksand.mkfs=1`), and the virtio (including GPU/input for desktops), ext4, 9p, and cifs modules (with on-demand `modprobe`). Shared boot path for all `docker://` OCI images, `.qsi` archives, local images built with `quicksand dev build-image`, and shipped pristine image packages, so any container image can run without an embedded kernel, init system, or agent.
 
 **quicksand-ubuntu-desktop / quicksand-alpine-desktop** — optional packages bundling pristine desktop VM images with Xorg + Xfce4 started via `/etc/quicksand/boot` (booted with `quicksand-kernel`), enabling GUI input (keyboard, mouse) and screenshot capture.
 
@@ -138,7 +138,7 @@ Key methods:
 | `await start()` / `await stop()` | VM lifecycle |
 | `await execute(command)` | Run a shell command (`str`) or direct argv (`list[str]`), return `ExecuteResult` |
 | `await create_user(name)` / `await delete_user(name)` | Create or remove a guest OS user account (returns `SandboxUser`) |
-| `image_config` | `ImageConfig \| None` — OCI/Docker `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, `CMD` (and `default_command`) |
+| `image_config` | `ImageConfig \| None`. OCI/Docker `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, `CMD` (and `default_command`) |
 | `await save(name)` | Hot save — save disk state to `.quicksand/sandboxes/<name>/`, VM keeps running |
 | `await checkpoint(tag)` | Ephemeral in-session snapshot (RAM + disk), not persisted |
 | `await revert(tag)` | Restore VM to a named in-session checkpoint |
@@ -210,11 +210,11 @@ quicksand_core/
 ├── sandbox/                # Sandbox orchestration (mixin architecture)
 │   ├── _sandbox.py         # Sandbox class (composes all mixins)
 │   ├── _lifecycle.py       # _LifecycleMixin — start, stop, boot sequence
-│   ├── _execution.py       # _ExecutionMixin — execute, create_user, delete_user
-│   ├── _checkpoints.py     # _CheckpointMixin — checkpoint, revert
-│   ├── _saves.py           # _SaveMixin — hot save, validate_save
-│   ├── _input.py           # _InputMixin — screenshot, keyboard, mouse
-│   ├── _mounts.py          # _MountMixin — CIFS/9p mount operations (boot-time + dynamic)
+│   ├── _execution.py       # _ExecutionMixin: execute, create_user, delete_user
+│   ├── _checkpoints.py     # _CheckpointMixin: checkpoint, revert
+│   ├── _saves.py           # _SaveMixin: hot save, validate_save
+│   ├── _input.py           # _InputMixin: screenshot, keyboard, mouse
+│   ├── _mounts.py          # _MountMixin: CIFS/9p mount operations (boot-time + dynamic)
 │   └── _protocol.py        # _SandboxProtocol — shared mixin interface
 └── utils/                  # General host utilities (hashing, paths, network)
 ```
@@ -435,7 +435,7 @@ Saves are the only persistence mechanism. There are no persistent overlay direct
 ### Save Format (v7)
 
 A directory at `.quicksand/sandboxes/<name>/` containing:
-- `manifest.json` — version (7), `config` (`SandboxConfig`), `arch`, `base_sha256`, `base_layer_sha256s`, `base_source`, `base_path`, overlay chain list
+- `manifest.json`: version (7), `config` (`SandboxConfig`), `arch`, `base_sha256`, `base_layer_sha256s`, `base_source`, `base_path`, overlay chain list
 - `overlays/0.qcow2` — bottom overlay (backed by the base image)
 - `overlays/1.qcow2`, `overlays/2.qcow2`, ... — subsequent overlays in the chain (each backed by the previous)
 

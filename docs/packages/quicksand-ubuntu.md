@@ -60,7 +60,7 @@ The Ubuntu 24.04 image includes:
 
 ## Package Size
 
-The wheel is ~48 MB (+ ~15 MB for the shared `quicksand-kernel` dependency). Because it fits well under PyPI's 100 MB limit, platform wheels are published directly to PyPI — no runtime image downloads required.
+The wheel is ~48 MB (+ ~15 MB for the shared `quicksand-kernel` dependency). Because it fits well under PyPI's 100 MB limit, platform wheels are published directly to PyPI. No runtime image downloads are required.
 
 ## License
 

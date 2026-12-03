@@ -7,7 +7,7 @@
 
 ![Quicksand](docs/banner-light.png)
 
-**Quicksand lets you boot any OCI or Docker container image in a real hardware-isolated Linux VM** on macOS, Windows, or Linux — installed directly from PyPI, with **no Docker daemon, no root privileges, and no system dependencies required**.
+**Quicksand lets you boot any OCI or Docker container image in a real hardware-isolated Linux VM** on macOS, Windows, or Linux. Install directly from PyPI. No Docker daemon, no root privileges, and no system dependencies required.
 
 Built for sandboxing AI agents, Quicksand runs unmodified container images from Docker Hub, GHCR, MCR, ECR, or any OCI registry (including distroless and `scratch`), plus lightweight pre-built Alpine and Ubuntu [QEMU](https://www.qemu.org) VMs across x86_64 and ARM64, all through an async Python API.
 
@@ -18,8 +18,8 @@ Built for sandboxing AI agents, Quicksand runs unmodified container images from 
 
 ## 🚀 Recent Highlights
 
-- **Boot any OCI / Docker image without Docker or root:** Run any container image from Docker Hub, GHCR, MCR, or ECR in a hardware-isolated Linux VM (~0.6s warm boot, ~1.8s cold) — installed straight from PyPI with no Docker daemon required.
-- **Shared `quicksand-kernel` & pristine images:** All shipped images (`alpine` ~8 MB, `ubuntu` ~48 MB) and unmodified container images boot on top of the shared ~15 MB `quicksand-kernel` — no per-image kernel, init system, or shell required.
+- **Boot any OCI / Docker image without Docker or root:** Run any container image from Docker Hub, GHCR, MCR, or ECR in a hardware-isolated Linux VM (~0.6s warm boot, ~1.8s cold). Installed straight from PyPI with no Docker daemon required.
+- **Shared `quicksand-kernel` & pristine images:** All shipped images (`alpine` ~8 MB, `ubuntu` ~48 MB) and unmodified container images boot on top of the shared ~15 MB `quicksand-kernel`. No per-image kernel, init system, or shell required.
 - **quick-sandbox v0.13.0 / quicksand-core v0.14.0** (2026-10-14)
   - 🔁 **Bidirectional port forwarding:** `Forward(Guest(...), Host(...))` lets guests reach services on the host, such as proxies, databases, and APIs.
 - **quick-sandbox v0.12.0 / quicksand-core v0.13.0** (2026-09-14)
@@ -30,13 +30,13 @@ See the [changelog](CHANGELOG.md) for details.
 
 ## Installation
 
-Install directly from PyPI to boot any OCI or Docker container image in a real VM — no Docker daemon and no root required:
+Install directly from PyPI to boot any OCI or Docker container image in a real VM. No Docker daemon and no root required:
 
 ```bash
 pip install 'quick-sandbox[qemu,kernel]'
 ```
 
-Or include a pre-built offline base image (`alpine` ~8 MB or `ubuntu` ~48 MB — both pull `quicksand-kernel` automatically):
+Or include a pre-built offline base image (`alpine` ~8 MB or `ubuntu` ~48 MB. Both pull `quicksand-kernel` automatically):
 
 ```bash
 pip install 'quick-sandbox[qemu,alpine]'
@@ -51,7 +51,7 @@ quicksand install qemu kernel    # or: quicksand install qemu alpine
 
 ## Usage
 
-### Boot any container image — no Docker or root required
+### Boot any container image without Docker or root
 
 Pull any container image directly over HTTPS from Docker Hub, GHCR, MCR, ECR, or any OCI registry and boot it in a hardware-isolated Linux VM (~0.6s warm, ~1.8s cold for `python:3.12-slim`):
 
@@ -73,7 +73,7 @@ Or open an interactive shell from the terminal:
 quicksand run docker://alpine:3.23
 ```
 
-Because `quicksand-kernel` provides the kernel, `quicksand-init`, and static guest agent outside the root disk, unmodified container filesystems boot as-is — including minimal, distroless, and `scratch` images with no `/bin/sh`. Pass a list of arguments to `execute()` to run binaries directly, and read container metadata (`ENV`, `WORKDIR`) from `sb.image_config`:
+Because `quicksand-kernel` provides the kernel, `quicksand-init`, and static guest agent outside the root disk, unmodified container filesystems boot as-is. This includes minimal, distroless, and `scratch` images with no `/bin/sh`. Pass a list of arguments to `execute()` to run binaries directly, and read container metadata (`ENV`, `WORKDIR`) from `sb.image_config`:
 
 ```python
 async with Sandbox(image="docker://gcr.io/distroless/python3-debian12") as sb:
