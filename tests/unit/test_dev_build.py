@@ -1569,6 +1569,23 @@ def test_build_image_bypasses_disk_cache_for_credentialed_python_index(tmp_path,
     build_mod.build_image(df, out, forward_python_indexes=True)
     assert builds == 2
 
+    # Default (hash-named) outputs for credentialed builds get distinct paths so
+    # a second account does not overwrite the first account's returned image.
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("PIP_INDEX_URL", "https://alice:tok1@mirror.example/simple")
+    out1 = build_mod.build_image(df, cache_dir=cache, forward_python_indexes=True)
+    monkeypatch.setenv("PIP_INDEX_URL", "https://bob:tok2@mirror.example/simple")
+    out2 = build_mod.build_image(df, cache_dir=cache, forward_python_indexes=True)
+    assert out1 != out2
+    assert out1.exists() and out2.exists()
+
+    # UV_INDEX supports optional name=url syntax and is sanitized/checked for credentials.
+    for var in build_mod._PYTHON_INDEX_VARIABLES:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("UV_INDEX", "corp=https://carol:tok3@mirror.example/simple?env=prod")
+    assert build_mod._has_sensitive_python_index() is True
+    assert build_mod._python_index_cache_key() == "UV_INDEX=corp=https://mirror.example/simple"
+
 
 def test_context_hash_and_staging_follow_external_dockerfile_symlink(tmp_path):
     """Editing an external symlinked Dockerfile invalidates hash and stages resolved bytes."""

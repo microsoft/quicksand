@@ -352,11 +352,21 @@ def _stage_build_context(
         dst.chmod(mode)
 
 
+def _split_named_index_token(token: str) -> tuple[str | None, str]:
+    """Split optional ``name=url`` prefix (used by ``UV_INDEX``) from an index token."""
+    if "=" in token:
+        prefix, rest = token.split("=", 1)
+        if "://" in rest and "://" not in prefix:
+            return prefix, rest
+    return None, token
+
+
 def _sanitize_index_url(token: str) -> str:
     """Strip credentials and query parameters from a single Python index URL."""
     from urllib.parse import urlsplit
 
-    parsed = urlsplit(token)
+    name, url = _split_named_index_token(token)
+    parsed = urlsplit(url)
     if not parsed.scheme:
         return token
     host = parsed.hostname or ""
@@ -364,7 +374,8 @@ def _sanitize_index_url(token: str) -> str:
         port = f":{parsed.port}" if parsed.port else ""
     except ValueError:
         port = ""
-    return f"{parsed.scheme}://{host}{port}{parsed.path}"
+    sanitized = f"{parsed.scheme}://{host}{port}{parsed.path}"
+    return f"{name}={sanitized}" if name is not None else sanitized
 
 
 def _python_index_cache_key() -> str:
@@ -389,7 +400,8 @@ def _has_sensitive_python_index() -> bool:
         if not raw:
             continue
         for tok in raw.split():
-            parsed = urlsplit(tok)
+            _, url = _split_named_index_token(tok)
+            parsed = urlsplit(url)
             if parsed.username is not None or parsed.password is not None or parsed.query:
                 return True
     return False
@@ -519,6 +531,7 @@ _PYTHON_INDEX_VARIABLES = (
     "PIP_INDEX_URL",
     "PIP_EXTRA_INDEX_URL",
     "UV_DEFAULT_INDEX",
+    "UV_INDEX",
     "UV_INDEX_URL",
     "UV_EXTRA_INDEX_URL",
 )
@@ -571,11 +584,18 @@ def _default_host_platform() -> str:
     return f"linux/{_detect_architecture().image_arch}"
 
 
+def _default_lock_dir() -> Path:
+    """Return the per-user lock directory, independent of TMPDIR."""
+    return DEFAULT_CACHE_DIR.parent / "locks"
+
+
 def _select_scratch_parent(resolved_ctx: Path, preferred: Path | None = None) -> Path:
     """Return a writable directory strictly outside *resolved_ctx* for build scratch/secrets."""
+    user_tmp = DEFAULT_CACHE_DIR.parent / "tmp"
     candidates: list[Path] = [Path(tempfile.gettempdir())]
     if os.name != "nt":
         candidates.extend([Path("/tmp"), Path("/var/tmp")])
+    candidates.append(user_tmp)
     if preferred is not None:
         candidates.append(preferred)
 
@@ -587,7 +607,7 @@ def _select_scratch_parent(resolved_ctx: Path, preferred: Path | None = None) ->
         if resolved.is_relative_to(resolved_ctx):
             continue
         try:
-            if candidate == preferred and not resolved.exists():
+            if candidate in (user_tmp, preferred) and not resolved.exists():
                 resolved.mkdir(parents=True, exist_ok=True)
             if resolved.is_dir() and os.access(resolved, os.W_OK | os.X_OK):
                 return resolved
@@ -599,12 +619,12 @@ def _select_scratch_parent(resolved_ctx: Path, preferred: Path | None = None) ->
     )
 
 
-def _output_lock(output_path: Path, *, lock_dir: Path | None = None):
+def _output_lock(output_path: Path):
     """Serialize cache checks and artifact publication per resolved *output_path*."""
     import contextlib
 
-    key = hashlib.sha256(str(output_path.resolve()).encode()).hexdigest()[:16]
-    lock_file = (lock_dir or Path(tempfile.gettempdir())) / f"quicksand-build-{key}.lock"
+    key = hashlib.sha256(os.fsencode(output_path.resolve())).hexdigest()[:16]
+    lock_file = _default_lock_dir() / f"quicksand-build-{key}.lock"
 
     @contextlib.contextmanager
     def _cm():
@@ -763,6 +783,7 @@ def build_image(
         exclude_paths.add(cache)
     if manifest_path is not None:
         exclude_paths.add(manifest_path)
+    exclude_paths.add(_default_lock_dir())
 
     in_context_excludes = {p for p in exclude_paths if p.resolve().is_relative_to(resolved_ctx)}
     scratch_parent = _select_scratch_parent(
@@ -788,7 +809,10 @@ def build_image(
     while True:
         if not explicit_output:
             initial_hash: str | None = _compute_hash()
-            target_output = cache / f"custom-{initial_hash}.qcow2"
+            if sensitive_python_index:
+                target_output = cache / f"custom-{initial_hash}-{uuid.uuid4().hex[:8]}.qcow2"
+            else:
+                target_output = cache / f"custom-{initial_hash}.qcow2"
         else:
             assert output_path is not None
             initial_hash = None
@@ -796,7 +820,7 @@ def build_image(
 
         hash_sidecar = target_output.with_name(target_output.name + ".buildhash")
 
-        with _output_lock(target_output, lock_dir=scratch_parent):
+        with _output_lock(target_output):
             # Compute hash under the lock so concurrent context edits while waiting
             # cannot certify a newly built disk under a pre-wait hash.
             content_hash = _compute_hash()
