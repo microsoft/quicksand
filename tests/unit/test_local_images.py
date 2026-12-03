@@ -517,9 +517,9 @@ class TestCrossArchResolutionAndSave:
         _verify_live_base_unchanged(resolved, boot_stat)
 
         # Rebuild flips public symlink to gen2 (even if gen1 still exists on disk).
-        tmp_link = images_dir / "live.tmp"
-        tmp_link.symlink_to(Path(".generations") / gen2.name, target_is_directory=True)
-        tmp_link.replace(public)
+        # Remove-and-recreate avoids Windows os.replace(symlink, dir_symlink) WinError 5.
+        public.unlink()
+        public.symlink_to(Path(".generations") / gen2.name, target_is_directory=True)
 
         with pytest.raises(RuntimeError, match="rebuilt or removed while this sandbox was running"):
             _verify_live_base_unchanged(resolved, boot_stat)
