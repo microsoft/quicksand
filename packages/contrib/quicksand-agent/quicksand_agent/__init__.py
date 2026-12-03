@@ -1,8 +1,10 @@
-"""quicksand-agent: pre-built overlay on quicksand-ubuntu."""
+"""quicksand-agent: pre-built Ubuntu Python agent VM image for quicksand."""
 
 from __future__ import annotations
 
 from pathlib import Path
+
+from quicksand_core import ResolvedImage, resolve_packaged_image
 
 from .sandbox import AgentSandbox
 
@@ -18,24 +20,14 @@ IMAGES_DIR = PACKAGE_DIR / "images"
 
 
 class _AgentSandboxImageProvider:
-    """ImageProvider for the bundled agent sandbox overlay."""
+    """ImageProvider for the bundled quicksand-agent pristine image."""
 
     name = "quicksand-agent"
-    type = "overlay"
+    type = "pristine"
     images_dir = IMAGES_DIR
 
-    def resolve(self, arch: str | None = None):
-        from quicksand_core.qemu.image_resolver import ImageResolver
-
-        if not (IMAGES_DIR / "manifest.json").exists():
-            from quicksand_core._auto_install import auto_install_images
-
-            if not auto_install_images("quicksand-agent", IMAGES_DIR):
-                raise FileNotFoundError(
-                    "No bundled save found. If you installed from PyPI, download images with:\n"
-                    "  quicksand install quicksand-agent"
-                )
-        return ImageResolver()._resolve_save(IMAGES_DIR)
+    def resolve(self, arch: str | None = None) -> ResolvedImage:
+        return resolve_packaged_image(self.name, "quicksand-agent", IMAGES_DIR, arch=arch)
 
 
 # Module-level instance — registered as quicksand.images entry point

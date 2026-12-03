@@ -1,175 +1,27 @@
-"""Unit tests for quicksand_dev build module."""
+"""Unit tests for quicksand_image_tools build and release hooks."""
 
 from __future__ import annotations
 
 import importlib.util
-import os
-import runpy
-import subprocess
+import json
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
-from quicksand_image_tools.build import (
-    _find_initrd,
-    _find_kernel,
-    _get_dir_size,
-    build_image,
-)
-
-
-class TestFindKernel:
-    """Tests for _find_kernel function."""
-
-    def test_find_vmlinuz_versioned(self, tmp_dir):
-        """Test finding versioned vmlinuz."""
-        boot = tmp_dir / "boot"
-        boot.mkdir()
-        (boot / "vmlinuz-5.15.0-generic").touch()
-        (boot / "vmlinuz-6.1.0-generic").touch()
-
-        kernel = _find_kernel(tmp_dir)
-        # Should return newest version
-        assert kernel is not None
-        assert "6.1.0" in kernel.name
-
-    def test_find_vmlinuz_unversioned(self, tmp_dir):
-        """Test finding unversioned vmlinuz."""
-        boot = tmp_dir / "boot"
-        boot.mkdir()
-        (boot / "vmlinuz").touch()
-
-        kernel = _find_kernel(tmp_dir)
-        assert kernel is not None
-        assert kernel.name == "vmlinuz"
-
-    def test_no_kernel_found(self, tmp_dir):
-        """Test when no kernel is found."""
-        boot = tmp_dir / "boot"
-        boot.mkdir()
-        # No kernel files
-
-        kernel = _find_kernel(tmp_dir)
-        assert kernel is None
-
-    def test_no_boot_dir(self, tmp_dir):
-        """Test when boot directory doesn't exist."""
-        kernel = _find_kernel(tmp_dir)
-        assert kernel is None
-
-
-class TestFindInitrd:
-    """Tests for _find_initrd function."""
-
-    def test_find_initrd_img_versioned(self, tmp_dir):
-        """Test finding versioned initrd.img."""
-        boot = tmp_dir / "boot"
-        boot.mkdir()
-        (boot / "initrd.img-5.15.0-generic").touch()
-        (boot / "initrd.img-6.1.0-generic").touch()
-
-        initrd = _find_initrd(tmp_dir)
-        assert initrd is not None
-        assert "6.1.0" in initrd.name
-
-    def test_find_initramfs(self, tmp_dir):
-        """Test finding initramfs (Alpine style)."""
-        boot = tmp_dir / "boot"
-        boot.mkdir()
-        (boot / "initramfs-virt").touch()
-
-        initrd = _find_initrd(tmp_dir)
-        assert initrd is not None
-        assert "initramfs" in initrd.name
-
-    def test_no_initrd_found(self, tmp_dir):
-        """Test when no initrd is found."""
-        boot = tmp_dir / "boot"
-        boot.mkdir()
-
-        initrd = _find_initrd(tmp_dir)
-        assert initrd is None
-
-
-class TestGetDirSize:
-    """Tests for _get_dir_size function."""
-
-    def test_empty_dir(self, tmp_dir):
-        """Test size of empty directory."""
-        size = _get_dir_size(tmp_dir)
-        assert size == 0
-
-    def test_dir_with_files(self, tmp_dir):
-        """Test size of directory with files."""
-        (tmp_dir / "file1").write_bytes(b"a" * 100)
-        (tmp_dir / "file2").write_bytes(b"b" * 200)
-
-        size = _get_dir_size(tmp_dir)
-        assert size == 300
-
-    def test_nested_dirs(self, tmp_dir):
-        """Test size includes nested directories."""
-        subdir = tmp_dir / "subdir"
-        subdir.mkdir()
-        (tmp_dir / "file1").write_bytes(b"a" * 100)
-        (subdir / "file2").write_bytes(b"b" * 200)
-
-        size = _get_dir_size(tmp_dir)
-        assert size == 300
-
-    def test_ignores_symlinks(self, tmp_dir):
-        """Test that symlinks are not counted."""
-        (tmp_dir / "file").write_bytes(b"a" * 100)
-        try:
-            (tmp_dir / "link").symlink_to(tmp_dir / "file")
-        except (OSError, NotImplementedError) as e:
-            # Windows needs Administrator or Developer Mode to create symlinks.
-            pytest.skip(f"cannot create symlink on this platform: {e}")
-
-        size = _get_dir_size(tmp_dir)
-        assert size == 100
-
-    def test_skips_unstattable_entries(self, tmp_dir):
-        """Entries that raise OSError on stat are skipped, not fatal.
-
-        On Windows the rootfs is extracted from a Linux tar and some entries
-        (device nodes, restricted dirs) cannot be stat-ed; the walk must
-        tolerate that instead of aborting the build.
-        """
-        (tmp_dir / "good").write_bytes(b"a" * 100)
-        (tmp_dir / "bad").write_bytes(b"b" * 999)
-
-        real_stat = Path.stat
-
-        def flaky_stat(self, *args, **kwargs):
-            if self.name == "bad":
-                raise PermissionError("cannot stat")
-            return real_stat(self, *args, **kwargs)
-
-        with patch.object(Path, "stat", flaky_stat):
-            size = _get_dir_size(tmp_dir)
-
-        # Only the stat-able file counts; no exception is raised.
-        assert size == 100
+from quicksand_image_tools.build import _context_hash, build_image
 
 
 class TestBuildImage:
-    """Tests for build_image function."""
+    """Tests for pristine build_image function."""
 
-    def test_dockerfile_path_input(self, tmp_dir, cache_dir):
-        """Test using Dockerfile path as input."""
-        dockerfile_path = tmp_dir / "Dockerfile"
-        dockerfile_path.write_text("FROM alpine:3.20\n")
+    def test_dockerfile_path_input_uses_cache(self, tmp_dir, cache_dir):
+        """Test reusing cached qcow2 when context hash matches."""
+        src_dir = tmp_dir / "src"
+        src_dir.mkdir()
+        dockerfile_path = src_dir / "Dockerfile"
+        dockerfile_path.write_text("FROM alpine:3.23\n")
 
-        # Create cached image. The cache key covers the Dockerfile plus the
-        # agent source the build copies into the context.
-        import hashlib
-
-        from quicksand_image_tools.build import _agent_source_hash
-
-        content_hash = hashlib.sha256(
-            b"FROM alpine:3.20\n" + _agent_source_hash().encode()
-        ).hexdigest()[:16]
+        content_hash = _context_hash(src_dir)
         cached_image = cache_dir / f"custom-{content_hash}.qcow2"
         cached_image.touch()
 
@@ -182,78 +34,136 @@ class TestBuildImage:
 def test_forced_build_refreshes_parent_images_and_docker_layers(
     tmp_path, monkeypatch, use_environment
 ):
-    import hashlib
-
     monkeypatch.delenv("QUICKSAND_REBUILD_IMAGES", raising=False)
     if use_environment:
         monkeypatch.setenv("QUICKSAND_REBUILD_IMAGES", "1")
     dockerfile = tmp_path / "Dockerfile"
     dockerfile.write_text("FROM alpine:3.23\n")
-    agent_source = tmp_path / "agent-source"
-    agent_source.mkdir()
     output = tmp_path / "image.qcow2"
+    manifest = tmp_path / "manifest.json"
     output.write_bytes(b"cached")
-    content_hash = hashlib.sha256(dockerfile.read_bytes() + b"agent").hexdigest()[:16]
-    output.with_name("image.qcow2.buildhash").write_text(content_hash)
+    output.with_name("image.qcow2.buildhash").write_text(_context_hash(dockerfile))
 
     with (
-        patch("quicksand_image_tools.build.AGENT_SOURCE_DIR", agent_source),
-        patch("quicksand_image_tools.build._agent_source_hash", return_value="agent"),
         patch("quicksand_image_tools.build.shutil.which", return_value="/usr/bin/docker"),
         patch("quicksand_image_tools.build.subprocess.Popen") as popen,
         patch("quicksand_image_tools.build._create_and_export_container"),
         patch("quicksand_image_tools.build._remove_docker_image"),
+        patch("quicksand_image_tools.build._inspect_oci_config", return_value=None),
         patch(
-            "quicksand_image_tools.build._tar_to_qcow2",
+            "quicksand_image_tools.build.rootfs_tar_to_qcow2",
             side_effect=lambda tar, path, **kwargs: path.write_bytes(b"rebuilt"),
         ),
     ):
         popen.return_value.stdout = ["building\n"]
         popen.return_value.wait.return_value = 0
-        build_image(dockerfile, output_path=output, force=not use_environment)
+        build_image(
+            dockerfile,
+            output_path=output,
+            manifest_path=manifest,
+            force=not use_environment,
+        )
 
     assert output.read_bytes() == b"rebuilt"
+    assert manifest.exists()
     command = popen.call_args.args[0]
     assert "--pull" in command
     assert "--no-cache" in command
 
 
-@pytest.mark.parametrize(
-    "package",
-    ["quicksand-agent", "quicksand-cua", "quicksand-ubuntu-desktop", "quicksand-alpine-desktop"],
-)
-@pytest.mark.parametrize("force", [False, True])
-def test_overlay_build_respects_release_rebuild_request(tmp_path, monkeypatch, package, force):
-    monkeypatch.delenv("QUICKSAND_REBUILD_IMAGES", raising=False)
-    if force:
-        monkeypatch.setenv("QUICKSAND_REBUILD_IMAGES", "1")
-    hook_path = Path(__file__).parents[2] / "packages" / "contrib" / package / "hatch_build.py"
-    hook_class = runpy.run_path(str(hook_path))["OverlayImageBuildHook"]
-    save_dir = tmp_path / package.replace("-", "_") / "images"
-    overlays_dir = save_dir / "overlays"
-    overlays_dir.mkdir(parents=True)
-    (save_dir / "manifest.json").write_text("{}")
-    (overlays_dir / "cached.qcow2").touch()
-    hook = hook_class(
-        root=str(tmp_path),
-        config={},
-        build_config=MagicMock(),
-        metadata=MagicMock(),
-        directory=str(tmp_path),
-        target_name="wheel",
-        app=MagicMock(),
+def test_build_image_writes_extra_context_files_and_oci_manifest(tmp_path):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text("FROM alpine:3.23\n")
+    output = tmp_path / "image.qcow2"
+    manifest = tmp_path / "manifest.json"
+    seen_extra: dict[str, bytes] = {}
+
+    def fake_popen(cmd, **kwargs):
+        ctx = Path(cmd[-1])
+        policy = ctx / "quicksand-ca-distrust.json"
+        if policy.exists():
+            seen_extra["policy"] = policy.read_bytes()
+        proc = MagicMock()
+        proc.stdout = ["ok\n"]
+        proc.wait.return_value = 0
+        return proc
+
+    cfg = {"env": {"DISPLAY": ":0"}, "workdir": "/app"}
+    with (
+        patch("quicksand_image_tools.build.shutil.which", return_value="/usr/bin/docker"),
+        patch("quicksand_image_tools.build.subprocess.Popen", side_effect=fake_popen),
+        patch("quicksand_image_tools.build._create_and_export_container"),
+        patch("quicksand_image_tools.build._remove_docker_image"),
+        patch("quicksand_image_tools.build._inspect_oci_config", return_value=cfg),
+        patch(
+            "quicksand_image_tools.build.rootfs_tar_to_qcow2",
+            side_effect=lambda tar, path, **kwargs: path.write_bytes(b"qcow2"),
+        ),
+    ):
+        build_image(
+            dockerfile,
+            output_path=output,
+            manifest_path=manifest,
+            extra_context_files={"quicksand-ca-distrust.json": b'{"ok": true}'},
+        )
+
+    assert seen_extra == {"policy": b'{"ok": true}'}
+    data = json.loads(manifest.read_text())
+    assert data["config"]["env"] == {"DISPLAY": ":0"}
+    assert data["config"]["workdir"] == "/app"
+
+
+def test_resolve_packaged_image_uses_quicksand_kernel_and_manifest_config(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    from quicksand_core import resolve_packaged_image
+
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    qcow2 = images_dir / "demo-arm64.qcow2"
+    qcow2.write_bytes(b"qcow2")
+    (images_dir / "manifest.json").write_text(
+        json.dumps({"config": {"env": {"FOO": "bar"}, "workdir": "/work"}})
     )
 
-    with (
-        patch("quicksand_image_tools.build_utils.set_platform_wheel_tag", return_value=True),
-        patch.object(hook, "_build_and_save", new_callable=AsyncMock) as build,
-    ):
-        hook.initialize("standard", {})
+    kernel_path = tmp_path / "vmlinuz"
+    initrd_path = tmp_path / "initrd"
+    kernel_path.touch()
+    initrd_path.touch()
 
-    if force:
-        build.assert_awaited_once_with(save_dir)
-    else:
-        build.assert_not_awaited()
+    fake_kernel = types.SimpleNamespace(
+        kernel=kernel_path,
+        initrd=initrd_path,
+        version="6.18.55-0-virt",
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "quicksand_kernel",
+        types.SimpleNamespace(get_kernel=lambda arch=None: fake_kernel),
+    )
+
+    resolved = resolve_packaged_image("demo", "quicksand-demo", images_dir, arch="arm64")
+    assert resolved.name == "demo"
+    assert resolved.chain == [qcow2]
+    assert resolved.kernel == kernel_path
+    assert resolved.initrd == initrd_path
+    assert resolved.pristine is True
+    assert resolved.config is not None
+    assert resolved.config.env == {"FOO": "bar"}
+    assert resolved.config.workdir == "/work"
+
+
+def test_scaffold_creates_pristine_image_package(tmp_path):
+    from quicksand_image_tools import scaffold
+
+    pkg_dir = scaffold("quicksand-demo", base_image="alpine:3.23", output_dir=tmp_path / "demo")
+    assert (pkg_dir / "pyproject.toml").exists()
+    assert (pkg_dir / "hatch_build.py").exists()
+    assert (pkg_dir / "quicksand_demo" / "__init__.py").exists()
+    assert "FROM alpine:3.23" in (pkg_dir / "quicksand_demo" / "docker" / "Dockerfile").read_text()
+    assert "quicksand-kernel" in (pkg_dir / "pyproject.toml").read_text()
+    assert "resolve_packaged_image" in (pkg_dir / "quicksand_demo" / "__init__.py").read_text()
 
 
 @pytest.mark.parametrize(
@@ -261,7 +171,7 @@ def test_overlay_build_respects_release_rebuild_request(tmp_path, monkeypatch, p
     [
         (["ubuntu-24.04"], True, True),
         (["ubuntu-24.04-arm"], True, False),
-        (["self-hosted", "macos", "arm64"], True, False),
+        (["self-hosted", "macos", "arm64"], False, False),
         (["macos-15"], False, False),
         (["windows-2025"], False, False),
         (["windows-11-arm"], False, False),
@@ -270,8 +180,6 @@ def test_overlay_build_respects_release_rebuild_request(tmp_path, monkeypatch, p
 def test_release_wheel_hooks_follow_the_build_runner(
     monkeypatch, runner, retag_expected, pure_expected
 ):
-    import json
-
     import uvr_hooks
 
     monkeypatch.setenv("UVR_RUNNER", json.dumps(runner))
@@ -318,41 +226,6 @@ def test_post_plan_skips_test_and_license_jobs_by_released_packages(
     assert ("verify-licenses" in plan.skip) is skip_licenses
 
 
-@pytest.mark.asyncio
-@pytest.mark.skipif(os.name == "nt", reason="The installer executes inside a Unix guest")
-async def test_desktop_repository_setup_stops_on_key_download_failure(tmp_path, monkeypatch):
-    hook_path = (
-        Path(__file__).parents[2] / "packages/contrib/quicksand-ubuntu-desktop/hatch_build.py"
-    )
-    shell = AsyncMock()
-    await runpy.run_path(str(hook_path))["_setup"](shell)
-    command = next(
-        call.args[0]
-        for call in shell.await_args_list
-        if "https://packages.mozilla.org/apt/repo-signing-key.gpg" in call.args[0]
-    )
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    curl = bin_dir / "curl"
-    curl.write_text("#!/bin/sh\nexit 22\n")
-    curl.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-    apt_dir = tmp_path / "apt"
-    (apt_dir / "sources.list.d").mkdir(parents=True)
-    (apt_dir / "preferences.d").mkdir()
-
-    result = subprocess.run(
-        ["/bin/sh", "-c", command.replace("/etc/apt", str(apt_dir))],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    assert result.returncode == 22, result.stderr
-    assert not (apt_dir / "sources.list.d/mozilla.sources").exists()
-    assert not (apt_dir / "preferences.d/mozilla-firefox").exists()
-
-
 @pytest.mark.parametrize(
     ("distro", "hook_name"),
     [("alpine", "AlpineImageBuildHook"), ("ubuntu", "UbuntuImageBuildHook")],
@@ -376,6 +249,7 @@ def test_base_image_hook_checks_existing_image_inputs(tmp_path, distro, hook_nam
     images_dir.mkdir(parents=True)
     (package_dir / "__init__.py").write_text('DISTRO_VERSION = "1.0"\n')
     image_path = images_dir / f"{distro}-1.0-arm64.qcow2"
+    manifest_path = images_dir / "manifest.json"
     image_path.touch()
     hook = hook_class(
         root=str(tmp_path),
@@ -394,7 +268,7 @@ def test_base_image_hook_checks_existing_image_inputs(tmp_path, distro, hook_nam
     ):
         hook.initialize("standard", {})
 
-    build.assert_called_once_with(package_dir / "docker" / "Dockerfile", image_path)
+    build.assert_called_once_with(package_dir / "docker" / "Dockerfile", image_path, manifest_path)
 
 
 def test_qemu_hook_bundles_x86_vgabios_and_linux_display_modules(tmp_path):

@@ -26,7 +26,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Unpack
 
-from quicksand_core import Sandbox
+from quicksand_core import ResolvedImage, Sandbox, resolve_packaged_image
 from quicksand_core._types import SandboxConfigParams
 
 try:
@@ -36,31 +36,21 @@ try:
 except Exception:
     __version__ = "0.0.0"
 
-DISTRO_VERSION = "3.21"
+DISTRO_VERSION = "3.23"
 
 _PACKAGE_DIR = Path(__file__).parent
 _IMAGES_DIR = _PACKAGE_DIR / "images"
 
 
 class _AlpineDesktopImageProvider:
-    """ImageProvider for the bundled Alpine Desktop overlay."""
+    """ImageProvider for the bundled Alpine Desktop pristine image."""
 
     name = "alpine-desktop"
-    type = "overlay"
+    type = "pristine"
     images_dir = _IMAGES_DIR
 
-    def resolve(self, arch: str | None = None):
-        from quicksand_core.qemu.image_resolver import ImageResolver
-
-        if not (_IMAGES_DIR / "manifest.json").exists():
-            from quicksand_core._auto_install import auto_install_images
-
-            if not auto_install_images("quicksand-alpine-desktop", _IMAGES_DIR):
-                raise FileNotFoundError(
-                    "No bundled save found. If you installed from PyPI, download images with:\n"
-                    "  quicksand install quicksand-alpine-desktop"
-                )
-        return ImageResolver()._resolve_save(_IMAGES_DIR)
+    def resolve(self, arch: str | None = None) -> ResolvedImage:
+        return resolve_packaged_image(self.name, "quicksand-alpine-desktop", _IMAGES_DIR, arch=arch)
 
 
 # Module-level instance — registered as quicksand.images entry point

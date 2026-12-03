@@ -1,4 +1,4 @@
-"""Pre-configured Sandbox using the bundled overlay save."""
+"""Pre-configured Sandbox using the bundled quicksand-cua image."""
 
 from __future__ import annotations
 
@@ -11,9 +11,7 @@ from quicksand_core._types import SandboxConfigParams
 
 
 class CuaSandbox(Sandbox):
-    """Pre-configured Sandbox that boots from the bundled overlay.
-
-    Requires quicksand-agent to be installed (the overlay is built on top of it).
+    """Pre-configured Sandbox with Playwright, Chromium, Xvfb, x11vnc, and noVNC.
 
     Usage::
 

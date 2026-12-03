@@ -1,31 +1,35 @@
 [project]
 name = "quicksand-agent"
 version = "0.4.13.dev0"
-description = "Overlay image package for quicksand"
+description = "Pre-built Ubuntu Python agent VM image for quicksand"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-dependencies = ["quicksand-core>=0.14.1,<0.15.0", "quicksand-ubuntu>=0.10.2,<0.11.0"]
-
+dependencies = [
+    "quicksand-core>=0.14.1,<0.15.0",
+    "quicksand-kernel>=0.1.0,<0.2.0",
+]
 
 [build-system]
-requires = ["hatchling", "quicksand-image-tools>=0.6.2,<0.7.0", "quicksand-core>=0.14.1,<0.15.0", "quicksand-ubuntu>=0.10.2,<0.11.0", "quicksand-qemu>=0.5.10,<0.6.0", "quicksand-smb>=0.5.0,<0.6.0"]
+requires = ["hatchling", "quicksand-image-tools>=0.6.2,<0.7.0", "quicksand-core>=0.14.1,<0.15.0", "quicksand-qemu>=0.5.10,<0.6.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["quicksand_agent"]
 artifacts = [
+    "quicksand_agent/images/*.qcow2",
     "quicksand_agent/images/manifest.json",
-    "quicksand_agent/images/overlays/*.qcow2",
+]
+exclude = [
+    "quicksand_agent/docker",
 ]
 
 [project.entry-points."quicksand.images"]
 quicksand-agent = "quicksand_agent:image"
 
-
 [tool.hatch.build.targets.wheel.hooks.custom]
 
 [tool.uv.sources]
 quicksand-core = { workspace = true }
+quicksand-kernel = { workspace = true }
 quicksand-qemu = { workspace = true }
-quicksand-ubuntu = { workspace = true }

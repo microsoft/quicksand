@@ -40,8 +40,6 @@ ALIASES: dict[str, list[str]] = {
     "kernel": ["quicksand-kernel"],
     "dev": [
         "quicksand-image-tools",
-        "quicksand-overlay-scaffold",
-        "quicksand-base-scaffold",
         "quicksand-kernel",
     ],
 }

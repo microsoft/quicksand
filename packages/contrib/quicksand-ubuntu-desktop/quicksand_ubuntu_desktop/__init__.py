@@ -26,7 +26,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Unpack
 
-from quicksand_core import Sandbox
+from quicksand_core import ResolvedImage, Sandbox, resolve_packaged_image
 from quicksand_core._types import SandboxConfigParams
 
 try:
@@ -43,24 +43,14 @@ _IMAGES_DIR = _PACKAGE_DIR / "images"
 
 
 class _UbuntuDesktopImageProvider:
-    """ImageProvider for the bundled Ubuntu Desktop overlay."""
+    """ImageProvider for the bundled Ubuntu Desktop pristine image."""
 
     name = "ubuntu-desktop"
-    type = "overlay"
+    type = "pristine"
     images_dir = _IMAGES_DIR
 
-    def resolve(self, arch: str | None = None):
-        from quicksand_core.qemu.image_resolver import ImageResolver
-
-        if not (_IMAGES_DIR / "manifest.json").exists():
-            from quicksand_core._auto_install import auto_install_images
-
-            if not auto_install_images("quicksand-ubuntu-desktop", _IMAGES_DIR):
-                raise FileNotFoundError(
-                    "No bundled save found. If you installed from PyPI, download images with:\n"
-                    "  quicksand install quicksand-ubuntu-desktop"
-                )
-        return ImageResolver()._resolve_save(_IMAGES_DIR)
+    def resolve(self, arch: str | None = None) -> ResolvedImage:
+        return resolve_packaged_image(self.name, "quicksand-ubuntu-desktop", _IMAGES_DIR, arch=arch)
 
 
 # Module-level instance — registered as quicksand.images entry point

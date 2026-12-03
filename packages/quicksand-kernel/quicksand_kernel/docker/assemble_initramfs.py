@@ -36,11 +36,19 @@ BOOT_MODULES = [
     "ext4",
 ]
 
-# Loaded on demand by /run/quicksand/modprobe when a mount is requested.
+# Loaded on demand by /run/quicksand/modprobe when a mount or desktop boot requests them.
 ONDEMAND_MODULES = [
     "9pnet_virtio",
     "9p",
     "cifs",
+    # Desktop display and input devices (virtio-gpu, USB tablet, VirtIO keyboard)
+    "virtio_gpu",
+    "virtio_input",
+    "evdev",
+    "uinput",
+    "ehci_pci",
+    "usbhid",
+    "hid_generic",
 ]
 
 # Whole directories shipped for the crypto and NLS modules cifs requests

@@ -25,6 +25,17 @@
 
 const GUEST_DNS: &str = "10.0.2.3";
 const DEFAULT_HOSTNAME: &str = "quicksand";
+const BOOT_HOOK: &str = "/etc/quicksand/boot";
+
+/// True if `path` exists, is a regular file, and has any execute bit set.
+#[cfg(unix)]
+fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.is_file() && (meta.permissions().mode() & 0o111 != 0),
+        Err(_) => false,
+    }
+}
 
 /// Create standard Linux procfs stdio symlinks inside a freshly mounted `/dev`.
 ///
@@ -156,8 +167,9 @@ fn resolve_module_targets(
 #[cfg(target_os = "linux")]
 mod imp {
     use super::{
-        DEFAULT_HOSTNAME, cmdline_has_token, create_dev_stdio_symlinks, normalize_mod_name,
-        parse_modprobe_args, resolve_module_targets, write_etc_defaults,
+        BOOT_HOOK, DEFAULT_HOSTNAME, cmdline_has_token, create_dev_stdio_symlinks,
+        is_executable_file, normalize_mod_name, parse_modprobe_args, resolve_module_targets,
+        write_etc_defaults,
     };
     use std::collections::{HashMap, HashSet};
     use std::ffi::CString;
@@ -692,6 +704,35 @@ mod imp {
         }
     }
 
+    /// Spawn an optional image-provided boot hook (`/etc/quicksand/boot`) in
+    /// the background so desktop/service images can start daemons without
+    /// blocking guest-agent startup. PID 1 reaps any exited children.
+    fn spawn_boot_hook() {
+        let hook = Path::new(BOOT_HOOK);
+        if !is_executable_file(hook) {
+            return;
+        }
+        let mut cmd = Command::new(hook);
+        cmd.env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        );
+        if let Ok(log_file) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/var/log/quicksand-boot.log")
+        {
+            if let Ok(stderr_file) = log_file.try_clone() {
+                cmd.stdout(std::process::Stdio::from(log_file))
+                    .stderr(std::process::Stdio::from(stderr_file));
+            }
+        }
+        match cmd.spawn() {
+            Ok(child) => log(&format!("spawned {} (pid {})", BOOT_HOOK, child.id())),
+            Err(e) => log(&format!("warning: spawn {}: {}", BOOT_HOOK, e)),
+        }
+    }
+
     fn install_signal_handlers() {
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
@@ -839,6 +880,7 @@ mod imp {
             }
         }
         setup_post_switch_root();
+        spawn_boot_hook();
         log(&format!("switched root in {:?}", t0.elapsed()));
         run_agent_forever();
     }
@@ -852,8 +894,9 @@ fn main() {
 #[cfg(not(target_os = "linux"))]
 fn main() {
     #[cfg(unix)]
-    let _ = create_dev_stdio_symlinks;
+    let _ = (create_dev_stdio_symlinks, is_executable_file);
     let _ = (
+        BOOT_HOOK,
         write_etc_defaults,
         normalize_mod_name,
         glob_match,
@@ -964,6 +1007,32 @@ mod tests {
             "127.0.0.1 custom\n"
         );
         assert!(!dir.join("resolv.conf").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_executable_file_checks_mode_and_file_type() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "quicksand-init-boot-hook-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let hook = dir.join("boot");
+        assert!(!is_executable_file(&hook));
+        assert!(!is_executable_file(&dir));
+
+        std::fs::write(&hook, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable_file(&hook));
+
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable_file(&hook));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

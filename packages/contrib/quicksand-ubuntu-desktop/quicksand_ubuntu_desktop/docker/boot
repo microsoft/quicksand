@@ -1,0 +1,34 @@
+#!/bin/sh
+# Boot hook run by quicksand-init in the background after switch_root.
+# Loads GPU/input kernel modules and starts udev, dbus, Xorg, and Xfce4.
+set -u
+
+export DISPLAY=:0
+export LIBGL_ALWAYS_SOFTWARE=1
+
+mount -o remount,ptmxmode=666 /dev/pts 2>/dev/null || true
+
+if [ -x /run/quicksand/modprobe ]; then
+    /run/quicksand/modprobe virtio_gpu virtio_input evdev uinput ehci_pci usbhid hid_generic || true
+fi
+
+if [ -x /lib/systemd/systemd-udevd ]; then
+    /lib/systemd/systemd-udevd --daemon
+    udevadm trigger --subsystem-match=drm --action=add 2>/dev/null || true
+    udevadm trigger --subsystem-match=input --action=add 2>/dev/null || true
+    udevadm settle --timeout=5 2>/dev/null || true
+fi
+
+mkdir -p /run/dbus
+dbus-daemon --system --fork 2>/dev/null || true
+
+/usr/bin/Xorg :0 vt1 -nolisten tcp -noreset &
+
+i=0
+while [ ! -S /tmp/.X11-unix/X0 ] && [ "$i" -lt 100 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+
+su - quicksand -c "DISPLAY=:0 LIBGL_ALWAYS_SOFTWARE=1 dbus-run-session startxfce4" &
+wait
