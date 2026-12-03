@@ -64,7 +64,9 @@ def _load_dockerignore_rules(
             line = line[1:].strip()
         if not line:
             continue
-        cleaned = posixpath.normpath(line.replace("\\", "/")).lstrip("/")
+        if os.name == "nt":
+            line = line.replace("\\", "/")
+        cleaned = posixpath.normpath(line).lstrip("/")
         if cleaned and cleaned != ".":
             rules.append((negated, cleaned))
     return ignore_file, rules
@@ -74,7 +76,8 @@ def _dockerignore_pattern_to_regex(pattern: str):
     """Compile a Docker `.dockerignore` glob pattern to an anchored regex.
 
     Unlike Python's ``fnmatch``, Docker's ``*`` and ``?`` do not cross ``/``,
-    while ``**`` matches zero or more path segments.
+    while ``**`` matches zero or more path segments. On POSIX, ``\\`` escapes
+    the following character per Go's ``filepath.Match``.
     """
     import re
 
@@ -83,7 +86,10 @@ def _dockerignore_pattern_to_regex(pattern: str):
     n = len(pattern)
     while i < n:
         c = pattern[i]
-        if c == "*":
+        if c == "\\" and os.name != "nt" and i + 1 < n:
+            out.append(re.escape(pattern[i + 1]))
+            i += 2
+        elif c == "*":
             if i + 1 < n and pattern[i + 1] == "*":
                 if i + 2 < n and pattern[i + 2] == "/":
                     out.append("(?:.*/)?")
@@ -361,6 +367,44 @@ def _write_python_index_secret(tmpdir: Path) -> Path | None:
     return secret_path
 
 
+def _read_buildhash(path: Path) -> tuple[str | None, dict | None]:
+    """Read ``(content_hash, cached_oci_config)`` from a ``.buildhash`` sidecar."""
+    import json
+
+    if not path.is_file():
+        return None, None
+    raw = path.read_text().strip()
+    if not raw:
+        return None, None
+    if raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return None, None
+        if isinstance(data, dict):
+            h = data.get("hash")
+            cfg = data.get("config")
+            return (h if isinstance(h, str) else None), (cfg if isinstance(cfg, dict) else None)
+        return None, None
+    return raw, None
+
+
+def _write_buildhash(path: Path, content_hash: str, oci_config: dict | None = None) -> None:
+    """Atomically write ``.buildhash`` with the build hash and optional OCI config."""
+    import json
+
+    payload: dict[str, object] = {"hash": content_hash}
+    if oci_config is not None:
+        payload["config"] = oci_config
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(json.dumps(payload, indent=2) + "\n")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def build_image(
     dockerfile: str | Path,
     output_path: Path | None = None,
@@ -424,11 +468,15 @@ def build_image(
     context_dir = dockerfile_path.parent
     resolved_ctx = context_dir.resolve()
     explicit_output = output_path is not None
+    if not explicit_output and cache.resolve() == resolved_ctx:
+        raise ValueError(
+            f"cache_dir ({cache}) cannot be the Docker build context root ({context_dir}); "
+            "use a subdirectory or a directory outside the context."
+        )
     exclude_paths: set[Path] = set()
     if output_path is not None:
         exclude_paths.add(output_path)
         exclude_paths.add(output_path.with_name(output_path.name + ".buildhash"))
-        exclude_paths.add(output_path.with_name(output_path.name + ".manifest.json"))
     else:
         exclude_paths.add(cache)
     if manifest_path is not None:
@@ -449,29 +497,19 @@ def build_image(
         output_path = cache / f"custom-{content_hash}.qcow2"
 
     hash_sidecar = output_path.with_name(output_path.name + ".buildhash")
-    manifest_sidecar = output_path.with_name(output_path.name + ".manifest.json")
 
-    # Check cache
+    # Check cache: require matching .buildhash (and cached OCI config when manifest_path is set)
     if output_path.exists():
-        manifest_ok = (
-            manifest_path is None
-            or manifest_sidecar.exists()
-            or (explicit_output and manifest_path.exists())
-        )
-
-        if explicit_output:
-            cached_hash = hash_sidecar.read_text().strip() if hash_sidecar.exists() else None
-            stale = cached_hash != content_hash or not manifest_ok
-        else:
-            stale = not manifest_ok
+        cached_hash, cached_config = _read_buildhash(hash_sidecar)
+        manifest_ok = manifest_path is None or cached_config is not None
+        stale = cached_hash != content_hash or not manifest_ok
         if force or stale:
             reason = "forced" if force else "inputs changed"
             log.info("Rebuilding image (%s): %s", reason, output_path)
-            output_path.unlink()
         else:
-            if manifest_path is not None and manifest_sidecar.exists():
+            if manifest_path is not None:
                 manifest_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(manifest_sidecar, manifest_path)
+                manifest_path.write_text(json.dumps({"config": cached_config}, indent=2) + "\n")
             log.info("Using cached image: %s", output_path)
             return output_path
 
@@ -531,8 +569,6 @@ def build_image(
 
             if manifest_path is not None:
                 manifest_json = json.dumps({"config": oci_config or {}}, indent=2) + "\n"
-                manifest_sidecar.parent.mkdir(parents=True, exist_ok=True)
-                manifest_sidecar.write_text(manifest_json)
                 manifest_path.parent.mkdir(parents=True, exist_ok=True)
                 manifest_path.write_text(manifest_json)
 
@@ -541,7 +577,11 @@ def build_image(
             _remove_docker_image(tag)
 
     log.info("[5/5] Done!")
-    hash_sidecar.write_text(content_hash)
+    _write_buildhash(
+        hash_sidecar,
+        content_hash,
+        oci_config=(oci_config or {}) if manifest_path is not None else None,
+    )
     final_size_mb = output_path.stat().st_size / (1024 * 1024)
     log.info("Output: %s (%.1f MB)", output_path, final_size_mb)
     return output_path
@@ -789,14 +829,19 @@ zerofree /tmp/rootfs.ext4
         if returncode != 0:
             raise RuntimeError(f"Failed to create ext4 image in Docker (exit code {returncode})")
 
-        # Copy image file out of container
-        result = subprocess.run(
-            ["docker", "cp", f"{container_name}:{container_output}", str(output_path)],
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            raise RuntimeError(f"Failed to copy image from container:\n{result.stderr}")
+        # Copy image file out of container to a sibling temp file, then atomically replace
+        tmp_output = output_path.with_name(f".{output_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            result = subprocess.run(
+                ["docker", "cp", f"{container_name}:{container_output}", str(tmp_output)],
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(f"Failed to copy image from container:\n{result.stderr}")
+            os.replace(tmp_output, output_path)
+        finally:
+            tmp_output.unlink(missing_ok=True)
 
     finally:
         # Always clean up the container and any anonymous volumes

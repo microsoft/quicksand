@@ -852,6 +852,104 @@ def test_resolve_packaged_image_skips_auto_install_for_foreign_arch(tmp_path, mo
     assert auto_called is False
 
 
+def test_dockerignore_unix_backslash_escape(tmp_path):
+    """On POSIX, `file\\*.txt` escapes `*` rather than acting as a path separator."""
+    import os
+
+    from quicksand_image_tools.build import _context_hash, _stage_build_context
+
+    if os.name == "nt":
+        pytest.skip("POSIX backslash escape semantics")
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\nCOPY file/data.txt /app/\n")
+    (ctx / ".dockerignore").write_text("file\\*.txt\n")
+    (ctx / "file").mkdir()
+    data = ctx / "file" / "data.txt"
+    data.write_text("v1")
+    (ctx / "file*.txt").write_text("literal-star")
+
+    h1 = _context_hash(ctx, dockerfile=df)
+    data.write_text("v2")
+    h2 = _context_hash(ctx, dockerfile=df)
+    assert h1 != h2
+
+    staged = tmp_path / "staged"
+    _stage_build_context(ctx, staged, dockerfile=df, extra_context_files={"extra": b"1"})
+    assert (staged / "file" / "data.txt").read_text() == "v2"
+    assert not (staged / "file*.txt").exists()
+
+
+def test_build_image_rejects_cache_dir_equal_to_context_root(tmp_path, monkeypatch):
+    """`--cache-dir .` (equal to build context root) is rejected."""
+    from quicksand_image_tools.build import build_image
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\n")
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/docker")
+
+    with pytest.raises(ValueError, match="cannot be the Docker build context root"):
+        build_image(df, cache_dir=ctx)
+
+
+def test_build_image_fixed_output_invalidates_stale_manifest_and_leaves_no_extra_sidecar(
+    tmp_path, monkeypatch
+):
+    """Rebuilding fixed output_path without manifest invalidates old config; no extra sidecar."""
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    out_dir = tmp_path / "images"
+    out_qcow2 = out_dir / "demo-arm64.qcow2"
+    manifest = out_dir / "manifest-arm64.json"
+    builds: list[str] = []
+
+    def _fake_docker_build(df_p, build_ctx, tag, **kw):
+        builds.append(df_p.read_text().strip())
+
+    def _fake_inspect(tag, platform=None):
+        mode = "a" if "MODE=a" in df.read_text() else "b"
+        return {"env": {"MODE": mode}}
+
+    monkeypatch.setattr(build_mod.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(build_mod, "_run_docker_build", _fake_docker_build)
+    monkeypatch.setattr(build_mod, "_inspect_oci_config", _fake_inspect)
+    monkeypatch.setattr(
+        build_mod,
+        "_create_and_export_container",
+        lambda tag, tmpdir, platform=None: (tmpdir / "rootfs.tar").write_bytes(b"tar"),
+    )
+    monkeypatch.setattr(
+        build_mod,
+        "rootfs_tar_to_qcow2",
+        lambda tar, out, log=None, **kw: out.write_bytes(b"qcow2"),
+    )
+    monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
+
+    # 1. Build A with manifest
+    df.write_text("FROM scratch\nENV MODE=a\n")
+    build_mod.build_image(df, output_path=out_qcow2, manifest_path=manifest)
+    assert json.loads(manifest.read_text())["config"]["env"] == {"MODE": "a"}
+    assert not out_qcow2.with_name(out_qcow2.name + ".manifest.json").exists()
+
+    # 2. Rebuild B at same output_path WITHOUT manifest
+    df.write_text("FROM scratch\nENV MODE=b\n")
+    build_mod.build_image(df, output_path=out_qcow2)
+    assert len(builds) == 2
+
+    # 3. Request B WITH manifest: must rebuild and write B's config, NOT A's stale config
+    build_mod.build_image(df, output_path=out_qcow2, manifest_path=manifest)
+    assert len(builds) == 3
+    assert json.loads(manifest.read_text())["config"]["env"] == {"MODE": "b"}
+    assert not out_qcow2.with_name(out_qcow2.name + ".manifest.json").exists()
+
+
 def test_agent_source_hash_ignores_ancestor_target_directory(tmp_path, monkeypatch):
     """_agent_source_hash only excludes `target/` relative to agent_dir, not ancestor dirs."""
     from quicksand_image_tools import build as build_mod
