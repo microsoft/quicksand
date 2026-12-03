@@ -62,6 +62,35 @@ Each stored image is a directory:
 └── image.qcow2       # root filesystem
 ```
 
+## Portable single-file `.qsi` images
+
+You can package any local image into a single `.qsi` archive to share with teammates, store in CI artifacts, or boot directly without registering it in a store:
+
+```bash
+# Build straight to a portable .qsi file
+quicksand dev build-image python:3.12 -o python312.qsi
+
+# Or export an existing local image
+quicksand dev export-image py312 -o python312.qsi
+```
+
+Launch a `.qsi` file directly from Python or the CLI:
+
+```python
+from quicksand import Sandbox, inspect_qsi, pack_qsi
+
+manifest = inspect_qsi("python312.qsi")
+
+async with Sandbox(image="python312.qsi") as sb:
+    result = await sb.execute("python --version")
+```
+
+```bash
+quicksand run ./python312.qsi
+```
+
+A `.qsi` file is an uncompressed (`ZIP_STORED`) ZIP archive containing `manifest.json`, `image.qcow2`, and optional `image.kernel` / `image.initrd`. On first boot it is verified and unpacked once into `~/.quicksand/cache/qsi/<sha256>/`, so repeat boots are instant and `save()` / restore work across macOS, Linux, and Windows (use `quicksand clean --global` to clear the cache).
+
 ## Scaffold an image package
 
 To author a publishable image package, scaffold a starter package:

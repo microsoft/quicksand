@@ -22,6 +22,7 @@ from pathlib import Path
 
 from .._types import FilePatterns, ImageConfig, LocalImageManifest, ResolvedImage, SaveManifest
 from ..host.arch import Architecture, _detect_architecture
+from .qsi import is_qsi_path, unpack_qsi
 
 logger = logging.getLogger("quicksand.image")
 
@@ -604,7 +605,13 @@ def _verify_manifest_digests(candidate: ResolvedImage, manifest: SaveManifest) -
 
 def _is_explicit_path(image: str) -> bool:
     """True when *image* specifies a filesystem path rather than a bare store name."""
-    return image in (".", "..") or "/" in image or "\\" in image or Path(image).is_absolute()
+    return (
+        image in (".", "..")
+        or "/" in image
+        or "\\" in image
+        or Path(image).is_absolute()
+        or is_qsi_path(image)
+    )
 
 
 def local_image_search_dirs() -> list[Path]:
@@ -692,6 +699,11 @@ class ImageResolver:
                 f"Tar save files are no longer supported: {explicit}\n"
                 f"Extract the archive first: tar xzf {explicit}"
             )
+        if explicit.is_file() and is_qsi_path(explicit):
+            logger.info("Found .qsi image archive: %s", explicit)
+            unpacked_dir = unpack_qsi(explicit)
+            resolved = self._resolve_local_image(unpacked_dir, arch=arch)
+            return dataclasses.replace(resolved, local_dir=explicit.resolve())
         if explicit.is_dir():
             if (explicit / FilePatterns.MANIFEST).exists() and (
                 explicit / FilePatterns.OVERLAYS_DIR
@@ -958,17 +970,38 @@ class ImageResolver:
                 return matched[0], matched[1], matched[2], None
 
         if manifest.base_path:
-            explicit_dir = Path(manifest.base_path)
+            explicit_path = Path(manifest.base_path)
             try:
-                resolved_explicit = explicit_dir.resolve()
+                resolved_explicit = explicit_path.resolve()
             except OSError:
-                resolved_explicit = explicit_dir
-            if resolved_explicit not in tried_dirs and is_local_image_dir(explicit_dir):
-                matched = _try_candidate(
-                    lambda d=explicit_dir: self._resolve_local_image(d, arch=arch)
+                resolved_explicit = explicit_path
+            if resolved_explicit not in tried_dirs:
+                if is_qsi_path(explicit_path) and explicit_path.is_file():
+                    matched = _try_candidate(
+                        lambda p=explicit_path: dataclasses.replace(
+                            self._resolve_local_image(unpack_qsi(p), arch=arch),
+                            local_dir=p.resolve(),
+                        )
+                    )
+                    if matched is not None:
+                        return matched[0], matched[1], matched[2], None
+                elif is_local_image_dir(explicit_path):
+                    matched = _try_candidate(
+                        lambda d=explicit_path: self._resolve_local_image(d, arch=arch)
+                    )
+                    if matched is not None:
+                        return matched[0], matched[1], matched[2], None
+
+        if is_qsi_path(parent_name) and Path(parent_name).is_file():
+            qsi_file = Path(parent_name)
+            matched = _try_candidate(
+                lambda p=qsi_file: dataclasses.replace(
+                    self._resolve_local_image(unpack_qsi(p), arch=arch),
+                    local_dir=p.resolve(),
                 )
-                if matched is not None:
-                    return matched[0], matched[1], matched[2], None
+            )
+            if matched is not None:
+                return matched[0], matched[1], matched[2], None
 
         if manifest.base_source is None:
             matched = _try_candidate(lambda: self._resolve_package_by_name(parent_name, arch=arch))
