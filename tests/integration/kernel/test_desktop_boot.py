@@ -37,7 +37,7 @@ _DESKTOP_SPECS = {
     ),
     "alpine-desktop": (
         REPO / "packages" / "contrib" / "quicksand-alpine-desktop" / "quicksand_alpine_desktop",
-        4 * 1024,
+        5 * 1024,
         chromium_ca_distrust_files,
     ),
 }

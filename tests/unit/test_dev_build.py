@@ -3381,3 +3381,40 @@ def test_build_image_reusing_snapshot_dir_with_hardlink_succeeds(tmp_path, monke
         force=True,
     )
     assert (snap / "image.qcow2").read_bytes() == b"gen-2"
+
+
+def test_build_image_excludes_in_context_cache_dir_even_with_explicit_output(tmp_path, monkeypatch):
+    """In-context --cache-dir is excluded from staged Docker context even when -o is passed."""
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\nCOPY . /app\n")
+    cache_dir = ctx / "cache"
+    cache_dir.mkdir()
+    (cache_dir / "old-cached.qcow2").write_bytes(b"stale-cached-disk")
+    out = tmp_path / "out.qcow2"
+
+    seen_context_files: list[str] = []
+
+    def _capture_docker_build(eff_df, build_ctx, tag, **kw):
+        seen_context_files.extend(
+            p.relative_to(build_ctx).as_posix() for p in build_ctx.rglob("*") if p.is_file()
+        )
+
+    monkeypatch.setattr(build_mod.shutil, "which", lambda cmd: "/usr/bin/docker")
+    monkeypatch.setattr(build_mod, "_run_docker_build", _capture_docker_build)
+    monkeypatch.setattr(
+        build_mod,
+        "_create_and_export_container",
+        lambda tag, tmpdir, **kw: (tmpdir / "rootfs.tar").write_bytes(b"tar"),
+    )
+    monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
+    monkeypatch.setattr(
+        build_mod, "rootfs_tar_to_qcow2", lambda tar, dst, **kw: dst.write_bytes(b"new-disk")
+    )
+
+    build_mod.build_image(df, output_path=out, cache_dir=cache_dir, platform="linux/amd64")
+    assert "Dockerfile" in seen_context_files
+    assert not any(f.startswith("cache/") for f in seen_context_files)

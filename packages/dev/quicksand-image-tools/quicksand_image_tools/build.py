@@ -855,7 +855,12 @@ def _same_path_or_entry(a: Path, b: Path) -> bool:
         return os.path.normcase(ra.name) == os.path.normcase(rb.name)
     if sys.platform == "darwin":
         return ra.name.lower() == rb.name.lower()
-    return ra.name == rb.name
+    if ra.name == rb.name:
+        return True
+    try:
+        return ra.exists() and rb.exists() and os.path.samefile(ra, rb)
+    except OSError:
+        return False
 
 
 def _output_lock(output_path: Path):
@@ -1031,7 +1036,7 @@ def build_image(
     if output_path is not None:
         exclude_paths.add(output_path)
         exclude_paths.add(output_path.with_name(output_path.name + ".buildhash"))
-    else:
+    if cache.resolve() != resolved_ctx:
         exclude_paths.add(cache)
     if manifest_path is not None:
         exclude_paths.add(manifest_path)

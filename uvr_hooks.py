@@ -336,6 +336,10 @@ class Hooks(ReleaseHook):
             print("Building pure wheels for contrib packages...")
             _build_pure_wheels(dist)
 
+        if dist.is_dir():
+            print("Verifying final wheel sizes against GitHub Release asset limit...")
+            _validate_wheel_sizes(dist)
+
     def post_build(self) -> None:
         """Local builds — delegate to retag."""
         self.retag()
