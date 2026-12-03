@@ -232,6 +232,12 @@ def resolve_packaged_image(
                     "the wrong architecture variant.\n"
                     f"Reinstall with:  quicksand install {package_name}"
                 )
+            if resolved_arch != host_arch:
+                raise FileNotFoundError(
+                    f"Image '{name}' for {resolved_arch} not found. Available: {available_str}\n"
+                    f"Installed '{package_name}' only bundles the host architecture ({host_arch}). "
+                    f"Install the {resolved_arch} wheel or build on a {resolved_arch} host."
+                )
             raise FileNotFoundError(
                 f"Image '{name}' for {resolved_arch} not found. Available: {available_str}\n"
                 f"Reinstall with:  quicksand install {package_name}"
@@ -932,7 +938,7 @@ class ImageResolver:
         cls, name: str, *, arch: str | None = None
     ) -> ResolvedImage | None:
         """Look up a packaged base image by entry-point name."""
-        last_error: RuntimeError | FileNotFoundError | None = None
+        last_error: RuntimeError | FileNotFoundError | ValueError | None = None
         for ep in entry_points(group="quicksand.images"):
             if ep.name != name:
                 continue
@@ -943,10 +949,10 @@ class ImageResolver:
                     result = dataclasses.replace(result, name=name, source="package")
                 logger.info("Resolved base image via entry point: %s", name)
                 return result
-            except (RuntimeError, FileNotFoundError) as exc:
-                # Preserve actionable resolution errors (e.g. missing quicksand-kernel
-                # or cross-arch wheel mismatch) rather than hiding them behind
-                # a generic "Image not found" error.
+            except (RuntimeError, FileNotFoundError, ValueError) as exc:
+                # Preserve actionable resolution errors (e.g. missing quicksand-kernel,
+                # cross-arch wheel mismatch, or ambiguous packaged disks) rather than
+                # hiding them behind a generic "Image not found" error.
                 last_error = exc
                 logger.debug("Entry point %s raised %s: %s", ep.name, type(exc).__name__, exc)
                 continue

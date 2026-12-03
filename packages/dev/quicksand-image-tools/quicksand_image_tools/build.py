@@ -885,6 +885,11 @@ def build_image(
         exclude_paths.add(manifest_path)
     exclude_paths.add(_default_lock_dir())
 
+    if output_path is not None and output_path.parent.resolve().is_relative_to(resolved_ctx):
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+    if manifest_path is not None and manifest_path.parent.resolve().is_relative_to(resolved_ctx):
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+
     in_context_excludes = {p for p in exclude_paths if p.resolve().is_relative_to(resolved_ctx)}
     scratch_parent = _select_scratch_parent(
         resolved_ctx, preferred=cache if not explicit_output else output_path.parent

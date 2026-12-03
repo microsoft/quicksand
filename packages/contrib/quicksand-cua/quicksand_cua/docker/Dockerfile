@@ -10,9 +10,7 @@ FROM ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
 
-RUN --mount=type=secret,id=python_indexes \
-    if [ -f /run/secrets/python_indexes ]; then . /run/secrets/python_indexes; fi \
-    && apt-get update --error-on=any && apt-get install -y --no-install-recommends \
+RUN apt-get update --error-on=any && apt-get install -y --no-install-recommends \
         iproute2 iputils-ping \
         sudo curl ca-certificates \
         cifs-utils e2fsprogs \
@@ -25,20 +23,25 @@ RUN --mount=type=secret,id=python_indexes \
     && chmod 440 /etc/sudoers.d/quicksand \
     && curl -LsSf https://astral.sh/uv/0.13.4/install.sh -o /tmp/uv-install.sh \
     && UV_INSTALL_DIR=/usr/local/bin sh /tmp/uv-install.sh \
-    && rm /tmp/uv-install.sh \
+    && rm /tmp/uv-install.sh
+
+RUN --mount=type=secret,id=python_indexes \
+    if [ -f /run/secrets/python_indexes ]; then . /run/secrets/python_indexes; fi \
     && /usr/local/bin/uv venv /opt/python --python 3.12 --seed \
     && /usr/local/bin/uv pip install --python /opt/python/bin/python \
         'pip>=26.2.2' 'certifi>=2026.10.19' \
-    && find /opt/python/bin -maxdepth 1 \( -type f -o -type l \) -executable \
+    && /opt/python/bin/pip install --no-cache-dir \
+        'certifi>=2026.10.19' requests 'pyyaml>=6.0' 'ddgs>=9.11.2' 'markitdown[all]>=0.1.5' \
+        playwright 'flake8==7.1.1' \
+    && rm -rf /root/.cache/pip /root/.cache/uv /tmp/*
+
+RUN find /opt/python/bin -maxdepth 1 \( -type f -o -type l \) -executable \
         -exec ln -sf {} /usr/local/bin/ \; \
     && mkdir -p /usr/lib/python3/dist-packages \
     && echo /opt/python/lib/python3.12/site-packages \
         > /usr/lib/python3/dist-packages/quicksand-venv.pth \
     && printf 'export VIRTUAL_ENV=/opt/python\nexport PATH=/opt/python/bin:$PATH\n' \
         > /etc/profile.d/python-venv.sh \
-    && /opt/python/bin/pip install --no-cache-dir \
-        'certifi>=2026.10.19' requests 'pyyaml>=6.0' 'ddgs>=9.11.2' 'markitdown[all]>=0.1.5' \
-        playwright 'flake8==7.1.1' \
     && /opt/python/bin/python3 -c \
         'from pathlib import Path; import playwright; (Path(playwright.__file__).parent / "driver" / "node").unlink()' \
     && case "$(uname -m)" in \
@@ -63,7 +66,7 @@ RUN --mount=type=secret,id=python_indexes \
     && /opt/python/bin/python3 -c 'import playwright; print("playwright OK")' \
     && which Xvfb && which x11vnc && test -x /usr/local/bin/chromium \
     && apt-get clean \
-    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /root/.cache/pip /root/.cache/uv /root/.cache/ms-playwright /tmp/* \
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /root/.cache/ms-playwright /tmp/* \
     && rm -rf /opt/playwright/chromium_headless_shell-* \
     && rm -f /usr/lib/*/libvulkan_*.so* /usr/lib/*/libnode.so*
 

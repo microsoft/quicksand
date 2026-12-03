@@ -2043,9 +2043,11 @@ async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(mon
         assert not exec_called
 
 
-def test_find_packaged_qcow2_rejects_ambiguous_arch_matches(tmp_path):
-    """Multiple non-exact *-<arch>.qcow2 files raise ValueError instead of picking arbitrarily."""
-    from quicksand_core.qemu.image_resolver import _find_packaged_qcow2
+def test_find_packaged_qcow2_rejects_ambiguous_arch_matches(tmp_path, monkeypatch):
+    """Multiple non-exact *-<arch>.qcow2 files raise ValueError through _resolve_package_by_name."""
+    from types import SimpleNamespace
+
+    from quicksand_core.qemu import image_resolver as ir
 
     images_dir = tmp_path / "images"
     images_dir.mkdir()
@@ -2053,7 +2055,51 @@ def test_find_packaged_qcow2_rejects_ambiguous_arch_matches(tmp_path):
     (images_dir / "demo-2.0-amd64.qcow2").write_bytes(b"new")
 
     with pytest.raises(ValueError, match="Ambiguous packaged images"):
-        _find_packaged_qcow2(images_dir, "demo", "amd64")
+        ir._find_packaged_qcow2(images_dir, "demo", "amd64")
+
+    class _FakeProvider:
+        def resolve(self, arch=None):
+            return ir.resolve_packaged_image("demo", "quicksand-demo", images_dir, arch="amd64")
+
+    fake_ep = SimpleNamespace(name="demo", load=lambda: _FakeProvider())
+    monkeypatch.setattr(ir, "entry_points", lambda group: [fake_ep])
+
+    with pytest.raises(ValueError, match="Ambiguous packaged images"):
+        ir.ImageResolver._resolve_package_by_name("demo", arch="amd64")
+
+
+def test_build_image_in_context_new_output_dir_hits_cache_on_second_run(tmp_path, monkeypatch):
+    """Creating an in-context output subdir does not invalidate the first build's .buildhash."""
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    (ctx / "Dockerfile").write_text("FROM scratch\n")
+    out = ctx / "dist" / "image.qcow2"
+
+    build_calls = 0
+
+    def _fake_docker_build(*a, **kw):
+        nonlocal build_calls
+        build_calls += 1
+
+    monkeypatch.setattr(build_mod, "_run_docker_build", _fake_docker_build)
+    monkeypatch.setattr(
+        build_mod,
+        "_create_and_export_container",
+        lambda tag, tmpdir, platform=None: (tmpdir / "rootfs.tar").write_bytes(b"tar"),
+    )
+    monkeypatch.setattr(
+        build_mod,
+        "rootfs_tar_to_qcow2",
+        lambda tar, target, log=None, min_fs_size_mb=None: target.write_bytes(b"qcow2"),
+    )
+    monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
+
+    build_mod.build_image(ctx, output_path=out, platform="linux/amd64")
+    assert out.with_name(out.name + ".buildhash").exists()
+    build_mod.build_image(ctx, output_path=out, platform="linux/amd64")
+    assert build_calls == 1
 
 
 def test_scaffold_excludes_generated_disks_from_sdist(tmp_path):
