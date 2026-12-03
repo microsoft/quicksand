@@ -1346,6 +1346,110 @@ def test_find_packaged_qcow2_rejects_unqualified_fallback_for_foreign_arch(tmp_p
     assert _find_packaged_qcow2(tmp_path, "custom", "arm64", host_arch="arm64") is None
 
 
+def test_python_index_cache_key_handles_multi_url_lists(monkeypatch):
+    """Multi-URL PIP_EXTRA_INDEX_URL lists with ports, queries, and creds fingerprint cleanly."""
+    from quicksand_image_tools import build as build_mod
+
+    for var in build_mod._PYTHON_INDEX_VARIABLES:
+        monkeypatch.delenv(var, raising=False)
+
+    monkeypatch.setenv(
+        "PIP_EXTRA_INDEX_URL",
+        "https://user:secret@mirror1.example:8443/simple?tok=1 https://mirror2.example:443/pkg",
+    )
+    k1 = build_mod._python_index_cache_key()
+    assert "secret" not in k1
+    assert "tok=1" not in k1
+    assert "mirror1.example:8443/simple" in k1
+    assert "mirror2.example:443/pkg" in k1
+
+    monkeypatch.setenv(
+        "PIP_EXTRA_INDEX_URL",
+        "https://user:secret@mirror1.example:8443/simple?tok=1 https://mirror3.example:443/pkg",
+    )
+    k2 = build_mod._python_index_cache_key()
+    assert k1 != k2
+
+
+def test_hash_named_build_retries_when_context_changes_before_lock(tmp_path, monkeypatch):
+    """If context changes before acquiring _output_lock, retry under the new hash path."""
+    import contextlib
+
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\nCOPY data.txt /\n")
+    data = ctx / "data.txt"
+    data.write_text("A\n")
+    cache = tmp_path / "cache"
+    hash_a = build_mod._context_hash(ctx, dockerfile=df, exclude_paths=set())
+    mutated = {"done": False}
+
+    @contextlib.contextmanager
+    def _mutating_lock(path):
+        if not mutated["done"]:
+            mutated["done"] = True
+            data.write_text("B\n")
+        yield
+
+    monkeypatch.setattr(build_mod.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(build_mod, "_output_lock", _mutating_lock)
+    monkeypatch.setattr(build_mod, "_run_docker_build", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        build_mod,
+        "_create_and_export_container",
+        lambda tag, tmpdir, platform=None: (tmpdir / "rootfs.tar").write_bytes(b"tar"),
+    )
+    monkeypatch.setattr(
+        build_mod,
+        "rootfs_tar_to_qcow2",
+        lambda tar, out_p, log=None, **kw: out_p.write_bytes(b"B"),
+    )
+    monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
+
+    out = build_mod.build_image(df, cache_dir=cache)
+    hash_b = build_mod._context_hash(ctx, dockerfile=df, exclude_paths=set())
+    assert out == cache / f"custom-{hash_b}.qcow2"
+    assert not (cache / f"custom-{hash_a}.qcow2").exists()
+
+
+def test_python_index_secret_disables_buildkit_layer_cache_on_switch_back(tmp_path, monkeypatch):
+    """Switching from forwarded indexes back to off still disables BuildKit layer cache."""
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM alpine:3.23\nRUN --mount=type=secret,id=python_indexes true\n")
+    cache = tmp_path / "cache"
+    no_cache_flags: list[bool | None] = []
+
+    monkeypatch.setattr(build_mod.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(
+        build_mod,
+        "_run_docker_build",
+        lambda *a, no_cache=None, **kw: no_cache_flags.append(no_cache),
+    )
+    monkeypatch.setattr(
+        build_mod,
+        "_create_and_export_container",
+        lambda tag, tmpdir, platform=None: (tmpdir / "rootfs.tar").write_bytes(b"tar"),
+    )
+    monkeypatch.setattr(
+        build_mod,
+        "rootfs_tar_to_qcow2",
+        lambda tar, out_p, log=None, **kw: out_p.write_bytes(b"qcow2"),
+    )
+    monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
+
+    monkeypatch.setenv("PIP_INDEX_URL", "https://mirror1.example/simple")
+    build_mod.build_image(df, cache_dir=cache, forward_python_indexes=True)
+    build_mod.build_image(df, cache_dir=cache, forward_python_indexes=False)
+    assert no_cache_flags == [True, True]
+
+
 def test_write_text_atomic_replaces_via_temp_file(tmp_path, monkeypatch):
     """_write_text_atomic publishes via os.replace rather than truncating in-place."""
     from quicksand_image_tools import build as build_mod

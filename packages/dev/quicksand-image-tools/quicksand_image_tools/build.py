@@ -300,20 +300,31 @@ def _stage_build_context(
         dst.chmod(mode)
 
 
-def _python_index_cache_key() -> str:
-    """Return a non-secret fingerprint of configured host Python index URLs."""
+def _sanitize_index_url(token: str) -> str:
+    """Strip credentials and query parameters from a single Python index URL."""
     from urllib.parse import urlsplit
 
+    parsed = urlsplit(token)
+    if not parsed.scheme:
+        return token
+    host = parsed.hostname or ""
+    try:
+        port = f":{parsed.port}" if parsed.port else ""
+    except ValueError:
+        port = ""
+    return f"{parsed.scheme}://{host}{port}{parsed.path}"
+
+
+def _python_index_cache_key() -> str:
+    """Return a non-secret fingerprint of configured host Python index URLs."""
     parts: list[str] = []
     for name in _PYTHON_INDEX_VARIABLES:
         raw = os.environ.get(name)
         if not raw:
             continue
-        parsed = urlsplit(raw)
-        host = parsed.hostname or ""
-        port = f":{parsed.port}" if parsed.port else ""
-        sanitized = f"{parsed.scheme}://{host}{port}{parsed.path}" if parsed.scheme else raw
-        parts.append(f"{name}={sanitized}")
+        tokens = [_sanitize_index_url(tok) for tok in raw.split()]
+        if tokens:
+            parts.append(f"{name}={' '.join(tokens)}")
     return ";".join(parts)
 
 
@@ -658,126 +669,144 @@ def build_image(
             forward_python_indexes=forward_python_indexes,
         )
 
-    if output_path is None:
-        initial_hash = _compute_hash()
-        output_path = cache / f"custom-{initial_hash}.qcow2"
-
-    hash_sidecar = output_path.with_name(output_path.name + ".buildhash")
-
-    with _output_lock(output_path):
-        # Compute hash under the lock so concurrent context edits while waiting
-        # cannot certify a newly built disk under a pre-wait hash.
-        content_hash = _compute_hash()
-
-        # Check cache: require matching .buildhash (and cached OCI config when manifest_path is set)
-        had_existing_output = output_path.exists()
-        if had_existing_output:
-            cached_hash, cached_config = _read_buildhash(hash_sidecar)
-            manifest_ok = manifest_path is None or cached_config is not None
-            stale = cached_hash != content_hash or not manifest_ok
-            if force or stale:
-                reason = "forced" if force else "inputs changed"
-                log.info("Rebuilding image (%s): %s", reason, output_path)
-            else:
-                if manifest_path is not None:
-                    _write_text_atomic(
-                        manifest_path, json.dumps({"config": cached_config}, indent=2) + "\n"
-                    )
-                log.info("Using cached image: %s", output_path)
-                return output_path
-
-        log.info("[1/5] Building Docker image...")
-
-        with tempfile.TemporaryDirectory(
-            prefix="quicksand-build-", ignore_cleanup_errors=True
-        ) as tmpdir:
-            tmpdir_path = Path(tmpdir)
-
-            if extra_context_files or in_context_excludes:
-                build_context = tmpdir_path / "context"
-                _stage_build_context(
-                    context_dir,
-                    build_context,
-                    dockerfile=dockerfile_path,
-                    extra_context_files=extra_context_files or {},
-                    exclude_paths=in_context_excludes,
-                )
-                effective_dockerfile = build_context / dockerfile_path.name
-            else:
-                build_context = context_dir
-                effective_dockerfile = dockerfile_path
-
-            secrets: dict[str, Path] | None = None
-            if forward_python_indexes:
-                secret_file = _write_python_index_secret(tmpdir_path)
-                if secret_file is not None:
-                    secrets = {"python_indexes": secret_file}
-
-            # BuildKit does not invalidate RUN layers when a mounted secret's value
-            # changes; disable layer cache when rebuilding an existing output with
-            # forwarded Python indexes unless the caller opted into a specific mode.
-            effective_no_cache = (
-                no_cache
-                if no_cache is not None
-                else (force or (had_existing_output and bool(secrets)))
-            )
-
-            tag = f"quicksand-build:{content_hash}-{uuid.uuid4().hex[:8]}"
-            _run_docker_build(
-                effective_dockerfile,
-                build_context,
-                tag,
-                platform=effective_platform,
-                log=log,
-                force=force,
-                pull=force if pull is None else pull,
-                no_cache=effective_no_cache,
-                secrets=secrets,
-                buildkit=forward_python_indexes or bool(secrets),
-            )
-
-            try:
-                oci_config = (
-                    _inspect_oci_config(tag, platform=effective_platform)
-                    if manifest_path is not None
-                    else None
-                )
-
-                log.info("[2/5] Exporting filesystem...")
-                _create_and_export_container(tag, tmpdir_path, platform=effective_platform)
-
-                log.info("[3/5] Converting to VM image...")
-                tar_path = tmpdir_path / "rootfs.tar"
-                output_path.parent.mkdir(parents=True, exist_ok=True)
-                # Invalidate any prior sidecar before replacing output_path so a crash
-                # between publishing the new disk and writing the new sidecar cannot
-                # leave the new disk certified under the old hash/config.
-                hash_sidecar.unlink(missing_ok=True)
-                rootfs_tar_to_qcow2(tar_path, output_path, log=log, min_fs_size_mb=min_fs_size_mb)
-
-                if manifest_path is not None:
-                    manifest_json = json.dumps({"config": oci_config or {}}, indent=2) + "\n"
-                    _write_text_atomic(manifest_path, manifest_json)
-
-            finally:
-                log.info("[4/5] Cleaning up...")
-                _remove_docker_image(tag)
-
-        log.info("[5/5] Done!")
-        if _compute_hash() == content_hash:
-            _write_buildhash(
-                hash_sidecar,
-                content_hash,
-                oci_config=(oci_config or {}) if manifest_path is not None else None,
-            )
+    while True:
+        if not explicit_output:
+            initial_hash: str | None = _compute_hash()
+            target_output = cache / f"custom-{initial_hash}.qcow2"
         else:
-            log.warning(
-                "Build context changed during build; skipping cache certification for %s",
-                output_path,
-            )
-        final_size_mb = output_path.stat().st_size / (1024 * 1024)
-        log.info("Output: %s (%.1f MB)", output_path, final_size_mb)
-        return output_path
+            assert output_path is not None
+            initial_hash = None
+            target_output = output_path
+
+        hash_sidecar = target_output.with_name(target_output.name + ".buildhash")
+
+        with _output_lock(target_output):
+            # Compute hash under the lock so concurrent context edits while waiting
+            # cannot certify a newly built disk under a pre-wait hash.
+            content_hash = _compute_hash()
+            if not explicit_output and content_hash != initial_hash:
+                # Context changed while waiting for initial_hash's lock; retry
+                # under the new hash's filename and lock instead of overwriting
+                # custom-<initial_hash>.qcow2 with different contents.
+                continue
+
+            # Check cache: require matching .buildhash (and cached OCI config if requested)
+            if target_output.exists():
+                cached_hash, cached_config = _read_buildhash(hash_sidecar)
+                manifest_ok = manifest_path is None or cached_config is not None
+                stale = cached_hash != content_hash or not manifest_ok
+                if force or stale:
+                    reason = "forced" if force else "inputs changed"
+                    log.info("Rebuilding image (%s): %s", reason, target_output)
+                else:
+                    if manifest_path is not None:
+                        _write_text_atomic(
+                            manifest_path, json.dumps({"config": cached_config}, indent=2) + "\n"
+                        )
+                    log.info("Using cached image: %s", target_output)
+                    return target_output
+
+            log.info("[1/5] Building Docker image...")
+
+            with tempfile.TemporaryDirectory(
+                prefix="quicksand-build-", ignore_cleanup_errors=True
+            ) as tmpdir:
+                tmpdir_path = Path(tmpdir)
+
+                if extra_context_files or in_context_excludes:
+                    build_context = tmpdir_path / "context"
+                    _stage_build_context(
+                        context_dir,
+                        build_context,
+                        dockerfile=dockerfile_path,
+                        extra_context_files=extra_context_files or {},
+                        exclude_paths=in_context_excludes,
+                    )
+                    effective_dockerfile = build_context / dockerfile_path.name
+                else:
+                    build_context = context_dir
+                    effective_dockerfile = dockerfile_path
+
+                secrets: dict[str, Path] | None = None
+                if forward_python_indexes:
+                    secret_file = _write_python_index_secret(tmpdir_path)
+                    if secret_file is not None:
+                        secrets = {"python_indexes": secret_file}
+
+                # BuildKit does not include mounted secret contents in its layer
+                # cache key; disable layer cache when building with forwarded
+                # Python indexes or a Dockerfile referencing id=python_indexes
+                # unless the caller explicitly passed no_cache.
+                try:
+                    uses_python_index_secret = (
+                        "id=python_indexes" in effective_dockerfile.read_text(errors="ignore")
+                    )
+                except OSError:
+                    uses_python_index_secret = False
+                effective_no_cache = (
+                    no_cache
+                    if no_cache is not None
+                    else (force or forward_python_indexes or uses_python_index_secret)
+                )
+
+                tag = f"quicksand-build:{content_hash}-{uuid.uuid4().hex[:8]}"
+                _run_docker_build(
+                    effective_dockerfile,
+                    build_context,
+                    tag,
+                    platform=effective_platform,
+                    log=log,
+                    force=force,
+                    pull=force if pull is None else pull,
+                    no_cache=effective_no_cache,
+                    secrets=secrets,
+                    buildkit=forward_python_indexes or bool(secrets),
+                )
+
+                try:
+                    oci_config = (
+                        _inspect_oci_config(tag, platform=effective_platform)
+                        if manifest_path is not None
+                        else None
+                    )
+
+                    log.info("[2/5] Exporting filesystem...")
+                    _create_and_export_container(tag, tmpdir_path, platform=effective_platform)
+
+                    log.info("[3/5] Converting to VM image...")
+                    tar_path = tmpdir_path / "rootfs.tar"
+                    target_output.parent.mkdir(parents=True, exist_ok=True)
+                    # Invalidate any prior sidecar before replacing target_output so a crash
+                    # between publishing the new disk and writing the new sidecar cannot
+                    # leave the new disk certified under the old hash/config.
+                    hash_sidecar.unlink(missing_ok=True)
+                    rootfs_tar_to_qcow2(
+                        tar_path, target_output, log=log, min_fs_size_mb=min_fs_size_mb
+                    )
+
+                    if manifest_path is not None:
+                        manifest_json = json.dumps({"config": oci_config or {}}, indent=2) + "\n"
+                        _write_text_atomic(manifest_path, manifest_json)
+
+                finally:
+                    log.info("[4/5] Cleaning up...")
+                    _remove_docker_image(tag)
+
+            log.info("[5/5] Done!")
+            if _compute_hash() == content_hash:
+                _write_buildhash(
+                    hash_sidecar,
+                    content_hash,
+                    oci_config=(oci_config or {}) if manifest_path is not None else None,
+                )
+            else:
+                log.warning(
+                    "Build context changed during build; skipping cache certification for %s",
+                    target_output,
+                )
+            final_size_mb = target_output.stat().st_size / (1024 * 1024)
+            log.info("Output: %s (%.1f MB)", target_output, final_size_mb)
+            return target_output
 
 
 def _run_docker_build(

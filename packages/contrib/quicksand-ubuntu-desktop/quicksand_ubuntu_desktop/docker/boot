@@ -45,7 +45,7 @@ keep_alive() {
     name="$1"
     shift
     while true; do
-        "$@"
+        "$@" >/dev/null 2>&1
         rc=$?
         echo "quicksand-boot: $name exited with status $rc; restarting"
         sleep 1
