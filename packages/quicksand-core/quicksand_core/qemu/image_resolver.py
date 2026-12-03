@@ -18,7 +18,7 @@ import hashlib
 import logging
 import struct
 from importlib.metadata import entry_points
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from .._types import FilePatterns, ImageConfig, LocalImageManifest, ResolvedImage, SaveManifest
 from ..host.arch import Architecture, _detect_architecture
@@ -993,9 +993,15 @@ class ImageResolver:
                         return matched[0], matched[1], matched[2], None
 
             # Portable fallback: if the save and its .qsi archive were moved together,
-            # look for <base_path.name> alongside the save directory.
-            if is_qsi_path(explicit_path) and save_dir is not None:
-                sibling_qsi = save_dir.parent / explicit_path.name
+            # look for <base_path.name> alongside the save directory (handling Windows
+            # backslash paths if the save was created on Windows and restored on POSIX).
+            if is_qsi_path(manifest.base_path) and save_dir is not None:
+                archive_name = (
+                    PureWindowsPath(manifest.base_path).name
+                    if "\\" in manifest.base_path
+                    else explicit_path.name
+                )
+                sibling_qsi = save_dir.parent / archive_name
                 try:
                     resolved_sibling = sibling_qsi.resolve()
                 except OSError:

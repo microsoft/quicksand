@@ -14,11 +14,13 @@ from tests.conftest import skip_no_docker, skip_no_qemu
 
 
 def _has_kernel() -> bool:
-    try:
-        quicksand_kernel.get_kernel()
-        return True
-    except FileNotFoundError:
-        return False
+    from quicksand_core.host.arch import _detect_architecture
+
+    host_arch = _detect_architecture().image_arch
+    images_dir = quicksand_kernel._IMAGES_DIR
+    return (images_dir / f"quicksand-{host_arch}.kernel").is_file() and (
+        images_dir / f"quicksand-{host_arch}.initrd"
+    ).is_file()
 
 
 pytestmark = [
@@ -47,7 +49,6 @@ async def test_qsi_pack_boot_save_and_restore_after_cache_clear(tmp_path, monkey
         "alpine:3.23",
         "qsi-alpine",
         workspace=ws,
-        pristine=True,
     )
 
     qsi_path = tmp_path / "alpine-323.qsi"
