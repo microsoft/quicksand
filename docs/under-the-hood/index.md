@@ -19,7 +19,7 @@ graph LR
                 subgraph VM["Linux VM (bundled)"]
                     Agent["quicksand-guest-agent"]
                     Mount["/mnt/data"]
-                    Desktop["Xfce4 + LightDM (desktop)"]
+                    Desktop["Xfce4 + Xorg (desktop)"]
                 end
             end
             VNC["VNC Server (desktop)"]
@@ -112,7 +112,7 @@ packages/
 
 **quicksand-kernel** — Alpine's `linux-virt` kernel plus an initramfs holding `quicksand-init`, the guest agent, and the virtio, ext4, 9p, and cifs modules (with on-demand `modprobe`). Default boot path for pristine local images built with `quicksand dev build-image`, so any container image can run without an embedded kernel, init system, or agent.
 
-**quicksand-ubuntu-desktop / quicksand-alpine-desktop** — optional packages bundling desktop VM images with Xfce4 + LightDM auto-login. Extend the headless images with a full graphical desktop, enabling GUI input (keyboard, mouse) and screenshot capture. Ubuntu Desktop uses systemd. Alpine Desktop uses OpenRC.
+**quicksand-ubuntu-desktop / quicksand-alpine-desktop** — optional packages bundling pristine desktop VM images with Xorg + Xfce4 started via `/etc/quicksand/boot` (booted with `quicksand-kernel`), enabling GUI input (keyboard, mouse) and screenshot capture.
 
 **quicksand-image-tools** — build tools: the `quicksand-image-tools` CLI and the quicksand guest agent Rust source.
 
@@ -444,7 +444,7 @@ Desktop sandboxes extend headless sandboxes with a full graphical environment. W
 
 ### Display Stack
 
-**Guest side:** Xfce4 desktop environment + LightDM display manager with auto-login. The modesetting Xorg driver renders to the virtio-gpu framebuffer. `SWcursor=true` in xorg.conf ensures the cursor is rendered into the framebuffer (visible in screenshots).
+**Guest side:** Xorg + Xfce4 desktop environment launched by `/etc/quicksand/boot` (supervised by `quicksand-init`). The modesetting Xorg driver renders to the virtio-gpu framebuffer. `SWcursor=true` in xorg.conf ensures the cursor is rendered into the framebuffer (visible in screenshots).
 
 **Host side:** QEMU VNC server on a local port. The `vnc_port` property exposes the port for debugging with a VNC viewer.
 
@@ -481,10 +481,10 @@ Desktop mode (`enable_display=True`):
 
 ### Desktop Image Variants
 
-| Image | Init System | Desktop | Browser | Size |
-|-------|-------------|---------|---------|------|
-| Alpine Desktop | OpenRC | Xfce4 + LightDM | Chromium | ~300MB |
-| Ubuntu Desktop | systemd | Xfce4 + LightDM | Firefox ESR | ~600MB |
+| Image | Boot | Desktop | Browser | Size |
+|-------|------|---------|---------|------|
+| Alpine Desktop | `quicksand-init` + `/etc/quicksand/boot` | Xorg + Xfce4 | Chromium | ~300MB |
+| Ubuntu Desktop | `quicksand-init` + `/etc/quicksand/boot` | Xorg + Xfce4 | Firefox ESR | ~600MB |
 
 Both use auto-login (no password prompt), Mesa software rendering (`LIBGL_ALWAYS_SOFTWARE=1`), and the quicksand guest agent for command execution.
 

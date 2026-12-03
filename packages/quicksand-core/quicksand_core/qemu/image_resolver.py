@@ -87,10 +87,14 @@ def _find_packaged_qcow2(
     return None
 
 
-def _load_packaged_image_config(images_dir: Path) -> ImageConfig:
-    """Load optional OCI image config from ``images_dir/manifest.json``."""
-    manifest_path = images_dir / FilePatterns.MANIFEST
-    if not manifest_path.is_file():
+def _load_packaged_image_config(images_dir: Path, *, arch: str | None = None) -> ImageConfig:
+    """Load optional OCI image config from ``manifest.json`` (or ``manifest-<arch>.json``)."""
+    candidates: list[Path] = []
+    if arch:
+        candidates.append(images_dir / f"manifest-{arch}.json")
+    candidates.append(images_dir / FilePatterns.MANIFEST)
+    manifest_path = next((p for p in candidates if p.is_file()), None)
+    if manifest_path is None:
         return ImageConfig()
     try:
         import json
@@ -163,7 +167,7 @@ def resolve_packaged_image(
         )
 
     kernel, initrd = _get_quicksand_kernel(name, resolved_arch)
-    image_config = _load_packaged_image_config(images_dir)
+    image_config = _load_packaged_image_config(images_dir, arch=resolved_arch)
     return ResolvedImage(
         name=name,
         chain=[image_path],

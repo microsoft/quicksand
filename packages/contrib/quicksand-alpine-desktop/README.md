@@ -29,7 +29,7 @@ asyncio.run(main())
 
 ## What's Included
 
-- Alpine 3.23 with Xfce4 desktop + LightDM (auto-login)
+- Alpine 3.23 with Xorg + Xfce4 desktop (auto-started via `/etc/quicksand/boot`, no login prompt)
 - Chromium browser
 - Python 3, bash, curl
 - The quicksand guest agent (pre-installed)
@@ -42,7 +42,7 @@ asyncio.run(main())
 | CPUs | 2 |
 | Display | Enabled (always) |
 | Boot timeout | 60s |
-| Init system | OpenRC |
+| Boot | `quicksand-init` + `/etc/quicksand/boot` |
 | Image size | ~300MB |
 
 ## License

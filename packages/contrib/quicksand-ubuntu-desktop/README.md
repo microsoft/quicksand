@@ -47,7 +47,7 @@ async with UbuntuDesktopSandbox(memory="4G", cpus=4) as sb:
 
 ## What's Included
 
-- Ubuntu 24.04 with Xfce4 desktop + LightDM (auto-login, no password prompt)
+- Ubuntu 24.04 with Xorg + Xfce4 desktop (auto-started via `/etc/quicksand/boot`, no login prompt)
 - Firefox ESR browser from Mozilla's signed APT repository
 - Full apt/deb ecosystem
 - Python 3, bash, curl, ca-certificates
@@ -64,7 +64,7 @@ Firefox distrusts the compromised eMudhra intermediate certificates, including t
 | CPUs | 2 |
 | Display | Enabled (always) |
 | Boot timeout | 60s |
-| Init system | systemd |
+| Boot | `quicksand-init` + `/etc/quicksand/boot` |
 
 ## Desktop API
 

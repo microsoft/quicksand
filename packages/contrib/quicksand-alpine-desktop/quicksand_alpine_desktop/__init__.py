@@ -1,9 +1,8 @@
 """
 Quicksand Alpine Desktop bundles a minimal Alpine Linux VM with Xfce4 desktop.
 
-Lightweight (~300MB image) and boots quickly (~15s). Built as an overlay on
-quicksand-alpine — both execute() and GUI input (screenshot/type_text/click)
-work.
+Lightweight pristine rootfs booted with quicksand-kernel — both execute() and
+GUI input (screenshot/type_text/click) work.
 
 Quick start:
     import asyncio
@@ -35,8 +34,6 @@ try:
     __version__ = _get_version("quicksand-alpine-desktop")
 except Exception:
     __version__ = "0.0.0"
-
-DISTRO_VERSION = "3.23"
 
 _PACKAGE_DIR = Path(__file__).parent
 _IMAGES_DIR = _PACKAGE_DIR / "images"

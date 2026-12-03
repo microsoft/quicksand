@@ -40,4 +40,5 @@ RUN chown -R quicksand:quicksand /home/quicksand/.config \
     && chmod 0755 /etc/quicksand/boot
 
 ENV LIBGL_ALWAYS_SOFTWARE=1 \
-    DISPLAY=:0
+    DISPLAY=:0 \
+    XAUTHORITY=/home/quicksand/.Xauthority

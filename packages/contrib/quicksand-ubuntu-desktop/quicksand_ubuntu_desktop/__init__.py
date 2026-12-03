@@ -1,9 +1,8 @@
 """
 Quicksand Ubuntu Desktop bundles an Ubuntu 24.04 VM with Xfce4 desktop.
 
-Full apt/deb ecosystem with guest agent support — both execute() and
-GUI input (screenshot/type_text/click) work. Built as an overlay on
-quicksand-ubuntu.
+Full apt/deb ecosystem booted as a pristine rootfs with quicksand-kernel —
+both execute() and GUI input (screenshot/type_text/click) work.
 
 Quick start:
     import asyncio
@@ -35,8 +34,6 @@ try:
     __version__ = _get_version("quicksand-ubuntu-desktop")
 except Exception:
     __version__ = "0.0.0"
-
-DISTRO_VERSION = "24.04"
 
 _PACKAGE_DIR = Path(__file__).parent
 _IMAGES_DIR = _PACKAGE_DIR / "images"

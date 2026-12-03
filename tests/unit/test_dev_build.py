@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -308,24 +309,33 @@ def test_context_hash_tracks_dockerfile_and_file_mode(tmp_path):
     h_b = _context_hash(ctx, dockerfile=df_b)
     assert h_a != h_b
 
-    boot.chmod(0o755)
-    h_mode = _context_hash(ctx, dockerfile=df_a)
-    assert h_mode != h_a
-
     # Empty directory addition changes hash
     (ctx / "empty_dir").mkdir()
     h_dir = _context_hash(ctx, dockerfile=df_a)
-    assert h_dir != h_mode
+    assert h_dir != h_a
 
-    # Switching a symlink between two equal-content files changes hash
-    (ctx / "one.txt").write_text("same")
-    (ctx / "two.txt").write_text("same")
-    link = ctx / "current"
-    link.symlink_to("one.txt")
-    h_link1 = _context_hash(ctx, dockerfile=df_a)
-    link.unlink()
-    link.symlink_to("two.txt")
-    assert _context_hash(ctx, dockerfile=df_a) != h_link1
+    # .dockerignore excludes matching directories and files from the hash
+    (ctx / ".dockerignore").write_text("ignored_dir/\n*.tmp\n")
+    h_with_ignore = _context_hash(ctx, dockerfile=df_a)
+    (ctx / "ignored_dir").mkdir()
+    (ctx / "ignored_dir" / "big.bin").write_bytes(b"should not be hashed")
+    (ctx / "scratch.tmp").write_bytes(b"ignored")
+    assert _context_hash(ctx, dockerfile=df_a) == h_with_ignore
+
+    if os.name != "nt":
+        boot.chmod(0o755)
+        h_mode = _context_hash(ctx, dockerfile=df_a)
+        assert h_mode != h_with_ignore
+
+        # Switching a symlink between two equal-content files changes hash
+        (ctx / "one.txt").write_text("same")
+        (ctx / "two.txt").write_text("same")
+        link = ctx / "current"
+        link.symlink_to("one.txt")
+        h_link1 = _context_hash(ctx, dockerfile=df_a)
+        link.unlink()
+        link.symlink_to("two.txt")
+        assert _context_hash(ctx, dockerfile=df_a) != h_link1
 
 
 def test_build_image_staging_preserves_symlinks_and_rejects_escape(tmp_path):
@@ -333,15 +343,17 @@ def test_build_image_staging_preserves_symlinks_and_rejects_escape(tmp_path):
     ctx.mkdir()
     df = ctx / "Dockerfile"
     df.write_text("FROM alpine:3.23\n")
-    (ctx / "dangling").symlink_to("/nonexistent/target")
-    (ctx / "dirlink").symlink_to(tmp_path)
+    if os.name != "nt":
+        (ctx / "dangling").symlink_to("/nonexistent/target")
+        (ctx / "dirlink").symlink_to(tmp_path)
     out = tmp_path / "out.qcow2"
 
     seen_symlink: list[bool] = []
 
     def fake_popen(cmd, **kwargs):
         staged = Path(cmd[-1])
-        seen_symlink.append((staged / "dangling").is_symlink())
+        if os.name != "nt":
+            seen_symlink.append((staged / "dangling").is_symlink())
         proc = MagicMock()
         proc.stdout = ["ok\n"]
         proc.wait.return_value = 0
@@ -358,15 +370,17 @@ def test_build_image_staging_preserves_symlinks_and_rejects_escape(tmp_path):
         ),
     ):
         build_image(df, output_path=out, extra_context_files={"safe.txt": b"ok"})
-        assert seen_symlink == [True]
+        if os.name != "nt":
+            assert seen_symlink == [True]
 
         with pytest.raises(ValueError, match="Invalid extra context path"):
             build_image(df, output_path=out, force=True, extra_context_files={"../escape": b"x"})
 
-        with pytest.raises(ValueError, match="symlink"):
-            build_image(
-                df, output_path=out, force=True, extra_context_files={"dirlink/escape": b"x"}
-            )
+        if os.name != "nt":
+            with pytest.raises(ValueError, match="symlink"):
+                build_image(
+                    df, output_path=out, force=True, extra_context_files={"dirlink/escape": b"x"}
+                )
 
 
 def test_inspect_oci_config_raises_on_docker_failure():
@@ -388,7 +402,7 @@ def test_build_image_forwards_python_indexes_as_buildkit_secret(tmp_path, monkey
     manifest = tmp_path / "manifest.json"
     captured_cmd: list[str] = []
     captured_env: dict[str, str] = {}
-    captured_secret = ""
+    captured_secret = b""
 
     def fake_popen(cmd, **kwargs):
         nonlocal captured_secret
@@ -398,7 +412,7 @@ def test_build_image_forwards_python_indexes_as_buildkit_secret(tmp_path, monkey
             if arg == "--secret" and i + 1 < len(cmd):
                 spec = cmd[i + 1]
                 secret_src = Path(spec.split("src=", 1)[1])
-                captured_secret = secret_src.read_text()
+                captured_secret = secret_src.read_bytes()
         proc = MagicMock()
         proc.stdout = ["ok\n"]
         proc.wait.return_value = 0
@@ -424,7 +438,8 @@ def test_build_image_forwards_python_indexes_as_buildkit_secret(tmp_path, monkey
 
     assert "--secret" in captured_cmd
     assert captured_env["DOCKER_BUILDKIT"] == "1"
-    assert "export PIP_INDEX_URL=https://mirror.example/simple" in captured_secret
+    assert b"\r" not in captured_secret
+    assert b"export PIP_INDEX_URL=https://mirror.example/simple\n" in captured_secret
 
 
 def test_resolve_packaged_image_honors_explicit_filename(tmp_path, monkeypatch):
@@ -462,6 +477,82 @@ def test_resolve_packaged_image_honors_explicit_filename(tmp_path, monkeypatch):
         filename="ubuntu-24.04-{arch}.qcow2",
     )
     assert resolved.chain == [new_qcow2]
+
+
+def test_resolve_packaged_image_loads_wheel_and_editable_manifests(tmp_path, monkeypatch):
+    import json
+    import sys
+    import types
+
+    from quicksand_core import resolve_packaged_image
+
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    (images_dir / "cua-amd64.qcow2").write_bytes(b"amd64")
+    (images_dir / "cua-arm64.qcow2").write_bytes(b"arm64")
+
+    kernel_path = tmp_path / "vmlinuz"
+    initrd_path = tmp_path / "initrd"
+    kernel_path.touch()
+    initrd_path.touch()
+    monkeypatch.setitem(
+        sys.modules,
+        "quicksand_kernel",
+        types.SimpleNamespace(
+            get_kernel=lambda arch=None: types.SimpleNamespace(
+                kernel=kernel_path, initrd=initrd_path, version="6.18.55-0-virt"
+            )
+        ),
+    )
+
+    # Wheel layout: manifest.json
+    (images_dir / "manifest.json").write_text(
+        json.dumps({"env": {"PLAYWRIGHT_NODEJS_PATH": "/usr/bin/node"}, "workdir": "/app"})
+    )
+    wheel_resolved = resolve_packaged_image("cua", "quicksand-cua", images_dir, arch="amd64")
+    assert wheel_resolved.chain == [images_dir / "cua-amd64.qcow2"]
+    assert wheel_resolved.config is not None
+    assert wheel_resolved.config.env == {"PLAYWRIGHT_NODEJS_PATH": "/usr/bin/node"}
+    assert wheel_resolved.config.workdir == "/app"
+
+    # Editable layout: manifest-<arch>.json takes precedence for matching arch
+    (images_dir / "manifest-arm64.json").write_text(
+        json.dumps({"config": {"env": {"ARCH_ENV": "arm64"}, "workdir": "/arm"}})
+    )
+    editable_resolved = resolve_packaged_image("cua", "quicksand-cua", images_dir, arch="arm64")
+    assert editable_resolved.chain == [images_dir / "cua-arm64.qcow2"]
+    assert editable_resolved.config is not None
+    assert editable_resolved.config.env == {"ARCH_ENV": "arm64"}
+    assert editable_resolved.config.workdir == "/arm"
+
+
+def test_resolve_packaged_image_errors_on_missing_image_or_kernel(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    from quicksand_core import resolve_packaged_image
+
+    monkeypatch.setenv("QUICKSAND_AUTO_INSTALL", "0")
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+
+    # Missing qcow2
+    with pytest.raises(FileNotFoundError, match="quicksand-demo"):
+        resolve_packaged_image("demo", "quicksand-demo", images_dir, arch="arm64")
+
+    # Missing quicksand-kernel
+    (images_dir / "demo-arm64.qcow2").write_bytes(b"img")
+
+    def _missing_kernel(arch=None):
+        raise FileNotFoundError("no kernel")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "quicksand_kernel",
+        types.SimpleNamespace(get_kernel=_missing_kernel),
+    )
+    with pytest.raises(RuntimeError, match="no kernel"):
+        resolve_packaged_image("demo", "quicksand-demo", images_dir, arch="arm64")
 
 
 @pytest.mark.parametrize("bad_name", ["my.tools", "123app", "class", "foo--bar", ""])

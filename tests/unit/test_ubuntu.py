@@ -14,10 +14,10 @@ class TestUbuntuImageProvider:
 
     def test_resolve_raises_when_no_image(self, tmp_path, monkeypatch):
         """Test that resolve raises FileNotFoundError when image is not built."""
-        import quicksand_ubuntu
         from quicksand_ubuntu import _UbuntuImageProvider
 
-        monkeypatch.setattr(quicksand_ubuntu, "_IMAGES_DIR", tmp_path)
+        monkeypatch.setenv("QUICKSAND_AUTO_INSTALL", "0")
+        monkeypatch.setattr("quicksand_ubuntu._IMAGES_DIR", tmp_path)
         provider = _UbuntuImageProvider()
         with pytest.raises(FileNotFoundError):
             provider.resolve(arch="x86_64")

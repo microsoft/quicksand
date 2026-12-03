@@ -102,7 +102,9 @@ The build hook calls `set_platform_wheel_tag(...)`; for fat wheels, it builds `<
 
 ## Release
 
-The release pipeline discovers image packages via `provider.type = "pristine"` on the `quicksand.images` entry point and builds all x64 and ARM64 wheels via Docker on GitHub-hosted runners.
+To release a new image package for both x64 and ARM64:
+1. Register its build runners in the root `pyproject.toml` under `[tool.uvr.runners]` (mapping the package to both `ubuntu-24.04` and `ubuntu-24.04-arm`, staying aligned with `uvr_hooks.py`).
+2. `uvr_hooks.py` automatically discovers pure-wheel candidates by scanning `packages/contrib/` for packages with a custom Hatch build hook (`[tool.hatch.build.targets.wheel.hooks.custom]`).
 
 ## Testing
 

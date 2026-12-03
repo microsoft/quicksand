@@ -34,6 +34,44 @@ def get_agent_source_dir() -> Path:
     return AGENT_SOURCE_DIR
 
 
+def _load_dockerignore_rules(context_dir: Path) -> list[tuple[bool, str]]:
+    """Parse ``.dockerignore`` into ``(negated, pattern)`` tuples."""
+    ignore_file = context_dir / ".dockerignore"
+    if not ignore_file.is_file():
+        return []
+    rules: list[tuple[bool, str]] = []
+    for raw in ignore_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        negated = line.startswith("!")
+        if negated:
+            line = line[1:].strip()
+        line = line.lstrip("/").rstrip("/")
+        if line:
+            rules.append((negated, line))
+    return rules
+
+
+def _is_dockerignored(rel_posix: str, rules: list[tuple[bool, str]]) -> bool:
+    """Return True if *rel_posix* is excluded by ``.dockerignore`` *rules*."""
+    if not rules:
+        return False
+    import fnmatch
+
+    ignored = False
+    parts = rel_posix.split("/")
+    for negated, pattern in rules:
+        matched = (
+            fnmatch.fnmatch(rel_posix, pattern)
+            or any(fnmatch.fnmatch("/".join(parts[: i + 1]), pattern) for i in range(len(parts)))
+            or ("/" not in pattern and any(fnmatch.fnmatch(part, pattern) for part in parts))
+        )
+        if matched:
+            ignored = not negated
+    return ignored
+
+
 def _context_hash(
     context_dir: Path,
     *,
@@ -43,16 +81,35 @@ def _context_hash(
 ) -> str:
     """Hash all build-context files, modes, selected Dockerfile, extra files, and platform."""
     h = hashlib.sha256()
+    df_rel: str | None = None
     if dockerfile is not None:
         try:
             df_rel = dockerfile.resolve().relative_to(context_dir.resolve()).as_posix()
         except ValueError:
             df_rel = dockerfile.name
         h.update(f"dockerfile={df_rel}\0".encode())
-    for p in sorted(context_dir.rglob("*")):
+
+    ignore_rules = _load_dockerignore_rules(context_dir)
+    has_negations = any(neg for neg, _ in ignore_rules)
+
+    def _walk(directory: Path) -> list[Path]:
+        entries: list[Path] = []
+        for entry in sorted(directory.iterdir(), key=lambda p: p.name):
+            rel = entry.relative_to(context_dir)
+            rel_posix = rel.as_posix()
+            if "__pycache__" in rel.parts or entry.suffix in {".qcow2", ".buildhash"}:
+                continue
+            keep_always = rel_posix in {".dockerignore", df_rel}
+            ignored = not keep_always and _is_dockerignored(rel_posix, ignore_rules)
+            st = entry.lstat()
+            if not ignored:
+                entries.append(entry)
+            if stat.S_ISDIR(st.st_mode) and (not ignored or has_negations):
+                entries.extend(_walk(entry))
+        return entries
+
+    for p in _walk(context_dir):
         rel = p.relative_to(context_dir)
-        if "__pycache__" in rel.parts or p.suffix in {".qcow2", ".buildhash"}:
-            continue
         st = p.lstat()
         mode = stat.S_IMODE(st.st_mode)
         if stat.S_ISLNK(st.st_mode):
@@ -62,7 +119,9 @@ def _context_hash(
             h.update(f"dir:{rel.as_posix()}\0mode={mode:04o}\0".encode())
         elif stat.S_ISREG(st.st_mode):
             h.update(f"file:{rel.as_posix()}\0mode={mode:04o}\0".encode())
-            h.update(p.read_bytes())
+            with p.open("rb") as fh:
+                while chunk := fh.read(65536):
+                    h.update(chunk)
             h.update(b"\0")
     if extra_files:
         for name in sorted(extra_files):
@@ -146,7 +205,7 @@ def _write_python_index_secret(tmpdir: Path) -> Path | None:
     if not lines:
         return None
     secret_path = tmpdir / "python_indexes.env"
-    secret_path.write_text("\n".join(lines) + "\n")
+    secret_path.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
     secret_path.chmod(0o600)
     return secret_path
 

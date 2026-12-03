@@ -48,7 +48,7 @@ Everything from [quicksand-agent](../quicksand-agent) (Python 3.12, uv, requests
 - **findutils** (`find`, `xargs`, `locate`)
 - **file** (`file` command for content-type detection)
 
-All services (Xvfb, x11vnc, Chromium, noVNC) are enabled as systemd units and start automatically on boot.
+The image boots via `quicksand-kernel` (`quicksand-init`), so browser/desktop services are started on demand via `sb.execute()` (or your own `/etc/quicksand/boot` script) rather than systemd units.
 
 ## License
 

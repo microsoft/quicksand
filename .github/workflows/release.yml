@@ -87,22 +87,8 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         fetch-depth: 0
-    - name: Check hosted x64 image build prerequisites
+    - name: Check hosted image build prerequisites
       if: contains(matrix.runner, 'ubuntu-24.04')
-      run: |
-        docker info > /dev/null
-        test -c /dev/kvm
-        # VM lifecycle events can cause udev to remove one-off device ACLs.
-        printf 'SUBSYSTEM=="misc", KERNEL=="kvm", OWNER="%s", MODE="0600"\n' "$(id -u)" \
-          | sudo tee /etc/udev/rules.d/99-quicksand-kvm.rules
-        sudo udevadm control --reload-rules
-        sudo udevadm trigger --action=change --sysname-match=kvm
-        sudo udevadm settle
-        test -r /dev/kvm
-        test -w /dev/kvm
-        df -h "$GITHUB_WORKSPACE"
-    - name: Check hosted arm64 image build prerequisites
-      if: contains(matrix.runner, 'ubuntu-24.04-arm')
       run: |
         docker info > /dev/null
         df -h "$GITHUB_WORKSPACE"

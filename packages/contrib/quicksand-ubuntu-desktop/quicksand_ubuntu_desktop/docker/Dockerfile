@@ -61,4 +61,5 @@ RUN chmod 0644 /usr/lib/firefox-esr/quicksand-ca-distrust.cfg \
     && chmod 0755 /etc/quicksand/boot
 
 ENV LIBGL_ALWAYS_SOFTWARE=1 \
-    DISPLAY=:0
+    DISPLAY=:0 \
+    XAUTHORITY=/home/quicksand/.Xauthority

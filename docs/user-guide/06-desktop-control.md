@@ -86,10 +86,10 @@ print(f"VNC port: {sb.vnc_port}")
 
 ## Desktop images
 
-| Image | Desktop | Browser | Init | Size |
+| Image | Desktop | Browser | Boot | Size |
 |-------|---------|---------|------|------|
-| `alpine-desktop` | Xfce4 + LightDM | Chromium | OpenRC | 287 MB (ARM64) / 310 MB (x86_64) |
-| `ubuntu-desktop` | Xfce4 + LightDM | Firefox ESR | systemd | 252 MB (ARM64) / 263 MB (x86_64) |
+| `alpine-desktop` | Xorg + Xfce4 | Chromium | `quicksand-init` | 287 MB (ARM64) / 310 MB (x86_64) |
+| `ubuntu-desktop` | Xorg + Xfce4 | Firefox ESR | `quicksand-init` | 252 MB (ARM64) / 263 MB (x86_64) |
 
 Both auto-login (no password prompt) and use software rendering.
 

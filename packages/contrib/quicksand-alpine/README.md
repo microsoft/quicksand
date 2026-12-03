@@ -66,7 +66,7 @@ async with Sandbox(image="alpine", memory="512M", cpus=2) as sb:
 The Alpine 3.23 image includes:
 - BusyBox shell
 - curl, ca-certificates
-- OpenRC and dhcpcd
+- Booted via `quicksand-kernel` (`quicksand-init` + guest agent)
 - sudo and ext4 disk-resize tools
 - The quicksand agent (pre-installed)
 
