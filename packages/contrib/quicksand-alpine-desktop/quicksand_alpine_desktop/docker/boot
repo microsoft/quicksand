@@ -52,6 +52,11 @@ keep_alive() {
     done
 }
 
+# Clear stale X11 lock/socket left behind by hot disk snapshots (save())
+rm -f /tmp/.X0-lock
+rm -rf /tmp/.X11-unix
+mkdir -p -m 1777 /tmp/.X11-unix
+
 keep_alive Xorg /usr/bin/Xorg :0 vt1 -nolisten tcp -noreset -auth "$XAUTH_FILE" &
 
 run_xfce() {

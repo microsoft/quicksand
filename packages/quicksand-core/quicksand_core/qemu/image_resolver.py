@@ -853,6 +853,7 @@ class ImageResolver:
         cls, name: str, *, arch: str | None = None
     ) -> ResolvedImage | None:
         """Look up a packaged base image by entry-point name."""
+        last_runtime_error: RuntimeError | None = None
         for ep in entry_points(group="quicksand.images"):
             if ep.name != name:
                 continue
@@ -863,9 +864,17 @@ class ImageResolver:
                     result = dataclasses.replace(result, name=name, source="package")
                 logger.info("Resolved base image via entry point: %s", name)
                 return result
+            except RuntimeError as exc:
+                # Preserve actionable runtime errors (e.g. missing quicksand-kernel)
+                # rather than hiding them behind a generic "Image not found" error.
+                last_runtime_error = exc
+                logger.debug("Entry point %s raised RuntimeError: %s", ep.name, exc)
+                continue
             except Exception:
                 logger.debug("Failed to load entry point %s", ep.name, exc_info=True)
                 continue
+        if last_runtime_error is not None:
+            raise last_runtime_error
         return None
 
     @classmethod

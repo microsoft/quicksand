@@ -112,18 +112,18 @@ while not done:
 
 **Open a URL in the browser:**
 ```python
-# Ubuntu desktop
-await sb.execute("firefox 'https://example.com' &")
+# Ubuntu desktop (run as desktop user so Firefox matches XAUTHORITY ownership)
+await sb.execute("firefox-esr 'https://example.com' &", user="quicksand")
 import asyncio; await asyncio.sleep(3)  # Wait for browser to load
 await sb.screenshot("page.png")
 
 # Alpine desktop
-await sb.execute("chromium-browser 'https://example.com' &")
+await sb.execute("chromium-browser 'https://example.com' &", user="quicksand")
 ```
 
 **Take a screenshot after a command:**
 ```python
-await sb.execute("xdg-open /mnt/data/document.pdf &")
+await sb.execute("xdg-open /mnt/data/document.pdf &", user="quicksand")
 import asyncio; await asyncio.sleep(2)
 await sb.screenshot("document.png")
 ```

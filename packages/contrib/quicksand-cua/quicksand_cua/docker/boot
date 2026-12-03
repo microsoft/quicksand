@@ -16,6 +16,11 @@ keep_alive() {
     ) &
 }
 
+# Clear stale X11 lock/socket left behind by hot disk snapshots (save())
+rm -f /tmp/.X0-lock
+rm -rf /tmp/.X11-unix
+mkdir -p -m 1777 /tmp/.X11-unix
+
 keep_alive 2 /usr/bin/Xvfb :0 -screen 0 1280x1024x24 -ac
 
 i=0

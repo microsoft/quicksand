@@ -235,6 +235,37 @@ class TestBuildImageFromDocker:
         assert from_docker._require_quicksand_kernel(None) == "6.18.55-0-virt"
         assert seen["arch"] is None
 
+    def test_require_quicksand_kernel_allows_missing_foreign_arch(self, monkeypatch, caplog):
+        import sys
+        import types
+
+        from quicksand_core.host.arch import Architecture
+
+        def get_kernel(arch=None):
+            if arch == "amd64":
+                raise FileNotFoundError("Kernel for amd64 not installed")
+            return types.SimpleNamespace(version="6.18.55-0-virt")
+
+        monkeypatch.setattr(from_docker, "_detect_architecture", lambda: Architecture.ARM64)
+        monkeypatch.setitem(
+            sys.modules, "quicksand_kernel", types.SimpleNamespace(get_kernel=get_kernel)
+        )
+
+        # Foreign arch missing kernel warns and returns None so export can proceed
+        with caplog.at_level("WARNING"):
+            assert from_docker._require_quicksand_kernel("linux/amd64") is None
+        assert "quicksand install kernel --arch amd64" in caplog.text
+
+        # Native arch missing kernel still raises
+        def missing_native(arch=None):
+            raise FileNotFoundError("Kernel for arm64 not installed")
+
+        monkeypatch.setitem(
+            sys.modules, "quicksand_kernel", types.SimpleNamespace(get_kernel=missing_native)
+        )
+        with pytest.raises(RuntimeError, match="Kernel for arm64 not installed"):
+            from_docker._require_quicksand_kernel("linux/arm64")
+
     def test_ensure_pulled_pulls_when_local_arch_differs_from_platform(self, monkeypatch):
         import logging
 

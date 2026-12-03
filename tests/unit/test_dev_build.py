@@ -606,6 +606,44 @@ def test_resolve_packaged_image_errors_on_missing_image_or_kernel(tmp_path, monk
         resolve_packaged_image("demo", "quicksand-demo", images_dir, arch="arm64")
 
 
+def test_image_resolver_preserves_missing_kernel_error(monkeypatch):
+    """ImageResolver.resolve() surfaces missing-kernel RuntimeError instead of 'Image not found'."""
+    from quicksand_core.qemu import image_resolver as resolver_mod
+    from quicksand_core.qemu.image_resolver import ImageResolver
+
+    class _Provider:
+        @staticmethod
+        def resolve(arch=None):
+            raise RuntimeError("Image 'demo' needs quicksand-kernel for arm64")
+
+    class _EP:
+        name = "demo"
+
+        @staticmethod
+        def load():
+            return _Provider
+
+    monkeypatch.setattr(resolver_mod, "entry_points", lambda group: [_EP()])
+    with pytest.raises(RuntimeError, match="needs quicksand-kernel"):
+        ImageResolver().resolve("demo")
+
+
+def test_dockerignore_glob_does_not_cross_slashes():
+    """Docker `.dockerignore` `*` must not match `/` across nested directories."""
+    from quicksand_image_tools.build import _is_dockerignored
+
+    rules = [
+        (False, "assets/*.txt"),
+        (True, "assets/keep.txt"),
+        (False, "**/*.log"),
+    ]
+    assert _is_dockerignored("assets/top.txt", rules) is True
+    assert _is_dockerignored("assets/keep.txt", rules) is False
+    assert _is_dockerignored("assets/nested/data.txt", rules) is False
+    assert _is_dockerignored("a/b/debug.log", rules) is True
+    assert _is_dockerignored("debug.log", rules) is True
+
+
 @pytest.mark.parametrize("bad_name", ["my.tools", "123app", "class", "foo--bar", ""])
 def test_scaffold_rejects_invalid_package_names(tmp_path, bad_name):
     from quicksand_image_tools import scaffold

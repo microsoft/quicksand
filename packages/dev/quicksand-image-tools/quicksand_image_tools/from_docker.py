@@ -29,7 +29,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from quicksand_core._types import FilePatterns, ImageConfig, LocalImageManifest
-from quicksand_core.host.arch import Architecture
+from quicksand_core.host.arch import Architecture, _detect_architecture
 from quicksand_core.qemu.image_resolver import (
     LOCAL_IMAGE_VERSION,
     QUICKSAND_KERNEL,
@@ -156,7 +156,7 @@ def _export_and_store(
     workspace: Path | None,
     platform: str | None,
     rebuild: bool,
-    kernel_version: str,
+    kernel_version: str | None,
     owned_ref: bool = False,
     log: logging.Logger,
 ) -> Path:
@@ -465,8 +465,14 @@ def _parse_platform_arch(platform: str | None) -> str | None:
     return Architecture.from_str(raw).image_arch
 
 
-def _require_quicksand_kernel(platform: str | None) -> str:
-    """Return the installed quicksand-kernel version for *platform*, or raise."""
+def _require_quicksand_kernel(platform: str | None) -> str | None:
+    """Return the installed quicksand-kernel version for *platform*.
+
+    Requires the ``quicksand-kernel`` package to be installed, and requires the
+    native host kernel to be present. For cross-architecture exports where only
+    the host kernel is installed, logs a warning and returns ``None`` so the
+    rootfs can still be exported before installing the target kernel.
+    """
     try:
         from quicksand_kernel import get_kernel
     except ImportError as e:
@@ -476,8 +482,21 @@ def _require_quicksand_kernel(platform: str | None) -> str:
         ) from e
     try:
         arch = _parse_platform_arch(platform)
+    except ValueError as e:
+        raise RuntimeError(f"quicksand-kernel is not available for this build: {e}") from e
+    try:
         return get_kernel(arch).version
-    except (FileNotFoundError, ValueError) as e:
+    except FileNotFoundError as e:
+        host_arch = _detect_architecture().image_arch
+        if arch is not None and arch != host_arch:
+            logger.warning(
+                "quicksand-kernel for %s is not installed locally; exporting rootfs anyway. "
+                "Install the %s kernel before booting: quicksand install kernel --arch %s",
+                arch,
+                arch,
+                arch,
+            )
+            return None
         raise RuntimeError(f"quicksand-kernel is not available for this build: {e}") from e
 
 

@@ -65,21 +65,68 @@ def _load_dockerignore_rules(
     return ignore_file, rules
 
 
+def _dockerignore_pattern_to_regex(pattern: str):
+    """Compile a Docker `.dockerignore` glob pattern to an anchored regex.
+
+    Unlike Python's ``fnmatch``, Docker's ``*`` and ``?`` do not cross ``/``,
+    while ``**`` matches zero or more path segments.
+    """
+    import re
+
+    out: list[str] = ["^"]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        c = pattern[i]
+        if c == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                if i + 2 < n and pattern[i + 2] == "/":
+                    out.append("(?:.*/)?")
+                    i += 3
+                else:
+                    out.append(".*")
+                    i += 2
+            else:
+                out.append("[^/]*")
+                i += 1
+        elif c == "?":
+            out.append("[^/]")
+            i += 1
+        elif c == "[":
+            j = i + 1
+            if j < n and pattern[j] in ("!", "^"):
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                j += 1
+            if j >= n:
+                out.append(re.escape(c))
+                i += 1
+            else:
+                cls = pattern[i + 1 : j]
+                if cls.startswith("!"):
+                    cls = "^" + cls[1:]
+                out.append(f"[{cls}]")
+                i = j + 1
+        else:
+            out.append(re.escape(c))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
 def _is_dockerignored(rel_posix: str, rules: list[tuple[bool, str]]) -> bool:
     """Return True if *rel_posix* is excluded by ``.dockerignore`` *rules*."""
     if not rules:
         return False
-    import fnmatch
 
     ignored = False
     parts = rel_posix.split("/")
+    prefixes = ["/".join(parts[: i + 1]) for i in range(len(parts))]
     for negated, pattern in rules:
-        matched = (
-            fnmatch.fnmatch(rel_posix, pattern)
-            or any(fnmatch.fnmatch("/".join(parts[: i + 1]), pattern) for i in range(len(parts)))
-            or ("/" not in pattern and any(fnmatch.fnmatch(part, pattern) for part in parts))
-        )
-        if matched:
+        rx = _dockerignore_pattern_to_regex(pattern)
+        if any(rx.match(prefix) for prefix in prefixes):
             ignored = not negated
     return ignored
 
@@ -509,33 +556,6 @@ def _remove_docker_image(tag: str) -> None:
     subprocess.run(["docker", "rmi", "-f", tag], capture_output=True)
 
 
-def _find_qemu_img() -> str:
-    """Find qemu-img: prefer the bundled runtime, then the system PATH."""
-    qemu_img: str | None = None
-    try:
-        from quicksand_core.qemu.platform import _find_bundled_runtime
-
-        bundled = _find_bundled_runtime()
-        if bundled and bundled.qemu_img.exists():
-            qemu_img = str(bundled.qemu_img)
-    except ImportError:
-        pass
-
-    if not qemu_img:
-        qemu_img = shutil.which("qemu-img") or shutil.which("qemu-img.exe")
-
-    if not qemu_img:
-        raise RuntimeError(
-            "qemu-img not found. Install QEMU or quicksand-core:\n"
-            "  pip install quicksand-core\n"
-            "  Or install QEMU directly:\n"
-            "    macOS: brew install qemu\n"
-            "    Linux: sudo apt install qemu-utils\n"
-            "    Windows: https://www.qemu.org/download/#windows"
-        )
-    return qemu_img
-
-
 def _tar_unpacked_stats(tar_path: Path) -> tuple[int, int]:
     """Return ``(regular_file_bytes, entry_count)`` from tar headers without extracting."""
     total_bytes = 0
@@ -562,13 +582,11 @@ def rootfs_tar_to_qcow2(
     the tar headers without extracting Linux files onto the host filesystem.
     """
     log = log or logger
-    qemu_img = _find_qemu_img()
     rootfs_size, entry_count = _tar_unpacked_stats(tar_path)
     _rootfs_size_to_qcow2(
         tar_path,
         rootfs_size,
         qcow2_path,
-        qemu_img,
         entry_count=entry_count,
         min_fs_size_mb=min_fs_size_mb,
         log=log,
@@ -604,45 +622,23 @@ def _rootfs_size_to_qcow2(
     tar_path: Path,
     rootfs_size: int,
     qcow2_path: Path,
-    qemu_img: str,
     *,
     entry_count: int = 0,
     min_fs_size_mb: int | None = None,
     log: logging.Logger = logger,
 ) -> None:
-    """Build ext4 in Docker for *rootfs_size* bytes of content, then convert to qcow2."""
-    with tempfile.TemporaryDirectory(
-        prefix="quicksand-ext4-", ignore_cleanup_errors=True
-    ) as tmpdir:
-        tmpdir_path = Path(tmpdir)
-
-        fs_size_mb, explicit_inodes = _ext4_sizing(
-            rootfs_size, entry_count, min_fs_size_mb=min_fs_size_mb
-        )
-
-        # Create ext4 image inside Docker to preserve root ownership
-        raw_path = tmpdir_path / "rootfs.ext4"
-        _create_ext4_in_docker(tar_path, raw_path, fs_size_mb, inodes=explicit_inodes, log=log)
-
-        # Convert to qcow2
-        log.debug("Converting to qcow2 (compressed)...")
-        result = subprocess.run(
-            [
-                qemu_img,
-                "convert",
-                "-f",
-                "raw",
-                "-O",
-                "qcow2",
-                "-c",
-                str(raw_path),
-                str(qcow2_path),
-            ],
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            raise RuntimeError(f"Failed to convert to qcow2: {result.stderr}")
+    """Build ext4 and compressed qcow2 in Docker so large sparse disks never hit host disk raw."""
+    fs_size_mb, explicit_inodes = _ext4_sizing(
+        rootfs_size, entry_count, min_fs_size_mb=min_fs_size_mb
+    )
+    _create_ext4_in_docker(
+        tar_path,
+        qcow2_path,
+        fs_size_mb,
+        inodes=explicit_inodes,
+        output_format="qcow2",
+        log=log,
+    )
 
 
 def _create_ext4_in_docker(
@@ -651,9 +647,10 @@ def _create_ext4_in_docker(
     size_mb: int,
     *,
     inodes: int | None = None,
+    output_format: str = "raw",
     log: logging.Logger = logger,
 ) -> None:
-    """Create an ext4 filesystem image from a tar file using Docker.
+    """Create an ext4 (or compressed qcow2) filesystem image from a tar file using Docker.
 
     Uses docker cp instead of volume mounts for Docker-in-Docker compatibility.
     Volume mounts fail in Docker-in-Docker because paths inside the outer container
@@ -662,19 +659,27 @@ def _create_ext4_in_docker(
     builder_image = "ubuntu:24.04"
     container_name = f"quicksand-builder-{uuid.uuid4().hex[:12]}"
     inode_flag = f"-N {inodes} " if inodes is not None else ""
+    extra_pkgs = " qemu-utils" if output_format == "qcow2" else ""
+    container_output = "/tmp/rootfs.qcow2" if output_format == "qcow2" else "/tmp/rootfs.ext4"
+    convert_step = (
+        "qemu-img convert -f raw -O qcow2 -c /tmp/rootfs.ext4 /tmp/rootfs.qcow2\n"
+        "rm -f /tmp/rootfs.ext4\n"
+        if output_format == "qcow2"
+        else ""
+    )
 
     # Use /tmp which always exists in the container
     build_script = f"""#!/bin/bash
 set -e
 apt-get update -qq
-apt-get install -y -qq e2fsprogs zerofree >/dev/null
+apt-get install -y -qq e2fsprogs zerofree{extra_pkgs} >/dev/null
 mkdir -p /rootfs
 tar --xattrs --xattrs-include='*' --xattrs-exclude='security.selinux' \\
   --xattrs-exclude='trusted.*' -xf /tmp/rootfs.tar -C /rootfs
 mke2fs -q -t ext4 {inode_flag}-d /rootfs -L rootfs \\
   -O ^metadata_csum,^64bit /tmp/rootfs.ext4 {size_mb}M
 zerofree /tmp/rootfs.ext4
-"""
+{convert_step}"""
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -711,14 +716,14 @@ zerofree /tmp/rootfs.ext4
         if returncode != 0:
             raise RuntimeError(f"Failed to create ext4 image in Docker (exit code {returncode})")
 
-        # Copy ext4 file out of container
+        # Copy image file out of container
         result = subprocess.run(
-            ["docker", "cp", f"{container_name}:/tmp/rootfs.ext4", str(output_path)],
+            ["docker", "cp", f"{container_name}:{container_output}", str(output_path)],
             capture_output=True,
             text=True,
         )
         if result.returncode != 0:
-            raise RuntimeError(f"Failed to copy ext4 from container:\n{result.stderr}")
+            raise RuntimeError(f"Failed to copy image from container:\n{result.stderr}")
 
     finally:
         # Always clean up the container and any anonymous volumes
