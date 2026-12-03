@@ -816,10 +816,12 @@ mod imp {
             return;
         }
         let mut cmd = Command::new(hook);
-        cmd.stdin(std::process::Stdio::null()).env(
-            "PATH",
-            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        );
+        cmd.stdin(std::process::Stdio::null())
+            .env(
+                "PATH",
+                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            )
+            .env("HOME", root_home());
         let _ = fs::create_dir_all("/var/log");
         match open_boot_log(Path::new("/var/log/quicksand-boot.log"))
             .and_then(|log_file| Ok((log_file.try_clone()?, log_file)))

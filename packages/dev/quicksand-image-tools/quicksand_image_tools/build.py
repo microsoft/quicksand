@@ -826,23 +826,36 @@ def _canonical_lock_key(path: Path) -> str:
 
 
 def _same_path_or_entry(a: Path, b: Path) -> bool:
-    """Return True if *a* and *b* refer to the same path or directory entry.
+    """Return True if *a* and *b* refer to the same directory entry.
 
-    Handles case-insensitive filesystems (APFS/NTFS) where differently cased
-    spellings can alias the same file even when ``Path.resolve()`` strings differ.
+    Compares parent directory identity plus filename (rather than file inode
+    identity) so hard links in distinct directories (e.g. a reused
+    ``snapshot_dir``) are not mistaken for an overlapping output path, while
+    differently cased spellings in the same directory on case-insensitive
+    filesystems (APFS/NTFS) are still caught.
     """
-    if a.resolve() == b.resolve():
+    ra, rb = a.resolve(), b.resolve()
+    if ra == rb:
         return True
-    try:
-        if a.exists() and b.exists() and os.path.samefile(a, b):
-            return True
-    except OSError:
-        pass
+    same_parent = ra.parent == rb.parent
+    if not same_parent:
+        try:
+            if ra.parent.exists() and rb.parent.exists() and os.path.samefile(ra.parent, rb.parent):
+                same_parent = True
+        except OSError:
+            pass
+    if not same_parent:
+        if os.name == "nt":
+            same_parent = os.path.normcase(str(ra.parent)) == os.path.normcase(str(rb.parent))
+        elif sys.platform == "darwin":
+            same_parent = str(ra.parent).lower() == str(rb.parent).lower()
+    if not same_parent:
+        return False
     if os.name == "nt":
-        return os.path.normcase(str(a.resolve())) == os.path.normcase(str(b.resolve()))
+        return os.path.normcase(ra.name) == os.path.normcase(rb.name)
     if sys.platform == "darwin":
-        return _canonical_lock_key(a) == _canonical_lock_key(b)
-    return False
+        return ra.name.lower() == rb.name.lower()
+    return ra.name == rb.name
 
 
 def _output_lock(output_path: Path):

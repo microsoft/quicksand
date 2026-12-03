@@ -3328,3 +3328,56 @@ def test_canonical_lock_key_and_overlap_guard_handle_case_aliases(tmp_path, monk
             build_mod._canonical_lock_key(lower_dir / "NEW.qcow2")
         )
         assert build_mod._same_path_or_entry(lower_dir / "new.qcow2", lower_dir / "NEW.qcow2")
+
+
+def test_build_image_reusing_snapshot_dir_with_hardlink_succeeds(tmp_path, monkeypatch):
+    """Reusing a distinct snapshot_dir whose entry is hard-linked to output_path succeeds."""
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\n")
+    out = tmp_path / "out" / "image.qcow2"
+    manifest = tmp_path / "out" / "manifest.json"
+    snap = tmp_path / "snap"
+
+    monkeypatch.setattr(build_mod.shutil, "which", lambda cmd: "/usr/bin/docker")
+    monkeypatch.setattr(build_mod, "_run_docker_build", lambda *a, **kw: None)
+    monkeypatch.setattr(build_mod, "_inspect_oci_config", lambda *a, **kw: {"env": {"V": "1"}})
+    monkeypatch.setattr(
+        build_mod,
+        "_create_and_export_container",
+        lambda tag, tmpdir, **kw: (tmpdir / "rootfs.tar").write_bytes(b"tar"),
+    )
+    monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
+    gen = {"n": 0}
+
+    def _fake_qcow2(tar, dst, **kw):
+        gen["n"] += 1
+        dst.write_bytes(f"gen-{gen['n']}".encode())
+
+    monkeypatch.setattr(build_mod, "rootfs_tar_to_qcow2", _fake_qcow2)
+
+    # First build creates hard link snap/image.qcow2 -> out/image.qcow2.
+    build_mod.build_image(
+        df, output_path=out, manifest_path=manifest, snapshot_dir=snap, platform="linux/amd64"
+    )
+    assert (snap / "image.qcow2").read_bytes() == b"gen-1"
+
+    # Second build (cache hit) reusing the same distinct snapshot_dir must NOT fail overlap check.
+    build_mod.build_image(
+        df, output_path=out, manifest_path=manifest, snapshot_dir=snap, platform="linux/amd64"
+    )
+    assert (snap / "image.qcow2").read_bytes() == b"gen-1"
+
+    # Forced rebuild reusing the same distinct snapshot_dir must also succeed and refresh snapshot.
+    build_mod.build_image(
+        df,
+        output_path=out,
+        manifest_path=manifest,
+        snapshot_dir=snap,
+        platform="linux/amd64",
+        force=True,
+    )
+    assert (snap / "image.qcow2").read_bytes() == b"gen-2"
