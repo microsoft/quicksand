@@ -4,7 +4,7 @@ layout: home
 hero:
   name: Quicksand
   # text: Full Linux VMs from Python
-  tagline: <span>Quicksand lets you boot any OCI or Docker container image in a real hardware-isolated <a href="https://www.qemu.org">QEMU</a> Linux VM on macOS, Windows, or Linux. Installed directly from PyPI. No Docker daemon, no root, no system dependencies.</span>
+  tagline: <span>Quicksand lets you boot any Docker or OCI container image in a real Linux VM on macOS, Windows, or Linux. Just <code>pip install 'quick-sandbox[qemu,kernel]'</code>. No Docker daemon, no root, and no system setup required.</span>
   actions:
     - theme: brand
       text: Get Started
