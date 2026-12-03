@@ -73,7 +73,7 @@ dependencies = [
 [build-system]
 requires = [
     "hatchling",
-    "quicksand-image-tools>=0.6.3,<0.7.0",
+    "quicksand-image-tools>=0.7.0,<0.8.0",
     "quicksand-core>=0.14.4,<0.15.0",
     "quicksand-qemu",
 ]

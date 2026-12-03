@@ -1,6 +1,6 @@
 [project]
 name = "quicksand-ubuntu-desktop"
-version = "0.9.13.dev0"
+version = "0.10.0.dev0"
 description = "Ubuntu 24.04 Desktop VM (Xfce4) for quicksand"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -14,7 +14,7 @@ dependencies = [
 dev = []
 
 [build-system]
-requires = ["hatchling", "quicksand-image-tools>=0.6.3,<0.7.0", "quicksand-core>=0.14.4,<0.15.0", "quicksand-qemu>=0.5.10,<0.6.0"]
+requires = ["hatchling", "quicksand-image-tools>=0.7.0,<0.8.0", "quicksand-core>=0.14.4,<0.15.0", "quicksand-qemu>=0.5.10,<0.6.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]

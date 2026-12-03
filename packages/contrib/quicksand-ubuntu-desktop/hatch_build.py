@@ -34,6 +34,7 @@ class UbuntuDesktopImageBuildHook(BuildHookInterface):
             dockerfile_path,
             output_path=image_path,
             manifest_path=manifest_path,
+            min_fs_size_mb=5 * 1024,
             platform=f"linux/{arch}",
             extra_context_files=firefox_ca_distrust_files(),
             log=logging.getLogger("ubuntu-desktop"),

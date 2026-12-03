@@ -37,6 +37,7 @@ class CuaImageBuildHook(BuildHookInterface):
             platform=f"linux/{arch}",
             extra_context_files=chromium_ca_distrust_files(),
             forward_python_indexes=True,
+            min_fs_size_mb=10 * 1024,
             log=logging.getLogger("quicksand-cua"),
         )
         force_include = build_data.setdefault("force_include", {})

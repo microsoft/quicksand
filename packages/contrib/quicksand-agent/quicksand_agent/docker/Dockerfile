@@ -21,10 +21,10 @@ RUN --mount=type=secret,id=python_indexes \
     && echo "quicksand ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/quicksand \
     && chmod 440 /etc/sudoers.d/quicksand \
     && curl -LsSf https://astral.sh/uv/0.13.4/install.sh -o /tmp/uv-install.sh \
-    && sh /tmp/uv-install.sh \
+    && UV_INSTALL_DIR=/usr/local/bin sh /tmp/uv-install.sh \
     && rm /tmp/uv-install.sh \
-    && /root/.local/bin/uv venv /opt/python --python 3.12 --seed \
-    && /root/.local/bin/uv pip install --python /opt/python/bin/python \
+    && /usr/local/bin/uv venv /opt/python --python 3.12 --seed \
+    && /usr/local/bin/uv pip install --python /opt/python/bin/python \
         'pip>=26.2.2' 'certifi>=2026.10.19' \
     && find /opt/python/bin -maxdepth 1 \( -type f -o -type l \) -executable \
         -exec ln -sf {} /usr/local/bin/ \; \

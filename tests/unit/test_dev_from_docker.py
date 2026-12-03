@@ -491,6 +491,7 @@ class TestDockerBuildHardening:
             pull=None,
             no_cache=None,
             secrets=None,
+            buildkit=False,
         ):
             recorded.append((platform, log, pull))
 
@@ -504,7 +505,7 @@ class TestDockerBuildHardening:
         monkeypatch.setattr(
             build_mod,
             "rootfs_tar_to_qcow2",
-            lambda tar, out, log=None: out.write_bytes(b"qcow2"),
+            lambda tar, out, log=None, **kw: out.write_bytes(b"qcow2"),
         )
         monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
 

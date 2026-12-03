@@ -35,6 +35,7 @@ class AgentImageBuildHook(BuildHookInterface):
             manifest_path=manifest_path,
             platform=f"linux/{arch}",
             forward_python_indexes=True,
+            min_fs_size_mb=10 * 1024,
             log=logging.getLogger("quicksand-agent"),
         )
         force_include = build_data.setdefault("force_include", {})

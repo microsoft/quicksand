@@ -34,11 +34,23 @@ def get_agent_source_dir() -> Path:
     return AGENT_SOURCE_DIR
 
 
-def _load_dockerignore_rules(context_dir: Path) -> list[tuple[bool, str]]:
-    """Parse ``.dockerignore`` into ``(negated, pattern)`` tuples."""
-    ignore_file = context_dir / ".dockerignore"
-    if not ignore_file.is_file():
-        return []
+def _resolve_dockerignore_file(context_dir: Path, dockerfile: Path | None = None) -> Path | None:
+    """Return the active dockerignore file for *dockerfile* (Docker spec precedence)."""
+    if dockerfile is not None:
+        specific = Path(f"{dockerfile}.dockerignore")
+        if specific.is_file():
+            return specific
+    default = context_dir / ".dockerignore"
+    return default if default.is_file() else None
+
+
+def _load_dockerignore_rules(
+    context_dir: Path, *, dockerfile: Path | None = None
+) -> tuple[Path | None, list[tuple[bool, str]]]:
+    """Parse active dockerignore into ``(ignore_file, [(negated, pattern), ...])``."""
+    ignore_file = _resolve_dockerignore_file(context_dir, dockerfile)
+    if ignore_file is None:
+        return None, []
     rules: list[tuple[bool, str]] = []
     for raw in ignore_file.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw.strip()
@@ -50,7 +62,7 @@ def _load_dockerignore_rules(context_dir: Path) -> list[tuple[bool, str]]:
         line = line.lstrip("/").rstrip("/")
         if line:
             rules.append((negated, line))
-    return rules
+    return ignore_file, rules
 
 
 def _is_dockerignored(rel_posix: str, rules: list[tuple[bool, str]]) -> bool:
@@ -78,6 +90,7 @@ def _context_hash(
     dockerfile: Path | None = None,
     extra_files: dict[str, bytes] | None = None,
     platform: str | None = None,
+    min_fs_size_mb: int | None = None,
 ) -> str:
     """Hash all build-context files, modes, selected Dockerfile, extra files, and platform."""
     h = hashlib.sha256()
@@ -89,7 +102,13 @@ def _context_hash(
             df_rel = dockerfile.name
         h.update(f"dockerfile={df_rel}\0".encode())
 
-    ignore_rules = _load_dockerignore_rules(context_dir)
+    ignore_file, ignore_rules = _load_dockerignore_rules(context_dir, dockerfile=dockerfile)
+    ignore_rel: str | None = None
+    if ignore_file is not None:
+        try:
+            ignore_rel = ignore_file.resolve().relative_to(context_dir.resolve()).as_posix()
+        except ValueError:
+            ignore_rel = None
     has_negations = any(neg for neg, _ in ignore_rules)
 
     def _walk(directory: Path) -> list[Path]:
@@ -99,7 +118,7 @@ def _context_hash(
             rel_posix = rel.as_posix()
             if "__pycache__" in rel.parts or entry.suffix in {".qcow2", ".buildhash"}:
                 continue
-            keep_always = rel_posix in {".dockerignore", df_rel}
+            keep_always = rel_posix in {df_rel, ignore_rel}
             ignored = not keep_always and _is_dockerignored(rel_posix, ignore_rules)
             st = entry.lstat()
             if not ignored:
@@ -132,6 +151,8 @@ def _context_hash(
             h.update(b"\0")
     if platform:
         h.update(f"\0platform={platform.strip()}".encode())
+    if min_fs_size_mb is not None:
+        h.update(f"\0min_fs_size_mb={min_fs_size_mb}".encode())
     return h.hexdigest()[:16]
 
 
@@ -223,6 +244,7 @@ def build_image(
     manifest_path: Path | None = None,
     extra_context_files: dict[str, bytes] | None = None,
     forward_python_indexes: bool = False,
+    min_fs_size_mb: int | None = None,
 ) -> Path:
     """Build a pristine VM rootfs qcow2 image from a Dockerfile.
 
@@ -275,6 +297,7 @@ def build_image(
         dockerfile=dockerfile_path,
         extra_files=extra_context_files,
         platform=platform,
+        min_fs_size_mb=min_fs_size_mb,
     )
 
     explicit_output = output_path is not None
@@ -308,7 +331,28 @@ def build_image(
 
         if extra_context_files:
             build_context = tmpdir_path / "context"
-            shutil.copytree(context_dir, build_context, symlinks=True)
+            ignore_file, ignore_rules = _load_dockerignore_rules(
+                context_dir, dockerfile=dockerfile_path
+            )
+            has_negations = any(neg for neg, _ in ignore_rules)
+            df_rel = dockerfile_path.name
+            ignore_rel = ignore_file.name if ignore_file is not None else None
+
+            def _stage_ignore(dirpath: str, names: list[str]) -> set[str]:
+                base = Path(dirpath)
+                ignored_names: set[str] = set()
+                for name in names:
+                    if name == "__pycache__" or name.endswith((".qcow2", ".buildhash")):
+                        ignored_names.add(name)
+                        continue
+                    rel_posix = (base / name).relative_to(context_dir).as_posix()
+                    if rel_posix in {df_rel, ignore_rel}:
+                        continue
+                    if not has_negations and _is_dockerignored(rel_posix, ignore_rules):
+                        ignored_names.add(name)
+                return ignored_names
+
+            shutil.copytree(context_dir, build_context, symlinks=True, ignore=_stage_ignore)
             resolved_root = build_context.resolve()
             for rel_path, content in extra_context_files.items():
                 rel = Path(rel_path)
@@ -352,6 +396,7 @@ def build_image(
             pull=force if pull is None else pull,
             no_cache=force if no_cache is None else no_cache,
             secrets=secrets,
+            buildkit=forward_python_indexes or bool(secrets),
         )
 
         try:
@@ -365,7 +410,7 @@ def build_image(
             log.info("[3/5] Converting to VM image...")
             tar_path = tmpdir_path / "rootfs.tar"
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            rootfs_tar_to_qcow2(tar_path, output_path, log=log)
+            rootfs_tar_to_qcow2(tar_path, output_path, log=log, min_fs_size_mb=min_fs_size_mb)
 
             if manifest_path is not None:
                 manifest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -393,6 +438,7 @@ def _run_docker_build(
     pull: bool | None = None,
     no_cache: bool | None = None,
     secrets: dict[str, Path] | None = None,
+    buildkit: bool = False,
 ) -> None:
     """Build a Docker image, streaming output to the caller's logger."""
     cmd = ["docker", "build"]
@@ -407,6 +453,7 @@ def _run_docker_build(
     if secrets:
         for secret_id, secret_path in sorted(secrets.items()):
             cmd.extend(["--secret", f"id={secret_id},src={secret_path}"])
+    if buildkit or secrets:
         env = {**os.environ, "DOCKER_BUILDKIT": "1"}
     cmd.append(str(context))
 
@@ -502,7 +549,11 @@ def _tar_unpacked_stats(tar_path: Path) -> tuple[int, int]:
 
 
 def rootfs_tar_to_qcow2(
-    tar_path: Path, qcow2_path: Path, log: logging.Logger | None = None
+    tar_path: Path,
+    qcow2_path: Path,
+    log: logging.Logger | None = None,
+    *,
+    min_fs_size_mb: int | None = None,
 ) -> None:
     """Convert a rootfs tar to a qcow2 disk as is, extracting no kernel.
 
@@ -514,11 +565,19 @@ def rootfs_tar_to_qcow2(
     qemu_img = _find_qemu_img()
     rootfs_size, entry_count = _tar_unpacked_stats(tar_path)
     _rootfs_size_to_qcow2(
-        tar_path, rootfs_size, qcow2_path, qemu_img, entry_count=entry_count, log=log
+        tar_path,
+        rootfs_size,
+        qcow2_path,
+        qemu_img,
+        entry_count=entry_count,
+        min_fs_size_mb=min_fs_size_mb,
+        log=log,
     )
 
 
-def _ext4_sizing(rootfs_size: int, entry_count: int = 0) -> tuple[int, int | None]:
+def _ext4_sizing(
+    rootfs_size: int, entry_count: int = 0, *, min_fs_size_mb: int | None = None
+) -> tuple[int, int | None]:
     """Return ``(fs_size_mb, explicit_inodes)`` for an ext4 rootfs image.
 
     Accounts for file payload, 4 KiB ext4 block rounding per entry, inode table
@@ -531,7 +590,8 @@ def _ext4_sizing(rootfs_size: int, entry_count: int = 0) -> tuple[int, int | Non
     block_padded_data = rootfs_size + entry_count * 4096
     inode_and_meta = min_inodes * 512 + 64 * 1024 * 1024
     estimated_bytes = max(int(rootfs_size * 1.5), int(block_padded_data * 1.35)) + inode_and_meta
-    fs_size_bytes = max(estimated_bytes, 1024 * 1024 * 1024)
+    floor_bytes = max(1024 * 1024 * 1024, (min_fs_size_mb or 0) * 1024 * 1024)
+    fs_size_bytes = max(estimated_bytes, floor_bytes)
     fs_size_bytes = ((fs_size_bytes + 256 * 1024 * 1024 - 1) // (256 * 1024 * 1024)) * (
         256 * 1024 * 1024
     )
@@ -547,6 +607,7 @@ def _rootfs_size_to_qcow2(
     qemu_img: str,
     *,
     entry_count: int = 0,
+    min_fs_size_mb: int | None = None,
     log: logging.Logger = logger,
 ) -> None:
     """Build ext4 in Docker for *rootfs_size* bytes of content, then convert to qcow2."""
@@ -555,7 +616,9 @@ def _rootfs_size_to_qcow2(
     ) as tmpdir:
         tmpdir_path = Path(tmpdir)
 
-        fs_size_mb, explicit_inodes = _ext4_sizing(rootfs_size, entry_count)
+        fs_size_mb, explicit_inodes = _ext4_sizing(
+            rootfs_size, entry_count, min_fs_size_mb=min_fs_size_mb
+        )
 
         # Create ext4 image inside Docker to preserve root ownership
         raw_path = tmpdir_path / "rootfs.ext4"

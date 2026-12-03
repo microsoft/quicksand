@@ -601,6 +601,7 @@ class ImageResolver:
 
         if (
             manifest.base_sha256 is None
+            and not manifest.base_layer_sha256s
             and manifest.base_source != "local"
             and parent_resolved.pristine
         ):

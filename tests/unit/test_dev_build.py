@@ -322,6 +322,17 @@ def test_context_hash_tracks_dockerfile_and_file_mode(tmp_path):
     (ctx / "scratch.tmp").write_bytes(b"ignored")
     assert _context_hash(ctx, dockerfile=df_a) == h_with_ignore
 
+    # Dockerfile-specific <dockerfile>.dockerignore overrides .dockerignore
+    (ctx / "Dockerfile.a.dockerignore").write_text("")
+    h_specific = _context_hash(ctx, dockerfile=df_a)
+    assert h_specific != h_with_ignore
+    (ctx / "ignored_dir" / "big.bin").write_bytes(b"now included by specific ignore")
+    assert _context_hash(ctx, dockerfile=df_a) != h_specific
+    (ctx / "Dockerfile.a.dockerignore").unlink()
+
+    # min_fs_size_mb changes cache hash
+    assert _context_hash(ctx, dockerfile=df_a, min_fs_size_mb=5120) != h_with_ignore
+
     if os.name != "nt":
         boot.chmod(0o755)
         h_mode = _context_hash(ctx, dockerfile=df_a)
@@ -441,6 +452,47 @@ def test_build_image_forwards_python_indexes_as_buildkit_secret(tmp_path, monkey
     assert b"\r" not in captured_secret
     assert b"export PIP_INDEX_URL=https://mirror.example/simple\n" in captured_secret
 
+    # forward_python_indexes=True still forces DOCKER_BUILDKIT=1 when no index env vars are set
+    for var in (
+        "PIP_INDEX_URL",
+        "PIP_EXTRA_INDEX_URL",
+        "UV_DEFAULT_INDEX",
+        "UV_INDEX_URL",
+        "UV_EXTRA_INDEX_URL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    captured_cmd.clear()
+    captured_env.clear()
+    with (
+        patch("quicksand_image_tools.build.shutil.which", return_value="/usr/bin/docker"),
+        patch("quicksand_image_tools.build.subprocess.Popen", side_effect=fake_popen),
+        patch("quicksand_image_tools.build._create_and_export_container"),
+        patch("quicksand_image_tools.build._remove_docker_image"),
+        patch("quicksand_image_tools.build._inspect_oci_config", return_value=None),
+        patch(
+            "quicksand_image_tools.build.rootfs_tar_to_qcow2",
+            side_effect=lambda tar, path, **kwargs: path.write_bytes(b"qcow2"),
+        ),
+    ):
+        build_image(
+            dockerfile,
+            output_path=output,
+            manifest_path=manifest,
+            force=True,
+            forward_python_indexes=True,
+        )
+    assert "--secret" not in captured_cmd
+    assert captured_env["DOCKER_BUILDKIT"] == "1"
+
+
+def test_ext4_sizing_honors_min_fs_size_mb():
+    from quicksand_image_tools.build import _ext4_sizing
+
+    default_mb, _ = _ext4_sizing(100 * 1024 * 1024, entry_count=1000)
+    assert default_mb == 1024
+    sized_mb, _ = _ext4_sizing(100 * 1024 * 1024, entry_count=1000, min_fs_size_mb=10 * 1024)
+    assert sized_mb == 10 * 1024
+
 
 def test_resolve_packaged_image_honors_explicit_filename(tmp_path, monkeypatch):
     import sys
@@ -480,7 +532,6 @@ def test_resolve_packaged_image_honors_explicit_filename(tmp_path, monkeypatch):
 
 
 def test_resolve_packaged_image_loads_wheel_and_editable_manifests(tmp_path, monkeypatch):
-    import json
     import sys
     import types
 
