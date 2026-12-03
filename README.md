@@ -17,8 +17,8 @@
 ## 🚀 Recent Releases
 
 - **quick-sandbox v0.14.0a0 / quicksand-core v0.15.0a0 / quicksand-kernel v0.1.0a0** (2026-12-03, *alpha pre-release*)
-  - 📦 **Dockerless OCI images:** Boot unmodified container images from any OCI registry in a hardware-isolated Linux VM with no Docker daemon or root required (`pip install --pre 'quick-sandbox[qemu,kernel]'`).
-  - 🐧 **Shared `quicksand-kernel` & pristine images:** All shipped images (`alpine` ~8 MB, `ubuntu` ~48 MB) and unmodified container images boot on the shared ~16 MB `quicksand-kernel`. No per-image kernel, init system, or shell required.
+  - 📦 **Dockerless OCI images:** Pull and boot container images directly from Docker Hub, GHCR, or any OCI registry via `Sandbox(image="docker://...")`.
+  - 🪶 **Smaller, unified images:** All shipped images now share `quicksand-kernel`, shrinking Alpine to ~8 MB and Ubuntu to ~48 MB (now published directly on PyPI).
 - **quick-sandbox v0.13.0 / quicksand-core v0.14.0** (2026-10-14)
   - 🔁 **Bidirectional port forwarding:** `Forward(Guest(...), Host(...))` lets guests reach services on the host, such as proxies, databases, and APIs.
 - **quick-sandbox v0.12.0 / quicksand-core v0.13.0** (2026-09-14)
