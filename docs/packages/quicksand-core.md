@@ -6,13 +6,19 @@ It includes the abstractions for running VMs that AI agents can interact with, i
 
 ## Installation
 
-For most users, install the main package:
+For most users, install the main package (includes `quicksand-kernel` and bundled QEMU):
 
 ```bash
-pip install 'quick-sandbox[qemu,ubuntu]'
+pip install quick-sandbox
 ```
 
-For core-only (no bundled images):
+To opt out of bundled QEMU and use your system's QEMU instead:
+
+```bash
+pip install quicksand-core quicksand-kernel
+```
+
+For pure-Python core only (no bundled QEMU or kernel):
 
 ```bash
 pip install quicksand-core
@@ -28,10 +34,24 @@ from quicksand_core import (
     Sandbox,
     SandboxUser,
     Mount,
+    Forward,
+    Host,
+    Guest,
+    NetworkMode,
     ExecuteResult,
+    BootTiming,
     # Save and image config support
     SaveManifest,
     ImageConfig,
+    # Dockerless OCI (docker://) and portable .qsi archives
+    OciImageRef,
+    is_oci_ref,
+    parse_oci_ref,
+    pull_oci_image,
+    pack_qsi,
+    unpack_qsi,
+    inspect_qsi,
+    is_qsi_path,
     # Image resolution
     ResolvedImage,
     # Runtime management
@@ -53,15 +73,16 @@ from quicksand_core import (
 )
 ```
 
-## Usage with Custom Image
+## Usage with Dockerless OCI or Custom Images
 
 ```python
 import asyncio
 from quicksand_core import Sandbox
 
 async def main():
-    async with Sandbox(image="your-image-name", memory="1G", cpus=2) as sb:
-        result = await sb.execute("cat /etc/os-release")
+    # Boot any OCI registry image without Docker (requires quicksand-kernel)
+    async with Sandbox(image="docker://python:3.12-slim", memory="1G", cpus=2) as sb:
+        result = await sb.execute("python3 --version")
         print(result.stdout)
 
 asyncio.run(main())
@@ -69,27 +90,29 @@ asyncio.run(main())
 
 ## Features
 
+- **Zero-Docker OCI booting (`docker://`)**: Pulls OCI images directly over HTTPS from Docker Hub, GHCR, MCR, ECR, etc., merges layers in Python, and builds an ext4 rootfs via an ephemeral `quicksand-kernel` VM
+- **Portable `.qsi` archives**: Pack, inspect, and boot single-file `.qsi` images with content-addressed caching
 - **Real VM isolation**: Hypervisor-level isolation (KVM, HVF, WHPX)
 - **Cross-platform**: Linux, macOS, Windows
-- **Streaming commands**: Incremental stdin and output, with backpressure, EOF, and cancellation
+- **Streaming commands**: Incremental stdin and output, with backpressure, EOF, and cancellation; direct argv execution for shell-less/distroless images
 - **Guest users**: Create/delete OS accounts and run commands with user-specific identity and home directories inside one VM
 - **Platform abstraction**: Automatic detection of accelerators and machine types
 - **Save and load**: Save VM disk state to a directory and load it on any machine
-- **File sharing**: CIFS mounts via `quicksand-smb` (pure-Python SMB3 server — a subprocess via QEMU guestfwd on macOS/Linux, an in-process loopback TCP listener on Windows with no admin rights required)
+- **File sharing**: CIFS mounts via `quicksand-smb` (pure-Python SMB3 server: a subprocess via QEMU guestfwd on macOS/Linux, an in-process loopback TCP listener on Windows with no admin rights required) and virtio-9p mounts
 - **Performance optimizations**:
   - io_uring disk AIO (~50% lower latency on Linux)
   - IOThreads for better concurrent disk I/O (all platforms)
 
-Streaming stdin and guest-user APIs require `quicksand-ubuntu` or
-`quicksand-alpine` 0.10.0 or newer, or a custom image rebuilt with the updated
-guest agent. Updating the host package does not update saved guest images.
+All images booted with `quicksand-kernel` (including `docker://` OCI images, `.qsi`
+archives, and current packaged images) automatically include streaming stdin,
+guest-user APIs, argv execution, and native mount/resize syscalls.
 
 ## For Most Users
 
 Install `quick-sandbox` with a bundled image for zero-configuration usage:
 
 ```bash
-pip install 'quick-sandbox[qemu,ubuntu]'
+pip install 'quick-sandbox[ubuntu]'
 ```
 
 ```python

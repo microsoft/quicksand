@@ -36,7 +36,7 @@ async with Sandbox(image="quicksand-cua", memory="4G", cpus=4) as sb:
 
 ## What's Included
 
-Everything from [quicksand-agent](quicksand-agent) (Python 3.12, uv, requests, pyyaml, ddgs, markitdown), plus:
+Ubuntu 24.04 with Python 3.12, `uv`, and common tooling (`requests`, `pyyaml`, `ddgs`, `markitdown`), plus:
 
 - **Xvfb** virtual framebuffer (display `:0`, 1280x1024x24)
 - **x11vnc** VNC server on port 5901
@@ -44,6 +44,9 @@ Everything from [quicksand-agent](quicksand-agent) (Python 3.12, uv, requests, p
 - **Chromium** browser (installed via Playwright)
 - **noVNC** web client on port 6080
 - **Fonts** (Liberation, Noto Color Emoji)
+- **flake8** Python linter (`7.1.1`)
+- **findutils** (`find`, `xargs`, `locate`)
+- **file** (`file` command for content-type detection)
 
 All services (Xvfb, x11vnc, websockify/noVNC, and Chromium) are started automatically at boot by `/etc/quicksand/boot` (run by `quicksand-init`, with boot hook lifecycle messages written to `/var/log/quicksand-boot.log`) rather than systemd units. When launching Playwright Chromium directly, pass `executable_path="/usr/local/bin/chromium"` (or `channel="chromium"`) to use the bundled full Chromium binary, as Playwright's separate headless shell is pruned to save space.
 

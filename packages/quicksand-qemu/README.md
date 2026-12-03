@@ -4,10 +4,10 @@ This package bundles QEMU binaries for the [quicksand](https://github.com/micros
 
 ## Installation
 
-Install as part of quicksand:
+Included by default on supported platforms (macOS ARM64, Linux x86_64/ARM64, Windows x86_64/ARM64) when you install `quick-sandbox`:
 
 ```bash
-pip install quick-sandbox[qemu]
+pip install quick-sandbox
 ```
 
 Or standalone:
@@ -26,17 +26,17 @@ Platform-specific QEMU binaries:
 
 ## Using System QEMU Instead
 
-If you prefer to use your system's QEMU installation, just install quicksand without the `[qemu]` extra:
+If you prefer to use your system's QEMU installation, install `quicksand-core` and `quicksand-kernel` instead of `quick-sandbox`:
 
 ```bash
-pip install quick-sandbox[ubuntu]
+pip install quicksand-core quicksand-kernel
 ```
 
 Quicksand will automatically detect QEMU in your PATH.
 
 ## Package Size
 
-The wheel is ~80-150MB because it includes QEMU and all dependencies. This ensures quicksand works out of the box without system configuration.
+Wheel download sizes vary by platform (~15 MB on macOS ARM64, ~16 MB on Linux x86_64/ARM64, ~35–44 MB on Windows ARM64/x86_64) because each wheel bundles QEMU, firmware, and shared libraries so quicksand works out of the box without system configuration.
 
 ## License
 

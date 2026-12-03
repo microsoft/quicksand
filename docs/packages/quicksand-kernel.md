@@ -28,7 +28,7 @@ print(k.version)          # 6.18.55-0-virt
 | `quicksand-<arch>.version` | The Linux release string. |
 | `licenses/COPYING`, `licenses/COPYING.LGPL`, `licenses/SOURCES.md` | GPL-2.0/LGPL-2.1 license texts and upstream kernel / Alpine aports source URLs. |
 
-Boot-critical modules (`virtio_mmio`, `virtio_pci`, `virtio_console`, `virtio_blk`, `virtio_net`, `ext4`) are listed in `/modules/boot.load` and loaded eagerly by `/init`. Share, crypto, and NLS modules (`9pnet_virtio`, `9p`, `cifs`, `crypto/*`, `nls/*`) are shipped alongside filtered `modules.dep` and `modules.alias` tables and loaded on demand by `/run/quicksand/modprobe` (a multi-call entry point of `quicksand-init`). Modules are stored decompressed so `finit_module` loads them without in-kernel decompression.
+Boot-critical modules (`virtio_mmio`, `virtio_pci`, `virtio_console`, `virtio_blk`, `virtio_net`, `ext4`) are listed in `/modules/boot.load` and loaded eagerly by `/init`. Share, desktop display/input, crypto, and NLS modules (`9pnet_virtio`, `9p`, `cifs`, `virtio_gpu`, `virtio_input`, `evdev`, `uinput`, `ehci_pci`, `usbhid`, `hid_generic`, `crypto/*`, `nls/*`) are shipped alongside filtered `modules.dep` and `modules.alias` tables and loaded on demand by `/run/quicksand/modprobe` (a multi-call entry point of `quicksand-init`). Modules are stored decompressed so `finit_module` loads them without in-kernel decompression. The complete platform wheel is ~15 MB and publishes directly to PyPI.
 
 ## Boot sequence
 

@@ -2,7 +2,7 @@
 Quicksand QEMU bundles QEMU binaries for the quicksand VM harness.
 
 This package contains pre-built QEMU binaries that work out of the box.
-Install with: pip install quick-sandbox[qemu]
+Included by default with: pip install quick-sandbox (or standalone: pip install quicksand-qemu)
 """
 
 from pathlib import Path

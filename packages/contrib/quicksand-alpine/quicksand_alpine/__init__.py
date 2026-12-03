@@ -2,8 +2,9 @@
 Quicksand Alpine bundles a pre-built Alpine Linux 3.23 VM image for the quicksand
 agent harness. No downloads required after installation.
 
-Alpine is lightweight (~75MB vs ~300MB for Ubuntu) and boots quickly. It uses
-the apk package manager instead of apt.
+Alpine is lightweight (~8 MB wheel vs ~48 MB for Ubuntu, both sharing the
+~15 MB quicksand-kernel) and boots quickly. It uses the apk package manager
+instead of apt.
 
 Quick start:
     import asyncio
@@ -71,7 +72,8 @@ image = _AlpineImageProvider()
 class AlpineSandbox(Sandbox):
     """Pre-configured Sandbox using the bundled Alpine image.
 
-    Alpine Linux is lightweight (~75MB image) and boots faster than Ubuntu.
+    Alpine Linux is lightweight (~8 MB wheel + shared quicksand-kernel) and
+    boots faster than Ubuntu.
 
     Usage::
 

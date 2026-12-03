@@ -7,9 +7,7 @@
 
 ![Quicksand](docs/banner-light.png)
 
-**Quicksand is Linux on wheels.** Python wheels, that is: `pip install 'quick-sandbox[qemu,alpine]'` gives you a real Linux VM on macOS, Windows, or Linux with a friendly, async Python API. No Docker or root privileges required.
-
-Built for sandboxing AI agents, Quicksand lets you launch, control, and snapshot pre-built Alpine and Ubuntu [QEMU](https://www.qemu.org) VMs across x86_64 and ARM64.
+**Quicksand gives AI agents hardware-isolated Linux VMs with zero system dependencies.** Install from PyPI on macOS, Windows, or Linux and boot any Docker or OCI container image with no Docker daemon or root required. Control execution, network isolation, host file mounts, and snapshot/restore through a clean async Python API.
 
 ## 🤝 Notable Projects
 
@@ -18,8 +16,11 @@ Built for sandboxing AI agents, Quicksand lets you launch, control, and snapshot
 
 ## 🚀 Recent Releases
 
+- **quick-sandbox v0.14.0a0 / quicksand-core v0.15.0a0 / quicksand-kernel v0.1.0a0** (2026-12-03, *alpha pre-release*). Install with `pip install --pre 'quick-sandbox[qemu,kernel]'`.
+  - 📦 **Dockerless OCI images:** Pull and boot container images directly from Docker Hub, GHCR, or any OCI registry via `Sandbox(image="docker://...")`, without Docker even installed.
+  - 🪶 **Smaller, unified images:** All shipped images now share `quicksand-kernel`, shrinking Alpine to ~8 MB and Ubuntu to ~48 MB (now published directly on PyPI).
 - **quick-sandbox v0.13.0 / quicksand-core v0.14.0** (2026-10-14)
-  - 🔁 **Bidirectional port forwarding:** `Forward(Host(...), Guest(...))` lets guests reach services on the host, such as proxies, databases, and APIs.
+  - 🔁 **Bidirectional port forwarding:** `Forward(Guest(...), Host(...))` lets guests reach services on the host, such as proxies, databases, and APIs.
 - **quick-sandbox v0.12.0 / quicksand-core v0.13.0** (2026-09-14)
   - 👥 **Guest OS users:** `create_user()` and `execute(user=...)` run commands as separate accounts with their own home directories.
   - 📥 **Streaming stdin:** `execute(stdin=...)` streams input to commands while output streams back.
@@ -28,38 +29,72 @@ See the [changelog](CHANGELOG.md) for details.
 
 ## Installation
 
-```bash
-pip install 'quick-sandbox[qemu,alpine]'
-```
-
-Or install the core package and add QEMU/images separately:
+Install directly from PyPI to boot any OCI or Docker container image in a real VM. Bundled QEMU and `quicksand-kernel` are included by default (no Docker daemon and no root required):
 
 ```bash
 pip install quick-sandbox
-quicksand install qemu alpine
+```
+
+Or include a pre-built offline base image (`alpine` ~8 MB or `ubuntu` ~48 MB):
+
+```bash
+pip install 'quick-sandbox[alpine]'
+```
+
+You can also add extra images with the CLI:
+
+```bash
+quicksand install alpine    # or: quicksand install ubuntu
+```
+
+Prefer your own system QEMU instead of the bundled binary? Install `quicksand-core` and `quicksand-kernel` directly:
+
+```bash
+pip install quicksand-core quicksand-kernel
 ```
 
 ## Usage
 
-### Hello, World!
+### Boot any container image without Docker or root
+
+Boot any container image from Docker Hub, GHCR, or any OCI registry:
 
 ```python
 import asyncio
 from quicksand import Sandbox
 
 async def main():
-    async with Sandbox(image="ubuntu") as sb:
-        result = await sb.execute("echo 'Hello from the sandbox!'")
+    async with Sandbox(image="docker://python:3.12-slim") as sb:
+        result = await sb.execute("python3 --version")
         print(result.stdout)
 
 asyncio.run(main())
 ```
 
-### Run commands
+Or open an interactive shell from the terminal:
+
+```bash
+quicksand run docker://alpine:3.23
+```
+
+Distroless and `scratch` images without `/bin/sh` work too by passing an argument list to `execute()`:
 
 ```python
-result = await sb.execute("apt update && apt install -y python3")
-print(result.stdout, result.exit_code)
+async with Sandbox(image="docker://gcr.io/distroless/python3-debian12") as sb:
+    result = await sb.execute(["/usr/bin/python3", "-c", "print('hi')"])
+    print(result.stdout)
+```
+
+See the [Docker & OCI Images guide](docs/user-guide/docker-images.md) for custom Dockerfiles, `.qsi` image export, and registry auth.
+
+### Pre-built images & running commands
+
+Pre-built images (`alpine`, `ubuntu`, [and more](docs/user-guide/01-installation.md#pre-built-images)) work completely offline once installed:
+
+```python
+async with Sandbox(image="ubuntu", network_mode=NetworkMode.FULL) as sb:
+    result = await sb.execute("apt-get update && apt-get install -y python3")
+    print(result.stdout, result.exit_code)
 ```
 
 ### Mount host directories
@@ -151,39 +186,14 @@ async with Sandbox(image="ubuntu-desktop", enable_display=True) as sb:
     await sb.mouse_click("left")
 ```
 
-### Bring your own Docker image
-
-Turn any Docker image or Dockerfile into a sandbox image. This needs Docker and the `dev` extra (`pip install 'quick-sandbox[dev]'`). Images are stored under `~/.quicksand/images/<name>/`.
-
-```bash
-quicksand dev build-image python:3.12 --name py312      # from a Docker tag
-quicksand dev build-image ./Dockerfile --name my-tool   # from a Dockerfile with any FROM
-```
-
-Then launch it by name like any other image. Saves, checkpoints, mounts, and port forwards all work.
-
-```python
-async with Sandbox(image="py312", memory="2G") as sb:
-    result = await sb.execute("python --version")
-```
-
-By default, the container filesystem is stored unmodified and booted with `quicksand-kernel` (included in the `dev` extra), so any image works — including distroless and scratch. Mounts, disk growth, and saves work with no tooling in the guest because the agent performs them directly, and the image's `ENV` and `WORKDIR` apply to `execute()` (the full Docker metadata is also available on `sb.image_config`). Images without a shell run commands through the list form:
-
-```python
-async with Sandbox(image="tiny") as sb:   # built from gcr.io/distroless/python3-debian12
-    result = await sb.execute(["/usr/bin/python3", "-c", "print('hi')"])
-```
-
-Re-running `build-image` is a no-op until the source image changes, and `--rebuild` forces a fresh pull.
-
 ### Configuration
 
-Here are all of the Sandbox configuration options:
+Here are the main `Sandbox` configuration options:
 
 ```python
 Sandbox(
-    # Image or save name to boot
-    image="ubuntu",
+    # docker:// OCI ref, .qsi path, local/packaged image name, or save name
+    image="docker://python:3.12-slim",
     # Guest RAM (default: "512M")
     memory="2G",
     # Virtual CPU cores (default: 1)
@@ -205,16 +215,18 @@ Sandbox(
 
 ## Available images
 
-| Image | Install command | What is it |
-|-------|-----------------|------------|
-| `ubuntu` | `quicksand install ubuntu` | Ubuntu 24.04 headless |
-| `alpine` | `quicksand install alpine` | Alpine 3.23 headless (faster boot) |
-| `ubuntu-desktop` | `quicksand install ubuntu-desktop` | Ubuntu 24.04 + Xfce4 + Firefox |
-| `alpine-desktop` | `quicksand install alpine-desktop` | Alpine 3.23 + Xfce4 + Chromium |
-| `quicksand-agent` | `quicksand install quicksand-agent` | Ubuntu 24.04 + Python 3.12, uv, build-essential, requests, pyyaml, ddgs, markitdown |
-| `quicksand-cua` | `quicksand install quicksand-cua` | Ubuntu 24.04 + Python 3.12, Xvfb, x11vnc, noVNC, Playwright, Chromium |
+In addition to pulling any container image from an OCI registry (or building from a local Dockerfile), Quicksand ships pre-built standalone pristine rootfs packages that all share the ~15 MB `quicksand-kernel` package at boot:
 
-All shipped images are standalone pristine rootfs packages that share the `quicksand-kernel` package at boot.
+| Image | Install command | Approx. wheel size | What is it |
+|-------|-----------------|--------------------|------------|
+| `alpine` | `quicksand install alpine` | ~8 MB (PyPI) | Alpine 3.23 headless (fastest boot) |
+| `ubuntu` | `quicksand install ubuntu` | ~48 MB (PyPI) | Ubuntu 24.04 headless |
+| `alpine-desktop` | `quicksand install alpine-desktop` | ~340 MB | Alpine 3.23 + Xfce4 + Chromium |
+| `ubuntu-desktop` | `quicksand install ubuntu-desktop` | ~320 MB | Ubuntu 24.04 + Xfce4 + Firefox ESR |
+| `quicksand-agent` | `quicksand install agent` | ~330 MB | Ubuntu 24.04 + Python 3.12, uv, build-essential, requests, pyyaml, ddgs, markitdown |
+| `quicksand-cua` | `quicksand install cua` | ~770 MB | Ubuntu 24.04 + Python 3.12, Xvfb, x11vnc, noVNC, Playwright, Chromium |
+
+`quicksand-alpine`, `quicksand-ubuntu`, and `quicksand-kernel` are well under PyPI's 100 MB wheel limit and install directly from PyPI. Larger desktop, agent, and CUA wheels (>100 MB) are hosted on GitHub Releases and downloaded automatically via `quicksand install` or on first use.
 
 ## Building from source
 
@@ -230,6 +242,7 @@ uv run uvr build --all-packages
 | Topic | Guide | Under the Hood |
 |-------|-------|----------------|
 | Installation | [Installing packages](docs/user-guide/01-installation.md) | [QEMU binaries, kernels, qcow2 disks](docs/under-the-hood/01-installation.md) |
+| Docker & OCI Images | [Container images, custom Dockerfiles, export](docs/user-guide/docker-images.md) | [OCI pull, ext4 builder VM, image caching](docs/under-the-hood/docker-images.md) |
 | Sandbox Lifecycle | [Creating and configuring sandboxes](docs/user-guide/02-sandbox-lifecycle.md) | [`-m`, `-smp`, `-accel`, machine types](docs/under-the-hood/02-sandbox-lifecycle.md) |
 | Running Commands | [`execute()`, streaming, exit codes](docs/user-guide/03-running-commands.md) | [Kernel boot, agent tokens, `hostfwd`](docs/under-the-hood/03-running-commands.md) |
 | File Exchange | [Mounts, hot-mounts, getting data in/out](docs/user-guide/04-file-exchange.md) | [CIFS via `guestfwd`, 9p via `-fsdev`](docs/under-the-hood/04-file-exchange.md) |
