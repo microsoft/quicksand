@@ -57,17 +57,14 @@ async with Sandbox(image="ubuntu") as sb:
 
 ### Images
 
-| Image | Depends on | Display | Boot p50 | Boot p95 |
-|-------|------------|---------|----------|----------|
-| `alpine` | `quicksand-kernel` | No | 0.37s | 0.45s |
-| `ubuntu` | `quicksand-kernel` | No | 0.88s | 0.91s |
-| `alpine-desktop` | `quicksand-kernel` | Yes | 0.47s | 0.54s |
-| `ubuntu-desktop` | `quicksand-kernel` | Yes | 0.90s | 0.96s |
-| `quicksand-agent` | `quicksand-kernel` | No | 0.91s | 0.92s |
-| `quicksand-cua` | `quicksand-kernel` | No | 0.85s | 1.01s |
-
-Boot times are historical measurements on macOS ARM64 (Apple M3 Max, HVF) with
-`quicksand benchmark -n 5`. First boot is slower due to cold cache.
+| Image | Depends on | Display |
+|-------|------------|---------|
+| `alpine` | `quicksand-kernel` | No |
+| `ubuntu` | `quicksand-kernel` | No |
+| `alpine-desktop` | `quicksand-kernel` | Yes |
+| `ubuntu-desktop` | `quicksand-kernel` | Yes |
+| `quicksand-agent` | `quicksand-kernel` | No |
+| `quicksand-cua` | `quicksand-kernel` | No |
 
 `quicksand install` accepts multiple names, for example
 `quicksand install qemu ubuntu alpine`.

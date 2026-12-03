@@ -235,9 +235,22 @@ def _walk_context_entries(
             return
         with contextlib.suppress(ValueError):
             keep_always_rels.add(path.resolve().relative_to(resolved_ctx).as_posix())
-        with contextlib.suppress(ValueError):
-            parent_rel = path.parent.resolve().relative_to(resolved_ctx)
-            keep_always_rels.add((parent_rel / path.name).as_posix())
+        # Preserve the full symlink chain inside context_dir so staging never
+        # drops an ignored intermediate link (e.g. Dockerfile -> current -> recipes/v1).
+        cur = path
+        seen: set[Path] = set()
+        while cur not in seen:
+            seen.add(cur)
+            with contextlib.suppress(ValueError):
+                parent_rel = cur.parent.resolve().relative_to(resolved_ctx)
+                keep_always_rels.add((parent_rel / cur.name).as_posix())
+            if not cur.is_symlink():
+                break
+            try:
+                target = Path(os.readlink(cur))
+            except OSError:
+                break
+            cur = target if target.is_absolute() else (cur.parent / target)
 
     _add_keep_paths(dockerfile)
 
@@ -1009,6 +1022,30 @@ def build_image(
             return target_output
 
 
+def _python_index_redactions() -> list[tuple[str, str]]:
+    """Return ``(secret_text, replacement)`` pairs to scrub sensitive index URLs from logs."""
+    from urllib.parse import urlsplit
+
+    pairs: list[tuple[str, str]] = []
+    for name in _PYTHON_INDEX_VARIABLES:
+        raw = os.environ.get(name)
+        if not raw:
+            continue
+        for tok in raw.split():
+            _, url = _split_named_index_token(tok)
+            parsed = urlsplit(url)
+            if parsed.username is not None or parsed.password is not None or parsed.query:
+                sanitized = _sanitize_index_url(tok)
+                _, sanitized_url = _split_named_index_token(sanitized)
+                pairs.append((url, sanitized_url))
+                if parsed.query:
+                    pairs.append((f"?{parsed.query}", "?<redacted>"))
+                if parsed.password:
+                    pairs.append((parsed.password, "<redacted>"))
+    pairs.sort(key=lambda item: len(item[0]), reverse=True)
+    return pairs
+
+
 def _run_docker_build(
     dockerfile: Path,
     context: Path,
@@ -1039,13 +1076,17 @@ def _run_docker_build(
         env = {**os.environ, "DOCKER_BUILDKIT": "1"}
     cmd.append(str(context))
 
+    redactions = _python_index_redactions() if (secrets and "python_indexes" in secrets) else []
     popen_kwargs: dict = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "text": True}
     if env is not None:
         popen_kwargs["env"] = env
     process = subprocess.Popen(cmd, **popen_kwargs)
     assert process.stdout is not None
     for line in process.stdout:
-        log.info("%s", line.rstrip())
+        text = line.rstrip()
+        for secret_val, replacement in redactions:
+            text = text.replace(secret_val, replacement)
+        log.info("%s", text)
     returncode = process.wait()
     if returncode != 0:
         raise RuntimeError(f"Docker build failed (exit code {returncode})")

@@ -1677,6 +1677,61 @@ def test_default_lock_dir_falls_back_when_home_cache_is_unwritable(tmp_path, mon
     assert lock_dir != blocker / "quicksand" / "locks"
 
 
+def test_run_docker_build_redacts_python_index_query_tokens(tmp_path, monkeypatch, caplog):
+    """_run_docker_build scrubs query tokens and passwords from streamed build logs."""
+    import io
+    import logging
+
+    from quicksand_image_tools import build as build_mod
+
+    secret_file = tmp_path / "python_indexes.env"
+    secret_file.write_text("export PIP_INDEX_URL=...\n")
+    monkeypatch.setenv(
+        "PIP_INDEX_URL", "https://user:s3cr3tpass@mirror.example/simple?tok=qsecret99"
+    )
+
+    class _FakeProc:
+        stdout = io.StringIO(
+            "Looking in indexes: https://user:****@mirror.example/simple?tok=qsecret99\n"
+            "Using https://user:s3cr3tpass@mirror.example/simple?tok=qsecret99\n"
+        )
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(build_mod.subprocess, "Popen", lambda *a, **kw: _FakeProc())
+    test_log = logging.getLogger("test.redact")
+    with caplog.at_level(logging.INFO, logger="test.redact"):
+        build_mod._run_docker_build(
+            tmp_path / "Dockerfile",
+            tmp_path,
+            "tag:latest",
+            log=test_log,
+            secrets={"python_indexes": secret_file},
+        )
+    joined = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "qsecret99" not in joined
+    assert "s3cr3tpass" not in joined
+    assert "mirror.example/simple" in joined
+
+
+def test_stage_preserves_ignored_intermediate_dockerfile_symlink_chain(tmp_path):
+    """Staging keeps intermediate links in Dockerfile -> current -> recipes/v1 even if ignored."""
+    from quicksand_image_tools.build import _stage_build_context
+
+    ctx = tmp_path / "ctx"
+    (ctx / "recipes").mkdir(parents=True)
+    (ctx / "recipes" / "v1").write_text("FROM scratch\n")
+    (ctx / "current").symlink_to("recipes/v1")
+    df = ctx / "Dockerfile"
+    df.symlink_to("current")
+    (ctx / ".dockerignore").write_text("current\n")
+
+    staged = tmp_path / "staged"
+    _stage_build_context(ctx, staged, dockerfile=df, extra_context_files={"extra": b"1"})
+    assert (staged / "Dockerfile").read_text() == "FROM scratch\n"
+
+
 def test_dockerignore_char_class_escaping_and_unknown_posix_class():
     """Literal specials in [...] don't emit FutureWarning and unknown [:class:] raises."""
     import warnings

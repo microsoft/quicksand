@@ -57,8 +57,11 @@ def scaffold(
         raise ValueError(f"Invalid Python package identifier derived from {name!r}: {pkg_under!r}")
 
     dest = output_dir if output_dir is not None else Path(name)
-    if dest.exists() and any(dest.iterdir()):
-        raise FileExistsError(f"{dest} already exists and is non-empty")
+    if dest.exists():
+        if not dest.is_dir():
+            raise FileExistsError(f"{dest} already exists and is not a directory")
+        if any(dest.iterdir()):
+            raise FileExistsError(f"{dest} already exists and is non-empty")
 
     title = _to_title(name)
     image_name = name.removeprefix("quicksand-") or name
