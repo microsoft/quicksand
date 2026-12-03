@@ -6,10 +6,10 @@ When `SandboxConfig.network_policy` is configured, Quicksand attaches QEMU's gue
 
 ## Platform support
 
-Prebuilt wheels are published for Linux (`x86_64`, `aarch64`), macOS Apple Silicon (`arm64`), and Windows (`AMD64`, `ARM64`). On platforms without a prebuilt wheel (such as Intel macOS `x86_64`), install from source with Go 1.24+ available on `PATH`:
+Prebuilt wheels are published for Linux (`x86_64`, `aarch64`), macOS Apple Silicon (`arm64`), and Windows (`AMD64`, `ARM64`). Releases publish wheels only; on platforms without a prebuilt wheel (such as Intel macOS `x86_64`), build from a git or local source checkout with Go 1.27.3 on `PATH` (or Go 1.21+ with network access so `GOTOOLCHAIN=auto` downloads Go 1.27.3 automatically):
 
 ```bash
-pip install --no-binary quicksand-net 'quick-sandbox[net]'
+pip install 'git+https://github.com/microsoft/quicksand.git#subdirectory=packages/quicksand-net'
 ```
 
 ## Local development

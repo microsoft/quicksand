@@ -112,6 +112,19 @@ class NetworkProtocol(StrEnum):
     UDP = "udp"
 
 
+def _to_idna_ascii(hostname: str, raw: str) -> str:
+    """Convert non-ASCII hostname labels to lowercase IDNA A-labels (punycode)."""
+    if hostname.isascii():
+        return hostname
+    try:
+        encoded = hostname.encode("idna").decode("ascii").lower()
+    except UnicodeError as exc:
+        raise ValueError(f"Invalid internationalized domain pattern {raw!r}: {exc}") from exc
+    if not encoded:
+        raise ValueError(f"Invalid domain pattern {raw!r}")
+    return encoded
+
+
 def _normalize_domain_pattern(raw: str) -> str:
     """Normalize and validate a domain pattern (exact, ``*.example.com``, or ``*``)."""
     stripped = raw.strip().lower()
@@ -129,7 +142,7 @@ def _normalize_domain_pattern(raw: str) -> str:
             raise ValueError(
                 f"Invalid domain pattern {raw!r}: wildcards are only allowed as '*' or '*.domain'"
             )
-        return f"*.{suffix}"
+        return f"*.{_to_idna_ascii(suffix, raw)}"
     d = stripped.rstrip(".")
     if not d:
         raise ValueError("Domain pattern must not be empty")
@@ -139,7 +152,7 @@ def _normalize_domain_pattern(raw: str) -> str:
         raise ValueError(
             f"Invalid domain pattern {raw!r}: wildcards are only allowed as '*' or '*.domain'"
         )
-    return d
+    return _to_idna_ascii(d, raw)
 
 
 _INGRESS_ID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")

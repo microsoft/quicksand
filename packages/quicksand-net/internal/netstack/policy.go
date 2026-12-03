@@ -266,6 +266,37 @@ func (pe *PolicyEngine) HasPrecedingDomainDeny(proto string, port uint16, before
 	return false
 }
 
+// HasPrecedingCIDRAllow reports whether any CIDR-based allow rule applicable
+// to (proto, port) precedes beforeRuleIdx (pass -1 to inspect all rules).
+func (pe *PolicyEngine) HasPrecedingCIDRAllow(proto string, port uint16, beforeRuleIdx int) bool {
+	proto = strings.ToLower(proto)
+	pe.mu.RLock()
+	defer pe.mu.RUnlock()
+
+	limit := len(pe.rules)
+	if beforeRuleIdx >= 0 && beforeRuleIdx < limit {
+		limit = beforeRuleIdx
+	}
+	for i := 0; i < limit; i++ {
+		r := pe.rules[i]
+		if r.allow && len(r.prefixes) > 0 && r.matchesProtoPort(proto, port) {
+			return true
+		}
+	}
+	return false
+}
+
+// EvaluateDomainAndIP evaluates an outbound flow targeting both a known domain
+// and a resolved upstream IP against the ordered rule list (first match wins).
+func (pe *PolicyEngine) EvaluateDomainAndIP(
+	domain string,
+	addr netip.Addr,
+	proto string,
+	port uint16,
+) Decision {
+	return pe.EvaluateDirectIPWithHost(addr, domain, proto, port)
+}
+
 func compileRule(r EgressRule) (compiledRule, error) {
 	action := strings.ToLower(strings.TrimSpace(r.Action))
 	if action == "" {
@@ -288,6 +319,11 @@ func compileRule(r EgressRule) (compiledRule, error) {
 		norm := normalizeDomain(d)
 		if norm == "" {
 			return compiledRule{}, fmt.Errorf("empty domain pattern")
+		}
+		for i := 0; i < len(norm); i++ {
+			if norm[i] >= 0x80 {
+				return compiledRule{}, fmt.Errorf("non-ASCII domain pattern %q: encode internationalized domains as IDNA A-labels (punycode)", d)
+			}
 		}
 		domains = append(domains, norm)
 	}
@@ -587,12 +623,18 @@ func matchesAnyDomain(patterns []string, host string) bool {
 }
 
 func matchingPrefix(prefixes []netip.Prefix, addr netip.Addr) (netip.Prefix, bool) {
+	var best netip.Prefix
+	found := false
 	for _, p := range prefixes {
-		if p.Contains(addr) {
-			return p, true
+		if !p.Contains(addr) {
+			continue
+		}
+		if !found || p.Bits() > best.Bits() || (p.Bits() == best.Bits() && isPrivatePrefix(p) && !isPrivatePrefix(best)) {
+			best = p
+			found = true
 		}
 	}
-	return netip.Prefix{}, false
+	return best, found
 }
 
 // RecordEvent appends an event to separate allow/deny circular ring buffers so high-volume

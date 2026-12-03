@@ -56,6 +56,9 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+      - name: Check go.mod / go.sum tidiness
+        working-directory: packages/quicksand-net
+        run: go mod tidy -diff
       - name: Go vet
         working-directory: packages/quicksand-net
         run: go vet ./...
@@ -138,7 +141,7 @@ jobs:
           fi
           echo "Changed files:"
           echo "$CHANGED"
-          if echo "$CHANGED" | grep -Eq '^(packages/quicksand-net/|packages/quicksand-core/quicksand_core/(host/(netstack|smb)\.py|sandbox/(_network|_lifecycle)\.py|qemu/platform\.py|_types\.py)|tests/integration/network/|\.github/workflows/check\.yml$)'; then
+          if echo "$CHANGED" | grep -Eq '^(packages/quicksand-net/|packages/quicksand-core/quicksand_core/(host/(netstack|smb)\.py|sandbox/(_network|_lifecycle|_sandbox|_mounts)\.py|qemu/platform\.py|_types\.py)|tests/integration/network/|\.github/workflows/check\.yml$)'; then
             echo "net_changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "net_changed=false" >> "$GITHUB_OUTPUT"

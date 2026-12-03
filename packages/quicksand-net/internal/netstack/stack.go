@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -35,10 +36,11 @@ type Engine struct {
 
 // EngineOptions allows tests to inject a custom resolver/dialer or skip binding sockets.
 type EngineOptions struct {
-	Resolver     HostResolver
-	DialContext  DialContextFunc
-	SkipQemuLink bool
-	SkipControl  bool
+	Resolver              HostResolver
+	DialContext           DialContextFunc
+	ExpectContinueTimeout time.Duration
+	SkipQemuLink          bool
+	SkipControl           bool
 }
 
 // StartEngine builds and starts all components from cfg.
@@ -156,9 +158,10 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 		opts.Resolver,
 		cfg.GuestForwards,
 		EgressOptions{
-			MaxTCPFlows: cfg.MaxTCPEgressFlows,
-			MaxUDPFlows: cfg.MaxUDPEgressFlows,
-			DialContext: opts.DialContext,
+			MaxTCPFlows:           cfg.MaxTCPEgressFlows,
+			MaxUDPFlows:           cfg.MaxUDPEgressFlows,
+			DialContext:           opts.DialContext,
+			ExpectContinueTimeout: opts.ExpectContinueTimeout,
 		},
 	)
 	eng.Egress.RegisterForwarders(s)

@@ -574,3 +574,146 @@ class TestHostNetStackLive:
         elapsed = time.monotonic() - t0
         assert stopped.is_set()
         assert elapsed < 2.0
+
+    def test_idna_domain_normalization(self):
+        rule = EgressRule(domains=["bücher.example", "*.BÜCHER.example."], ports=[443])
+        assert rule.domains == ("xn--bcher-kva.example", "*.xn--bcher-kva.example")
+
+        with pytest.raises(ValidationError):
+            EgressRule(domains=["bücher..example"])
+
+    @pytest.mark.asyncio
+    async def test_update_policy_rejects_reserved_ingress_id_before_put_policy(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        stack = HostNetStack(
+            NetworkPolicy(),
+            tmp_path,
+            extra_ingress=[IngressRule(id="hostfwd-0", guest_port=8080)],
+        )
+        calls: list[tuple[str, str]] = []
+
+        async def _fake_request(
+            method: str, path: str, *, json_body: dict[str, object] | None = None
+        ) -> object:
+            calls.append((method, path))
+            return None
+
+        monkeypatch.setattr(stack, "_request", _fake_request)
+
+        with pytest.raises(ValueError, match="collides with a reserved"):
+            await stack.update_policy(
+                NetworkPolicy(ingress=[IngressRule(id="hostfwd-0", guest_port=9090)])
+            )
+        assert calls == []
+
+    @pytest.mark.asyncio
+    async def test_update_policy_reconciles_lost_post_and_delete_acks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        stack = HostNetStack(NetworkPolicy(), tmp_path)
+        sidecar_bindings: dict[str, dict[str, object]] = {}
+        fail_next: dict[str, str] = {"op": "POST"}
+
+        async def _fake_request(
+            method: str, path: str, *, json_body: dict[str, object] | None = None
+        ) -> object:
+            if method == "PUT" and path == "/policy":
+                return {"status": "ok"}
+            if method == "GET" and path == "/ingress":
+                return {"ingress": list(sidecar_bindings.values())}
+            if method == "POST" and path == "/ingress":
+                assert json_body is not None
+                rule_id = str(json_body["id"])
+                if rule_id in sidecar_bindings:
+                    raise RuntimeError(f"409 duplicate {rule_id}")
+                binding = {
+                    "id": rule_id,
+                    "protocol": json_body["protocol"],
+                    "host_address": json_body["host_address"],
+                    "host_port": json_body["host_port"] or 45001,
+                    "guest_address": json_body.get("guest_address", "10.0.2.15"),
+                    "guest_port": json_body["guest_port"],
+                    "allow_from": json_body.get("allow_from", []),
+                }
+                sidecar_bindings[rule_id] = binding
+                if fail_next.get("op") == "POST":
+                    fail_next["op"] = ""
+                    raise TimeoutError("lost POST response after commit")
+                return binding
+            if method == "DELETE" and path.startswith("/ingress/"):
+                rule_id = path.removeprefix("/ingress/")
+                if rule_id not in sidecar_bindings:
+                    raise RuntimeError(f"404 not found {rule_id}")
+                del sidecar_bindings[rule_id]
+                if fail_next.get("op") == "DELETE":
+                    fail_next["op"] = ""
+                    raise TimeoutError("lost DELETE response after commit")
+                return {"status": "deleted"}
+            raise AssertionError(f"Unexpected request: {method} {path}")
+
+        monkeypatch.setattr(stack, "_request", _fake_request)
+
+        web_rule = IngressRule(id="web", guest_port=8000, allow_from=["127.0.0.1/32"])
+        # 1. Lost POST ack: sidecar committed "web", caller timed out.
+        with pytest.raises(TimeoutError, match="lost POST"):
+            await stack.update_policy(NetworkPolicy(ingress=[web_rule]))
+        assert "web" in sidecar_bindings
+
+        # Subsequent update to empty ingress reconciles against GET /ingress and deletes "web".
+        await stack.update_policy(NetworkPolicy())
+        assert sidecar_bindings == {}
+
+        # 2. Lost DELETE ack: sidecar deleted "web", caller timed out.
+        await stack.update_policy(NetworkPolicy(ingress=[web_rule]))
+        assert "web" in sidecar_bindings
+        fail_next["op"] = "DELETE"
+        with pytest.raises(TimeoutError, match="lost DELETE"):
+            await stack.update_policy(NetworkPolicy())
+        assert sidecar_bindings == {}
+
+        # Subsequent update to empty ingress observes "web" is already absent (no 404).
+        await stack.update_policy(NetworkPolicy())
+        assert sidecar_bindings == {}
+
+    @pytest.mark.asyncio
+    async def test_sandbox_start_cancellation_joins_worker_before_cleanup(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        sb = Sandbox(image="alpine", network_policy=NetworkPolicy())
+        monkeypatch.setattr(sb, "_resolve_image", lambda: None)
+        monkeypatch.setattr(sb, "_detect_accelerator", lambda: None)
+        monkeypatch.setattr(sb, "_load_runtime", lambda: None)
+        monkeypatch.setattr(sb, "_setup_disk", lambda: None)
+
+        worker_started = threading.Event()
+        worker_exited = threading.Event()
+        cleanup_saw_worker_exited: list[bool] = []
+
+        def _slow_launch() -> None:
+            worker_started.set()
+            sb._launch_cancelled.wait(timeout=5.0)
+            # Simulate teardown work inside the worker thread after cancellation is signalled.
+            time.sleep(0.15)
+            worker_exited.set()
+            raise RuntimeError("cancelled")
+
+        orig_cleanup = sb._cleanup
+
+        async def _checked_cleanup() -> None:
+            cleanup_saw_worker_exited.append(worker_exited.is_set())
+            await orig_cleanup()
+
+        monkeypatch.setattr(sb, "_launch_process", _slow_launch)
+        monkeypatch.setattr(sb, "_cleanup", _checked_cleanup)
+
+        start_task = asyncio.create_task(sb.start())
+        while not worker_started.is_set():
+            await asyncio.sleep(0.01)
+
+        start_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start_task
+
+        assert worker_exited.is_set()
+        assert cleanup_saw_worker_exited == [True]

@@ -182,17 +182,24 @@ class Sandbox(
             timing.setup_disk_s = round(time.perf_counter() - t, 4)
 
             t = time.perf_counter()
-            launch_task = asyncio.create_task(asyncio.to_thread(self._launch_process))
+            launch_fut = asyncio.ensure_future(asyncio.to_thread(self._launch_process))
             try:
-                await launch_task
+                await asyncio.shield(launch_fut)
             except BaseException:
                 self._launch_cancelled.set()
                 netstack = self._netstack
                 if netstack is not None:
+                    stop_fut = asyncio.ensure_future(asyncio.to_thread(netstack.stop))
+                    while not stop_fut.done():
+                        with contextlib.suppress(BaseException):
+                            await asyncio.shield(stop_fut)
                     with contextlib.suppress(BaseException):
-                        await asyncio.shield(asyncio.to_thread(netstack.stop))
+                        stop_fut.exception()
+                while not launch_fut.done():
+                    with contextlib.suppress(BaseException):
+                        await asyncio.shield(launch_fut)
                 with contextlib.suppress(BaseException):
-                    await asyncio.shield(launch_task)
+                    launch_fut.exception()
                 raise
             timing.launch_process_s = round(time.perf_counter() - t, 4)
 

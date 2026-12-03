@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +25,7 @@ import (
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -995,17 +997,69 @@ func TestQemuStreamLinkHardening(t *testing.T) {
 
 	if runtime.GOOS == "windows" {
 		// Exercise real Windows ExtendedTcpTable + user SID + parent PID auth path.
-		winLink, err := ListenQemuStream("tcp:127.0.0.1:0", chEP, os.Getpid())
+		winEP := channel.New(16, DefaultMTU+header.EthernetMinimumSize, "")
+		defer winEP.Close()
+		winLink, err := ListenQemuStream("tcp:127.0.0.1:0", winEP, os.Getpid())
 		if err != nil {
 			t.Fatalf("Windows ListenQemuStream tcp: %v", err)
 		}
-		cWin, err := net.DialTimeout("tcp", winLink.Addr().String(), 2*time.Second)
+		winAddr := winLink.Addr().String()
+		cWin, err := net.DialTimeout("tcp", winAddr, 2*time.Second)
 		if err != nil {
+			_ = winLink.Close()
 			t.Fatalf("Windows legitimate TCP peer dial: %v", err)
+		}
+		// Positive verification: the listener MUST close once the legitimate peer
+		// passes peer-auth, AND a frame written from winEP MUST arrive on cWin.
+		deadlineWin := time.Now().Add(2 * time.Second)
+		listenerClosed := false
+		for time.Now().Before(deadlineWin) {
+			cExtra, dialErr := net.DialTimeout("tcp", winAddr, 100*time.Millisecond)
+			if dialErr != nil {
+				listenerClosed = true
+				break
+			}
+			_ = cExtra.Close()
+			time.Sleep(15 * time.Millisecond)
+		}
+		if !listenerClosed {
+			_ = cWin.Close()
+			_ = winLink.Close()
+			t.Fatal("Windows legitimate peer was NOT accepted (listener stayed open)")
+		}
+		payload := bytes.Repeat([]byte{0xab}, 60)
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+			Payload: buffer.MakeWithData(payload),
+		})
+		var pkts stack.PacketBufferList
+		pkts.PushBack(pkt)
+		_, _ = winEP.WritePackets(pkts)
+		pkt.DecRef()
+
+		_ = cWin.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var hdr [4]byte
+		if _, err := io.ReadFull(cWin, hdr[:]); err != nil {
+			_ = cWin.Close()
+			_ = winLink.Close()
+			t.Fatalf("Windows accepted peer did not receive forwarded frame header: %v", err)
+		}
+		frameLen := binary.BigEndian.Uint32(hdr[:])
+		if frameLen != uint32(len(payload)) {
+			_ = cWin.Close()
+			_ = winLink.Close()
+			t.Fatalf("Windows forwarded frame length = %d, want %d", frameLen, len(payload))
+		}
+		gotFrame := make([]byte, frameLen)
+		if _, err := io.ReadFull(cWin, gotFrame); err != nil || !bytes.Equal(gotFrame, payload) {
+			_ = cWin.Close()
+			_ = winLink.Close()
+			t.Fatalf("Windows forwarded frame payload mismatch: err=%v", err)
 		}
 		_ = cWin.Close()
 		_ = winLink.Close()
 
+		// Negative verification: mismatched expectedParentPID MUST trigger immediate
+		// EOF/reset (NOT a read timeout).
 		winReject, err := ListenQemuStream("tcp:127.0.0.1:0", chEP, 99999999)
 		if err != nil {
 			t.Fatalf("Windows ListenQemuStream reject tcp: %v", err)
@@ -1017,7 +1071,12 @@ func TestQemuStreamLinkHardening(t *testing.T) {
 			_, rerr := cWinBad.Read(b[:])
 			_ = cWinBad.Close()
 			if rerr == nil {
+				_ = winReject.Close()
 				t.Fatal("expected Windows peer with mismatched expectedParentPID to be closed")
+			}
+			if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+				_ = winReject.Close()
+				t.Fatalf("expected immediate EOF/reset for rejected Windows peer, got timeout: %v", rerr)
 			}
 		}
 		_ = winReject.Close()
@@ -1667,6 +1726,360 @@ func TestRound2IngressCapsAndPeerAuth(t *testing.T) {
 	}
 	if !sawTCPCap || !sawUDPCap {
 		t.Fatalf("expected both ingress cap audit events, got sawTCPCap=%v sawUDPCap=%v", sawTCPCap, sawUDPCap)
+	}
+}
+
+func TestRound3Hardening(t *testing.T) {
+	// 1. HTTP/1.0 + TE + CL Expect: 100-continue smuggling must fail closed AND
+	// origins that ignore Expect: 100-continue must succeed after ExpectContinueTimeout,
+	// while early 413 rejection still terminates immediately.
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	defer upLn.Close()
+	upAddr := upLn.Addr().String()
+
+	go func() {
+		for {
+			c, err := upLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				br := bufio.NewReader(conn)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				switch req.URL.Path {
+				case "/ignore-expect":
+					// Intentionally do NOT send 100 Continue; wait for body directly.
+					b, _ := io.ReadAll(req.Body)
+					_ = req.Body.Close()
+					body := "no100:" + string(b)
+					_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+				case "/reject-413":
+					_, _ = io.WriteString(conn, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 7\r\nConnection: close\r\n\r\ntoo-big")
+				default:
+					_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+				}
+			}(c)
+		}
+	}()
+
+	inspectTrue := true
+	engHTTP, err := StartEngine(Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "r3-http-token",
+		Policy: PolicyConfig{
+			DefaultEgress: "deny",
+			InspectSNI:    &inspectTrue,
+			Egress:        []EgressRule{{Action: "allow", Domains: []string{"allowed.example"}, Ports: []int{80}}},
+		},
+	}, EngineOptions{
+		SkipQemuLink:          true,
+		ExpectContinueTimeout: 80 * time.Millisecond,
+		Resolver: &stubResolver{records: map[string][]net.IP{
+			"allowed.example": {net.ParseIP("93.184.216.34")},
+		}},
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, upAddr)
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartEngine HTTP: %v", err)
+	}
+	defer engHTTP.Close()
+
+	gsHTTP, cleanupHTTP := buildMockGuestStack(t, engHTTP.ChEP)
+	defer cleanupHTTP()
+
+	rcode, ips := queryGuestDNS(t, gsHTTP, "allowed.example", dnsmessage.TypeA)
+	if rcode != dnsmessage.RCodeSuccess || len(ips) != 1 {
+		t.Fatalf("DNS allowed.example: %v", rcode)
+	}
+	httpFake := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ips[0].As4()), Port: 80}
+
+	// (a) HTTP/1.0 + TE + CL smuggling payload must be rejected before dialing.
+	cSmug, err := gonet.DialTCP(gsHTTP, httpFake, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial smuggling: %v", err)
+	}
+	_ = cSmug.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(cSmug,
+		"POST / HTTP/1.0\r\nHost: allowed.example\r\nExpect: 100-continue\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\nContent-Length: 48\r\n\r\n"+
+			"0\r\n\r\nGET /exfil HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+	smugOut, _ := io.ReadAll(cSmug)
+	_ = cSmug.Close()
+	if len(smugOut) != 0 {
+		t.Fatalf("expected HTTP/1.0+TE+CL smuggling payload to fail closed, got %q", string(smugOut))
+	}
+
+	// (b) Origin ignoring Expect: 100-continue succeeds once ExpectContinueTimeout elapses.
+	cIgn, err := gonet.DialTCP(gsHTTP, httpFake, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial ignore-expect: %v", err)
+	}
+	_ = cIgn.SetDeadline(time.Now().Add(3 * time.Second))
+	_, _ = io.WriteString(cIgn, "POST /ignore-expect HTTP/1.1\r\nHost: allowed.example\r\nExpect: 100-continue\r\nContent-Length: 7\r\nConnection: close\r\n\r\n")
+	go func() {
+		time.Sleep(120 * time.Millisecond)
+		_, _ = io.WriteString(cIgn, "payload")
+	}()
+	ignOut, _ := io.ReadAll(cIgn)
+	_ = cIgn.Close()
+	if !strings.Contains(string(ignOut), "no100:payload") {
+		t.Fatalf("expected Expect: 100-continue fallback upload to succeed, got %q", string(ignOut))
+	}
+
+	// (c) Early 413 response still works immediately before sending any body.
+	c413, err := gonet.DialTCP(gsHTTP, httpFake, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial reject-413: %v", err)
+	}
+	_ = c413.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(c413, "POST /reject-413 HTTP/1.1\r\nHost: allowed.example\r\nExpect: 100-continue\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n")
+	out413, _ := io.ReadAll(c413)
+	_ = c413.Close()
+	if !strings.Contains(string(out413), "413 Payload Too Large") || !strings.Contains(string(out413), "too-big") {
+		t.Fatalf("expected early 413 response, got %q", string(out413))
+	}
+
+	// 2. CIDR-only policy update while candidate dial is blocked cancels pending TCP connect immediately.
+	dialStarted := make(chan struct{})
+	dialCancelled := make(chan struct{})
+	engCIDR, err := StartEngine(Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "r3-cidr-token",
+		Policy: PolicyConfig{
+			DefaultEgress: "deny",
+			Egress:        []EgressRule{{Action: "allow", Domains: []string{"slow-cidr.example"}, Ports: []int{9000}}},
+		},
+	}, EngineOptions{
+		SkipQemuLink: true,
+		Resolver: &stubResolver{records: map[string][]net.IP{
+			"slow-cidr.example": {net.ParseIP("93.184.216.34")},
+		}},
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			close(dialStarted)
+			<-ctx.Done()
+			close(dialCancelled)
+			return nil, ctx.Err()
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartEngine CIDR cancel: %v", err)
+	}
+	defer engCIDR.Close()
+
+	gsCIDR, cleanupCIDR := buildMockGuestStack(t, engCIDR.ChEP)
+	defer cleanupCIDR()
+
+	rcodeC, ipsC := queryGuestDNS(t, gsCIDR, "slow-cidr.example", dnsmessage.TypeA)
+	if rcodeC != dnsmessage.RCodeSuccess || len(ipsC) != 1 {
+		t.Fatalf("DNS slow-cidr.example: %v", rcodeC)
+	}
+	cPendCIDR, err := gonet.DialTCP(gsCIDR, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ipsC[0].As4()), Port: 9000}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial slow-cidr.example: %v", err)
+	}
+	defer cPendCIDR.Close()
+
+	select {
+	case <-dialStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow-cidr dial to start")
+	}
+
+	// Keep domain allow rule intact, prepend CIDR deny rule for the resolved IP.
+	cidrDenyBody, _ := json.Marshal(PolicyConfig{
+		DefaultEgress: "deny",
+		Egress: []EgressRule{
+			{Action: "deny", CIDRs: []string{"93.184.216.34/32"}},
+			{Action: "allow", Domains: []string{"slow-cidr.example"}, Ports: []int{9000}},
+		},
+	})
+	reqC, _ := http.NewRequest(http.MethodPut, "http://"+engCIDR.Control.Addr()+"/policy", bytes.NewReader(cidrDenyBody))
+	reqC.Header.Set("Authorization", "Bearer r3-cidr-token")
+	respC, err := http.DefaultClient.Do(reqC)
+	if err != nil || respC.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /policy CIDR deny: %v %v", respC, err)
+	}
+	_ = respC.Body.Close()
+
+	select {
+	case <-dialCancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected CIDR-only policy update to cancel pending candidate dial immediately")
+	}
+
+	// 3. Earlier CIDR allow precedes later port-scoped domain deny for FakeIP TCP & UDP flows.
+	echoTCP, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen echoTCP: %v", err)
+	}
+	defer echoTCP.Close()
+	go func() {
+		for {
+			c, err := echoTCP.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	echoUDP, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen echoUDP: %v", err)
+	}
+	defer echoUDP.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := echoUDP.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = echoUDP.WriteTo(buf[:n], addr)
+		}
+	}()
+
+	engOrd, err := StartEngine(Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "r3-ord-token",
+		Policy: PolicyConfig{
+			DefaultEgress: "allow",
+			Egress: []EgressRule{
+				{Action: "allow", CIDRs: []string{"93.184.216.0/24"}},
+				{Action: "deny", Domains: []string{"mixed.example"}, Ports: []int{9001}},
+			},
+		},
+	}, EngineOptions{
+		SkipQemuLink: true,
+		Resolver: &stubResolver{records: map[string][]net.IP{
+			"mixed.example": {net.ParseIP("93.184.216.34")},
+		}},
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			if strings.HasPrefix(network, "udp") {
+				return d.DialContext(ctx, network, echoUDP.LocalAddr().String())
+			}
+			return d.DialContext(ctx, network, echoTCP.Addr().String())
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartEngine ordered FakeIP: %v", err)
+	}
+	defer engOrd.Close()
+
+	gsOrd, cleanupOrd := buildMockGuestStack(t, engOrd.ChEP)
+	defer cleanupOrd()
+
+	rcodeO, ipsO := queryGuestDNS(t, gsOrd, "mixed.example", dnsmessage.TypeA)
+	if rcodeO != dnsmessage.RCodeSuccess || len(ipsO) != 1 {
+		t.Fatalf("DNS mixed.example: %v", rcodeO)
+	}
+	ordFake := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ipsO[0].As4()), Port: 9001}
+	cOrd, err := gonet.DialTCP(gsOrd, ordFake, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial mixed.example TCP: %v", err)
+	}
+	_ = cOrd.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = cOrd.Write([]byte("cidr"))
+	ob := make([]byte, 4)
+	if _, err := io.ReadFull(cOrd, ob); err != nil || string(ob) != "cidr" {
+		_ = cOrd.Close()
+		t.Fatalf("expected earlier CIDR allow to permit FakeIP TCP despite later domain deny: %q err=%v", string(ob), err)
+	}
+	_ = cOrd.Close()
+
+	uOrd, err := gonet.DialUDP(gsOrd, nil, &ordFake, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial mixed.example UDP: %v", err)
+	}
+	_ = uOrd.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = uOrd.Write([]byte("ucdr"))
+	ub := make([]byte, 4)
+	if _, err := uOrd.Read(ub); err != nil || string(ub) != "ucdr" {
+		_ = uOrd.Close()
+		t.Fatalf("expected earlier CIDR allow to permit FakeIP UDP despite later domain deny: %q err=%v", string(ub), err)
+	}
+	_ = uOrd.Close()
+
+	// 4. Ingress hardening:
+	// (a) Auto-generated IDs skip occupied user-supplied IDs ("ing-1" -> "ing-2").
+	spec1, err := engOrd.Ingress.Add(IngressSpec{ID: "ing-1", Protocol: "tcp", HostAddr: "127.0.0.1", GuestPort: 8081})
+	if err != nil || spec1.ID != "ing-1" {
+		t.Fatalf("Add explicit ing-1: %+v err=%v", spec1, err)
+	}
+	spec2, err := engOrd.Ingress.Add(IngressSpec{Protocol: "tcp", HostAddr: "127.0.0.1", GuestPort: 8082})
+	if err != nil {
+		t.Fatalf("expected auto-generated ingress ID to skip occupied ing-1, got err=%v", err)
+	}
+	if spec2.ID == "ing-1" || spec2.ID == "" {
+		t.Fatalf("expected distinct auto-generated ID, got %q", spec2.ID)
+	}
+	_ = engOrd.Ingress.Remove(spec1.ID)
+	_ = engOrd.Ingress.Remove(spec2.ID)
+
+	// (b) Explicit IPv4 wildcard 0.0.0.0 binds tcp4 only (does not accept IPv6 [::1]).
+	v4Spec, err := engOrd.Ingress.Add(IngressSpec{ID: "v4-only", Protocol: "tcp", HostAddr: "0.0.0.0", GuestPort: 8083})
+	if err != nil {
+		t.Fatalf("Add 0.0.0.0 ingress: %v", err)
+	}
+	defer engOrd.Ingress.Remove("v4-only")
+	if c6, err6 := net.DialTimeout("tcp6", fmt.Sprintf("[::1]:%d", v4Spec.HostPort), 250*time.Millisecond); err6 == nil {
+		_ = c6.Close()
+		t.Fatalf("expected 0.0.0.0 ingress on port %d NOT to accept IPv6 [::1]", v4Spec.HostPort)
+	}
+
+	// (c) DELETE /ingress cancels an in-flight guest TCP SYN dial when the guest IP drops packets.
+	// Use an unassigned guest IP (10.0.2.99) so ARP/SYN never receives a response.
+	hangSpec, err := engOrd.Ingress.Add(IngressSpec{
+		ID:        "hang-guest",
+		Protocol:  "tcp",
+		HostAddr:  "127.0.0.1",
+		GuestAddr: "10.0.2.99",
+		GuestPort: 9999,
+	})
+	if err != nil {
+		t.Fatalf("Add hang-guest: %v", err)
+	}
+	cHang, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", hangSpec.HostPort), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial hang-guest: %v", err)
+	}
+	defer cHang.Close()
+	// Give serveTCP a moment to enter gonet.DialContextTCP(entry.ctx, ...).
+	time.Sleep(60 * time.Millisecond)
+
+	// Capture entry.ctx before removing so we can prove cancellation occurred.
+	engOrd.Ingress.mu.Lock()
+	hangEntry := engOrd.Ingress.rules["hang-guest"]
+	engOrd.Ingress.mu.Unlock()
+	if hangEntry == nil {
+		t.Fatal("expected hang-guest entry")
+	}
+	if err := engOrd.Ingress.Remove("hang-guest"); err != nil {
+		t.Fatalf("Remove hang-guest: %v", err)
+	}
+	select {
+	case <-hangEntry.ctx.Done():
+	case <-time.After(1 * time.Second):
+		t.Fatal("expected Remove(hang-guest) to cancel pending guest dial context")
+	}
+	_ = cHang.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var bHang [1]byte
+	if _, rerr := cHang.Read(bHang[:]); rerr == nil {
+		t.Fatal("expected host connection to close when hang-guest removed")
+	} else if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+		t.Fatalf("expected immediate close on Remove(hang-guest), got timeout: %v", rerr)
 	}
 }
 

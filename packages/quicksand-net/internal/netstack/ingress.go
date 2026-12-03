@@ -1,6 +1,7 @@
 package netstack
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -36,6 +37,8 @@ type activeIngress struct {
 	spec      IngressSpec
 	allowFrom []netip.Prefix
 	tcpSem    chan struct{}
+	ctx       context.Context
+	cancel    context.CancelFunc
 	closed    atomic.Bool
 	closeFn   func() error
 
@@ -64,6 +67,9 @@ func (a *activeIngress) untrackConn(c net.Conn) {
 
 func (a *activeIngress) closeAll() error {
 	a.closed.Store(true)
+	if a.cancel != nil {
+		a.cancel()
+	}
 	err := a.closeFn()
 	a.connsMu.Lock()
 	conns := make([]net.Conn, 0, len(a.conns))
@@ -142,9 +148,11 @@ func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec,
 	if hostAddr == "" {
 		hostAddr = "127.0.0.1"
 	}
-	if _, err := netip.ParseAddr(hostAddr); err != nil {
+	parsedHost, err := netip.ParseAddr(hostAddr)
+	if err != nil {
 		return IngressSpec{}, fmt.Errorf("invalid host_address %q: %w", hostAddr, err)
 	}
+	parsedHost = parsedHost.Unmap()
 
 	guestIP := m.guestIP
 	if spec.GuestAddr != "" {
@@ -167,20 +175,31 @@ func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec,
 		allowFrom = append(allowFrom, p)
 	}
 
-	id := spec.ID
-	if id == "" {
-		id = fmt.Sprintf("ing-%d", m.nextID.Add(1))
-	}
-
 	// Reserve the ID atomically before binding so concurrent adds cannot race and leak listeners.
+	// Auto-generated IDs skip any ID already occupied by a user-supplied rule.
+	id := spec.ID
 	m.mu.Lock()
-	if _, exists := m.rules[id]; exists {
-		m.mu.Unlock()
-		return IngressSpec{}, fmt.Errorf("ingress rule id %q already exists", id)
-	}
-	if _, inFlight := m.pending[id]; inFlight {
-		m.mu.Unlock()
-		return IngressSpec{}, fmt.Errorf("ingress rule id %q already exists", id)
+	if id == "" {
+		for {
+			candidate := fmt.Sprintf("ing-%d", m.nextID.Add(1))
+			if _, exists := m.rules[candidate]; exists {
+				continue
+			}
+			if _, inFlight := m.pending[candidate]; inFlight {
+				continue
+			}
+			id = candidate
+			break
+		}
+	} else {
+		if _, exists := m.rules[id]; exists {
+			m.mu.Unlock()
+			return IngressSpec{}, fmt.Errorf("ingress rule id %q already exists", id)
+		}
+		if _, inFlight := m.pending[id]; inFlight {
+			m.mu.Unlock()
+			return IngressSpec{}, fmt.Errorf("ingress rule id %q already exists", id)
+		}
 	}
 	m.pending[id] = struct{}{}
 	m.mu.Unlock()
@@ -193,25 +212,33 @@ func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec,
 
 	spec.ID = id
 	spec.Protocol = proto
-	spec.HostAddr = hostAddr
+	spec.HostAddr = parsedHost.String()
 	spec.GuestAddr = guestIP.String()
 
-	bindAddr := net.JoinHostPort(hostAddr, strconv.Itoa(int(spec.HostPort)))
+	bindAddr := net.JoinHostPort(spec.HostAddr, strconv.Itoa(int(spec.HostPort)))
 	maxTCP := m.maxTCPConns
 	if maxTCP <= 0 {
 		maxTCP = DefaultMaxIngressTCPConns
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	entry := &activeIngress{
 		spec:      spec,
 		allowFrom: allowFrom,
 		tcpSem:    make(chan struct{}, maxTCP),
+		ctx:       ctx,
+		cancel:    cancel,
 	}
 
 	if proto == "tcp" {
-		ln, err := net.Listen("tcp", bindAddr)
+		tcpNet := "tcp4"
+		if parsedHost.Is6() {
+			tcpNet = "tcp6"
+		}
+		ln, err := net.Listen(tcpNet, bindAddr)
 		if err != nil {
+			cancel()
 			releasePending()
-			return IngressSpec{}, fmt.Errorf("listen tcp %s: %w", bindAddr, err)
+			return IngressSpec{}, fmt.Errorf("listen %s %s: %w", tcpNet, bindAddr, err)
 		}
 		if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
 			spec.HostPort = uint16(tcpAddr.Port)
@@ -220,10 +247,15 @@ func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec,
 		entry.closeFn = ln.Close
 		go m.serveTCP(ln, entry, guestIP, spec.GuestPort, allowFrom)
 	} else {
-		pc, err := net.ListenPacket("udp", bindAddr)
+		udpNet := "udp4"
+		if parsedHost.Is6() {
+			udpNet = "udp6"
+		}
+		pc, err := net.ListenPacket(udpNet, bindAddr)
 		if err != nil {
+			cancel()
 			releasePending()
-			return IngressSpec{}, fmt.Errorf("listen udp %s: %w", bindAddr, err)
+			return IngressSpec{}, fmt.Errorf("listen %s %s: %w", udpNet, bindAddr, err)
 		}
 		if udpAddr, ok := pc.LocalAddr().(*net.UDPAddr); ok {
 			spec.HostPort = uint16(udpAddr.Port)
@@ -404,7 +436,7 @@ func (m *IngressManager) serveTCP(
 				entry.untrackConn(c)
 				_ = c.Close()
 			}()
-			guestConn, err := gonet.DialTCP(m.stack, target, ipv4.ProtocolNumber)
+			guestConn, err := gonet.DialContextTCP(entry.ctx, m.stack, target, ipv4.ProtocolNumber)
 			if err != nil {
 				return
 			}

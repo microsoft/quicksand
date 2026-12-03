@@ -253,3 +253,37 @@ func TestPolicyHotUpdate(t *testing.T) {
 		t.Fatal("expected allow after hot update")
 	}
 }
+
+func TestPolicyCIDROrderInSingleRuleAndNonASCIIDomain(t *testing.T) {
+	// CIDR order within a single allow rule must not change block_private outcomes.
+	for _, cidrs := range [][]string{
+		{"0.0.0.0/0", "10.20.30.40/32"},
+		{"10.20.30.40/32", "0.0.0.0/0"},
+	} {
+		pe, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "deny",
+			BlockPrivate:  boolPtr(true),
+			Egress:        []EgressRule{{CIDRs: cidrs, Ports: []int{443}, Action: "allow"}},
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine(%v): %v", cidrs, err)
+		}
+		if !pe.EvaluateIP(netip.MustParseAddr("10.20.30.40"), "tcp", 443).Allowed {
+			t.Errorf("cidrs=%v: expected 10.20.30.40:443 to be allowed", cidrs)
+		}
+		if pe.EvaluateIP(netip.MustParseAddr("10.20.30.41"), "tcp", 443).Allowed {
+			t.Errorf("cidrs=%v: expected 10.20.30.41:443 to remain blocked", cidrs)
+		}
+		if !pe.EvaluateIP(netip.MustParseAddr("93.184.216.34"), "tcp", 443).Allowed {
+			t.Errorf("cidrs=%v: expected public IP 93.184.216.34:443 to be allowed", cidrs)
+		}
+	}
+
+	// Raw non-ASCII domain selectors must fail closed (must use IDNA A-labels).
+	if _, err := NewPolicyEngine(PolicyConfig{
+		DefaultEgress: "deny",
+		Egress:        []EgressRule{{Domains: []string{"bücher.example"}, Action: "allow"}},
+	}); err == nil {
+		t.Fatal("expected non-ASCII domain selector to be rejected")
+	}
+}

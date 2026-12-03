@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import json
 import logging
 import os
@@ -91,6 +92,11 @@ def _assign_policy_ingress_ids(
     reserved: set[str],
 ) -> dict[str, IngressRule]:
     """Map policy ingress rules to stable, collision-free IDs."""
+    for rule in rules:
+        if rule.id and rule.id in reserved:
+            raise ValueError(
+                f"Ingress rule id {rule.id!r} collides with a reserved host-forward binding"
+            )
     used = set(reserved) | {r.id for r in rules if r.id}
     assigned: dict[str, IngressRule] = {}
     auto_idx = 1
@@ -105,6 +111,28 @@ def _assign_policy_ingress_ids(
             auto_idx += 1
         assigned[rule_id] = rule
     return assigned
+
+
+def _binding_matches_rule(binding: IngressBinding, rule: IngressRule) -> bool:
+    """Return True if a live sidecar binding matches the requested IngressRule."""
+    if binding.protocol != rule.protocol:
+        return False
+    if binding.guest_port != rule.guest_port:
+        return False
+    if rule.host_port != 0 and binding.host_port != rule.host_port:
+        return False
+    expected_guest = rule.guest_address or NetworkConstants.QEMU_SLIRP_GUEST_IP
+    try:
+        if ipaddress.ip_address(binding.host_address) != ipaddress.ip_address(rule.host_address):
+            return False
+        if ipaddress.ip_address(binding.guest_address) != ipaddress.ip_address(expected_guest):
+            return False
+        live_allow = tuple(
+            str(ipaddress.ip_network(cidr, strict=False)) for cidr in binding.allow_from
+        )
+    except ValueError:
+        return False
+    return live_allow == rule.allow_from
 
 
 def _resolve_netstack_binary() -> Path:
@@ -147,6 +175,7 @@ class HostNetStack:
         self._socket_owned = False
         self._socket_temp_dir: Path | None = None
         self._policy_ingress: dict[str, IngressRule] = {}
+        self._managed_policy_ids: set[str] = set()
 
         self._lifecycle_lock = threading.Lock()
         self._stopped = False
@@ -223,6 +252,7 @@ class HostNetStack:
         ingress_specs.extend(_serialize_ingress(r) for r in self._extra_ingress)
 
         self._policy_ingress = _assign_policy_ingress_ids(self._policy.ingress, reserved_ids)
+        self._managed_policy_ids = set(self._policy_ingress.keys())
         for rule_id, rule in self._policy_ingress.items():
             ingress_specs.append(_serialize_ingress(rule, rule_id=rule_id))
 
@@ -453,24 +483,54 @@ class HostNetStack:
     async def update_policy(self, policy: NetworkPolicy) -> None:
         """Atomically replace egress rules and reconcile policy-declared ingress rules."""
         async with self._control_lock:
-            await self._request("PUT", "/policy", json_body=_serialize_policy(policy))
-
             reserved_ids = {r.id for r in self._extra_ingress if r.id}
             desired = _assign_policy_ingress_ids(policy.ingress, reserved_ids)
-            if desired != self._policy_ingress:
+
+            await self._request("PUT", "/policy", json_body=_serialize_policy(policy))
+
+            if self._managed_policy_ids or desired:
+                live_by_id = {b.id: b for b in await self.list_ingress()}
                 try:
-                    # Remove deleted or changed policy-managed ingress rules first so any
-                    # reused host_port is freed before re-binding.
-                    for old_id, old_rule in list(self._policy_ingress.items()):
-                        if old_id not in desired or desired[old_id] != old_rule:
-                            encoded = urllib.parse.quote(old_id, safe="")
-                            await self._request("DELETE", f"/ingress/{encoded}")
+                    # Reconcile every managed policy ingress ID against the sidecar's
+                    # actual live bindings so lost POST/DELETE acknowledgements or prior
+                    # cancellations never leak or drift out of sync.
+                    for old_id in list(self._managed_policy_ids):
+                        live = live_by_id.get(old_id)
+                        if live is None:
                             self._policy_ingress.pop(old_id, None)
+                            if old_id not in desired:
+                                self._managed_policy_ids.discard(old_id)
+                            continue
+                        target_rule = desired.get(old_id)
+                        prev_rule = self._policy_ingress.get(old_id)
+                        unchanged = (
+                            target_rule is not None
+                            and _binding_matches_rule(live, target_rule)
+                            and (prev_rule is None or prev_rule == target_rule)
+                        )
+                        if unchanged:
+                            assert target_rule is not None
+                            self._policy_ingress[old_id] = target_rule
+                            continue
+                        encoded = urllib.parse.quote(old_id, safe="")
+                        await self._request("DELETE", f"/ingress/{encoded}")
+                        live_by_id.pop(old_id, None)
+                        self._policy_ingress.pop(old_id, None)
+                        if old_id not in desired:
+                            self._managed_policy_ids.discard(old_id)
 
                     # Add new or modified policy-managed ingress rules.
                     for new_id, new_rule in desired.items():
-                        if self._policy_ingress.get(new_id) == new_rule:
+                        if self._policy_ingress.get(new_id) == new_rule and new_id in live_by_id:
                             continue
+                        if new_id in live_by_id and new_id not in self._managed_policy_ids:
+                            raise RuntimeError(
+                                f"quicksand-net POST /ingress failed (409): "
+                                f"ingress rule id {new_id!r} already exists"
+                            )
+                        # Record ownership BEFORE POST so a lost response or cancellation
+                        # still reconciles the sidecar listener on the next update_policy().
+                        self._managed_policy_ids.add(new_id)
                         await self._request(
                             "POST",
                             "/ingress",
@@ -498,6 +558,7 @@ class HostNetStack:
         async with self._control_lock:
             await self._request("DELETE", f"/ingress/{encoded}")
             self._policy_ingress.pop(rule_id, None)
+            self._managed_policy_ids.discard(rule_id)
 
     async def list_ingress(self) -> list[IngressBinding]:
         """Return active user-facing ingress listeners."""

@@ -53,44 +53,53 @@ func ExtractTLSSNI(data []byte) (string, bool) {
 	return "", false
 }
 
+const tlsExtEncryptedClientHello = 0xfe0d
+
+var errTLSClientHelloECH = errors.New("TLS Encrypted ClientHello (ECH) rejected while inspect_sni is enabled")
+
 func extractSNIFromHandshake(hsRecord []byte) (string, bool) {
+	sni, err := extractSNIFromHandshakeErr(hsRecord)
+	return sni, err == nil
+}
+
+func extractSNIFromHandshakeErr(hsRecord []byte) (string, error) {
 	if len(hsRecord) < 4 || hsRecord[0] != 0x01 {
-		return "", false
+		return "", errors.New("not a TLS ClientHello")
 	}
 	hsLen := int(hsRecord[1])<<16 | int(hsRecord[2])<<8 | int(hsRecord[3])
 	if len(hsRecord) < 4+hsLen {
-		return "", false
+		return "", errors.New("truncated TLS ClientHello")
 	}
 	hs := hsRecord[4 : 4+hsLen]
 
 	// ClientHello: legacy_version(2) + random(32)
 	pos := 2 + 32
 	if len(hs) < pos+1 {
-		return "", false
+		return "", errors.New("truncated TLS ClientHello header")
 	}
 	// session_id
 	sessionIDLen := int(hs[pos])
 	pos += 1 + sessionIDLen
 	if len(hs) < pos+2 {
-		return "", false
+		return "", errors.New("truncated TLS ClientHello session_id")
 	}
 	// cipher_suites
 	cipherLen := int(binary.BigEndian.Uint16(hs[pos : pos+2]))
 	pos += 2 + cipherLen
 	if len(hs) < pos+1 {
-		return "", false
+		return "", errors.New("truncated TLS ClientHello cipher_suites")
 	}
 	// compression_methods
 	compLen := int(hs[pos])
 	pos += 1 + compLen
 	if len(hs) < pos+2 {
-		return "", false
+		return "", errors.New("truncated TLS ClientHello compression_methods")
 	}
 	// extensions
 	extTotalLen := int(binary.BigEndian.Uint16(hs[pos : pos+2]))
 	pos += 2
 	if pos+extTotalLen > len(hs) {
-		return "", false
+		return "", errors.New("truncated TLS ClientHello extensions")
 	}
 	end := pos + extTotalLen
 
@@ -100,16 +109,21 @@ func extractSNIFromHandshake(hsRecord []byte) (string, bool) {
 		extLen := int(binary.BigEndian.Uint16(hs[pos+2 : pos+4]))
 		pos += 4
 		if pos+extLen > end {
-			return "", false
+			return "", errors.New("truncated TLS ClientHello extension")
+		}
+		if extType == tlsExtEncryptedClientHello {
+			// Encrypted ClientHello hides the effective inner server_name behind
+			// an encrypted payload; fail closed when SNI inspection is enforced.
+			return "", errTLSClientHelloECH
 		}
 		if extType == 0x0000 { // server_name extension
 			ext := hs[pos : pos+extLen]
 			if len(ext) < 2 {
-				return "", false
+				return "", errors.New("malformed TLS SNI extension")
 			}
 			listLen := int(binary.BigEndian.Uint16(ext[0:2]))
 			if listLen+2 > len(ext) {
-				return "", false
+				return "", errors.New("truncated TLS SNI list")
 			}
 			p := 2
 			listEnd := 2 + listLen
@@ -118,17 +132,17 @@ func extractSNIFromHandshake(hsRecord []byte) (string, bool) {
 				nameLen := int(binary.BigEndian.Uint16(ext[p+1 : p+3]))
 				p += 3
 				if p+nameLen > listEnd {
-					return "", false
+					return "", errors.New("truncated TLS SNI entry")
 				}
 				if nameType == 0x00 { // host_name
 					rawName := string(ext[p : p+nameLen])
 					norm := normalizeDomain(rawName)
 					if norm == "" || strings.ContainsAny(norm, " \t\r\n/:@") {
-						return "", false
+						return "", errors.New("invalid TLS SNI hostname")
 					}
 					if foundSNI != "" && foundSNI != norm {
 						// Ambiguous multiple distinct host_name entries.
-						return "", false
+						return "", errors.New("multiple distinct TLS SNI hostnames")
 					}
 					foundSNI = norm
 				}
@@ -138,9 +152,9 @@ func extractSNIFromHandshake(hsRecord []byte) (string, bool) {
 		pos += extLen
 	}
 	if foundSNI == "" {
-		return "", false
+		return "", errors.New("TLS ClientHello missing valid SNI extension")
 	}
-	return foundSNI, true
+	return foundSNI, nil
 }
 
 // ReadTLSClientHello reads from conn across TCP segments and TLS handshake records
@@ -204,9 +218,9 @@ func ReadTLSClientHello(conn net.Conn, maxBytes int, timeout time.Duration) ([]b
 			return raw, "", fmt.Errorf("TLS ClientHello message (%d bytes) exceeds inspection limit", 4+hsLen)
 		}
 		if len(hsBuf) >= 4+hsLen {
-			sni, ok := extractSNIFromHandshake(hsBuf[:4+hsLen])
-			if !ok {
-				return raw, "", errors.New("TLS ClientHello missing valid SNI extension")
+			sni, err := extractSNIFromHandshakeErr(hsBuf[:4+hsLen])
+			if err != nil {
+				return raw, "", err
 			}
 			return raw, sni, nil
 		}
@@ -300,9 +314,14 @@ func parseHTTPHeaderBlockHost(data []byte) (string, error) {
 		return "", errors.New("empty HTTP request-target")
 	}
 
-	// Scan header lines for Host (must appear exactly once; no bare LF smuggling).
+	// Scan header lines for Host (must appear exactly once; no bare LF smuggling)
+	// and fail closed on ambiguous Transfer-Encoding / Content-Length framing
+	// (RFC 9112 §6.1 & §6.3) so inspector and upstream never disagree on message
+	// boundaries.
 	hostCount := 0
 	var hostHeader string
+	teCount := 0
+	clCount := 0
 	for _, line := range lines[1:] {
 		if strings.ContainsRune(line, '\n') || strings.ContainsRune(line, '\r') {
 			return "", errors.New("invalid CR/LF inside HTTP header line")
@@ -315,10 +334,39 @@ func parseHTTPHeaderBlockHost(data []byte) (string, error) {
 		if !isHTTPToken(name) {
 			return "", fmt.Errorf("invalid HTTP header name %q", name)
 		}
-		if strings.EqualFold(name, "host") {
+		val := strings.TrimSpace(line[colon+1:])
+		switch {
+		case strings.EqualFold(name, "host"):
 			hostCount++
-			hostHeader = strings.TrimSpace(line[colon+1:])
+			hostHeader = val
+		case strings.EqualFold(name, "transfer-encoding"):
+			teCount++
+			if version == "HTTP/1.0" {
+				return "", errors.New("Transfer-Encoding not allowed in HTTP/1.0")
+			}
+			if !strings.EqualFold(val, "chunked") {
+				return "", fmt.Errorf("unsupported Transfer-Encoding %q", val)
+			}
+		case strings.EqualFold(name, "content-length"):
+			clCount++
+			if val == "" {
+				return "", errors.New("empty Content-Length header")
+			}
+			for i := 0; i < len(val); i++ {
+				if val[i] < '0' || val[i] > '9' {
+					return "", fmt.Errorf("invalid Content-Length %q", val)
+				}
+			}
 		}
+	}
+	if teCount > 1 {
+		return "", errors.New("duplicate Transfer-Encoding headers not allowed")
+	}
+	if clCount > 1 {
+		return "", errors.New("duplicate Content-Length headers not allowed")
+	}
+	if teCount > 0 && clCount > 0 {
+		return "", errors.New("ambiguous HTTP framing: both Transfer-Encoding and Content-Length present")
 	}
 	if hostCount == 0 {
 		return "", errors.New("HTTP request missing Host header")
