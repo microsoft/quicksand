@@ -39,14 +39,23 @@ def _local_image_files() -> Iterator[None]:
         path = Path(name)
         if path.is_file() and path.suffix == ".qcow2":
             kernel = path.with_suffix(".kernel")
-            if not kernel.is_file():
-                raise FileNotFoundError(kernel)
-            initrd = path.with_suffix(".initrd")
+            if kernel.is_file():
+                initrd = path.with_suffix(".initrd")
+                return ResolvedImage(
+                    name=name,
+                    chain=[path],
+                    kernel=kernel,
+                    initrd=initrd if initrd.is_file() else None,
+                )
+            from quicksand_kernel import get_kernel
+
+            k = get_kernel(arch)
             return ResolvedImage(
                 name=name,
                 chain=[path],
-                kernel=kernel,
-                initrd=initrd if initrd.is_file() else None,
+                kernel=k.kernel,
+                initrd=k.initrd,
+                pristine=True,
             )
         if path.is_dir() and (path / "manifest.json").is_file():
             return ImageResolver()._resolve_save(path)

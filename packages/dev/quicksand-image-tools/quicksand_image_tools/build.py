@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import os
@@ -131,39 +132,46 @@ def _is_dockerignored(rel_posix: str, rules: list[tuple[bool, str]]) -> bool:
     return ignored
 
 
-def _context_hash(
+def _walk_context_entries(
     context_dir: Path,
     *,
     dockerfile: Path | None = None,
-    extra_files: dict[str, bytes] | None = None,
-    platform: str | None = None,
-    min_fs_size_mb: int | None = None,
-) -> str:
-    """Hash all build-context files, modes, selected Dockerfile, extra files, and platform."""
-    h = hashlib.sha256()
+    exclude_paths: set[Path] | None = None,
+) -> list[Path]:
+    """Return non-ignored entries under *context_dir* in deterministic order.
+
+    Honors ``<dockerfile>.dockerignore`` / ``.dockerignore`` including ``!``
+    negations: ignored directories are descended only when negation rules exist,
+    and excluded files/sockets/FIFOs are never yielded.
+    """
+    resolved_ctx = context_dir.resolve()
     df_rel: str | None = None
     if dockerfile is not None:
         try:
-            df_rel = dockerfile.resolve().relative_to(context_dir.resolve()).as_posix()
+            df_rel = dockerfile.resolve().relative_to(resolved_ctx).as_posix()
         except ValueError:
-            df_rel = dockerfile.name
-        h.update(f"dockerfile={df_rel}\0".encode())
+            df_rel = None
 
     ignore_file, ignore_rules = _load_dockerignore_rules(context_dir, dockerfile=dockerfile)
     ignore_rel: str | None = None
     if ignore_file is not None:
         try:
-            ignore_rel = ignore_file.resolve().relative_to(context_dir.resolve()).as_posix()
+            ignore_rel = ignore_file.resolve().relative_to(resolved_ctx).as_posix()
         except ValueError:
             ignore_rel = None
     has_negations = any(neg for neg, _ in ignore_rules)
+
+    excluded_rels: set[str] = set()
+    for p in exclude_paths or ():
+        with contextlib.suppress(ValueError):
+            excluded_rels.add(p.resolve().relative_to(resolved_ctx).as_posix())
 
     def _walk(directory: Path) -> list[Path]:
         entries: list[Path] = []
         for entry in sorted(directory.iterdir(), key=lambda p: p.name):
             rel = entry.relative_to(context_dir)
             rel_posix = rel.as_posix()
-            if "__pycache__" in rel.parts or entry.suffix in {".qcow2", ".buildhash"}:
+            if rel_posix in excluded_rels:
                 continue
             keep_always = rel_posix in {df_rel, ignore_rel}
             ignored = not keep_always and _is_dockerignored(rel_posix, ignore_rules)
@@ -174,7 +182,74 @@ def _context_hash(
                 entries.extend(_walk(entry))
         return entries
 
-    for p in _walk(context_dir):
+    return _walk(context_dir)
+
+
+def _stage_build_context(
+    context_dir: Path,
+    dest_dir: Path,
+    *,
+    dockerfile: Path,
+    extra_context_files: dict[str, bytes],
+    exclude_paths: set[Path] | None = None,
+) -> None:
+    """Copy non-ignored build-context entries to *dest_dir* and overlay *extra_context_files*."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    for src in _walk_context_entries(
+        context_dir, dockerfile=dockerfile, exclude_paths=exclude_paths
+    ):
+        rel = src.relative_to(context_dir)
+        dst = dest_dir / rel
+        st = src.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(os.readlink(src), dst)
+        elif stat.S_ISDIR(st.st_mode):
+            dst.mkdir(parents=True, exist_ok=True)
+        elif stat.S_ISREG(st.st_mode):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
+    resolved_root = dest_dir.resolve()
+    for rel_path, content in extra_context_files.items():
+        rel = Path(rel_path)
+        if rel.is_absolute() or ".." in rel.parts:
+            raise ValueError(f"Invalid extra context path: {rel_path!r}")
+        cur = dest_dir
+        for part in rel.parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(
+                    f"Refusing to stage extra context file through symlink: {rel_path!r}"
+                )
+            cur.mkdir(exist_ok=True)
+        dest = cur / rel.name
+        if dest.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink in staged context: {rel_path!r}")
+        if not dest.parent.resolve().is_relative_to(resolved_root):
+            raise ValueError(f"Extra context path escapes build context: {rel_path!r}")
+        dest.write_bytes(content)
+
+
+def _context_hash(
+    context_dir: Path,
+    *,
+    dockerfile: Path | None = None,
+    extra_files: dict[str, bytes] | None = None,
+    platform: str | None = None,
+    min_fs_size_mb: int | None = None,
+    exclude_paths: set[Path] | None = None,
+) -> str:
+    """Hash all build-context files, modes, selected Dockerfile, extra files, and platform."""
+    h = hashlib.sha256()
+    if dockerfile is not None:
+        try:
+            df_rel = dockerfile.resolve().relative_to(context_dir.resolve()).as_posix()
+        except ValueError:
+            df_rel = dockerfile.name
+        h.update(f"dockerfile={df_rel}\0".encode())
+
+    for p in _walk_context_entries(context_dir, dockerfile=dockerfile, exclude_paths=exclude_paths):
         rel = p.relative_to(context_dir)
         st = p.lstat()
         mode = stat.S_IMODE(st.st_mode)
@@ -210,11 +285,11 @@ def _agent_source_hash() -> str:
     agent_dir = get_agent_source_dir()
     h = hashlib.sha256()
     for rel in sorted(
-        p.relative_to(agent_dir)
+        rel
         for p in agent_dir.rglob("*")
-        if p.is_file() and "target" not in p.parts
+        if p.is_file() and "target" not in (rel := p.relative_to(agent_dir)).parts
     ):
-        h.update(str(rel).encode())
+        h.update(rel.as_posix().encode())
         h.update(b"\0")
         h.update((agent_dir / rel).read_bytes())
         h.update(b"\0")
@@ -339,15 +414,23 @@ def build_image(
         raise RuntimeError(f"Dockerfile not found: {dockerfile_path}")
 
     context_dir = dockerfile_path.parent
+    explicit_output = output_path is not None
+    exclude_paths: set[Path] = set()
+    if output_path is not None:
+        exclude_paths.add(output_path)
+        exclude_paths.add(output_path.with_name(output_path.name + ".buildhash"))
+    if manifest_path is not None:
+        exclude_paths.add(manifest_path)
+
     content_hash = _context_hash(
         context_dir,
         dockerfile=dockerfile_path,
         extra_files=extra_context_files,
         platform=platform,
         min_fs_size_mb=min_fs_size_mb,
+        exclude_paths=exclude_paths,
     )
 
-    explicit_output = output_path is not None
     if output_path is None:
         output_path = cache / f"custom-{content_hash}.qcow2"
 
@@ -378,49 +461,13 @@ def build_image(
 
         if extra_context_files:
             build_context = tmpdir_path / "context"
-            ignore_file, ignore_rules = _load_dockerignore_rules(
-                context_dir, dockerfile=dockerfile_path
+            _stage_build_context(
+                context_dir,
+                build_context,
+                dockerfile=dockerfile_path,
+                extra_context_files=extra_context_files,
+                exclude_paths=exclude_paths,
             )
-            has_negations = any(neg for neg, _ in ignore_rules)
-            df_rel = dockerfile_path.name
-            ignore_rel = ignore_file.name if ignore_file is not None else None
-
-            def _stage_ignore(dirpath: str, names: list[str]) -> set[str]:
-                base = Path(dirpath)
-                ignored_names: set[str] = set()
-                for name in names:
-                    if name == "__pycache__" or name.endswith((".qcow2", ".buildhash")):
-                        ignored_names.add(name)
-                        continue
-                    rel_posix = (base / name).relative_to(context_dir).as_posix()
-                    if rel_posix in {df_rel, ignore_rel}:
-                        continue
-                    if not has_negations and _is_dockerignored(rel_posix, ignore_rules):
-                        ignored_names.add(name)
-                return ignored_names
-
-            shutil.copytree(context_dir, build_context, symlinks=True, ignore=_stage_ignore)
-            resolved_root = build_context.resolve()
-            for rel_path, content in extra_context_files.items():
-                rel = Path(rel_path)
-                if rel.is_absolute() or ".." in rel.parts:
-                    raise ValueError(f"Invalid extra context path: {rel_path!r}")
-                cur = build_context
-                for part in rel.parts[:-1]:
-                    cur = cur / part
-                    if cur.is_symlink():
-                        raise ValueError(
-                            f"Refusing to stage extra context file through symlink: {rel_path!r}"
-                        )
-                    cur.mkdir(exist_ok=True)
-                dest = cur / rel.name
-                if dest.is_symlink():
-                    raise ValueError(
-                        f"Refusing to overwrite symlink in staged context: {rel_path!r}"
-                    )
-                if not dest.parent.resolve().is_relative_to(resolved_root):
-                    raise ValueError(f"Extra context path escapes build context: {rel_path!r}")
-                dest.write_bytes(content)
             effective_dockerfile = build_context / dockerfile_path.name
         else:
             build_context = context_dir

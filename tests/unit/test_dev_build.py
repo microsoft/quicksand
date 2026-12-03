@@ -644,6 +644,59 @@ def test_dockerignore_glob_does_not_cross_slashes():
     assert _is_dockerignored("debug.log", rules) is True
 
 
+def test_context_hash_includes_qcow2_inputs_and_staging_honors_negations(tmp_path):
+    """Non-output `.qcow2` inputs affect hash; staging skips ignored files even with `!`."""
+    from quicksand_image_tools.build import _context_hash, _stage_build_context
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\nCOPY appliance.qcow2 /opt/appliance.qcow2\n")
+    (ctx / ".dockerignore").write_text("run/\n*.log\n!keep.log\n")
+    appliance = ctx / "appliance.qcow2"
+    appliance.write_bytes(b"v1")
+    (ctx / "drop.log").write_text("ignored")
+    (ctx / "keep.log").write_text("kept")
+    (ctx / "run").mkdir()
+    (ctx / "run" / "daemon.sock").write_text("should-not-stage")
+
+    h1 = _context_hash(ctx, dockerfile=df)
+    appliance.write_bytes(b"v2")
+    h2 = _context_hash(ctx, dockerfile=df)
+    assert h1 != h2
+
+    staged = tmp_path / "staged"
+    _stage_build_context(
+        ctx,
+        staged,
+        dockerfile=df,
+        extra_context_files={"extra.txt": b"hello"},
+    )
+    assert (staged / "appliance.qcow2").read_bytes() == b"v2"
+    assert (staged / "keep.log").read_text() == "kept"
+    assert (staged / "extra.txt").read_bytes() == b"hello"
+    assert not (staged / "drop.log").exists()
+    assert not (staged / "run" / "daemon.sock").exists()
+
+
+def test_agent_source_hash_ignores_ancestor_target_directory(tmp_path, monkeypatch):
+    """_agent_source_hash only excludes `target/` relative to agent_dir, not ancestor dirs."""
+    from quicksand_image_tools import build as build_mod
+
+    agent_dir = tmp_path / "target" / "quicksand-guest-agent"
+    (agent_dir / "src").mkdir(parents=True)
+    (agent_dir / "target").mkdir(parents=True)
+    main_rs = agent_dir / "src" / "main.rs"
+    main_rs.write_text("fn main() {}\n")
+    (agent_dir / "target" / "ignored.o").write_bytes(b"obj")
+
+    monkeypatch.setattr("quicksand_image_tools.get_agent_source_dir", lambda: agent_dir)
+    h1 = build_mod._agent_source_hash()
+    main_rs.write_text('fn main() { println!("hi"); }\n')
+    h2 = build_mod._agent_source_hash()
+    assert h1 != h2
+
+
 @pytest.mark.parametrize("bad_name", ["my.tools", "123app", "class", "foo--bar", ""])
 def test_scaffold_rejects_invalid_package_names(tmp_path, bad_name):
     from quicksand_image_tools import scaffold

@@ -491,7 +491,8 @@ def _require_quicksand_kernel(platform: str | None) -> str | None:
         if arch is not None and arch != host_arch:
             logger.warning(
                 "quicksand-kernel for %s is not installed locally; exporting rootfs anyway. "
-                "Install the %s kernel before booting: quicksand install kernel --arch %s",
+                "Install the %s quicksand-kernel wheel before booting this image "
+                "(or boot on a %s host).",
                 arch,
                 arch,
                 arch,

@@ -444,7 +444,7 @@ Desktop sandboxes extend headless sandboxes with a full graphical environment. W
 
 ### Display Stack
 
-**Guest side:** Xorg + Xfce4 desktop environment launched by `/etc/quicksand/boot` (supervised by `quicksand-init`). The modesetting Xorg driver renders to the virtio-gpu framebuffer. `SWcursor=true` in xorg.conf ensures the cursor is rendered into the framebuffer (visible in screenshots).
+**Guest side:** Xorg + Xfce4 desktop environment launched by `/etc/quicksand/boot` (spawned by `quicksand-init`; Xorg/Xfce restarted by the hook's keep-alive loops). The modesetting Xorg driver renders to the virtio-gpu framebuffer. `SWcursor=true` in xorg.conf ensures the cursor is rendered into the framebuffer (visible in screenshots).
 
 **Host side:** QEMU VNC server on a local port. The `vnc_port` property exposes the port for debugging with a VNC viewer.
 

@@ -254,7 +254,7 @@ class TestBuildImageFromDocker:
         # Foreign arch missing kernel warns and returns None so export can proceed
         with caplog.at_level("WARNING"):
             assert from_docker._require_quicksand_kernel("linux/amd64") is None
-        assert "quicksand install kernel --arch amd64" in caplog.text
+        assert "amd64 quicksand-kernel wheel" in caplog.text
 
         # Native arch missing kernel still raises
         def missing_native(arch=None):
