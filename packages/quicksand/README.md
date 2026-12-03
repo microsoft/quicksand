@@ -7,7 +7,7 @@
 
 ![Quicksand](docs/banner-light.png)
 
-**Quicksand lets you boot any Docker or OCI container image in a real Linux VM on macOS, Windows, or Linux.** Just `pip install 'quick-sandbox[qemu,kernel]'`. No Docker daemon, no root, and no system setup required.
+**Quicksand gives AI agents hardware-isolated Linux VMs with zero system dependencies.** Install from PyPI on macOS, Windows, or Linux and boot any Docker or OCI container image with no Docker daemon or root required. Control execution, network isolation, host file mounts, and snapshot/restore through a clean async Python API.
 
 ## 🤝 Notable Projects
 
