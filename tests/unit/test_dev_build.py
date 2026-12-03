@@ -1175,6 +1175,34 @@ def test_stage_and_hash_preserve_hard_links(tmp_path):
     assert h_linked != h_unlinked
 
 
+def test_stage_and_hash_preserve_fifo(tmp_path):
+    """Named pipes (FIFOs) affect _context_hash and are recreated in staged contexts."""
+    import os
+    import stat
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("os.mkfifo not available on this platform")
+
+    from quicksand_image_tools.build import _context_hash, _stage_build_context
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\nCOPY . /app/\n")
+
+    h_before = _context_hash(ctx, dockerfile=df)
+    fifo = ctx / "pipe"
+    os.mkfifo(fifo, 0o640)
+    h_after = _context_hash(ctx, dockerfile=df)
+    assert h_before != h_after
+
+    staged = tmp_path / "staged"
+    _stage_build_context(ctx, staged, dockerfile=df, extra_context_files={"extra": b"1"})
+    st = (staged / "pipe").lstat()
+    assert stat.S_ISFIFO(st.st_mode)
+    assert stat.S_IMODE(st.st_mode) == stat.S_IMODE(fifo.lstat().st_mode)
+
+
 def test_write_text_atomic_replaces_via_temp_file(tmp_path, monkeypatch):
     """_write_text_atomic publishes via os.replace rather than truncating in-place."""
     from quicksand_image_tools import build as build_mod

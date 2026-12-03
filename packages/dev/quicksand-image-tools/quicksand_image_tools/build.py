@@ -232,6 +232,11 @@ def _stage_build_context(
         elif stat.S_ISDIR(st.st_mode):
             dst.mkdir(parents=True, exist_ok=True)
             dir_modes.append((dst, stat.S_IMODE(st.st_mode)))
+        elif stat.S_ISFIFO(st.st_mode) and hasattr(os, "mkfifo"):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            mode = stat.S_IMODE(st.st_mode)
+            os.mkfifo(dst, mode)
+            os.chmod(dst, mode)
         elif stat.S_ISREG(st.st_mode):
             dst.parent.mkdir(parents=True, exist_ok=True)
             inode_key = (st.st_dev, st.st_ino) if st.st_nlink > 1 and st.st_ino != 0 else None
@@ -297,6 +302,8 @@ def _context_hash(
             h.update(f"link:{rel.as_posix()}\0mode={mode:04o}\0target={target}\0".encode())
         elif stat.S_ISDIR(st.st_mode):
             h.update(f"dir:{rel.as_posix()}\0mode={mode:04o}\0".encode())
+        elif stat.S_ISFIFO(st.st_mode):
+            h.update(f"fifo:{rel.as_posix()}\0mode={mode:04o}\0".encode())
         elif stat.S_ISREG(st.st_mode):
             inode_key = (st.st_dev, st.st_ino) if st.st_nlink > 1 and st.st_ino != 0 else None
             if inode_key is not None and inode_key in seen_inodes:

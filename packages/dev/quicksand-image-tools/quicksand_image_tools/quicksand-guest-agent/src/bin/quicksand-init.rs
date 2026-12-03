@@ -27,14 +27,15 @@ const GUEST_DNS: &str = "10.0.2.3";
 const DEFAULT_HOSTNAME: &str = "quicksand";
 const BOOT_HOOK: &str = "/etc/quicksand/boot";
 
-/// Open `path` for appending without blocking on non-regular files (such as FIFOs).
+/// Open `path` for writing without blocking on non-regular files (such as FIFOs),
+/// and truncate it on each boot so crash loops cannot grow the log across reboots.
 #[cfg(unix)]
 fn open_boot_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let file = std::fs::OpenOptions::new()
         .create(true)
-        .append(true)
+        .write(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)?;
     if !file.metadata()?.is_file() {
@@ -43,6 +44,7 @@ fn open_boot_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
             "boot log path is not a regular file",
         ));
     }
+    file.set_len(0)?;
     Ok(file)
 }
 
@@ -257,8 +259,8 @@ fn resolve_module_targets(
 mod imp {
     use super::{
         BOOT_HOOK, DEFAULT_HOSTNAME, cmdline_has_token, create_dev_stdio_symlinks,
-        is_executable_file, normalize_mod_name, parse_modprobe_args, resolve_in_root,
-        resolve_module_targets, write_etc_defaults,
+        is_executable_file, normalize_mod_name, open_boot_log, parse_modprobe_args,
+        resolve_in_root, resolve_module_targets, write_etc_defaults,
     };
     use std::collections::{HashMap, HashSet};
     use std::ffi::CString;
@@ -1194,7 +1196,9 @@ mod tests {
         assert!(open_boot_log(&fifo).is_err());
 
         let regular = dir.join("regular.log");
+        std::fs::write(&regular, "stale boot output\n").unwrap();
         assert!(open_boot_log(&regular).is_ok());
+        assert_eq!(std::fs::read_to_string(&regular).unwrap(), "");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
