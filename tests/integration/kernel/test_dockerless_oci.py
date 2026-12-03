@@ -20,10 +20,14 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 def _kernel_installed() -> bool:
     try:
-        from quicksand_kernel import get_kernel
+        import quicksand_kernel
+        from quicksand_core.host.arch import _detect_architecture
 
-        get_kernel()
-        return True
+        host_arch = _detect_architecture().image_arch
+        images_dir = quicksand_kernel._IMAGES_DIR
+        return (images_dir / f"quicksand-{host_arch}.kernel").is_file() and (
+            images_dir / f"quicksand-{host_arch}.initrd"
+        ).is_file()
     except Exception:
         return False
 

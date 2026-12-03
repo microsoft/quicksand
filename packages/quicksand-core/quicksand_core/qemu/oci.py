@@ -348,9 +348,13 @@ class _OciRegistryClient:
         if scope:
             params["scope"] = scope
 
-        headers: dict[str, str] = {}
         realm_origin = _url_origin(realm)
-        # Never downgrade Basic credentials to plaintext HTTP on a third-party host.
+        if self._scheme == "https" and realm_origin[0] != "https":
+            raise RuntimeError(
+                f"Refusing insecure OCI bearer token realm {realm!r} for HTTPS registry "
+                f"{self.registry!r}"
+            )
+        headers: dict[str, str] = {}
         if self._basic_auth and (
             realm_origin[0] == "https" or realm_origin == self._registry_origin
         ):
@@ -365,6 +369,7 @@ class _OciRegistryClient:
             headers,
             stream=False,
             trusted_origin=realm_origin,
+            inherit_client_auth=False,
         )
         try:
             resp.raise_for_status()
@@ -424,6 +429,7 @@ class _OciRegistryClient:
         *,
         stream: bool,
         trusted_origin: tuple[str, str, int | None] | None = None,
+        inherit_client_auth: bool = True,
     ) -> httpx.Response:
         origin = trusted_origin if trusted_origin is not None else self._registry_origin
         current_url = url
@@ -435,6 +441,11 @@ class _OciRegistryClient:
             if not same_origin:
                 # Strip both per-request and client-default Authorization headers/auth.
                 req.headers.pop("authorization", None)
+                send_kwargs["auth"] = None
+            elif not inherit_client_auth:
+                # Token exchanges must only send explicitly attached credentials.
+                if "Authorization" not in current_headers:
+                    req.headers.pop("authorization", None)
                 send_kwargs["auth"] = None
             resp = self._client.send(req, **send_kwargs)
             if resp.status_code not in (301, 302, 303, 307, 308):
