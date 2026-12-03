@@ -69,6 +69,14 @@ staff:x:50:
         (1000, 50, true, true)
     );
 
+    // Numeric UID/GID takes precedence over numeric account/group names with different IDs
+    let tricky_passwd = "1000:x:2000:2000:Fake:/home/fake:/bin/sh\nreal:x:1000:1000:Real:/home/real:/bin/sh\n";
+    let tricky_group = "1000:x:3000:\n";
+    let (name, pw) = resolve_user_spec("1000:1000", tricky_passwd, tricky_group).unwrap();
+    assert_eq!(name, "real");
+    assert_eq!((pw.uid, pw.gid, pw.explicit_group), (1000, 1000, true));
+    assert_eq!(pw.home, "/home/real");
+
     // Unknown named user or group fails
     assert!(resolve_user_spec("nobody_here", passwd, group).is_err());
     assert!(resolve_user_spec("alice:nogroup", passwd, group).is_err());

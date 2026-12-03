@@ -62,8 +62,13 @@ fn write_etc_defaults(etc: &std::path::Path, net_disabled: bool) {
         .map(|s| s.trim().is_empty())
         .unwrap_or(true);
     if needs_hosts {
+        let hostname = std::fs::read_to_string(etc.join("hostname"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_HOSTNAME.to_string());
         let _ = std::fs::remove_file(&hosts);
-        let _ = std::fs::write(&hosts, format!("127.0.0.1\tlocalhost {}\n", DEFAULT_HOSTNAME));
+        let _ = std::fs::write(&hosts, format!("127.0.0.1\tlocalhost {}\n", hostname));
     }
 }
 
@@ -187,6 +192,10 @@ mod imp {
 
     extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
         SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    }
+
+    extern "C" fn handle_sigchld(_sig: libc::c_int) {
+        // No-op: wakes nanosleep() with EINTR when a child exits.
     }
 
     fn log(msg: &str) {
@@ -697,11 +706,17 @@ mod imp {
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = handle_shutdown_signal as *const () as libc::sighandler_t;
             libc::sigemptyset(&mut sa.sa_mask);
-            // Do NOT set SA_RESTART so waitpid() wakes immediately on signal.
+            // Do NOT set SA_RESTART so nanosleep() wakes immediately on signal.
             sa.sa_flags = 0;
             libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
             libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
             libc::sigaction(libc::SIGUSR2, &sa, std::ptr::null_mut());
+
+            let mut sa_chld: libc::sigaction = std::mem::zeroed();
+            sa_chld.sa_sigaction = handle_sigchld as *const () as libc::sighandler_t;
+            libc::sigemptyset(&mut sa_chld.sa_mask);
+            sa_chld.sa_flags = libc::SA_NOCLDSTOP;
+            libc::sigaction(libc::SIGCHLD, &sa_chld, std::ptr::null_mut());
         }
     }
 
@@ -760,21 +775,38 @@ mod imp {
             };
             let agent_pid = child.id() as libc::pid_t;
             // Reap every child (we are PID 1) until the agent itself exits.
+            // Use WNOHANG + bounded interruptible nanosleep so a shutdown signal
+            // arriving between checking SHUTDOWN_REQUESTED and sleeping cannot
+            // leave PID 1 blocked indefinitely in waitpid().
             loop {
                 if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
                     power_off(Some(agent_pid));
                 }
                 let mut status: libc::c_int = 0;
-                let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
+                let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
                 if pid == agent_pid {
                     log(&format!("agent exited with status {}; restarting", status));
                     break;
                 }
+                if pid > 0 {
+                    // Reaped another child; drain any remaining exited children.
+                    continue;
+                }
                 if pid < 0 {
-                    if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
-                        power_off(Some(agent_pid));
+                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if err == libc::EINTR {
+                        continue;
                     }
-                    thread::sleep(Duration::from_millis(100));
+                    if err == libc::ECHILD {
+                        break;
+                    }
+                }
+                let ts = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 100_000_000,
+                };
+                unsafe {
+                    libc::nanosleep(&ts, std::ptr::null_mut());
                 }
             }
             let _ = child.wait();
@@ -964,6 +996,15 @@ mod tests {
             "127.0.0.1 custom\n"
         );
         assert!(!dir.join("resolv.conf").exists());
+
+        // Custom /etc/hostname is mirrored into /etc/hosts when /etc/hosts is empty.
+        std::fs::write(dir.join("hostname"), "my-custom-box\n").unwrap();
+        std::fs::write(dir.join("hosts"), "").unwrap();
+        write_etc_defaults(&dir, true);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("hosts")).unwrap(),
+            "127.0.0.1\tlocalhost my-custom-box\n"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

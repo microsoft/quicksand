@@ -62,6 +62,76 @@ pub fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String>
     serde_json::from_value(params).map_err(|e| format!("Invalid request: {e}"))
 }
 
+/// Decode octal escape sequences used by `/proc/mounts` (e.g. `\040` -> `' '`).
+fn unescape_proc_mount_field(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let d0 = bytes[i + 1];
+            let d1 = bytes[i + 2];
+            let d2 = bytes[i + 3];
+            if (b'0'..=b'7').contains(&d0)
+                && (b'0'..=b'7').contains(&d1)
+                && (b'0'..=b'7').contains(&d2)
+            {
+                let val = ((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
+                out.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn normalize_mount_path(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() { "/" } else { trimmed }
+}
+
+/// Return true if the topmost mount at *target* in `/proc/mounts` already
+/// matches *req*'s source, fstype, and readonly mode. Used to make mount
+/// retries idempotent instead of stacking duplicate mounts on top of each other.
+pub(crate) fn is_already_mounted_in_proc_mounts(
+    proc_mounts: &str,
+    req: &MountRequest,
+    resolved_target: &str,
+) -> bool {
+    let target_norm = normalize_mount_path(resolved_target);
+    let source_norm = if req.fstype == "cifs" {
+        req.source.trim_end_matches('/')
+    } else {
+        req.source.as_str()
+    };
+
+    let mut top_match: Option<bool> = None;
+    for line in proc_mounts.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let (Some(src), Some(dst), Some(fs), Some(opts)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let dst_unescaped = unescape_proc_mount_field(dst);
+        if normalize_mount_path(&dst_unescaped) != target_norm {
+            continue;
+        }
+        let src_unescaped = unescape_proc_mount_field(src);
+        let entry_src = if fs == "cifs" {
+            src_unescaped.trim_end_matches('/')
+        } else {
+            src_unescaped.as_str()
+        };
+        let entry_ro = opts.split(',').any(|o| o == "ro");
+        top_match = Some(fs == req.fstype && entry_src == source_norm && entry_ro == req.readonly);
+    }
+    top_match == Some(true)
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
@@ -93,6 +163,18 @@ mod imp {
     pub fn mount(req: &MountRequest) -> Result<Value, String> {
         std::fs::create_dir_all(&req.target)
             .map_err(|e| format!("mkdir {}: {e}", req.target))?;
+        let resolved_target = std::fs::canonicalize(&req.target)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| req.target.clone());
+        if let Ok(proc_mounts) = std::fs::read_to_string("/proc/mounts") {
+            if is_already_mounted_in_proc_mounts(&proc_mounts, req, &resolved_target) {
+                return Ok(json!({
+                    "mounted": true,
+                    "target": req.target,
+                    "already_mounted": true
+                }));
+            }
+        }
         let source = cstr(&req.source)?;
         let target = cstr(&req.target)?;
         let fstype = cstr(&req.fstype)?;
@@ -221,3 +303,56 @@ mod imp {
 }
 
 pub use imp::{fstrim, mount, resize_fs, sync, unmount};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(source: &str, target: &str, fstype: &str, readonly: bool) -> MountRequest {
+        MountRequest {
+            source: source.into(),
+            target: target.into(),
+            fstype: fstype.into(),
+            options: String::new(),
+            readonly,
+        }
+    }
+
+    #[test]
+    fn proc_mounts_detects_matching_cifs_and_9p_mounts() {
+        let mounts = "\
+/dev/vda / ext4 rw,relatime 0 0
+//10.0.2.100/share0 /mnt/work cifs rw,relatime,vers=3.0 0 0
+pb9p0 /mnt/my\\040data 9p ro,trans=virtio 0 0
+";
+        assert!(is_already_mounted_in_proc_mounts(
+            mounts,
+            &req("//10.0.2.100/share0", "/mnt/work", "cifs", false),
+            "/mnt/work",
+        ));
+        // Trailing slash difference on target/source still matches.
+        assert!(is_already_mounted_in_proc_mounts(
+            mounts,
+            &req("//10.0.2.100/share0/", "/mnt/work/", "cifs", false),
+            "/mnt/work/",
+        ));
+        // Escaped space in mountpoint matches.
+        assert!(is_already_mounted_in_proc_mounts(
+            mounts,
+            &req("pb9p0", "/mnt/my data", "9p", true),
+            "/mnt/my data",
+        ));
+        // Readonly mismatch does not match.
+        assert!(!is_already_mounted_in_proc_mounts(
+            mounts,
+            &req("//10.0.2.100/share0", "/mnt/work", "cifs", true),
+            "/mnt/work",
+        ));
+        // Different share does not match.
+        assert!(!is_already_mounted_in_proc_mounts(
+            mounts,
+            &req("//10.0.2.100/other", "/mnt/work", "cifs", false),
+            "/mnt/work",
+        ));
+    }
+}

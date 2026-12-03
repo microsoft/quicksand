@@ -96,7 +96,8 @@ RUN apk add --no-cache musl-dev
 WORKDIR /build
 COPY agent/Cargo.toml agent/Cargo.lock* ./
 COPY agent/src ./src
-RUN cargo build --release && strip /build/target/release/quicksand-guest-agent
+RUN cargo build --release --bin quicksand-guest-agent \\
+    && strip /build/target/release/quicksand-guest-agent
 
 # Stage 2: provision the user's image as a bootable quicksand guest.
 FROM {base_ref}
@@ -184,6 +185,7 @@ def build_image_from_docker(
             rebuild=rebuild,
             pristine_requested=pristine,
             kernel_version=kernel_version,
+            owned_ref=source_tag is not None,
             log=log,
         )
     finally:
@@ -204,6 +206,7 @@ def _provision_and_store(
     rebuild: bool,
     pristine_requested: bool | None,
     kernel_version: str | None,
+    owned_ref: bool = False,
     log: logging.Logger,
 ) -> Path:
     """Convert *base_ref* (a local Docker image) and store it as *name*.
@@ -212,7 +215,7 @@ def _provision_and_store(
     the manifest points at the quicksand-kernel package; otherwise the image
     is provisioned through the wrapper Dockerfile first.
     """
-    with _pinned_docker_ref(base_ref) as pinned_ref:
+    with _pinned_docker_ref(base_ref, owned=owned_ref) as pinned_ref:
         digest = _docker_image_id(pinned_ref, platform=platform)
         image_arch = _docker_image_arch(pinned_ref, platform=platform)
         expected_arch = _parse_platform_arch(platform)
@@ -346,6 +349,53 @@ def _remove_backup_entry(backup: Path) -> None:
         shutil.rmtree(backup, ignore_errors=True)
 
 
+def _owned_generation_for_target(target: Path, gen_root: Path, new_generation: Path) -> Path | None:
+    """Return the generation dir directly owned by *target*, or ``None``.
+
+    Rejects alias symlinks (e.g. ``alias -> app -> .generations/app.X``) so
+    rebuilding an alias never deletes the generation backing another image.
+    """
+    if not target.is_symlink():
+        return None
+    try:
+        raw_link = Path(os.readlink(target))
+        direct = raw_link if raw_link.is_absolute() else (target.parent / raw_link)
+        gen_root_resolved = gen_root.resolve()
+        if direct.parent.resolve() != gen_root_resolved:
+            return None
+        resolved = direct.resolve()
+    except OSError:
+        return None
+    if resolved.parent != gen_root_resolved or resolved == new_generation.resolve():
+        return None
+    return resolved
+
+
+def _is_generation_referenced(images_dir: Path, gen_dir: Path, *, exclude: Path) -> bool:
+    """True if any other public entry in *images_dir* still resolves to *gen_dir*."""
+    gen_resolved = gen_dir.resolve()
+    exclude_name = exclude.name
+    try:
+        entries = list(images_dir.iterdir())
+    except OSError:
+        return True  # fail safe: keep the generation if the directory can't be scanned
+    for entry in entries:
+        if entry.name == exclude_name or entry.name.startswith("."):
+            continue
+        try:
+            if entry.resolve() == gen_resolved:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _cleanup_old_generation(images_dir: Path, old_gen: Path | None, *, exclude: Path) -> None:
+    """Delete *old_gen* only if no other public image entry references it."""
+    if old_gen is not None and not _is_generation_referenced(images_dir, old_gen, exclude=exclude):
+        shutil.rmtree(old_gen, ignore_errors=True)
+
+
 def _publish_generation(
     generation: Path, target: Path, *, generations_root: Path | None = None
 ) -> None:
@@ -375,16 +425,12 @@ def _publish_generation(
             _swap_directory_unlocked(generation, target, staging_root=staging_root)
             return
 
-        old_gen: Path | None = None
         if target.is_symlink():
-            resolved = target.resolve()
-            if resolved.parent == gen_root.resolve() and resolved != generation.resolve():
-                old_gen = resolved
+            old_gen = _owned_generation_for_target(target, gen_root, generation)
             if os.name != "nt":
                 try:
                     os.replace(tmp_link, target)
-                    if old_gen is not None:
-                        shutil.rmtree(old_gen, ignore_errors=True)
+                    _cleanup_old_generation(target.parent, old_gen, exclude=target)
                     return
                 except PermissionError:
                     # Fall through to the locked backup-rename swap below.
@@ -406,8 +452,7 @@ def _publish_generation(
                     backup.rename(target)
                 raise
             _remove_backup_entry(backup)
-            if old_gen is not None:
-                shutil.rmtree(old_gen, ignore_errors=True)
+            _cleanup_old_generation(target.parent, old_gen, exclude=target)
             return
 
         if target.exists():
@@ -543,13 +588,14 @@ def _docker(args: list[str], *, error: str) -> str:
 
 
 @contextlib.contextmanager
-def _pinned_docker_ref(ref: str) -> Iterator[str]:
+def _pinned_docker_ref(ref: str, *, owned: bool = False) -> Iterator[str]:
     """Pin a mutable Docker tag to a private local tag across inspect and export.
 
-    Private ``quicksand-source:`` tags built from a Dockerfile are already
-    unique per invocation and are returned unchanged.
+    Set *owned=True* only for unique per-invocation tags created internally
+    (e.g. by ``_build_user_dockerfile``). User-supplied tags — even ones
+    prefixed ``quicksand-source:`` — are always pinned.
     """
-    if ref.startswith("quicksand-source:"):
+    if owned:
         yield ref
         return
     tag = f"quicksand-pinned:{uuid.uuid4().hex[:12]}"

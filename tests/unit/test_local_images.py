@@ -557,3 +557,127 @@ class TestCrossArchResolutionAndSave:
         assert resolved.source == "package"
         assert resolved.config is not None
         assert resolved.config.workdir == "/app"
+
+    def test_save_verifies_packaged_overlay_layers_not_just_base(
+        self, home, workspace, monkeypatch
+    ):
+        """Updating a packaged overlay layer (chain[1]) while base (chain[0]) stays unchanged
+        must be rejected on restore via base_layer_sha256s."""
+        from types import SimpleNamespace
+
+        from quicksand_core._types import ResolvedImage
+        from quicksand_core.qemu import image_resolver
+        from quicksand_core.qemu.image_resolver import _sha256_file
+
+        base_disk = home / "ubuntu.qcow2"
+        desktop_overlay = home / "ubuntu-desktop.qcow2"
+        base_disk.write_bytes(b"ubuntu-base-v1")
+        desktop_overlay.write_bytes(b"desktop-overlay-v1")
+
+        class _FakeDesktopProvider:
+            def resolve(self, arch=None):
+                return ResolvedImage(name="ubuntu-desktop", chain=[base_disk, desktop_overlay])
+
+        fake_ep = SimpleNamespace(name="ubuntu-desktop", load=lambda: _FakeDesktopProvider())
+        monkeypatch.setattr(image_resolver, "entry_points", lambda *, group: [fake_ep])
+
+        save_dir = workspace / ".quicksand" / "sandboxes" / "desktop-save"
+        overlays = save_dir / FilePatterns.OVERLAYS_DIR
+        overlays.mkdir(parents=True)
+        (overlays / "layer-0.qcow2").write_bytes(b"user-delta")
+        manifest = SaveManifest(
+            version=SAVE_VERSION,
+            config=SandboxConfig(image="ubuntu-desktop"),
+            arch=HOST_ARCH,
+            base_sha256=_sha256_file(base_disk),
+            base_layer_sha256s=[_sha256_file(base_disk), _sha256_file(desktop_overlay)],
+            base_source="package",
+        )
+        (save_dir / FilePatterns.MANIFEST).write_text(manifest.model_dump_json())
+
+        # Matches before overlay changes.
+        assert SAVE_VERSION == 7
+        resolved = ImageResolver().resolve("desktop-save")
+        assert resolved.chain[:2] == [base_disk, desktop_overlay]
+
+        # Substitute only the packaged overlay layer while base_disk is untouched.
+        desktop_overlay.write_bytes(b"desktop-overlay-v2-DIFFERENT")
+        with pytest.raises(RuntimeError, match="layer 1"):
+            ImageResolver().resolve("desktop-save")
+
+    def test_resolve_local_image_pins_generation_before_reading_manifest(
+        self, home, workspace, monkeypatch
+    ):
+        """A concurrent rebuild while reading manifest.json must not mix gen1 manifest
+        with gen2 disk; if gen1 disappears mid-read, resolution retries on gen2."""
+        from quicksand_core.qemu import image_resolver
+
+        images_dir = workspace / ".quicksand" / FilePatterns.LOCAL_IMAGES_DIR
+        gen1 = images_dir / ".generations" / "race.1"
+        gen2 = images_dir / ".generations" / "race.2"
+        gen1.mkdir(parents=True)
+        gen2.mkdir(parents=True)
+        for gen, ver_tag in ((gen1, "v1"), (gen2, "v2")):
+            (gen / FilePatterns.LOCAL_IMAGE_QCOW2).write_bytes(ver_tag.encode())
+            (gen / "image.kernel").write_bytes(b"kernel")
+            (gen / FilePatterns.MANIFEST).write_text(
+                json.dumps(
+                    LocalImageManifest(
+                        version=LOCAL_IMAGE_VERSION,
+                        name="race",
+                        source=f"alpine:{ver_tag}",
+                        arch=HOST_ARCH,
+                    ).model_dump()
+                )
+            )
+        public = images_dir / "race"
+        public.symlink_to(Path(".generations") / gen1.name, target_is_directory=True)
+
+        real_loader = image_resolver.load_local_image_manifest
+        calls = 0
+
+        def racing_loader(path: Path):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                # Simulate gen1 being replaced by gen2 and deleted mid-read.
+                public.unlink()
+                public.symlink_to(Path(".generations") / gen2.name, target_is_directory=True)
+                raise FileNotFoundError(path / FilePatterns.MANIFEST)
+            return real_loader(path)
+
+        monkeypatch.setattr(image_resolver, "load_local_image_manifest", racing_loader)
+        resolved = ImageResolver().resolve("race")
+        assert calls == 2
+        assert resolved.chain[0] == (gen2 / FilePatterns.LOCAL_IMAGE_QCOW2).resolve()
+
+    def test_mount_request_does_not_retry_on_read_timeout_and_close_clears_capabilities(
+        self, monkeypatch
+    ):
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        import httpx
+        from quicksand_core._types import QuicksandGuestAgentMethod
+        from quicksand_core.host.quicksand_guest_agent_client import QuicksandGuestAgentClient
+
+        client = QuicksandGuestAgentClient(port=12345, token="tok")
+        client._capabilities = frozenset({"mount", "stdin_streaming"})
+        client._supports_stdin = True
+        fake_http = AsyncMock()
+        fake_http.post.side_effect = httpx.ReadTimeout("response lost after mount")
+        client._client = fake_http
+
+        res = asyncio.run(
+            client.send_request(
+                QuicksandGuestAgentMethod.MOUNT,
+                {"source": "pb9p0", "target": "/mnt/x", "fstype": "9p"},
+            )
+        )
+        assert "error" in res
+        # ReadTimeout must NOT replay mount(2).
+        assert fake_http.post.await_count == 1
+
+        asyncio.run(client.close())
+        assert client.capabilities == frozenset()
+        assert client.supports("stdin_streaming") is False

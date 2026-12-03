@@ -293,6 +293,7 @@ class VirtioSerialAgentClient:
 
     def _close_transport(self) -> None:
         self._supports_stdin = False
+        self._capabilities = frozenset()
         if self._writer:
             with contextlib.suppress(Exception):
                 self._writer.close()

@@ -465,9 +465,10 @@ fn resolve_user_spec(spec: &str, passwd: &str, group_file: &str) -> Result<(Stri
         return Err(format!("Invalid user specification: {}", spec));
     }
 
-    let (name, mut pw) = if let Some(pw) = parse_passwd_by_name(passwd, user_part) {
-        (user_part.to_string(), pw)
-    } else if let Ok(uid) = user_part.parse::<u32>() {
+    // Numeric UIDs/GIDs take precedence over passwd/group name lookups so an
+    // image with a numeric login or group name whose ID differs from its
+    // spelling cannot override an explicitly requested UID or GID.
+    let (name, mut pw) = if let Ok(uid) = user_part.parse::<u32>() {
         if let Some(found) = parse_passwd_by_uid(passwd, uid) {
             found
         } else {
@@ -482,6 +483,8 @@ fn resolve_user_spec(spec: &str, passwd: &str, group_file: &str) -> Result<(Stri
                 },
             )
         }
+    } else if let Some(pw) = parse_passwd_by_name(passwd, user_part) {
+        (user_part.to_string(), pw)
     } else {
         return Err(format!("No such user: {}", user_part));
     };
@@ -490,9 +493,9 @@ fn resolve_user_spec(spec: &str, passwd: &str, group_file: &str) -> Result<(Stri
         if g.is_empty() {
             return Err(format!("Invalid group specification: {}", spec));
         }
-        let gid = if let Some(gid) = parse_group_gid(group_file, g) {
+        let gid = if let Ok(gid) = g.parse::<u32>() {
             gid
-        } else if let Ok(gid) = g.parse::<u32>() {
+        } else if let Some(gid) = parse_group_gid(group_file, g) {
             gid
         } else {
             return Err(format!("No such group: {}", g));

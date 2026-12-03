@@ -33,23 +33,27 @@ async def _retry_on_transient_error(
     max_retries: int = 3,
     base_delay: float = 0.1,
     max_delay: float = 2.0,
+    retry_exceptions: tuple[type[BaseException], ...] = (
+        ConnectionResetError,
+        BrokenPipeError,
+        httpx.TransportError,
+    ),
 ) -> Any:
     """Retry an async function on transient transport errors with exponential backoff.
 
-    Retries on: ConnectionResetError, BrokenPipeError, httpx.TransportError
-    Does NOT retry on: httpx.HTTPStatusError (4xx/5xx responses)
+    Retries on: ``retry_exceptions`` (default: ConnectionResetError,
+    BrokenPipeError, httpx.TransportError).
+    Does NOT retry on: httpx.HTTPStatusError (4xx/5xx responses).
     """
-    last_exception: Exception | None = None
+    last_exception: BaseException | None = None
 
     for attempt in range(max_retries + 1):
         try:
             return await func()
-        except (ConnectionResetError, BrokenPipeError) as e:
-            last_exception = e
-        except httpx.TransportError as e:
-            last_exception = e
         except httpx.HTTPStatusError:
             raise
+        except retry_exceptions as e:
+            last_exception = e
 
         if attempt < max_retries:
             delay = min(base_delay * (2**attempt) * (0.5 + random.random()), max_delay)
@@ -178,6 +182,7 @@ class QuicksandGuestAgentClient:
     async def close(self) -> None:
         """Close the HTTP client connection."""
         self._supports_stdin = False
+        self._capabilities = frozenset()
         if self._client:
             try:
                 await self._client.aclose()
@@ -236,7 +241,17 @@ class QuicksandGuestAgentClient:
                     return await client.post(endpoint, json=params, timeout=timeout)
 
             try:
-                response = await _retry_on_transient_error(do_request, max_retries=3)
+                if method == QuicksandGuestAgentMethod.MOUNT:
+                    # Only retry connect-phase errors for mount(): a read timeout
+                    # or lost response after sending could replay a mount that
+                    # already succeeded in the guest.
+                    response = await _retry_on_transient_error(
+                        do_request,
+                        max_retries=3,
+                        retry_exceptions=(httpx.ConnectError, httpx.ConnectTimeout),
+                    )
+                else:
+                    response = await _retry_on_transient_error(do_request, max_retries=3)
 
                 if response.status_code == 401:
                     return {"error": {"message": "Authentication failed"}}

@@ -24,8 +24,9 @@ from ..host.arch import Architecture, _detect_architecture
 
 logger = logging.getLogger("quicksand.image")
 
-# Current save file format version
-SAVE_VERSION = 6
+# Current save file format version (v7 adds backing-layer digests and
+# base_source/base_path so older readers do not silently mis-resolve local saves).
+SAVE_VERSION = 7
 
 # Current local image directory format version
 LOCAL_IMAGE_VERSION = 1
@@ -77,6 +78,48 @@ def _sha256_file(path: Path) -> str:
     """Return ``sha256:<hex>`` digest of *path* for backing-disk verification."""
     with open(path, "rb") as fh:
         return f"sha256:{hashlib.file_digest(fh, 'sha256').hexdigest()}"
+
+
+def _verify_manifest_digests(candidate: ResolvedImage, manifest: SaveManifest) -> str | None:
+    """Verify every external backing layer recorded in *manifest*.
+
+    Returns ``None`` if all recorded digests match *candidate.chain*, or an
+    actionable error message describing the mismatch.
+    """
+    parent_name = manifest.config.image
+    if manifest.base_layer_sha256s is not None:
+        if len(candidate.chain) != len(manifest.base_layer_sha256s):
+            return (
+                f"Base image '{parent_name}' has {len(candidate.chain)} backing layer(s), "
+                f"but this save expects {len(manifest.base_layer_sha256s)}.\n"
+                f"The base image or packaged overlay changed; refusing to attach the save "
+                f"overlay to a different backing chain."
+            )
+        for idx, (layer, expected) in enumerate(
+            zip(candidate.chain, manifest.base_layer_sha256s, strict=True)
+        ):
+            actual = _sha256_file(layer)
+            if actual != expected:
+                return (
+                    f"Base image '{parent_name}' layer {idx} ({layer}) does not match "
+                    f"the backing disk this save was created from.\n"
+                    f"Expected {expected}, found {actual}.\n"
+                    f"The base image or packaged overlay was rebuilt, updated, or shadowed; "
+                    f"refusing to attach the save overlay to a different disk."
+                )
+        return None
+
+    if manifest.base_sha256 is not None:
+        actual_sha256 = _sha256_file(candidate.chain[0])
+        if actual_sha256 != manifest.base_sha256:
+            return (
+                f"Base image '{parent_name}' ({candidate.chain[0]}) does not match "
+                f"the base disk this save was created from.\n"
+                f"Expected {manifest.base_sha256}, found {actual_sha256}.\n"
+                f"The base image was rebuilt, updated, or shadowed by another image with "
+                f"the same name; refusing to attach the save overlay to a different disk."
+            )
+    return None
 
 
 def local_image_search_dirs() -> list[Path]:
@@ -274,16 +317,9 @@ class ImageResolver:
                 + f"\nOr rebuild it with: quicksand dev build-image <source> --name {parent_name}"
             )
 
-        if manifest.base_sha256 is not None:
-            actual_sha256 = _sha256_file(parent_resolved.chain[0])
-            if actual_sha256 != manifest.base_sha256:
-                raise RuntimeError(
-                    f"Base image '{parent_name}' ({parent_resolved.chain[0]}) does not match "
-                    f"the base disk this save was created from.\n"
-                    f"Expected {manifest.base_sha256}, found {actual_sha256}.\n"
-                    f"The base image was rebuilt, updated, or shadowed by another image with "
-                    f"the same name; refusing to attach the save overlay to a different disk."
-                )
+        mismatch = _verify_manifest_digests(parent_resolved, manifest)
+        if mismatch is not None:
+            raise RuntimeError(mismatch)
 
         # Merge: parent's full chain + this save's overlays
         full_chain = list(parent_resolved.chain) + overlays
@@ -350,9 +386,9 @@ class ImageResolver:
             if first_error is not None:
                 raise first_error
             return None
-        if manifest.base_sha256 is not None:
+        if manifest.base_layer_sha256s is not None or manifest.base_sha256 is not None:
             for candidate in candidates:
-                if _sha256_file(candidate.chain[0]) == manifest.base_sha256:
+                if _verify_manifest_digests(candidate, manifest) is None:
                     return candidate
         return candidates[0]
 
@@ -375,19 +411,35 @@ class ImageResolver:
     @staticmethod
     def _resolve_local_image(image_dir: Path, *, arch: str | None = None) -> ResolvedImage:
         """Resolve a local image directory to its qcow2, kernel, and initrd."""
-        manifest = load_local_image_manifest(image_dir)
+        # Pin the concrete generation directory BEFORE reading its manifest or
+        # artifacts so a concurrent rebuild cannot mix one generation's manifest
+        # with another generation's qcow2. If the pinned generation vanishes
+        # mid-read because a rebuild replaced the symlink, retry against the new
+        # target.
+        public_dir = image_dir.parent.resolve() / image_dir.name
+        manifest: LocalImageManifest | None = None
+        concrete_dir = image_dir
+        qcow2 = image_dir / FilePatterns.LOCAL_IMAGE_QCOW2
+        for _ in range(3):
+            is_link = image_dir.is_symlink()
+            concrete_dir = image_dir.resolve() if is_link else image_dir
+            try:
+                manifest = load_local_image_manifest(concrete_dir)
+                qcow2 = concrete_dir / FilePatterns.LOCAL_IMAGE_QCOW2
+                if not qcow2.is_file():
+                    raise FileNotFoundError(f"Local image is missing its disk: {qcow2}")
+                break
+            except FileNotFoundError:
+                if is_link and image_dir.is_symlink() and image_dir.resolve() != concrete_dir:
+                    continue
+                raise
+        assert manifest is not None
 
         if manifest.version > LOCAL_IMAGE_VERSION:
             raise ValueError(
                 f"Local image version {manifest.version} is newer than supported "
                 f"version {LOCAL_IMAGE_VERSION}"
             )
-
-        # Pin symlinked generation directories to their concrete target so a
-        # rebuild while a VM runs cannot repoint chain[0] under a live overlay.
-        public_dir = image_dir.parent.resolve() / image_dir.name
-        concrete_dir = image_dir.resolve() if image_dir.is_symlink() else image_dir
-        qcow2 = concrete_dir / FilePatterns.LOCAL_IMAGE_QCOW2
 
         # A local image has exactly one architecture, so a requested arch that
         # differs from it cannot be honored.

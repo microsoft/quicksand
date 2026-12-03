@@ -96,7 +96,7 @@ def fake_docker(monkeypatch):
     monkeypatch.setattr(from_docker, "_require_docker", lambda: None)
 
     @contextlib.contextmanager
-    def fake_pinned(ref):
+    def fake_pinned(ref, *, owned: bool = False):
         yield ref
 
     monkeypatch.setattr(from_docker, "_pinned_docker_ref", fake_pinned)
@@ -869,6 +869,59 @@ class TestDockerBuildHardening:
             assert docker_calls[0] == ["docker", "tag", "python:3.12", pinned]
 
         assert docker_calls[1] == ["docker", "rmi", "-f", pinned]
+
+        # Caller-supplied quicksand-source:* tags must ALSO be pinned (owned=False).
+        docker_calls.clear()
+        with from_docker._pinned_docker_ref("quicksand-source:latest") as pinned2:
+            assert pinned2.startswith("quicksand-pinned:")
+            assert docker_calls[0] == ["docker", "tag", "quicksand-source:latest", pinned2]
+        assert docker_calls[1] == ["docker", "rmi", "-f", pinned2]
+
+        # Internally owned ephemeral Dockerfile tags skip re-tagging.
+        docker_calls.clear()
+        with from_docker._pinned_docker_ref("quicksand-source:abc123", owned=True) as pinned3:
+            assert pinned3 == "quicksand-source:abc123"
+        assert docker_calls == []
+
+    def test_publish_generation_preserves_sibling_alias_backing_generation(self, tmp_path):
+        """Rebuilding an alias symlink (alias -> app -> .generations/app.1) must not
+        delete app's generation."""
+        images_root = tmp_path / "images"
+        gen_root = images_root / ".generations"
+        app_gen = gen_root / "app.1"
+        alias_new_gen = gen_root / "alias.2"
+        app_gen.mkdir(parents=True)
+        alias_new_gen.mkdir(parents=True)
+        (app_gen / "image.qcow2").write_bytes(b"app-disk")
+        (alias_new_gen / "image.qcow2").write_bytes(b"alias-disk")
+
+        app_link = images_root / "app"
+        from_docker._publish_generation(app_gen, app_link, generations_root=gen_root)
+
+        # User creates alias -> app
+        alias_link = images_root / "alias"
+        alias_link.symlink_to("app", target_is_directory=True)
+
+        # Publishing a new build under 'alias' replaces alias without harming app's generation.
+        from_docker._publish_generation(alias_new_gen, alias_link, generations_root=gen_root)
+        assert app_gen.exists()
+        assert (app_link / "image.qcow2").read_bytes() == b"app-disk"
+        assert (alias_link / "image.qcow2").read_bytes() == b"alias-disk"
+
+        # Direct sibling alias pointing at the same generation is also protected.
+        gen_shared = gen_root / "shared.1"
+        gen_next = gen_root / "shared.2"
+        gen_shared.mkdir(parents=True)
+        gen_next.mkdir(parents=True)
+        (gen_shared / "image.qcow2").write_bytes(b"shared")
+        (gen_next / "image.qcow2").write_bytes(b"next")
+        s1 = images_root / "s1"
+        s2 = images_root / "s2"
+        from_docker._publish_generation(gen_shared, s1, generations_root=gen_root)
+        s2.symlink_to(Path(".generations") / gen_shared.name, target_is_directory=True)
+        from_docker._publish_generation(gen_next, s1, generations_root=gen_root)
+        assert gen_shared.exists()
+        assert (s2 / "image.qcow2").read_bytes() == b"shared"
 
     def test_raw_mode_cli_forwards_rebuild_and_rejects_named_only_flags(
         self, tmp_path, monkeypatch

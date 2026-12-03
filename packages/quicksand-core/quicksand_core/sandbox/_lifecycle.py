@@ -289,11 +289,13 @@ class _LifecycleMixin(_SandboxProtocol):
         assert self._overlay_path is not None
 
         base = self._image.chain[0]
-        try:
-            st = base.stat()
-            self._base_disk_stat = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-        except OSError:
-            self._base_disk_stat = None
+        self._base_disk_stats = {}
+        for layer in self._image.chain:
+            try:
+                st = layer.stat()
+                self._base_disk_stats[layer] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+            except OSError:
+                pass
 
         self._overlay_manager.create_overlay(
             base,

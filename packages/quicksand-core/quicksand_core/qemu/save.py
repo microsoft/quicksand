@@ -15,7 +15,7 @@ logger = logging.getLogger("quicksand.save")
 SAVES_DIR = ".quicksand/sandboxes"
 """Default directory for saves, relative to cwd."""
 
-SAVE_VERSION = 6
+SAVE_VERSION = 7
 
 
 class SaveWriter:

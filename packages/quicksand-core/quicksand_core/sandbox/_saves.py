@@ -24,25 +24,38 @@ logger = logging.getLogger("quicksand.sandbox")
 
 def _verify_live_base_unchanged(
     image: ResolvedImage,
-    expected_stat: tuple[int, int, int, int] | None,
+    expected_stats: dict[Path, tuple[int, int, int, int]] | tuple[int, int, int, int] | None,
+    *,
+    layers: list[Path] | None = None,
 ) -> None:
-    """Refuse saving if the VM's backing base disk was replaced or removed since boot."""
+    """Refuse saving if any backing disk the VM booted from was replaced or removed."""
     base = image.chain[0]
-    try:
-        st = base.stat()
-    except OSError as e:
-        raise RuntimeError(
-            f"Base image disk {base} was removed while this sandbox was running; "
-            "refusing to save an overlay whose backing disk is no longer present."
-        ) from e
+    target_layers = layers if layers is not None else [base]
+    stats_map: dict[Path, tuple[int, int, int, int]]
+    if isinstance(expected_stats, dict):
+        stats_map = expected_stats
+    elif expected_stats is not None:
+        stats_map = {base: expected_stats}
+    else:
+        stats_map = {}
 
-    if expected_stat is not None:
-        current_stat = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-        if current_stat != expected_stat:
+    for layer in target_layers:
+        try:
+            st = layer.stat()
+        except OSError as e:
             raise RuntimeError(
-                f"Base image disk {base} was replaced while this sandbox was running; "
-                "refusing to save an overlay against a different backing disk."
-            )
+                f"Base image disk {layer} was removed while this sandbox was running; "
+                "refusing to save an overlay whose backing disk is no longer present."
+            ) from e
+
+        expected_stat = stats_map.get(layer)
+        if expected_stat is not None:
+            current_stat = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+            if current_stat != expected_stat:
+                raise RuntimeError(
+                    f"Base image disk {layer} was replaced while this sandbox was running; "
+                    "refusing to save an overlay against a different backing disk."
+                )
 
     if image.local_dir is not None:
         public_qcow2 = image.local_dir / FilePatterns.LOCAL_IMAGE_QCOW2
@@ -122,10 +135,10 @@ class _SaveMixin(_SandboxProtocol):
         assert self._temp_dir is not None
         assert self._image is not None
 
-        # Verify the backing base disk QEMU booted from is still intact before
+        # Verify the backing disks QEMU booted from are still intact before
         # touching guest state or pivoting the overlay.
-        expected_base_stat = getattr(self, "_base_disk_stat", None)
-        _verify_live_base_unchanged(self._image, expected_base_stat)
+        expected_base_stats = getattr(self, "_base_disk_stats", None)
+        _verify_live_base_unchanged(self._image, expected_base_stats)
 
         # 1. Sync guest filesystem buffers and TRIM freed blocks so QEMU can
         #    deallocate qcow2 clusters. Native through the agent when it can.
@@ -172,6 +185,7 @@ class _SaveMixin(_SandboxProtocol):
         full_chain = self._overlay_manager.get_overlay_chain(snapshot_overlay, base)
         chain: list[Path] = []
         backing_files: list[Path] = []
+        external_layers: list[Path] = [base]
         prev: Path = base
         for p in full_chain:
             if p.resolve().is_relative_to(self._temp_dir.resolve()):
@@ -179,6 +193,7 @@ class _SaveMixin(_SandboxProtocol):
                 backing_files.append(prev)
             else:
                 _verify_overlay_from_package(p)
+                external_layers.append(p)
             prev = p
 
         save_config = self.config.model_copy(update={"image": self._image.name, "mounts": []})
@@ -187,15 +202,18 @@ class _SaveMixin(_SandboxProtocol):
             if self._image.guest_arch
             else str(_detect_architecture())
         )
-        base_sha256 = _sha256_file(base)
-        # Re-check after hashing so a concurrent rebuild during save cannot slip in.
-        _verify_live_base_unchanged(self._image, expected_base_stat)
+        base_layer_sha256s = [_sha256_file(layer) for layer in external_layers]
+        base_sha256 = base_layer_sha256s[0]
+        # Re-check every external backing layer after hashing so a concurrent
+        # rebuild or package replacement during save cannot slip in.
+        _verify_live_base_unchanged(self._image, expected_base_stats, layers=external_layers)
 
         manifest = SaveManifest(
             version=SAVE_VERSION,
             config=save_config,
             arch=save_arch,
             base_sha256=base_sha256,
+            base_layer_sha256s=base_layer_sha256s,
             base_source=self._image.source,
             base_path=str(self._image.local_dir) if self._image.local_dir is not None else None,
         )

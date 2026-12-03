@@ -1053,6 +1053,7 @@ class SaveManifest(BaseModel):
     config: SandboxConfig
     arch: str | None = None
     base_sha256: str | None = None
+    base_layer_sha256s: list[str] | None = None
     base_source: Literal["local", "package"] | None = None
     base_path: str | None = None
 
