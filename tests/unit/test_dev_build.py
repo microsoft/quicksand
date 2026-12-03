@@ -717,6 +717,8 @@ def test_dockerignore_dot_slash_negation_and_dir_modes_in_staging(tmp_path):
     assert (staged / "secret" / "key").read_text() == "k\n"
     if os.name == "posix":
         assert stat.S_IMODE((staged / "secret").stat().st_mode) == 0o700
+        secret.chmod(0o755)
+        assert _context_hash(ctx, dockerfile=df) != h2
 
 
 def test_build_image_excludes_in_context_cache_dir(tmp_path, monkeypatch):
@@ -955,6 +957,102 @@ def test_build_image_fixed_output_invalidates_stale_manifest_and_leaves_no_extra
     assert len(builds) == 3
     assert json.loads(manifest.read_text())["config"]["env"] == {"MODE": "b"}
     assert not out_qcow2.with_name(out_qcow2.name + ".manifest.json").exists()
+
+
+def test_dockerignore_mid_pattern_double_star_matches_moby(tmp_path):
+    """Moby translates mid-pattern `**` to `(?:.*/)?`, so `build**.txt` keeps `build-notes.txt`."""
+    from quicksand_image_tools.build import _context_hash, _is_dockerignored, _stage_build_context
+
+    rules = [(False, "build**.txt")]
+    assert _is_dockerignored("build-notes.txt", rules) is False
+    assert _is_dockerignored("build.txt", rules) is True
+    assert _is_dockerignored("build/sub/.txt", rules) is True
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\nCOPY build-notes.txt /notes\n")
+    (ctx / ".dockerignore").write_text("build**.txt\n")
+    notes = ctx / "build-notes.txt"
+    notes.write_text("v1")
+    (ctx / "build.txt").write_text("ignored")
+
+    h1 = _context_hash(ctx, dockerfile=df)
+    notes.write_text("v2")
+    h2 = _context_hash(ctx, dockerfile=df)
+    assert h1 != h2
+
+    staged = tmp_path / "staged"
+    _stage_build_context(ctx, staged, dockerfile=df, extra_context_files={"extra": b"1"})
+    assert (staged / "build-notes.txt").read_text() == "v2"
+    assert not (staged / "build.txt").exists()
+
+
+def test_build_image_serializes_concurrent_publication_for_same_output(tmp_path, monkeypatch):
+    """Concurrent builds targeting the same output_path never interleave disk and .buildhash."""
+    import threading
+    import time
+
+    from quicksand_image_tools import build as build_mod
+
+    ctx_a = tmp_path / "a"
+    ctx_b = tmp_path / "b"
+    ctx_a.mkdir()
+    ctx_b.mkdir()
+    df_a = ctx_a / "Dockerfile"
+    df_b = ctx_b / "Dockerfile"
+    df_a.write_text("FROM scratch\nENV ID=a\n")
+    df_b.write_text("FROM scratch\nENV ID=b\n")
+    hash_a = build_mod._context_hash(ctx_a, dockerfile=df_a)
+    hash_b = build_mod._context_hash(ctx_b, dockerfile=df_b)
+
+    out_qcow2 = tmp_path / "out" / "shared.qcow2"
+    in_flight = 0
+    max_concurrent = 0
+    state_lock = threading.Lock()
+    first_published = threading.Event()
+    tag_to_id: dict[str, str] = {}
+
+    def _fake_docker_build(df_p, build_ctx, tag, **kw):
+        nonlocal in_flight, max_concurrent
+        with state_lock:
+            in_flight += 1
+            max_concurrent = max(max_concurrent, in_flight)
+            tag_to_id[tag] = "a" if "ID=a" in df_p.read_text() else "b"
+
+    def _fake_export(tag, tmpdir, platform=None):
+        (tmpdir / "rootfs.tar").write_bytes(tag_to_id[tag].encode())
+
+    def _fake_to_qcow2(tar, out, log=None, **kw):
+        out.write_bytes(tar.read_bytes())
+        first_published.set()
+        # Pause between disk publication and sidecar write to expose any lock gap
+        time.sleep(0.05)
+
+    def _fake_remove(tag):
+        nonlocal in_flight
+        with state_lock:
+            in_flight -= 1
+
+    monkeypatch.setattr(build_mod.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(build_mod, "_run_docker_build", _fake_docker_build)
+    monkeypatch.setattr(build_mod, "_create_and_export_container", _fake_export)
+    monkeypatch.setattr(build_mod, "rootfs_tar_to_qcow2", _fake_to_qcow2)
+    monkeypatch.setattr(build_mod, "_remove_docker_image", _fake_remove)
+
+    t1 = threading.Thread(target=build_mod.build_image, args=(df_a, out_qcow2))
+    t2 = threading.Thread(target=build_mod.build_image, args=(df_b, out_qcow2))
+    t1.start()
+    first_published.wait(timeout=5)
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    assert max_concurrent == 1
+    final_disk = out_qcow2.read_bytes().decode()
+    final_hash, _ = build_mod._read_buildhash(out_qcow2.with_name(out_qcow2.name + ".buildhash"))
+    expected_hash = hash_a if final_disk == "a" else hash_b
+    assert final_hash == expected_hash
 
 
 def test_agent_source_hash_ignores_ancestor_target_directory(tmp_path, monkeypatch):
