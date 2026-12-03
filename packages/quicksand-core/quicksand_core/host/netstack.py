@@ -255,15 +255,15 @@ class HostNetStack:
         """Start ``quicksand-net`` and wait for its readiness handshake."""
         binary = self._binary_path or _resolve_netstack_binary()
 
-        saved_exc: BaseException | None = None
-        proc: subprocess.Popen[bytes] | None = None
-        with self._lifecycle_lock:
-            if self._stopped:
-                raise RuntimeError("HostNetStack was stopped before startup")
-            if self._proc is not None:
-                raise RuntimeError("HostNetStack is already started")
-            self._write_config()
-            try:
+        needs_cleanup = False
+        try:
+            with self._lifecycle_lock:
+                if self._stopped:
+                    raise RuntimeError("HostNetStack was stopped before startup")
+                if self._proc is not None:
+                    raise RuntimeError("HostNetStack is already started")
+                needs_cleanup = True
+                self._write_config()
                 with self._log_path.open("wb") as log_file:
                     proc = subprocess.Popen(
                         [str(binary), "-config", str(self._config_path)],
@@ -272,36 +272,31 @@ class HostNetStack:
                         stderr=log_file,
                         creationflags=NO_WINDOW_CREATIONFLAGS,
                     )
-            except BaseException as exc:
-                saved_exc = exc
-            else:
                 self._proc = proc
 
-        if saved_exc is not None:
-            self.stop()
-            raise saved_exc
-
-        assert proc is not None
-        try:
             ready = self._read_ready_line(proc, timeout)
-        except BaseException:
-            self.stop()
-            raise
 
-        network = ready.get("qemu_network")
-        addr = ready.get("qemu_addr")
-        ctrl = ready.get("control_addr")
-        if network not in ("unix", "tcp") or not isinstance(addr, str) or not isinstance(ctrl, str):
-            self.stop()
-            raise RuntimeError(f"Invalid readiness handshake from quicksand-net: {ready!r}")
+            network = ready.get("qemu_network")
+            addr = ready.get("qemu_addr")
+            ctrl = ready.get("control_addr")
+            if (
+                network not in ("unix", "tcp")
+                or not isinstance(addr, str)
+                or not isinstance(ctrl, str)
+            ):
+                raise RuntimeError(f"Invalid readiness handshake from quicksand-net: {ready!r}")
 
-        with self._lifecycle_lock:
-            if self._stopped or self._proc is not proc:
-                raise RuntimeError("HostNetStack was stopped during startup")
-            if network == "unix" and self._socket_path is not None:
-                self._socket_owned = True
-            self._endpoint = NetStackEndpoint(network=network, address=addr)
-            self._control_addr = ctrl
+            with self._lifecycle_lock:
+                if self._stopped or self._proc is not proc:
+                    raise RuntimeError("HostNetStack was stopped during startup")
+                if network == "unix" and self._socket_path is not None:
+                    self._socket_owned = True
+                self._endpoint = NetStackEndpoint(network=network, address=addr)
+                self._control_addr = ctrl
+                needs_cleanup = False
+        finally:
+            if needs_cleanup:
+                self.stop()
 
         logger.debug(
             "quicksand-net started: qemu=%s:%s control=%s",
