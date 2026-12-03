@@ -1,3 +1,5 @@
 **/docker/boot text eol=lf
 **/docker/quicksand-sudoers text eol=lf
 *.sh text eol=lf
+go.mod text eol=lf
+go.sum text eol=lf
