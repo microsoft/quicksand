@@ -20,7 +20,7 @@ import struct
 from importlib.metadata import entry_points
 from pathlib import Path
 
-from .._types import FilePatterns, LocalImageManifest, ResolvedImage, SaveManifest
+from .._types import FilePatterns, ImageConfig, LocalImageManifest, ResolvedImage, SaveManifest
 from ..host.arch import Architecture, _detect_architecture
 
 logger = logging.getLogger("quicksand.image")
@@ -36,29 +36,382 @@ LOCAL_IMAGE_VERSION = 1
 QUICKSAND_KERNEL = "quicksand-kernel"
 
 
-def _quicksand_kernel_artifacts(manifest: LocalImageManifest, arch: str) -> tuple[Path, Path]:
-    """Kernel and initramfs from the quicksand-kernel package for a pristine image."""
+def _get_quicksand_kernel(
+    image_name: str, arch: str, *, expected_version: str | None = None
+) -> tuple[Path, Path]:
+    """Return ``(kernel, initrd)`` from the ``quicksand-kernel`` package."""
     try:
         from quicksand_kernel import get_kernel
     except ImportError as e:
         raise RuntimeError(
-            f"Local image '{manifest.name}' boots with the quicksand-kernel package, "
+            f"Image '{image_name}' boots with the quicksand-kernel package, "
             f"which is not installed.\nInstall it with:  quicksand install kernel"
         ) from e
     try:
         artifacts = get_kernel(arch)
     except FileNotFoundError as e:
-        raise RuntimeError(
-            f"Local image '{manifest.name}' needs quicksand-kernel for {arch}.\n{e}"
-        ) from e
-    if manifest.kernel_version and artifacts.version != manifest.kernel_version:
+        raise RuntimeError(f"Image '{image_name}' needs quicksand-kernel for {arch}.\n{e}") from e
+    if expected_version and artifacts.version != expected_version:
         logger.info(
-            "Local image '%s' was built against kernel %s; booting with installed %s",
-            manifest.name,
-            manifest.kernel_version,
+            "Image '%s' was built against kernel %s; booting with installed %s",
+            image_name,
+            expected_version,
             artifacts.version,
         )
     return artifacts.kernel, artifacts.initrd
+
+
+def _quicksand_kernel_artifacts(manifest: LocalImageManifest, arch: str) -> tuple[Path, Path]:
+    """Kernel and initramfs from the quicksand-kernel package for a pristine image."""
+    return _get_quicksand_kernel(manifest.name, arch, expected_version=manifest.kernel_version)
+
+
+def _normalize_declared_arch(raw: object) -> str | None:
+    """Normalize a manifest ``arch`` value to an image arch (or lowercase string if unknown)."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        return Architecture.from_str(cleaned).image_arch
+    except ValueError:
+        return cleaned.lower()
+
+
+def _manifest_declared_arch(images_dir: Path) -> str | None:
+    """Return normalized arch declared in ``manifest.json``, if any."""
+    manifest_path = images_dir / FilePatterns.MANIFEST
+    if not manifest_path.is_file():
+        return None
+    try:
+        import json
+
+        data = json.loads(manifest_path.read_text())
+        if isinstance(data, dict):
+            return _normalize_declared_arch(data.get("arch"))
+    except Exception:
+        return None
+    return None
+
+
+def _find_packaged_qcow2(
+    images_dir: Path,
+    name: str,
+    arch: str,
+    *,
+    filename: str | None = None,
+    filename_has_arch: bool = False,
+    host_arch: str | None = None,
+) -> Path | None:
+    """Locate the qcow2 rootfs image for *arch* inside a package's ``images/`` dir."""
+    if not images_dir.is_dir():
+        return None
+    if filename is not None:
+        explicit = images_dir / filename
+        if not explicit.is_file():
+            return None
+        if not filename_has_arch:
+            declared_arch = _manifest_declared_arch(images_dir)
+            if declared_arch is not None:
+                return explicit if declared_arch == arch else None
+            if host_arch is not None and arch != host_arch:
+                return None
+        return explicit
+    exact = images_dir / f"{name}-{arch}.qcow2"
+    if exact.is_file():
+        return exact
+    arch_matches = sorted(p for p in images_dir.glob(f"*-{arch}.qcow2") if p.is_file())
+    if len(arch_matches) == 1:
+        return arch_matches[0]
+    if len(arch_matches) > 1:
+        names = ", ".join(p.name for p in arch_matches)
+        raise ValueError(
+            f"Ambiguous packaged images for {name!r} ({arch}) in {images_dir}: {names}. "
+            "Pass an explicit filename= to resolve_packaged_image()."
+        )
+    fallback = images_dir / FilePatterns.LOCAL_IMAGE_QCOW2
+    if fallback.is_file():
+        declared_arch = _manifest_declared_arch(images_dir)
+        if declared_arch is not None:
+            return fallback if declared_arch == arch else None
+        if host_arch is None or arch == host_arch:
+            return fallback
+    return None
+
+
+_VERIFIED_PACKAGED_DIGESTS: set[tuple[Path, int, int, int, int, int, str]] = set()
+
+
+def _verify_packaged_image_sha256(
+    image_path: Path, expected_sha: str
+) -> tuple[str | None, tuple[int, int, int, int] | None]:
+    """Return ``(actual_sha, stat_identity)`` for *image_path*, using a re-stat cache.
+
+    Returns ``(None, None)`` if the file's stat metadata changed mid-hash so
+    callers can retry the full manifest+disk verification as one unit.
+    Note: on POSIX ``st_ctime_ns`` is inode-change time; on Windows it is
+    creation time, so the process cache is best-effort against deliberate
+    same-size, mtime-preserving in-place rewrites on Windows.
+    """
+    resolved_path = image_path.resolve()
+    st_before = image_path.stat()
+    stat_id = (st_before.st_dev, st_before.st_ino, st_before.st_size, st_before.st_mtime_ns)
+    cache_key = (resolved_path, *stat_id, st_before.st_ctime_ns, expected_sha)
+    if cache_key in _VERIFIED_PACKAGED_DIGESTS:
+        return expected_sha, stat_id
+    with image_path.open("rb") as f:
+        header = f.read(80)
+        _validate_standalone_qcow2_header(header, image_path)
+        f.seek(0)
+        actual_sha = hashlib.file_digest(f, "sha256").hexdigest()
+    st_after = image_path.stat()
+    if (
+        st_after.st_dev != st_before.st_dev
+        or st_after.st_ino != st_before.st_ino
+        or st_after.st_size != st_before.st_size
+        or st_after.st_mtime_ns != st_before.st_mtime_ns
+        or st_after.st_ctime_ns != st_before.st_ctime_ns
+    ):
+        return None, None
+    if actual_sha == expected_sha:
+        if len(_VERIFIED_PACKAGED_DIGESTS) >= 256:
+            _VERIFIED_PACKAGED_DIGESTS.clear()
+        _VERIFIED_PACKAGED_DIGESTS.add(cache_key)
+    return actual_sha, stat_id
+
+
+def _load_packaged_image_config(
+    images_dir: Path,
+    *,
+    arch: str | None = None,
+    image_path: Path | None = None,
+    require_manifest: bool = False,
+    package_name: str | None = None,
+    verified_stats_out: dict[Path, tuple[int, int, int, int]] | None = None,
+) -> ImageConfig:
+    """Load optional OCI image config from ``manifest.json`` (or ``manifest-<arch>.json``)."""
+    import json
+    import time
+
+    candidates: list[Path] = []
+    if arch:
+        candidates.append(images_dir / f"manifest-{arch}.json")
+    candidates.append(images_dir / FilePatterns.MANIFEST)
+
+    for attempt in range(2):
+        manifest_path = next((p for p in candidates if p.is_file()), None)
+        if manifest_path is None:
+            if require_manifest:
+                pkg_hint = f" '{package_name}'" if package_name else ""
+                install_hint = f" (e.g. `quicksand install {package_name}`)" if package_name else ""
+                raise RuntimeError(
+                    f"Packaged image {image_path or images_dir} is missing its manifest.json "
+                    "(it may be a legacy pre-pristine build artifact). "
+                    f"Rebuild or reinstall{pkg_hint}{install_hint}."
+                )
+            return ImageConfig()
+        try:
+            data = json.loads(manifest_path.read_text())
+        except Exception as exc:
+            if attempt == 0:
+                time.sleep(0.05)
+                continue
+            if require_manifest:
+                raise RuntimeError(
+                    f"Packaged image manifest {manifest_path} is unreadable or corrupt. "
+                    "Rebuild or reinstall the image package."
+                ) from exc
+            logger.warning("Ignoring unreadable image config in %s", manifest_path, exc_info=True)
+            return ImageConfig()
+
+        if require_manifest and not isinstance(data, dict):
+            raise RuntimeError(
+                f"Packaged image manifest {manifest_path} is malformed (expected JSON object). "
+                "Rebuild or reinstall the image package."
+            )
+
+        if isinstance(data, dict) and arch:
+            declared = data.get("arch")
+            norm_declared = _normalize_declared_arch(declared)
+            if norm_declared is not None and norm_declared != arch:
+                if require_manifest:
+                    raise RuntimeError(
+                        f"Packaged image manifest {manifest_path} is declared for arch "
+                        f"{declared!r}, expected {arch!r}. Rebuild or reinstall the image package."
+                    )
+                logger.warning(
+                    "Ignoring %s config declared for arch %r when resolving arch %r",
+                    manifest_path,
+                    declared,
+                    arch,
+                )
+                return ImageConfig()
+
+        has_sha = (
+            isinstance(data, dict)
+            and isinstance(data.get("image_sha256"), str)
+            and bool(data["image_sha256"].strip())
+        )
+        if require_manifest and image_path is not None and not has_sha:
+            raise RuntimeError(
+                f"Packaged image manifest {manifest_path} is missing required image_sha256 "
+                "digest. Rebuild or reinstall the image package."
+            )
+
+        if isinstance(data, dict) and image_path is not None and has_sha:
+            expected_sha = data["image_sha256"].strip().lower()
+            actual_sha, verified_stat = _verify_packaged_image_sha256(image_path, expected_sha)
+            if actual_sha is None or actual_sha != expected_sha:
+                if attempt == 0:
+                    # Tolerate a concurrent build_image() between disk and manifest rename;
+                    # retry the entire manifest read, arch check, digest check, and config parse.
+                    time.sleep(0.05)
+                    continue
+                if actual_sha is None:
+                    raise RuntimeError(
+                        f"Packaged image {image_path} changed concurrently during SHA-256 "
+                        f"verification against {manifest_path}."
+                    )
+                raise RuntimeError(
+                    f"Packaged image {image_path} does not match manifest {manifest_path} "
+                    f"(expected sha256 {expected_sha[:12]}..., got {actual_sha[:12]}...). "
+                    "Rebuild or reinstall the image package."
+                )
+            if verified_stats_out is not None and verified_stat is not None:
+                verified_stats_out[image_path] = verified_stat
+
+        if require_manifest and (
+            not isinstance(data, dict) or not isinstance(data.get("config"), dict)
+        ):
+            raise RuntimeError(
+                f"Packaged image manifest {manifest_path} is missing a valid 'config' object. "
+                "Rebuild or reinstall the image package."
+            )
+
+        try:
+            if isinstance(data, dict) and "config" in data:
+                return ImageConfig.model_validate(data["config"])
+            return ImageConfig.model_validate(data)
+        except Exception as exc:
+            if require_manifest:
+                raise RuntimeError(
+                    f"Packaged image manifest {manifest_path} has an invalid config section. "
+                    "Rebuild or reinstall the image package."
+                ) from exc
+            logger.warning("Ignoring unreadable image config in %s", manifest_path, exc_info=True)
+            return ImageConfig()
+
+    return ImageConfig()
+
+
+def resolve_packaged_image(
+    name: str,
+    package_name: str,
+    images_dir: Path,
+    *,
+    arch: str | None = None,
+    filename: str | None = None,
+    require_manifest: bool = False,
+) -> ResolvedImage:
+    """Resolve a packaged pristine rootfs image booted with ``quicksand-kernel``.
+
+    Args:
+        name: Logical image name (e.g. ``"alpine"``, ``"quicksand-agent"``).
+        package_name: Distribution package name for auto-install fallback.
+        images_dir: Path to the package's ``images/`` directory.
+        arch: Target image architecture (``"amd64"`` or ``"arm64"``). Defaults to host.
+        filename: Optional exact qcow2 filename (or template containing ``{arch}``)
+            inside *images_dir* (e.g. ``"ubuntu-24.04-{arch}.qcow2"``).
+    """
+    from .platform import get_platform_config
+
+    host_config = get_platform_config()
+    host_arch = "arm64" if host_config.arch.arch_type == Architecture.ARM64 else "amd64"
+    resolved_arch = host_arch if arch is None else Architecture.from_str(arch).image_arch
+
+    filename_has_arch = filename is not None and "{arch}" in filename
+    resolved_filename = filename.format(arch=resolved_arch) if filename is not None else None
+    image_path = _find_packaged_qcow2(
+        images_dir,
+        name,
+        resolved_arch,
+        filename=resolved_filename,
+        filename_has_arch=filename_has_arch,
+        host_arch=host_arch,
+    )
+    available = (
+        [p for p in images_dir.glob("*.qcow2") if not p.name.startswith(".")]
+        if images_dir.exists()
+        else []
+    )
+    if image_path is None and not available and resolved_arch == host_arch:
+        from .._auto_install import auto_install_images
+
+        if auto_install_images(package_name, images_dir):
+            image_path = _find_packaged_qcow2(
+                images_dir,
+                name,
+                resolved_arch,
+                filename=resolved_filename,
+                filename_has_arch=filename_has_arch,
+                host_arch=host_arch,
+            )
+            available = (
+                [p for p in images_dir.glob("*.qcow2") if not p.name.startswith(".")]
+                if images_dir.exists()
+                else []
+            )
+
+    if image_path is None:
+        if available:
+            available_str = ", ".join(p.name for p in available)
+            from ..host.arch import _is_emulated
+
+            if _is_emulated():
+                raise FileNotFoundError(
+                    f"Image '{name}' for {resolved_arch} not found. Available: {available_str}\n"
+                    "Python is running under platform emulation, so pip installed "
+                    "the wrong architecture variant.\n"
+                    f"Reinstall with:  quicksand install {package_name}"
+                )
+            if resolved_arch != host_arch:
+                raise FileNotFoundError(
+                    f"Image '{name}' for {resolved_arch} not found. Available: {available_str}\n"
+                    f"Installed '{package_name}' only bundles the host architecture ({host_arch}). "
+                    f"Install the {resolved_arch} wheel or build on a {resolved_arch} host."
+                )
+            raise FileNotFoundError(
+                f"Image '{name}' for {resolved_arch} not found. Available: {available_str}\n"
+                f"Reinstall with:  quicksand install {package_name}"
+            )
+        raise FileNotFoundError(
+            f"No images found for '{name}'. If you installed from PyPI, download images with:\n"
+            f"  quicksand install {package_name}"
+        )
+
+    kernel, initrd = _get_quicksand_kernel(name, resolved_arch)
+    verified_stats: dict[Path, tuple[int, int, int, int]] = {}
+    image_config = _load_packaged_image_config(
+        images_dir,
+        arch=resolved_arch,
+        image_path=image_path,
+        require_manifest=require_manifest,
+        package_name=package_name,
+        verified_stats_out=verified_stats,
+    )
+    if image_path not in verified_stats:
+        _validate_standalone_qcow2(image_path)
+    return ResolvedImage(
+        name=name,
+        chain=[image_path],
+        kernel=kernel,
+        initrd=initrd,
+        pristine=True,
+        config=image_config,
+        source="package",
+        verified_base_stats=verified_stats or None,
+    )
 
 
 # =====================================================================
@@ -189,16 +542,8 @@ def _verify_manifest_digests_with_stats(
 _QCOW2_MAGIC = b"QFI\xfb"
 
 
-def _validate_standalone_qcow2(qcow2: Path) -> None:
-    """Reject qcow2 images that reference an external backing file or data file.
-
-    A local image in a workspace (e.g. a cloned repository's ``.quicksand/images/``)
-    must be a standalone disk. Allowing arbitrary ``backing_file`` or external
-    ``data_file`` headers would let QEMU read arbitrary host files as guest disk
-    blocks.
-    """
-    with qcow2.open("rb") as fh:
-        header = fh.read(80)
+def _validate_standalone_qcow2_header(header: bytes, qcow2: Path) -> None:
+    """Validate an already-read qcow2 header has no external backing/data file."""
     if len(header) < 72 or header[:4] != _QCOW2_MAGIC:
         return
     version = struct.unpack(">I", header[4:8])[0]
@@ -216,6 +561,19 @@ def _validate_standalone_qcow2(qcow2: Path) -> None:
                 f"Local image disk {qcow2} uses an external qcow2 data_file, "
                 "which is not permitted in local images."
             )
+
+
+def _validate_standalone_qcow2(qcow2: Path) -> None:
+    """Reject qcow2 images that reference an external backing file or data file.
+
+    A local image in a workspace (e.g. a cloned repository's ``.quicksand/images/``)
+    must be a standalone disk. Allowing arbitrary ``backing_file`` or external
+    ``data_file`` headers would let QEMU read arbitrary host files as guest disk
+    blocks.
+    """
+    with qcow2.open("rb") as fh:
+        header = fh.read(80)
+    _validate_standalone_qcow2_header(header, qcow2)
 
 
 def _sorted_save_overlays(overlays_dir: Path) -> list[Path]:
@@ -356,8 +714,10 @@ class ImageResolver:
                 try:
                     cwd_root = local_images_root(Path.cwd()).resolve()
                     if image_dir.parent.resolve() == cwd_root:
-                        pkg_shadowed = self._resolve_package_by_name(image, arch=arch)
-                        if pkg_shadowed is not None:
+                        ep_names = {ep.name for ep in entry_points(group="quicksand.images")}
+                        if image in ep_names or (
+                            not image.startswith("quicksand-") and f"quicksand-{image}" in ep_names
+                        ):
                             logger.warning(
                                 "Workspace local image %s shadows installed package image %r.",
                                 image_dir,
@@ -471,15 +831,33 @@ class ImageResolver:
 
         if parent_resolved is None:
             arch_msg = f" for {image_arch}" if image_arch else ""
+            install_hint = (
+                f"Install the {image_arch} wheel for '{parent_name}' "
+                f"(or run on a {image_arch} host)"
+                if image_arch
+                else f"Install it with: quicksand install {parent_name}"
+            )
             raise RuntimeError(
                 f"Base image '{parent_name}'{arch_msg} not installed.\n"
-                f"Install it with: quicksand install {parent_name}"
-                + (f" --arch {image_arch}" if image_arch else "")
-                + f"\nOr rebuild it with: quicksand dev build-image <source> --name {parent_name}"
+                f"{install_hint}\n"
+                f"Or rebuild it with: quicksand dev build-image <source> --name {parent_name}"
             )
 
         if mismatch is not None:
             raise RuntimeError(mismatch)
+
+        if (
+            manifest.base_sha256 is None
+            and not manifest.base_layer_sha256s
+            and manifest.base_source != "local"
+            and parent_resolved.pristine
+        ):
+            raise RuntimeError(
+                f"Save was created with an older pre-digest '{parent_name}' image package "
+                f"and cannot be safely attached to the new pristine '{parent_name}' disk "
+                f"({parent_resolved.chain[0]}).\n"
+                "Restore this save using the original package versions that created it."
+            )
 
         # Merge: parent's full chain + this save's overlays
         full_chain = list(parent_resolved.chain) + overlays
@@ -528,7 +906,11 @@ class ImageResolver:
         if manifest.base_source == "package" or (
             manifest.base_source is None and manifest.base_sha256 is None
         ):
-            cand = self._resolve_package_by_name(parent_name, arch=arch)
+            try:
+                cand = self._resolve_package_by_name(parent_name, arch=arch)
+            except FileNotFoundError as exc:
+                logger.warning("Failed to resolve package parent %r: %s", parent_name, exc)
+                return None, {}, [], None
             if cand is None:
                 return None, {}, [], None
             err, stats, digests = _verify_manifest_digests_with_stats(cand, manifest)
@@ -722,6 +1104,7 @@ class ImageResolver:
         cls, name: str, *, arch: str | None = None
     ) -> ResolvedImage | None:
         """Look up a packaged base image by entry-point name."""
+        last_error: RuntimeError | FileNotFoundError | ValueError | None = None
         for ep in entry_points(group="quicksand.images"):
             if ep.name != name:
                 continue
@@ -732,9 +1115,18 @@ class ImageResolver:
                     result = dataclasses.replace(result, name=name, source="package")
                 logger.info("Resolved base image via entry point: %s", name)
                 return result
+            except (RuntimeError, FileNotFoundError, ValueError) as exc:
+                # Preserve actionable resolution errors (e.g. missing quicksand-kernel,
+                # cross-arch wheel mismatch, or ambiguous packaged disks) rather than
+                # hiding them behind a generic "Image not found" error.
+                last_error = exc
+                logger.debug("Entry point %s raised %s: %s", ep.name, type(exc).__name__, exc)
+                continue
             except Exception:
                 logger.debug("Failed to load entry point %s", ep.name, exc_info=True)
                 continue
+        if last_error is not None:
+            raise last_error
         return None
 
     @classmethod

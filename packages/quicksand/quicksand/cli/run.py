@@ -29,7 +29,7 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "image",
         metavar="IMAGE",
-        help="Image to boot: base name (ubuntu, alpine), overlay package, save name, or path",
+        help="Image to boot: base name (ubuntu, alpine), packaged image, save name, or path",
     )
     parser.add_argument(
         "--arch",
@@ -273,7 +273,7 @@ async def _cmd_async(args: argparse.Namespace) -> int:
     if args.arch is not None:
         config_kwargs["arch"] = args.arch
 
-    # Unified image resolution: base name, save name, overlay package, or path
+    # Unified image resolution: base name, save name, packaged image, or path
     image = args.image
     sb = Sandbox(image=image, **config_kwargs)
 

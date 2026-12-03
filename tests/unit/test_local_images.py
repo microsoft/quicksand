@@ -60,6 +60,7 @@ def _write_save(
     parent: str,
     base_source: Literal["local", "package"] | None = "local",
     base_sha256: str | None = None,
+    base_layer_sha256s: list[str] | None = None,
     base_path: str | None = None,
 ) -> Path:
     save_dir = root / ".quicksand" / FilePatterns.SAVES_DIR / name
@@ -72,6 +73,7 @@ def _write_save(
         arch=str(_detect_architecture()),
         base_source=base_source,
         base_sha256=base_sha256,
+        base_layer_sha256s=base_layer_sha256s,
         base_path=base_path,
     )
     (save_dir / FilePatterns.MANIFEST).write_text(manifest.model_dump_json())
@@ -279,6 +281,52 @@ class TestPristineLocalImages:
         _write_save(workspace, "foreign-save", parent="foreign")
         resolved = ImageResolver().resolve("foreign-save")
         assert resolved.guest_arch == OTHER_ARCH
+
+    def test_legacy_pre_digest_packaged_save_rejected_for_pristine_package(
+        self, home, workspace, monkeypatch
+    ):
+        from quicksand_core._types import ResolvedImage
+
+        fake_disk = workspace / "ubuntu-24.04.qcow2"
+        fake_disk.write_bytes(b"pristine")
+        fake_kernel = workspace / "vmlinuz"
+        fake_kernel.write_bytes(b"kernel")
+        fake_parent = ResolvedImage(
+            name="ubuntu",
+            chain=[fake_disk],
+            kernel=fake_kernel,
+            initrd=None,
+            pristine=True,
+            source="package",
+        )
+        _write_save(
+            workspace,
+            "legacy-ubuntu-save",
+            parent="ubuntu",
+            base_source=None,
+            base_sha256=None,
+        )
+        resolver = ImageResolver()
+        monkeypatch.setattr(
+            resolver, "_resolve_package_by_name", lambda name, arch=None: fake_parent
+        )
+
+        with pytest.raises(RuntimeError, match="older pre-digest 'ubuntu' image package"):
+            resolver.resolve("legacy-ubuntu-save")
+
+        # A save with matching base_layer_sha256s (and no base_sha256) is valid and must load
+        from quicksand_core.qemu.image_resolver import _sha256_disk
+
+        _write_save(
+            workspace,
+            "layer-digest-ubuntu-save",
+            parent="ubuntu",
+            base_source="package",
+            base_sha256=None,
+            base_layer_sha256s=[_sha256_disk(fake_disk)],
+        )
+        restored = resolver.resolve("layer-digest-ubuntu-save")
+        assert restored.chain[0] == fake_disk
 
 
 class TestCleanNamedSecurity:

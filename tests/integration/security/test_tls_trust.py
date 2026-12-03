@@ -33,36 +33,62 @@ _COMPROMISED_URLS = (
 def _local_image_files() -> Iterator[None]:
     """Treat staged artifacts as named providers without replacing installed images."""
     resolve_base = ImageResolver._resolve_base_by_name
+    resolve_pkg = ImageResolver._resolve_package_by_name
     original_resolve = ImageResolver.resolve
 
-    def resolve(name: str, *, arch: str | None = None) -> ResolvedImage | None:
+    def _resolve_qcow2_file(path: Path, name: str, *, arch: str | None = None) -> ResolvedImage:
+        from quicksand_core.host.arch import Architecture, _detect_architecture
+        from quicksand_core.qemu.image_resolver import _load_packaged_image_config
+        from quicksand_kernel import get_kernel
+
+        resolved_arch = (
+            Architecture.from_str(arch).image_arch if arch else _detect_architecture().image_arch
+        )
+        k = get_kernel(resolved_arch)
+        return ResolvedImage(
+            name=name,
+            chain=[path],
+            kernel=k.kernel,
+            initrd=k.initrd,
+            pristine=True,
+            config=_load_packaged_image_config(path.parent, arch=resolved_arch),
+        )
+
+    def _resolve_staged(name: str, *, arch: str | None = None) -> ResolvedImage | None:
         path = Path(name)
         if path.is_file() and path.suffix == ".qcow2":
-            kernel = path.with_suffix(".kernel")
-            if not kernel.is_file():
-                raise FileNotFoundError(kernel)
-            initrd = path.with_suffix(".initrd")
-            return ResolvedImage(
-                name=name,
-                chain=[path],
-                kernel=kernel,
-                initrd=initrd if initrd.is_file() else None,
-            )
+            return _resolve_qcow2_file(path, name, arch=arch)
         if path.is_dir() and (path / "manifest.json").is_file():
             return ImageResolver()._resolve_save(path)
+        return None
+
+    def resolve(name: str, *, arch: str | None = None) -> ResolvedImage | None:
+        staged = _resolve_staged(name, arch=arch)
+        if staged is not None:
+            return staged
         return resolve_base(name, arch=arch)
+
+    def resolve_package(name: str, *, arch: str | None = None) -> ResolvedImage | None:
+        staged = _resolve_staged(name, arch=arch)
+        if staged is not None:
+            return staged
+        return resolve_pkg(name, arch=arch)
 
     def resolve_image(
         resolver: ImageResolver, image: str, *, arch: str | None = None
     ) -> ResolvedImage:
+        path = Path(image)
+        if path.is_file() and path.suffix == ".qcow2":
+            return _resolve_qcow2_file(path, image, arch=arch)
         result = original_resolve(resolver, image, arch=arch)
-        if (Path(image) / "manifest.json").is_file():
+        if (path / "manifest.json").is_file():
             # A saved child must reference the whole staged parent, not just its base.
             return replace(result, name=image)
         return result
 
     with (
         patch.object(ImageResolver, "_resolve_base_by_name", staticmethod(resolve)),
+        patch.object(ImageResolver, "_resolve_package_by_name", staticmethod(resolve_package)),
         patch.object(ImageResolver, "resolve", resolve_image),
     ):
         yield

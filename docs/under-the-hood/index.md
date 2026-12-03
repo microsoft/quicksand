@@ -19,7 +19,7 @@ graph LR
                 subgraph VM["Linux VM (bundled)"]
                     Agent["quicksand-guest-agent"]
                     Mount["/mnt/data"]
-                    Desktop["Xfce4 + LightDM (desktop)"]
+                    Desktop["Xfce4 + Xorg (desktop)"]
                 end
             end
             VNC["VNC Server (desktop)"]
@@ -93,9 +93,7 @@ packages/
 │   └── quicksand-cua/              # Agent Sandbox + Playwright, Chromium
 └── dev/                            # Dev/build/release packages
     ├── quicksand-build-tools/      # Shared build utilities for binary bundling
-    ├── quicksand-image-tools/      # Build tools for custom images
-    ├── quicksand-base-scaffold/    # Scaffolding for new base image packages
-    ├── quicksand-overlay-scaffold/ # Scaffolding for new overlay image packages
+    ├── quicksand-image-tools/      # Build & scaffold pristine VM images from Dockerfiles
     └── quicksand-gh-runners/       # GitHub Actions self-hosted runner config
 ```
 
@@ -111,9 +109,9 @@ packages/
 
 **quicksand-ubuntu / quicksand-alpine** — optional packages bundling pre-built headless VM images. Each provides `<Distro>Sandbox` (a `Sandbox` subclass that accepts `**kwargs`).
 
-**quicksand-kernel** — Alpine's `linux-virt` kernel plus an initramfs holding `quicksand-init`, the guest agent, and the virtio, ext4, 9p, and cifs modules (with on-demand `modprobe`). Default boot path for pristine local images built with `quicksand dev build-image`, so any container image can run without an embedded kernel, init system, or agent.
+**quicksand-kernel** — Alpine's `linux-virt` kernel plus an initramfs holding `quicksand-init`, the guest agent, and the virtio (including GPU/input for desktops), ext4, 9p, and cifs modules (with on-demand `modprobe`). Shared boot path for all shipped pristine images and local images built with `quicksand dev build-image`, so any container image can run without an embedded kernel, init system, or agent.
 
-**quicksand-ubuntu-desktop / quicksand-alpine-desktop** — optional packages bundling desktop VM images with Xfce4 + LightDM auto-login. Extend the headless images with a full graphical desktop, enabling GUI input (keyboard, mouse) and screenshot capture. Ubuntu Desktop uses systemd. Alpine Desktop uses OpenRC.
+**quicksand-ubuntu-desktop / quicksand-alpine-desktop** — optional packages bundling pristine desktop VM images with Xorg + Xfce4 started via `/etc/quicksand/boot` (booted with `quicksand-kernel`), enabling GUI input (keyboard, mouse) and screenshot capture.
 
 **quicksand-image-tools** — build tools: the `quicksand-image-tools` CLI and the quicksand guest agent Rust source.
 
@@ -433,7 +431,7 @@ A directory at `.quicksand/sandboxes/<name>/` containing:
 - `overlays/0.qcow2` — bottom overlay (backed by the base image)
 - `overlays/1.qcow2`, `overlays/2.qcow2`, ... — subsequent overlays in the chain (each backed by the previous)
 
-The overlay chain is stored bottom-to-top. `overlays/0.qcow2` is backed by the base image, and each subsequent overlay is backed by the previous one. Only session-local overlays are stored. Overlays from installed packages are resolved by name at load time. On restore, backing file paths are fixed via `qemu-img rebase -u`.
+The overlay chain is stored bottom-to-top. `overlays/0.qcow2` is backed by the base image, and each subsequent overlay is backed by the previous one. Only session-local overlays are stored. On restore, backing file paths are fixed via `qemu-img rebase -u`.
 
 `save()` returns a `SaveManifest` with fields: `version`, `config` (`SandboxConfig`), `arch`.
 
@@ -445,7 +443,7 @@ Desktop sandboxes extend headless sandboxes with a full graphical environment. W
 
 ### Display Stack
 
-**Guest side:** Xfce4 desktop environment + LightDM display manager with auto-login. The modesetting Xorg driver renders to the virtio-gpu framebuffer. `SWcursor=true` in xorg.conf ensures the cursor is rendered into the framebuffer (visible in screenshots).
+**Guest side:** Xorg + Xfce4 desktop environment launched by `/etc/quicksand/boot` (spawned by `quicksand-init`; Xorg/Xfce restarted by the hook's keep-alive loops). The modesetting Xorg driver renders to the virtio-gpu framebuffer. `SWcursor=true` in xorg.conf ensures the cursor is rendered into the framebuffer (visible in screenshots).
 
 **Host side:** QEMU VNC server on a local port. The `vnc_port` property exposes the port for debugging with a VNC viewer.
 
@@ -482,12 +480,12 @@ Desktop mode (`enable_display=True`):
 
 ### Desktop Image Variants
 
-| Image | Init System | Desktop | Browser | Size |
-|-------|-------------|---------|---------|------|
-| Alpine Desktop | OpenRC | Xfce4 + LightDM | Chromium | ~300MB |
-| Ubuntu Desktop | systemd | Xfce4 + LightDM | Firefox ESR | ~600MB |
+| Image | Boot | Desktop | Browser |
+|-------|------|---------|---------|
+| Alpine Desktop | `quicksand-init` + `/etc/quicksand/boot` | Xorg + Xfce4 | Chromium |
+| Ubuntu Desktop | `quicksand-init` + `/etc/quicksand/boot` | Xorg + Xfce4 | Firefox ESR |
 
-Both use auto-login (no password prompt), Mesa software rendering (`LIBGL_ALWAYS_SOFTWARE=1`), and the quicksand guest agent for command execution.
+Both start Xfce4 directly as the `quicksand` user (no display manager), use Mesa software rendering (`LIBGL_ALWAYS_SOFTWARE=1`), and run the quicksand guest agent for command execution.
 
 ---
 
@@ -642,23 +640,20 @@ Starts the QMP server on a random free port alongside QEMU. TCP transport is use
 
 ### Headless
 
-1. QEMU loads kernel and initrd directly (no bootloader) — either from the image package/provisioned image or from `quicksand-kernel` for pristine container images
-2. For packaged/provisioned images, the distro initrd mounts the qcow2 overlay as root and systemd/OpenRC starts the guest agent. For pristine images, `quicksand-init` in the initramfs loads boot-critical modules, brings up `lo`/`eth0`, mounts `/dev/vda`, stages the guest agent and on-demand `modprobe` into `/run/quicksand`, switches root, and supervises the agent directly as PID 1
+1. QEMU loads the shared kernel and initrd directly (no bootloader) from `quicksand-kernel`
+2. `quicksand-init` in the initramfs loads boot-critical modules, brings up `lo`/`eth0`, mounts `/dev/vda`, stages the guest agent and on-demand `modprobe` into `/run/quicksand`, switches root, spawns `/etc/quicksand/boot` in the background if present, and supervises the agent directly as PID 1
 3. Agent reads `quicksand_token` (and `quicksand_port` for HTTP fallback) from `/proc/cmdline` and listens on virtio-serial (or HTTP)
 4. QMP server starts alongside QEMU
 5. Host connects and authenticates with the guest agent and QMPClient
-6. Host starts SMB server and mounts configured shares via native agent `mount` RPCs (falling back to shell `mount` for older agents)
+6. Host starts SMB server and mounts configured shares via native agent `mount` RPCs
 7. Sandbox ready
 
 ### Desktop
 
 1-6. Same as headless
-7. Host connects and authenticates with the guest agent
-8. Host connects QMPClient to the QMP port
-9. Host starts SMB server, mounts CIFS shares in guest (if mounts configured)
-10. VNC port is recorded from QEMU launch args
-11. LightDM starts Xfce4 session (auto-login, no password)
-12. Sandbox ready. `screenshot()`, `type_text()`, and `mouse_*()` are now available
+7. VNC port is recorded from QEMU launch args
+8. `/etc/quicksand/boot` loads GPU/input modules via `/run/quicksand/modprobe`, starts udev, dbus, Xorg (with per-boot MIT-MAGIC-COOKIE), and Xfce4
+9. Sandbox ready. `screenshot()`, `type_text()`, and `mouse_*()` are now available
 
 ---
 

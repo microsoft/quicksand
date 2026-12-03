@@ -40,8 +40,6 @@ ALIASES: dict[str, list[str]] = {
     "kernel": ["quicksand-kernel"],
     "dev": [
         "quicksand-image-tools",
-        "quicksand-overlay-scaffold",
-        "quicksand-base-scaffold",
         "quicksand-kernel",
     ],
 }
@@ -54,7 +52,7 @@ def _expand_requirement(raw: str) -> list[Requirement]:
     """Parse *raw* as a PEP 508 requirement, expanding aliases on the name.
 
     ``qemu==0.5.9`` → ``[Requirement("quicksand-qemu==0.5.9")]``.
-    ``dev`` → four Requirements (one per package in the alias).
+    ``dev`` → two Requirements (one per package in the alias).
     """
     req = Requirement(raw)
     mapped = ALIASES.get(req.name, [req.name])

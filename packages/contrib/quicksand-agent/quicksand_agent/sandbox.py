@@ -1,4 +1,4 @@
-"""Pre-configured Sandbox using the bundled agent sandbox overlay."""
+"""Pre-configured Sandbox using the bundled quicksand-agent image."""
 
 from __future__ import annotations
 
@@ -11,9 +11,7 @@ from quicksand_core._types import SandboxConfigParams
 
 
 class AgentSandbox(Sandbox):
-    """Pre-configured Sandbox that boots from the bundled agent sandbox overlay.
-
-    Requires quicksand-ubuntu to be installed (the overlay is built on top of it).
+    """Pre-configured Sandbox with Python 3.12, uv, build-essential, and common agent libraries.
 
     Usage::
 

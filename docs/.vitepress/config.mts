@@ -63,8 +63,6 @@ export default withMermaid(
             { text: 'quicksand-agent', link: '/packages/quicksand-agent' },
             { text: 'quicksand-cua', link: '/packages/quicksand-cua' },
             { text: 'quicksand-image-tools', link: '/packages/quicksand-image-tools' },
-            { text: 'quicksand-base-scaffold', link: '/packages/quicksand-base-scaffold' },
-            { text: 'quicksand-overlay-scaffold', link: '/packages/quicksand-overlay-scaffold' },
             { text: 'quicksand-build-tools', link: '/packages/quicksand-build-tools' },
             { text: 'quicksand-gh-runners', link: '/packages/quicksand-gh-runners' },
           ],
@@ -143,8 +141,6 @@ export default withMermaid(
             text: 'Dev Tools',
             items: [
               { text: 'quicksand-image-tools', link: '/packages/quicksand-image-tools' },
-              { text: 'quicksand-base-scaffold', link: '/packages/quicksand-base-scaffold' },
-              { text: 'quicksand-overlay-scaffold', link: '/packages/quicksand-overlay-scaffold' },
               { text: 'quicksand-build-tools', link: '/packages/quicksand-build-tools' },
               { text: 'quicksand-gh-runners', link: '/packages/quicksand-gh-runners' },
             ],

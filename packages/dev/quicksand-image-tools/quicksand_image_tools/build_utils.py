@@ -6,51 +6,13 @@ previously duplicated across every ``hatch_build.py`` in the monorepo.
 
 from __future__ import annotations
 
-import json
+import logging
 import os
-import shlex
 import sysconfig
-from collections.abc import Awaitable, Callable
+from pathlib import Path
 
 _X86_NAMES = {"x86_64", "amd64", "x64"}
 _ARM_NAMES = {"arm64", "aarch64"}
-
-_PYTHON_INDEX_VARIABLES = (
-    "PIP_INDEX_URL",
-    "PIP_EXTRA_INDEX_URL",
-    "UV_DEFAULT_INDEX",
-    "UV_INDEX_URL",
-    "UV_EXTRA_INDEX_URL",
-)
-
-
-async def run_python_install(
-    shell: Callable[..., Awaitable[None]],
-    command: str,
-    *,
-    timeout: float = 300,
-) -> None:
-    """Run a Python installer in a Unix guest using the host's package indexes.
-
-    The guest needs Python 3 and a stdin-capable agent. Index settings apply only
-    to this command and travel over stdin, not command arguments or guest config.
-    """
-    index_env = {name: os.environ[name] for name in _PYTHON_INDEX_VARIABLES if name in os.environ}
-    if not index_env:
-        await shell(command, timeout=timeout)
-        return
-
-    # URLs can contain credentials: pass them through stdin, not command arguments.
-    launcher = (
-        "import json,os,sys;"
-        "os.environ.update(json.load(sys.stdin));"
-        "os.execl('/bin/sh','sh','-c',sys.argv[1])"
-    )
-    await shell(
-        f"python3 -c {shlex.quote(launcher)} {shlex.quote(command)}",
-        stdin=json.dumps(index_env).encode(),
-        timeout=timeout,
-    )
 
 
 def get_image_arch() -> str:
@@ -101,3 +63,67 @@ def set_platform_wheel_tag(
 
     build_data["tag"] = f"py3-none-{platform_tag}"
     return True
+
+
+def stage_wheel_image(
+    build_data: dict,
+    *,
+    pkg_under: str,
+    dockerfile: Path,
+    image_path: Path,
+    manifest_path: Path,
+    platform: str,
+    log: logging.Logger,
+    extra_context_files: dict[str, bytes] | None = None,
+    forward_python_indexes: bool = False,
+    min_fs_size_mb: int | None = None,
+) -> Path:
+    """Build *image_path* + *manifest_path* and capture an isolated snapshot for Hatch.
+
+    Captures the disk/manifest pair into a per-invocation snapshot directory
+    while ``build_image()`` still holds its output lock, so overlapping wheel
+    builds for the same architecture cannot archive a disk from one build with
+    a manifest from another. Returns the snapshot directory so the caller's
+    ``finalize()`` hook can remove it (an ``atexit`` handler also cleans it up).
+    """
+    import atexit
+    import shutil
+    import uuid
+
+    from quicksand_image_tools.build import DEFAULT_CACHE_DIR, build_image
+
+    image_path.parent.mkdir(parents=True, exist_ok=True)
+    snap_root = DEFAULT_CACHE_DIR.parent / "wheel-snapshots"
+    snap_root.mkdir(parents=True, exist_ok=True)
+    try:
+        if snap_root.stat().st_dev != image_path.parent.stat().st_dev:
+            # Prefer a same-filesystem root outside the package directory so os.link stays O(1).
+            snap_root = image_path.parent.parent.parent / ".quicksand-wheel-snapshots"
+            snap_root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        log.debug("Could not inspect snapshot filesystem; using default snapshot dir", exc_info=exc)
+    snap_dir = snap_root / f"{pkg_under}-{uuid.uuid4().hex[:8]}"
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    atexit.register(shutil.rmtree, snap_dir, ignore_errors=True)
+    try:
+        build_image(
+            dockerfile,
+            output_path=image_path,
+            manifest_path=manifest_path,
+            platform=platform,
+            extra_context_files=extra_context_files,
+            forward_python_indexes=forward_python_indexes,
+            min_fs_size_mb=min_fs_size_mb,
+            snapshot_dir=snap_dir,
+            log=log,
+        )
+    except BaseException:
+        shutil.rmtree(snap_dir, ignore_errors=True)
+        raise
+
+    snap_image = snap_dir / image_path.name
+    snap_manifest = snap_dir / manifest_path.name
+    force_include = build_data.setdefault("force_include", {})
+    force_include[str(snap_image)] = f"{pkg_under}/images/{image_path.name}"
+    force_include[str(snap_manifest)] = f"{pkg_under}/images/manifest.json"
+    return snap_dir

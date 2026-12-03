@@ -25,6 +25,38 @@
 
 const GUEST_DNS: &str = "10.0.2.3";
 const DEFAULT_HOSTNAME: &str = "quicksand";
+const BOOT_HOOK: &str = "/etc/quicksand/boot";
+
+/// Open `path` for writing without blocking on non-regular files (such as FIFOs),
+/// and truncate it on each boot so crash loops cannot grow the log across reboots.
+#[cfg(unix)]
+fn open_boot_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "boot log path is not a regular file",
+        ));
+    }
+    file.set_len(0)?;
+    Ok(file)
+}
+
+/// True if `path` exists, is a regular file, and has any execute bit set.
+#[cfg(unix)]
+fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.is_file() && (meta.permissions().mode() & 0o111 != 0),
+        Err(_) => false,
+    }
+}
 
 /// Create standard Linux procfs stdio symlinks inside a freshly mounted `/dev`.
 ///
@@ -226,8 +258,9 @@ fn resolve_module_targets(
 #[cfg(target_os = "linux")]
 mod imp {
     use super::{
-        DEFAULT_HOSTNAME, cmdline_has_token, create_dev_stdio_symlinks, normalize_mod_name,
-        parse_modprobe_args, resolve_in_root, resolve_module_targets, write_etc_defaults,
+        BOOT_HOOK, DEFAULT_HOSTNAME, cmdline_has_token, create_dev_stdio_symlinks,
+        is_executable_file, normalize_mod_name, open_boot_log, parse_modprobe_args,
+        resolve_in_root, resolve_module_targets, write_etc_defaults,
     };
     use std::collections::{HashMap, HashSet};
     use std::ffi::CString;
@@ -774,6 +807,42 @@ mod imp {
         }
     }
 
+    /// Spawn an optional image-provided boot hook (`/etc/quicksand/boot`) in
+    /// the background so desktop/service images can start daemons without
+    /// blocking guest-agent startup. PID 1 reaps any exited children.
+    fn spawn_boot_hook() {
+        let hook = Path::new(BOOT_HOOK);
+        if !is_executable_file(hook) {
+            return;
+        }
+        let mut cmd = Command::new(hook);
+        cmd.stdin(std::process::Stdio::null())
+            .env(
+                "PATH",
+                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            )
+            .env("HOME", root_home());
+        let _ = fs::create_dir_all("/var/log");
+        match open_boot_log(Path::new("/var/log/quicksand-boot.log"))
+            .and_then(|log_file| Ok((log_file.try_clone()?, log_file)))
+        {
+            Ok((stderr_file, log_file)) => {
+                cmd.stdout(std::process::Stdio::from(log_file))
+                    .stderr(std::process::Stdio::from(stderr_file));
+            }
+            Err(e) => {
+                log(&format!(
+                    "warning: open /var/log/quicksand-boot.log: {} (logging boot hook to console)",
+                    e
+                ));
+            }
+        }
+        match cmd.spawn() {
+            Ok(child) => log(&format!("spawned {} (pid {})", BOOT_HOOK, child.id())),
+            Err(e) => log(&format!("warning: spawn {}: {}", BOOT_HOOK, e)),
+        }
+    }
+
     fn install_signal_handlers() {
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
@@ -822,9 +891,48 @@ mod imp {
     // Step 9: supervise the agent
     // -----------------------------------------------------------------------
 
+    fn root_home() -> String {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        const MAX_PASSWD_BYTES: u64 = 64 * 1024;
+        if let Ok(file) = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/etc/passwd")
+        {
+            if file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                let mut buf = Vec::new();
+                if file.take(MAX_PASSWD_BYTES).read_to_end(&mut buf).is_ok() {
+                    let passwd = String::from_utf8_lossy(&buf);
+                    for line in passwd.lines() {
+                        let mut fields = line.split(':');
+                        let _name = fields.next();
+                        let _pw = fields.next();
+                        let uid = fields.next();
+                        let _gid = fields.next();
+                        let _gecos = fields.next();
+                        let home = fields.next();
+                        if uid == Some("0") {
+                            if let Some(h) = home.filter(|s| !s.is_empty()) {
+                                return h.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if Path::new("/root").is_dir() {
+            "/root".to_string()
+        } else {
+            "/".to_string()
+        }
+    }
+
     fn run_agent_forever() -> ! {
         install_signal_handlers();
         let agent = format!("{}/quicksand-guest-agent", AGENT_RUN_DIR);
+        let default_home = root_home();
         loop {
             if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
                 power_off(None);
@@ -837,6 +945,7 @@ mod imp {
                     "PATH",
                     "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                 )
+                .env("HOME", &default_home)
                 .spawn()
             {
                 Ok(c) => c,
@@ -944,6 +1053,11 @@ mod imp {
             }
         }
         setup_post_switch_root();
+        // Install before spawn_boot_hook() so SIGTERM/SIGINT arriving during hook
+        // startup is captured immediately (children are reaped in run_agent_forever()).
+        // run_agent_forever() also calls install_signal_handlers() (idempotent).
+        install_signal_handlers();
+        spawn_boot_hook();
         log(&format!("switched root in {:?}", t0.elapsed()));
         run_agent_forever();
     }
@@ -957,8 +1071,9 @@ fn main() {
 #[cfg(not(target_os = "linux"))]
 fn main() {
     #[cfg(unix)]
-    let _ = create_dev_stdio_symlinks;
+    let _ = (create_dev_stdio_symlinks, is_executable_file, open_boot_log);
     let _ = (
+        BOOT_HOOK,
         write_etc_defaults,
         normalize_mod_name,
         glob_match,
@@ -1078,6 +1193,55 @@ mod tests {
             std::fs::read_to_string(dir.join("hosts")).unwrap(),
             "127.0.0.1\tlocalhost my-custom-box\n"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_executable_file_checks_mode_and_file_type() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "quicksand-init-boot-hook-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let hook = dir.join("boot");
+        assert!(!is_executable_file(&hook));
+        assert!(!is_executable_file(&dir));
+
+        std::fs::write(&hook, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable_file(&hook));
+
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable_file(&hook));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_boot_log_rejects_fifo_without_blocking() {
+        let dir = std::env::temp_dir().join(format!(
+            "quicksand-init-boot-log-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fifo = dir.join("quicksand-boot.log");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
+        assert!(open_boot_log(&fifo).is_err());
+
+        let regular = dir.join("regular.log");
+        std::fs::write(&regular, "stale boot output\n").unwrap();
+        assert!(open_boot_log(&regular).is_ok());
+        assert_eq!(std::fs::read_to_string(&regular).unwrap(), "");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

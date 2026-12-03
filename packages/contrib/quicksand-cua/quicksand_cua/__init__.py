@@ -1,8 +1,10 @@
-"""quicksand-cua: overlay image package for quicksand."""
+"""quicksand-cua: pre-built browser automation (CUA) VM image for quicksand."""
 
 from __future__ import annotations
 
 from pathlib import Path
+
+from quicksand_core import ResolvedImage, resolve_packaged_image
 
 from .sandbox import CuaSandbox
 
@@ -18,24 +20,16 @@ IMAGES_DIR = PACKAGE_DIR / "images"
 
 
 class _CuaSandboxImageProvider:
-    """ImageProvider for the bundled quicksand-cua overlay."""
+    """ImageProvider for the bundled quicksand-cua pristine image."""
 
     name = "quicksand-cua"
-    type = "overlay"
+    type = "pristine"
     images_dir = IMAGES_DIR
 
-    def resolve(self, arch: str | None = None):
-        from quicksand_core.qemu.image_resolver import ImageResolver
-
-        if not (IMAGES_DIR / "manifest.json").exists():
-            from quicksand_core._auto_install import auto_install_images
-
-            if not auto_install_images("quicksand-cua", IMAGES_DIR):
-                raise FileNotFoundError(
-                    "No bundled save found. If you installed from PyPI, download images with:\n"
-                    "  quicksand install quicksand-cua"
-                )
-        return ImageResolver()._resolve_save(IMAGES_DIR)
+    def resolve(self, arch: str | None = None) -> ResolvedImage:
+        return resolve_packaged_image(
+            self.name, "quicksand-cua", IMAGES_DIR, arch=arch, require_manifest=True
+        )
 
 
 # Module-level instance — registered as quicksand.images entry point

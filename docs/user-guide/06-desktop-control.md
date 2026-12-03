@@ -86,10 +86,10 @@ print(f"VNC port: {sb.vnc_port}")
 
 ## Desktop images
 
-| Image | Desktop | Browser | Init | Size |
-|-------|---------|---------|------|------|
-| `alpine-desktop` | Xfce4 + LightDM | Chromium | OpenRC | 287 MB (ARM64) / 310 MB (x86_64) |
-| `ubuntu-desktop` | Xfce4 + LightDM | Firefox ESR | systemd | 252 MB (ARM64) / 263 MB (x86_64) |
+| Image | Desktop | Browser | Boot |
+|-------|---------|---------|------|
+| `alpine-desktop` | Xorg + Xfce4 | Chromium | `quicksand-init` |
+| `ubuntu-desktop` | Xorg + Xfce4 | Firefox ESR | `quicksand-init` |
 
 Both auto-login (no password prompt) and use software rendering.
 
@@ -112,18 +112,19 @@ while not done:
 
 **Open a URL in the browser:**
 ```python
-# Ubuntu desktop
-await sb.execute("firefox 'https://example.com' &")
+# Ubuntu desktop (run as desktop user so Firefox matches XAUTHORITY ownership;
+# detach stdio so execute() returns immediately instead of waiting for EOF)
+await sb.execute("firefox-esr 'https://example.com' </dev/null >/dev/null 2>&1 &", user="quicksand")
 import asyncio; await asyncio.sleep(3)  # Wait for browser to load
 await sb.screenshot("page.png")
 
 # Alpine desktop
-await sb.execute("chromium-browser 'https://example.com' &")
+await sb.execute("chromium-browser 'https://example.com' </dev/null >/dev/null 2>&1 &", user="quicksand")
 ```
 
 **Take a screenshot after a command:**
 ```python
-await sb.execute("xdg-open /mnt/data/document.pdf &")
+await sb.execute("firefox-esr /mnt/data/document.pdf </dev/null >/dev/null 2>&1 &", user="quicksand")
 import asyncio; await asyncio.sleep(2)
 await sb.screenshot("document.png")
 ```

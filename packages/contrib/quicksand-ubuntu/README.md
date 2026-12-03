@@ -57,7 +57,7 @@ The Ubuntu 24.04 image includes:
 - Python 3
 - Bash, curl, ca-certificates
 - Networking tools
-- The quicksand agent (pre-installed and configured)
+- Booted via `quicksand-kernel` (`quicksand-init` + guest agent)
 
 ## Package Size
 

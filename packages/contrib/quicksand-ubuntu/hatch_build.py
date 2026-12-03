@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import shutil
 from pathlib import Path
 
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
@@ -28,7 +29,11 @@ class UbuntuImageBuildHook(BuildHookInterface):
 
     def initialize(self, version: str, build_data: dict) -> None:
         """Verify the image exists (building if needed) and set platform-specific wheel tags."""
-        from quicksand_image_tools.build_utils import get_image_arch, set_platform_wheel_tag
+        from quicksand_image_tools.build_utils import (
+            get_image_arch,
+            set_platform_wheel_tag,
+            stage_wheel_image,
+        )
 
         if not set_platform_wheel_tag(build_data, target_name=self.target_name, version=version):
             return
@@ -40,40 +45,29 @@ class UbuntuImageBuildHook(BuildHookInterface):
         pkg_dir = Path(self.root) / "quicksand_ubuntu"
         images_dir = pkg_dir / "images"
         image_path = images_dir / f"ubuntu-{distro_version}-{arch}.qcow2"
-        dockerfile_path = Path(self.root) / "quicksand_ubuntu" / "docker" / "Dockerfile"
+        manifest_path = images_dir / f"manifest-{arch}.json"
+        dockerfile_path = pkg_dir / "docker" / "Dockerfile"
 
-        # Always delegate to build_image: it reuses the cached qcow2 only when
-        # its sidecar hash matches the current Dockerfile + agent source, and
-        # rebuilds otherwise. Gating on mere existence here would package a
-        # stale image after an agent-only change.
+        logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
         self.app.display_info(f"Ensuring image is up to date: {image_path.name}")
-        self._build_image(dockerfile_path, image_path)
-
-        self.app.display_info(f"Including image: {image_path}")
-
-    def _build_image(self, dockerfile: Path, output: Path) -> None:
-        """Build the VM image using quicksand-image-tools.
-
-        The Dockerfile uses a multi-stage build to compile the Rust agent.
-        The agent source is accessed via symlink at docker/agent/.
-        """
         try:
-            from quicksand_image_tools import build_image
-
-            logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
-            build_log = logging.getLogger("quicksand-ubuntu")
-
-            output.parent.mkdir(parents=True, exist_ok=True)
-            build_image(dockerfile, output_path=output, log=build_log)
-
-        except ImportError as e:
-            raise RuntimeError(
-                f"quicksand-image-tools is required to build images but failed to import: {e}\n\n"
-                f"This should be installed automatically as a build dependency.\n"
-                f"If building manually, install it first:\n"
-                f"  pip install quicksand-image-tools"
-            ) from e
+            self._snapshot_dir = stage_wheel_image(
+                build_data,
+                pkg_under="quicksand_ubuntu",
+                dockerfile=dockerfile_path,
+                image_path=image_path,
+                manifest_path=manifest_path,
+                platform=f"linux/{arch}",
+                log=logging.getLogger("quicksand-ubuntu"),
+            )
         except Exception as e:
             raise RuntimeError(
                 f"Failed to build image: {e}\n\nMake sure Docker is running and accessible."
             ) from e
+        self.app.display_info(f"Including image: {image_path}")
+
+    def finalize(self, version: str, build_data: dict, artifact_path: str) -> None:
+        snap = getattr(self, "_snapshot_dir", None)
+        if snap is not None:
+            shutil.rmtree(snap, ignore_errors=True)
+            self._snapshot_dir = None

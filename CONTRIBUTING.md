@@ -17,7 +17,7 @@ uv run poe ci
 
 | Guide | What it covers |
 |-------|---------------|
-| [Creating Images](docs/contributor-guide/01-creating-images.md) | Build a new base or overlay image package |
+| [Creating Images](docs/contributor-guide/01-creating-images.md) | Build a new image package |
 | [Extending the Sandbox](docs/contributor-guide/02-extending-the-sandbox.md) | Add a method, OS, architecture, or QEMU flag |
 | [Testing](docs/contributor-guide/03-testing.md) | Run or write tests |
 | [Releasing](docs/contributor-guide/04-releasing.md) | Cut a release |

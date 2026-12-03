@@ -1,9 +1,8 @@
 """
 Quicksand Ubuntu Desktop bundles an Ubuntu 24.04 VM with Xfce4 desktop.
 
-Full apt/deb ecosystem with guest agent support — both execute() and
-GUI input (screenshot/type_text/click) work. Built as an overlay on
-quicksand-ubuntu.
+Full apt/deb ecosystem booted as a pristine rootfs with quicksand-kernel —
+both execute() and GUI input (screenshot/type_text/click) work.
 
 Quick start:
     import asyncio
@@ -26,7 +25,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Unpack
 
-from quicksand_core import Sandbox
+from quicksand_core import ResolvedImage, Sandbox, resolve_packaged_image
 from quicksand_core._types import SandboxConfigParams
 
 try:
@@ -36,31 +35,21 @@ try:
 except Exception:
     __version__ = "0.0.0"
 
-DISTRO_VERSION = "24.04"
-
 _PACKAGE_DIR = Path(__file__).parent
 _IMAGES_DIR = _PACKAGE_DIR / "images"
 
 
 class _UbuntuDesktopImageProvider:
-    """ImageProvider for the bundled Ubuntu Desktop overlay."""
+    """ImageProvider for the bundled Ubuntu Desktop pristine image."""
 
     name = "ubuntu-desktop"
-    type = "overlay"
+    type = "pristine"
     images_dir = _IMAGES_DIR
 
-    def resolve(self, arch: str | None = None):
-        from quicksand_core.qemu.image_resolver import ImageResolver
-
-        if not (_IMAGES_DIR / "manifest.json").exists():
-            from quicksand_core._auto_install import auto_install_images
-
-            if not auto_install_images("quicksand-ubuntu-desktop", _IMAGES_DIR):
-                raise FileNotFoundError(
-                    "No bundled save found. If you installed from PyPI, download images with:\n"
-                    "  quicksand install quicksand-ubuntu-desktop"
-                )
-        return ImageResolver()._resolve_save(_IMAGES_DIR)
+    def resolve(self, arch: str | None = None) -> ResolvedImage:
+        return resolve_packaged_image(
+            self.name, "quicksand-ubuntu-desktop", _IMAGES_DIR, arch=arch, require_manifest=True
+        )
 
 
 # Module-level instance — registered as quicksand.images entry point
@@ -99,6 +88,13 @@ class UbuntuDesktopSandbox(Sandbox):
             save=save,
             workspace=workspace,
             **kwargs,
+        )
+
+    async def wait_for_desktop(self, timeout: float | None = None) -> None:
+        """Wait until the guest Xfce desktop session on :0 is ready."""
+        await self._wait_for_shipped_desktop(
+            timeout=timeout,
+            check_boot_hook=self._image is not None and self._image.base_chain_len is not None,
         )
 
 

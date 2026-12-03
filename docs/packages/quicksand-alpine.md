@@ -64,11 +64,9 @@ async with Sandbox(image="alpine", memory="512M", cpus=2) as sb:
 ## What's Included
 
 The Alpine 3.23 image includes:
-- Python 3
-- Bash shell
-- curl, ca-certificates
-- Networking tools (iproute2, iputils-ping)
-- The quicksand agent (pre-installed)
+- BusyBox shell and core utilities
+- `curl`, `ca-certificates`, `sudo`, and `e2fsprogs-extra`
+- Booted via `quicksand-kernel` (`quicksand-init` + guest agent)
 
 ## Installing Additional Packages
 

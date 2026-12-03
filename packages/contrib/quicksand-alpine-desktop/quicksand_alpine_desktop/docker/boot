@@ -1,0 +1,139 @@
+#!/bin/sh
+# Boot hook run by quicksand-init in the background after switch_root.
+# Loads GPU/input kernel modules and starts udev, dbus, Xorg, and Xfce4.
+set -u
+
+export DISPLAY=:0
+export LIBGL_ALWAYS_SOFTWARE=1
+
+mount -o remount,ptmxmode=666 /dev/pts 2>/dev/null || true
+
+if [ -x /run/quicksand/modprobe ]; then
+    /run/quicksand/modprobe virtio_gpu virtio_input evdev uinput ehci_pci usbhid hid_generic || true
+fi
+
+if command -v udevd >/dev/null 2>&1; then
+    udevd --daemon
+    udevadm trigger --subsystem-match=drm --action=add 2>/dev/null || true
+    udevadm trigger --subsystem-match=input --action=add 2>/dev/null || true
+    udevadm settle --timeout=5 2>/dev/null || true
+fi
+
+if [ ! -e /dev/dri/card0 ]; then
+    echo "quicksand-boot: /dev/dri/card0 not present (headless mode); skipping desktop stack"
+    exit 0
+fi
+
+rm -rf /run/dbus
+mkdir -p /run/dbus
+if command -v dbus-uuidgen >/dev/null 2>&1; then
+    mkdir -p /var/lib/dbus
+    if [ ! -s /etc/machine-id ]; then
+        dbus-uuidgen --ensure=/etc/machine-id || echo "quicksand-boot: warning: dbus-uuidgen failed"
+    fi
+    if [ -s /etc/machine-id ] && [ ! -s /var/lib/dbus/machine-id ]; then
+        cp /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true
+    fi
+fi
+dbus-daemon --system --fork || echo "quicksand-boot: warning: dbus-daemon failed"
+
+XAUTH_FILE=/home/quicksand/.Xauthority
+rm -f "$XAUTH_FILE"
+COOKIE=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+if [ "${#COOKIE}" -ne 32 ] \
+    || ! touch "$XAUTH_FILE" \
+    || ! chown quicksand:quicksand "$XAUTH_FILE" \
+    || ! chmod 0600 "$XAUTH_FILE" \
+    || ! printf 'add :0 . %s\n' "$COOKIE" | xauth -f "$XAUTH_FILE" source - \
+    || ! chown quicksand:quicksand "$XAUTH_FILE" \
+    || ! chmod 0600 "$XAUTH_FILE"; then
+    echo "quicksand-boot: failed to initialize $XAUTH_FILE; refusing to start Xorg" >&2
+    exit 1
+fi
+XAUTH_LIST=$(xauth -f "$XAUTH_FILE" list :0 2>/dev/null)
+case "$XAUTH_LIST" in
+    *"$COOKIE"*) ;;
+    *)
+        echo "quicksand-boot: failed to verify $XAUTH_FILE; refusing to start Xorg" >&2
+        exit 1
+        ;;
+esac
+
+exec 3>&1
+
+keep_alive() {
+    name="$1"
+    shift
+    delay=1
+    while true; do
+        start=$(date +%s)
+        "$@" >/dev/null 2>&1
+        rc=$?
+        now=$(date +%s)
+        if [ $((now - start)) -ge 10 ]; then
+            delay=1
+        fi
+        echo "quicksand-boot: $name exited with status $rc; restarting in ${delay}s"
+        sleep "$delay"
+        if [ "$delay" -lt 30 ]; then
+            delay=$((delay * 2))
+            [ "$delay" -gt 30 ] && delay=30
+        fi
+    done
+}
+
+# Clear stale X11 lock/socket left behind by hot disk snapshots (save())
+rm -f /tmp/.X0-lock
+rm -rf /tmp/.X11-unix
+mkdir -p -m 1777 /tmp/.X11-unix
+
+keep_alive Xorg /usr/bin/Xorg :0 vt1 -nolisten tcp -noreset -auth "$XAUTH_FILE" &
+
+probe_desktop() {
+    if command -v xprop >/dev/null 2>&1; then
+        su - quicksand -c "DISPLAY=:0 XAUTHORITY=$XAUTH_FILE xprop -root _NET_SUPPORTING_WM_CHECK" 2>/dev/null | grep -q 'window id'
+        return $?
+    fi
+    if command -v xset >/dev/null 2>&1; then
+        su - quicksand -c "DISPLAY=:0 XAUTHORITY=$XAUTH_FILE xset q" >/dev/null 2>&1 || return 1
+    fi
+    for p in /proc/[0-9]*/comm; do
+        [ -r "$p" ] || continue
+        read -r comm < "$p" 2>/dev/null || continue
+        [ "$comm" = "xfwm4" ] && return 0
+    done
+    return 1
+}
+
+run_xfce() {
+    rm -f /run/quicksand/desktop-ready
+    waited=0
+    while [ ! -S /tmp/.X11-unix/X0 ]; do
+        sleep 0.1
+        waited=$((waited + 1))
+        if [ $((waited % 300)) -eq 0 ]; then
+            echo "quicksand-boot: still waiting for /tmp/.X11-unix/X0 ($((waited / 10))s)" >&3
+        fi
+    done
+    su - quicksand -c "DISPLAY=:0 XAUTHORITY=$XAUTH_FILE LIBGL_ALWAYS_SOFTWARE=1 dbus-run-session startxfce4" &
+    xfce_pid=$!
+    (
+        while kill -0 "$xfce_pid" 2>/dev/null; do
+            if probe_desktop; then
+                mkdir -p /run/quicksand && touch /run/quicksand/desktop-ready
+                break
+            fi
+            sleep 0.2
+        done
+    ) &
+    probe_pid=$!
+    wait "$xfce_pid"
+    rc=$?
+    kill "$probe_pid" 2>/dev/null
+    wait "$probe_pid" 2>/dev/null
+    rm -f /run/quicksand/desktop-ready
+    return "$rc"
+}
+
+keep_alive xfce4 run_xfce &
+wait

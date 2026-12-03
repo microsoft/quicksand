@@ -1,8 +1,8 @@
 # Creating Images
 
-If you just want to run an existing Docker image or Dockerfile locally, use `quicksand dev build-image` (see [quicksand-image-tools](../packages/quicksand-image-tools.md)) — by default it stores the container filesystem unmodified and boots it with `quicksand-kernel`, so no kernel, init system, or guest agent needs to be added.
+If you just want to run an existing Docker image or Dockerfile locally, use `quicksand dev build-image` (see [quicksand-image-tools](../packages/quicksand-image-tools.md)) — it stores the container filesystem unmodified and boots it with `quicksand-kernel`, so no kernel, init system, or guest agent needs to be added.
 
-This guide covers authoring publishable image packages. There are two kinds: **base image packages** built from Dockerfiles (bundling their own distro kernel, init system, and guest agent), and **overlay image packages** built by running setup commands on a running base VM.
+This guide covers authoring publishable image packages. All shipped image packages (`quicksand-ubuntu`, `quicksand-alpine`, `quicksand-agent`, `quicksand-cua`, `quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`) are **pristine rootfs packages**: built from a standard `Dockerfile` via `quicksand-image-tools` and booted with the shared `quicksand-kernel` package.
 
 ## Prerequisites
 
@@ -12,71 +12,45 @@ quicksand install dev
 # or: pip install 'quick-sandbox[dev]'
 ```
 
-This gives you the `quicksand dev` CLI with scaffold and image-building commands.
+This gives you the `quicksand dev` CLI with `scaffold` and `build-image` commands.
 
 ---
 
-## Base images
-
-Base image packages (like `quicksand-ubuntu`) bundle a kernel, initrd, and qcow2 disk built from a Dockerfile.
-
-### Scaffold
+## Scaffold a new image package
 
 ```bash
-quicksand dev scaffold base quicksand-mylinux
+quicksand dev scaffold quicksand-mylinux --from ubuntu:24.04
 ```
 
-This creates `quicksand-mylinux/` with a Dockerfile, build hook, Python API, and pyproject.toml. In Claude Code, `/new-base-image` wraps this interactively.
+This creates `quicksand-mylinux/` with a starter `Dockerfile`, `hatch_build.py`, `__init__.py`, and `pyproject.toml`. Use `--output-dir` to control where the package is created (defaults to `./<name>`).
 
-Use `--output-dir` to control where the package is created (defaults to `./<name>`).
+## Customize the Dockerfile
 
-### Customize the Dockerfile
+Edit `quicksand-mylinux/quicksand_mylinux/docker/Dockerfile`. No kernel, init system, or guest agent is needed — `quicksand-kernel` supplies them at boot:
 
-Edit `quicksand_mylinux/docker/Dockerfile`. Every base image must provide:
-
-**Kernel + initramfs:**
 ```dockerfile
-# Ubuntu
-RUN apt-get install -y linux-image-virtual \
-    && KVER=$(ls /lib/modules/ | head -1) \
-    && update-initramfs -c -k ${KVER}
+FROM ubuntu:24.04
 
-# Alpine
-RUN apk add --no-cache linux-virt
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates sudo \
+    && rm -rf /var/lib/apt/lists/*
 ```
 
-**Init system:**
-```dockerfile
-# Ubuntu (systemd)
-RUN apt-get install -y systemd systemd-sysv
+If your image needs background services started on boot (such as Xorg/Xfce4 or Xvfb/Chromium), install an executable script at `/etc/quicksand/boot`. `quicksand-init` runs it in the background after `switch_root` and logs output to `/var/log/quicksand-boot.log`.
 
-# Alpine (OpenRC)
-RUN apk add --no-cache openrc busybox-openrc
-```
+OCI `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, and `CMD` from the Dockerfile are captured in `manifest.json` during build and exposed on `sb.image_config`. `ENV` and `WORKDIR` are applied automatically to `execute()` calls, while `USER`, `ENTRYPOINT`, and `CMD` are recorded as metadata (pass `user=sb.image_config.user` explicitly if you want to drop privileges).
 
-**9p modules, user, networking, agent:**
-```dockerfile
-RUN echo "9p" >> /etc/modules && echo "9pnet" >> /etc/modules && echo "9pnet_virtio" >> /etc/modules
-RUN useradd -m -s /bin/bash quicksand
-COPY quicksand-sudoers /etc/sudoers.d/quicksand
-
-# Agent via multi-stage build
-FROM rust:bookworm AS agent-builder
-COPY agent/ /build/
-RUN cd /build && cargo build --release && strip target/release/quicksand-guest-agent
-
-# In final stage:
-COPY --from=agent-builder /build/target/release/quicksand-guest-agent /usr/local/bin/
-CMD ["/sbin/init"]
-```
-
-### Build and test
+## Build and test
 
 ```bash
+cd quicksand-mylinux
 uv build
+uv pip install dist/*.whl
+cd ..  # run from outside the source tree so Python imports the installed wheel
 ```
 
-The hatch build hook runs `quicksand_image_tools.build_image()` automatically: Docker build, export filesystem, extract kernel/initrd, create ext4, convert to qcow2.
+The hatch build hook runs `quicksand_image_tools.build_image()` automatically: Docker build, export rootfs, create ext4, convert to qcow2, and write `manifest.json`. No KVM or QEMU is needed at build time.
+
+To boot the wheel in a smoke test, make sure QEMU is installed (`quicksand install qemu` or a system QEMU binary):
 
 ```python
 import asyncio
@@ -89,62 +63,15 @@ async def main():
 asyncio.run(main())
 ```
 
-### Key files
+## Key files
 
-- `docker/Dockerfile` is the VM definition
-- `__init__.py` exports `image` (ImageProvider) and `MylinuxSandbox` (thin wrapper accepting `**kwargs`)
-- `pyproject.toml` registers the `quicksand.images` entry point
-- `hatch_build.py` builds the image during `uv build`
+- `docker/Dockerfile` is the VM rootfs definition
+- `__init__.py` exports `image` (an `ImageProvider` with `type = "pristine"` calling `resolve_packaged_image(...)`) and `QuicksandMylinuxSandbox` (a thin `Sandbox` subclass accepting `**kwargs`)
+- `pyproject.toml` declares `quicksand-core` and `quicksand-kernel` dependencies and registers the `quicksand.images` entry point
+- `hatch_build.py` builds the qcow2 + `manifest.json` during `uv build`
 
-Reference: `packages/contrib/quicksand-ubuntu/` for a complete example.
-
----
-
-## Overlay images
-
-Overlay packages (like `quicksand-agent`) boot a base VM, run setup commands, and save the result. They layer on top of existing base images and can stack on each other.
-
-### Scaffold
-
-```bash
-quicksand dev scaffold overlay my-overlay --base ubuntu
-```
-
-`--base` is required. It specifies which image the overlay builds on. This can be a base image (`ubuntu`, `alpine`) or another overlay (`quicksand-agent`). Stacking overlays is encouraged because each layer only stores its own changes, keeping wheel sizes small.
-
-Creates `my-overlay/` in the current directory. Use `--output-dir` to override. In Claude Code, `/new-overlay-image` wraps this interactively.
-
-### Write the setup function
-
-Edit `hatch_build.py`:
-
-```python
-async def _setup(shell: Shell) -> None:
-    await shell("apt-get update", timeout=120)
-    await shell("apt-get install -y your-packages", timeout=300)
-    await shell("pip install your-python-deps", timeout=300)
-```
-
-`shell()` runs commands inside the VM, streams output, and raises on failure.
-
-### Build and test
-
-```bash
-uv build
-```
-
-The first build boots a real VM, runs `_setup()`, and saves the overlay. Subsequent builds reuse the cached overlay. To force a rebuild, delete the `images/` directory and rebuild.
-
-### Key files
-
-- `hatch_build.py` contains `_setup()` and the build hook
-- `__init__.py` exports `image` (ImageProvider)
-- `pyproject.toml` registers entry points and declares the base image dependency
-
-Reference: `packages/contrib/quicksand-agent/` for a complete example.
-
----
+Reference: `packages/contrib/quicksand-ubuntu/` and `packages/contrib/quicksand-agent/` for complete examples.
 
 ## Release integration
 
-The release pipeline auto-discovers image packages via the `quicksand.images` entry point. It uses `provider.type = "base"` for base images and `provider.type = "overlay"` for overlays. No manual registration needed.
+All image packages build via Docker on hosted Linux x64 (`ubuntu-24.04`) and arm64 (`ubuntu-24.04-arm`) runners — no self-hosted KVM runners required.

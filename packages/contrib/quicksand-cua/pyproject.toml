@@ -1,32 +1,34 @@
 [project]
 name = "quicksand-cua"
-version = "0.3.15.dev0"
-description = "Overlay image package for quicksand"
+version = "0.4.0.dev0"
+description = "Pre-built browser automation (CUA) VM image for quicksand"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-dependencies = ["quicksand-core>=0.14.1,<0.15.0", "quicksand-agent>=0.4.12,<0.5.0"]
-
+dependencies = [
+    "quicksand-core>=0.14.4,<0.15.0",
+    "quicksand-kernel>=0.1.0,<0.2.0",
+]
 
 [project.entry-points."quicksand.images"]
 quicksand-cua = "quicksand_cua:image"
 
-
 [build-system]
-requires = ["hatchling", "pip>=26.2.2", "quicksand-image-tools>=0.6.2,<0.7.0", "quicksand-core>=0.14.1,<0.15.0", "quicksand-agent>=0.4.12,<0.5.0", "quicksand-ubuntu>=0.10.2,<0.11.0", "quicksand-qemu>=0.5.10,<0.6.0", "quicksand-smb>=0.5.0,<0.6.0"]
+requires = ["hatchling", "quicksand-image-tools>=0.7.0,<0.8.0", "quicksand-core>=0.14.4,<0.15.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["quicksand_cua"]
-artifacts = [
-    "quicksand_cua/images/manifest.json",
-    "quicksand_cua/images/overlays/*.qcow2",
+exclude = [
+    "quicksand_cua/docker",
+    "quicksand_cua/images/*.qcow2",
+    "quicksand_cua/images/*.buildhash",
+    "quicksand_cua/images/manifest*.json",
 ]
 
 [tool.hatch.build.targets.wheel.hooks.custom]
 
 [tool.uv.sources]
-quicksand-ubuntu = { workspace = true }
 quicksand-core = { workspace = true }
+quicksand-kernel = { workspace = true }
 quicksand-qemu = { workspace = true }
-quicksand-agent = { workspace = true }

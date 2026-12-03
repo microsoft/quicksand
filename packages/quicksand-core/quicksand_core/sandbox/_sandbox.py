@@ -189,12 +189,57 @@ class Sandbox(
 
             t = time.perf_counter()
             await self._post_boot_setup()
+            if (
+                self.config.enable_display
+                and self._image is not None
+                and self._image.source == "package"
+                and self._image.pristine
+                and self._image.name in {"ubuntu-desktop", "alpine-desktop"}
+            ):
+                await self._wait_for_shipped_desktop(
+                    check_boot_hook=self._image.base_chain_len is not None
+                )
             timing.post_boot_s = round(time.perf_counter() - t, 4)
 
             self._boot_timing = timing
         except BaseException:
             await self._cleanup()
             raise
+
+    async def _wait_for_shipped_desktop(
+        self, timeout: float | None = None, *, check_boot_hook: bool = False
+    ) -> None:
+        """Wait until the guest Xfce desktop session on :0 is ready."""
+        budget = float(self.boot_timeout) if timeout is None else float(timeout)
+        ticks = max(1, int(budget * 10))
+        # Restored saves may have disabled (chmod -x) or replaced /etc/quicksand/boot
+        # with a custom session that does not emit the stock Xfce marker; only wait
+        # when the hook is an executable regular file referencing that marker.
+        guard = (
+            "[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ] "
+            "&& grep -q /run/quicksand/desktop-ready /etc/quicksand/boot 2>/dev/null "
+            "|| { echo __QUICKSAND_DESKTOP_WAIT_SKIPPED__; exit 0; }; "
+            if check_boot_hook
+            else ""
+        )
+        result = await self.execute(
+            f"{guard}i=0; while [ ! -f /run/quicksand/desktop-ready ] "
+            "|| [ ! -S /tmp/.X11-unix/X0 ] "
+            "|| [ ! -s /home/quicksand/.Xauthority ]; do "
+            f"[ $i -ge {ticks} ] && exit 1; sleep 0.1; i=$((i + 1)); done",
+            timeout=max(5.0, budget + 5.0),
+        )
+        if check_boot_hook and "__QUICKSAND_DESKTOP_WAIT_SKIPPED__" in result.stdout:
+            logger.debug(
+                "Skipped shipped desktop readiness wait for restored save "
+                "(custom or non-executable /etc/quicksand/boot)"
+            )
+            return
+        if result.exit_code != 0:
+            raise TimeoutError(
+                f"Guest X11 desktop (:0) did not become ready within {budget:.1f}s "
+                "(check /var/log/quicksand-boot.log and ensure enable_display=True)"
+            )
 
     async def stop(self) -> None:
         """Stop the sandbox VM.
@@ -257,12 +302,19 @@ class Sandbox(
 
         # Detect key console markers
         lines = console.splitlines()
-        has_init = any(
+        init_markers = (
+            "is starting up",
+            "Welcome to",
+            "systemd",
+            "OpenRC",
+            "quicksand-init starting",
+        )
+        has_init = any(marker in line for line in lines for marker in init_markers)
+        has_agent_start = any(
             marker in line
             for line in lines
-            for marker in ("is starting up", "Welcome to", "systemd", "OpenRC")
+            for marker in ("quicksand-guest-agent", "starting guest agent")
         )
-        has_agent_start = any("quicksand-guest-agent" in line for line in lines)
 
         if kernel_ts and has_init:
             # Kernel timestamps give us wall-clock relative to kernel start.
@@ -289,11 +341,13 @@ class Sandbox(
             init_line = 0
             agent_line = len(lines)
             for i, line in enumerate(lines):
-                if any(m in line for m in ("is starting up", "Welcome to", "systemd", "OpenRC")):
+                if any(m in line for m in init_markers):
                     init_line = i
                     break
             for i, line in enumerate(lines):
-                if "quicksand-guest-agent" in line and "starting" in line.lower():
+                if "starting guest agent" in line or (
+                    "quicksand-guest-agent" in line and "starting" in line.lower()
+                ):
                     agent_line = i
                     break
 

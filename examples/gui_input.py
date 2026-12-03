@@ -1,7 +1,7 @@
 """GUI input and screenshot example for quicksand.
 
 Demonstrates QEMU's built-in VNC display with QMP input injection using
-the Ubuntu Desktop image (Xfce4 + LightDM auto-login).
+the Ubuntu Desktop image (Xorg + Xfce4 via `/etc/quicksand/boot`).
 
   - UbuntuDesktopSandbox boots directly into an Xfce4 desktop
   - sb.screenshot() captures the guest framebuffer via QMP screendump

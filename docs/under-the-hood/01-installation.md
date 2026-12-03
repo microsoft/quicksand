@@ -83,7 +83,7 @@ operating systems. Retag runs only on `RETAG_RUNNERS`; these are the two image b
 | Runner | Builds | Retag produces |
 |--------|--------|----------------|
 | `[linux, x64]` | `manylinux_2_17_x86_64` | + `macosx_10_13_x86_64`, `win_amd64` |
-| `[macos, arm64]` | `macosx_11_0_arm64` | + `manylinux_2_17_aarch64`, `win_arm64` |
+| `[linux, arm64]` | `manylinux_2_17_aarch64` | + `macosx_11_0_arm64`, `win_arm64` |
 
 #### quicksand-qemu: host → pip install
 
@@ -106,35 +106,21 @@ operating systems. Retag runs only on `RETAG_RUNNERS`; these are the two image b
 
 ## `quicksand install ubuntu`
 
-Installs a base image package (`quicksand-ubuntu`) containing three files per architecture:
+All shipped image packages (`quicksand-ubuntu`, `quicksand-alpine`, `quicksand-ubuntu-desktop`, `quicksand-alpine-desktop`, `quicksand-agent`, `quicksand-cua`) are standalone pristine rootfs packages that depend on `quicksand-kernel` for the shared Linux kernel and initramfs:
 
 ```
 quicksand_ubuntu/images/
-├── ubuntu-24.04-arm64.kernel    # Linux kernel binary (vmlinuz)
-├── ubuntu-24.04-arm64.initrd    # Initial RAM disk
-└── ubuntu-24.04-arm64.qcow2     # Root filesystem (qcow2 format)
+├── ubuntu-24.04-arm64.qcow2     # Root filesystem (qcow2 format)
+└── manifest.json                # OCI metadata (ENV, WORKDIR, etc.)
 ```
 
-These become the `-kernel`, `-initrd`, and `-drive` arguments:
+`quicksand-kernel` supplies the `-kernel` and `-initrd` arguments, while each sandbox runs on a copy-on-write qcow2 overlay backed by the image's `.qcow2`:
 
 ```bash
 qemu-system-aarch64 \
-  -kernel  /path/to/ubuntu-24.04-arm64.kernel \
-  -initrd  /path/to/ubuntu-24.04-arm64.initrd \
+  -kernel  /path/to/quicksand-arm64.kernel \
+  -initrd  /path/to/quicksand-arm64.initrd \
   -drive   file=overlay.qcow2,format=qcow2,...
 ```
 
 The `-drive` never points directly at the base qcow2. Quicksand creates a copy-on-write overlay on top of it (see [Save and Rollback](05-save-and-rollback.md)), so the base image is never modified.
-
-## Desktop overlay images
-
-Desktop images (`quicksand install ubuntu-desktop`) don't contain a full disk. They contain a qcow2 overlay that layers on top of the base image:
-
-```
-quicksand_ubuntu_desktop/images/
-├── manifest.json             # Config defaults (memory, cpus, disk_size)
-└── overlays/
-    └── 0.qcow2               # Desktop packages layered on top of ubuntu base
-```
-
-The overlay's backing file points to the base image's qcow2. QEMU resolves this chain at boot. Reads go through the overlay first, falling through to the base for unmodified blocks.

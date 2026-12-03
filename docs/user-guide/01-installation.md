@@ -57,24 +57,19 @@ async with Sandbox(image="ubuntu") as sb:
 
 ### Images
 
-| Image | Depends on | Display | ARM64 download | Boot p50 | Boot p95 |
-|-------|------------|---------|----------------|----------|----------|
-| `alpine` | — | No | 82 MB | 0.37s | 0.45s |
-| `ubuntu` | — | No | 357 MB | 0.88s | 0.91s |
-| `alpine-desktop` | `alpine` | Yes | 346 MB | 0.47s | 0.54s |
-| `ubuntu-desktop` | `ubuntu` | Yes | 273 MB | 0.90s | 0.96s |
-| `quicksand-agent` | `ubuntu` | No | 306 MB | 0.91s | 0.92s |
-| `quicksand-cua` | `quicksand-agent` | No | 489 MB | 0.85s | 1.01s |
-
-Download sizes are rounded decimal MB for the September 14, 2026 releases and
-exclude dependencies. Boot times are historical measurements on macOS ARM64
-(Apple M3 Max, HVF) with `quicksand benchmark -n 5`, not a new benchmark of these
-releases. First boot is slower due to cold cache.
+| Image | Depends on | Display |
+|-------|------------|---------|
+| `alpine` | `quicksand-kernel` | No |
+| `ubuntu` | `quicksand-kernel` | No |
+| `alpine-desktop` | `quicksand-kernel` | Yes |
+| `ubuntu-desktop` | `quicksand-kernel` | Yes |
+| `quicksand-agent` | `quicksand-kernel` | No |
+| `quicksand-cua` | `quicksand-kernel` | No |
 
 `quicksand install` accepts multiple names, for example
 `quicksand install qemu ubuntu alpine`.
 
-Alpine is smaller and boots faster. Ubuntu has a larger package ecosystem. Desktop images are overlays on their base image and add a graphical environment for screenshot/keyboard/mouse interaction. The agent sandbox images are pre-configured agent environments with Python 3.12, browser automation tools, and common AI agent dependencies.
+Alpine is smaller and boots faster. Ubuntu has a larger package ecosystem. Desktop images add a graphical Xfce4 environment for screenshot/keyboard/mouse interaction. The agent sandbox images are pre-configured agent environments with Python 3.12, browser automation tools, and common AI agent dependencies. All shipped images are standalone pristine rootfs packages that share `quicksand-kernel` at boot.
 
 ## Verify the installation
 

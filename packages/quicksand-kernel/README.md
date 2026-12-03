@@ -58,7 +58,7 @@ The build is a three-stage Dockerfile under `quicksand_kernel/docker/`. Stage 1 
 
 ## Status
 
-This package is the boot path for pristine images: `quicksand dev build-image <source> --name <name> --pristine` stores a container filesystem unmodified with a manifest that names this package, and the resolver supplies the kernel and initramfs from here at launch. The guest agent in the initramfs mounts shares, grows the root filesystem, and syncs through syscalls, and runs argv commands without a shell, so a pristine image needs no tooling at all. The host gates each of these on capabilities the agent advertises, so packaged images with older agents keep using shell commands.
+This package is the shared boot path for all shipped and local pristine images: `quicksand dev build-image <source> --name <name>` stores a container filesystem unmodified with a manifest that names this package, and the resolver supplies the kernel and initramfs from here at launch. The guest agent in the initramfs mounts shares, grows the root filesystem, and syncs through syscalls, and runs argv commands without a shell, so a pristine image needs no tooling at all.
 
 ## License
 
