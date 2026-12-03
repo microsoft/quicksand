@@ -1897,6 +1897,44 @@ def test_load_packaged_image_config_ignores_mismatched_generic_manifest_arch(tmp
     assert amd_cfg.workdir is None
     assert amd_cfg.env == {}
 
+    (images_dir / "manifest.json").write_text(
+        json.dumps({"arch": "AMD64", "config": {"workdir": "/amd64"}})
+    )
+    assert _load_packaged_image_config(images_dir, arch="amd64").workdir == "/amd64"
+
+
+def test_dockerignore_utf8_bom_first_rule(tmp_path):
+    """A UTF-8 BOM at the start of .dockerignore does not break the first ignore rule."""
+    from quicksand_image_tools.build import _load_dockerignore_rules
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    (ctx / ".dockerignore").write_bytes(b"\xef\xbb\xbfpgdata\n*.log\n")
+    _, rules = _load_dockerignore_rules(ctx)
+    assert rules == [(False, "pgdata"), (False, "*.log")]
+
+
+def test_python_index_redactions_scrubs_pip_masked_token_usernames(monkeypatch):
+    """Token usernames in pip's already-masked https://TOKEN:****@host form are redacted."""
+    from quicksand_image_tools.build import _python_index_redactions
+
+    monkeypatch.setenv("PIP_INDEX_URL", "https://tok123456789:dummy@private.example.com/simple")
+    monkeypatch.setenv("UV_INDEX_URL", "https://tok:dummy@private.example.com/simple")
+    redactions = _python_index_redactions()
+
+    def _scrub(line: str) -> str:
+        for secret, repl in redactions:
+            line = line.replace(secret, repl)
+        return line
+
+    long_scrubbed = _scrub(
+        "Looking in indexes: https://tok123456789:****@private.example.com/simple"
+    )
+    assert "tok123456789" not in long_scrubbed
+
+    short_scrubbed = _scrub("Looking in indexes: https://tok:****@private.example.com/simple")
+    assert "//tok:" not in short_scrubbed
+
 
 def test_scaffold_rejects_reserved_shipped_image_name(tmp_path):
     """Scaffolding a package whose derived image name collides with a shipped image raises."""

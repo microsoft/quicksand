@@ -44,7 +44,7 @@ Options:
 
 | Flag | Meaning |
 |------|---------|
-| `--platform linux/amd64` | Export the rootfs for a specific architecture (defaults to the host). Exporting a foreign architecture succeeds even when only the host `quicksand-kernel` wheel is installed, but booting that image under TCG requires the matching target-architecture `quicksand-kernel` artifacts (or moving the image directory to a matching host). |
+| `--platform linux/amd64` | Export the rootfs for a specific architecture (defaults to the host). Exporting a foreign architecture succeeds even when only the host `quicksand-kernel` wheel is installed, but booting that image under TCG requires the matching target-architecture `quicksand-kernel` artifacts (or copying the resolved image directory's contents — e.g. `cp -rL`, since on POSIX the named entry is a symlink into `.generations/` — to a matching host). |
 | `--rebuild` | Pull and rebuild even if the stored image already matches the source's image ID. Use this when a tag has moved. Rebuilding replaces the backing disk, so saves created from an earlier build of that image are rejected on restore rather than attached to the new disk. |
 | `--workspace DIR` | Store under `DIR/.quicksand/images/` instead of `~/.quicksand/images/`. Images in `$CWD/.quicksand/images/` are found before global ones. |
 

@@ -137,11 +137,10 @@ def _load_packaged_image_config(images_dir: Path, *, arch: str | None = None) ->
         if isinstance(data, dict) and arch and manifest_path.name == FilePatterns.MANIFEST:
             declared = data.get("arch")
             if isinstance(declared, str) and declared:
-                norm_declared = (
-                    "arm64"
-                    if declared == "aarch64"
-                    else ("amd64" if declared == "x86_64" else declared)
-                )
+                try:
+                    norm_declared = Architecture.from_str(declared).image_arch
+                except ValueError:
+                    norm_declared = declared.strip().lower()
                 if norm_declared != arch:
                     logger.warning(
                         "Ignoring %s config declared for arch %r when resolving arch %r",

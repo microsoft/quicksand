@@ -56,7 +56,7 @@ def _load_dockerignore_rules(
     if ignore_file is None:
         return None, []
     rules: list[tuple[bool, str]] = []
-    for raw in ignore_file.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw in ignore_file.read_text(encoding="utf-8-sig", errors="replace").splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -1123,8 +1123,9 @@ def _python_index_redactions() -> list[tuple[str, str]]:
                     unquote(parsed.username) if parsed.username else None,
                 ):
                     if raw_user:
+                        pairs.append((f"//{raw_user}:", "//<redacted>:"))
                         pairs.append((f"{raw_user}@", "<redacted>@"))
-                        if parsed.password is None and len(raw_user) >= 8:
+                        if len(raw_user) >= 8:
                             pairs.append((raw_user, "<redacted>"))
     pairs.sort(key=lambda item: len(item[0]), reverse=True)
     return pairs
