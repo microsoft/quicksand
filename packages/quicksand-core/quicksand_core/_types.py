@@ -1113,4 +1113,7 @@ class LocalImageManifest(BaseModel):
     # None means ``image.kernel`` and ``image.initrd`` sit in the directory.
     kernel: str | None = None
     kernel_version: str | None = None
+    # Hash of provisioning scripts and guest agent source for provisioned builds
+    # so upgrading quicksand-image-tools triggers a rebuild.
+    provision_hash: str | None = None
     config: ImageConfig | None = None

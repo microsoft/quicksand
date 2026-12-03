@@ -350,9 +350,19 @@ class VirtioSerialAgentClient:
                     await self._writer.drain()
                 response = await asyncio.wait_for(future, timeout=timeout)
             except TimeoutError:
-                return {"error": {"message": f"Request timed out after {timeout}s"}}
+                return {
+                    "error": {
+                        "message": f"Request timed out after {timeout}s",
+                        "ambiguous": True,
+                    }
+                }
             except (ConnectionResetError, OSError) as error:
-                return {"error": {"message": f"Connection error: {error}"}}
+                return {
+                    "error": {
+                        "message": f"Connection error: {error}",
+                        "ambiguous": True,
+                    }
+                }
             if "error" in response:
                 return {"error": response["error"]}
             return {"result": response.get("result", response)}

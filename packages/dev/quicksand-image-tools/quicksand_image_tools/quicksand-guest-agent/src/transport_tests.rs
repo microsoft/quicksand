@@ -45,11 +45,12 @@ staff:x:50:
     assert_eq!(pw.home, "/home/nonroot");
 
     // Bare numeric UID absent from /etc/passwd (e.g. scratch/minimal container)
+    // matches Docker/runc semantics: gid 0, HOME=/.
     let (name, pw) = resolve_user_spec("1234", passwd, group).unwrap();
     assert_eq!(name, "1234");
     assert_eq!(
         (pw.uid, pw.gid, pw.from_passwd, pw.explicit_group),
-        (1234, 1234, false, false)
+        (1234, 0, false, false)
     );
     assert_eq!(pw.home, "/");
 

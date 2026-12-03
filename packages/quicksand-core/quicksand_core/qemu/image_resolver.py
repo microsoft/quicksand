@@ -186,6 +186,58 @@ def _verify_manifest_digests_with_stats(
     return None, stats, digests
 
 
+_QCOW2_MAGIC = b"QFI\xfb"
+
+
+def _validate_standalone_qcow2(qcow2: Path) -> None:
+    """Reject qcow2 images that reference an external backing file or data file.
+
+    A local image in a workspace (e.g. a cloned repository's ``.quicksand/images/``)
+    must be a standalone disk. Allowing arbitrary ``backing_file`` or external
+    ``data_file`` headers would let QEMU read arbitrary host files as guest disk
+    blocks.
+    """
+    with qcow2.open("rb") as fh:
+        header = fh.read(80)
+    if len(header) < 72 or header[:4] != _QCOW2_MAGIC:
+        return
+    version = struct.unpack(">I", header[4:8])[0]
+    backing_offset, backing_size = struct.unpack(">QI", header[8:20])
+    if backing_offset != 0 or backing_size != 0:
+        raise ValueError(
+            f"Local image disk {qcow2} must be standalone: qcow2 backing_file "
+            "headers are not permitted in local images."
+        )
+    if version >= 3 and len(header) >= 80:
+        incompat_features = struct.unpack(">Q", header[72:80])[0]
+        # Bit 2 (0x4) in qcow2 v3 incompatible_features is external data_file.
+        if incompat_features & (1 << 2):
+            raise ValueError(
+                f"Local image disk {qcow2} uses an external qcow2 data_file, "
+                "which is not permitted in local images."
+            )
+
+
+def _sorted_save_overlays(overlays_dir: Path) -> list[Path]:
+    """Return save overlays in numeric layer order (``0.qcow2``, ``1.qcow2``, ..., ``10.qcow2``)."""
+    entries: list[tuple[int, Path]] = []
+    seen_indices: set[int] = set()
+    for path in overlays_dir.glob("*.qcow2"):
+        stem = path.stem
+        if not stem.isdigit():
+            raise ValueError(
+                f"Invalid overlay filename {path.name!r} in {overlays_dir}: "
+                "expected numeric layer name such as '0.qcow2'."
+            )
+        idx = int(stem)
+        if idx in seen_indices:
+            raise ValueError(f"Duplicate overlay layer index {idx} in {overlays_dir}")
+        seen_indices.add(idx)
+        entries.append((idx, path))
+    entries.sort(key=lambda item: item[0])
+    return [path for _, path in entries]
+
+
 def _verify_manifest_digests(candidate: ResolvedImage, manifest: SaveManifest) -> str | None:
     """Verify every external backing layer recorded in *manifest*."""
     err, _, _ = _verify_manifest_digests_with_stats(candidate, manifest)
@@ -301,6 +353,18 @@ class ImageResolver:
             # 4-5. Named local images: workspace store, global store
             image_dir = self._find_local_image_dir(image)
             if image_dir is not None:
+                try:
+                    cwd_root = local_images_root(Path.cwd()).resolve()
+                    if image_dir.parent.resolve() == cwd_root:
+                        pkg_shadowed = self._resolve_package_by_name(image, arch=arch)
+                        if pkg_shadowed is not None:
+                            logger.warning(
+                                "Workspace local image %s shadows installed package image %r.",
+                                image_dir,
+                                image,
+                            )
+                except Exception:
+                    pass
                 return self._resolve_local_image(image_dir, arch=arch)
 
             # 6. Entry points (quicksand.images)
@@ -355,7 +419,7 @@ class ImageResolver:
         if not overlays_dir.is_dir():
             raise ValueError(f"Missing {FilePatterns.OVERLAYS_DIR}/ directory in save: {path}")
 
-        overlays = sorted(overlays_dir.glob("*.qcow2"))
+        overlays = _sorted_save_overlays(overlays_dir)
         if not overlays:
             raise ValueError(f"No overlay files found in {overlays_dir}")
 
@@ -374,11 +438,11 @@ class ImageResolver:
                 f"Save version {manifest.version} is newer than supported version {SAVE_VERSION}"
             )
 
-        # Read overlays from the directory (canonical source)
+        # Read overlays from the directory in numeric layer order.
         overlays_dir = save_dir / FilePatterns.OVERLAYS_DIR
         if not overlays_dir.is_dir():
             raise ValueError(f"Missing {FilePatterns.OVERLAYS_DIR}/ directory in save: {save_dir}")
-        overlays = sorted(overlays_dir.glob("*.qcow2"))
+        overlays = _sorted_save_overlays(overlays_dir)
         if not overlays:
             raise ValueError(f"No overlay files found in {overlays_dir}")
 
@@ -401,7 +465,9 @@ class ImageResolver:
         # must resolve only via installed packages so a same-named local image
         # cannot silently shadow the packaged backing disk.
         parent_name = manifest.config.image
-        parent_resolved = self._resolve_save_parent(manifest, arch=image_arch)
+        parent_resolved, verified_stats, verified_digests, mismatch = self._resolve_save_parent(
+            manifest, arch=image_arch
+        )
 
         if parent_resolved is None:
             arch_msg = f" for {image_arch}" if image_arch else ""
@@ -412,9 +478,6 @@ class ImageResolver:
                 + f"\nOr rebuild it with: quicksand dev build-image <source> --name {parent_name}"
             )
 
-        mismatch, verified_stats, verified_digests = _verify_manifest_digests_with_stats(
-            parent_resolved, manifest
-        )
         if mismatch is not None:
             raise RuntimeError(mismatch)
 
@@ -445,14 +508,18 @@ class ImageResolver:
 
     def _resolve_save_parent(
         self, manifest: SaveManifest, *, arch: str | None
-    ) -> ResolvedImage | None:
+    ) -> tuple[
+        ResolvedImage | None,
+        dict[Path, tuple[int, int, int, int]],
+        list[str],
+        str | None,
+    ]:
         """Resolve a save's parent base image honoring ``base_source`` and ``base_path``.
 
-        Evaluates candidates lazily in priority order, returning immediately on
-        the first candidate whose digests match. A load error on one candidate
-        does not prevent trying fallback candidates; if none match, returns the
-        first resolved candidate (for mismatch reporting) or re-raises the first
-        load error.
+        Evaluates candidates lazily in priority order (workspace local store,
+        global local store, explicit ``base_path``, then package when allowed),
+        hashing each candidate at most once and returning immediately on the
+        first candidate whose digests match.
         """
         parent_name = manifest.config.image
 
@@ -461,14 +528,20 @@ class ImageResolver:
         if manifest.base_source == "package" or (
             manifest.base_source is None and manifest.base_sha256 is None
         ):
-            return self._resolve_package_by_name(parent_name, arch=arch)
+            cand = self._resolve_package_by_name(parent_name, arch=arch)
+            if cand is None:
+                return None, {}, [], None
+            err, stats, digests = _verify_manifest_digests_with_stats(cand, manifest)
+            return cand, stats, digests, err
 
         has_digest = manifest.base_layer_sha256s is not None or manifest.base_sha256 is not None
-        first_candidate: ResolvedImage | None = None
+        first_mismatch: tuple[ResolvedImage, str] | None = None
         first_error: Exception | None = None
 
-        def _try_candidate(loader) -> ResolvedImage | None:
-            nonlocal first_candidate, first_error
+        def _try_candidate(
+            loader,
+        ) -> tuple[ResolvedImage, dict[Path, tuple[int, int, int, int]], list[str]] | None:
+            nonlocal first_mismatch, first_error
             try:
                 cand = loader()
             except (RuntimeError, ValueError, OSError) as e:
@@ -478,44 +551,53 @@ class ImageResolver:
             if cand is None:
                 return None
             if not has_digest:
-                return cand
-            if _verify_manifest_digests(cand, manifest) is None:
-                return cand
-            if first_candidate is None:
-                first_candidate = cand
+                return cand, {}, []
+            err, stats, digests = _verify_manifest_digests_with_stats(cand, manifest)
+            if err is None:
+                return cand, stats, digests
+            if first_mismatch is None:
+                first_mismatch = (cand, err)
             return None
 
-        local_dir = find_local_image_dir(parent_name)
-        if local_dir is not None:
+        tried_dirs: set[Path] = set()
+        for store_root in local_image_search_dirs():
+            local_dir = store_root / parent_name
+            if not is_local_image_dir(local_dir):
+                continue
+            try:
+                resolved_local = local_dir.resolve()
+            except OSError:
+                resolved_local = local_dir
+            if resolved_local in tried_dirs:
+                continue
+            tried_dirs.add(resolved_local)
             matched = _try_candidate(lambda d=local_dir: self._resolve_local_image(d, arch=arch))
             if matched is not None:
-                return matched
+                return matched[0], matched[1], matched[2], None
 
         if manifest.base_path:
             explicit_dir = Path(manifest.base_path)
-            same_as_local = False
-            if local_dir is not None:
-                try:
-                    same_as_local = explicit_dir.resolve() == local_dir.resolve()
-                except OSError:
-                    same_as_local = False
-            if not same_as_local and is_local_image_dir(explicit_dir):
+            try:
+                resolved_explicit = explicit_dir.resolve()
+            except OSError:
+                resolved_explicit = explicit_dir
+            if resolved_explicit not in tried_dirs and is_local_image_dir(explicit_dir):
                 matched = _try_candidate(
                     lambda d=explicit_dir: self._resolve_local_image(d, arch=arch)
                 )
                 if matched is not None:
-                    return matched
+                    return matched[0], matched[1], matched[2], None
 
         if manifest.base_source is None:
             matched = _try_candidate(lambda: self._resolve_package_by_name(parent_name, arch=arch))
             if matched is not None:
-                return matched
+                return matched[0], matched[1], matched[2], None
 
-        if first_candidate is not None:
-            return first_candidate
+        if first_mismatch is not None:
+            return first_mismatch[0], {}, [], first_mismatch[1]
         if first_error is not None:
             raise first_error
-        return None
+        return None, {}, [], None
 
     # =================================================================
     # Internal: local image resolution
@@ -555,11 +637,14 @@ class ImageResolver:
                 qcow2 = concrete_dir / FilePatterns.LOCAL_IMAGE_QCOW2
                 if not qcow2.is_file():
                     raise FileNotFoundError(f"Local image is missing its disk: {qcow2}")
+                _validate_standalone_qcow2(qcow2)
                 break
-            except FileNotFoundError:
+            except (FileNotFoundError, ValueError):
                 if is_link and image_dir.is_symlink() and image_dir.resolve() != concrete_dir:
                     continue
                 raise
+        else:
+            raise RuntimeError(f"Local image '{image_dir}' kept changing during resolution")
         assert manifest is not None and concrete_dir is not None and qcow2 is not None
 
         if manifest.version > LOCAL_IMAGE_VERSION:

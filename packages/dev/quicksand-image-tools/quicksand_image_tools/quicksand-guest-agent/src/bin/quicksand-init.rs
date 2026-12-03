@@ -710,12 +710,17 @@ mod imp {
     }
 
     fn switch_root() -> Result<(), String> {
-        for sub in ["dev", "proc", "sys", "run"] {
-            let _ = fs::create_dir_all(format!("{}/{}", NEWROOT, sub));
+        let newroot = Path::new(NEWROOT);
+        let dev_dst = resolve_in_root(newroot, "/dev")?;
+        let proc_dst = resolve_in_root(newroot, "/proc")?;
+        let sys_dst = resolve_in_root(newroot, "/sys")?;
+        let run_dst = resolve_in_root(newroot, "/run")?;
+        for dst in [&dev_dst, &proc_dst, &sys_dst, &run_dst] {
+            let _ = fs::create_dir_all(dst);
         }
-        mount_move("/dev", &format!("{}/dev", NEWROOT))?;
-        mount_move("/proc", &format!("{}/proc", NEWROOT))?;
-        mount_move("/sys", &format!("{}/sys", NEWROOT))?;
+        mount_move("/dev", &dev_dst.to_string_lossy())?;
+        mount_move("/proc", &proc_dst.to_string_lossy())?;
+        mount_move("/sys", &sys_dst.to_string_lossy())?;
 
         if let Ok(root_meta) = fs::symlink_metadata("/") {
             clean_initramfs(Path::new("/"), root_meta.dev());

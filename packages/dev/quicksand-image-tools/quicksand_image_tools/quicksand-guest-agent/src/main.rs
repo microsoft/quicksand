@@ -472,11 +472,13 @@ fn resolve_user_spec(spec: &str, passwd: &str, group_file: &str) -> Result<(Stri
         if let Some(found) = parse_passwd_by_uid(passwd, uid) {
             found
         } else {
+            // Match Docker/runc semantics: a numeric UID without an /etc/passwd
+            // entry runs with gid 0 and HOME=/ unless an explicit group is given.
             (
                 uid.to_string(),
                 PwEntry {
                     uid,
-                    gid: uid,
+                    gid: 0,
                     home: "/".to_string(),
                     from_passwd: false,
                     explicit_group: false,

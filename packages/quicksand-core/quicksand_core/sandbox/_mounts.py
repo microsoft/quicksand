@@ -58,8 +58,8 @@ class _MountMixin(_SandboxProtocol):
 
     async def _guest_mount(
         self, source: str, target: str, fstype: str, options: str, readonly: bool
-    ) -> tuple[bool, str]:
-        """Mount inside the guest through the agent. Returns (ok, error)."""
+    ) -> tuple[bool, str, bool]:
+        """Mount inside the guest through the agent. Returns (ok, error, retryable)."""
         response = await self._send_request(
             QuicksandGuestAgentMethod.MOUNT,
             {
@@ -72,8 +72,11 @@ class _MountMixin(_SandboxProtocol):
             timeout=Timeouts.MOUNT_OPERATION,
         )
         if "error" in response:
-            return False, str(response["error"].get("message", response["error"]))
-        return True, ""
+            err = response["error"]
+            retryable = not (isinstance(err, dict) and bool(err.get("ambiguous")))
+            msg = err.get("message", err) if isinstance(err, dict) else err
+            return False, str(msg), retryable
+        return True, "", True
 
     async def _guest_unmount(self, target: str) -> tuple[bool, str]:
         """Unmount inside the guest, natively when supported, else via umount."""
@@ -102,7 +105,7 @@ class _MountMixin(_SandboxProtocol):
     async def _mount_9p_share(self, tag: str, guest_path: str, readonly: bool) -> None:
         """Mount a virtio-9p share inside the guest."""
         if self._native_mounts:
-            ok, error = await self._guest_mount(
+            ok, error, _ = await self._guest_mount(
                 tag, guest_path, "9p", "trans=virtio,version=9p2000.L", readonly
             )
             if not ok:
@@ -171,8 +174,9 @@ class _MountMixin(_SandboxProtocol):
 
         last_error = ""
         for attempt in range(MountOptions.MAX_RETRIES):
+            retryable = True
             if native:
-                ok, last_error = await self._guest_mount(
+                ok, last_error, retryable = await self._guest_mount(
                     source, guest_path, "cifs", f"{cifs_opts},port={port}", readonly
                 )
                 if ok:
@@ -182,6 +186,11 @@ class _MountMixin(_SandboxProtocol):
                 if result.exit_code == 0:
                     return
                 last_error = result.stderr or result.stdout
+                # Timeout on a mount command leaves the outcome ambiguous.
+                if result.exit_code == -1 and "timed out" in last_error.lower():
+                    retryable = False
+            if not retryable:
+                break
             if attempt < MountOptions.MAX_RETRIES - 1:
                 logger.debug(
                     "Mount attempt %d/%d failed for %s, retrying in %ss: %s",

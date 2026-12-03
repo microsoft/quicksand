@@ -584,7 +584,7 @@ class TestCrossArchResolutionAndSave:
         save_dir = workspace / ".quicksand" / "sandboxes" / "desktop-save"
         overlays = save_dir / FilePatterns.OVERLAYS_DIR
         overlays.mkdir(parents=True)
-        (overlays / "layer-0.qcow2").write_bytes(b"user-delta")
+        (overlays / "0.qcow2").write_bytes(b"user-delta")
         manifest = SaveManifest(
             version=SAVE_VERSION,
             config=SandboxConfig(image="ubuntu-desktop"),
@@ -900,3 +900,56 @@ class TestCrossArchResolutionAndSave:
         (unmanaged / "notes.txt").write_text("keep")
         assert clean_cli.clean_named("not-an-image") is False
         assert (unmanaged / "notes.txt").exists()
+
+    def test_local_image_rejects_qcow2_backing_or_external_data_file(self, home, workspace):
+        """Local images with qcow2 backing_file or external data_file headers
+        must be refused so a cloned repo cannot read arbitrary host files."""
+        import struct
+
+        img_dir = _write_local_image(workspace, "evil-backing")
+        qcow2 = img_dir / FilePatterns.LOCAL_IMAGE_QCOW2
+        hdr = bytearray(128)
+        hdr[0:4] = b"QFI\xfb"
+        struct.pack_into(">I", hdr, 4, 3)
+        struct.pack_into(">Q", hdr, 8, 104)  # backing_file_offset
+        struct.pack_into(">I", hdr, 16, 12)  # backing_file_size
+        qcow2.write_bytes(bytes(hdr))
+        with pytest.raises(ValueError, match="must be standalone"):
+            ImageResolver().resolve("evil-backing")
+
+        img_dir2 = _write_local_image(workspace, "evil-datafile")
+        qcow2_2 = img_dir2 / FilePatterns.LOCAL_IMAGE_QCOW2
+        hdr2 = bytearray(128)
+        hdr2[0:4] = b"QFI\xfb"
+        struct.pack_into(">I", hdr2, 4, 3)
+        struct.pack_into(">Q", hdr2, 72, 1 << 2)  # external data_file bit
+        qcow2_2.write_bytes(bytes(hdr2))
+        with pytest.raises(ValueError, match="external qcow2 data_file"):
+            ImageResolver().resolve("evil-datafile")
+
+    def test_save_overlays_sorted_numerically_past_10_layers(self, home, workspace):
+        """Saves with 11+ layers must restore in numeric order (0..10), not
+        lexicographic order (0, 1, 10, 2, ...)."""
+        from quicksand_core.qemu.image_resolver import _sha256_disk
+
+        img_dir = _write_local_image(workspace, "base11")
+        digest = _sha256_disk(img_dir / FilePatterns.LOCAL_IMAGE_QCOW2)
+        save_dir = workspace / ".quicksand" / "sandboxes" / "deep-save"
+        ov_dir = save_dir / FilePatterns.OVERLAYS_DIR
+        ov_dir.mkdir(parents=True)
+        for i in range(12):
+            (ov_dir / f"{i}.qcow2").write_bytes(f"layer-{i}".encode())
+        (save_dir / FilePatterns.MANIFEST).write_text(
+            SaveManifest(
+                version=SAVE_VERSION,
+                config=SandboxConfig(image="base11"),
+                arch=HOST_ARCH,
+                base_sha256=digest,
+                base_layer_sha256s=[digest],
+                base_source="local",
+                base_path=str(img_dir),
+            ).model_dump_json()
+        )
+        resolved = ImageResolver().resolve("deep-save")
+        overlay_names = [p.name for p in resolved.chain[1:]]
+        assert overlay_names == [f"{i}.qcow2" for i in range(12)]

@@ -270,7 +270,10 @@ class QuicksandGuestAgentClient:
                 return {"result": response.json()}
 
             except httpx.TransportError as e:
-                return {"error": {"message": f"Connection error after retries: {e}"}}
+                err: dict[str, Any] = {"message": f"Connection error after retries: {e}"}
+                if not isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
+                    err["ambiguous"] = True
+                return {"error": err}
             except httpx.HTTPStatusError as e:
                 return {"error": {"message": str(e)}}
 

@@ -305,6 +305,51 @@ class _LifecycleMixin(_SandboxProtocol):
                 format_bytes(host_total),
             )
 
+    @staticmethod
+    def _clone_overlay_file(src: Path, dst: Path) -> None:
+        """Clone *src* to *dst* using O(1) CoW reflinks when supported, else copy2."""
+        if sys.platform == "darwin":
+            try:
+                import ctypes
+
+                libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+                clonefile = libc.clonefile
+                clonefile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+                clonefile.restype = ctypes.c_int
+                if clonefile(os.fsencode(src), os.fsencode(dst), 0) == 0:
+                    return
+            except Exception:
+                pass
+        elif sys.platform.startswith("linux"):
+            try:
+                import fcntl
+
+                ficlone = 0x40049409
+                with src.open("rb") as src_fh, dst.open("wb") as dst_fh:
+                    fcntl.ioctl(dst_fh.fileno(), ficlone, src_fh.fileno())
+                shutil.copystat(src, dst)
+                return
+            except Exception:
+                dst.unlink(missing_ok=True)
+        shutil.copy2(src, dst)
+
+    def _verify_live_base_after_boot(self) -> None:
+        """Confirm backing disks are still unchanged after QEMU has opened them."""
+        if not self._base_disk_stats or self._image is None:
+            return
+        from ._saves import _verify_live_base_unchanged
+
+        base_len = (
+            self._image.base_chain_len
+            if self._image.base_chain_len is not None
+            else len(self._image.chain)
+        )
+        _verify_live_base_unchanged(
+            self._image,
+            self._base_disk_stats,
+            layers=self._image.chain[:base_len],
+        )
+
     def _create_overlay(self) -> None:
         from ..qemu.image_resolver import _sha256_disk, _stat_identity
 
@@ -322,14 +367,15 @@ class _LifecycleMixin(_SandboxProtocol):
         base_layers = self._image.chain[:base_len]
         saved_overlays = self._image.chain[base_len:]
 
-        # Copy restored save overlays into our private temp dir before rebasing
-        # so the source save directory stays immutable, re-saving to the same
-        # name works cleanly on Windows/Unix, and all prior saved layers are
+        # Clone restored save overlays into our private temp dir before rebasing
+        # (O(1) CoW reflink on APFS/btrfs/XFS, falling back to copy) so the
+        # source save directory stays immutable, re-saving to the same name
+        # works cleanly on Windows/Unix, and all prior saved layers are
         # preserved in subsequent saves.
         copied_saved: list[Path] = []
         for idx, overlay in enumerate(saved_overlays):
             dest = self._temp_dir / f"restored-{idx}.qcow2"
-            shutil.copy2(overlay, dest)
+            self._clone_overlay_file(overlay, dest)
             copied_saved.append(dest)
 
         restore_chain = list(base_layers[1:]) + copied_saved

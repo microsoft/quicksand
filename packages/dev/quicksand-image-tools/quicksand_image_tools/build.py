@@ -65,6 +65,7 @@ def build_image(
     *,
     platform: str | None = None,
     pull: bool | None = None,
+    no_cache: bool | None = None,
 ) -> Path:
     """
     Build a VM image from a Dockerfile.
@@ -178,6 +179,7 @@ def build_image(
                 log=log,
                 force=force,
                 pull=force if pull is None else pull,
+                no_cache=force if no_cache is None else no_cache,
             )
 
             try:
@@ -214,12 +216,13 @@ def _run_docker_build(
     *,
     force: bool = False,
     pull: bool | None = None,
+    no_cache: bool | None = None,
 ) -> None:
     """Build a Docker image, streaming output to the caller's logger."""
     cmd = ["docker", "build"]
     if force if pull is None else pull:
         cmd.append("--pull")
-    if force:
+    if force if no_cache is None else no_cache:
         cmd.append("--no-cache")
     cmd.extend(["-f", str(dockerfile), "-t", tag])
     if platform:

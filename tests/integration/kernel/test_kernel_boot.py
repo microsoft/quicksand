@@ -227,7 +227,7 @@ async def test_numeric_uid_and_uid_gid_execution(pristine_alpine):
     async with Sandbox(image=str(pristine_alpine), memory="512M") as sb:
         out = await sb.execute("id -u; id -g; id -G", user="65532")
         assert out.exit_code == 0, out.stderr
-        assert out.stdout.strip().splitlines() == ["65532", "65532", "65532"]
+        assert out.stdout.strip().splitlines() == ["65532", "0", "0"]
 
         out = await sb.execute("id -u; id -g", user="1234:5678")
         assert out.exit_code == 0, out.stderr

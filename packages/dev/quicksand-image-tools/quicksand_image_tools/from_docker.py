@@ -42,7 +42,12 @@ from quicksand_core.qemu.image_resolver import (
     local_images_root,
 )
 
-from .build import _create_and_export_container, build_image, rootfs_tar_to_qcow2
+from .build import (
+    _agent_source_hash,
+    _create_and_export_container,
+    build_image,
+    rootfs_tar_to_qcow2,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -247,7 +252,14 @@ def _provision_and_store(
         effective_platform = platform or (f"linux/{image_arch}" if image_arch else None)
 
         image_dir = local_images_root(workspace) / name
-        if not rebuild and _is_up_to_date(image_dir, digest, pristine=pristine, arch=image_arch):
+        provision_hash = None if pristine else _provision_recipe_hash()
+        if not rebuild and _is_up_to_date(
+            image_dir,
+            digest,
+            pristine=pristine,
+            arch=image_arch,
+            provision_hash=provision_hash,
+        ):
             log.info("Image '%s' is up to date (source %s); skipping build.", name, digest)
             return image_dir
 
@@ -258,6 +270,7 @@ def _provision_and_store(
         generations_root.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(prefix=f"{name}.", dir=generations_root))
 
+        published = False
         try:
             qcow2 = staging / FilePatterns.LOCAL_IMAGE_QCOW2
             if pristine:
@@ -278,6 +291,7 @@ def _provision_and_store(
 
                     log.info("Provisioning %s as a quicksand guest ...", base_ref)
                     # pull=False: pinned_ref is already local, so --pull would fail on it.
+                    # no_cache=rebuild: preserve Docker layer cache on initial builds.
                     build_image(
                         wrapper,
                         output_path=qcow2,
@@ -285,10 +299,11 @@ def _provision_and_store(
                         log=log,
                         platform=effective_platform,
                         pull=False,
+                        no_cache=rebuild,
                     )
 
                 # build_image leaves a cache sidecar next to explicit outputs; the
-                # manifest's digest is the cache key here, so drop it.
+                # manifest's digest + provision_hash is the cache key here, so drop it.
                 sidecar = staging / (FilePatterns.LOCAL_IMAGE_QCOW2 + ".buildhash")
                 sidecar.unlink(missing_ok=True)
 
@@ -301,6 +316,7 @@ def _provision_and_store(
                 created=_dt.datetime.now(_dt.UTC).isoformat(timespec="seconds"),
                 kernel=QUICKSAND_KERNEL if pristine else None,
                 kernel_version=kernel_version,
+                provision_hash=provision_hash,
                 config=image_config,
             )
             (staging / FilePatterns.MANIFEST).write_text(
@@ -308,8 +324,10 @@ def _provision_and_store(
             )
 
             _publish_generation(staging, image_dir, generations_root=generations_root)
+            published = True
         except BaseException:
-            shutil.rmtree(staging, ignore_errors=True)
+            if not published:
+                shutil.rmtree(staging, ignore_errors=True)
             raise
 
     log.info("Stored image '%s' at %s", name, image_dir)
@@ -391,15 +409,31 @@ def _is_generation_referenced(images_dir: Path, gen_dir: Path, *, exclude: Path)
         try:
             if entry.resolve() == gen_resolved:
                 return True
-        except OSError:
+        except (OSError, RuntimeError):
             continue
     return False
 
 
 def _cleanup_old_generation(images_dir: Path, old_gen: Path | None, *, exclude: Path) -> None:
-    """Delete *old_gen* only if no other public image entry references it."""
-    if old_gen is not None and not _is_generation_referenced(images_dir, old_gen, exclude=exclude):
-        shutil.rmtree(old_gen, ignore_errors=True)
+    """Best-effort delete *old_gen* only if no other public image entry references it."""
+    if old_gen is None:
+        return
+    try:
+        if not _is_generation_referenced(images_dir, old_gen, exclude=exclude):
+            shutil.rmtree(old_gen, ignore_errors=True)
+    except Exception as exc:
+        logger.warning("Failed to clean up old generation %s: %s", old_gen, exc)
+
+
+def _is_managed_local_image_dir(path: Path) -> bool:
+    """True when *path* is an existing managed quicksand local image directory."""
+    if path.is_symlink():
+        return True
+    if not path.is_dir():
+        return False
+    return (path / FilePatterns.MANIFEST).is_file() or (
+        path / FilePatterns.LOCAL_IMAGE_QCOW2
+    ).is_file()
 
 
 def _publish_generation(
@@ -420,6 +454,11 @@ def _publish_generation(
     staging_root.mkdir(parents=True, exist_ok=True)
 
     with _publish_lock(staging_root / f"{target.name}.lock"):
+        if (target.exists() or target.is_symlink()) and not _is_managed_local_image_dir(target):
+            raise ValueError(
+                f"Refusing to overwrite unmanaged directory/file at {target}: "
+                "expected a quicksand local image."
+            )
         rel_target = Path(gen_root.name) / generation.name
         tmp_link = staging_root / f"{target.name}.{uuid.uuid4().hex[:8]}.link"
         try:
@@ -436,14 +475,15 @@ def _publish_generation(
             if os.name != "nt":
                 try:
                     os.replace(tmp_link, target)
-                    _cleanup_old_generation(target.parent, old_gen, exclude=target)
-                    return
                 except PermissionError:
                     # Fall through to the locked backup-rename swap below.
                     pass
                 except BaseException:
                     _remove_backup_entry(tmp_link)
                     raise
+                else:
+                    _cleanup_old_generation(target.parent, old_gen, exclude=target)
+                    return
             # Windows (or PermissionError replacing a directory symlink): swap
             # via a backup name under the publish lock with rollback on error.
             backup = staging_root / f"{target.name}.{uuid.uuid4().hex[:8]}.old"
@@ -462,7 +502,7 @@ def _publish_generation(
             return
 
         if target.exists():
-            # Migrating a pre-existing real directory to a generation symlink.
+            # Migrating a pre-existing managed real directory to a generation symlink.
             backup = staging_root / f"{target.name}.{uuid.uuid4().hex[:8]}.old"
             target.rename(backup)
             try:
@@ -484,8 +524,13 @@ def _publish_generation(
 
 def _swap_directory_unlocked(staging: Path, target: Path, *, staging_root: Path) -> None:
     """Replace *target* with *staging* (caller holds ``_publish_lock``)."""
-    backup = staging_root / f"{target.name}.{uuid.uuid4().hex[:8]}.old"
     had_existing = target.exists() or target.is_symlink()
+    if had_existing and not _is_managed_local_image_dir(target):
+        raise ValueError(
+            f"Refusing to overwrite unmanaged directory/file at {target}: "
+            "expected a quicksand local image."
+        )
+    backup = staging_root / f"{target.name}.{uuid.uuid4().hex[:8]}.old"
     if had_existing:
         target.rename(backup)
     try:
@@ -736,12 +781,25 @@ def _docker_image_arch(ref: str, *, platform: str | None = None) -> str | None:
         ) from e
 
 
+def _provision_recipe_hash() -> str:
+    """Content hash of provisioning scripts + guest agent source."""
+    h = hashlib.sha256()
+    if PROVISION_DIR.is_dir():
+        for p in sorted(PROVISION_DIR.rglob("*")):
+            if p.is_file():
+                rel = p.relative_to(PROVISION_DIR).as_posix()
+                h.update(rel.encode() + b"\0" + p.read_bytes() + b"\0")
+    h.update(_agent_source_hash().encode())
+    return h.hexdigest()[:16]
+
+
 def _is_up_to_date(
     image_dir: Path,
     digest: str,
     *,
     pristine: bool,
     arch: str | None = None,
+    provision_hash: str | None = None,
 ) -> bool:
     """True if *image_dir* holds a complete image built from *digest* in the same mode."""
     qcow2 = image_dir / FilePatterns.LOCAL_IMAGE_QCOW2
@@ -756,5 +814,7 @@ def _is_up_to_date(
     if manifest.digest != digest:
         return False
     if (manifest.kernel == QUICKSAND_KERNEL) != pristine:
+        return False
+    if not pristine and provision_hash is not None and manifest.provision_hash != provision_hash:
         return False
     return arch is None or manifest.arch == arch

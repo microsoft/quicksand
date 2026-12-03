@@ -33,8 +33,25 @@ def _fmt_size(size: int) -> str:
     return f"{n:.1f} TB"
 
 
-def _remove(path: Path) -> None:
+def _is_symlink_or_junction(path: Path) -> bool:
+    """True if *path* is a symlink or a Windows directory junction/reparse point."""
     if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction) and is_junction():
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    # Python 3.11 on Windows lacks Path.is_junction(); check FILE_ATTRIBUTE_REPARSE_POINT.
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    reparse_tag = getattr(st, "st_reparse_tag", 0)
+    return bool((file_attrs & 0x400) or reparse_tag)
+
+
+def _remove(path: Path) -> None:
+    if _is_symlink_or_junction(path):
         raise ValueError(f"Refusing to recursively remove symlinked directory: {path}")
     if not path.exists():
         return
@@ -99,27 +116,40 @@ def _is_managed_entry(entry: Path, sub: str) -> bool:
 
 def _remove_named(entry: Path, base: Path) -> None:
     """Remove a single named image/save entry without following user symlinks."""
-    if entry.is_symlink():
+    if _is_symlink_or_junction(entry):
         generations_raw = base / ".generations"
         owned_gen: Path | None = None
-        if generations_raw.is_dir() and not generations_raw.is_symlink():
+        if (
+            entry.is_symlink()
+            and generations_raw.is_dir()
+            and not _is_symlink_or_junction(generations_raw)
+        ):
             generations_dir = generations_raw.resolve()
             raw_target = Path(os.readlink(entry))
             direct = raw_target if raw_target.is_absolute() else (entry.parent / raw_target)
-            if direct.parent.resolve() == generations_dir and not direct.is_symlink():
+            if direct.parent.resolve() == generations_dir and not _is_symlink_or_junction(direct):
                 resolved = direct.resolve()
                 if resolved.is_dir() and resolved.parent == generations_dir:
                     owned_gen = resolved
-        entry.unlink()
+        if entry.is_symlink():
+            entry.unlink()
+        else:
+            # Windows junction: rmdir removes the junction itself, never its target.
+            os.rmdir(entry)
         if owned_gen is not None:
-            still_referenced = any(
-                p.is_symlink() and p.resolve() == owned_gen
-                for p in base.iterdir()
-                if p.name != ".generations"
-            )
+            still_referenced = False
+            for p in base.iterdir():
+                if p.name == ".generations" or not p.is_symlink():
+                    continue
+                try:
+                    if p.resolve() == owned_gen:
+                        still_referenced = True
+                        break
+                except (OSError, RuntimeError):
+                    continue
             if not still_referenced:
                 size = _dir_size(owned_gen)
-                shutil.rmtree(owned_gen)
+                shutil.rmtree(owned_gen, ignore_errors=True)
                 print(f"  Removed {entry} ({_fmt_size(size)})")
                 return
         print(f"  Removed symlink {entry}")
@@ -144,11 +174,11 @@ def clean_named(name: str, *, global_: bool = False, all_: bool = False) -> bool
     matches: list[tuple[Path, Path]] = []
     seen: set[Path] = set()
     for root in roots:
-        if root.is_symlink():
+        if _is_symlink_or_junction(root):
             raise ValueError(f"Refusing to clean through symlinked store directory: {root}")
         for sub in (FilePatterns.LOCAL_IMAGES_DIR, FilePatterns.SAVES_DIR):
             parent = root / sub
-            if parent.is_symlink():
+            if _is_symlink_or_junction(parent):
                 raise ValueError(f"Refusing to clean through symlinked store directory: {parent}")
             if not parent.is_dir():
                 continue
@@ -157,7 +187,7 @@ def clean_named(name: str, *, global_: bool = False, all_: bool = False) -> bool
             if entry.parent != base or entry in seen:
                 continue
             if _is_managed_entry(entry, sub) and (
-                entry.is_symlink() or entry.resolve().parent == base
+                _is_symlink_or_junction(entry) or entry.resolve().parent == base
             ):
                 matches.append((entry, base))
                 seen.add(entry)

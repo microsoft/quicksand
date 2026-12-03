@@ -670,8 +670,8 @@ class TestDockerBuildHardening:
         monkeypatch.setattr(
             build_mod,
             "_run_docker_build",
-            lambda df_p, ctx, tag, platform=None, log=None, force=False, pull=None: recorded.append(
-                (platform, log, pull)
+            lambda df_p, ctx, tag, platform=None, log=None, force=False, pull=None, no_cache=None: (
+                recorded.append((platform, log, pull))
             ),
         )
         monkeypatch.setattr(
@@ -995,3 +995,19 @@ class TestDockerBuildHardening:
 
         _extract_boot_artifacts_from_tar(good_tar, kernel_dst, initrd_dst)
         assert kernel_dst.read_bytes() == b"REAL_KERNEL_BYTES"
+
+    def test_publish_generation_refuses_unmanaged_directory(self, tmp_path):
+        """Publishing must refuse to overwrite an unmanaged non-image directory."""
+        images_root = tmp_path / "images"
+        gen_root = images_root / ".generations"
+        gen = gen_root / "app.1"
+        gen.mkdir(parents=True)
+        (gen / "image.qcow2").write_bytes(b"disk")
+
+        unmanaged = images_root / "app"
+        unmanaged.mkdir(parents=True)
+        (unmanaged / "notes.txt").write_text("do not delete")
+
+        with pytest.raises(ValueError, match="unmanaged"):
+            from_docker._publish_generation(gen, unmanaged, generations_root=gen_root)
+        assert (unmanaged / "notes.txt").read_text() == "do not delete"
