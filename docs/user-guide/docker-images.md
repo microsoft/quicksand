@@ -1,18 +1,18 @@
 # Docker & OCI Images
 
-Boot any Docker or OCI container image directly as an isolated Linux VM — **no Docker daemon required**.
+Install Quicksand directly from PyPI and boot any OCI or Docker container image in a real hardware-isolated Linux VM — **no Docker daemon and no root required**.
 
-Quicksand runs unmodified container filesystems on top of a shared Linux kernel (`quicksand-kernel`) and minimal initramfs (`quicksand-init` + static guest agent). Because the kernel, init, and guest agent live outside the root disk, you don't need Docker installed, you don't need to modify your images, and even minimal, distroless, or `scratch` containers boot cleanly.
+Quicksand runs unmodified container filesystems from Docker Hub, GHCR, MCR, ECR, or any OCI registry on top of a shared Linux kernel (`quicksand-kernel`) and minimal initramfs (`quicksand-init` + static guest agent). Because the kernel, init, and guest agent live outside the root disk, you don't need Docker installed, you don't need root privileges, you don't need to modify your images, and even minimal, distroless, or `scratch` containers boot cleanly.
 
-## Boot Any Registry Image Without Docker
+## Boot Any Registry Image Without Docker or Root
 
-Install Quicksand with QEMU and the shared kernel:
+Install Quicksand directly from PyPI with bundled QEMU and the shared kernel:
 
 ```bash
 pip install 'quick-sandbox[qemu,kernel]'
 ```
 
-Pass any `docker://` image reference to `Sandbox` or `quicksand run`:
+Prefix an OCI image reference with `docker://` when passing it to `Sandbox` or `quicksand run`:
 
 ```python
 import asyncio
@@ -34,14 +34,14 @@ quicksand run docker://alpine:3.23
 
 ### What happens on boot
 
-On the first launch of a `docker://` reference, Quicksand:
+On the first launch of a registry image, Quicksand:
 
 1. Pulls the OCI manifest and layers over HTTPS directly from the registry (Docker Hub, GHCR, MCR, ECR, or any OCI Distribution v2 registry) — selecting the matching `linux/amd64` or `linux/arm64` variant automatically.
 2. Merges layers and OCI whiteouts in pure Python (without extracting onto the host filesystem).
 3. Boots a brief one-shot `quicksand-kernel` VM to format and populate a sparse ext4 `image.qcow2` disk.
 4. Caches the resulting image under `~/.quicksand/cache/oci/`.
 
-Subsequent launches reuse the cached disk with copy-on-write overlays. For `docker://python:3.12-slim`, a cold launch (including pull and disk creation) takes ~1.8s and warm boots take ~0.6s with hardware acceleration.
+Subsequent launches reuse the cached disk with copy-on-write overlays. For `python:3.12-slim`, a cold launch (including pull and disk creation) takes ~1.8s and warm boots take ~0.6s with hardware acceleration.
 
 ### Supported references
 

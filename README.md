@@ -7,9 +7,9 @@
 
 ![Quicksand](docs/banner-light.png)
 
-**Quicksand is Linux on wheels.** Python wheels, that is: `pip install 'quick-sandbox[qemu,kernel]'` lets you boot **any Docker or OCI container image as a real Linux VM** on macOS, Windows, or Linux with an async Python API — no Docker daemon, no root privileges, and no cloud required.
+**Quicksand is Linux on wheels.** Install directly from PyPI (`pip install 'quick-sandbox[qemu,kernel]'`) and **boot any OCI or Docker container image in a real hardware-isolated Linux VM** on macOS, Windows, or Linux — **no Docker daemon, no root privileges, and no cloud required**.
 
-Built for sandboxing AI agents, Quicksand runs unmodified `docker://` OCI images (even distroless and `scratch`), portable `.qsi` archives, and lightweight pre-built Alpine and Ubuntu [QEMU](https://www.qemu.org) VMs across x86_64 and ARM64.
+Built for sandboxing AI agents, Quicksand runs unmodified container images from Docker Hub, GHCR, MCR, ECR, or any OCI registry (including distroless and `scratch`), plus lightweight pre-built Alpine and Ubuntu [QEMU](https://www.qemu.org) VMs across x86_64 and ARM64, all through an async Python API.
 
 ## 🤝 Notable Projects
 
@@ -18,9 +18,8 @@ Built for sandboxing AI agents, Quicksand runs unmodified `docker://` OCI images
 
 ## 🚀 Recent Highlights
 
-- **Zero-Docker `docker://` OCI booting:** Pull and boot any OCI image from Docker Hub, GHCR, MCR, or ECR directly (`Sandbox(image="docker://python:3.12-slim")`, `quicksand run docker://alpine:3.23`) without Docker installed (~0.6s warm boot, ~1.8s cold).
-- **Shared `quicksand-kernel` & pristine images:** All shipped images (`alpine` ~8 MB, `ubuntu` ~48 MB) and custom container images boot unmodified via the shared ~15 MB `quicksand-kernel` — no per-image kernel, init system, or shell required.
-- **Portable `.qsi` archives:** Bundle any custom Dockerfile or local image into a single `.qsi` file (`quicksand dev build-image ./Dockerfile -o app.qsi`) and boot it anywhere with `Sandbox(image="./app.qsi")`.
+- **Boot any OCI / Docker image without Docker or root:** Install from PyPI and run any container image from Docker Hub, GHCR, MCR, or ECR in a hardware-isolated Linux VM (~0.6s warm boot, ~1.8s cold) with no Docker daemon required.
+- **Shared `quicksand-kernel` & pristine images:** All shipped images (`alpine` ~8 MB, `ubuntu` ~48 MB) and unmodified container images boot on top of the shared ~15 MB `quicksand-kernel` — no per-image kernel, init system, or shell required.
 - **quick-sandbox v0.13.0 / quicksand-core v0.14.0** (2026-10-14)
   - 🔁 **Bidirectional port forwarding:** `Forward(Guest(...), Host(...))` lets guests reach services on the host, such as proxies, databases, and APIs.
 - **quick-sandbox v0.12.0 / quicksand-core v0.13.0** (2026-09-14)
@@ -31,7 +30,7 @@ See the [changelog](CHANGELOG.md) for details.
 
 ## Installation
 
-Boot any `docker://` OCI image with zero Docker installed:
+Install directly from PyPI to boot any OCI or Docker container image in a real VM — no Docker daemon and no root required:
 
 ```bash
 pip install 'quick-sandbox[qemu,kernel]'
@@ -52,9 +51,9 @@ quicksand install qemu kernel    # or: quicksand install qemu alpine
 
 ## Usage
 
-### Boot any Docker / OCI image — no Docker required
+### Boot any container image — no Docker or root required
 
-Pull any OCI image directly over HTTPS from Docker Hub, GHCR, MCR, or ECR and boot it as an isolated Linux VM (~0.6s warm, ~1.8s cold for `python:3.12-slim`):
+Pull any container image directly over HTTPS from Docker Hub, GHCR, MCR, ECR, or any OCI registry and boot it in a hardware-isolated Linux VM (~0.6s warm, ~1.8s cold for `python:3.12-slim`):
 
 ```python
 import asyncio
@@ -84,20 +83,20 @@ async with Sandbox(image="docker://gcr.io/distroless/python3-debian12") as sb:
 
 Mounts, disk resizing, snapshots, saves, and networking all work natively through the guest agent.
 
-### Custom Dockerfiles and portable `.qsi` archives
+### Custom Dockerfiles and image export
 
-To build a custom `Dockerfile` (or export a local Docker image), install the `dev` extra (`pip install 'quick-sandbox[dev]'`):
+To build a custom `Dockerfile` (or export a local image), install the `dev` extra (`pip install 'quick-sandbox[dev]'`):
 
 ```bash
 # Build into a local named image (~/.quicksand/images/<name>/)
 quicksand dev build-image ./Dockerfile --name my-tool
 
-# Or build/export a portable single-file .qsi archive
+# Or export as a single-file .qsi archive to share across machines
 quicksand dev build-image ./Dockerfile -o app.qsi
 quicksand dev export-image my-tool -o app.qsi
 ```
 
-Boot local images by name or `.qsi` archives by path:
+Boot local images by name or exported `.qsi` files by path:
 
 ```python
 async with Sandbox(image="my-tool", memory="2G") as sb:
@@ -237,7 +236,7 @@ Sandbox(
 
 ## Available images
 
-In addition to any `docker://` OCI registry image or `.qsi` archive, Quicksand ships pre-built standalone pristine rootfs packages that all share the ~15 MB `quicksand-kernel` package at boot:
+In addition to pulling any container image from an OCI registry (or building from a local Dockerfile), Quicksand ships pre-built standalone pristine rootfs packages that all share the ~15 MB `quicksand-kernel` package at boot:
 
 | Image | Install command | Approx. wheel size | What is it |
 |-------|-----------------|--------------------|------------|
@@ -264,7 +263,7 @@ uv run uvr build --all-packages
 | Topic | Guide | Under the Hood |
 |-------|-------|----------------|
 | Installation | [Installing packages](docs/user-guide/01-installation.md) | [QEMU binaries, kernels, qcow2 disks](docs/under-the-hood/01-installation.md) |
-| Docker & OCI Images | [Zero-Docker `docker://`, Dockerfiles, `.qsi`](docs/user-guide/docker-images.md) | [OCI pull, `quicksand.mkfs=1`, `.qsi` cache](docs/under-the-hood/docker-images.md) |
+| Docker & OCI Images | [Container images, custom Dockerfiles, export](docs/user-guide/docker-images.md) | [OCI pull, ext4 builder VM, image caching](docs/under-the-hood/docker-images.md) |
 | Sandbox Lifecycle | [Creating and configuring sandboxes](docs/user-guide/02-sandbox-lifecycle.md) | [`-m`, `-smp`, `-accel`, machine types](docs/under-the-hood/02-sandbox-lifecycle.md) |
 | Running Commands | [`execute()`, streaming, exit codes](docs/user-guide/03-running-commands.md) | [Kernel boot, agent tokens, `hostfwd`](docs/under-the-hood/03-running-commands.md) |
 | File Exchange | [Mounts, hot-mounts, getting data in/out](docs/user-guide/04-file-exchange.md) | [CIFS via `guestfwd`, 9p via `-fsdev`](docs/under-the-hood/04-file-exchange.md) |

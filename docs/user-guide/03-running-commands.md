@@ -25,7 +25,7 @@ This avoids shell quoting issues and works on pristine distroless or scratch ima
 
 ## Docker image ENV, WORKDIR, and `image_config`
 
-For `docker://` OCI images, `.qsi` archives, packaged pristine images, and local images built with `quicksand dev build-image`, Quicksand records the container image's `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, and `CMD` in the manifest and exposes them on the running sandbox as `sb.image_config`:
+For OCI container images, exported `.qsi` archives, packaged pristine images, and local images built with `quicksand dev build-image`, Quicksand records the container image's `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, and `CMD` in the manifest and exposes them on the running sandbox as `sb.image_config`:
 
 ```python
 if sb.image_config and sb.image_config.default_command:
@@ -117,9 +117,9 @@ from the input producer propagate to the caller after the command is cancelled.
 
 Streaming stdin requires quicksand-core 0.13.0 or newer and a guest agent that
 advertises the `stdin_streaming` capability. All images booted with
-`quicksand-kernel` (including `docker://` OCI images, `.qsi` archives, and current
-packaged images) include this automatically. Older legacy images return an
-explicit error without starting the command or consuming input.
+`quicksand-kernel` (including OCI container images, exported `.qsi` archives,
+and current packaged images) include this automatically. Older legacy images
+return an explicit error without starting the command or consuming input.
 
 ## Running as separate users
 
@@ -146,8 +146,8 @@ Usernames must match `[a-z_][a-z0-9_-]*` and contain at most 32 characters.
 Pass `remove_home=False` to `delete_user()` to keep the home directory. These are
 ordinary OS accounts sharing one VM, not separate VM isolation boundaries.
 Creating users requires a guest agent supporting `create_user`/`delete_user`, which
-is included automatically in `quicksand-kernel` for all `docker://` OCI images,
-`.qsi` archives, and current packaged images.
+is included automatically in `quicksand-kernel` for all OCI container images,
+exported `.qsi` archives, and current packaged images.
 
 ## Multi-step workflows
 

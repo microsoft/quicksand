@@ -504,7 +504,7 @@ Both start Xfce4 directly as the `quicksand` user (no display manager), use Mesa
 Images under PyPI's 100 MB limit (`quicksand-alpine`, `quicksand-ubuntu`, `quicksand-kernel`, `quicksand-qemu`) publish platform wheels directly to PyPI. Larger image packages (>100 MB: desktops, `quicksand-agent`, `quicksand-cua`) publish small stubs to PyPI and host their platform wheels on GitHub Releases (`https://microsoft.github.io/quicksand/simple/`). `quicksand install` installs any component:
 ```bash
 quicksand install qemu            # bundled QEMU binaries
-quicksand install kernel          # shared kernel + initramfs (unlocks docker://)
+quicksand install kernel          # shared kernel + initramfs (unlocks OCI container images)
 quicksand install ubuntu          # Ubuntu 24.04 headless (~48 MB wheel)
 quicksand install alpine          # Alpine 3.23 headless (~8 MB wheel)
 quicksand install alpine-desktop  # Alpine 3.23 + Xfce4
@@ -527,9 +527,9 @@ ubuntu = "quicksand_ubuntu:image"
 
 Image resolution uses these entry points to discover installed packages dynamically. Each provider implements `ImageProvider` (`typing.Protocol`) and returns a `ResolvedImage` (with `name`, `chain`, `kernel`, `initrd`, `guest_arch`, `pristine`, `config`).
 
-### Portable Single-File Images (`.qsi`) & Dockerless OCI (`docker://`)
+### OCI Registry Images & Exported Archives
 
-Images can also be distributed as single-file `.qsi` archives (uncompressed `ZIP_STORED` ZIP64 archives containing `manifest.json`, `image.qcow2`, and optional `image.kernel`/`image.initrd`) or pulled directly from OCI registries with `docker://...` (converted via a one-shot `quicksand.mkfs=1` VM without Docker). See [Docker & OCI Images: Under the Hood](docker-images.md) for the full pipeline and cache layout (`~/.quicksand/cache/oci/` and `~/.quicksand/cache/qsi/`).
+Container images can also be pulled directly from OCI registries over HTTPS without Docker (converted to ext4 via a one-shot `quicksand.mkfs=1` VM), or exported into single-file `.qsi` archives (uncompressed `ZIP_STORED` ZIP64 archives containing `manifest.json`, `image.qcow2`, and optional `image.kernel`/`image.initrd`). See [Docker & OCI Images: Under the Hood](docker-images.md) for the full pipeline and cache layout (`~/.quicksand/cache/oci/` and `~/.quicksand/cache/qsi/`).
 
 ---
 

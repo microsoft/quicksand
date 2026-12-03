@@ -1,16 +1,16 @@
 # Quicksand
 
-Quicksand is a VM harness for AI agents that works on macOS, Linux, and Windows. Boot any `docker://` OCI container image directly as an isolated Linux VM — no Docker daemon required — or use lightweight pre-built Alpine and Ubuntu images.
+Quicksand is a VM harness for AI agents that works on macOS, Linux, and Windows. Install directly from PyPI and boot any OCI or Docker container image in a real hardware-isolated Linux VM — no Docker daemon and no root required — or use lightweight pre-built Alpine and Ubuntu images.
 
 ## Quick Start
 
-**1. Install quicksand with QEMU and the shared kernel**
+**1. Install quicksand from PyPI with bundled QEMU and the shared kernel**
 
 ```bash
 pip install 'quick-sandbox[qemu,kernel]'
 ```
 
-**2. Boot any Docker / OCI image in Python (no Docker daemon needed)**
+**2. Boot any container image in Python (no Docker daemon or root needed)**
 
 ```python
 import asyncio
@@ -88,7 +88,7 @@ Each sandbox runs in a real virtual machine with hypervisor-level isolation:
 
 Key components:
 - **Bundled QEMU**: No system installation required
-- **Shared `quicksand-kernel`**: Linux kernel + initramfs (`quicksand-init`, static guest agent, `/sbin/mke2fs`) that boots unmodified `docker://` OCI images, `.qsi` archives, and shipped images
+- **Shared `quicksand-kernel`**: Linux kernel + initramfs (`quicksand-init`, static guest agent, `/sbin/mke2fs`) that boots unmodified OCI container images, local builds, and shipped images
 - **Guest agent**: Length-prefixed JSON-RPC over virtio-serial (with HTTP fallback) for command execution, argv execution, native mounts, and disk resize
 - **Disposable overlays**: Base image unchanged, writes go to temp overlay
 - **SMB/CIFS & 9p mounts**: Mount host directories into the VM
@@ -98,4 +98,4 @@ Key components:
 
 - Python 3.11+
 - No system dependencies (QEMU and `quicksand-kernel` are bundled)
-- No Docker required for `docker://` OCI images (Docker is only needed for building custom Dockerfiles locally via `quicksand dev build-image`)
+- No Docker daemon and no root required for running container images (Docker is only needed for building custom Dockerfiles locally via `quicksand dev build-image`)

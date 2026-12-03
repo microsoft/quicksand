@@ -1,10 +1,11 @@
 """
 Quicksand is a VM harness for AI agents.
 
-Boot any Docker or OCI container image directly as an isolated Linux VM without
-Docker installed, or use pre-built Alpine and Ubuntu images.
+Install directly from PyPI and boot any OCI or Docker container image in a real
+hardware-isolated Linux VM with no Docker daemon and no root required, or use
+pre-built Alpine and Ubuntu images.
 
-Quick start with zero-Docker OCI (pip install 'quick-sandbox[qemu,kernel]'):
+Quick start with any container image (pip install 'quick-sandbox[qemu,kernel]'):
     import asyncio
     from quicksand import Sandbox
 
@@ -21,17 +22,11 @@ Or with pre-built Alpine (pip install 'quick-sandbox[qemu,alpine]'):
     async with Sandbox(image="alpine") as sb:
         result = await sb.execute("cat /etc/os-release")
 
-Or with a portable .qsi archive or custom configuration:
-    from quicksand import Sandbox
-
-    async with Sandbox(image="./app.qsi", memory="2G", cpus=4) as sb:
-        result = await sb.execute("cat /etc/os-release")
-
 Install extras:
-    pip install 'quick-sandbox[qemu,kernel]'  # Bundled QEMU + shared kernel (~15 MB, unlocks docker://)
+    pip install 'quick-sandbox[qemu,kernel]'  # Bundled QEMU + shared kernel (~15 MB, OCI images)
     pip install 'quick-sandbox[qemu,alpine]'  # Bundled Alpine image (~8 MB wheel, fastest boot)
     pip install 'quick-sandbox[qemu,ubuntu]'  # Bundled Ubuntu image (~48 MB wheel)
-    pip install 'quick-sandbox[qemu,dev]'     # Build custom Dockerfiles and portable .qsi archives
+    pip install 'quick-sandbox[qemu,dev]'     # Build custom Dockerfiles and export images
 """
 
 # Re-export everything from quicksand-core

@@ -4,7 +4,7 @@ layout: home
 hero:
   name: Quicksand
   # text: Full Linux VMs from Python
-  tagline: <span>Boot any Docker/OCI container image as an isolated <a href="https://www.qemu.org">QEMU</a> Linux VM from Python. No Docker daemon, no root, no cloud.</span>
+  tagline: <span>Install directly from PyPI and boot any OCI or Docker container image in a real hardware-isolated <a href="https://www.qemu.org">QEMU</a> Linux VM. No Docker daemon, no root, no cloud.</span>
   actions:
     - theme: brand
       text: Get Started
@@ -17,14 +17,14 @@ hero:
       link: /under-the-hood/
 
 features:
-  - title: 📦 Pristine Docker / OCI Images
-    details: Pull and boot any container image via docker:// without Docker installed — even distroless or scratch images — in ~0.6s warm.
+  - title: 📦 Run Any Container Image in a Real VM
+    details: Pull and boot any container image from Docker Hub, GHCR, or any OCI registry — even distroless or scratch images — with no Docker daemon and no root (~0.6s warm).
     link: /user-guide/docker-images
   - title: ⚡ Run Commands
     details: Execute shell or direct argv commands inside a VM and get stdout, stderr, and exit code back.
     link: /user-guide/03-running-commands
   - title: 💾 Save & Rollback
-    details: Checkpoint before risky operations and revert on failure. Save progress to disk or export portable .qsi archives.
+    details: Checkpoint before risky operations and revert on failure. Save progress to disk and resume later.
     link: /user-guide/05-save-and-rollback
   - title: 🖥️ Desktop Control
     details: Take screenshots, type text, click buttons, and move the mouse through a full graphical desktop.
@@ -37,15 +37,15 @@ features:
     link: /user-guide/04-file-exchange
 ---
 
-## Example: Boot Any Docker Image Without Docker
+## Example: Install from PyPI, Boot Any Container Image
 
-Install Quicksand with QEMU and the shared Linux kernel (`quicksand-kernel`). No Docker daemon required.
+Install Quicksand directly from PyPI with bundled QEMU and the shared Linux kernel (`quicksand-kernel`). No Docker daemon and no root privileges required.
 
 ```bash
 pip install 'quick-sandbox[qemu,kernel]'
 ```
 
-Boot any OCI image from Docker Hub, GHCR, MCR, or ECR as a real hardware-accelerated Linux VM (~1.8s cold, ~0.6s warm):
+Boot any container image from Docker Hub, GHCR, MCR, or ECR in a real hardware-isolated Linux VM (~1.8s cold, ~0.6s warm):
 
 ```python
 import asyncio
@@ -64,6 +64,6 @@ async def main():
 asyncio.run(main())
 ```
 
-Prefer an offline pre-built base image instead? Install `quick-sandbox[qemu,alpine]` (~8 MB) or `quick-sandbox[qemu,ubuntu]` (~48 MB) and pass `image="alpine"` or `image="ubuntu"`. Or build a custom `Dockerfile` into a portable single-file `.qsi` archive with `quicksand dev build-image ./Dockerfile -o app.qsi`.
+Prefer an offline pre-built base image instead? Install `quick-sandbox[qemu,alpine]` (~8 MB) or `quick-sandbox[qemu,ubuntu]` (~48 MB) and pass `image="alpine"` or `image="ubuntu"`.
 
 That's it. No Docker daemon, no root, no cloud account. Just a normal user process with hypervisor-level isolation.

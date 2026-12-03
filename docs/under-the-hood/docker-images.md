@@ -24,7 +24,7 @@ Traditional VM tools bake a Linux kernel, initramfs, `systemd`/OpenRC, and an ag
 
 At boot, `quicksand-init` mounts `/dev/vda`, stages the static guest agent and on-demand `modprobe` helper into a tmpfs at `/run/quicksand`, pivots into the container rootfs, and runs the agent as a child of PID 1. Because mounts (`mount(2)`), filesystem resize (`EXT4_IOC_RESIZE_FS`), disk sync (`syncfs`), and direct argv execution (`execve`) all run inside the static musl agent, even `scratch` or distroless images work with full sandbox features.
 
-## Zero-Docker `docker://` Pull Pipeline
+## OCI Pull & Ext4 Conversion Pipeline
 
 Implemented in `packages/quicksand-core/quicksand_core/qemu/oci.py`:
 

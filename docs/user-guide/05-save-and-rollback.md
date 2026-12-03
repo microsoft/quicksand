@@ -72,7 +72,7 @@ async with Sandbox(image="my-env") as sb:
 
 Saves only capture disk state (not RAM). The VM boots fresh when loaded from a save, but all installed packages, files, and configuration are preserved.
 
-Saves work with all image sources: `docker://` OCI images, `.qsi` archives, local built images, and packaged images.
+Saves work with all image sources: OCI container images, exported `.qsi` archives, local built images, and packaged images.
 
 ::: warning Compatibility with legacy pre-pristine saves
 Saves created with older pre-pristine packaged images (which used embedded per-image kernels and legacy disk layouts) cannot be loaded onto the current pristine base images booted with `quicksand-kernel`. Quicksand validates base image digests on load and rejects incompatible legacy saves with a clear error; recreate those saves on the current images.

@@ -4,7 +4,7 @@
 
 ## Install quicksand
 
-To boot any `docker://` OCI container image directly with zero Docker required:
+Install directly from PyPI to boot any OCI or Docker container image in a real hardware-isolated Linux VM — no Docker daemon and no root required:
 
 ```bash
 pip install 'quick-sandbox[qemu,kernel]'
@@ -46,7 +46,7 @@ See [Requirements](#requirements) for platform compatibility.
 
 ```bash
 quicksand install qemu       # Bundled QEMU (~15-44 MB depending on platform)
-quicksand install kernel     # Shared Linux kernel + initramfs (~15 MB) — unlocks docker://
+quicksand install kernel     # Shared Linux kernel + initramfs (~15 MB) — unlocks OCI container images
 quicksand install alpine     # Alpine 3.23 headless (~8 MB, pulls kernel)
 quicksand install ubuntu     # Ubuntu 24.04 headless (~48 MB, pulls kernel)
 ```
@@ -77,7 +77,7 @@ async with Sandbox(image="ubuntu") as sb:
 
 ### Shared Kernel (`quicksand install kernel`)
 
-`quicksand-kernel` (~15 MB wheel) bundles Alpine's `linux-virt` kernel (~10 MB) and an initramfs (~4 MB) containing `quicksand-init`, the static guest agent, `/sbin/mke2fs`, and virtio/ext4/9p/cifs/desktop kernel modules. Every `docker://` OCI image, `.qsi` archive, local build, and shipped image package boots with `quicksand-kernel`.
+`quicksand-kernel` (~15 MB wheel) bundles Alpine's `linux-virt` kernel (~10 MB) and an initramfs (~4 MB) containing `quicksand-init`, the static guest agent, `/sbin/mke2fs`, and virtio/ext4/9p/cifs/desktop kernel modules. Every OCI container image, local build, exported archive, and shipped image package boots with `quicksand-kernel`.
 
 ### Pre-built Images
 
@@ -116,18 +116,18 @@ If this prints a Linux kernel version, everything is working.
 - **Python 3.11+**
 - **macOS, Linux, or Windows.** Hardware acceleration is auto-detected (HVF on macOS, KVM on Linux, WHPX on Windows). Software emulation (TCG) is used as a fallback but is much slower.
 - **No root/admin.** QEMU runs as a normal user process.
-- **No Docker required for running images.** Even `docker://` OCI registry images are pulled over HTTPS and converted to ext4 inside a one-shot `quicksand-kernel` VM with zero Docker dependency. Docker is only needed if you want to *build* custom Dockerfiles locally with `quicksand dev build-image`.
+- **No Docker required for running images.** OCI registry images are pulled over HTTPS and converted to ext4 inside a one-shot `quicksand-kernel` VM with zero Docker dependency. Docker is only needed if you want to *build* custom Dockerfiles locally with `quicksand dev build-image`.
 
 Use native ARM64 Python on Windows ARM64. The current Windows QEMU wheels each
 contain one architecture; emulated x86_64 Python selects the x64 wheel rather
 than the ARM64 binaries needed by the host. Linux quicksand-qemu 0.5.12 wheels require
 glibc 2.38 or newer; use a compatible system QEMU on older Linux distributions.
 
-## Custom Dockerfiles & `.qsi` archives
+## Building from a local Dockerfile
 
-To boot existing registry images (`docker://...`), you only need `quick-sandbox[qemu,kernel]` — no Docker required.
+To run existing registry images, you only need `quick-sandbox[qemu,kernel]` — no Docker daemon and no root required.
 
-To build from a local `Dockerfile` or export portable single-file `.qsi` archives, install the `dev` extra (which requires Docker on the host):
+To build from a local `Dockerfile` (or export an image to a single-file `.qsi` archive), install the `dev` extra (which requires Docker on the host):
 
 ```bash
 pip install 'quick-sandbox[qemu,dev]'
@@ -135,7 +135,7 @@ quicksand dev build-image ./Dockerfile --name my-tool
 quicksand dev build-image ./Dockerfile -o app.qsi
 ```
 
-See [Docker & OCI Images](docker-images.md) for the full guide covering `docker://`, custom Dockerfiles, `.qsi` archives, and registry authentication.
+See [Docker & OCI Images](docker-images.md) for the full guide covering registry images, custom Dockerfiles, `.qsi` export, and registry authentication.
 
 ## Using system QEMU
 
