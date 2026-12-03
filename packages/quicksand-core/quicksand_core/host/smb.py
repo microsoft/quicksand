@@ -52,7 +52,7 @@ class SMBServer(ABC):
         ...
 
     @abstractmethod
-    def add_share(self, host_path: str, readonly: bool = False) -> str:
+    def add_share(self, host_path: str | os.PathLike[str], readonly: bool = False) -> str:
         """Add an SMB share for a host directory.
 
         Args:
@@ -146,17 +146,18 @@ class _ConfigBackedSMBServer(SMBServer):
                 self._temp_dir = None
             self._config_path = None
 
-    def add_share(self, host_path: str, readonly: bool = False) -> str:
+    def add_share(self, host_path: str | os.PathLike[str], readonly: bool = False) -> str:
+        host_path_str = os.fspath(host_path)
         share_name = f"QUICKSAND_{secrets.token_hex(8)}"
-        Path(host_path).mkdir(parents=True, exist_ok=True)
+        Path(host_path_str).mkdir(parents=True, exist_ok=True)
         with self._lock:
             shares = {
                 **self._shares,
-                share_name: ShareConfig(host_path=host_path, readonly=readonly),
+                share_name: ShareConfig(host_path=host_path_str, readonly=readonly),
             }
             self._write_config(shares)
             self._shares = shares
-        logger.info("Added share %s -> %s (readonly=%s)", share_name, host_path, readonly)
+        logger.info("Added share %s -> %s (readonly=%s)", share_name, host_path_str, readonly)
         return share_name
 
     def remove_share(self, share_name: str) -> None:
@@ -227,10 +228,11 @@ class WindowsSMBServer(SMBServer):
             self.remove_share(share_name)
         logger.info("Windows SMB shares cleaned up")
 
-    def add_share(self, host_path: str, readonly: bool = False) -> str:
+    def add_share(self, host_path: str | os.PathLike[str], readonly: bool = False) -> str:
+        host_path_str = os.fspath(host_path)
         share_name = f"QUICKSAND_{secrets.token_hex(8)}"
 
-        path = str(Path(host_path).resolve())
+        path = str(Path(host_path_str).resolve())
         Path(path).mkdir(parents=True, exist_ok=True)
 
         # Remove existing share if present
@@ -252,7 +254,7 @@ class WindowsSMBServer(SMBServer):
         if result.returncode != 0:
             raise RuntimeError(f"Failed to create SMB share: {result.stderr}")
 
-        self._shares[share_name] = {"host_path": host_path, "readonly": readonly}
+        self._shares[share_name] = {"host_path": host_path_str, "readonly": readonly}
         logger.info("Created SMB share %s -> %s (readonly=%s)", share_name, path, readonly)
         return share_name
 

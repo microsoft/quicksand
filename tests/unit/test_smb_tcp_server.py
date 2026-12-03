@@ -118,6 +118,19 @@ class TestShareConfig:
         tcp_server.add_share(str(target), readonly=False)
         assert target.is_dir()
 
+    def test_add_share_and_mount_accept_path_objects(self, tcp_server, tmp_path):
+        from quicksand_core import Mount
+
+        mount = Mount(host=tmp_path, guest="/mnt/data", readonly=True)
+        assert mount.host == str(tmp_path)
+        assert isinstance(mount.host, str)
+
+        name = tcp_server.add_share(tmp_path, readonly=True)
+        shares = tcp_server.list_shares()
+        assert len(shares) == 1
+        assert shares[0]["share_name"] == name
+        assert shares[0]["host_path"] == str(tmp_path)
+
     def test_failed_revocation_is_not_reported_as_removed(self, tcp_server, tmp_path):
         name = tcp_server.add_share(str(tmp_path))
         with (

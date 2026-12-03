@@ -13,6 +13,7 @@ Platform and Architecture enums are in platform.py.
 from __future__ import annotations
 
 import ipaddress
+import os
 import subprocess
 import sys
 import warnings
@@ -45,10 +46,13 @@ virtio-9p device configured at QEMU startup (permanent, no network required)."""
 class Mount:
     """Specification for mounting a host directory into the guest."""
 
-    host: str
+    host: str | Path
     guest: str
     readonly: bool = False
     type: MountType = "cifs"
+
+    def __post_init__(self) -> None:
+        self.host = os.fspath(self.host)
 
 
 # =============================================================================

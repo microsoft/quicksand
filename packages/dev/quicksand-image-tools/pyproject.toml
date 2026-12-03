@@ -16,9 +16,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["quicksand_image_tools"]
-artifacts = [
-  "quicksand_image_tools/quicksand-guest-agent/**/*",
-]
 exclude = [
   "quicksand_image_tools/quicksand-guest-agent/target",
 ]

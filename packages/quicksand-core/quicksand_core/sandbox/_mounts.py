@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import shlex
 import sys
 
@@ -257,7 +258,9 @@ class _MountMixin(_SandboxProtocol):
     # Dynamic mount API
     # ------------------------------------------------------------------
 
-    async def mount(self, host: str, guest: str, readonly: bool = False) -> MountHandle:
+    async def mount(
+        self, host: str | os.PathLike[str], guest: str, readonly: bool = False
+    ) -> MountHandle:
         """Mount a host directory into the running sandbox.
 
         Can be called any time after start(). Uses CIFS over QEMU slirp networking.
@@ -283,8 +286,9 @@ class _MountMixin(_SandboxProtocol):
                 "NONE disables networking entirely."
             )
 
+        host_str = os.fspath(host)
         server = self._ensure_smb_server()
-        share_name = server.add_share(host, readonly)
+        share_name = server.add_share(host_str, readonly)
 
         try:
             await self._mount_cifs_share(share_name, guest, readonly)
@@ -293,7 +297,7 @@ class _MountMixin(_SandboxProtocol):
             raise
 
         handle = MountHandle(
-            host=host,
+            host=host_str,
             guest=guest,
             readonly=readonly,
             _share_name=share_name,
