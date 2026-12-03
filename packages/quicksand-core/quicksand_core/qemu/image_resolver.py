@@ -161,6 +161,9 @@ def _verify_packaged_image_sha256(
     if cache_key in _VERIFIED_PACKAGED_DIGESTS:
         return expected_sha, stat_id
     with image_path.open("rb") as f:
+        header = f.read(80)
+        _validate_standalone_qcow2_header(header, image_path)
+        f.seek(0)
         actual_sha = hashlib.file_digest(f, "sha256").hexdigest()
     st_after = image_path.stat()
     if (
@@ -278,6 +281,14 @@ def _load_packaged_image_config(
             if verified_stats_out is not None and verified_stat is not None:
                 verified_stats_out[image_path] = verified_stat
 
+        if require_manifest and (
+            not isinstance(data, dict) or not isinstance(data.get("config"), dict)
+        ):
+            raise RuntimeError(
+                f"Packaged image manifest {manifest_path} is missing a valid 'config' object. "
+                "Rebuild or reinstall the image package."
+            )
+
         try:
             if isinstance(data, dict) and "config" in data:
                 return ImageConfig.model_validate(data["config"])
@@ -379,7 +390,6 @@ def resolve_packaged_image(
             f"  quicksand install {package_name}"
         )
 
-    _validate_standalone_qcow2(image_path)
     kernel, initrd = _get_quicksand_kernel(name, resolved_arch)
     verified_stats: dict[Path, tuple[int, int, int, int]] = {}
     image_config = _load_packaged_image_config(
@@ -390,6 +400,8 @@ def resolve_packaged_image(
         package_name=package_name,
         verified_stats_out=verified_stats,
     )
+    if image_path not in verified_stats:
+        _validate_standalone_qcow2(image_path)
     return ResolvedImage(
         name=name,
         chain=[image_path],
@@ -530,16 +542,8 @@ def _verify_manifest_digests_with_stats(
 _QCOW2_MAGIC = b"QFI\xfb"
 
 
-def _validate_standalone_qcow2(qcow2: Path) -> None:
-    """Reject qcow2 images that reference an external backing file or data file.
-
-    A local image in a workspace (e.g. a cloned repository's ``.quicksand/images/``)
-    must be a standalone disk. Allowing arbitrary ``backing_file`` or external
-    ``data_file`` headers would let QEMU read arbitrary host files as guest disk
-    blocks.
-    """
-    with qcow2.open("rb") as fh:
-        header = fh.read(80)
+def _validate_standalone_qcow2_header(header: bytes, qcow2: Path) -> None:
+    """Validate an already-read qcow2 header has no external backing/data file."""
     if len(header) < 72 or header[:4] != _QCOW2_MAGIC:
         return
     version = struct.unpack(">I", header[4:8])[0]
@@ -557,6 +561,19 @@ def _validate_standalone_qcow2(qcow2: Path) -> None:
                 f"Local image disk {qcow2} uses an external qcow2 data_file, "
                 "which is not permitted in local images."
             )
+
+
+def _validate_standalone_qcow2(qcow2: Path) -> None:
+    """Reject qcow2 images that reference an external backing file or data file.
+
+    A local image in a workspace (e.g. a cloned repository's ``.quicksand/images/``)
+    must be a standalone disk. Allowing arbitrary ``backing_file`` or external
+    ``data_file`` headers would let QEMU read arbitrary host files as guest disk
+    blocks.
+    """
+    with qcow2.open("rb") as fh:
+        header = fh.read(80)
+    _validate_standalone_qcow2_header(header, qcow2)
 
 
 def _sorted_save_overlays(overlays_dir: Path) -> list[Path]:

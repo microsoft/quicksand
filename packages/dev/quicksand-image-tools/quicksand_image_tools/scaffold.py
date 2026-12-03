@@ -66,7 +66,7 @@ def scaffold(
         | {f"com{i}" for i in range(1, 10)}
         | {f"lpt{i}" for i in range(1, 10)}
     )
-    if name.lower() in _windows_reserved or pkg_under.lower() in _windows_reserved:
+    if name in _windows_reserved:
         raise ValueError(
             f"Package name {name!r} uses a Windows-reserved device name; "
             "choose a distinct name (e.g. quicksand-<name>)."

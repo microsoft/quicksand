@@ -34,6 +34,11 @@ packages build on GitHub-hosted runners (`ubuntu-24.04`, `ubuntu-24.04-arm`,
 `macos-15`, `windows-2025`, and `windows-11-arm`) because all images build
 purely via Docker without requiring hardware virtualization.
 
+Platform image wheels bundle a standalone compressed qcow2 rootfs and are
+published as GitHub Release assets (pure-Python stub wheels on PyPI download
+them via `quicksand install`). Verify built wheel sizes stay within the 2 GiB
+GitHub Release per-asset limit when adding large packages to image Dockerfiles.
+
 Build jobs use uv 0.13.4 and install `quick-sandbox`, its extras, and the explicit
 `dev` group containing the release CLI. Azure runner-management dependencies are
 not needed to build wheels and are intentionally excluded from this bootstrap

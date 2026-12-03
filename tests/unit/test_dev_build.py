@@ -2900,7 +2900,9 @@ async def test_sandbox_start_guards_shipped_desktop_wait_for_restored_save(tmp_p
     monkeypatch.setattr(sb, "execute", _capture_exec)
     await sb.start()
     assert len(seen_cmds) == 1
+    assert "[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ]" in seen_cmds[0]
     assert "grep -q /run/quicksand/desktop-ready /etc/quicksand/boot" in seen_cmds[0]
+    assert "__QUICKSAND_DESKTOP_WAIT_SKIPPED__" in seen_cmds[0]
     assert "while [ ! -f /run/quicksand/desktop-ready ]" in seen_cmds[0]
 
 
@@ -3177,10 +3179,29 @@ def test_require_manifest_rejects_corrupt_wrong_arch_and_missing_digest(tmp_path
 
     good_sha = hashlib.sha256(bytes(hdr)).hexdigest()
     manifest.write_text(json.dumps({"arch": "amd64", "image_sha256": good_sha, "config": []}))
-    with pytest.raises(RuntimeError, match="invalid config"):
+    with pytest.raises(RuntimeError, match="missing a valid 'config' object"):
         ir.resolve_packaged_image(
             "demo", "quicksand-demo", images_dir, arch="amd64", require_manifest=True
         )
+
+    # Missing "config" key entirely must also fail strict validation.
+    manifest.write_text(json.dumps({"arch": "amd64", "image_sha256": good_sha}))
+    with pytest.raises(RuntimeError, match="missing a valid 'config' object"):
+        ir.resolve_packaged_image(
+            "demo", "quicksand-demo", images_dir, arch="amd64", require_manifest=True
+        )
+
+    # qcow2 with backing_file header must fail during digest verification on the same open fd.
+    backing_hdr = bytearray(hdr)
+    struct.pack_into(">QI", backing_hdr, 8, 1024, 16)
+    disk.write_bytes(bytes(backing_hdr))
+    backing_sha = hashlib.sha256(bytes(backing_hdr)).hexdigest()
+    manifest.write_text(json.dumps({"arch": "amd64", "image_sha256": backing_sha, "config": {}}))
+    with pytest.raises(ValueError, match="backing_file"):
+        ir.resolve_packaged_image(
+            "demo", "quicksand-demo", images_dir, arch="amd64", require_manifest=True
+        )
+    disk.write_bytes(bytes(hdr))
 
     # Arch-specific manifest-arm64.json declaring wrong arch must also fail.
     manifest.unlink()
