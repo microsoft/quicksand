@@ -1750,8 +1750,6 @@ def test_stage_preserves_ignored_intermediate_dockerfile_symlink_chain(tmp_path)
 
 def test_find_packaged_qcow2_checks_arch_for_fixed_filename(tmp_path):
     """Fixed filename='image.qcow2' respects manifest/host architecture guard."""
-    import json
-
     from quicksand_core.qemu.image_resolver import _find_packaged_qcow2
 
     images_dir = tmp_path / "images"
@@ -1772,6 +1770,84 @@ def test_find_packaged_qcow2_checks_arch_for_fixed_filename(tmp_path):
         )
         is None
     )
+
+
+def test_build_image_writes_arch_to_manifest_on_fresh_and_cached_builds(tmp_path, monkeypatch):
+    """build_image records top-level arch in manifest.json on both fresh and cached runs."""
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    (ctx / "Dockerfile").write_text("FROM scratch\n")
+    out = tmp_path / "out" / "image.qcow2"
+    manifest = tmp_path / "out" / "manifest.json"
+
+    monkeypatch.setattr(build_mod, "_run_docker_build", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        build_mod, "_inspect_oci_config", lambda *a, **kw: {"WorkingDir": "/workspace"}
+    )
+    monkeypatch.setattr(
+        build_mod,
+        "_create_and_export_container",
+        lambda tag, tmpdir, platform=None: (tmpdir / "rootfs.tar").write_bytes(b"tar"),
+    )
+    monkeypatch.setattr(
+        build_mod,
+        "rootfs_tar_to_qcow2",
+        lambda tar, target, log=None, min_fs_size_mb=None: target.write_bytes(b"qcow2"),
+    )
+    monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
+
+    build_mod.build_image(ctx, output_path=out, manifest_path=manifest, platform="linux/arm64")
+    fresh_data = json.loads(manifest.read_text())
+    assert fresh_data["arch"] == "arm64"
+    assert fresh_data["config"] == {"WorkingDir": "/workspace"}
+
+    manifest.unlink()
+    build_mod.build_image(ctx, output_path=out, manifest_path=manifest, platform="linux/arm64")
+    cached_data = json.loads(manifest.read_text())
+    assert cached_data["arch"] == "arm64"
+    assert cached_data["config"] == {"WorkingDir": "/workspace"}
+
+
+def test_build_image_default_cache_retries_on_mid_build_context_change(tmp_path, monkeypatch):
+    """Default-cache mode removes stale hash-named qcow2 and retries on mid-build context change."""
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    (ctx / "Dockerfile").write_text("FROM scratch\n")
+    data_file = ctx / "data.txt"
+    data_file.write_text("v1")
+    cache_dir = tmp_path / "cache"
+
+    build_calls = 0
+
+    def _fake_docker_build(*a, **kw):
+        nonlocal build_calls
+        build_calls += 1
+        if build_calls == 1:
+            data_file.write_text("v2")
+
+    monkeypatch.setattr(build_mod, "_run_docker_build", _fake_docker_build)
+    monkeypatch.setattr(
+        build_mod,
+        "_create_and_export_container",
+        lambda tag, tmpdir, platform=None: (tmpdir / "rootfs.tar").write_bytes(b"tar"),
+    )
+    monkeypatch.setattr(
+        build_mod,
+        "rootfs_tar_to_qcow2",
+        lambda tar, target, log=None, min_fs_size_mb=None: target.write_bytes(b"qcow2"),
+    )
+    monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
+
+    result = build_mod.build_image(ctx, cache_dir=cache_dir, platform="linux/amd64")
+    assert build_calls == 2
+    assert result.exists()
+    # Only the final, certified hash-named qcow2 should remain in cache_dir.
+    assert list(cache_dir.glob("custom-*.qcow2")) == [result]
+    assert result.with_name(result.name + ".buildhash").exists()
 
 
 def test_dockerignore_char_class_escaping_and_unknown_posix_class():

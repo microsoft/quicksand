@@ -45,7 +45,7 @@ Everything from [quicksand-agent](quicksand-agent) (Python 3.12, uv, requests, p
 - **noVNC** web client on port 6080
 - **Fonts** (Liberation, Noto Color Emoji)
 
-All services (Xvfb, x11vnc, websockify/noVNC, and Chromium) are started automatically at boot by `/etc/quicksand/boot` (run by `quicksand-init`, with logs written to `/var/log/quicksand-boot.log`) rather than systemd units.
+All services (Xvfb, x11vnc, websockify/noVNC, and Chromium) are started automatically at boot by `/etc/quicksand/boot` (run by `quicksand-init`, with boot hook lifecycle messages written to `/var/log/quicksand-boot.log`) rather than systemd units.
 
 ## License
 

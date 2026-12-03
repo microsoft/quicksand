@@ -52,7 +52,7 @@ Any container image works, including Alpine, Ubuntu, Debian, distroless, and scr
 
 For every local image the manifest records the Docker image's `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, and `CMD`, available on a running sandbox as `sb.image_config` (including `sb.image_config.default_command`). `execute()` applies `ENV` and uses `WORKDIR` as the default working directory. `USER` is recorded rather than applied automatically; pass `user=` explicitly (accepting usernames, numeric UIDs, or `user:group` / `uid:gid` pairs, e.g. `user=sb.image_config.user`) to drop privileges.
 
-Pristine images run commands as root and carry no `sudo`, `mount`, or `resize2fs`. The guest agent in `quicksand-kernel` mounts shares, grows the root filesystem, and flushes disks through syscalls, so host mounts, `disk_size`, and `save()` all work. Images without `/bin/sh` run commands through the list form, `execute(["/usr/bin/python3", "-c", "..."])`, which runs the program directly.
+Pristine images run commands as root and do not require `sudo`, `mount`, or `resize2fs`. The guest agent in `quicksand-kernel` mounts shares, grows the root filesystem, and flushes disks through syscalls, so host mounts, `disk_size`, and `save()` all work. Images without `/bin/sh` run commands through the list form, `execute(["/usr/bin/python3", "-c", "..."])`, which runs the program directly.
 
 Each stored image is a directory:
 

@@ -34,12 +34,17 @@ dbus-daemon --system --fork || echo "quicksand-boot: warning: dbus-daemon failed
 XAUTH_FILE=/home/quicksand/.Xauthority
 rm -f "$XAUTH_FILE"
 COOKIE=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
-touch "$XAUTH_FILE"
-chown quicksand:quicksand "$XAUTH_FILE"
-chmod 0600 "$XAUTH_FILE"
-xauth -f "$XAUTH_FILE" add :0 . "$COOKIE"
-chown quicksand:quicksand "$XAUTH_FILE"
-chmod 0600 "$XAUTH_FILE"
+if [ "${#COOKIE}" -ne 32 ] \
+    || ! touch "$XAUTH_FILE" \
+    || ! chown quicksand:quicksand "$XAUTH_FILE" \
+    || ! chmod 0600 "$XAUTH_FILE" \
+    || ! xauth -f "$XAUTH_FILE" add :0 . "$COOKIE" \
+    || ! chown quicksand:quicksand "$XAUTH_FILE" \
+    || ! chmod 0600 "$XAUTH_FILE" \
+    || ! xauth -f "$XAUTH_FILE" list :0 | grep -q "$COOKIE"; then
+    echo "quicksand-boot: failed to initialize $XAUTH_FILE; refusing to start Xorg" >&2
+    exit 1
+fi
 
 exec 3>&1
 

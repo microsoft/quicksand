@@ -644,6 +644,17 @@ def _write_text_atomic(path: Path, text: str) -> None:
         raise
 
 
+def _platform_image_arch(platform_str: str) -> str | None:
+    """Extract normalized image arch (``amd64`` / ``arm64``) from a Docker platform string."""
+    parts = [p.strip().lower() for p in platform_str.split("/") if p.strip()]
+    arch = parts[1] if len(parts) >= 2 else (parts[0] if parts else "")
+    if arch in ("arm64", "aarch64"):
+        return "arm64"
+    if arch in ("amd64", "x86_64"):
+        return "amd64"
+    return arch or None
+
+
 def _default_host_platform() -> str:
     """Return the concrete Linux Docker platform for the current native host."""
     from quicksand_core.host.arch import _detect_architecture
@@ -883,6 +894,13 @@ def build_image(
     effective_platform = (
         platform or os.environ.get("DOCKER_DEFAULT_PLATFORM") or ""
     ).strip() or _default_host_platform()
+    target_arch = _platform_image_arch(effective_platform)
+
+    def _manifest_payload(cfg: dict) -> str:
+        payload: dict[str, object] = {"config": cfg}
+        if target_arch is not None:
+            payload["arch"] = target_arch
+        return json.dumps(payload, indent=2) + "\n"
 
     def _compute_hash() -> str:
         return _context_hash(
@@ -895,6 +913,8 @@ def build_image(
             forward_python_indexes=forward_python_indexes,
         )
 
+    max_content_retries = 3
+    content_retries = 0
     while True:
         if not explicit_output:
             initial_hash: str | None = _compute_hash()
@@ -939,9 +959,7 @@ def build_image(
                     log.info("Rebuilding image (%s): %s", reason, target_output)
                 else:
                     if manifest_path is not None:
-                        _write_text_atomic(
-                            manifest_path, json.dumps({"config": cached_config}, indent=2) + "\n"
-                        )
+                        _write_text_atomic(manifest_path, _manifest_payload(cached_config or {}))
                     log.info("Using cached image: %s", target_output)
                     return target_output
 
@@ -1024,8 +1042,7 @@ def build_image(
                     )
 
                     if manifest_path is not None:
-                        manifest_json = json.dumps({"config": oci_config or {}}, indent=2) + "\n"
-                        _write_text_atomic(manifest_path, manifest_json)
+                        _write_text_atomic(manifest_path, _manifest_payload(oci_config or {}))
 
                 finally:
                     log.info("[4/5] Cleaning up...")
@@ -1043,6 +1060,17 @@ def build_image(
                     content_hash,
                     oci_config=(oci_config or {}) if manifest_path is not None else None,
                 )
+            elif not explicit_output:
+                target_output.unlink(missing_ok=True)
+                hash_sidecar.unlink(missing_ok=True)
+                content_retries += 1
+                if content_retries >= max_content_retries:
+                    raise RuntimeError(
+                        "Build context kept changing during build after "
+                        f"{max_content_retries} attempts"
+                    )
+                log.warning("Build context changed during build; retrying under updated cache key")
+                continue
             else:
                 log.warning(
                     "Build context changed during build; skipping cache certification for %s",

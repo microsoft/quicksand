@@ -432,7 +432,7 @@ A directory at `.quicksand/sandboxes/<name>/` containing:
 - `overlays/0.qcow2` — bottom overlay (backed by the base image)
 - `overlays/1.qcow2`, `overlays/2.qcow2`, ... — subsequent overlays in the chain (each backed by the previous)
 
-The overlay chain is stored bottom-to-top. `overlays/0.qcow2` is backed by the base image, and each subsequent overlay is backed by the previous one. Only session-local overlays are stored. Overlays from installed packages are resolved by name at load time. On restore, backing file paths are fixed via `qemu-img rebase -u`.
+The overlay chain is stored bottom-to-top. `overlays/0.qcow2` is backed by the base image, and each subsequent overlay is backed by the previous one. Only session-local overlays are stored. On restore, backing file paths are fixed via `qemu-img rebase -u`.
 
 `save()` returns a `SaveManifest` with fields: `version`, `config` (`SandboxConfig`), `arch`.
 
