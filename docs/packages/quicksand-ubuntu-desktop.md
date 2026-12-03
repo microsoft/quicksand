@@ -65,7 +65,7 @@ Firefox distrusts the compromised eMudhra intermediate certificates, including t
 | Display | Enabled (always) |
 | Boot timeout | 60s |
 | Boot | `quicksand-init` + `/etc/quicksand/boot` |
-| Distribution | >100 MB platform wheel via GitHub Releases (+ PyPI stub and ~15 MB shared `quicksand-kernel`) |
+| Distribution | ~320 MB platform wheel via GitHub Releases (+ PyPI stub and ~16 MB shared `quicksand-kernel`) |
 
 ## Desktop API
 

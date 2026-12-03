@@ -43,7 +43,7 @@ asyncio.run(main())
 | Display | Enabled (always) |
 | Boot timeout | 60s |
 | Boot | `quicksand-init` + `/etc/quicksand/boot` |
-| Wheel size | ~330 MB (+ ~15 MB shared `quicksand-kernel`; GitHub Releases + PyPI stub) |
+| Wheel size | ~340 MB (+ ~16 MB shared `quicksand-kernel`; GitHub Releases + PyPI stub) |
 
 ## License
 

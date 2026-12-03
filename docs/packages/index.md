@@ -18,10 +18,10 @@ Quicksand is a monorepo with 14 packages organized into three groups.
 |---------|-----------|
 | [quicksand-ubuntu](quicksand-ubuntu.md) | Ubuntu 24.04 headless (~48 MB wheel, PyPI) |
 | [quicksand-alpine](quicksand-alpine.md) | Alpine 3.23 headless (~8 MB wheel, PyPI) |
-| [quicksand-ubuntu-desktop](quicksand-ubuntu-desktop.md) | Ubuntu 24.04 + Xfce4 + Firefox ESR |
-| [quicksand-alpine-desktop](quicksand-alpine-desktop.md) | Alpine 3.23 + Xfce4 + Chromium (~330 MB wheel) |
-| [quicksand-agent](quicksand-agent.md) | Ubuntu 24.04 + Python 3.12, uv, build tools |
-| [quicksand-cua](quicksand-cua.md) | Ubuntu 24.04 + Python 3.12, Xvfb, x11vnc, noVNC, Playwright, Chromium |
+| [quicksand-ubuntu-desktop](quicksand-ubuntu-desktop.md) | Ubuntu 24.04 + Xfce4 + Firefox ESR (~320 MB wheel) |
+| [quicksand-alpine-desktop](quicksand-alpine-desktop.md) | Alpine 3.23 + Xfce4 + Chromium (~340 MB wheel) |
+| [quicksand-agent](quicksand-agent.md) | Ubuntu 24.04 + Python 3.12, uv, build tools (~330 MB wheel) |
+| [quicksand-cua](quicksand-cua.md) | Ubuntu 24.04 + Python 3.12, Xvfb, x11vnc, noVNC, Playwright, Chromium (~770 MB wheel) |
 
 ## Dev tools
 

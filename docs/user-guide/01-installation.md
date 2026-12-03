@@ -85,10 +85,10 @@ async with Sandbox(image="ubuntu") as sb:
 |-------|-----------|--------------------|-----------------|---------|
 | `alpine` | `alpine` | ~8 MB | Direct PyPI wheel | No |
 | `ubuntu` | `ubuntu` | ~48 MB | Direct PyPI wheel | No |
-| `alpine-desktop` | `alpine-desktop` | ~330 MB | PyPI stub + GitHub Releases | Yes |
-| `ubuntu-desktop` | `ubuntu-desktop` | >100 MB | PyPI stub + GitHub Releases | Yes |
-| `quicksand-agent` | `agent` | >100 MB | PyPI stub + GitHub Releases | No |
-| `quicksand-cua` | `cua` | >100 MB | PyPI stub + GitHub Releases | No |
+| `alpine-desktop` | `alpine-desktop` | ~340 MB | PyPI stub + GitHub Releases | Yes |
+| `ubuntu-desktop` | `ubuntu-desktop` | ~320 MB | PyPI stub + GitHub Releases | Yes |
+| `quicksand-agent` | `agent` | ~330 MB | PyPI stub + GitHub Releases | No |
+| `quicksand-cua` | `cua` | ~770 MB | PyPI stub + GitHub Releases | No |
 
 `quicksand install` accepts multiple names, for example
 `quicksand install qemu ubuntu alpine`.

@@ -7,9 +7,7 @@
 
 ![Quicksand](docs/banner-light.png)
 
-**Quicksand lets you boot any OCI or Docker container image in a real hardware-isolated Linux VM** on macOS, Windows, or Linux. Install directly from PyPI. No Docker daemon, no root privileges, and no system dependencies required.
-
-Built for sandboxing AI agents, Quicksand runs unmodified container images from Docker Hub, GHCR, MCR, ECR, or any OCI registry (including distroless and `scratch`), plus lightweight pre-built Alpine and Ubuntu [QEMU](https://www.qemu.org) VMs across x86_64 and ARM64, all through an async Python API.
+**Quicksand lets you boot any OCI or Docker container image in a real hardware-isolated Linux VM on macOS, Windows, or Linux.** Install directly from PyPI with no Docker daemon, no root privileges, and no system dependencies. Built for sandboxing AI agents, it runs unmodified images from any container registry (even distroless and `scratch`) alongside pre-built Alpine and Ubuntu [QEMU](https://www.qemu.org) VMs on x86_64 and ARM64, all through an async Python API.
 
 ## 🤝 Notable Projects
 
@@ -242,10 +240,10 @@ In addition to pulling any container image from an OCI registry (or building fro
 |-------|-----------------|--------------------|------------|
 | `alpine` | `quicksand install alpine` | ~8 MB (PyPI) | Alpine 3.23 headless (fastest boot) |
 | `ubuntu` | `quicksand install ubuntu` | ~48 MB (PyPI) | Ubuntu 24.04 headless |
-| `alpine-desktop` | `quicksand install alpine-desktop` | ~330 MB | Alpine 3.23 + Xfce4 + Chromium |
-| `ubuntu-desktop` | `quicksand install ubuntu-desktop` | >100 MB | Ubuntu 24.04 + Xfce4 + Firefox ESR |
-| `quicksand-agent` | `quicksand install agent` | >100 MB | Ubuntu 24.04 + Python 3.12, uv, build-essential, requests, pyyaml, ddgs, markitdown |
-| `quicksand-cua` | `quicksand install cua` | >100 MB | Ubuntu 24.04 + Python 3.12, Xvfb, x11vnc, noVNC, Playwright, Chromium |
+| `alpine-desktop` | `quicksand install alpine-desktop` | ~340 MB | Alpine 3.23 + Xfce4 + Chromium |
+| `ubuntu-desktop` | `quicksand install ubuntu-desktop` | ~320 MB | Ubuntu 24.04 + Xfce4 + Firefox ESR |
+| `quicksand-agent` | `quicksand install agent` | ~330 MB | Ubuntu 24.04 + Python 3.12, uv, build-essential, requests, pyyaml, ddgs, markitdown |
+| `quicksand-cua` | `quicksand install cua` | ~770 MB | Ubuntu 24.04 + Python 3.12, Xvfb, x11vnc, noVNC, Playwright, Chromium |
 
 `quicksand-alpine`, `quicksand-ubuntu`, and `quicksand-kernel` are well under PyPI's 100 MB wheel limit and install directly from PyPI. Larger desktop, agent, and CUA wheels (>100 MB) are hosted on GitHub Releases and downloaded automatically via `quicksand install` or on first use.
 
