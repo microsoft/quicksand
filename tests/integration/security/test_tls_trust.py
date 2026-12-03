@@ -36,15 +36,6 @@ def _local_image_files() -> Iterator[None]:
     original_resolve = ImageResolver.resolve
 
     def _resolve_qcow2_file(path: Path, name: str, *, arch: str | None = None) -> ResolvedImage:
-        kernel = path.with_suffix(".kernel")
-        if kernel.is_file():
-            initrd = path.with_suffix(".initrd")
-            return ResolvedImage(
-                name=name,
-                chain=[path],
-                kernel=kernel,
-                initrd=initrd if initrd.is_file() else None,
-            )
         from quicksand_core.host.arch import Architecture, _detect_architecture
         from quicksand_core.qemu.image_resolver import _load_packaged_image_config
         from quicksand_kernel import get_kernel

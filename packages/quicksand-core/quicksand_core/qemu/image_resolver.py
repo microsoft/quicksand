@@ -134,7 +134,11 @@ def resolve_packaged_image(
 
     resolved_filename = filename.format(arch=resolved_arch) if filename is not None else None
     image_path = _find_packaged_qcow2(images_dir, name, resolved_arch, filename=resolved_filename)
-    available = list(images_dir.glob("*.qcow2")) if images_dir.exists() else []
+    available = (
+        [p for p in images_dir.glob("*.qcow2") if not p.name.startswith(".")]
+        if images_dir.exists()
+        else []
+    )
     if image_path is None and not available and resolved_arch == host_arch:
         from .._auto_install import auto_install_images
 
@@ -142,7 +146,11 @@ def resolve_packaged_image(
             image_path = _find_packaged_qcow2(
                 images_dir, name, resolved_arch, filename=resolved_filename
             )
-            available = list(images_dir.glob("*.qcow2")) if images_dir.exists() else []
+            available = (
+                [p for p in images_dir.glob("*.qcow2") if not p.name.startswith(".")]
+                if images_dir.exists()
+                else []
+            )
 
     if image_path is None:
         if available:

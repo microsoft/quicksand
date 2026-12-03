@@ -81,6 +81,17 @@ def _dockerignore_pattern_to_regex(pattern: str):
     """
     import re
 
+    # Moby's suffix optimization: leading `**` followed purely by a literal
+    # suffix (no wildcards, `/`, or POSIX escapes) matches `.*<literal>`
+    # (e.g. `**.py` matches `app.py`). Once any wildcard or `/` appears, Moby
+    # compiles a regex where non-terminal `**` matches `(?:.*/)?`.
+    if pattern.startswith("**") and len(pattern) > 2:
+        rest = pattern[2:]
+        if not any(ch in rest for ch in ("*", "?", "[", "/")) and (
+            os.name == "nt" or "\\" not in rest
+        ):
+            return re.compile(f"^.*{re.escape(rest)}$")
+
     out: list[str] = ["^"]
     i = 0
     n = len(pattern)
@@ -91,15 +102,10 @@ def _dockerignore_pattern_to_regex(pattern: str):
             i += 2
         elif c == "*":
             if i + 1 < n and pattern[i + 1] == "*":
-                at_start = i == 0
                 i += 2
                 if i < n and pattern[i] == "/":
                     i += 1
-                    out.append(".*" if i == n else "(?:.*/)?")
-                elif i == n or at_start:
-                    out.append(".*")
-                else:
-                    out.append("(?:.*/)?")
+                out.append(".*" if i == n else "(?:.*/)?")
             else:
                 out.append("[^/]*")
                 i += 1

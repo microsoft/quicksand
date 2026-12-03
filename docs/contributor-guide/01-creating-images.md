@@ -61,7 +61,7 @@ asyncio.run(main())
 ## Key files
 
 - `docker/Dockerfile` is the VM rootfs definition
-- `__init__.py` exports `image` (an `ImageProvider` with `type = "pristine"` calling `resolve_packaged_image(...)`) and `MylinuxSandbox` (a thin `Sandbox` subclass accepting `**kwargs`)
+- `__init__.py` exports `image` (an `ImageProvider` with `type = "pristine"` calling `resolve_packaged_image(...)`) and `QuicksandMylinuxSandbox` (a thin `Sandbox` subclass accepting `**kwargs`)
 - `pyproject.toml` declares `quicksand-core` and `quicksand-kernel` dependencies and registers the `quicksand.images` entry point
 - `hatch_build.py` builds the qcow2 + `manifest.json` during `uv build`
 

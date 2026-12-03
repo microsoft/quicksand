@@ -1084,6 +1084,35 @@ def test_dockerignore_leading_double_star_suffix_allowlist(tmp_path):
     assert not (staged / "README.md").exists()
 
 
+def test_dockerignore_leading_double_star_with_later_wildcard_matches_moby(tmp_path):
+    """`**test*.py` switches to Moby regex mode (`(?:.*/)?test[^/]*\\.py`), keeping `contest.py`."""
+    from quicksand_image_tools.build import _context_hash, _is_dockerignored, _stage_build_context
+
+    rules = [(False, "**test*.py")]
+    assert _is_dockerignored("test_api.py", rules) is True
+    assert _is_dockerignored("sub/test_api.py", rules) is True
+    assert _is_dockerignored("contest.py", rules) is False
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\nCOPY . /app\n")
+    (ctx / ".dockerignore").write_text("**test*.py\n")
+    contest = ctx / "contest.py"
+    contest.write_text("v1\n")
+    (ctx / "test_api.py").write_text("ignored\n")
+
+    h1 = _context_hash(ctx, dockerfile=df)
+    contest.write_text("v2\n")
+    h2 = _context_hash(ctx, dockerfile=df)
+    assert h1 != h2
+
+    staged = tmp_path / "staged"
+    _stage_build_context(ctx, staged, dockerfile=df, extra_context_files={"extra": b"1"})
+    assert (staged / "contest.py").read_text() == "v2\n"
+    assert not (staged / "test_api.py").exists()
+
+
 def test_build_image_cache_key_honors_docker_default_platform(tmp_path, monkeypatch):
     """Changing DOCKER_DEFAULT_PLATFORM invalidates cache when platform=None."""
     from quicksand_image_tools import build as build_mod
