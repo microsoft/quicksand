@@ -14,10 +14,11 @@
 - **[external-sandbox](https://github.com/prime-radiant-inc/external-sandbox):** Tools for running coding agents against external sandboxes.
 - **[MagenticLite](https://github.com/microsoft/magentic-ui):** An experimental agent that works across the browser and local file system.
 
-## 🚀 Recent Highlights
+## 🚀 Recent Releases
 
-- **Boot any OCI / Docker image without Docker or root:** Run any container image from Docker Hub, GHCR, MCR, or ECR in a hardware-isolated Linux VM (~0.6s warm boot, ~1.8s cold). Installed straight from PyPI with no Docker daemon required.
-- **Shared `quicksand-kernel` & pristine images:** All shipped images (`alpine` ~8 MB, `ubuntu` ~48 MB) and unmodified container images boot on top of the shared ~15 MB `quicksand-kernel`. No per-image kernel, init system, or shell required.
+- **quick-sandbox v0.14.0a0 / quicksand-core v0.15.0a0 / quicksand-kernel v0.1.0a0** (2026-12-03, *alpha pre-release*)
+  - 📦 **Dockerless OCI images:** Boot unmodified container images from any OCI registry in a hardware-isolated Linux VM with no Docker daemon or root required (`pip install --pre 'quick-sandbox[qemu,kernel]'`).
+  - 🐧 **Shared `quicksand-kernel` & pristine images:** All shipped images (`alpine` ~8 MB, `ubuntu` ~48 MB) and unmodified container images boot on the shared ~16 MB `quicksand-kernel`. No per-image kernel, init system, or shell required.
 - **quick-sandbox v0.13.0 / quicksand-core v0.14.0** (2026-10-14)
   - 🔁 **Bidirectional port forwarding:** `Forward(Guest(...), Host(...))` lets guests reach services on the host, such as proxies, databases, and APIs.
 - **quick-sandbox v0.12.0 / quicksand-core v0.13.0** (2026-09-14)
