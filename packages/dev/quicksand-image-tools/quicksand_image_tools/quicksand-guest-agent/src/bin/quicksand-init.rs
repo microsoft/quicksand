@@ -208,6 +208,594 @@ fn cmdline_has_token(cmdline: &str, token: &str) -> bool {
     cmdline.split_whitespace().any(|part| part == token)
 }
 
+/// Return the value for the first whitespace-delimited token starting with `prefix`.
+fn cmdline_param<'a>(cmdline: &'a str, prefix: &str) -> Option<&'a str> {
+    cmdline
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix(prefix))
+}
+
+/// Extract a POSIX ustar / PAX / GNU tar stream into `root` while preserving
+/// POSIX ownership, permissions (including setuid/setgid/sticky), timestamps,
+/// symlinks, hardlinks, FIFOs, and device nodes.
+///
+/// Used by `quicksand.mkfs=1` mode to populate a freshly formatted ext4 root
+/// filesystem from `/dev/vdb` without relying on host OS filesystem semantics.
+#[cfg(unix)]
+mod tar_extract {
+    use super::resolve_in_root;
+    use std::collections::HashMap;
+    use std::ffi::CString;
+    use std::fs::{self, File};
+    use std::io::{self, Read, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::{Component, Path, PathBuf};
+
+    struct DeferredDir {
+        path: PathBuf,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+        mtime: i64,
+    }
+
+    fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<bool> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            match reader.read(&mut buf[filled..]) {
+                Ok(0) => {
+                    if filled == 0 {
+                        return Ok(false);
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated tar stream",
+                    ));
+                }
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
+    }
+
+    fn parse_tar_num(field: &[u8]) -> Result<u64, String> {
+        if field.is_empty() {
+            return Ok(0);
+        }
+        // GNU / POSIX base-256 extension for large numbers.
+        if field[0] & 0x80 != 0 {
+            let mut val: u64 = u64::from(field[0] & 0x7f);
+            for &b in &field[1..] {
+                val = val
+                    .checked_shl(8)
+                    .and_then(|v| v.checked_add(u64::from(b)))
+                    .ok_or_else(|| "tar base-256 numeric overflow".to_string())?;
+            }
+            return Ok(val);
+        }
+        let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+        let s = std::str::from_utf8(&field[..end])
+            .map_err(|_| "invalid utf-8 in tar numeric field".to_string())?
+            .trim();
+        if s.is_empty() {
+            return Ok(0);
+        }
+        u64::from_str_radix(s, 8).map_err(|e| format!("invalid octal '{}': {}", s, e))
+    }
+
+    fn parse_tar_str(field: &[u8]) -> String {
+        let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+        String::from_utf8_lossy(&field[..end]).into_owned()
+    }
+
+    fn verify_checksum(block: &[u8; 512]) -> Result<(), String> {
+        let stored = parse_tar_num(&block[148..156])?;
+        let mut unsigned_sum: u64 = 0;
+        let mut signed_sum: i64 = 0;
+        for (i, &b) in block.iter().enumerate() {
+            let v = if (148..156).contains(&i) { b' ' } else { b };
+            unsigned_sum += u64::from(v);
+            signed_sum += i64::from(v as i8);
+        }
+        if stored == unsigned_sum || (signed_sum >= 0 && stored == signed_sum as u64) {
+            Ok(())
+        } else {
+            Err(format!(
+                "tar header checksum mismatch (stored {}, computed {})",
+                stored, unsigned_sum
+            ))
+        }
+    }
+
+    fn parse_pax_records(data: &[u8], out: &mut HashMap<String, String>) -> Result<(), String> {
+        let mut i = 0;
+        while i < data.len() {
+            let sp = data[i..]
+                .iter()
+                .position(|&b| b == b' ')
+                .ok_or_else(|| "malformed PAX record (missing space)".to_string())?;
+            let len_str = std::str::from_utf8(&data[i..i + sp])
+                .map_err(|_| "invalid PAX record length".to_string())?;
+            let rec_len: usize = len_str
+                .parse()
+                .map_err(|_| format!("invalid PAX record length '{}'", len_str))?;
+            if rec_len == 0 || i + rec_len > data.len() {
+                return Err("truncated PAX record".to_string());
+            }
+            let record = &data[i + sp + 1..i + rec_len];
+            let record = record.strip_suffix(b"\n").unwrap_or(record);
+            if let Some(eq) = record.iter().position(|&b| b == b'=') {
+                let key = String::from_utf8_lossy(&record[..eq]).into_owned();
+                let val = String::from_utf8_lossy(&record[eq + 1..]).into_owned();
+                out.insert(key, val);
+            }
+            i += rec_len;
+        }
+        Ok(())
+    }
+
+    /// Normalize a tar member path to clean relative components, rejecting `..`.
+    fn sanitize_rel_path(raw: &str) -> Result<Vec<String>, String> {
+        let mut parts = Vec::new();
+        for c in Path::new(raw).components() {
+            match c {
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+                Component::Normal(s) => {
+                    let seg = s.to_string_lossy();
+                    if !seg.is_empty() {
+                        parts.push(seg.into_owned());
+                    }
+                }
+                Component::ParentDir => {
+                    return Err(format!("tar entry escapes root: {}", raw));
+                }
+            }
+        }
+        Ok(parts)
+    }
+
+    /// Resolve the parent of `parts` inside `root` (following usrmerge symlinks
+    /// strictly inside `root`) and append the final filename without following
+    /// a symlink at the final component.
+    fn resolve_dest(root: &Path, parts: &[String]) -> Result<PathBuf, String> {
+        if parts.is_empty() {
+            return Ok(root.to_path_buf());
+        }
+        let parent_rel = if parts.len() > 1 {
+            parts[..parts.len() - 1].join("/")
+        } else {
+            String::new()
+        };
+        let resolved_parent = if parent_rel.is_empty() {
+            root.to_path_buf()
+        } else {
+            resolve_in_root(root, &parent_rel)?
+        };
+        Ok(resolved_parent.join(&parts[parts.len() - 1]))
+    }
+
+    fn path_cstring(path: &Path) -> Result<CString, String> {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| format!("path contains NUL byte: {}", path.display()))
+    }
+
+    fn apply_lchown(path: &Path, uid: u32, gid: u32) {
+        if let Ok(c) = path_cstring(path) {
+            unsafe {
+                // Best-effort outside root (e.g. non-root host unit tests); inside
+                // the Linux guest initramfs we run as UID 0 so this succeeds.
+                let _ = libc::lchown(c.as_ptr(), uid as libc::uid_t, gid as libc::gid_t);
+            }
+        }
+    }
+
+    fn apply_mtime(path: &Path, mtime: i64) {
+        if let Ok(c) = path_cstring(path) {
+            let ts = [
+                libc::timespec {
+                    tv_sec: mtime as _,
+                    tv_nsec: 0,
+                },
+                libc::timespec {
+                    tv_sec: mtime as _,
+                    tv_nsec: 0,
+                },
+            ];
+            unsafe {
+                let _ = libc::utimensat(
+                    libc::AT_FDCWD,
+                    c.as_ptr(),
+                    ts.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                );
+            }
+        }
+    }
+
+    fn remove_existing(path: &Path) -> Result<(), String> {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_dir() {
+                fs::remove_dir_all(path)
+                    .map_err(|e| format!("remove dir {}: {}", path.display(), e))?;
+            } else {
+                fs::remove_file(path)
+                    .map_err(|e| format!("remove file {}: {}", path.display(), e))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_padded_bytes<R: Read>(reader: &mut R, size: u64) -> Result<Vec<u8>, String> {
+        let len = usize::try_from(size).map_err(|_| "tar metadata entry too large".to_string())?;
+        let mut data = vec![0u8; len];
+        reader
+            .read_exact(&mut data)
+            .map_err(|e| format!("read tar metadata payload: {}", e))?;
+        skip_padding(reader, size)?;
+        Ok(data)
+    }
+
+    fn skip_bytes<R: Read>(reader: &mut R, mut remaining: u64) -> Result<(), String> {
+        let mut scratch = [0u8; 8192];
+        while remaining > 0 {
+            let chunk = remaining.min(scratch.len() as u64) as usize;
+            reader
+                .read_exact(&mut scratch[..chunk])
+                .map_err(|e| format!("skip tar payload: {}", e))?;
+            remaining -= chunk as u64;
+        }
+        Ok(())
+    }
+
+    fn skip_padding<R: Read>(reader: &mut R, size: u64) -> Result<(), String> {
+        let rem = size % 512;
+        if rem != 0 {
+            let mut pad = [0u8; 512];
+            let pad_len = (512 - rem) as usize;
+            reader
+                .read_exact(&mut pad[..pad_len])
+                .map_err(|e| format!("read tar padding: {}", e))?;
+        }
+        Ok(())
+    }
+
+    pub fn extract_tar_to_root<R: Read>(reader: &mut R, root: &Path) -> Result<u64, String> {
+        fs::create_dir_all(root)
+            .map_err(|e| format!("create root {}: {}", root.display(), e))?;
+
+        let mut global_pax: HashMap<String, String> = HashMap::new();
+        let mut next_pax: HashMap<String, String> = HashMap::new();
+        let mut next_long_name: Option<String> = None;
+        let mut next_long_link: Option<String> = None;
+        let mut deferred_dirs: Vec<DeferredDir> = Vec::new();
+        let mut zero_blocks = 0u8;
+        let mut count = 0u64;
+        let mut copy_buf = vec![0u8; 64 * 1024];
+
+        let mut header = [0u8; 512];
+        while read_exact_or_eof(reader, &mut header)
+            .map_err(|e| format!("read tar header: {}", e))?
+        {
+            if header.iter().all(|&b| b == 0) {
+                zero_blocks += 1;
+                if zero_blocks >= 2 {
+                    break;
+                }
+                continue;
+            }
+            zero_blocks = 0;
+            verify_checksum(&header)?;
+
+            let typeflag = header[156];
+            let raw_size = parse_tar_num(&header[124..136])?;
+
+            match typeflag {
+                b'g' => {
+                    let data = read_padded_bytes(reader, raw_size)?;
+                    parse_pax_records(&data, &mut global_pax)?;
+                    continue;
+                }
+                b'x' => {
+                    let data = read_padded_bytes(reader, raw_size)?;
+                    parse_pax_records(&data, &mut next_pax)?;
+                    continue;
+                }
+                b'L' => {
+                    let data = read_padded_bytes(reader, raw_size)?;
+                    let trimmed = data.strip_suffix(b"\0").unwrap_or(&data);
+                    next_long_name = Some(String::from_utf8_lossy(trimmed).into_owned());
+                    continue;
+                }
+                b'K' => {
+                    let data = read_padded_bytes(reader, raw_size)?;
+                    let trimmed = data.strip_suffix(b"\0").unwrap_or(&data);
+                    next_long_link = Some(String::from_utf8_lossy(trimmed).into_owned());
+                    continue;
+                }
+                _ => {}
+            }
+
+            let pax_get = |k: &str| -> Option<&str> {
+                next_pax
+                    .get(k)
+                    .or_else(|| global_pax.get(k))
+                    .map(String::as_str)
+            };
+
+            let name = if let Some(p) = pax_get("path") {
+                p.to_string()
+            } else if let Some(ln) = next_long_name.take() {
+                ln
+            } else {
+                let base = parse_tar_str(&header[0..100]);
+                let prefix = parse_tar_str(&header[345..500]);
+                if prefix.is_empty() {
+                    base
+                } else {
+                    format!("{}/{}", prefix, base)
+                }
+            };
+
+            let linkname = if let Some(lp) = pax_get("linkpath") {
+                lp.to_string()
+            } else if let Some(ll) = next_long_link.take() {
+                ll
+            } else {
+                parse_tar_str(&header[157..257])
+            };
+
+            let size = match pax_get("size") {
+                Some(s) => s
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid PAX size '{}'", s))?,
+                None => raw_size,
+            };
+            let mode = (parse_tar_num(&header[100..108])? & 0o7777) as u32;
+            let uid = match pax_get("uid") {
+                Some(s) => s
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid PAX uid '{}'", s))?,
+                None => parse_tar_num(&header[108..116])? as u32,
+            };
+            let gid = match pax_get("gid") {
+                Some(s) => s
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid PAX gid '{}'", s))?,
+                None => parse_tar_num(&header[116..124])? as u32,
+            };
+            let mtime = match pax_get("mtime") {
+                Some(s) => s
+                    .split('.')
+                    .next()
+                    .unwrap_or("0")
+                    .parse::<i64>()
+                    .unwrap_or(0),
+                None => parse_tar_num(&header[136..148])? as i64,
+            };
+            let devmajor = parse_tar_num(&header[329..337])? as u32;
+            let devminor = parse_tar_num(&header[337..345])? as u32;
+
+            next_pax.clear();
+            next_long_name = None;
+            next_long_link = None;
+
+            let parts = sanitize_rel_path(&name)?;
+
+            match typeflag {
+                b'5' => {
+                    skip_bytes(reader, size)?;
+                    skip_padding(reader, size)?;
+                    if parts.is_empty() {
+                        deferred_dirs.push(DeferredDir {
+                            path: root.to_path_buf(),
+                            uid,
+                            gid,
+                            mode: if mode == 0 { 0o755 } else { mode },
+                            mtime,
+                        });
+                        continue;
+                    }
+                    let dest = resolve_dest(root, &parts)?;
+                    if let Ok(meta) = fs::symlink_metadata(&dest) {
+                        if meta.file_type().is_symlink() {
+                            // Keep usrmerge directory symlinks (e.g. /bin -> usr/bin)
+                            // when a later layer emits a directory entry for the link.
+                            let rel_joined = parts.join("/");
+                            if let Ok(target) = resolve_in_root(root, &rel_joined) {
+                                if target.is_dir() {
+                                    count += 1;
+                                    continue;
+                                }
+                            }
+                            fs::remove_file(&dest)
+                                .map_err(|e| format!("remove symlink {}: {}", dest.display(), e))?;
+                        } else if !meta.file_type().is_dir() {
+                            fs::remove_file(&dest)
+                                .map_err(|e| format!("remove file {}: {}", dest.display(), e))?;
+                        }
+                    }
+                    fs::create_dir_all(&dest)
+                        .map_err(|e| format!("mkdir {}: {}", dest.display(), e))?;
+                    deferred_dirs.push(DeferredDir {
+                        path: dest,
+                        uid,
+                        gid,
+                        mode,
+                        mtime,
+                    });
+                    count += 1;
+                }
+                b'0' | 0 => {
+                    if parts.is_empty() {
+                        return Err("tar regular file has empty path".to_string());
+                    }
+                    let dest = resolve_dest(root, &parts)?;
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| format!("mkdir parent {}: {}", parent.display(), e))?;
+                    }
+                    remove_existing(&dest)?;
+                    let mut out = File::create(&dest)
+                        .map_err(|e| format!("create {}: {}", dest.display(), e))?;
+                    let mut remaining = size;
+                    while remaining > 0 {
+                        let chunk = remaining.min(copy_buf.len() as u64) as usize;
+                        reader
+                            .read_exact(&mut copy_buf[..chunk])
+                            .map_err(|e| format!("read file {}: {}", name, e))?;
+                        out.write_all(&copy_buf[..chunk])
+                            .map_err(|e| format!("write file {}: {}", dest.display(), e))?;
+                        remaining -= chunk as u64;
+                    }
+                    drop(out);
+                    skip_padding(reader, size)?;
+                    // Set ownership BEFORE chmod so Linux preserves setuid/setgid bits.
+                    apply_lchown(&dest, uid, gid);
+                    fs::set_permissions(&dest, fs::Permissions::from_mode(mode))
+                        .map_err(|e| format!("chmod {}: {}", dest.display(), e))?;
+                    apply_mtime(&dest, mtime);
+                    count += 1;
+                }
+                b'2' => {
+                    skip_bytes(reader, size)?;
+                    skip_padding(reader, size)?;
+                    if parts.is_empty() {
+                        return Err("tar symlink has empty path".to_string());
+                    }
+                    let dest = resolve_dest(root, &parts)?;
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| format!("mkdir parent {}: {}", parent.display(), e))?;
+                    }
+                    remove_existing(&dest)?;
+                    symlink(&linkname, &dest)
+                        .map_err(|e| format!("symlink {} -> {}: {}", dest.display(), linkname, e))?;
+                    apply_lchown(&dest, uid, gid);
+                    apply_mtime(&dest, mtime);
+                    count += 1;
+                }
+                b'1' => {
+                    skip_bytes(reader, size)?;
+                    skip_padding(reader, size)?;
+                    if parts.is_empty() {
+                        return Err("tar hardlink has empty path".to_string());
+                    }
+                    let target_parts = sanitize_rel_path(&linkname)?;
+                    if target_parts.is_empty() {
+                        return Err(format!("tar hardlink {} has empty target", name));
+                    }
+                    let dest = resolve_dest(root, &parts)?;
+                    let target = resolve_dest(root, &target_parts)?;
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| format!("mkdir parent {}: {}", parent.display(), e))?;
+                    }
+                    remove_existing(&dest)?;
+                    fs::hard_link(&target, &dest).map_err(|e| {
+                        format!(
+                            "hardlink {} -> {}: {}",
+                            dest.display(),
+                            target.display(),
+                            e
+                        )
+                    })?;
+                    count += 1;
+                }
+                b'6' => {
+                    skip_bytes(reader, size)?;
+                    skip_padding(reader, size)?;
+                    if parts.is_empty() {
+                        continue;
+                    }
+                    let dest = resolve_dest(root, &parts)?;
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| format!("mkdir parent {}: {}", parent.display(), e))?;
+                    }
+                    remove_existing(&dest)?;
+                    let c = path_cstring(&dest)?;
+                    let rc = unsafe { libc::mkfifo(c.as_ptr(), (mode & 0o7777) as libc::mode_t) };
+                    if rc != 0 {
+                        return Err(format!(
+                            "mkfifo {}: {}",
+                            dest.display(),
+                            io::Error::last_os_error()
+                        ));
+                    }
+                    apply_lchown(&dest, uid, gid);
+                    fs::set_permissions(&dest, fs::Permissions::from_mode(mode))
+                        .map_err(|e| format!("chmod {}: {}", dest.display(), e))?;
+                    apply_mtime(&dest, mtime);
+                    count += 1;
+                }
+                b'3' | b'4' => {
+                    skip_bytes(reader, size)?;
+                    skip_padding(reader, size)?;
+                    #[cfg(target_os = "linux")]
+                    if !parts.is_empty() {
+                        let dest = resolve_dest(root, &parts)?;
+                        if let Some(parent) = dest.parent() {
+                            fs::create_dir_all(parent).map_err(|e| {
+                                format!("mkdir parent {}: {}", parent.display(), e)
+                            })?;
+                        }
+                        remove_existing(&dest)?;
+                        let c = path_cstring(&dest)?;
+                        let ftype = if typeflag == b'3' {
+                            libc::S_IFCHR
+                        } else {
+                            libc::S_IFBLK
+                        };
+                        let dev = libc::makedev(devmajor, devminor);
+                        let rc = unsafe {
+                            libc::mknod(c.as_ptr(), ftype | ((mode & 0o7777) as libc::mode_t), dev)
+                        };
+                        if rc != 0 {
+                            return Err(format!(
+                                "mknod {}: {}",
+                                dest.display(),
+                                io::Error::last_os_error()
+                            ));
+                        }
+                        apply_lchown(&dest, uid, gid);
+                        fs::set_permissions(&dest, fs::Permissions::from_mode(mode))
+                            .map_err(|e| format!("chmod {}: {}", dest.display(), e))?;
+                        apply_mtime(&dest, mtime);
+                        count += 1;
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = (devmajor, devminor);
+                }
+                _ => {
+                    // Skip unknown / vendor-specific tar header types cleanly.
+                    skip_bytes(reader, size)?;
+                    skip_padding(reader, size)?;
+                }
+            }
+        }
+
+        // Apply deferred directory ownership, modes (including 0555/1777), and mtimes
+        // deepest-first so read-only parent directories never block child updates.
+        // Guard with symlink_metadata so a later entry replacing a directory with a
+        // symlink cannot redirect chmod outside /newroot.
+        for dir in deferred_dirs.into_iter().rev() {
+            if fs::symlink_metadata(&dir.path)
+                .map(|m| m.file_type().is_dir())
+                .unwrap_or(false)
+            {
+                apply_lchown(&dir.path, dir.uid, dir.gid);
+                let _ = fs::set_permissions(&dir.path, fs::Permissions::from_mode(dir.mode));
+                apply_mtime(&dir.path, dir.mtime);
+            }
+        }
+
+        Ok(count)
+    }
+}
+
 /// Extract module/alias arguments from a `modprobe` invocation, skipping flags.
 fn parse_modprobe_args<I: IntoIterator<Item = String>>(args: I) -> Vec<String> {
     let mut out = Vec::new();
@@ -258,14 +846,14 @@ fn resolve_module_targets(
 #[cfg(target_os = "linux")]
 mod imp {
     use super::{
-        BOOT_HOOK, DEFAULT_HOSTNAME, cmdline_has_token, create_dev_stdio_symlinks,
+        BOOT_HOOK, DEFAULT_HOSTNAME, cmdline_has_token, cmdline_param, create_dev_stdio_symlinks,
         is_executable_file, normalize_mod_name, open_boot_log, parse_modprobe_args,
-        resolve_in_root, resolve_module_targets, write_etc_defaults,
+        resolve_in_root, resolve_module_targets, tar_extract, write_etc_defaults,
     };
     use std::collections::{HashMap, HashSet};
     use std::ffi::CString;
     use std::fs;
-    use std::io::Write;
+    use std::io::{BufReader, Read, Write};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::io::AsRawFd;
     use std::path::Path;
@@ -996,6 +1584,134 @@ mod imp {
         }
     }
 
+    fn wait_for_virtio_disk_by_serial(expected_serial: &str, timeout: Duration) -> Result<String, String> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Ok(entries) = fs::read_dir("/sys/block") {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if !name_str.starts_with("vd") {
+                        continue;
+                    }
+                    let serial_path = entry.path().join("serial");
+                    if let Ok(serial) = fs::read_to_string(&serial_path) {
+                        if serial.trim() == expected_serial {
+                            let dev = format!("/dev/{}", name_str);
+                            if Path::new(&dev).exists() {
+                                return Ok(dev);
+                            }
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Err(format!(
+            "virtio disk with serial '{}' did not appear within {:?}",
+            expected_serial, timeout
+        ))
+    }
+
+    /// One-shot ext4 rootfs builder mode (`quicksand.mkfs=1`).
+    ///
+    /// Identifies the target root disk (`serial=qs-root`) and read-only tar
+    /// disk (`serial=qs-tar`) via `/sys/block/vd*/serial` so QEMU MMIO/PCI
+    /// probe order never matters, formats the target disk with `/sbin/mke2fs`,
+    /// mounts it on `/newroot`, streams the tar archive into `/newroot`,
+    /// cleanly unmounts, prints `QUICKSAND_MKFS_OK`, and powers off.
+    fn run_mkfs_mode(cmdline: &str) -> ! {
+        let result = (|| -> Result<u64, String> {
+            let root_dev = wait_for_virtio_disk_by_serial("qs-root", Duration::from_secs(10))?;
+            let tar_dev_path = wait_for_virtio_disk_by_serial("qs-tar", Duration::from_secs(10))?;
+
+            let mut cmd = Command::new("/sbin/mke2fs");
+            cmd.args([
+                "-t",
+                "ext4",
+                "-F",
+                "-m",
+                "1",
+                "-E",
+                "lazy_itable_init=0,lazy_journal_init=0",
+            ]);
+            if let Some(inodes) = cmdline_param(cmdline, "quicksand.inodes=") {
+                if !inodes.is_empty() && inodes.chars().all(|c| c.is_ascii_digit()) {
+                    cmd.args(["-N", inodes]);
+                }
+            }
+            cmd.arg(&root_dev);
+
+            let output = cmd
+                .output()
+                .map_err(|e| format!("failed to run /sbin/mke2fs: {}", e))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                let stdout = String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                return Err(format!(
+                    "mke2fs {} exited with {}: stderr=[{}] stdout=[{}]",
+                    root_dev, output.status, stderr, stdout
+                ));
+            }
+
+            mount(&root_dev, NEWROOT, "ext4", 0, "")?;
+
+            let extract_res = (|| -> Result<u64, String> {
+                let tar_dev = fs::File::open(&tar_dev_path)
+                    .map_err(|e| format!("open {}: {}", tar_dev_path, e))?;
+                let mut reader = BufReader::with_capacity(256 * 1024, tar_dev);
+                if let Some(limit_str) = cmdline_param(cmdline, "quicksand.tar_bytes=") {
+                    let limit: u64 = limit_str
+                        .parse()
+                        .map_err(|_| format!("invalid quicksand.tar_bytes='{}'", limit_str))?;
+                    let mut bounded = reader.take(limit);
+                    tar_extract::extract_tar_to_root(&mut bounded, Path::new(NEWROOT))
+                } else {
+                    tar_extract::extract_tar_to_root(&mut reader, Path::new(NEWROOT))
+                }
+            })();
+
+            unsafe {
+                libc::sync();
+            }
+            let target = cstr(NEWROOT);
+            let umount_rc = unsafe { libc::umount2(target.as_ptr(), 0) };
+            unsafe {
+                libc::sync();
+            }
+            if umount_rc != 0 {
+                let err = format!("umount {}: {}", NEWROOT, std::io::Error::last_os_error());
+                return match extract_res {
+                    Err(e) => Err(format!("{} (and {})", e, err)),
+                    Ok(_) => Err(err),
+                };
+            }
+            extract_res
+        })();
+
+        match result {
+            Ok(count) => {
+                let _ = writeln!(std::io::stdout(), "QUICKSAND_MKFS_OK entries={}", count);
+                let _ = std::io::stdout().flush();
+            }
+            Err(e) => {
+                let _ = writeln!(std::io::stdout(), "QUICKSAND_MKFS_ERR: {}", e);
+                let _ = std::io::stdout().flush();
+            }
+        }
+        power_off(None);
+    }
+
     pub fn main() {
         let argv0 = std::env::args().next().unwrap_or_default();
         if Path::new(&argv0).file_name().and_then(|n| n.to_str()) == Some("modprobe") {
@@ -1007,6 +1723,10 @@ mod imp {
         log("quicksand-init starting");
 
         load_boot_modules();
+        let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        if cmdline_has_token(&cmdline, "quicksand.mkfs=1") {
+            run_mkfs_mode(&cmdline);
+        }
         let net_disabled = network_disabled();
         let port_timeout = if net_disabled {
             Duration::from_secs(5)
@@ -1071,13 +1791,19 @@ fn main() {
 #[cfg(not(target_os = "linux"))]
 fn main() {
     #[cfg(unix)]
-    let _ = (create_dev_stdio_symlinks, is_executable_file, open_boot_log);
+    let _ = (
+        create_dev_stdio_symlinks,
+        is_executable_file,
+        open_boot_log,
+        tar_extract::extract_tar_to_root::<std::io::Empty>,
+    );
     let _ = (
         BOOT_HOOK,
         write_etc_defaults,
         normalize_mod_name,
         glob_match,
         cmdline_has_token,
+        cmdline_param,
         parse_modprobe_args::<Vec<String>>,
         resolve_module_targets,
     );
@@ -1296,6 +2022,151 @@ mod tests {
         std::os::unix::fs::symlink("../../../../etc", root.join("escape")).unwrap();
         let clamped = resolve_in_root(&root, "/escape/hosts").unwrap();
         assert_eq!(clamped, root.join("etc/hosts"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cmdline_param_extracts_key_values() {
+        let cmdline = "console=ttyAMA0 quicksand.mkfs=1 quicksand.tar_bytes=4096 quicksand.inodes=65536";
+        assert_eq!(cmdline_param(cmdline, "quicksand.tar_bytes="), Some("4096"));
+        assert_eq!(cmdline_param(cmdline, "quicksand.inodes="), Some("65536"));
+        assert_eq!(cmdline_param(cmdline, "quicksand.missing="), None);
+    }
+
+    #[cfg(unix)]
+    fn make_tar_header(name: &str, typeflag: u8, mode: u32, size: usize, linkname: &str) -> [u8; 512] {
+        let mut h = [0u8; 512];
+        let nb = name.as_bytes();
+        h[..nb.len().min(100)].copy_from_slice(&nb[..nb.len().min(100)]);
+        let mode_s = format!("{:07o}\0", mode);
+        h[100..108].copy_from_slice(mode_s.as_bytes());
+        h[108..116].copy_from_slice(b"0000000\0");
+        h[116..124].copy_from_slice(b"0000000\0");
+        let size_s = format!("{:011o}\0", size);
+        h[124..136].copy_from_slice(size_s.as_bytes());
+        h[136..148].copy_from_slice(b"00000000000\0");
+        h[148..156].copy_from_slice(b"        ");
+        h[156] = typeflag;
+        let lb = linkname.as_bytes();
+        h[157..157 + lb.len().min(100)].copy_from_slice(&lb[..lb.len().min(100)]);
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        let sum_s = format!("{:06o}\0 ", sum);
+        h[148..156].copy_from_slice(sum_s.as_bytes());
+        h
+    }
+
+    #[cfg(unix)]
+    fn push_tar_entry(
+        buf: &mut Vec<u8>,
+        name: &str,
+        typeflag: u8,
+        mode: u32,
+        data: &[u8],
+        linkname: &str,
+    ) {
+        buf.extend_from_slice(&make_tar_header(name, typeflag, mode, data.len(), linkname));
+        buf.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            buf.resize(buf.len() + (512 - rem), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_extract_handles_files_readonly_dirs_pax_usrmerge_and_hardlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "quicksand-init-tar-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let mut archive = Vec::new();
+        // Read-only directory (0555) with a child inside it (verifies deferred chmod).
+        push_tar_entry(&mut archive, "rodir/", b'5', 0o555, b"", "");
+        push_tar_entry(&mut archive, "rodir/hello.txt", b'0', 0o644, b"hello world", "");
+        // Hardlink to hello.txt.
+        push_tar_entry(&mut archive, "rodir/alias.txt", b'1', 0o644, b"", "rodir/hello.txt");
+        // Usrmerge layout: usr/bin dir + /bin -> usr/bin symlink, then file under bin/.
+        push_tar_entry(&mut archive, "usr/bin/", b'5', 0o755, b"", "");
+        push_tar_entry(&mut archive, "bin", b'2', 0o777, b"", "usr/bin");
+        push_tar_entry(&mut archive, "bin/", b'5', 0o755, b"", "");
+        push_tar_entry(&mut archive, "bin/tool", b'0', 0o755, b"#!/bin/sh\n", "");
+        // PAX long path (> 100 chars).
+        let long_path = format!("deep/{}/file.txt", "a".repeat(110));
+        let pax_rec = format!("{} path={}\n", long_path.len() + 10, long_path);
+        // Compute exact PAX record length including decimal digits of length itself.
+        let mut pax_len = format!(" path={}\n", long_path).len() + 3;
+        while format!("{pax_len} path={long_path}\n").len() != pax_len {
+            pax_len = format!("{pax_len} path={long_path}\n").len();
+        }
+        let pax_payload = format!("{pax_len} path={long_path}\n");
+        let _ = pax_rec;
+        push_tar_entry(&mut archive, "PaxHeaders/x", b'x', 0o644, pax_payload.as_bytes(), "");
+        push_tar_entry(&mut archive, "truncated", b'0', 0o644, b"long-ok", "");
+        // Two zero blocks for EOF.
+        archive.resize(archive.len() + 1024, 0);
+
+        let mut cursor = std::io::Cursor::new(archive);
+        let extracted = tar_extract::extract_tar_to_root(&mut cursor, &root).unwrap();
+        assert!(extracted >= 6);
+
+        assert_eq!(
+            std::fs::read_to_string(root.join("rodir/hello.txt")).unwrap(),
+            "hello world"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("rodir/alias.txt")).unwrap(),
+            "hello world"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(root.join("rodir"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+        // Usrmerge symlink preserved and file landed inside usr/bin/tool.
+        assert!(std::fs::symlink_metadata(root.join("bin"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(root.join("usr/bin/tool")).unwrap(),
+            "#!/bin/sh\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(&long_path)).unwrap(),
+            "long-ok"
+        );
+
+        // Restore write permission before cleanup.
+        let _ = std::fs::set_permissions(root.join("rodir"), std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_extract_rejects_parent_traversal() {
+        let root = std::env::temp_dir().join(format!(
+            "quicksand-init-tar-escape-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let mut archive = Vec::new();
+        push_tar_entry(&mut archive, "../escape.txt", b'0', 0o644, b"bad", "");
+        archive.resize(archive.len() + 1024, 0);
+
+        let mut cursor = std::io::Cursor::new(archive);
+        let err = tar_extract::extract_tar_to_root(&mut cursor, &root).unwrap_err();
+        assert!(err.contains("escapes root"), "unexpected error: {}", err);
 
         let _ = std::fs::remove_dir_all(&root);
     }

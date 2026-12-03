@@ -57,6 +57,7 @@ ONDEMAND_MODULES = [
 EXTRA_DIRS = ["kernel/crypto", "kernel/lib/crypto", "kernel/fs/nls"]
 
 GPL2_SOURCE_TEXT = Path("/usr/share/spdx/text/GPL-2.0-only.txt")
+LGPL21_SOURCE_TEXT = Path("/usr/share/spdx/text/LGPL-2.1-or-later.txt")
 
 
 def normalize_mod_name(name: str) -> str:
@@ -187,8 +188,9 @@ def main() -> int:
     os.chmod(stage / "init", 0o755)
     shutil.copy("/work/quicksand-guest-agent", stage / "quicksand-guest-agent")
     os.chmod(stage / "quicksand-guest-agent", 0o755)
+    extra_apks = _stage_mkfs_tools(stage)
     for d in ("dev", "proc", "sys", "run", "newroot"):
-        (stage / d).mkdir()
+        (stage / d).mkdir(exist_ok=True)
 
     initrd = out / f"quicksand-{arch}.initrd"
     with open(initrd, "wb") as f:
@@ -212,7 +214,8 @@ def main() -> int:
     shutil.copy("/boot/vmlinuz-virt", out / f"quicksand-{arch}.kernel")
     (out / f"quicksand-{arch}.version").write_text(kver + "\n")
 
-    # Bundle GPL-2.0 license text and upstream source metadata for the kernel.
+    # Bundle GPL-2.0 license text and upstream source metadata for the kernel
+    # and any bundled userspace utilities (such as mke2fs).
     licenses_out = out / "licenses"
     licenses_out.mkdir(exist_ok=True)
     if not GPL2_SOURCE_TEXT.exists():
@@ -220,6 +223,8 @@ def main() -> int:
         return 1
     apk_pkg, apk_origin = _detect_apk_package("linux-virt")
     shutil.copy(GPL2_SOURCE_TEXT, licenses_out / "COPYING")
+    if LGPL21_SOURCE_TEXT.exists():
+        shutil.copy(LGPL21_SOURCE_TEXT, licenses_out / "COPYING.LGPL")
     (licenses_out / "SOURCES.md").write_text(
         _format_sources_md(
             kver=kver,
@@ -227,6 +232,7 @@ def main() -> int:
             arch=arch,
             apk_pkg=apk_pkg,
             apk_origin=apk_origin,
+            extra_components=extra_apks,
         )
     )
 
@@ -234,6 +240,75 @@ def main() -> int:
         if p.is_file():
             print(f"{p.name}: {p.stat().st_size / 1e6:.1f} MB")
     return 0
+
+
+def _stage_mkfs_tools(stage: Path) -> list[tuple[str, str, str, str]]:
+    """Copy ``/sbin/mke2fs``, its shared libraries, and config into ``stage``.
+
+    Returns ``(component_name, pkg_version, license_expr, origin)`` entries for
+    all Alpine packages owning the staged files, for ``licenses/SOURCES.md``.
+    """
+    mke2fs = Path("/sbin/mke2fs")
+    if not mke2fs.exists():
+        return []
+
+    staged_host_paths: list[Path] = [mke2fs]
+    conf = Path("/etc/mke2fs.conf")
+    if conf.exists():
+        staged_host_paths.append(conf)
+
+    ldd = subprocess.run(["ldd", str(mke2fs)], capture_output=True, text=True, check=True)
+    for line in ldd.stdout.splitlines():
+        line = line.strip()
+        if "=>" in line:
+            rhs = line.split("=>", 1)[1].strip().split()[0]
+            if rhs.startswith("/"):
+                staged_host_paths.append(Path(rhs))
+        elif line.startswith("/"):
+            staged_host_paths.append(Path(line.split()[0]))
+
+    seen_dests: set[Path] = set()
+    for host_path in staged_host_paths:
+        if not host_path.exists():
+            continue
+        rel = host_path.relative_to("/")
+        dst = stage / rel
+        if dst in seen_dests:
+            continue
+        seen_dests.add(dst)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(host_path.resolve(), dst)
+
+    owners: dict[str, tuple[str, str, str, str]] = {}
+    for host_path in staged_host_paths:
+        if not host_path.exists():
+            continue
+        who = subprocess.run(
+            ["apk", "info", "-q", "--who-owns", str(host_path)],
+            capture_output=True,
+            text=True,
+        )
+        if who.returncode != 0 or not who.stdout.strip():
+            continue
+        pkg_name = who.stdout.strip().splitlines()[0].strip()
+        if pkg_name in owners:
+            continue
+        pkg_ver, origin = _detect_apk_package(pkg_name)
+        lic = _detect_apk_license(pkg_name)
+        owners[pkg_name] = (pkg_name, pkg_ver, lic, origin)
+
+    print(f"mkfs tools: staged {len(seen_dests)} files from {len(owners)} apk package(s)")
+    return [owners[k] for k in sorted(owners)]
+
+
+def _detect_apk_license(name: str) -> str:
+    """Return the SPDX license expression for an installed Alpine package."""
+    res = subprocess.run(["apk", "info", "-e", "--license", name], capture_output=True, text=True)
+    if res.returncode == 0:
+        lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+        if len(lines) >= 2:
+            return lines[1]
+    return "GPL-2.0-or-later"
 
 
 def _detect_apk_package(name: str) -> tuple[str, str]:
@@ -247,7 +322,7 @@ def _detect_apk_package(name: str) -> tuple[str, str]:
     if res.returncode == 0 and res.stdout.strip():
         pkg = res.stdout.strip().splitlines()[0].strip()
 
-    origin = "linux-lts"
+    origin = name
     listed = subprocess.run(["apk", "list", "-I", name], capture_output=True, text=True)
     if listed.returncode == 0:
         for line in listed.stdout.splitlines():
@@ -266,6 +341,7 @@ def _format_sources_md(
     arch: str,
     apk_pkg: str = "linux-virt",
     apk_origin: str = "linux-lts",
+    extra_components: list[tuple[str, str, str, str]] | None = None,
 ) -> str:
     upstream_ver = kver.split("-", 1)[0]
     major = upstream_ver.split(".", 1)[0]
@@ -274,14 +350,25 @@ def _format_sources_md(
         f"https://gitlab.alpinelinux.org/alpine/aports/-/blob/"
         f"{alpine_version}-stable/main/{apk_origin}/APKBUILD"
     )
+    rows = [
+        f"| Linux kernel (linux-virt) | {kver} | GPL-2.0-only | {kernel_url} |",
+        f"| Alpine {apk_origin} packaging (linux-virt flavor) | {apk_pkg} (Alpine {alpine_version})"
+        f" | GPL-2.0-only | {aports_url} |",
+    ]
+    for comp_name, comp_ver, comp_lic, comp_origin in extra_components or []:
+        comp_url = (
+            f"https://gitlab.alpinelinux.org/alpine/aports/-/blob/"
+            f"{alpine_version}-stable/main/{comp_origin}/APKBUILD"
+        )
+        rows.append(
+            f"| {comp_name} (initramfs mkfs helper) | {comp_ver} (Alpine {alpine_version})"
+            f" | {comp_lic} | {comp_url} |"
+        )
     return (
         "# Bundled Open Source Components\n\n"
         f"Architecture: `{arch}` (Alpine `{alpine_version}` `{apk_pkg}`, origin `{apk_origin}`)\n\n"
         "| Component | Version | License | Source URL |\n"
-        "| --- | --- | --- | --- |\n"
-        f"| Linux kernel (linux-virt) | {kver} | GPL-2.0-only | {kernel_url} |\n"
-        f"| Alpine {apk_origin} packaging (linux-virt flavor) | {apk_pkg} (Alpine {alpine_version})"
-        f" | GPL-2.0-only | {aports_url} |\n"
+        "| --- | --- | --- | --- |\n" + "\n".join(rows) + "\n"
     )
 
 

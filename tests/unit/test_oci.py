@@ -1,0 +1,599 @@
+"""Unit tests for Dockerless OCI image pulling, whiteout merging, and caching."""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import io
+import json
+import tarfile
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+import pytest
+from quicksand_core._types import FilePatterns
+from quicksand_core.qemu.image_resolver import ImageResolver
+from quicksand_core.qemu.oci import (
+    _OciRegistryClient,
+    is_oci_ref,
+    merge_oci_layers_to_tar,
+    parse_oci_image_config,
+    parse_oci_ref,
+    pull_oci_image,
+)
+
+
+def _make_tar_blob(
+    path: Path,
+    entries: list[tuple[str, str, bytes | str]],
+    *,
+    compress: bool = True,
+) -> Path:
+    """Create a tar or tar.gz blob from ``(name, kind, payload)`` tuples.
+
+    ``kind`` is one of ``"file"``, ``"dir"``, ``"symlink"``, ``"hardlink"``.
+    """
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+        for name, kind, payload in entries:
+            info = tarfile.TarInfo(name=name)
+            if kind == "dir":
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+                tf.addfile(info)
+            elif kind == "symlink":
+                info.type = tarfile.SYMTYPE
+                info.mode = 0o777
+                info.linkname = str(payload)
+                tf.addfile(info)
+            elif kind == "hardlink":
+                info.type = tarfile.LNKTYPE
+                info.mode = 0o644
+                info.linkname = str(payload)
+                tf.addfile(info)
+            else:
+                raw = payload.encode() if isinstance(payload, str) else payload
+                info.type = tarfile.REGTYPE
+                info.mode = 0o644
+                info.size = len(raw)
+                tf.addfile(info, io.BytesIO(raw))
+    raw_tar = buf.getvalue()
+    if compress:
+        path.write_bytes(gzip.compress(raw_tar))
+    else:
+        path.write_bytes(raw_tar)
+    return path
+
+
+class TestParseOciRef:
+    def test_docker_hub_shorthand_and_aliases(self) -> None:
+        r1 = parse_oci_ref("docker://alpine")
+        assert r1.registry == "registry-1.docker.io"
+        assert r1.repository == "library/alpine"
+        assert r1.tag == "latest"
+        assert r1.digest is None
+        assert r1.display_name == "alpine-latest"
+
+        r2 = parse_oci_ref("docker://docker.io/python:3.12-slim")
+        assert r2.registry == "registry-1.docker.io"
+        assert r2.repository == "library/python"
+        assert r2.tag == "3.12-slim"
+
+        r3 = parse_oci_ref("docker://myorg/myrepo:v2")
+        assert r3.registry == "registry-1.docker.io"
+        assert r3.repository == "myorg/myrepo"
+        assert r3.tag == "v2"
+
+    def test_custom_registry_and_digest(self) -> None:
+        digest = "sha256:" + "a" * 64
+        r = parse_oci_ref(f"docker://ghcr.io/microsoft/app:1.0@{digest}")
+        assert r.registry == "ghcr.io"
+        assert r.repository == "microsoft/app"
+        assert r.tag == "1.0"
+        assert r.digest == digest
+        assert r.reference == digest
+
+        local = parse_oci_ref("docker://localhost:5000/test/img:dev")
+        assert local.registry == "localhost:5000"
+        assert local.repository == "test/img"
+        assert local.tag == "dev"
+
+    def test_rejects_invalid_refs(self) -> None:
+        assert not is_oci_ref("alpine:3.23")
+        with pytest.raises(ValueError, match="docker://"):
+            parse_oci_ref("alpine:3.23")
+        with pytest.raises(ValueError, match="Empty"):
+            parse_oci_ref("docker://   ")
+        with pytest.raises(ValueError, match="digest"):
+            parse_oci_ref("docker://alpine@md5:1234")
+        with pytest.raises(ValueError, match="repository"):
+            parse_oci_ref("docker://ghcr.io/a/../b:v1")
+
+
+class TestMergeOciLayers:
+    def test_merges_whiteouts_opaque_dirs_and_promoted_hardlinks(self, tmp_path: Path) -> None:
+        layer0 = _make_tar_blob(
+            tmp_path / "l0.tar.gz",
+            [
+                ("etc/", "dir", ""),
+                ("etc/keep.conf", "file", "v1"),
+                ("etc/delete-me.conf", "file", "gone"),
+                ("var/", "dir", ""),
+                ("var/old.txt", "file", "old"),
+                ("bin/", "dir", ""),
+                ("bin/orig", "file", "binary-payload"),
+                ("bin/alias1", "hardlink", "bin/orig"),
+                ("bin/alias2", "hardlink", "bin/orig"),
+                ("bin/temp", "file", "temp-payload"),
+                ("bin/temp-alias", "hardlink", "bin/temp"),
+            ],
+            compress=True,
+        )
+        layer1 = _make_tar_blob(
+            tmp_path / "l1.tar",
+            [
+                ("etc/.wh.delete-me.conf", "file", ""),
+                ("etc/keep.conf", "file", "v2"),
+                ("var/.wh..wh..opq", "file", ""),
+                ("var/new.txt", "file", "fresh"),
+                # Delete original hardlink targets: alias1 & temp-alias must be promoted!
+                ("bin/.wh.orig", "file", ""),
+                ("bin/.wh.temp", "file", ""),
+            ],
+            compress=False,
+        )
+        layer2 = _make_tar_blob(
+            tmp_path / "l2.tar.gz",
+            [
+                # Delete the promoted hardlink in a later layer -> must disappear cleanly!
+                ("bin/.wh.temp-alias", "file", ""),
+            ],
+            compress=True,
+        )
+
+        merged = tmp_path / "rootfs.tar"
+        total_bytes, count = merge_oci_layers_to_tar(
+            [(layer0, "application/vnd.oci.image.layer.v1.tar+gzip"), (layer1, ""), (layer2, "")],
+            merged,
+        )
+        assert total_bytes > 0
+        assert count > 0
+
+        def _read(tf: tarfile.TarFile, name: str) -> bytes:
+            fh = tf.extractfile(name)
+            assert fh is not None
+            return fh.read()
+
+        with tarfile.open(merged, "r:") as tf:
+            members = {m.name: m for m in tf.getmembers()}
+            assert "etc/delete-me.conf" not in members
+            assert "var/old.txt" not in members
+            assert "bin/orig" not in members
+            assert "bin/temp" not in members
+            assert "bin/temp-alias" not in members
+            assert _read(tf, "etc/keep.conf") == b"v2"
+            assert _read(tf, "var/new.txt") == b"fresh"
+            # alias1 was promoted to a real regular file carrying orig's payload,
+            # and alias2 now hardlinks to alias1!
+            assert members["bin/alias1"].isfile()
+            assert _read(tf, "bin/alias1") == b"binary-payload"
+            assert members["bin/alias2"].islnk()
+            assert members["bin/alias2"].linkname == "bin/alias1"
+
+    def test_rejects_parent_traversal(self, tmp_path: Path) -> None:
+        bad = _make_tar_blob(tmp_path / "bad.tar", [("../escape", "file", "boom")], compress=False)
+        with pytest.raises(ValueError, match="escapes root"):
+            merge_oci_layers_to_tar([(bad, "")], tmp_path / "out.tar")
+
+
+class TestOciRegistryClientAndPull:
+    def test_bearer_auth_cross_origin_redirect_and_cache(self, tmp_path: Path) -> None:
+        layer_path = _make_tar_blob(
+            tmp_path / "src-layer.tar.gz",
+            [("etc/hello", "file", "hello-oci\n")],
+            compress=True,
+        )
+        layer_bytes = layer_path.read_bytes()
+        layer_digest = f"sha256:{hashlib.sha256(layer_bytes).hexdigest()}"
+
+        config_bytes = json.dumps(
+            {
+                "architecture": "arm64",
+                "os": "linux",
+                "config": {
+                    "Env": ["PATH=/usr/bin:/bin", "FOO=bar"],
+                    "WorkingDir": "/app",
+                    "User": "1000:1000",
+                    "Entrypoint": ["/bin/sh"],
+                    "Cmd": ["-c", "echo hi"],
+                },
+            }
+        ).encode()
+        config_digest = f"sha256:{hashlib.sha256(config_bytes).hexdigest()}"
+
+        arm_manifest_bytes = json.dumps(
+            {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {
+                    "mediaType": "application/vnd.oci.image.config.v1+json",
+                    "digest": config_digest,
+                    "size": len(config_bytes),
+                },
+                "layers": [
+                    {
+                        "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                        "digest": layer_digest,
+                        "size": len(layer_bytes),
+                    }
+                ],
+            }
+        ).encode()
+        arm_digest = f"sha256:{hashlib.sha256(arm_manifest_bytes).hexdigest()}"
+
+        index_bytes = json.dumps(
+            {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "manifests": [
+                    {
+                        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                        "digest": "sha256:" + "0" * 64,
+                        "size": 100,
+                        "platform": {"os": "unknown", "architecture": "unknown"},
+                    },
+                    {
+                        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                        "digest": arm_digest,
+                        "size": len(arm_manifest_bytes),
+                        "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"},
+                    },
+                ],
+            }
+        ).encode()
+
+        seen_cdn_auth_headers: list[str | None] = []
+        manifest_requests = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal manifest_requests
+            url = str(request.url)
+            if url.startswith("https://auth.example/token"):
+                return httpx.Response(200, json={"token": "secret-bearer-token"})
+            if url.startswith("https://cdn.example/blob"):
+                seen_cdn_auth_headers.append(request.headers.get("authorization"))
+                return httpx.Response(200, content=layer_bytes)
+            if request.headers.get("authorization") != "Bearer secret-bearer-token":
+                return httpx.Response(
+                    401,
+                    headers={
+                        "www-authenticate": (
+                            'Bearer realm="https://auth.example/token",'
+                            'service="reg.example",scope="repository:org/app:pull"'
+                        )
+                    },
+                )
+            if url.endswith("/manifests/v1"):
+                manifest_requests += 1
+                return httpx.Response(
+                    200,
+                    content=index_bytes,
+                    headers={"content-type": "application/vnd.oci.image.index.v1+json"},
+                )
+            if url.endswith(f"/manifests/{arm_digest}"):
+                return httpx.Response(
+                    200,
+                    content=arm_manifest_bytes,
+                    headers={"content-type": "application/vnd.oci.image.manifest.v1+json"},
+                )
+            if url.endswith(f"/blobs/{config_digest}"):
+                return httpx.Response(200, content=config_bytes)
+            if url.endswith(f"/blobs/{layer_digest}"):
+                # Cross-origin redirect to CDN — Authorization MUST be stripped!
+                return httpx.Response(307, headers={"location": "https://cdn.example/blob"})
+            return httpx.Response(404)
+
+        mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+        cache_root = tmp_path / "oci-cache"
+        mkfs_calls = 0
+
+        def fake_mkfs(
+            rootfs_tar: Path,
+            out_qcow2: Path,
+            *,
+            disk_bytes: int,
+            inodes: int,
+            target_arch: str,
+        ) -> str:
+            nonlocal mkfs_calls
+            mkfs_calls += 1
+            assert rootfs_tar.is_file()
+            assert target_arch == "arm64"
+            out_qcow2.write_bytes(b"fake-qcow2")
+            return "6.18.66-0-virt"
+
+        with patch("quicksand_core.qemu.oci._build_ext4_qcow2_via_vm", side_effect=fake_mkfs):
+            image_dir = pull_oci_image(
+                "docker://reg.example/org/app:v1",
+                arch="arm64",
+                cache_root=cache_root,
+                http_client=mock_client,
+                scheme="https",
+            )
+            assert mkfs_calls == 1
+            mkfs_calls_after_first = mkfs_calls
+            assert seen_cdn_auth_headers == [None]
+            assert (image_dir / FilePatterns.LOCAL_IMAGE_QCOW2).is_file()
+            manifest = json.loads((image_dir / FilePatterns.MANIFEST).read_text())
+            assert manifest["arch"] == "arm64"
+            assert manifest["kernel"] == "quicksand-kernel"
+            assert manifest["digest"] == arm_digest
+            assert manifest["config"]["workdir"] == "/app"
+            assert manifest["config"]["user"] == "1000:1000"
+            assert manifest["config"]["env"]["FOO"] == "bar"
+
+            # Second pull hits unpacked image cache (no second mkfs VM build!).
+            image_dir2 = pull_oci_image(
+                "docker://reg.example/org/app:v1",
+                arch="arm64",
+                cache_root=cache_root,
+                http_client=mock_client,
+                scheme="https",
+            )
+            assert image_dir2 == image_dir
+            assert mkfs_calls == mkfs_calls_after_first
+
+            # Digest-pinned pull hits cache with ZERO HTTP requests!
+            def fail_handler(request: httpx.Request) -> httpx.Response:
+                raise AssertionError(f"Unexpected network request: {request.url}")
+
+            offline_client = httpx.Client(transport=httpx.MockTransport(fail_handler))
+            image_dir3 = pull_oci_image(
+                f"docker://reg.example/org/app@{arm_digest}",
+                arch="arm64",
+                cache_root=cache_root,
+                http_client=offline_client,
+                scheme="https",
+            )
+            assert image_dir3 == image_dir
+
+            # Tag pull when registry is unreachable falls back to cached tag pointer!
+            def network_error(request: httpx.Request) -> httpx.Response:
+                raise httpx.ConnectError("offline", request=request)
+
+            err_client = httpx.Client(transport=httpx.MockTransport(network_error))
+            image_dir4 = pull_oci_image(
+                "docker://reg.example/org/app:v1",
+                arch="arm64",
+                cache_root=cache_root,
+                http_client=err_client,
+                scheme="https",
+            )
+            assert image_dir4 == image_dir
+
+            # HTTP 403/404 denials do NOT silently fall back to the cached tag pointer.
+            def denied_handler(request: httpx.Request) -> httpx.Response:
+                return httpx.Response(403, request=request)
+
+            denied_client = httpx.Client(transport=httpx.MockTransport(denied_handler))
+            with pytest.raises(RuntimeError, match="403"):
+                pull_oci_image(
+                    "docker://reg.example/org/app:v1",
+                    arch="arm64",
+                    cache_root=cache_root,
+                    http_client=denied_client,
+                    scheme="https",
+                )
+
+    def test_amd64_arch_normalization_and_manifest_selection(self) -> None:
+        from quicksand_core.qemu.oci import _normalize_target_arch, _select_platform_manifest
+
+        assert _normalize_target_arch("amd64") == "amd64"
+        assert _normalize_target_arch("x86_64") == "amd64"
+        assert _normalize_target_arch("arm64") == "arm64"
+        assert _normalize_target_arch("aarch64") == "arm64"
+
+        descriptors = [
+            {"digest": "sha256:" + "1" * 64, "platform": {"os": "linux", "architecture": "arm64"}},
+            {"digest": "sha256:" + "2" * 64, "platform": {"os": "linux", "architecture": "amd64"}},
+        ]
+        chosen = _select_platform_manifest(descriptors, _normalize_target_arch("amd64"))
+        assert chosen is not None
+        assert chosen["digest"] == "sha256:" + "2" * 64
+
+    def test_same_layer_whiteout_order_hardlink_chain_and_backslash_names(
+        self, tmp_path: Path
+    ) -> None:
+        # Layer 0: a, b -> a, c -> b, top/old, systemd backslash unit
+        l0 = _make_tar_blob(
+            tmp_path / "l0.tar.gz",
+            [
+                ("a", "file", "payload-a"),
+                ("b", "hardlink", "a"),
+                ("c", "hardlink", "b"),
+                ("top", "dir", ""),
+                ("top/old", "file", "old"),
+                ("systemd\\x2dunit.slice", "file", "unit-data"),
+            ],
+        )
+        # Layer 1: replacement emitted BEFORE whiteout in same layer (must survive!),
+        # opaque dir emitted AFTER same-layer child (child must survive!),
+        # and b + a deleted leaving only c from the hardlink chain.
+        l1 = _make_tar_blob(
+            tmp_path / "l1.tar.gz",
+            [
+                ("top/new", "file", "new-survives"),
+                ("top/.wh..wh..opq", "file", ""),
+                ("repl", "file", "kept"),
+                (".wh.repl", "file", ""),
+                (".wh.b", "file", ""),
+                (".wh.a", "file", ""),
+            ],
+        )
+        merged = tmp_path / "merged.tar"
+        merge_oci_layers_to_tar([(l0, "gzip"), (l1, "gzip")], merged)
+
+        def _read(tf: tarfile.TarFile, name: str) -> bytes:
+            fh = tf.extractfile(name)
+            assert fh is not None
+            return fh.read()
+
+        with tarfile.open(merged, "r:") as tf:
+            names = set(tf.getnames())
+            assert "top/old" not in names
+            assert "a" not in names
+            assert "b" not in names
+            assert _read(tf, "top/new") == b"new-survives"
+            assert _read(tf, "repl") == b"kept"
+            assert _read(tf, "c") == b"payload-a"
+            assert _read(tf, "systemd\\x2dunit.slice") == b"unit-data"
+
+    def test_cross_origin_redirect_strips_client_auth_and_ignores_third_party_401(self) -> None:
+        seen_cdn_auth: list[str | None] = []
+        evil_realm_hits = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal evil_realm_hits
+            if request.url.host == "reg.example":
+                return httpx.Response(
+                    302,
+                    headers={"Location": "https://cdn.other/blob"},
+                    request=request,
+                )
+            if request.url.host == "cdn.other":
+                seen_cdn_auth.append(request.headers.get("authorization"))
+                return httpx.Response(
+                    401,
+                    headers={"WWW-Authenticate": 'Bearer realm="http://evil.host/token"'},
+                    request=request,
+                )
+            evil_realm_hits += 1
+            return httpx.Response(200, json={"token": "bad"}, request=request)
+
+        client_with_default_auth = httpx.Client(
+            transport=httpx.MockTransport(handler),
+            headers={"Authorization": "Basic c2VjcmV0"},
+        )
+        oci_client = _OciRegistryClient(
+            "reg.example", client=client_with_default_auth, scheme="https"
+        )
+        resp = oci_client._request_with_auth("https://reg.example/v2/org/app/blobs/sha256:abc")
+        resp.close()
+        assert seen_cdn_auth == [None]
+        assert evil_realm_hits == 0
+
+    def test_expired_bearer_token_is_refreshed_on_401(self) -> None:
+        token_counter = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal token_counter
+            if request.url.host == "auth.example":
+                token_counter += 1
+                return httpx.Response(200, json={"token": f"tok-{token_counter}"}, request=request)
+            if request.headers.get("authorization") != "Bearer tok-2":
+                return httpx.Response(
+                    401,
+                    headers={
+                        "WWW-Authenticate": (
+                            'Bearer realm="https://auth.example/token",'
+                            'service="reg.example",scope="repo:pull"'
+                        )
+                    },
+                    request=request,
+                )
+            return httpx.Response(200, content=b"ok", request=request)
+
+        oci_client = _OciRegistryClient(
+            "reg.example",
+            client=httpx.Client(transport=httpx.MockTransport(handler)),
+            scheme="https",
+        )
+        # Seed cache with stale tok-1.
+        oci_client._token_cache[("https://auth.example/token", "reg.example", "repo:pull")] = (
+            "tok-1"
+        )
+        # First refresh fetches tok-1 (already expired), wait: force_refresh fetches tok-2!
+        token_counter = 1
+        resp = oci_client._request_with_auth("https://reg.example/v2/org/app/blobs/sha256:abc")
+        try:
+            assert resp.status_code == 200
+            assert resp.content == b"ok"
+        finally:
+            resp.close()
+
+    def test_single_platform_manifest_arch_mismatch_is_rejected(self, tmp_path: Path) -> None:
+        config_bytes = json.dumps({"os": "linux", "architecture": "amd64", "config": {}}).encode()
+        config_digest = f"sha256:{hashlib.sha256(config_bytes).hexdigest()}"
+        manifest_bytes = json.dumps(
+            {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {"digest": config_digest, "size": len(config_bytes)},
+                "layers": [],
+            }
+        ).encode()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if "/manifests/" in request.url.path:
+                return httpx.Response(200, content=manifest_bytes, request=request)
+            if request.url.path.endswith(config_digest):
+                return httpx.Response(200, content=config_bytes, request=request)
+            return httpx.Response(404, request=request)
+
+        with pytest.raises(RuntimeError, match="linux/amd64"):
+            pull_oci_image(
+                "docker://reg.example/org/x86only:latest",
+                arch="arm64",
+                cache_root=tmp_path / "cache",
+                http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+                scheme="https",
+            )
+
+    def test_blob_digest_mismatch_is_rejected(self, tmp_path: Path) -> None:
+        expected = "sha256:" + "b" * 64
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=b"tampered-data")
+
+        client = _OciRegistryClient(
+            "reg.example",
+            client=httpx.Client(transport=httpx.MockTransport(handler)),
+            scheme="https",
+        )
+        with pytest.raises(RuntimeError, match="digest mismatch"):
+            client.download_blob("org/app", expected, tmp_path / "blobs")
+
+    def test_parse_oci_image_config_handles_missing_fields(self) -> None:
+        cfg = parse_oci_image_config({})
+        assert cfg.env == {}
+        assert cfg.workdir is None
+        assert cfg.entrypoint == []
+        assert cfg.cmd == []
+
+    def test_image_resolver_delegates_docker_prefix_to_pull_oci_image(self, tmp_path: Path) -> None:
+        fake_dir = tmp_path / "cached"
+        fake_dir.mkdir()
+        (fake_dir / FilePatterns.LOCAL_IMAGE_QCOW2).write_bytes(b"fake")
+        (fake_dir / FilePatterns.MANIFEST).write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "name": "alpine-3.23",
+                    "arch": "arm64",
+                    "source": "docker://alpine:3.23",
+                    "kernel": "quicksand-kernel",
+                }
+            )
+        )
+        with (
+            patch("quicksand_core.qemu.oci.pull_oci_image", return_value=fake_dir) as mock_pull,
+            patch(
+                "quicksand_core.qemu.image_resolver._quicksand_kernel_artifacts",
+                return_value=(tmp_path / "k", tmp_path / "i"),
+            ),
+        ):
+            resolved = ImageResolver().resolve("docker://alpine:3.23", arch="arm64")
+        mock_pull.assert_called_once_with("docker://alpine:3.23", arch="arm64")
+        assert resolved.local_dir == fake_dir
+        assert resolved.chain == [fake_dir / FilePatterns.LOCAL_IMAGE_QCOW2]
