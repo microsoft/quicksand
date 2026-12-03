@@ -100,8 +100,8 @@ def stage_wheel_image(
             # Prefer a same-filesystem root outside the package directory so os.link stays O(1).
             snap_root = image_path.parent.parent.parent / ".quicksand-wheel-snapshots"
             snap_root.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        pass
+    except OSError as exc:
+        log.debug("Could not inspect snapshot filesystem; using default snapshot dir", exc_info=exc)
     snap_dir = snap_root / f"{pkg_under}-{uuid.uuid4().hex[:8]}"
     snap_dir.mkdir(parents=True, exist_ok=True)
     atexit.register(shutil.rmtree, snap_dir, ignore_errors=True)

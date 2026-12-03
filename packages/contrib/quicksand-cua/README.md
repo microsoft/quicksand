@@ -36,7 +36,7 @@ async with Sandbox(image="quicksand-cua", memory="4G", cpus=4) as sb:
 
 ## What's Included
 
-Everything from [quicksand-agent](../quicksand-agent) (Python 3.12, uv, requests, pyyaml, ddgs, markitdown), plus:
+Ubuntu 24.04 with Python 3.12, `uv`, and common tooling (`requests`, `pyyaml`, `ddgs`, `markitdown`), plus:
 
 - **Xvfb** virtual framebuffer (display `:0`, 1280x1024x24)
 - **x11vnc** VNC server on port 5901

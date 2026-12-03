@@ -61,6 +61,16 @@ def scaffold(
     pkg_under = _to_under(name)
     if not pkg_under.isidentifier() or keyword.iskeyword(pkg_under):
         raise ValueError(f"Invalid Python package identifier derived from {name!r}: {pkg_under!r}")
+    _windows_reserved = (
+        {"con", "prn", "aux", "nul"}
+        | {f"com{i}" for i in range(1, 10)}
+        | {f"lpt{i}" for i in range(1, 10)}
+    )
+    if name.lower() in _windows_reserved or pkg_under.lower() in _windows_reserved:
+        raise ValueError(
+            f"Package name {name!r} uses a Windows-reserved device name; "
+            "choose a distinct name (e.g. quicksand-<name>)."
+        )
     if pkg_under in sys.stdlib_module_names:
         raise ValueError(
             f"Package name {name!r} collides with Python standard library module {pkg_under!r}; "
@@ -300,7 +310,9 @@ class _{title}ImageProvider:
     images_dir = _IMAGES_DIR
 
     def resolve(self, arch: str | None = None) -> ResolvedImage:
-        return resolve_packaged_image(self.name, "{name}", _IMAGES_DIR, arch=arch)
+        return resolve_packaged_image(
+            self.name, "{name}", _IMAGES_DIR, arch=arch, require_manifest=True
+        )
 
 
 image = _{title}ImageProvider()

@@ -194,10 +194,11 @@ class Sandbox(
                 and self._image is not None
                 and self._image.source == "package"
                 and self._image.pristine
-                and self._image.base_chain_len is None
                 and self._image.name in {"ubuntu-desktop", "alpine-desktop"}
             ):
-                await self._wait_for_shipped_desktop()
+                await self._wait_for_shipped_desktop(
+                    check_boot_hook=self._image.base_chain_len is not None
+                )
             timing.post_boot_s = round(time.perf_counter() - t, 4)
 
             self._boot_timing = timing
@@ -205,12 +206,22 @@ class Sandbox(
             await self._cleanup()
             raise
 
-    async def _wait_for_shipped_desktop(self, timeout: float | None = None) -> None:
+    async def _wait_for_shipped_desktop(
+        self, timeout: float | None = None, *, check_boot_hook: bool = False
+    ) -> None:
         """Wait until the guest Xfce desktop session on :0 is ready."""
         budget = float(self.boot_timeout) if timeout is None else float(timeout)
         ticks = max(1, int(budget * 10))
+        # Restored saves may have replaced /etc/quicksand/boot with a custom session
+        # that does not emit the stock Xfce marker; only wait when the stock marker
+        # is still referenced by the guest boot hook.
+        guard = (
+            "grep -q /run/quicksand/desktop-ready /etc/quicksand/boot 2>/dev/null || exit 0; "
+            if check_boot_hook
+            else ""
+        )
         result = await self.execute(
-            "i=0; while [ ! -f /run/quicksand/desktop-ready ] "
+            f"{guard}i=0; while [ ! -f /run/quicksand/desktop-ready ] "
             "|| [ ! -S /tmp/.X11-unix/X0 ] "
             "|| [ ! -s /home/quicksand/.Xauthority ]; do "
             f"[ $i -ge {ticks} ] && exit 1; sleep 0.1; i=$((i + 1)); done",

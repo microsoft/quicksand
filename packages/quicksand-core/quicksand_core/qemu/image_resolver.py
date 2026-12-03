@@ -228,7 +228,7 @@ def _load_packaged_image_config(
                 "Rebuild or reinstall the image package."
             )
 
-        if isinstance(data, dict) and arch and manifest_path.name == FilePatterns.MANIFEST:
+        if isinstance(data, dict) and arch:
             declared = data.get("arch")
             norm_declared = _normalize_declared_arch(declared)
             if norm_declared is not None and norm_declared != arch:
@@ -279,7 +279,7 @@ def _load_packaged_image_config(
                 verified_stats_out[image_path] = verified_stat
 
         try:
-            if isinstance(data, dict) and "config" in data and isinstance(data["config"], dict):
+            if isinstance(data, dict) and "config" in data:
                 return ImageConfig.model_validate(data["config"])
             return ImageConfig.model_validate(data)
         except Exception as exc:

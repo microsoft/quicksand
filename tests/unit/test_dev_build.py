@@ -2857,8 +2857,8 @@ def test_resolve_packaged_image_caches_verified_sha256_until_file_changes(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_sandbox_start_skips_shipped_desktop_wait_for_restored_save(tmp_path, monkeypatch):
-    """Restoring a save on ubuntu-desktop does not force-wait for the stock Xfce marker."""
+async def test_sandbox_start_guards_shipped_desktop_wait_for_restored_save(tmp_path, monkeypatch):
+    """Restoring a desktop save waits for Xfce only when /etc/quicksand/boot emits the marker."""
     from types import SimpleNamespace
 
     from quicksand_core._types import ResolvedImage
@@ -2891,16 +2891,17 @@ async def test_sandbox_start_skips_shipped_desktop_wait_for_restored_save(tmp_pa
     monkeypatch.setattr(sb, "_verify_live_base_after_boot", lambda: None)
     monkeypatch.setattr(sb, "_post_boot_setup", _noop)
 
-    exec_called = False
+    seen_cmds: list[str] = []
 
-    async def _unexpected_exec(*a, **kw):
-        nonlocal exec_called
-        exec_called = True
+    async def _capture_exec(cmd, *a, **kw):
+        seen_cmds.append(cmd)
         return SimpleNamespace(exit_code=0, stdout="", stderr="")
 
-    monkeypatch.setattr(sb, "execute", _unexpected_exec)
+    monkeypatch.setattr(sb, "execute", _capture_exec)
     await sb.start()
-    assert not exec_called
+    assert len(seen_cmds) == 1
+    assert "grep -q /run/quicksand/desktop-ready /etc/quicksand/boot" in seen_cmds[0]
+    assert "while [ ! -f /run/quicksand/desktop-ready ]" in seen_cmds[0]
 
 
 def test_resolve_packaged_image_retries_when_disk_replaced_mid_hash(tmp_path, monkeypatch):
@@ -3170,3 +3171,38 @@ def test_require_manifest_rejects_corrupt_wrong_arch_and_missing_digest(tmp_path
         ir.resolve_packaged_image(
             "demo", "quicksand-demo", images_dir, arch="amd64", require_manifest=True
         )
+
+    # Non-dict "config" (e.g. list) with matching digest must fail strict validation.
+    import hashlib
+
+    good_sha = hashlib.sha256(bytes(hdr)).hexdigest()
+    manifest.write_text(json.dumps({"arch": "amd64", "image_sha256": good_sha, "config": []}))
+    with pytest.raises(RuntimeError, match="invalid config"):
+        ir.resolve_packaged_image(
+            "demo", "quicksand-demo", images_dir, arch="amd64", require_manifest=True
+        )
+
+    # Arch-specific manifest-arm64.json declaring wrong arch must also fail.
+    manifest.unlink()
+    arm_disk = images_dir / "demo-arm64.qcow2"
+    arm_disk.write_bytes(bytes(hdr))
+    (images_dir / "manifest-arm64.json").write_text(
+        json.dumps({"arch": "amd64", "image_sha256": good_sha, "config": {}})
+    )
+    with pytest.raises(RuntimeError, match="declared for arch"):
+        ir.resolve_packaged_image(
+            "demo", "quicksand-demo", images_dir, arch="arm64", require_manifest=True
+        )
+
+
+def test_scaffold_rejects_windows_reserved_names_and_requires_manifest(tmp_path):
+    """scaffold() rejects Windows device names and enables require_manifest=True."""
+    from quicksand_image_tools.scaffold import scaffold
+
+    for reserved in ("con", "aux", "prn", "nul", "com1", "lpt9"):
+        with pytest.raises(ValueError, match="Windows-reserved"):
+            scaffold(reserved, output_dir=tmp_path / f"out-{reserved}")
+
+    dest = scaffold("quicksand-demo", output_dir=tmp_path / "quicksand-demo")
+    init_text = (dest / "quicksand_demo" / "__init__.py").read_text()
+    assert "require_manifest=True" in init_text
