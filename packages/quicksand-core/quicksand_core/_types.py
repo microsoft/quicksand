@@ -640,7 +640,7 @@ class ImageProvider(Protocol):
     """
 
     name: str
-    type: Literal["base", "overlay"]
+    type: Literal["base", "overlay", "pristine"]
     images_dir: Path
 
     def resolve(self, arch: str | None = None) -> ResolvedImage:

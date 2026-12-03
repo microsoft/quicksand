@@ -6,25 +6,24 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 dependencies = [
-  "quicksand-core>=0.14.1,<0.15.0",
+  "quicksand-core>=0.14.4,<0.15.0",
   "quicksand-kernel>=0.1.0,<0.2.0",
 ]
 
 [dependency-groups]
-dev = ["quicksand-image-tools>=0.6.2"]
+dev = ["quicksand-image-tools>=0.6.3"]
 
 [build-system]
-requires = ["hatchling", "quicksand-image-tools>=0.6.2,<0.7.0", "quicksand-core>=0.14.1,<0.15.0", "quicksand-qemu>=0.5.10,<0.6.0"]
+requires = ["hatchling", "quicksand-image-tools>=0.6.3,<0.7.0", "quicksand-core>=0.14.4,<0.15.0", "quicksand-qemu>=0.5.10,<0.6.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["quicksand_alpine"]
-artifacts = [
-  "quicksand_alpine/images/*.qcow2",
-  "quicksand_alpine/images/manifest.json",
-]
 exclude = [
   "quicksand_alpine/docker",
+  "quicksand_alpine/images/*.qcow2",
+  "quicksand_alpine/images/*.buildhash",
+  "quicksand_alpine/images/manifest.json",
 ]
 
 [tool.hatch.build.targets.wheel.hooks.custom]

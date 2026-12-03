@@ -1,6 +1,6 @@
 # Quicksand Agent Sandbox
 
-An overlay image package for [quicksand](https://github.com/microsoft/quicksand) that provides a Python 3.12 environment with common AI agent tools pre-installed. Built on top of `quicksand-ubuntu`.
+A standalone pristine image package for [quicksand](https://github.com/microsoft/quicksand) that provides an Ubuntu 24.04 + Python 3.12 environment with common AI agent tools pre-installed. Boots with the shared `quicksand-kernel` package.
 
 ## Installation
 
@@ -35,7 +35,7 @@ async with Sandbox(image="quicksand-agent", memory="4G", cpus=4) as sb:
 
 ## What's Included
 
-Built on Ubuntu 24.04, this overlay adds:
+Built on Ubuntu 24.04, this image includes:
 
 - **Python 3.12** virtual environment at `/opt/python` (with `pip`)
 - **uv** fast Python package manager

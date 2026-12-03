@@ -280,6 +280,38 @@ class TestPristineLocalImages:
         resolved = ImageResolver().resolve("foreign-save")
         assert resolved.guest_arch == OTHER_ARCH
 
+    def test_legacy_pre_digest_packaged_save_rejected_for_pristine_package(
+        self, home, workspace, monkeypatch
+    ):
+        from quicksand_core._types import ResolvedImage
+
+        fake_disk = workspace / "ubuntu-24.04.qcow2"
+        fake_disk.write_bytes(b"pristine")
+        fake_kernel = workspace / "vmlinuz"
+        fake_kernel.write_bytes(b"kernel")
+        fake_parent = ResolvedImage(
+            name="ubuntu",
+            chain=[fake_disk],
+            kernel=fake_kernel,
+            initrd=None,
+            pristine=True,
+            source="package",
+        )
+        _write_save(
+            workspace,
+            "legacy-ubuntu-save",
+            parent="ubuntu",
+            base_source=None,
+            base_sha256=None,
+        )
+        resolver = ImageResolver()
+        monkeypatch.setattr(
+            resolver, "_resolve_package_by_name", lambda name, arch=None: fake_parent
+        )
+
+        with pytest.raises(RuntimeError, match="older pre-digest 'ubuntu' image package"):
+            resolver.resolve("legacy-ubuntu-save")
+
 
 class TestCleanNamedSecurity:
     @pytest.mark.parametrize("bad", ["", ".", "..", "../outside", "a/b", "a\\b", "/tmp/x"])

@@ -1,6 +1,6 @@
 # Quicksand CUA Sandbox
 
-An overlay image package for [quicksand](https://github.com/microsoft/quicksand) that adds browser automation via Playwright and Chromium with a VNC-accessible virtual display. Built on top of `quicksand-agent`.
+A standalone pristine image package for [quicksand](https://github.com/microsoft/quicksand) that provides browser automation via Playwright and Chromium with a VNC-accessible virtual display. Boots with the shared `quicksand-kernel` package.
 
 ## Installation
 
@@ -18,7 +18,7 @@ from quicksand_cua import CuaSandbox
 
 async def main():
     async with CuaSandbox() as sb:
-        # Xvfb, x11vnc, and Chromium start automatically via systemd
+        # Xvfb, x11vnc, and noVNC start automatically via /etc/quicksand/boot
         result = await sb.execute("python3 -c 'from playwright.sync_api import sync_playwright; print(\"OK\")'")
         print(result.stdout)
 

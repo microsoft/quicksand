@@ -21,7 +21,7 @@ class TestBuildImage:
         dockerfile_path = src_dir / "Dockerfile"
         dockerfile_path.write_text("FROM alpine:3.23\n")
 
-        content_hash = _context_hash(src_dir)
+        content_hash = _context_hash(src_dir, dockerfile=dockerfile_path)
         cached_image = cache_dir / f"custom-{content_hash}.qcow2"
         cached_image.touch()
 
@@ -42,7 +42,9 @@ def test_forced_build_refreshes_parent_images_and_docker_layers(
     output = tmp_path / "image.qcow2"
     manifest = tmp_path / "manifest.json"
     output.write_bytes(b"cached")
-    output.with_name("image.qcow2.buildhash").write_text(_context_hash(dockerfile))
+    output.with_name("image.qcow2.buildhash").write_text(
+        _context_hash(tmp_path, dockerfile=dockerfile)
+    )
 
     with (
         patch("quicksand_image_tools.build.shutil.which", return_value="/usr/bin/docker"),
@@ -261,14 +263,156 @@ def test_base_image_hook_checks_existing_image_inputs(tmp_path, distro, hook_nam
         app=MagicMock(),
     )
 
+    build_data: dict[str, object] = {}
     with (
         patch("quicksand_image_tools.build_utils.set_platform_wheel_tag", return_value=True),
         patch("quicksand_image_tools.build_utils.get_image_arch", return_value="arm64"),
         patch.object(hook, "_build_image") as build,
     ):
-        hook.initialize("standard", {})
+        hook.initialize("standard", build_data)
 
-    build.assert_called_once_with(package_dir / "docker" / "Dockerfile", image_path, manifest_path)
+    build.assert_called_once_with(
+        package_dir / "docker" / "Dockerfile",
+        image_path,
+        manifest_path,
+        platform="linux/arm64",
+    )
+    assert build_data["force_include"] == {
+        str(image_path): f"quicksand_{distro}/images/{image_path.name}",
+        str(manifest_path): f"quicksand_{distro}/images/manifest.json",
+    }
+
+    pure_build_data: dict[str, object] = {}
+    with (
+        patch("quicksand_image_tools.build_utils.set_platform_wheel_tag", return_value=False),
+        patch.object(hook, "_build_image") as pure_build,
+    ):
+        hook.initialize("standard", pure_build_data)
+
+    pure_build.assert_not_called()
+    assert "force_include" not in pure_build_data
+
+
+def test_context_hash_tracks_dockerfile_and_file_mode(tmp_path):
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df_a = ctx / "Dockerfile.a"
+    df_b = ctx / "Dockerfile.b"
+    df_a.write_text("FROM alpine:3.23\n")
+    df_b.write_text("FROM alpine:3.23\n")
+    boot = ctx / "boot"
+    boot.write_text("#!/bin/sh\n")
+    boot.chmod(0o644)
+
+    h_a = _context_hash(ctx, dockerfile=df_a)
+    h_b = _context_hash(ctx, dockerfile=df_b)
+    assert h_a != h_b
+
+    boot.chmod(0o755)
+    assert _context_hash(ctx, dockerfile=df_a) != h_a
+
+
+def test_inspect_oci_config_raises_on_docker_failure():
+    from quicksand_image_tools.build import _inspect_oci_config
+
+    failed = MagicMock(returncode=1, stdout="", stderr="no such image")
+    with (
+        patch("quicksand_image_tools.build.subprocess.run", return_value=failed),
+        pytest.raises(RuntimeError, match="Failed to inspect OCI config"),
+    ):
+        _inspect_oci_config("quicksand-missing:latest")
+
+
+def test_build_image_forwards_python_indexes_as_buildkit_secret(tmp_path, monkeypatch):
+    monkeypatch.setenv("PIP_INDEX_URL", "https://mirror.example/simple")
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text("FROM alpine:3.23\n")
+    output = tmp_path / "image.qcow2"
+    manifest = tmp_path / "manifest.json"
+    captured_cmd: list[str] = []
+    captured_env: dict[str, str] = {}
+    captured_secret = ""
+
+    def fake_popen(cmd, **kwargs):
+        nonlocal captured_secret
+        captured_cmd.extend(cmd)
+        captured_env.update(kwargs.get("env") or {})
+        for i, arg in enumerate(cmd):
+            if arg == "--secret" and i + 1 < len(cmd):
+                spec = cmd[i + 1]
+                secret_src = Path(spec.split("src=", 1)[1])
+                captured_secret = secret_src.read_text()
+        proc = MagicMock()
+        proc.stdout = ["ok\n"]
+        proc.wait.return_value = 0
+        return proc
+
+    with (
+        patch("quicksand_image_tools.build.shutil.which", return_value="/usr/bin/docker"),
+        patch("quicksand_image_tools.build.subprocess.Popen", side_effect=fake_popen),
+        patch("quicksand_image_tools.build._create_and_export_container"),
+        patch("quicksand_image_tools.build._remove_docker_image"),
+        patch("quicksand_image_tools.build._inspect_oci_config", return_value=None),
+        patch(
+            "quicksand_image_tools.build.rootfs_tar_to_qcow2",
+            side_effect=lambda tar, path, **kwargs: path.write_bytes(b"qcow2"),
+        ),
+    ):
+        build_image(
+            dockerfile,
+            output_path=output,
+            manifest_path=manifest,
+            forward_python_indexes=True,
+        )
+
+    assert "--secret" in captured_cmd
+    assert captured_env["DOCKER_BUILDKIT"] == "1"
+    assert "export PIP_INDEX_URL=https://mirror.example/simple" in captured_secret
+
+
+def test_resolve_packaged_image_honors_explicit_filename(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    from quicksand_core import resolve_packaged_image
+
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    old_qcow2 = images_dir / "ubuntu-22.04-arm64.qcow2"
+    new_qcow2 = images_dir / "ubuntu-24.04-arm64.qcow2"
+    old_qcow2.write_bytes(b"old")
+    new_qcow2.write_bytes(b"new")
+
+    kernel_path = tmp_path / "vmlinuz"
+    initrd_path = tmp_path / "initrd"
+    kernel_path.touch()
+    initrd_path.touch()
+    monkeypatch.setitem(
+        sys.modules,
+        "quicksand_kernel",
+        types.SimpleNamespace(
+            get_kernel=lambda arch=None: types.SimpleNamespace(
+                kernel=kernel_path, initrd=initrd_path, version="6.18.55-0-virt"
+            )
+        ),
+    )
+
+    resolved = resolve_packaged_image(
+        "ubuntu",
+        "quicksand-ubuntu",
+        images_dir,
+        arch="arm64",
+        filename="ubuntu-24.04-{arch}.qcow2",
+    )
+    assert resolved.chain == [new_qcow2]
+
+
+@pytest.mark.parametrize("bad_name", ["my.tools", "123app", "class", "foo--bar", ""])
+def test_scaffold_rejects_invalid_package_names(tmp_path, bad_name):
+    from quicksand_image_tools import scaffold
+
+    with pytest.raises(ValueError):
+        scaffold(bad_name, output_dir=tmp_path / "out")
 
 
 def test_qemu_hook_bundles_x86_vgabios_and_linux_display_modules(tmp_path):

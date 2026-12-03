@@ -19,16 +19,40 @@ if [ -x /lib/systemd/systemd-udevd ]; then
     udevadm settle --timeout=5 2>/dev/null || true
 fi
 
-mkdir -p /run/dbus
-dbus-daemon --system --fork 2>/dev/null || true
+if [ ! -e /dev/dri/card0 ]; then
+    echo "quicksand-boot: /dev/dri/card0 not present (headless mode); skipping desktop stack"
+    exit 0
+fi
 
-/usr/bin/Xorg :0 vt1 -nolisten tcp -noreset &
+mkdir -p /run/dbus
+if command -v dbus-uuidgen >/dev/null 2>&1; then
+    dbus-uuidgen --ensure || echo "quicksand-boot: warning: dbus-uuidgen failed"
+fi
+dbus-daemon --system --fork || echo "quicksand-boot: warning: dbus-daemon failed"
+
+keep_alive() {
+    name="$1"
+    shift
+    while true; do
+        "$@"
+        rc=$?
+        echo "quicksand-boot: $name exited with status $rc; restarting"
+        sleep 1
+    done
+}
+
+keep_alive Xorg /usr/bin/Xorg :0 vt1 -nolisten tcp -noreset &
 
 i=0
-while [ ! -S /tmp/.X11-unix/X0 ] && [ "$i" -lt 100 ]; do
+while [ ! -S /tmp/.X11-unix/X0 ] && [ "$i" -lt 300 ]; do
     sleep 0.1
     i=$((i + 1))
 done
 
-su - quicksand -c "DISPLAY=:0 LIBGL_ALWAYS_SOFTWARE=1 dbus-run-session startxfce4" &
+if [ ! -S /tmp/.X11-unix/X0 ]; then
+    echo "quicksand-boot: Xorg socket /tmp/.X11-unix/X0 did not appear after 30s"
+    exit 1
+fi
+
+keep_alive xfce4 su - quicksand -c "DISPLAY=:0 LIBGL_ALWAYS_SOFTWARE=1 dbus-run-session startxfce4" &
 wait

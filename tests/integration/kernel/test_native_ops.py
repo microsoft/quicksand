@@ -37,7 +37,6 @@ def _build_pristine(workspace: Path, source: str, name: str) -> Path:
             name,
             "--workspace",
             str(workspace),
-            "--pristine",
         ],
         capture_output=True,
         text=True,

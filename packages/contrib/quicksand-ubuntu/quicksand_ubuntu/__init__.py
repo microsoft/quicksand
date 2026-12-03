@@ -54,7 +54,13 @@ class _UbuntuImageProvider:
     images_dir = _IMAGES_DIR
 
     def resolve(self, arch: str | None = None) -> ResolvedImage:
-        return resolve_packaged_image(self.name, "quicksand-ubuntu", _IMAGES_DIR, arch=arch)
+        return resolve_packaged_image(
+            self.name,
+            "quicksand-ubuntu",
+            _IMAGES_DIR,
+            arch=arch,
+            filename=f"ubuntu-{DISTRO_VERSION}-{{arch}}.qcow2",
+        )
 
 
 # Module-level instance — registered as quicksand.images entry point
