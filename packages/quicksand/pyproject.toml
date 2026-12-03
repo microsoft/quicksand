@@ -16,6 +16,7 @@ dependencies = [
 # Backwards-compatibility extras (qemu and kernel are included by default)
 qemu = ["quicksand-qemu>=0.4.3"]
 kernel = ["quicksand-kernel>=0.1.0,<0.2.0"]
+net = ["quicksand-net>=0.1.0"]
 ubuntu = ["quicksand-ubuntu>=0.11.0"]
 alpine = ["quicksand-alpine>=0.11.0"]
 alpine-desktop = ["quicksand-alpine-desktop>=0.10.0"]
@@ -25,6 +26,7 @@ cua = ["quicksand-cua>=0.4.0"]
 dev = ["quicksand-image-tools>=0.7.0"]
 all = [
     "quicksand-qemu>=0.4.3",
+    "quicksand-net>=0.1.0",
     "quicksand-ubuntu>=0.11.0",
     "quicksand-alpine>=0.11.0",
     "quicksand-alpine-desktop>=0.10.0",
@@ -48,6 +50,7 @@ packages = ["quicksand"]
 [tool.uv.sources]
 quicksand-core = { workspace = true }
 quicksand-kernel = { workspace = true }
+quicksand-net = { workspace = true }
 quicksand-qemu = { workspace = true }
 quicksand-agent = { workspace = true }
 quicksand-cua = { workspace = true }

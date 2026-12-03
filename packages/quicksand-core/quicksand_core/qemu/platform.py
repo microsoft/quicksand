@@ -34,6 +34,7 @@ from .arch import (
 
 if TYPE_CHECKING:
     from .._types import SandboxConfig
+    from ..host.netstack import NetStackEndpoint
 
 __all__ = [
     "PlatformConfig",
@@ -147,6 +148,7 @@ class PlatformConfig:
         smb_server: SMBServer | None = None,
         agent_socket_path: Path | None = None,
         agent_socket_port: int | None = None,
+        netstack_endpoint: NetStackEndpoint | None = None,
     ) -> list[str]:
         """Build the complete QEMU command line."""
         data_dir = runtime_info.data_dir
@@ -261,7 +263,11 @@ class PlatformConfig:
         cmd.extend(
             self._build_kernel_args(config, kernel_path, initrd_path, agent_port, agent_token)
         )
-        cmd.extend(self._build_network_args(config, agent_port, smb_port, smb_server))
+        cmd.extend(
+            self._build_network_args(
+                config, agent_port, smb_port, smb_server, netstack_endpoint=netstack_endpoint
+            )
+        )
         cmd.extend(self._build_9p_args(config))
         cmd.extend(config.extra_qemu_args)
 
@@ -377,9 +383,25 @@ class PlatformConfig:
         agent_port: int,
         smb_port: int | None = None,
         smb_server: SMBServer | None = None,
+        netstack_endpoint: NetStackEndpoint | None = None,
     ) -> list[str]:
         if config.network_mode is NetworkMode.NONE:
             return ["-nic", "none"]
+
+        if netstack_endpoint is not None:
+            virtio_net = self._get_virtio_net_device()
+            if netstack_endpoint.network == "unix":
+                escaped = netstack_endpoint.address.replace(",", ",,")
+                netdev_opts = f"stream,id=net0,addr.type=unix,addr.path={escaped}"
+            else:
+                host, port_str = netstack_endpoint.address.rsplit(":", 1)
+                netdev_opts = f"stream,id=net0,addr.type=inet,addr.host={host},addr.port={port_str}"
+            return [
+                "-netdev",
+                netdev_opts,
+                "-device",
+                f"{virtio_net},netdev=net0",
+            ]
 
         hostfwd = f"hostfwd=tcp:127.0.0.1:{agent_port}-:{agent_port}"
 

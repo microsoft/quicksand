@@ -103,6 +103,49 @@ port_forwards=[
 
 Each guest connection becomes its own connection on the host, so concurrent requests and keep-alive sessions behave normally. When the guest is the source its address must be inside `10.0.2.0/24` and may not be the gateway (`10.0.2.2`), the DNS forwarder (`10.0.2.3`), the guest itself (`10.0.2.15`), or the mount tunnel (`10.0.2.100:445`). Guest-to-host forwards need a network device, so they are rejected with `NetworkMode.NONE`.
 
+## Network policy (host-enforced egress and ingress)
+
+Pass a `NetworkPolicy` to enforce fine-grained egress and ingress rules outside the VM using the bundled `quicksand-net` userspace network stack (`pip install 'quick-sandbox[net]'`). Even root inside the guest cannot bypass these rules, and no proxy environment variables or root privileges on the host are required.
+
+```python
+from quicksand import EgressRule, IngressRule, NetworkPolicy, Sandbox
+
+policy = NetworkPolicy(
+    egress=[
+        EgressRule(domains=["pypi.org", "*.pythonhosted.org"], ports=[443]),
+        EgressRule(domains=["api.github.com"], ports=[443]),
+    ],
+    ingress=[
+        IngressRule(
+            id="web",
+            guest_port=8000,
+            host_port=0,  # OS-assigned ephemeral host port
+            allow_from=["127.0.0.1/32"],
+        ),
+    ],
+)
+
+async with Sandbox(image="alpine", network_policy=policy) as sb:
+    # Allowed domain on port 443 succeeds; other domains, raw IPs, and
+    # private/IMDS addresses (169.254.169.254, RFC1918, loopback) are blocked.
+    bindings = await sb.list_ingress()
+    print(f"Guest port 8000 exposed on 127.0.0.1:{bindings[0].host_port}")
+
+    # Rules and ingress bindings can be updated live while the VM runs:
+    await sb.update_network_policy(
+        NetworkPolicy(egress=[EgressRule(domains=["example.com"], ports=[80, 443])])
+    )
+    events = await sb.get_network_events()
+```
+
+Key protections enabled by default:
+- **Default-deny egress** (`default_egress=RuleAction.DENY`): rules evaluate top-to-bottom (first match wins) across domains (`example.com`, `*.example.com`, `*`), CIDRs, ports, and TCP/UDP protocols.
+- **Fake-IP DNS binding & DNS filtering**: only policy-permitted domains resolve (returning synthetic `198.18.0.0/15` addresses); disallowed queries return `REFUSED` to block DNS exfiltration.
+- **Anti-fronting (`inspect_sni=True`)**: verifies TLS `ClientHello` SNI on port 443 and HTTP `Host` header on port 80 match the resolved domain.
+- **SSRF & DNS-rebinding defense (`block_private=True`)**: blocks loopback, RFC1918, link-local / cloud IMDS (`169.254.169.254`), CGNAT, and IPv6 ULA/link-local targets after host DNS resolution and dials the validated IP directly.
+- **Source-filtered dynamic ingress**: `IngressRule(allow_from=[...])` restricts which client CIDRs may reach forwarded guest ports, with runtime `add_ingress()`, `remove_ingress()`, and `list_ingress()`.
+- **Mounts & guest forwards preserved**: CIFS mounts and `Forward(Guest, Host)` tunnels continue to work seamlessly under a default-deny `NetworkPolicy`.
+
 ## Security boundary
 
 The VM provides strong isolation:

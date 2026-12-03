@@ -1,0 +1,208 @@
+package netstack
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/link/ethernet"
+	"gvisor.dev/gvisor/pkg/tcpip/network/arp"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+)
+
+const nicID tcpip.NICID = 1
+
+// Engine owns the full userspace network stack, QEMU link, DNS server,
+// egress/ingress enforcement, and control API.
+type Engine struct {
+	Stack   *stack.Stack
+	ChEP    *channel.Endpoint
+	Policy  *PolicyEngine
+	FakeIPs *FakeIPPool
+	DNS     *DNSServer
+	Egress  *EgressHandler
+	Ingress *IngressManager
+	Link    *QemuStreamLink
+	Control *ControlServer
+}
+
+// EngineOptions allows tests to inject a custom resolver or skip binding sockets.
+type EngineOptions struct {
+	Resolver      HostResolver
+	SkipQemuLink  bool
+	SkipControl   bool
+}
+
+// StartEngine builds and starts all components from cfg.
+func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
+	cfg.applyDefaults()
+
+	guestIP, err := netip.ParseAddr(cfg.GuestIP)
+	if err != nil || !guestIP.Is4() {
+		return nil, fmt.Errorf("invalid guest_ip %q", cfg.GuestIP)
+	}
+	gwIP, err := netip.ParseAddr(cfg.GatewayIP)
+	if err != nil || !gwIP.Is4() {
+		return nil, fmt.Errorf("invalid gateway_ip %q", cfg.GatewayIP)
+	}
+	dnsIP, err := netip.ParseAddr(cfg.DNSIP)
+	if err != nil || !dnsIP.Is4() {
+		return nil, fmt.Errorf("invalid dns_ip %q", cfg.DNSIP)
+	}
+
+	policy, err := NewPolicyEngine(cfg.Policy)
+	if err != nil {
+		return nil, fmt.Errorf("invalid policy: %w", err)
+	}
+	fakeIPs := NewFakeIPPool()
+
+	mac, err := net.ParseMAC(DefaultGatewayMAC)
+	if err != nil {
+		return nil, err
+	}
+
+	// channel.Endpoint holds raw Ethernet frames; ethernet.New strips the 14-byte header
+	// so the IP layer sees a standard 1500-byte MTU.
+	chEP := channel.New(1024, DefaultMTU+header.EthernetMinimumSize, tcpip.LinkAddress(mac))
+	ethEP := ethernet.New(chEP)
+
+	s := stack.New(stack.Options{
+		NetworkProtocols: []stack.NetworkProtocolFactory{
+			ipv4.NewProtocol,
+			arp.NewProtocol,
+		},
+		TransportProtocols: []stack.TransportProtocolFactory{
+			tcp.NewProtocol,
+			udp.NewProtocol,
+			icmp.NewProtocol4,
+		},
+	})
+
+	// Enable TCP SACK and auto-tuned receive buffers for solid throughput.
+	sack := tcpip.TCPSACKEnabled(true)
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &sack)
+	modRecv := tcpip.TCPModerateReceiveBufferOption(true)
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &modRecv)
+
+	if tcpErr := s.CreateNIC(nicID, ethEP); tcpErr != nil {
+		return nil, fmt.Errorf("CreateNIC: %s", tcpErr)
+	}
+
+	// Add gateway IP FIRST so gVisor uses it as the primary source IP when
+	// dialing into the guest (ingress). Add DNS IP and every virtual guest_forward
+	// IP so gVisor's ARP layer responds for all local-subnet endpoints automatically.
+	localIPs := []netip.Addr{gwIP, dnsIP}
+	seen := map[netip.Addr]struct{}{gwIP: {}, dnsIP: {}}
+	for _, gf := range cfg.GuestForwards {
+		if ip, parseErr := netip.ParseAddr(gf.GuestIP); parseErr == nil && ip.Is4() {
+			if _, dup := seen[ip]; !dup {
+				seen[ip] = struct{}{}
+				localIPs = append(localIPs, ip)
+			}
+		}
+	}
+	for _, ip := range localIPs {
+		addr := tcpip.ProtocolAddress{
+			Protocol: ipv4.ProtocolNumber,
+			AddressWithPrefix: tcpip.AddressWithPrefix{
+				Address:   tcpip.AddrFrom4(ip.As4()),
+				PrefixLen: DefaultSubnetBits,
+			},
+		}
+		if tcpErr := s.AddProtocolAddress(nicID, addr, stack.AddressProperties{}); tcpErr != nil {
+			s.Close()
+			return nil, fmt.Errorf("AddProtocolAddress(%s): %s", ip, tcpErr)
+		}
+	}
+
+	s.SetRouteTable([]tcpip.Route{
+		{Destination: header.IPv4EmptySubnet, NIC: nicID},
+	})
+	if tcpErr := s.SetPromiscuousMode(nicID, true); tcpErr != nil {
+		s.Close()
+		return nil, fmt.Errorf("SetPromiscuousMode: %s", tcpErr)
+	}
+	if tcpErr := s.SetSpoofing(nicID, true); tcpErr != nil {
+		s.Close()
+		return nil, fmt.Errorf("SetSpoofing: %s", tcpErr)
+	}
+
+	eng := &Engine{
+		Stack:   s,
+		ChEP:    chEP,
+		Policy:  policy,
+		FakeIPs: fakeIPs,
+	}
+
+	// Egress forwarders (handles internal guest_forwards, FakeIP domains, raw IPs).
+	eng.Egress = NewEgressHandler(policy, fakeIPs, opts.Resolver, cfg.GuestForwards)
+	eng.Egress.RegisterForwarders(s)
+
+	// Built-in DNS server on 10.0.2.3:53 (explicit endpoint takes precedence over forwarders).
+	dnsSrv, err := StartDNSServer(s, nicID, dnsIP, policy, fakeIPs, opts.Resolver)
+	if err != nil {
+		eng.Close()
+		return nil, fmt.Errorf("start DNS server: %w", err)
+	}
+	eng.DNS = dnsSrv
+
+	// Ingress manager (initial rules + dynamic runtime updates).
+	eng.Ingress = NewIngressManager(s, nicID, guestIP, policy)
+	for i, spec := range cfg.Ingress {
+		if _, err := eng.Ingress.Add(spec); err != nil {
+			eng.Close()
+			return nil, fmt.Errorf("ingress[%d]: %w", i, err)
+		}
+	}
+
+	// QEMU -netdev stream listener.
+	if !opts.SkipQemuLink {
+		link, err := ListenQemuStream(cfg.QemuListen, chEP)
+		if err != nil {
+			eng.Close()
+			return nil, fmt.Errorf("start qemu stream link: %w", err)
+		}
+		eng.Link = link
+	}
+
+	// Control HTTP API.
+	if !opts.SkipControl {
+		ctrl, err := StartControlServer(cfg.ControlListen, cfg.ControlToken, policy, eng.Ingress)
+		if err != nil {
+			eng.Close()
+			return nil, fmt.Errorf("start control server: %w", err)
+		}
+		eng.Control = ctrl
+	}
+
+	return eng, nil
+}
+
+// Close tears down every component in reverse startup order.
+func (e *Engine) Close() {
+	if e.Control != nil {
+		_ = e.Control.Close()
+	}
+	if e.Link != nil {
+		_ = e.Link.Close()
+	}
+	if e.Ingress != nil {
+		e.Ingress.CloseAll()
+	}
+	if e.DNS != nil {
+		e.DNS.Close()
+	}
+	if e.ChEP != nil {
+		e.ChEP.Close()
+	}
+	if e.Stack != nil {
+		e.Stack.Close()
+	}
+}

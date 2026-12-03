@@ -92,6 +92,199 @@ class NetworkMode(StrEnum):
 
 
 # =============================================================================
+# Network Policy (Host-Enforced Egress & Ingress Rules)
+# =============================================================================
+
+
+class RuleAction(StrEnum):
+    """Action taken when a network policy rule matches."""
+
+    ALLOW = "allow"
+    DENY = "deny"
+
+
+class NetworkProtocol(StrEnum):
+    """Transport protocol matched by an egress rule."""
+
+    ANY = "any"
+    TCP = "tcp"
+    UDP = "udp"
+
+
+def _normalize_domain_pattern(raw: str) -> str:
+    """Normalize and validate a domain pattern (exact, ``*.example.com``, or ``*``)."""
+    stripped = raw.strip().lower()
+    if stripped == "*":
+        return "*"
+    if stripped.startswith("*."):
+        suffix = stripped[2:].rstrip(".")
+        if (
+            not suffix
+            or "*" in suffix
+            or "://" in suffix
+            or "/" in suffix
+            or any(c.isspace() for c in suffix)
+        ):
+            raise ValueError(
+                f"Invalid domain pattern {raw!r}: wildcards are only allowed as '*' or '*.domain'"
+            )
+        return f"*.{suffix}"
+    d = stripped.rstrip(".")
+    if not d:
+        raise ValueError("Domain pattern must not be empty")
+    if "://" in d or "/" in d or any(c.isspace() for c in d):
+        raise ValueError(f"Invalid domain pattern {raw!r}: expected a hostname, not a URL")
+    if "*" in d:
+        raise ValueError(
+            f"Invalid domain pattern {raw!r}: wildcards are only allowed as '*' or '*.domain'"
+        )
+    return d
+
+
+def _normalize_cidr(raw: str) -> str:
+    """Normalize an IP address or CIDR string to canonical CIDR form."""
+    s = raw.strip()
+    if not s:
+        raise ValueError("CIDR must not be empty")
+    return str(ipaddress.ip_network(s, strict=False))
+
+
+class EgressRule(BaseModel):
+    """Host-enforced egress rule evaluated top-to-bottom (first match wins).
+
+    Specify ``domains`` (exact hostnames, ``*.example.com``, or ``*``) and/or
+    ``cidrs`` (IP addresses or CIDR ranges). When ``ports`` is empty, all
+    destination ports match.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    action: RuleAction = RuleAction.ALLOW
+    domains: list[str] = Field(default_factory=list)
+    cidrs: list[str] = Field(default_factory=list)
+    ports: list[int] = Field(default_factory=list)
+    protocol: NetworkProtocol = NetworkProtocol.ANY
+
+    @field_validator("domains")
+    @classmethod
+    def _validate_domains(cls, v: list[str]) -> list[str]:
+        return [_normalize_domain_pattern(item) for item in v]
+
+    @field_validator("cidrs")
+    @classmethod
+    def _validate_cidrs(cls, v: list[str]) -> list[str]:
+        return [_normalize_cidr(item) for item in v]
+
+    @field_validator("ports")
+    @classmethod
+    def _validate_ports(cls, v: list[int]) -> list[int]:
+        for port in v:
+            if not 1 <= port <= 65535:
+                raise ValueError(f"EgressRule port must be in 1..65535, got {port}")
+        return v
+
+    @model_validator(mode="after")
+    def _validate_selector(self) -> EgressRule:
+        if not self.domains and not self.cidrs:
+            raise ValueError("EgressRule must specify at least one domain or CIDR")
+        return self
+
+
+class IngressRule(BaseModel):
+    """Host-enforced ingress port forward into the guest with source-CIDR filtering.
+
+    Set ``host_port=0`` to bind an OS-assigned ephemeral host port (retrieve the
+    allocated port via :meth:`Sandbox.list_ingress` or the :class:`IngressBinding`
+    returned by :meth:`Sandbox.add_ingress`).
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    guest_port: int
+    host_port: int = 0
+    host_address: str = "127.0.0.1"
+    protocol: Literal["tcp", "udp"] = "tcp"
+    allow_from: list[str] = Field(default_factory=list)
+    id: str = ""
+
+    @field_validator("guest_port")
+    @classmethod
+    def _validate_guest_port(cls, v: int) -> int:
+        if not 1 <= v <= 65535:
+            raise ValueError(f"IngressRule guest_port must be in 1..65535, got {v}")
+        return v
+
+    @field_validator("host_port")
+    @classmethod
+    def _validate_host_port(cls, v: int) -> int:
+        if not 0 <= v <= 65535:
+            raise ValueError(f"IngressRule host_port must be in 0..65535, got {v}")
+        return v
+
+    @field_validator("host_address")
+    @classmethod
+    def _validate_host_address(cls, v: str) -> str:
+        ipaddress.ip_address(v)
+        return v
+
+    @field_validator("allow_from")
+    @classmethod
+    def _validate_allow_from(cls, v: list[str]) -> list[str]:
+        return [_normalize_cidr(item) for item in v]
+
+
+class NetworkPolicy(BaseModel):
+    """Host-enforced network policy applied via the ``quicksand-net`` userspace stack.
+
+    When set on :class:`SandboxConfig`, QEMU's guest NIC is attached to the
+    host-side ``quicksand-net`` stack instead of SLIRP. All egress, DNS, and
+    ingress traffic is filtered outside the VM so even root inside the guest
+    cannot bypass policy rules.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    default_egress: RuleAction = RuleAction.DENY
+    egress: list[EgressRule] = Field(default_factory=list)
+    ingress: list[IngressRule] = Field(default_factory=list)
+    block_private: bool = True
+    """Block loopback, RFC1918, link-local / cloud IMDS (169.254.169.254),
+    CGNAT, multicast, and IPv6 ULA/link-local addresses on resolved DNS
+    targets (anti-DNS-rebinding SSRF) and on default-allow raw-IP egress."""
+    inspect_sni: bool = True
+    """Verify TLS ClientHello SNI on port 443 and HTTP Host header on port 80
+    match the resolved domain to prevent domain fronting."""
+
+
+class IngressBinding(BaseModel):
+    """Active host-to-guest ingress listener managed by ``quicksand-net``."""
+
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    host_address: str
+    host_port: int
+    guest_port: int
+    protocol: Literal["tcp", "udp"]
+    allow_from: list[str] = Field(default_factory=list)
+
+
+class NetworkEvent(BaseModel):
+    """Structured audit log entry emitted by ``quicksand-net``."""
+
+    model_config = ConfigDict(frozen=True)
+
+    timestamp: str
+    direction: str
+    protocol: str
+    target: str
+    port: int = 0
+    source: str = ""
+    allowed: bool
+    reason: str
+
+
+# =============================================================================
 # Port Forwarding
 # =============================================================================
 
@@ -940,6 +1133,10 @@ class SandboxConfig(BaseModel):
     exposes a guest port on the host; ``Forward(Guest(...), Host(...))`` exposes
     a host service inside the guest."""
     network_mode: NetworkMode = NetworkMode.MOUNTS_ONLY
+    network_policy: NetworkPolicy | None = None
+    """Optional host-enforced egress/ingress policy powered by ``quicksand-net``.
+    When set, replaces QEMU SLIRP with the userspace network stack; incompatible
+    with ``network_mode=NetworkMode.NONE``."""
     extra_qemu_args: list[str] = []
     boot_timeout: float = Timeouts.BOOT_DEFAULT
     accel: Accelerator | Literal["auto"] | None = "auto"
@@ -971,18 +1168,34 @@ class SandboxConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_port_forwards(self) -> SandboxConfig:
-        if not self.port_forwards:
-            return self
+        if self.network_policy is not None and self.network_mode is NetworkMode.NONE:
+            raise ValueError(
+                "network_policy cannot be combined with network_mode=NetworkMode.NONE; "
+                "omit network_mode or use NetworkMode.MOUNTS_ONLY / NetworkMode.FULL."
+            )
 
-        host_binds: set[tuple[str, int]] = set()
+        host_binds: set[tuple[str, int, str]] = set()
         for f in self.host_forwards:
-            key = (f.host.address, f.host.port)
+            key = (f.host.address, f.host.port, "tcp")
             if key in host_binds:
                 raise ValueError(
                     f"Duplicate host-to-guest Forward listening on {f.host.address}:"
                     f"{f.host.port}; each host address/port may be forwarded only once."
                 )
             host_binds.add(key)
+
+        if self.network_policy is not None:
+            for rule in self.network_policy.ingress:
+                if rule.host_port == 0:
+                    continue
+                key = (rule.host_address, rule.host_port, rule.protocol)
+                if key in host_binds:
+                    raise ValueError(
+                        f"Duplicate ingress listener on {rule.protocol}://"
+                        f"{rule.host_address}:{rule.host_port}; each host address/port/"
+                        "protocol may be bound only once."
+                    )
+                host_binds.add(key)
 
         guest_forwards = self.guest_forwards
         if not guest_forwards:
@@ -1034,6 +1247,7 @@ class SandboxConfigParams(TypedDict, total=False):
     mounts: list[Mount]
     port_forwards: list[Forward]
     network_mode: NetworkMode
+    network_policy: NetworkPolicy | None
     extra_qemu_args: list[str]
     boot_timeout: float
     accel: Accelerator | Literal["auto"] | None

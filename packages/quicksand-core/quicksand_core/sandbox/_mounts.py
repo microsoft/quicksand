@@ -99,7 +99,7 @@ class _MountMixin(_SandboxProtocol):
     def _ensure_smb_server(self) -> SMBServer:
         """Lazily start the SMB server on first mount."""
         if self._smb_server is None:
-            self._smb_server = create_smb_server()
+            self._smb_server = create_smb_server(force_tcp=self.config.network_policy is not None)
             self._smb_server.start()
         return self._smb_server
 
@@ -145,8 +145,9 @@ class _MountMixin(_SandboxProtocol):
         # the slirp gateway (10.0.2.2) at the server's own port in FULL mode, or
         # via the guestfwd relay in MOUNTS_ONLY mode.
         uses_guestfwd = self._smb_server.get_guestfwd_cmd() is not None
+        uses_netstack = self.config.network_policy is not None
 
-        if uses_guestfwd or self.config.network_mode is NetworkMode.MOUNTS_ONLY:
+        if uses_netstack or uses_guestfwd or self.config.network_mode is NetworkMode.MOUNTS_ONLY:
             gateway = NetworkConstants.GUESTFWD_SMB_IP
             port = NetworkConstants.GUESTFWD_SMB_PORT
         else:
@@ -158,7 +159,8 @@ class _MountMixin(_SandboxProtocol):
         # chardev (-tcp:127.0.0.1:<port>); sharing the CIFS TCP connection lets
         # concurrent mounts multiplex over that single stream.
         share_socket = (
-            not uses_guestfwd
+            not uses_netstack
+            and not uses_guestfwd
             and self.config.network_mode is NetworkMode.MOUNTS_ONLY
             and sys.platform == "win32"
         )

@@ -1,0 +1,2 @@
+# Compiled static binaries are built per-platform during wheel builds or local dev.
+quicksand_net/bin/

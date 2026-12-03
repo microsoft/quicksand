@@ -14,6 +14,7 @@ members = [
     "quicksand-gh-runners",
     "quicksand-image-tools",
     "quicksand-kernel",
+    "quicksand-net",
     "quicksand-qemu",
     "quicksand-smb",
     "quicksand-ubuntu",
@@ -35,6 +36,7 @@ dev = [
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-timeout" },
+    { name = "quicksand-net", editable = "packages/quicksand-net" },
     { name = "ruff" },
     { name = "ty" },
     { name = "uv-release", specifier = ">=0.40.0" },
@@ -967,6 +969,7 @@ all = [
     { name = "quicksand-cua" },
     { name = "quicksand-image-tools" },
     { name = "quicksand-kernel" },
+    { name = "quicksand-net" },
     { name = "quicksand-qemu" },
     { name = "quicksand-ubuntu" },
     { name = "quicksand-ubuntu-desktop" },
@@ -985,6 +988,9 @@ dev = [
 ]
 kernel = [
     { name = "quicksand-kernel" },
+]
+net = [
+    { name = "quicksand-net" },
 ]
 qemu = [
     { name = "quicksand-qemu" },
@@ -1013,6 +1019,8 @@ requires-dist = [
     { name = "quicksand-kernel", editable = "packages/quicksand-kernel" },
     { name = "quicksand-kernel", marker = "extra == 'all'", editable = "packages/quicksand-kernel" },
     { name = "quicksand-kernel", marker = "extra == 'kernel'", editable = "packages/quicksand-kernel" },
+    { name = "quicksand-net", marker = "extra == 'all'", editable = "packages/quicksand-net" },
+    { name = "quicksand-net", marker = "extra == 'net'", editable = "packages/quicksand-net" },
     { name = "quicksand-qemu", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32'", editable = "packages/quicksand-qemu" },
     { name = "quicksand-qemu", marker = "extra == 'all'", editable = "packages/quicksand-qemu" },
     { name = "quicksand-qemu", marker = "extra == 'qemu'", editable = "packages/quicksand-qemu" },
@@ -1021,7 +1029,7 @@ requires-dist = [
     { name = "quicksand-ubuntu-desktop", marker = "extra == 'all'", editable = "packages/contrib/quicksand-ubuntu-desktop" },
     { name = "quicksand-ubuntu-desktop", marker = "extra == 'ubuntu-desktop'", editable = "packages/contrib/quicksand-ubuntu-desktop" },
 ]
-provides-extras = ["qemu", "kernel", "ubuntu", "alpine", "alpine-desktop", "ubuntu-desktop", "agent", "cua", "dev", "all"]
+provides-extras = ["qemu", "kernel", "net", "ubuntu", "alpine", "alpine-desktop", "ubuntu-desktop", "agent", "cua", "dev", "all"]
 
 [[package]]
 name = "quicksand-agent"
@@ -1160,6 +1168,11 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [{ name = "quicksand-core", editable = "packages/quicksand-core" }]
+
+[[package]]
+name = "quicksand-net"
+version = "0.1.0.dev0"
+source = { editable = "packages/quicksand-net" }
 
 [[package]]
 name = "quicksand-qemu"

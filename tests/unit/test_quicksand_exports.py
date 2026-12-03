@@ -9,8 +9,15 @@ class TestQuicksandExports:
     def test_core_exports(self):
         """Test core classes are exported."""
         from quicksand import (
+            EgressRule,
             ExecuteResult,
+            IngressBinding,
+            IngressRule,
             Mount,
+            NetworkEvent,
+            NetworkPolicy,
+            NetworkProtocol,
+            RuleAction,
             Sandbox,
             SandboxConfig,
         )
@@ -19,6 +26,13 @@ class TestQuicksandExports:
         assert SandboxConfig is not None
         assert Mount is not None
         assert ExecuteResult is not None
+        assert NetworkPolicy is not None
+        assert EgressRule is not None
+        assert IngressRule is not None
+        assert IngressBinding is not None
+        assert NetworkEvent is not None
+        assert RuleAction is not None
+        assert NetworkProtocol is not None
 
     def test_runtime_exports(self):
         """Test runtime functions are exported."""

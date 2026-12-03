@@ -18,6 +18,7 @@ from .._types import (
     Timeouts,
 )
 from ..host.dns_proxy import HostDnsProxy
+from ..host.netstack import HostNetStack
 from ..host.smb import SMBServer
 from ..qemu import OverlayManager, VMProcessManager
 from ..qemu.platform import RuntimeInfo
@@ -47,6 +48,7 @@ class _SandboxProtocol(Protocol):
     _process_manager: VMProcessManager
     _smb_server: SMBServer | None
     _dns_proxy: HostDnsProxy | None
+    _netstack: HostNetStack | None
     _dynamic_mounts: list[MountHandle]
     _progress_callback: Callable[[str, int, int], None] | None
     _overlay_manager: OverlayManager | None

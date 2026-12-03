@@ -17,6 +17,8 @@ from typing import TYPE_CHECKING
 from .._types import (
     EnvironmentVariables,
     FilePatterns,
+    IngressRule,
+    NetworkConstants,
     NetworkMode,
     ResolvedAccelerator,
     Timeouts,
@@ -156,11 +158,12 @@ class _LifecycleMixin(_SandboxProtocol):
         if self.config.network_mode in (NetworkMode.MOUNTS_ONLY, NetworkMode.FULL):
             self._ensure_smb_server()
 
-        # Start the host DNS proxy (macOS + FULL networking). The bundled
-        # libslirp is patched to redirect guest DNS to QUICKSAND_DNS_PROXY,
-        # which this proxy answers via the OS resolver — fixing VPN/split-DNS
-        # failures that the stock libslirp hits on macOS.
-        self._maybe_start_dns_proxy()
+        # Start the host-side userspace network stack when a NetworkPolicy is
+        # configured, or fall back to the macOS DNS proxy for stock SLIRP.
+        if self.config.network_policy is not None:
+            self._start_netstack()
+        else:
+            self._maybe_start_dns_proxy()
 
         cmd = self._build_vm_command()
         logger.debug(
@@ -206,6 +209,58 @@ class _LifecycleMixin(_SandboxProtocol):
             except RuntimeError:
                 self._process_manager.terminate()
                 raise
+
+    def _start_netstack(self) -> None:
+        """Start the ``quicksand-net`` userspace network stack for policy enforcement."""
+        assert self.config.network_policy is not None
+        assert self._temp_dir is not None
+        assert self._agent_port is not None
+
+        from ..host.netstack import HostNetStack
+
+        guest_forwards: list[tuple[str, int, str, int]] = []
+        if self._smb_server is not None and self._smb_server.port > 0:
+            guest_forwards.append(
+                (
+                    NetworkConstants.GUESTFWD_SMB_IP,
+                    NetworkConstants.GUESTFWD_SMB_PORT,
+                    NetworkConstants.LOCALHOST,
+                    self._smb_server.port,
+                )
+            )
+        for f in self.config.guest_forwards:
+            assert f.guest.address is not None
+            guest_forwards.append((f.guest.address, f.guest.port, f.host.address, f.host.port))
+
+        extra_ingress: list[IngressRule] = [
+            IngressRule(
+                id="_quicksand_agent",
+                host_address=NetworkConstants.LOCALHOST,
+                host_port=self._agent_port,
+                guest_port=self._agent_port,
+                protocol="tcp",
+                allow_from=["127.0.0.1/32"],
+            )
+        ]
+        for idx, f in enumerate(self.config.host_forwards):
+            extra_ingress.append(
+                IngressRule(
+                    id=f"hostfwd-{idx}",
+                    host_address=f.host.address,
+                    host_port=f.host.port,
+                    guest_port=f.guest.port,
+                    protocol="tcp",
+                )
+            )
+
+        netstack = HostNetStack(
+            self.config.network_policy,
+            self._temp_dir,
+            guest_forwards=guest_forwards,
+            extra_ingress=extra_ingress,
+        )
+        netstack.start()
+        self._netstack = netstack
 
     def _maybe_start_dns_proxy(self) -> None:
         """Start the host DNS proxy when appropriate.
@@ -491,6 +546,7 @@ class _LifecycleMixin(_SandboxProtocol):
             smb_server=self._smb_server,
             agent_socket_path=self._agent_socket_path,
             agent_socket_port=self._agent_socket_port,
+            netstack_endpoint=self._netstack.endpoint if self._netstack is not None else None,
         )
 
     async def _wait_for_guest_agent(self) -> None:
@@ -586,6 +642,14 @@ class _LifecycleMixin(_SandboxProtocol):
 
         process_errors = self._process_manager.terminate()
         cleanup_errors.extend(process_errors)
+
+        if self._netstack is not None:
+            try:
+                self._netstack.stop()
+            except Exception as e:
+                cleanup_errors.append(("network stack", e))
+                logger.warning("Failed to stop network stack: %s", e)
+            self._netstack = None
 
         if self._temp_dir and self._temp_dir.exists():
             try:

@@ -31,6 +31,7 @@ quicksand-alpine-desktop = [["ubuntu-24.04"], ["ubuntu-24.04-arm"]]
 quicksand-core = [["ubuntu-24.04"]]
 quicksand-image-tools = [["ubuntu-24.04"]]
 quicksand-kernel = [["ubuntu-24.04"], ["ubuntu-24.04-arm"]]
+quicksand-net = [["windows-2025"], ["ubuntu-24.04"], ["macos-15"], ["ubuntu-24.04-arm"], ["windows-11-arm"]]
 quicksand-qemu = [["windows-2025"], ["ubuntu-24.04"], ["macos-15"], ["ubuntu-24.04-arm"], ["windows-11-arm"]]
 quicksand-smb = [["ubuntu-24.04"]]
 quicksand-ubuntu = [["ubuntu-24.04"], ["ubuntu-24.04-arm"]]
@@ -46,6 +47,7 @@ exclude = []
 [tool.uv.sources]
 quicksand = { workspace = true }
 quicksand-core = { workspace = true }
+quicksand-net = { workspace = true }
 quicksand-qemu = { workspace = true }
 quicksand-image-tools = { workspace = true }
 quicksand-ubuntu = { workspace = true }
@@ -72,6 +74,8 @@ dev = [
     # macOS-only runtime dep of quicksand-core; installed here so `ty` can
     # resolve it when type-checking on Linux/Windows CI runners.
     "dnslib>=0.9.24",
+    # Optional network-policy binary package; installed editably in workspace dev.
+    "quicksand-net",
     "wheel>=0.47.0",
 ]
 
@@ -92,6 +96,7 @@ fix = ["fix:format", "fix:code"]
 "test:integration-mounts-multiple" = "pytest tests/integration/mounts/multiple -v --timeout=300"
 "test:integration-network-unrestricted" = "pytest tests/integration/network/unrestricted -v --timeout=300"
 "test:integration-network-guest-forward" = "pytest tests/integration/network/guest_forward -v --timeout=300"
+"test:integration-network-policy" = "pytest tests/integration/network/policy -v --timeout=300"
 "test:integration-checkpoint" = "pytest tests/integration/checkpoint -v --timeout=300"
 "test:integration-dev" = "pytest tests/integration/dev -v --timeout=600 -m docker"
 "test:no-docker" = "pytest tests/ -x -v --timeout=120 -k 'not docker'"

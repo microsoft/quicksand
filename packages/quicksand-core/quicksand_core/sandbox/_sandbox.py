@@ -26,6 +26,7 @@ from ._execution import _ExecutionMixin
 from ._input import _InputMixin
 from ._lifecycle import _LifecycleMixin
 from ._mounts import _MountMixin
+from ._network import _NetworkMixin
 from ._saves import _SaveMixin
 
 if TYPE_CHECKING:
@@ -42,7 +43,13 @@ __all__ = ["ExecuteResult", "Sandbox", "SandboxConfig"]
 
 
 class Sandbox(
-    _ExecutionMixin, _CheckpointMixin, _SaveMixin, _InputMixin, _LifecycleMixin, _MountMixin
+    _ExecutionMixin,
+    _CheckpointMixin,
+    _SaveMixin,
+    _InputMixin,
+    _LifecycleMixin,
+    _MountMixin,
+    _NetworkMixin,
 ):
     """
     Manages a single VM sandbox.
@@ -102,6 +109,7 @@ class Sandbox(
         self._process_manager = VMProcessManager()
         self._smb_server: Any = None
         self._dns_proxy: Any = None
+        self._netstack: Any = None
         self._dynamic_mounts: list = []
         self._agent_client: AgentClient | None = None
         self._agent_port: int | None = None

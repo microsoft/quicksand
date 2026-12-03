@@ -1,0 +1,122 @@
+"""Fixtures for host-enforced NetworkPolicy integration tests."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+import pytest_asyncio
+from quicksand import (
+    EgressRule,
+    Forward,
+    Guest,
+    Host,
+    IngressRule,
+    Mount,
+    NetworkPolicy,
+    Sandbox,
+)
+
+from tests.conftest import has_qemu
+from tests.integration.conftest import get_vm_type
+
+GUEST_FWD_PORT = 8081
+GUEST_INGRESS_PORT = 8090
+
+
+class _EchoPathHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        body = f"host-ok:{self.path}\n".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+
+@pytest.fixture(scope="module")
+def host_http_server():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _EchoPathHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture(scope="module")
+def policy_mount_dir(integration_tmp_dir: Path) -> Path:
+    mount_dir = integration_tmp_dir / "policy-smb"
+    mount_dir.mkdir(parents=True, exist_ok=True)
+    (mount_dir / "seed.txt").write_text("from-host-under-policy\n")
+    return mount_dir
+
+
+def initial_policy() -> NetworkPolicy:
+    return NetworkPolicy(
+        egress=[
+            EgressRule(domains=["example.com"], ports=[80, 443]),
+        ],
+        ingress=[
+            IngressRule(
+                id="boot-web",
+                guest_port=GUEST_INGRESS_PORT,
+                host_port=0,
+                allow_from=["127.0.0.1/32"],
+            )
+        ],
+    )
+
+
+@pytest_asyncio.fixture(scope="module")
+async def policy_sandbox(real_image, real_kernel, host_http_server, policy_mount_dir: Path):
+    if not has_qemu():
+        pytest.skip("QEMU not installed")
+
+    try:
+        from quicksand_net import get_binary_path
+
+        get_binary_path()
+    except (ImportError, FileNotFoundError):
+        pytest.skip("quicksand-net binary not available")
+
+    sandbox = Sandbox(
+        image=get_vm_type(),
+        mounts=[Mount(host=policy_mount_dir, guest="/mnt/policy-host")],
+        port_forwards=[
+            Forward(Guest(GUEST_FWD_PORT), Host(host_http_server.server_port)),
+        ],
+        network_policy=initial_policy(),
+    )
+    await sandbox.start()
+    await _wait_for_network(sandbox)
+
+    # Start a tiny deterministic TCP responder inside the guest for ingress tests.
+    await sandbox.execute(
+        f"setsid nc -lk -p {GUEST_INGRESS_PORT} "
+        "-e /bin/sh -c 'echo guest-ingress-ok' </dev/null >/dev/null 2>&1 &\n"
+        "sleep 0.2",
+        timeout=10.0,
+    )
+
+    yield sandbox
+    await sandbox.stop()
+
+
+async def _wait_for_network(sandbox: Sandbox, timeout: float = 15.0) -> None:
+    for _ in range(int(timeout / 0.5)):
+        result = await sandbox.execute(
+            "awk '$2 == \"00000000\" { found = 1 } END { exit !found }' /proc/net/route",
+            timeout=5.0,
+        )
+        if result.exit_code == 0:
+            return
+        await asyncio.sleep(0.5)
+    raise RuntimeError("guest network did not come up")

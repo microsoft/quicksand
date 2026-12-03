@@ -33,7 +33,7 @@ _ARCH_TARGETS: dict[str, list[str]] = {
 }
 
 # Packages that are natively built per-platform (not retagged).
-_SKIP = {"quicksand_qemu"}
+_SKIP = {"quicksand_qemu", "quicksand_net"}
 
 
 def _retag_wheels(dist: Path) -> None:
@@ -200,6 +200,7 @@ _TEST_PACKAGES = {
     "quicksand-alpine",
     "quicksand-core",
     "quicksand-kernel",
+    "quicksand-net",
     "quicksand-qemu",
     "quicksand-smb",
 }

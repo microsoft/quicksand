@@ -393,9 +393,11 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
             self._conn_threads = [t for t in self._conn_threads if t.is_alive()]
 
 
-def create_smb_server() -> SMBServer:
+def create_smb_server(*, force_tcp: bool = False) -> SMBServer:
     """Factory: returns the appropriate SMBServer for the current platform.
 
+    - ``force_tcp=True``: always returns ``QuicksandSMBTCPServer`` (loopback
+      TCP listener), used when ``quicksand-net`` relays SMB over TCP.
     - Windows: the pure-Python ``QuicksandSMBTCPServer`` (loopback TCP listener),
       which needs no Administrator rights. The native ``WindowsSMBServer``
       (PowerShell ``New-SmbShare``) is available as an opt-in via
@@ -404,6 +406,9 @@ def create_smb_server() -> SMBServer:
     - macOS/Linux: the pure-Python ``QuicksandSMBServer`` spawned per connection
       by QEMU guestfwd (no TCP port).
     """
+    if force_tcp:
+        return QuicksandSMBTCPServer()
+
     if sys.platform == "win32":
         if os.environ.get("QUICKSAND_WINDOWS_NATIVE_SMB") == "1":
             username = os.environ.get("QUICKSAND_SMB_USERNAME", "")
