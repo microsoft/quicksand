@@ -1,6 +1,6 @@
 # Packages
 
-Quicksand is a monorepo with 16 packages organized into three groups.
+Quicksand is a monorepo with 14 packages organized into three groups.
 
 ## Runtime
 
@@ -27,8 +27,6 @@ Quicksand is a monorepo with 16 packages organized into three groups.
 
 | Package | What it is |
 |---------|-----------|
-| [quicksand-image-tools](quicksand-image-tools.md) | CLI and API for building custom VM images |
-| [quicksand-base-scaffold](quicksand-base-scaffold.md) | Scaffold new base image packages |
-| [quicksand-overlay-scaffold](quicksand-overlay-scaffold.md) | Scaffold new overlay image packages |
+| [quicksand-image-tools](quicksand-image-tools.md) | CLI and API for building and scaffolding custom VM images |
 | [quicksand-build-tools](quicksand-build-tools.md) | Shared build utilities for native binary bundling |
 | [quicksand-gh-runners](quicksand-gh-runners.md) | GitHub Actions self-hosted runner management |

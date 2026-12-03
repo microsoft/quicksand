@@ -12,8 +12,6 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from quicksand_core._types import FilePatterns
-
 logger = logging.getLogger(__name__)
 
 # Path to the Rust agent source directory in this package
@@ -34,26 +32,83 @@ def get_agent_source_dir() -> Path:
     return AGENT_SOURCE_DIR
 
 
-def _agent_source_hash() -> str:
-    """Hash of the Rust agent source (Cargo manifests + all .rs files).
-
-    Folded into the image cache key so that changes to the agent — which the
-    Dockerfile compiles but does not itself reference — invalidate cached
-    images. Without this, an agent-only change reuses a stale qcow2.
-    """
+def _context_hash(
+    context_dir: Path,
+    *,
+    extra_files: dict[str, bytes] | None = None,
+    platform: str | None = None,
+) -> str:
+    """Hash all build-context files, extra files, and target platform."""
     h = hashlib.sha256()
-    if AGENT_SOURCE_DIR.exists():
-        paths = sorted(
-            p
-            for p in AGENT_SOURCE_DIR.rglob("*")
-            if p.is_file()
-            and "target" not in p.relative_to(AGENT_SOURCE_DIR).parts
-            and (p.suffix == ".rs" or p.name in ("Cargo.toml", "Cargo.lock"))
+    for p in sorted(context_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(context_dir)
+        if "__pycache__" in rel.parts or p.suffix in {".qcow2", ".buildhash"}:
+            continue
+        h.update(rel.as_posix().encode())
+        h.update(b"\0")
+        h.update(p.read_bytes())
+        h.update(b"\0")
+    if extra_files:
+        for name in sorted(extra_files):
+            h.update(b"extra:")
+            h.update(name.encode())
+            h.update(b"\0")
+            h.update(extra_files[name])
+            h.update(b"\0")
+    if platform:
+        h.update(f"\0platform={platform.strip()}".encode())
+    return h.hexdigest()[:16]
+
+
+def _agent_source_hash() -> str:
+    """Hash the bundled Rust guest agent source tree for cache invalidation."""
+    from . import get_agent_source_dir
+
+    agent_dir = get_agent_source_dir()
+    h = hashlib.sha256()
+    for rel in sorted(
+        p.relative_to(agent_dir)
+        for p in agent_dir.rglob("*")
+        if p.is_file() and "target" not in p.parts
+    ):
+        h.update(str(rel).encode())
+        h.update(b"\0")
+        h.update((agent_dir / rel).read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()[:16]
+
+
+def _inspect_oci_config(tag: str, *, platform: str | None = None) -> dict:
+    """Extract OCI runtime config (env, workdir, user, entrypoint, cmd) from *tag*."""
+    import json
+
+    cmd = ["docker", "image", "inspect", "--format", "{{json .Config}}"]
+    if platform:
+        cmd.extend(["--platform", platform])
+    cmd.append(tag)
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0 and platform:
+        result = subprocess.run(
+            ["docker", "image", "inspect", "--format", "{{json .Config}}", tag],
+            capture_output=True,
+            text=True,
         )
-        for p in paths:
-            h.update(p.relative_to(AGENT_SOURCE_DIR).as_posix().encode())
-            h.update(p.read_bytes())
-    return h.hexdigest()
+    if result.returncode != 0:
+        return {}
+    cfg = json.loads(result.stdout) or {}
+    env: dict[str, str] = {}
+    for item in cfg.get("Env") or []:
+        key, _, value = item.partition("=")
+        env[key] = value
+    return {
+        "env": env,
+        "workdir": cfg.get("WorkingDir") or None,
+        "user": cfg.get("User") or None,
+        "entrypoint": list(cfg.get("Entrypoint") or []),
+        "cmd": list(cfg.get("Cmd") or []),
+    }
 
 
 def build_image(
@@ -66,16 +121,14 @@ def build_image(
     platform: str | None = None,
     pull: bool | None = None,
     no_cache: bool | None = None,
+    manifest_path: Path | None = None,
+    extra_context_files: dict[str, bytes] | None = None,
 ) -> Path:
-    """
-    Build a VM image from a Dockerfile.
+    """Build a pristine VM rootfs qcow2 image from a Dockerfile.
 
-    The Dockerfile should use a multi-stage build to:
-    - Compile the Rust agent from source (stage 1)
-    - Install a kernel (linux-image-virtual for Ubuntu, linux-virt for Alpine)
-    - Copy the compiled agent binary and configure a service to run it
-
-    The agent source is copied to the build context if an agent symlink exists.
+    The resulting qcow2 contains only the exported container root filesystem
+    and boots with the shared ``quicksand-kernel`` package (no kernel or guest
+    agent needs to be installed in the Dockerfile).
 
     Args:
         dockerfile: Path to a Dockerfile.
@@ -88,6 +141,9 @@ def build_image(
         platform: Docker platform for the build (e.g. ``linux/amd64``).
                   Defaults to the host platform.
         pull: Whether to pass ``--pull`` to ``docker build`` (defaults to *force*).
+        manifest_path: Optional path to write OCI config metadata (``{"config": ...}``).
+        extra_context_files: Optional mapping of relative paths to file bytes staged
+            into a temporary build context alongside ``dockerfile.parent``.
 
     Returns:
         Path to the built qcow2 image.
@@ -95,6 +151,8 @@ def build_image(
     Raises:
         RuntimeError: If Docker is not available or build fails.
     """
+    import json
+
     log = log or logger
     force = force or os.environ.get("QUICKSAND_REBUILD_IMAGES", "").strip() == "1"
 
@@ -107,41 +165,27 @@ def build_image(
     cache = cache_dir or DEFAULT_CACHE_DIR
     cache.mkdir(parents=True, exist_ok=True)
 
-    # Handle Dockerfile input
     dockerfile_path = Path(dockerfile)
     if not dockerfile_path.exists():
         raise RuntimeError(f"Dockerfile not found: {dockerfile_path}")
 
-    dockerfile_content = dockerfile_path.read_text()
     context_dir = dockerfile_path.parent
-
-    # Compute hash for caching. Includes the agent source (compiled from a
-    # build-context copy not referenced in the Dockerfile text) and the target
-    # platform so sequential builds for different CPUs cannot reuse each other.
-    platform_key = f"\0platform={platform.strip()}" if platform else ""
-    content_hash = hashlib.sha256(
-        dockerfile_content.encode() + _agent_source_hash().encode() + platform_key.encode()
-    ).hexdigest()[:16]
+    content_hash = _context_hash(context_dir, extra_files=extra_context_files, platform=platform)
 
     explicit_output = output_path is not None
     if output_path is None:
         output_path = cache / f"custom-{content_hash}.qcow2"
 
-    # A sidecar records the content hash of the inputs (Dockerfile + agent
-    # source) that produced ``output_path``. A caller-supplied output path has
-    # a fixed name, so without the sidecar a stale image (e.g. built before an
-    # agent change) would be silently reused. The default ``custom-<hash>``
-    # path already encodes the hash in its name, so existence alone proves
-    # freshness there.
     hash_sidecar = output_path.with_name(output_path.name + ".buildhash")
 
     # Check cache
     if output_path.exists():
+        manifest_ok = manifest_path is None or manifest_path.exists()
         if explicit_output:
             cached_hash = hash_sidecar.read_text().strip() if hash_sidecar.exists() else None
-            stale = cached_hash != content_hash
+            stale = cached_hash != content_hash or not manifest_ok
         else:
-            stale = False
+            stale = not manifest_ok
         if force or stale:
             reason = "forced" if force else "inputs changed"
             log.info("Rebuilding image (%s): %s", reason, output_path)
@@ -150,61 +194,63 @@ def build_image(
             log.info("Using cached image: %s", output_path)
             return output_path
 
-    # Copy agent source to build context (Dockerfiles expect it at agent/)
-    agent_dest = context_dir / "agent"
-    if agent_dest.exists():
-        shutil.rmtree(agent_dest)
-    shutil.copytree(
-        AGENT_SOURCE_DIR,
-        agent_dest,
-        ignore=shutil.ignore_patterns("target", ".git"),
-    )
+    log.info("[1/5] Building Docker image...")
 
-    try:
-        log.info("[1/5] Building Docker image...")
+    with tempfile.TemporaryDirectory(
+        prefix="quicksand-build-", ignore_cleanup_errors=True
+    ) as tmpdir:
+        tmpdir_path = Path(tmpdir)
 
-        with tempfile.TemporaryDirectory(
-            prefix="quicksand-build-", ignore_cleanup_errors=True
-        ) as tmpdir:
-            tmpdir_path = Path(tmpdir)
+        if extra_context_files:
+            build_context = tmpdir_path / "context"
+            shutil.copytree(context_dir, build_context)
+            for rel_path, content in extra_context_files.items():
+                dest = build_context / rel_path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(content)
+            effective_dockerfile = build_context / dockerfile_path.name
+        else:
+            build_context = context_dir
+            effective_dockerfile = dockerfile_path
 
-            # Build Docker image with a unique per-invocation tag so concurrent
-            # builds never overwrite or delete each other's intermediate image.
-            tag = f"quicksand-build:{content_hash}-{uuid.uuid4().hex[:8]}"
-            _run_docker_build(
-                dockerfile_path,
-                context_dir,
-                tag,
-                platform=platform,
-                log=log,
-                force=force,
-                pull=force if pull is None else pull,
-                no_cache=force if no_cache is None else no_cache,
+        tag = f"quicksand-build:{content_hash}-{uuid.uuid4().hex[:8]}"
+        _run_docker_build(
+            effective_dockerfile,
+            build_context,
+            tag,
+            platform=platform,
+            log=log,
+            force=force,
+            pull=force if pull is None else pull,
+            no_cache=force if no_cache is None else no_cache,
+        )
+
+        try:
+            oci_config = (
+                _inspect_oci_config(tag, platform=platform) if manifest_path is not None else None
             )
 
-            try:
-                log.info("[2/5] Exporting filesystem...")
-                _create_and_export_container(tag, tmpdir_path, platform=platform)
+            log.info("[2/5] Exporting filesystem...")
+            _create_and_export_container(tag, tmpdir_path, platform=platform)
 
-                log.info("[3/5] Converting to VM image...")
-                tar_path = tmpdir_path / "rootfs.tar"
-                _tar_to_qcow2(tar_path, output_path, log=log)
+            log.info("[3/5] Converting to VM image...")
+            tar_path = tmpdir_path / "rootfs.tar"
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            rootfs_tar_to_qcow2(tar_path, output_path, log=log)
 
-            finally:
-                log.info("[4/5] Cleaning up...")
-                _remove_docker_image(tag)
+            if manifest_path is not None:
+                manifest_path.parent.mkdir(parents=True, exist_ok=True)
+                manifest_path.write_text(json.dumps({"config": oci_config or {}}, indent=2) + "\n")
 
-        log.info("[5/5] Done!")
-        # Record the inputs' hash so a later build can detect staleness.
-        hash_sidecar.write_text(content_hash)
-        final_size_mb = output_path.stat().st_size / (1024 * 1024)
-        log.info("Output: %s (%.1f MB)", output_path, final_size_mb)
+        finally:
+            log.info("[4/5] Cleaning up...")
+            _remove_docker_image(tag)
 
-        return output_path
-
-    finally:
-        # Clean up copied agent source
-        shutil.rmtree(agent_dest, ignore_errors=True)
+    log.info("[5/5] Done!")
+    hash_sidecar.write_text(content_hash)
+    final_size_mb = output_path.stat().st_size / (1024 * 1024)
+    log.info("Output: %s (%.1f MB)", output_path, final_size_mb)
+    return output_path
 
 
 def _run_docker_build(
@@ -278,156 +324,6 @@ def _remove_docker_image(tag: str) -> None:
     subprocess.run(["docker", "rmi", "-f", tag], capture_output=True)
 
 
-def _normalize_tar_path(name: str) -> str:
-    """Normalize a tar member path to a clean guest-relative POSIX path."""
-    import posixpath
-
-    cleaned = name.lstrip("/")
-    norm = posixpath.normpath(cleaned)
-    return "" if norm == "." else norm
-
-
-def _resolve_tar_regular_file(
-    members: dict[str, tarfile.TarInfo],
-    path: str,
-    *,
-    max_depth: int = 40,
-) -> tarfile.TarInfo | None:
-    """Resolve *path* strictly within the tar archive, returning a regular file.
-
-    Follows symlinks and hardlinks purely against *members* (never the host
-    filesystem). Returns ``None`` if the target does not exist, escapes the
-    archive, exceeds *max_depth*, or is not a regular file.
-    """
-    import posixpath
-
-    current = _normalize_tar_path(path)
-    for _ in range(max_depth):
-        if not current or current == ".." or current.startswith("../"):
-            return None
-        info = members.get(current)
-        if info is None:
-            return None
-        if info.isreg():
-            return info
-        if info.islnk():
-            current = _normalize_tar_path(info.linkname)
-            continue
-        if info.issym():
-            target = info.linkname
-            if target.startswith("/"):
-                current = _normalize_tar_path(target)
-            else:
-                parent = posixpath.dirname(current)
-                joined = posixpath.normpath(posixpath.join(parent, target))
-                if joined == ".." or joined.startswith("../"):
-                    return None
-                current = "" if joined == "." else joined
-            continue
-        return None
-    return None
-
-
-def _extract_boot_artifacts_from_tar(
-    tar_path: Path,
-    kernel_dst: Path,
-    initrd_dst: Path,
-    log: logging.Logger = logger,
-) -> None:
-    """Locate and extract kernel/initrd directly from *tar_path* without host extraction.
-
-    Resolving symlinks strictly inside the tar archive prevents a malicious
-    image from using ``/boot/vmlinuz -> /etc/shadow`` to exfiltrate host files.
-    """
-    import fnmatch
-    import posixpath
-    import tarfile
-
-    with tarfile.open(tar_path, "r:*") as tf:
-        members: dict[str, tarfile.TarInfo] = {}
-        for info in tf.getmembers():
-            norm = _normalize_tar_path(info.name)
-            if norm and not norm.startswith("../") and norm != "..":
-                members[norm] = info
-
-        # Collect direct entries under boot/
-        boot_entries = {posixpath.basename(p): p for p in members if posixpath.dirname(p) == "boot"}
-
-        kernel_names = sorted(
-            (n for n in boot_entries if fnmatch.fnmatch(n, "vmlinuz-*")), reverse=True
-        )
-        if not kernel_names and "vmlinuz" in boot_entries:
-            kernel_names = ["vmlinuz"]
-
-        kernel_member: tarfile.TarInfo | None = None
-        kernel_label: str | None = None
-        for name in kernel_names:
-            resolved = _resolve_tar_regular_file(members, boot_entries[name])
-            if resolved is not None:
-                kernel_member = resolved
-                kernel_label = name
-                break
-
-        if kernel_member is None:
-            raise RuntimeError(
-                "No kernel found in image. Your Dockerfile must install a kernel package.\n"
-                "For Ubuntu: RUN apt-get install -y linux-image-virtual\n"
-                "For Alpine: RUN apk add linux-virt"
-            )
-
-        initrd_member: tarfile.TarInfo | None = None
-        initrd_label: str | None = None
-        for pattern in ("initrd.img-*", "initrd-*", "initramfs-*"):
-            matches = sorted((n for n in boot_entries if fnmatch.fnmatch(n, pattern)), reverse=True)
-            for name in matches:
-                resolved = _resolve_tar_regular_file(members, boot_entries[name])
-                if resolved is not None:
-                    initrd_member = resolved
-                    initrd_label = name
-                    break
-            if initrd_member is not None:
-                break
-        if initrd_member is None:
-            for name in ("initrd.img", "initrd", "initramfs"):
-                if name in boot_entries:
-                    resolved = _resolve_tar_regular_file(members, boot_entries[name])
-                    if resolved is not None:
-                        initrd_member = resolved
-                        initrd_label = name
-                        break
-
-        log.info("Kernel: %s", kernel_label)
-        kernel_dst.parent.mkdir(parents=True, exist_ok=True)
-        src_f = tf.extractfile(kernel_member)
-        assert src_f is not None
-        with src_f, open(kernel_dst, "wb") as dst_f:
-            shutil.copyfileobj(src_f, dst_f)
-
-        if initrd_member is not None:
-            log.info("Initrd: %s", initrd_label)
-            src_initrd = tf.extractfile(initrd_member)
-            assert src_initrd is not None
-            with src_initrd, open(initrd_dst, "wb") as dst_f:
-                shutil.copyfileobj(src_initrd, dst_f)
-
-
-def _tar_to_qcow2(tar_path: Path, qcow2_path: Path, log: logging.Logger = logger) -> None:
-    """
-    Convert a rootfs tar to a qcow2 image with kernel/initrd extracted.
-
-    Extracts kernel/initrd directly from the tar archive (never following host
-    symlinks) and uses Docker to create the ext4 image with proper root ownership.
-    """
-    qemu_img = _find_qemu_img()
-    kernel_dst = qcow2_path.with_suffix(FilePatterns.KERNEL_SUFFIX)
-    initrd_dst = qcow2_path.with_suffix(FilePatterns.INITRD_SUFFIX)
-    _extract_boot_artifacts_from_tar(tar_path, kernel_dst, initrd_dst, log=log)
-    rootfs_size, entry_count = _tar_unpacked_stats(tar_path)
-    _rootfs_size_to_qcow2(
-        tar_path, rootfs_size, qcow2_path, qemu_img, entry_count=entry_count, log=log
-    )
-
-
 def _find_qemu_img() -> str:
     """Find qemu-img: prefer the bundled runtime, then the system PATH."""
     qemu_img: str | None = None
@@ -467,29 +363,6 @@ def _tar_unpacked_stats(tar_path: Path) -> tuple[int, int]:
     return total_bytes, entry_count
 
 
-def _get_dir_stats(path: Path) -> tuple[int, int]:
-    """Return ``(regular_file_bytes, entry_count)`` for an extracted rootfs tree.
-
-    Unstattable entries (such as Linux device nodes extracted on Windows) are
-    skipped rather than aborting the size estimate.
-    """
-    import stat
-
-    total_bytes = 0
-    entry_count = 0
-    for root, dirs, files in os.walk(path):
-        entry_count += len(dirs) + len(files)
-        for name in files:
-            fp = Path(root) / name
-            try:
-                st = fp.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            if stat.S_ISREG(st.st_mode):
-                total_bytes += st.st_size
-    return total_bytes, entry_count
-
-
 def rootfs_tar_to_qcow2(
     tar_path: Path, qcow2_path: Path, log: logging.Logger | None = None
 ) -> None:
@@ -501,21 +374,6 @@ def rootfs_tar_to_qcow2(
     """
     log = log or logger
     qemu_img = _find_qemu_img()
-    rootfs_size, entry_count = _tar_unpacked_stats(tar_path)
-    _rootfs_size_to_qcow2(
-        tar_path, rootfs_size, qcow2_path, qemu_img, entry_count=entry_count, log=log
-    )
-
-
-def _rootfs_to_qcow2(
-    tar_path: Path,
-    rootfs_dir: Path,
-    qcow2_path: Path,
-    qemu_img: str,
-    log: logging.Logger = logger,
-) -> None:
-    """Size the filesystem from the tar headers, build ext4 in Docker, convert."""
-    del rootfs_dir
     rootfs_size, entry_count = _tar_unpacked_stats(tar_path)
     _rootfs_size_to_qcow2(
         tar_path, rootfs_size, qcow2_path, qemu_img, entry_count=entry_count, log=log
@@ -667,46 +525,3 @@ zerofree /tmp/rootfs.ext4
 
     if not output_path.exists():
         raise RuntimeError(f"Docker build completed but output file not found: {output_path}")
-
-
-def _find_kernel(rootfs: Path) -> Path | None:
-    """Find the kernel in a rootfs directory."""
-    boot_dir = rootfs / "boot"
-    if not boot_dir.exists():
-        return None
-
-    kernels = list(boot_dir.glob("vmlinuz-*"))
-    if not kernels:
-        kernels = list(boot_dir.glob("vmlinuz"))
-
-    if kernels:
-        return sorted(kernels, reverse=True)[0]
-    return None
-
-
-def _find_initrd(rootfs: Path) -> Path | None:
-    """Find the initrd/initramfs in a rootfs directory."""
-    boot_dir = rootfs / "boot"
-    if not boot_dir.exists():
-        return None
-
-    for pattern in ["initrd.img-*", "initrd-*", "initramfs-*"]:
-        initrds = list(boot_dir.glob(pattern))
-        if initrds:
-            return sorted(initrds, reverse=True)[0]
-
-    for name in ["initrd.img", "initrd", "initramfs"]:
-        path = boot_dir / name
-        if path.exists():
-            return path
-
-    return None
-
-
-def _get_dir_size(path: Path) -> int:
-    """Get the total size of regular files in a directory in bytes.
-
-    Entries that cannot be stat-ed are skipped (e.g. Linux device nodes or
-    restricted entries extracted on Windows).
-    """
-    return _get_dir_stats(path)[0]

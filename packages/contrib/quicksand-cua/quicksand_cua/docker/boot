@@ -1,0 +1,31 @@
+#!/bin/sh
+# Boot hook run by quicksand-init in the background after switch_root.
+# Starts Xvfb, x11vnc, Chromium, and noVNC with simple restart loops.
+set -u
+
+export DISPLAY=:0
+
+keep_alive() {
+    delay="$1"
+    shift
+    (
+        while true; do
+            "$@"
+            sleep "$delay"
+        done
+    ) &
+}
+
+keep_alive 2 /usr/bin/Xvfb :0 -screen 0 1280x1024x24 -ac
+
+i=0
+while [ ! -S /tmp/.X11-unix/X0 ] && [ "$i" -lt 50 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+
+keep_alive 2 /usr/bin/x11vnc -display :0 -rfbport 5901 -forever -shared -nopw
+keep_alive 2 /usr/bin/websockify --web /usr/share/novnc 6080 localhost:5901
+keep_alive 3 /usr/local/bin/chromium --no-sandbox --disable-gpu --start-maximized --no-first-run
+
+wait

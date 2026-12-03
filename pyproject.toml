@@ -23,20 +23,18 @@ skill-version = "0.40.0"
 workflow-version = "0.40.0"
 
 [tool.uvr.runners]
-quicksand-agent = [["ubuntu-24.04"], ["self-hosted", "macos", "arm64"]]
-quicksand-cua = [["ubuntu-24.04"], ["self-hosted", "macos", "arm64"]]
+quicksand-agent = [["ubuntu-24.04"], ["ubuntu-24.04-arm"]]
+quicksand-cua = [["ubuntu-24.04"], ["ubuntu-24.04-arm"]]
 quick-sandbox = [["ubuntu-24.04"]]
 quicksand-alpine = [["ubuntu-24.04"], ["ubuntu-24.04-arm"]]
-quicksand-alpine-desktop = [["ubuntu-24.04"], ["self-hosted", "macos", "arm64"]]
-quicksand-base-scaffold = [["ubuntu-24.04"]]
+quicksand-alpine-desktop = [["ubuntu-24.04"], ["ubuntu-24.04-arm"]]
 quicksand-core = [["ubuntu-24.04"]]
 quicksand-image-tools = [["ubuntu-24.04"]]
 quicksand-kernel = [["ubuntu-24.04"], ["ubuntu-24.04-arm"]]
-quicksand-overlay-scaffold = [["ubuntu-24.04"]]
 quicksand-qemu = [["windows-2025"], ["ubuntu-24.04"], ["macos-15"], ["ubuntu-24.04-arm"], ["windows-11-arm"]]
 quicksand-smb = [["ubuntu-24.04"]]
 quicksand-ubuntu = [["ubuntu-24.04"], ["ubuntu-24.04-arm"]]
-quicksand-ubuntu-desktop = [["ubuntu-24.04"], ["self-hosted", "macos", "arm64"]]
+quicksand-ubuntu-desktop = [["ubuntu-24.04"], ["ubuntu-24.04-arm"]]
 quicksand-build-tools = [["ubuntu-24.04"]]
 
 [tool.uvr.publish]
@@ -57,8 +55,6 @@ quicksand-alpine-desktop = { workspace = true }
 quicksand-kernel = { workspace = true }
 quicksand-build-tools = { workspace = true }
 quicksand-smb = { workspace = true }
-quicksand-overlay-scaffold = { workspace = true }
-quicksand-base-scaffold = { workspace = true }
 
 
 [dependency-groups]

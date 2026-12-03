@@ -20,7 +20,7 @@ import struct
 from importlib.metadata import entry_points
 from pathlib import Path
 
-from .._types import FilePatterns, LocalImageManifest, ResolvedImage, SaveManifest
+from .._types import FilePatterns, ImageConfig, LocalImageManifest, ResolvedImage, SaveManifest
 from ..host.arch import Architecture, _detect_architecture
 
 logger = logging.getLogger("quicksand.image")
@@ -36,29 +36,132 @@ LOCAL_IMAGE_VERSION = 1
 QUICKSAND_KERNEL = "quicksand-kernel"
 
 
-def _quicksand_kernel_artifacts(manifest: LocalImageManifest, arch: str) -> tuple[Path, Path]:
-    """Kernel and initramfs from the quicksand-kernel package for a pristine image."""
+def _get_quicksand_kernel(
+    image_name: str, arch: str, *, expected_version: str | None = None
+) -> tuple[Path, Path]:
+    """Return ``(kernel, initrd)`` from the ``quicksand-kernel`` package."""
     try:
         from quicksand_kernel import get_kernel
     except ImportError as e:
         raise RuntimeError(
-            f"Local image '{manifest.name}' boots with the quicksand-kernel package, "
+            f"Image '{image_name}' boots with the quicksand-kernel package, "
             f"which is not installed.\nInstall it with:  quicksand install kernel"
         ) from e
     try:
         artifacts = get_kernel(arch)
     except FileNotFoundError as e:
-        raise RuntimeError(
-            f"Local image '{manifest.name}' needs quicksand-kernel for {arch}.\n{e}"
-        ) from e
-    if manifest.kernel_version and artifacts.version != manifest.kernel_version:
+        raise RuntimeError(f"Image '{image_name}' needs quicksand-kernel for {arch}.\n{e}") from e
+    if expected_version and artifacts.version != expected_version:
         logger.info(
-            "Local image '%s' was built against kernel %s; booting with installed %s",
-            manifest.name,
-            manifest.kernel_version,
+            "Image '%s' was built against kernel %s; booting with installed %s",
+            image_name,
+            expected_version,
             artifacts.version,
         )
     return artifacts.kernel, artifacts.initrd
+
+
+def _quicksand_kernel_artifacts(manifest: LocalImageManifest, arch: str) -> tuple[Path, Path]:
+    """Kernel and initramfs from the quicksand-kernel package for a pristine image."""
+    return _get_quicksand_kernel(manifest.name, arch, expected_version=manifest.kernel_version)
+
+
+def _find_packaged_qcow2(images_dir: Path, name: str, arch: str) -> Path | None:
+    """Locate the qcow2 rootfs image for *arch* inside a package's ``images/`` dir."""
+    if not images_dir.is_dir():
+        return None
+    exact = images_dir / f"{name}-{arch}.qcow2"
+    if exact.is_file():
+        return exact
+    arch_matches = sorted(images_dir.glob(f"*-{arch}.qcow2"))
+    if arch_matches:
+        return arch_matches[0]
+    fallback = images_dir / FilePatterns.LOCAL_IMAGE_QCOW2
+    if fallback.is_file():
+        return fallback
+    return None
+
+
+def _load_packaged_image_config(images_dir: Path) -> ImageConfig:
+    """Load optional OCI image config from ``images_dir/manifest.json``."""
+    manifest_path = images_dir / FilePatterns.MANIFEST
+    if not manifest_path.is_file():
+        return ImageConfig()
+    try:
+        import json
+
+        data = json.loads(manifest_path.read_text())
+        if isinstance(data, dict) and "config" in data and isinstance(data["config"], dict):
+            return ImageConfig.model_validate(data["config"])
+        return ImageConfig.model_validate(data)
+    except Exception:
+        logger.debug("Ignoring unreadable image config in %s", manifest_path, exc_info=True)
+        return ImageConfig()
+
+
+def resolve_packaged_image(
+    name: str,
+    package_name: str,
+    images_dir: Path,
+    *,
+    arch: str | None = None,
+) -> ResolvedImage:
+    """Resolve a packaged pristine rootfs image booted with ``quicksand-kernel``.
+
+    Args:
+        name: Logical image name (e.g. ``"alpine"``, ``"quicksand-agent"``).
+        package_name: Distribution package name for auto-install fallback.
+        images_dir: Path to the package's ``images/`` directory.
+        arch: Target image architecture (``"amd64"`` or ``"arm64"``). Defaults to host.
+    """
+    from .platform import get_platform_config
+
+    if arch is None:
+        config = get_platform_config()
+        resolved_arch = "arm64" if config.arch.arch_type == Architecture.ARM64 else "amd64"
+    else:
+        resolved_arch = Architecture.from_str(arch).image_arch
+
+    image_path = _find_packaged_qcow2(images_dir, name, resolved_arch)
+    if image_path is None:
+        from .._auto_install import auto_install_images
+
+        if auto_install_images(package_name, images_dir):
+            image_path = _find_packaged_qcow2(images_dir, name, resolved_arch)
+
+    if image_path is None:
+        available = list(images_dir.glob("*.qcow2")) if images_dir.exists() else []
+        if available:
+            available_str = ", ".join(p.name for p in available)
+            from ..host.arch import _is_emulated
+
+            if _is_emulated():
+                raise FileNotFoundError(
+                    f"Image '{name}' for {resolved_arch} not found. Available: {available_str}\n"
+                    "Python is running under platform emulation, so pip installed "
+                    "the wrong architecture variant.\n"
+                    f"Reinstall with:  quicksand install {package_name}"
+                )
+            raise FileNotFoundError(
+                f"Image '{name}' for {resolved_arch} not found. Available: {available_str}\n"
+                f"Reinstall with:  quicksand install {package_name}"
+            )
+        raise FileNotFoundError(
+            f"No images found for '{name}'. If you installed from PyPI, download images with:\n"
+            f"  quicksand install {package_name}"
+        )
+
+    kernel, initrd = _get_quicksand_kernel(name, resolved_arch)
+    image_config = _load_packaged_image_config(images_dir)
+    return ResolvedImage(
+        name=name,
+        chain=[image_path],
+        kernel=kernel,
+        initrd=initrd,
+        pristine=True,
+        config=image_config,
+        source="package",
+    )
 
 
 # =====================================================================

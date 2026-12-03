@@ -94,8 +94,7 @@ packages/
 └── dev/                            # Dev/build/release packages
     ├── quicksand-build-tools/      # Shared build utilities for binary bundling
     ├── quicksand-image-tools/      # Build tools for custom images
-    ├── quicksand-base-scaffold/    # Scaffolding for new base image packages
-    ├── quicksand-overlay-scaffold/ # Scaffolding for new overlay image packages
+    ├── quicksand-image-tools/      # Build & scaffold pristine VM images from Dockerfiles
     └── quicksand-gh-runners/       # GitHub Actions self-hosted runner config
 ```
 

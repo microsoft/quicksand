@@ -12,14 +12,15 @@ from quicksand_ubuntu import UbuntuSandbox
 class TestUbuntuImageProvider:
     """Tests for the _UbuntuImageProvider.resolve() method."""
 
-    def test_resolve_raises_when_no_image(self):
+    def test_resolve_raises_when_no_image(self, tmp_path, monkeypatch):
         """Test that resolve raises FileNotFoundError when image is not built."""
+        import quicksand_ubuntu
         from quicksand_ubuntu import _UbuntuImageProvider
 
+        monkeypatch.setattr(quicksand_ubuntu, "_IMAGES_DIR", tmp_path)
         provider = _UbuntuImageProvider()
-        # Use an architecture that will never have an image built
         with pytest.raises(FileNotFoundError):
-            provider.resolve(arch="i386")
+            provider.resolve(arch="x86_64")
 
     def test_resolve_returns_resolved_image(self):
         """Test that resolve returns a ResolvedImage with correct fields."""

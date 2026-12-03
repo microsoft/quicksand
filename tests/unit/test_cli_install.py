@@ -39,8 +39,6 @@ class TestExpandRequirement:
         out = _expand_requirement("dev")
         assert {r.name for r in out} == {
             "quicksand-image-tools",
-            "quicksand-overlay-scaffold",
-            "quicksand-base-scaffold",
             "quicksand-kernel",
         }
 

@@ -12,9 +12,7 @@ from quicksand_core._types import FilePatterns, ImageConfig, LocalImageManifest
 from quicksand_core.qemu.image_resolver import LOCAL_IMAGE_VERSION
 from quicksand_image_tools import from_docker
 from quicksand_image_tools.from_docker import (
-    PROVISION_DIR,
     build_image_from_docker,
-    generate_wrapper_dockerfile,
     is_dockerfile_source,
     validate_image_name,
 )
@@ -44,50 +42,12 @@ class TestSourceClassification:
         assert not is_dockerfile_source("ghcr.io/org/img@sha256:abc")
 
 
-class TestWrapperDockerfile:
-    def test_wraps_source_and_provisions(self):
-        text = generate_wrapper_dockerfile("python:3.12", digest="sha256:abc")
-        assert "FROM rust:alpine AS quicksand-agent-builder" in text
-        assert "\nFROM python:3.12\n" in text
-        assert "USER root" in text
-        assert "COPY provision/ /tmp/quicksand-provision/" in text
-        assert "sh /tmp/quicksand-provision/provision.sh" in text
-        assert "COPY --from=quicksand-agent-builder" in text
-        assert 'CMD ["/sbin/init"]' in text
-        assert "sha256:abc" in text
-
-    def test_digest_changes_content(self):
-        a = generate_wrapper_dockerfile("python:3.12", digest="sha256:a")
-        b = generate_wrapper_dockerfile("python:3.12", digest="sha256:b")
-        assert a != b
-
-    def test_provision_files_are_packaged(self):
-        names = {p.name for p in PROVISION_DIR.iterdir()}
-        assert "provision.sh" in names
-        # Files referenced by provision.sh must ship alongside it.
-        script = (PROVISION_DIR / "provision.sh").read_text()
-        for ref in (
-            "quicksand-sudoers",
-            "resolv.conf",
-            "hostname",
-            "hosts",
-            "interfaces",
-            "80-dhcp.network",
-            "quicksand-guest-agent.service",
-            "tmpfiles-resolv.conf",
-            "tmpfiles-hosts.conf",
-        ):
-            assert ref in names, f"{ref} missing from provision/"
-            assert f'$HERE/{ref}"' in script, f"provision.sh does not use {ref}"
-
-
 @pytest.fixture
 def fake_docker(monkeypatch):
     """Stub every docker interaction in from_docker and record calls."""
     calls: dict[str, list] = {
         "pull": [],
         "build": [],
-        "image_build": [],
         "export": [],
         "pristine_convert": [],
     }
@@ -139,31 +99,20 @@ def fake_docker(monkeypatch):
         calls["build"].append((dockerfile, platform))
         return "quicksand-source:deadbeef"
 
-    def fake_build_image(dockerfile, output_path=None, **kwargs):
-        assert output_path is not None
-        calls["image_build"].append((Path(dockerfile).read_text(), output_path, kwargs))
-        output_path.write_bytes(b"qcow2")
-        output_path.with_suffix(FilePatterns.KERNEL_SUFFIX).write_bytes(b"kernel")
-        output_path.with_suffix(FilePatterns.INITRD_SUFFIX).write_bytes(b"initrd")
-        return output_path
-
     monkeypatch.setattr(from_docker, "_ensure_pulled", fake_pull)
     monkeypatch.setattr(from_docker, "_build_user_dockerfile", fake_user_build)
-    monkeypatch.setattr(from_docker, "build_image", fake_build_image)
     return calls, state
 
 
 class TestBuildImageFromDocker:
     def test_builds_from_tag_into_workspace_store(self, tmp_path, fake_docker):
         calls, _ = fake_docker
-        image_dir = build_image_from_docker(
-            "python:3.12", "py312", workspace=tmp_path, pristine=False
-        )
+        image_dir = build_image_from_docker("python:3.12", "py312", workspace=tmp_path)
 
         assert image_dir == tmp_path / ".quicksand" / "images" / "py312"
-        assert (image_dir / "image.qcow2").read_bytes() == b"qcow2"
-        assert (image_dir / "image.kernel").exists()
-        assert (image_dir / "image.initrd").exists()
+        assert (image_dir / "image.qcow2").read_bytes() == b"qcow2-pristine"
+        assert not (image_dir / "image.kernel").exists()
+        assert not (image_dir / "image.initrd").exists()
 
         manifest = LocalImageManifest.model_validate_json(
             (image_dir / FilePatterns.MANIFEST).read_text()
@@ -173,85 +122,71 @@ class TestBuildImageFromDocker:
         assert manifest.source == "python:3.12"
         assert manifest.digest == "sha256:111"
         assert manifest.arch == "arm64"
-        assert manifest.kernel is None
+        assert manifest.kernel == "quicksand-kernel"
+        assert manifest.kernel_version == "6.18.55-0-virt"
         assert manifest.config is not None
         assert manifest.config.workdir == "/app"
         assert manifest.config.env == {"PATH": "/usr/bin"}
+        assert manifest.config.cmd == ["python3"]
 
-        # The wrapper Dockerfile was built with the provision dir in context.
-        assert len(calls["image_build"]) == 1
-        dockerfile_text, output_path, kwargs = calls["image_build"][0]
-        assert "\nFROM python:3.12\n" in dockerfile_text
-        assert output_path.name == "image.qcow2"
-        assert kwargs["force"] is True
+        assert calls["export"] == [("python:3.12", "linux/arm64")]
+        assert calls["pristine_convert"] == [b"tar"]
         assert calls["build"] == []
-        assert calls["pull"] == []  # already present locally
+        assert calls["pull"] == []
 
     def test_pulls_when_missing_locally(self, tmp_path, fake_docker):
         calls, state = fake_docker
         state["exists"] = False
-        build_image_from_docker(
-            "python:3.12", "py312", workspace=tmp_path, platform="linux/amd64", pristine=False
-        )
+        build_image_from_docker("python:3.12", "py312", workspace=tmp_path, platform="linux/amd64")
         assert calls["pull"] == [("python:3.12", "linux/amd64")]
-        _, _, kwargs = calls["image_build"][0]
-        assert kwargs["platform"] == "linux/amd64"
+        assert calls["export"] == [("python:3.12", "linux/amd64")]
 
     def test_dockerfile_source_is_built_first(self, tmp_path, fake_docker):
         calls, _ = fake_docker
         dockerfile = tmp_path / "Dockerfile"
         dockerfile.write_text("FROM debian:bookworm-slim\nRUN echo hi\n")
-        image_dir = build_image_from_docker(
-            dockerfile, "mytool", workspace=tmp_path, pristine=False
-        )
+        image_dir = build_image_from_docker(dockerfile, "mytool", workspace=tmp_path)
 
         assert calls["build"] == [(dockerfile.resolve(), None)]
-        dockerfile_text, _, _ = calls["image_build"][0]
-        assert "\nFROM quicksand-source:deadbeef\n" in dockerfile_text
+        assert calls["export"] == [("quicksand-source:deadbeef", "linux/arm64")]
         manifest = json.loads((image_dir / FilePatterns.MANIFEST).read_text())
         assert manifest["source"] == str(dockerfile.resolve())
 
     def test_skips_rebuild_when_digest_matches(self, tmp_path, fake_docker):
         calls, _ = fake_docker
-        build_image_from_docker("python:3.12", "py312", workspace=tmp_path, pristine=False)
-        build_image_from_docker("python:3.12", "py312", workspace=tmp_path, pristine=False)
-        assert len(calls["image_build"]) == 1
+        build_image_from_docker("python:3.12", "py312", workspace=tmp_path)
+        build_image_from_docker("python:3.12", "py312", workspace=tmp_path)
+        assert len(calls["pristine_convert"]) == 1
 
     def test_rebuilds_when_digest_changes(self, tmp_path, fake_docker):
         calls, state = fake_docker
-        build_image_from_docker("python:3.12", "py312", workspace=tmp_path, pristine=False)
+        build_image_from_docker("python:3.12", "py312", workspace=tmp_path)
         state["id"] = "sha256:222"
-        image_dir = build_image_from_docker(
-            "python:3.12", "py312", workspace=tmp_path, pristine=False
-        )
-        assert len(calls["image_build"]) == 2
+        image_dir = build_image_from_docker("python:3.12", "py312", workspace=tmp_path)
+        assert len(calls["pristine_convert"]) == 2
         manifest = json.loads((image_dir / FilePatterns.MANIFEST).read_text())
         assert manifest["digest"] == "sha256:222"
 
     def test_rebuild_flag_forces_pull_and_build(self, tmp_path, fake_docker):
         calls, _ = fake_docker
-        build_image_from_docker("python:3.12", "py312", workspace=tmp_path, pristine=False)
-        build_image_from_docker(
-            "python:3.12", "py312", workspace=tmp_path, rebuild=True, pristine=False
-        )
-        assert len(calls["image_build"]) == 2
+        build_image_from_docker("python:3.12", "py312", workspace=tmp_path)
+        build_image_from_docker("python:3.12", "py312", workspace=tmp_path, rebuild=True)
+        assert len(calls["pristine_convert"]) == 2
         assert calls["pull"] == [("python:3.12", None)]
 
     def test_failed_build_leaves_previous_image_intact(self, tmp_path, fake_docker):
         _, state = fake_docker
-        image_dir = build_image_from_docker(
-            "python:3.12", "py312", workspace=tmp_path, pristine=False
-        )
+        image_dir = build_image_from_docker("python:3.12", "py312", workspace=tmp_path)
         state["id"] = "sha256:333"
 
         def boom(*args, **kwargs):
             raise RuntimeError("docker exploded")
 
         with (
-            patch.object(from_docker, "build_image", boom),
+            patch.object(from_docker, "rootfs_tar_to_qcow2", boom),
             pytest.raises(RuntimeError, match="docker exploded"),
         ):
-            build_image_from_docker("python:3.12", "py312", workspace=tmp_path, pristine=False)
+            build_image_from_docker("python:3.12", "py312", workspace=tmp_path)
 
         assert (image_dir / "image.qcow2").exists()
         manifest = json.loads((image_dir / FilePatterns.MANIFEST).read_text())
@@ -261,102 +196,15 @@ class TestBuildImageFromDocker:
     def test_invalid_name_is_rejected_before_docker(self, tmp_path, fake_docker):
         calls, _ = fake_docker
         with pytest.raises(ValueError, match="Invalid image name"):
-            build_image_from_docker("python:3.12", "bad name", workspace=tmp_path, pristine=False)
-        assert calls["image_build"] == []
+            build_image_from_docker("python:3.12", "bad name", workspace=tmp_path)
+        assert calls["export"] == []
 
     def test_requires_docker(self, tmp_path, monkeypatch):
         monkeypatch.setattr("shutil.which", lambda name: None)
         with pytest.raises(RuntimeError, match="Docker is required"):
-            build_image_from_docker("python:3.12", "py312", workspace=tmp_path, pristine=False)
+            build_image_from_docker("python:3.12", "py312", workspace=tmp_path)
 
-
-class TestDefaultMode:
-    """Without an explicit choice, pristine is used when quicksand-kernel is available."""
-
-    def test_defaults_to_pristine_when_kernel_available(self, tmp_path, fake_docker):
-        calls, _ = fake_docker
-        image_dir = build_image_from_docker("alpine:3.21", "auto", workspace=tmp_path)
-        assert calls["image_build"] == []
-        assert calls["pristine_convert"]
-        manifest = json.loads((image_dir / FilePatterns.MANIFEST).read_text())
-        assert manifest["kernel"] == "quicksand-kernel"
-
-    def test_defaults_to_provisioning_without_kernel(self, tmp_path, fake_docker, monkeypatch):
-        calls, _ = fake_docker
-
-        def missing(platform):
-            raise RuntimeError("not installed")
-
-        monkeypatch.setattr(from_docker, "_require_quicksand_kernel", missing)
-        image_dir = build_image_from_docker("alpine:3.21", "auto", workspace=tmp_path)
-        assert len(calls["image_build"]) == 1
-        assert calls["pristine_convert"] == []
-        manifest = json.loads((image_dir / FilePatterns.MANIFEST).read_text())
-        assert manifest["kernel"] is None
-
-    def test_explicit_pristine_without_kernel_fails(self, tmp_path, fake_docker, monkeypatch):
-        def missing(platform):
-            raise RuntimeError("quicksand install kernel")
-
-        monkeypatch.setattr(from_docker, "_require_quicksand_kernel", missing)
-        with pytest.raises(RuntimeError, match="quicksand install kernel"):
-            build_image_from_docker("alpine:3.21", "auto", workspace=tmp_path, pristine=True)
-
-    def test_cli_flags_map_to_tristate(self, tmp_path, monkeypatch):
-        import argparse
-
-        from quicksand.cli import dev
-
-        seen = []
-
-        def fake_build(source, name, *, workspace, platform, rebuild, pristine):
-            seen.append(pristine)
-            return tmp_path / name
-
-        monkeypatch.setattr(from_docker, "build_image_from_docker", fake_build)
-        parser = argparse.ArgumentParser()
-        dev.register(parser.add_subparsers(dest="command"))
-        for extra in ([], ["--pristine"], ["--provision"]):
-            args = parser.parse_args(["dev", "build-image", "x:1", "--name", "x", *extra])
-            assert dev.cmd(args) == 0
-        assert seen == [None, True, False]
-
-
-class TestPristineMode:
-    def test_pristine_stores_unmodified_rootfs_and_points_at_kernel_package(
-        self, tmp_path, fake_docker
-    ):
-        calls, _ = fake_docker
-        image_dir = build_image_from_docker(
-            "gcr.io/distroless/static", "tiny", workspace=tmp_path, pristine=True
-        )
-
-        # No wrapper Dockerfile build, no provisioning; the export was converted as is.
-        assert calls["image_build"] == []
-        assert calls["export"] == [("gcr.io/distroless/static", "linux/arm64")]
-        assert calls["pristine_convert"] == [b"tar"]
-        assert (image_dir / "image.qcow2").read_bytes() == b"qcow2-pristine"
-        assert not (image_dir / "image.kernel").exists()
-        assert not (image_dir / "image.initrd").exists()
-
-        manifest = LocalImageManifest.model_validate_json(
-            (image_dir / FilePatterns.MANIFEST).read_text()
-        )
-        assert manifest.kernel == "quicksand-kernel"
-        assert manifest.kernel_version == "6.18.55-0-virt"
-        assert manifest.config is not None
-        assert manifest.config.cmd == ["python3"]
-
-    def test_pristine_passes_platform_to_export(self, tmp_path, fake_docker):
-        calls, state = fake_docker
-        state["exists"] = False
-        build_image_from_docker(
-            "alpine:3.21", "alp", workspace=tmp_path, pristine=True, platform="linux/amd64"
-        )
-        assert calls["pull"] == [("alpine:3.21", "linux/amd64")]
-        assert calls["export"] == [("alpine:3.21", "linux/amd64")]
-
-    def test_pristine_requires_kernel_package(self, tmp_path, fake_docker, monkeypatch):
+    def test_requires_kernel_package(self, tmp_path, fake_docker, monkeypatch):
         calls, _ = fake_docker
 
         def missing(platform):
@@ -364,7 +212,7 @@ class TestPristineMode:
 
         monkeypatch.setattr(from_docker, "_require_quicksand_kernel", missing)
         with pytest.raises(RuntimeError, match="quicksand install kernel"):
-            build_image_from_docker("alpine:3.21", "alp", workspace=tmp_path, pristine=True)
+            build_image_from_docker("alpine:3.21", "alp", workspace=tmp_path)
         assert calls["export"] == []
 
     def test_require_quicksand_kernel_reads_platform_arch(self, monkeypatch):
@@ -386,29 +234,6 @@ class TestPristineMode:
         assert seen["arch"] == "arm64"
         assert from_docker._require_quicksand_kernel(None) == "6.18.55-0-virt"
         assert seen["arch"] is None
-
-    def test_provision_passes_pull_false_so_local_bases_work(self, tmp_path, fake_docker):
-        calls, _ = fake_docker
-        dockerfile = tmp_path / "Dockerfile"
-        dockerfile.write_text("FROM alpine:3.21\n")
-        build_image_from_docker(dockerfile, "custom", workspace=tmp_path, pristine=False)
-        assert len(calls["image_build"]) == 1
-        _, _, kwargs = calls["image_build"][0]
-        assert kwargs["pull"] is False
-
-    def test_switching_pristine_and_provision_rebuilds(self, tmp_path, fake_docker):
-        calls, _ = fake_docker
-        build_image_from_docker("alpine:3.21", "alp", workspace=tmp_path, pristine=True)
-        assert len(calls["pristine_convert"]) == 1
-        assert len(calls["image_build"]) == 0
-
-        # Switching to --provision with the same digest must NOT be treated as up-to-date.
-        build_image_from_docker("alpine:3.21", "alp", workspace=tmp_path, pristine=False)
-        assert len(calls["image_build"]) == 1
-
-        # Switching back to --pristine must also rebuild.
-        build_image_from_docker("alpine:3.21", "alp", workspace=tmp_path, pristine=True)
-        assert len(calls["pristine_convert"]) == 2
 
     def test_ensure_pulled_pulls_when_local_arch_differs_from_platform(self, monkeypatch):
         import logging
@@ -481,14 +306,13 @@ class TestQuicksandDevCli:
 
         recorded = {}
 
-        def fake_build(source, name, *, workspace, platform, rebuild, pristine):
+        def fake_build(source, name, *, workspace, platform, rebuild):
             recorded.update(
                 source=source,
                 name=name,
                 workspace=workspace,
                 platform=platform,
                 rebuild=rebuild,
-                pristine=pristine,
             )
             return tmp_path / "py312"
 
@@ -497,7 +321,7 @@ class TestQuicksandDevCli:
         parser = argparse.ArgumentParser()
         dev.register(parser.add_subparsers(dest="command"))
         args = parser.parse_args(
-            ["dev", "build-image", "python:3.12", "--name", "py312", "--rebuild", "--pristine"]
+            ["dev", "build-image", "python:3.12", "--name", "py312", "--rebuild"]
         )
         assert dev.cmd(args) == 0
         assert recorded == {
@@ -506,10 +330,23 @@ class TestQuicksandDevCli:
             "workspace": None,
             "platform": None,
             "rebuild": True,
-            "pristine": True,
         }
         out = capsys.readouterr().out
         assert "quicksand run py312" in out
+
+    def test_scaffold_routes_to_image_tools(self, tmp_path, monkeypatch):
+        import argparse
+
+        from quicksand.cli import dev
+
+        parser = argparse.ArgumentParser()
+        dev.register(parser.add_subparsers(dest="command"))
+        out = tmp_path / "demo"
+        args = parser.parse_args(
+            ["dev", "scaffold", "quicksand-demo", "--from", "alpine:3.23", "--output-dir", str(out)]
+        )
+        assert dev.cmd(args) == 0
+        assert (out / "pyproject.toml").exists()
 
     def test_build_image_reports_errors(self, monkeypatch, capsys):
         import argparse
@@ -529,7 +366,7 @@ class TestQuicksandDevCli:
     def test_image_tools_cli_named_mode(self, tmp_path, monkeypatch, capsys):
         from quicksand_image_tools import cli
 
-        def fake_build(source, name, *, workspace, platform, rebuild, pristine):
+        def fake_build(source, name, *, workspace, platform, rebuild):
             return tmp_path / name
 
         monkeypatch.setattr(from_docker, "build_image_from_docker", fake_build)
@@ -552,7 +389,6 @@ class TestDockerBuildHardening:
     def test_building_app_does_not_delete_sibling_building_or_old_images(
         self, tmp_path, fake_docker, monkeypatch
     ):
-        monkeypatch.setattr(from_docker, "_quicksand_kernel_version", lambda platform: "0.1.0")
         monkeypatch.setattr(from_docker, "_require_quicksand_kernel", lambda platform: "0.1.0")
         monkeypatch.setattr(
             from_docker,
@@ -578,26 +414,6 @@ class TestDockerBuildHardening:
 
         assert (sibling_building / "keep").read_text() == "do not delete"
         assert (sibling_old / "keep").read_text() == "do not delete"
-
-    def test_cross_arch_provisioned_forwards_effective_platform(
-        self, tmp_path, fake_docker, monkeypatch
-    ):
-        _, state = fake_docker
-        state["arch"] = "amd64"
-        seen_platform: list[str | None] = []
-
-        def fake_build_image(dockerfile, output_path=None, **kwargs):
-            seen_platform.append(kwargs.get("platform"))
-            assert output_path is not None
-            output_path.write_bytes(b"qcow2")
-            output_path.with_suffix(".kernel").write_bytes(b"k")
-            return output_path
-
-        monkeypatch.setattr(from_docker, "build_image", fake_build_image)
-        from_docker.build_image_from_docker(
-            "alpine:3.23", "cross", workspace=tmp_path, pristine=False
-        )
-        assert seen_platform == ["linux/amd64"]
 
     def test_unsupported_docker_arch_raises(self, monkeypatch):
         monkeypatch.setattr(from_docker, "_docker", lambda args, error: "riscv64")
@@ -666,7 +482,6 @@ class TestDockerBuildHardening:
         recorded: list[tuple[object, object, object]] = []
 
         monkeypatch.setattr(build_mod.shutil, "which", lambda name: "/usr/bin/docker")
-        monkeypatch.setattr(build_mod, "_agent_source_hash", lambda: "abc")
         monkeypatch.setattr(
             build_mod,
             "_run_docker_build",
@@ -681,7 +496,7 @@ class TestDockerBuildHardening:
         )
         monkeypatch.setattr(
             build_mod,
-            "_tar_to_qcow2",
+            "rootfs_tar_to_qcow2",
             lambda tar, out, log=None: out.write_bytes(b"qcow2"),
         )
         monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
@@ -748,16 +563,14 @@ class TestDockerBuildHardening:
         self, tmp_path, fake_docker
     ):
         _, state = fake_docker
-        first = from_docker.build_image_from_docker(
-            "alpine:3.23", "atomic-img", workspace=tmp_path, pristine=True
-        )
+        first = from_docker.build_image_from_docker("alpine:3.23", "atomic-img", workspace=tmp_path)
         assert first.is_symlink()
         gen1 = first.resolve()
         assert gen1.parent == (tmp_path / ".quicksand" / "images" / ".generations").resolve()
 
         state["id"] = "sha256:222"
         second = from_docker.build_image_from_docker(
-            "alpine:3.23", "atomic-img", workspace=tmp_path, pristine=True
+            "alpine:3.23", "atomic-img", workspace=tmp_path
         )
         assert second == first
         assert second.is_symlink()
@@ -853,7 +666,6 @@ class TestDockerBuildHardening:
                 "wrong-arch",
                 workspace=tmp_path,
                 platform="linux/amd64",
-                pristine=True,
             )
 
     def test_pinned_docker_ref_tags_and_cleans_up(self, monkeypatch):
@@ -929,7 +741,7 @@ class TestDockerBuildHardening:
         from quicksand_image_tools import cli as tools_cli
 
         df = tmp_path / "Dockerfile"
-        df.write_text("FROM quicksand/ubuntu-base:24.04.0\n")
+        df.write_text("FROM alpine:3.23\n")
         out = tmp_path / "out.qcow2"
         captured: dict = {}
 
@@ -946,55 +758,24 @@ class TestDockerBuildHardening:
         assert tools_cli.main() == 0
         assert captured["force"] is True
 
-        for bad_flag in (["--pristine"], ["--provision"], ["--workspace", str(tmp_path)]):
-            monkeypatch.setattr(
-                "sys.argv",
-                ["quicksand-image-tools", "build-image", str(df), "-o", str(out), *bad_flag],
-            )
-            assert tools_cli.main() == 1
+        monkeypatch.setattr(
+            "sys.argv",
+            [
+                "quicksand-image-tools",
+                "build-image",
+                str(df),
+                "-o",
+                str(out),
+                "--workspace",
+                str(tmp_path),
+            ],
+        )
+        assert tools_cli.main() == 1
 
     @pytest.mark.parametrize("bad_name", ["app.", "CON", "con", "nul.1", "COM1", "LPT9.img"])
     def test_validate_image_name_rejects_windows_reserved_and_trailing_dot(self, bad_name):
         with pytest.raises(ValueError):
             from_docker.validate_image_name(bad_name)
-
-    def test_extract_boot_artifacts_from_tar_rejects_host_symlink_escape(self, tmp_path):
-        """A tar member /boot/vmlinuz -> /etc/passwd must NOT copy a host file."""
-        import io
-        import tarfile
-
-        from quicksand_image_tools.build import _extract_boot_artifacts_from_tar
-
-        host_secret = tmp_path / "host_secret.txt"
-        host_secret.write_bytes(b"SECRET_HOST_DATA")
-
-        tar_path = tmp_path / "malicious.tar"
-        with tarfile.open(tar_path, "w") as tf:
-            link = tarfile.TarInfo("boot/vmlinuz-6.1")
-            link.type = tarfile.SYMTYPE
-            link.linkname = str(host_secret)
-            tf.addfile(link)
-
-        kernel_dst = tmp_path / "out.kernel"
-        initrd_dst = tmp_path / "out.initrd"
-        with pytest.raises(RuntimeError, match="No kernel found"):
-            _extract_boot_artifacts_from_tar(tar_path, kernel_dst, initrd_dst)
-        assert not kernel_dst.exists()
-
-        # In-archive symlink pointing to a real regular file inside the tar succeeds.
-        good_tar = tmp_path / "good.tar"
-        with tarfile.open(good_tar, "w") as tf:
-            payload = b"REAL_KERNEL_BYTES"
-            real_k = tarfile.TarInfo("boot/vmlinuz-real")
-            real_k.size = len(payload)
-            tf.addfile(real_k, io.BytesIO(payload))
-            link = tarfile.TarInfo("boot/vmlinuz")
-            link.type = tarfile.SYMTYPE
-            link.linkname = "/boot/vmlinuz-real"
-            tf.addfile(link)
-
-        _extract_boot_artifacts_from_tar(good_tar, kernel_dst, initrd_dst)
-        assert kernel_dst.read_bytes() == b"REAL_KERNEL_BYTES"
 
     def test_publish_generation_refuses_unmanaged_directory(self, tmp_path):
         """Publishing must refuse to overwrite an unmanaged non-image directory."""

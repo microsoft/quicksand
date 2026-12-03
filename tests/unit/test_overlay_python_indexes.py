@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import json
 import os
-import runpy
 import shlex
 import subprocess
 import sys
-from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -84,29 +82,3 @@ async def test_python_index_launcher_applies_settings_only_to_installer(monkeypa
     )
     assert result.stdout.decode().strip() == index
     assert "PIP_INDEX_URL" not in env
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("package", "install_count"), [("quicksand-agent", 2), ("quicksand-cua", 1)]
-)
-async def test_overlay_installer_commands_use_configured_indexes(
-    monkeypatch, package, install_count
-):
-    index = "https://mirror.invalid/simple/"
-    monkeypatch.setenv("PIP_INDEX_URL", index)
-    hook_path = Path(__file__).parents[2] / "packages" / "contrib" / package / "hatch_build.py"
-    hook = runpy.run_path(str(hook_path))
-    shell = AsyncMock()
-
-    await hook["_setup"](shell)
-
-    installs = [
-        call
-        for call in shell.await_args_list
-        if "uv venv" in call.args[0] or "pip install" in call.args[0]
-    ]
-    assert len(installs) == install_count
-    for call in installs:
-        assert json.loads(call.kwargs["stdin"]) == {"PIP_INDEX_URL": index}
-        assert index not in call.args[0]

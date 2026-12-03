@@ -45,6 +45,7 @@ from .qemu.arch import (
     MachineType,
     X86_64Config,
 )
+from .qemu.image_resolver import resolve_packaged_image
 from .qemu.installer import ensure_runtime, install_qemu
 from .qemu.platform import (
     PlatformConfig,
@@ -111,6 +112,7 @@ __all__ = [  # noqa: RUF022
     "ImageConfig",
     "ImageProvider",
     "ResolvedImage",
+    "resolve_packaged_image",
     "MachineType",
     "Key",
     "NetworkMode",
