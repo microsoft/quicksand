@@ -57,8 +57,8 @@ image = _AlpineDesktopImageProvider()
 class AlpineDesktopSandbox(Sandbox):
     """Pre-configured Sandbox with an Alpine Linux Xfce4 desktop.
 
-    Lightweight alternative to UbuntuDesktopSandbox: ~300MB image,
-    ~15s boot, and full guest agent support (execute() works).
+    Lightweight alternative to UbuntuDesktopSandbox with full guest agent
+    support (execute() and GUI input work).
 
     Usage::
 
@@ -88,6 +88,28 @@ class AlpineDesktopSandbox(Sandbox):
             workspace=workspace,
             **kwargs,
         )
+
+    async def wait_for_desktop(self, timeout: float = 30.0) -> None:
+        """Wait until the guest Xorg display (:0) and user Xauthority are ready."""
+        ticks = max(1, int(timeout * 10))
+        result = await self.execute(
+            "i=0; while [ ! -f /run/quicksand/desktop-ready ] "
+            "|| [ ! -S /tmp/.X11-unix/X0 ] "
+            "|| [ ! -s /home/quicksand/.Xauthority ]; do "
+            f"[ $i -ge {ticks} ] && exit 1; sleep 0.1; i=$((i + 1)); done",
+            timeout=max(5.0, timeout + 5.0),
+        )
+        if result.exit_code != 0:
+            raise TimeoutError(f"Guest X11 desktop (:0) did not become ready within {timeout:.1f}s")
+
+    async def start(self) -> None:
+        await super().start()
+        if self.config.enable_display:
+            try:
+                await self.wait_for_desktop()
+            except BaseException:
+                await self.stop()
+                raise
 
 
 __all__ = [

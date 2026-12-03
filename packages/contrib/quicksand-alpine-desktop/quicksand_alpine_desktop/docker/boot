@@ -38,13 +38,20 @@ if [ "${#COOKIE}" -ne 32 ] \
     || ! touch "$XAUTH_FILE" \
     || ! chown quicksand:quicksand "$XAUTH_FILE" \
     || ! chmod 0600 "$XAUTH_FILE" \
-    || ! xauth -f "$XAUTH_FILE" add :0 . "$COOKIE" \
+    || ! printf 'add :0 . %s\n' "$COOKIE" | xauth -f "$XAUTH_FILE" source - \
     || ! chown quicksand:quicksand "$XAUTH_FILE" \
-    || ! chmod 0600 "$XAUTH_FILE" \
-    || ! xauth -f "$XAUTH_FILE" list :0 | grep -q "$COOKIE"; then
+    || ! chmod 0600 "$XAUTH_FILE"; then
     echo "quicksand-boot: failed to initialize $XAUTH_FILE; refusing to start Xorg" >&2
     exit 1
 fi
+XAUTH_LIST=$(xauth -f "$XAUTH_FILE" list :0 2>/dev/null)
+case "$XAUTH_LIST" in
+    *"$COOKIE"*) ;;
+    *)
+        echo "quicksand-boot: failed to verify $XAUTH_FILE; refusing to start Xorg" >&2
+        exit 1
+        ;;
+esac
 
 exec 3>&1
 
@@ -75,6 +82,7 @@ run_xfce() {
             echo "quicksand-boot: still waiting for /tmp/.X11-unix/X0 ($((waited / 10))s)" >&3
         fi
     done
+    mkdir -p /run/quicksand && touch /run/quicksand/desktop-ready
     su - quicksand -c "DISPLAY=:0 XAUTHORITY=$XAUTH_FILE LIBGL_ALWAYS_SOFTWARE=1 dbus-run-session startxfce4"
 }
 

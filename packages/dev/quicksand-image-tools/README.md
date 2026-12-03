@@ -128,7 +128,7 @@ Build a local pristine image from a Docker reference or Dockerfile path.
 
 Returns the `Path` to the image directory.
 
-### `build_image(dockerfile, output_path=None, cache_dir=None, force=False, log=None, *, platform=None, pull=None, forward_python_indexes=False)`
+### `build_image(dockerfile, output_path=None, cache_dir=None, force=False, log=None, *, platform=None, pull=None, no_cache=None, manifest_path=None, extra_context_files=None, forward_python_indexes=False, min_fs_size_mb=None)`
 
 Build a pristine VM image from a standard Dockerfile.
 
@@ -139,7 +139,11 @@ Build a pristine VM image from a standard Dockerfile.
 - `log`: Optional logger for progress output
 - `platform`: Docker platform such as `linux/amd64`
 - `pull`: Whether to pass `--pull` to `docker build` (defaults to `force`)
+- `no_cache`: Whether to pass `--no-cache` to `docker build` (defaults to `force`)
+- `manifest_path`: Optional path to write `manifest.json` with image `arch` and OCI `config`
+- `extra_context_files`: Optional mapping of relative paths to bytes injected into the staged build context
 - `forward_python_indexes`: Forward host `PIP_*`/`UV_*` index env vars via a BuildKit secret (`id=python_indexes`)
+- `min_fs_size_mb`: Optional minimum ext4 rootfs size in MB
 
 Returns the `Path` to the built qcow2 image.
 

@@ -1937,11 +1937,69 @@ def test_python_index_redactions_scrubs_pip_masked_token_usernames(monkeypatch):
 
 
 def test_scaffold_rejects_reserved_shipped_image_name(tmp_path):
-    """Scaffolding a package whose derived image name collides with a shipped image raises."""
+    """Scaffolding a package whose name or derived image name conflicts raises."""
     from quicksand_image_tools.scaffold import scaffold
 
     with pytest.raises(ValueError, match="conflicts with a reserved or shipped"):
         scaffold("quicksand-ubuntu", output_dir=tmp_path / "out")
+
+    with pytest.raises(ValueError, match="conflicts with a reserved or dependency"):
+        scaffold("quicksand-core", output_dir=tmp_path / "out-core")
+
+    with pytest.raises(ValueError, match="conflicts with a reserved or dependency"):
+        scaffold("hatchling", output_dir=tmp_path / "out-hatch")
+
+
+def test_desktop_boot_hooks_avoid_cookie_in_argv_and_signal_ready():
+    """Desktop docker/boot hooks feed X11 cookie via stdin and mark /run/quicksand/desktop-ready."""
+    for rel in (
+        "packages/contrib/quicksand-alpine-desktop/quicksand_alpine_desktop/docker/boot",
+        "packages/contrib/quicksand-ubuntu-desktop/quicksand_ubuntu_desktop/docker/boot",
+    ):
+        text = (Path(__file__).resolve().parents[2] / rel).read_text()
+        assert 'xauth -f "$XAUTH_FILE" source -' in text
+        assert 'xauth -f "$XAUTH_FILE" add' not in text
+        assert 'grep -q "$COOKIE"' not in text
+        assert "/run/quicksand/desktop-ready" in text
+
+
+@pytest.mark.asyncio
+async def test_desktop_sandboxes_wait_for_desktop_and_stop_on_timeout(monkeypatch):
+    """Desktop sandboxes wait for X11 readiness in start() and stop() if readiness times out."""
+    from types import SimpleNamespace
+
+    from quicksand_alpine_desktop import AlpineDesktopSandbox
+    from quicksand_core import Sandbox
+    from quicksand_ubuntu_desktop import UbuntuDesktopSandbox
+
+    for cls in (UbuntuDesktopSandbox, AlpineDesktopSandbox):
+        sb = cls()
+        stopped = False
+
+        async def _fake_start(self):
+            return None
+
+        async def _fake_stop():
+            nonlocal stopped
+            stopped = True
+
+        async def _fake_exec_ok(cmd, **kwargs):
+            assert "/run/quicksand/desktop-ready" in cmd
+            return SimpleNamespace(exit_code=0, stdout="", stderr="")
+
+        monkeypatch.setattr(Sandbox, "start", _fake_start)
+        monkeypatch.setattr(sb, "stop", _fake_stop)
+        monkeypatch.setattr(sb, "execute", _fake_exec_ok)
+        await sb.start()
+        assert not stopped
+
+        async def _fake_exec_fail(cmd, **kwargs):
+            return SimpleNamespace(exit_code=1, stdout="", stderr="")
+
+        monkeypatch.setattr(sb, "execute", _fake_exec_fail)
+        with pytest.raises(TimeoutError, match="Guest X11 desktop"):
+            await sb.start()
+        assert stopped
 
 
 def test_dockerignore_char_class_escaping_and_unknown_posix_class():

@@ -65,6 +65,23 @@ def scaffold(
 
     title = _to_title(name)
     image_name = name.removeprefix("quicksand-") or name
+    _reserved_package_names = {
+        "quicksand",
+        "quicksand-core",
+        "quicksand-kernel",
+        "quicksand-image-tools",
+        "quicksand-qemu",
+        "quicksand-build-tools",
+        "quicksand-smb",
+        "quicksand-agent",
+        "quicksand-cua",
+        "hatchling",
+    }
+    if name in _reserved_package_names:
+        raise ValueError(
+            f"Package name {name!r} conflicts with a reserved or dependency distribution name; "
+            "choose a distinct package name"
+        )
     _reserved_image_names = {
         "ubuntu",
         "alpine",
@@ -72,6 +89,8 @@ def scaffold(
         "cua",
         "ubuntu-desktop",
         "alpine-desktop",
+        "quicksand-agent",
+        "quicksand-cua",
         "kernel",
         "qemu",
         "dev",
