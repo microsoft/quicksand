@@ -1,6 +1,6 @@
 [project]
 name = "quicksand-kernel"
-version = "0.1.0a1.dev0"
+version = "0.1.0a1"
 description = "Pre-built Linux kernel and initramfs for booting any container image in quicksand"
 readme = "README.md"
 requires-python = ">=3.11"
