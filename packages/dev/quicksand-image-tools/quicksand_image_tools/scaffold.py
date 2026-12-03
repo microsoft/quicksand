@@ -44,6 +44,9 @@ def scaffold(
     name = name.lower().strip()
     if not name or "/" in name or "\\" in name:
         raise ValueError("name must be a plain package name, not a path")
+    base_image = base_image.strip()
+    if not base_image or any(ch.isspace() for ch in base_image):
+        raise ValueError(f"Invalid base image reference: {base_image!r}")
     if not _VALID_PACKAGE_NAME.match(name):
         raise ValueError(
             f"Invalid package name {name!r}: must start with a letter and contain only "

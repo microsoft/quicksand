@@ -73,6 +73,24 @@ def _load_dockerignore_rules(
     return ignore_file, rules
 
 
+_POSIX_CHAR_CLASSES: dict[str, str] = {
+    "alnum": "0-9A-Za-z",
+    "alpha": "A-Za-z",
+    "ascii": r"\x00-\x7f",
+    "blank": " \t",
+    "cntrl": r"\x00-\x1f\x7f",
+    "digit": "0-9",
+    "graph": r"\x21-\x7e",
+    "lower": "a-z",
+    "print": r"\x20-\x7e",
+    "punct": r"""!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~""",
+    "space": r"\t\n\v\f\r ",
+    "upper": "A-Z",
+    "word": "0-9A-Za-z_",
+    "xdigit": "0-9A-Fa-f",
+}
+
+
 def _dockerignore_pattern_to_regex(pattern: str):
     """Compile a Docker `.dockerignore` glob pattern to an anchored regex.
 
@@ -116,18 +134,31 @@ def _dockerignore_pattern_to_regex(pattern: str):
             i += 1
         elif c == "[":
             j = i + 1
+            cls_parts: list[str] = []
             if j < n and pattern[j] == "^":
+                cls_parts.append("^")
                 j += 1
             if j < n and pattern[j] == "]":
+                cls_parts.append(r"\]")
                 j += 1
             while j < n and pattern[j] != "]":
+                if pattern[j : j + 2] == "[:":
+                    end = pattern.find(":]", j + 2)
+                    if end != -1 and pattern[j + 2 : end] in _POSIX_CHAR_CLASSES:
+                        cls_parts.append(_POSIX_CHAR_CLASSES[pattern[j + 2 : end]])
+                        j = end + 2
+                        continue
+                if pattern[j] == "\\" and os.name != "nt" and j + 1 < n:
+                    cls_parts.append(re.escape(pattern[j + 1]))
+                    j += 2
+                    continue
+                cls_parts.append(pattern[j])
                 j += 1
             if j >= n:
                 out.append(re.escape(c))
                 i += 1
             else:
-                cls = pattern[i + 1 : j]
-                out.append(f"[{cls}]")
+                out.append("[" + "".join(cls_parts) + "]")
                 i = j + 1
         else:
             out.append(re.escape(c))
@@ -488,12 +519,17 @@ def _write_text_atomic(path: Path, text: str) -> None:
         raise
 
 
+def _output_lock_path(output_path: Path) -> Path:
+    key = hashlib.sha256(str(output_path.resolve()).encode()).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / f"quicksand-build-{key}.lock"
+
+
 def _output_lock(output_path: Path):
     """Serialize cache checks and artifact publication per resolved *output_path*."""
     import contextlib
 
     key = hashlib.sha256(str(output_path.resolve()).encode()).hexdigest()[:16]
-    lock_file = Path(tempfile.gettempdir()) / f"quicksand-build-{key}.lock"
+    lock_file = _output_lock_path(output_path)
 
     @contextlib.contextmanager
     def _cm():
@@ -679,11 +715,25 @@ def build_image(
             target_output = output_path
 
         hash_sidecar = target_output.with_name(target_output.name + ".buildhash")
+        lock_file = _output_lock_path(target_output)
+        lock_excludes = (
+            in_context_excludes | {lock_file}
+            if lock_file.resolve().is_relative_to(resolved_ctx)
+            else in_context_excludes
+        )
 
         with _output_lock(target_output):
             # Compute hash under the lock so concurrent context edits while waiting
             # cannot certify a newly built disk under a pre-wait hash.
-            content_hash = _compute_hash()
+            content_hash = _context_hash(
+                context_dir,
+                dockerfile=dockerfile_path,
+                extra_files=extra_context_files,
+                platform=effective_platform,
+                min_fs_size_mb=min_fs_size_mb,
+                exclude_paths=lock_excludes,
+                forward_python_indexes=forward_python_indexes,
+            )
             if not explicit_output and content_hash != initial_hash:
                 # Context changed while waiting for initial_hash's lock; retry
                 # under the new hash's filename and lock instead of overwriting
@@ -712,15 +762,19 @@ def build_image(
                 prefix="quicksand-build-", ignore_cleanup_errors=True
             ) as tmpdir:
                 tmpdir_path = Path(tmpdir)
+                tmpdir_in_context = tmpdir_path.resolve().is_relative_to(resolved_ctx)
+                effective_excludes = (
+                    lock_excludes | {tmpdir_path} if tmpdir_in_context else lock_excludes
+                )
 
-                if extra_context_files or in_context_excludes:
+                if extra_context_files or effective_excludes:
                     build_context = tmpdir_path / "context"
                     _stage_build_context(
                         context_dir,
                         build_context,
                         dockerfile=dockerfile_path,
                         extra_context_files=extra_context_files or {},
-                        exclude_paths=in_context_excludes,
+                        exclude_paths=effective_excludes,
                     )
                     effective_dockerfile = build_context / dockerfile_path.name
                 else:
@@ -793,7 +847,18 @@ def build_image(
                     _remove_docker_image(tag)
 
             log.info("[5/5] Done!")
-            if _compute_hash() == content_hash:
+            if (
+                _context_hash(
+                    context_dir,
+                    dockerfile=dockerfile_path,
+                    extra_files=extra_context_files,
+                    platform=effective_platform,
+                    min_fs_size_mb=min_fs_size_mb,
+                    exclude_paths=lock_excludes,
+                    forward_python_indexes=forward_python_indexes,
+                )
+                == content_hash
+            ):
                 _write_buildhash(
                     hash_sidecar,
                     content_hash,

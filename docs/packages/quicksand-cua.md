@@ -18,7 +18,7 @@ from quicksand_cua import CuaSandbox
 
 async def main():
     async with CuaSandbox() as sb:
-        # Xvfb, x11vnc, and noVNC start automatically via /etc/quicksand/boot
+        # Xvfb, x11vnc, noVNC, and Chromium start automatically via /etc/quicksand/boot
         result = await sb.execute("python3 -c 'from playwright.sync_api import sync_playwright; print(\"OK\")'")
         print(result.stdout)
 

@@ -113,7 +113,14 @@ def build_image_from_docker(
     log = log or logger
     validate_image_name(name)
     _require_docker()
-    kernel_version = _require_quicksand_kernel(platform)
+    if platform is not None:
+        kernel_version = _require_quicksand_kernel(platform)
+    else:
+        # Fail fast if quicksand-kernel isn't installed at all, but defer the
+        # arch-specific lookup until after inspecting the source image so a
+        # pre-pulled foreign-arch tag matches its installed kernel wheel.
+        _require_quicksand_kernel_package()
+        kernel_version = None
 
     source_str = str(source)
     source_tag: str | None = None
@@ -172,10 +179,12 @@ def _export_and_store(
             )
         image_config = _docker_image_config(pinned_ref, platform=platform)
 
-        # If the user imported a local cross-arch tag without --platform, verify
-        # quicksand-kernel against the image's actual architecture rather than host.
-        if platform is None and image_arch is not None:
-            kernel_version = _require_quicksand_kernel(f"linux/{image_arch}")
+        # When --platform was omitted, resolve quicksand-kernel against the
+        # inspected image's architecture (falling back to host if unknown).
+        if platform is None:
+            kernel_version = _require_quicksand_kernel(
+                f"linux/{image_arch}" if image_arch is not None else None
+            )
 
         effective_platform = platform or (f"linux/{image_arch}" if image_arch else None)
 
@@ -465,6 +474,18 @@ def _parse_platform_arch(platform: str | None) -> str | None:
     return Architecture.from_str(raw).image_arch
 
 
+def _require_quicksand_kernel_package():
+    """Import and return ``quicksand_kernel.get_kernel`` or raise a clear RuntimeError."""
+    try:
+        from quicksand_kernel import get_kernel
+    except ImportError as e:
+        raise RuntimeError(
+            "Pristine images boot with the quicksand-kernel package, which is not "
+            "installed.\nInstall it with:  quicksand install kernel"
+        ) from e
+    return get_kernel
+
+
 def _require_quicksand_kernel(platform: str | None) -> str | None:
     """Return the installed quicksand-kernel version for *platform*.
 
@@ -473,13 +494,7 @@ def _require_quicksand_kernel(platform: str | None) -> str | None:
     the host kernel is installed, logs a warning and returns ``None`` so the
     rootfs can still be exported before installing the target kernel.
     """
-    try:
-        from quicksand_kernel import get_kernel
-    except ImportError as e:
-        raise RuntimeError(
-            "Pristine images boot with the quicksand-kernel package, which is not "
-            "installed.\nInstall it with:  quicksand install kernel"
-        ) from e
+    get_kernel = _require_quicksand_kernel_package()
     try:
         arch = _parse_platform_arch(platform)
     except ValueError as e:

@@ -57,19 +57,17 @@ async with Sandbox(image="ubuntu") as sb:
 
 ### Images
 
-| Image | Depends on | Display | ARM64 download | Boot p50 | Boot p95 |
-|-------|------------|---------|----------------|----------|----------|
-| `alpine` | `quicksand-kernel` | No | 82 MB | 0.37s | 0.45s |
-| `ubuntu` | `quicksand-kernel` | No | 357 MB | 0.88s | 0.91s |
-| `alpine-desktop` | `quicksand-kernel` | Yes | 346 MB | 0.47s | 0.54s |
-| `ubuntu-desktop` | `quicksand-kernel` | Yes | 273 MB | 0.90s | 0.96s |
-| `quicksand-agent` | `quicksand-kernel` | No | 306 MB | 0.91s | 0.92s |
-| `quicksand-cua` | `quicksand-kernel` | No | 489 MB | 0.85s | 1.01s |
+| Image | Depends on | Display | Boot p50 | Boot p95 |
+|-------|------------|---------|----------|----------|
+| `alpine` | `quicksand-kernel` | No | 0.37s | 0.45s |
+| `ubuntu` | `quicksand-kernel` | No | 0.88s | 0.91s |
+| `alpine-desktop` | `quicksand-kernel` | Yes | 0.47s | 0.54s |
+| `ubuntu-desktop` | `quicksand-kernel` | Yes | 0.90s | 0.96s |
+| `quicksand-agent` | `quicksand-kernel` | No | 0.91s | 0.92s |
+| `quicksand-cua` | `quicksand-kernel` | No | 0.85s | 1.01s |
 
-Download sizes are rounded decimal MB for the September 14, 2026 releases and
-exclude dependencies. Boot times are historical measurements on macOS ARM64
-(Apple M3 Max, HVF) with `quicksand benchmark -n 5`, not a new benchmark of these
-releases. First boot is slower due to cold cache.
+Boot times are historical measurements on macOS ARM64 (Apple M3 Max, HVF) with
+`quicksand benchmark -n 5`. First boot is slower due to cold cache.
 
 `quicksand install` accepts multiple names, for example
 `quicksand install qemu ubuntu alpine`.

@@ -1450,6 +1450,121 @@ def test_python_index_secret_disables_buildkit_layer_cache_on_switch_back(tmp_pa
     assert no_cache_flags == [True, True]
 
 
+def test_dockerignore_posix_character_class_allowlist(tmp_path):
+    """`*` followed by `!file[[:digit:]].txt` includes `file1.txt` and ignores `filea.txt`."""
+    from quicksand_image_tools.build import _context_hash, _is_dockerignored, _stage_build_context
+
+    rules = [(False, "*"), (True, "file[[:digit:]].txt")]
+    assert _is_dockerignored("file1.txt", rules) is False
+    assert _is_dockerignored("filea.txt", rules) is True
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\nCOPY file1.txt /result\n")
+    (ctx / ".dockerignore").write_text("*\n!file[[:digit:]].txt\n")
+    f1 = ctx / "file1.txt"
+    f1.write_text("v1\n")
+    (ctx / "filea.txt").write_text("ignored\n")
+
+    h1 = _context_hash(ctx, dockerfile=df)
+    f1.write_text("v2\n")
+    h2 = _context_hash(ctx, dockerfile=df)
+    assert h1 != h2
+
+    staged = tmp_path / "staged"
+    _stage_build_context(ctx, staged, dockerfile=df, extra_context_files={"extra": b"1"})
+    assert (staged / "file1.txt").read_text() == "v2\n"
+    assert not (staged / "filea.txt").exists()
+
+
+def test_build_image_stages_disjoint_context_when_tmpdir_is_inside_context(tmp_path, monkeypatch):
+    """When TMPDIR is inside the context, python_indexes.env is excluded from build_context."""
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    inner_tmp = ctx / "tmp"
+    inner_tmp.mkdir(parents=True)
+    df = ctx / "Dockerfile"
+    df.write_text("FROM alpine:3.23\nCOPY . /app\n")
+    out = tmp_path / "out.qcow2"
+    seen_contexts: list[Path] = []
+    seen_secrets: list[dict[str, Path] | None] = []
+
+    def _fake_docker_build(df_p, build_ctx, tag, secrets=None, **kw):
+        seen_contexts.append(build_ctx)
+        seen_secrets.append(secrets)
+        assert not list(build_ctx.rglob("python_indexes.env"))
+        if (build_ctx / "tmp").exists():
+            assert list((build_ctx / "tmp").iterdir()) == []
+        if secrets:
+            for secret_path in secrets.values():
+                assert not secret_path.resolve().is_relative_to(build_ctx.resolve())
+
+    monkeypatch.setattr(build_mod.tempfile, "tempdir", str(inner_tmp))
+    monkeypatch.setenv("PIP_INDEX_URL", "https://user:secret@mirror.example/simple")
+    monkeypatch.setattr(build_mod.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(build_mod, "_run_docker_build", _fake_docker_build)
+    monkeypatch.setattr(
+        build_mod,
+        "_create_and_export_container",
+        lambda tag, tmpdir, platform=None: (tmpdir / "rootfs.tar").write_bytes(b"tar"),
+    )
+    monkeypatch.setattr(
+        build_mod,
+        "rootfs_tar_to_qcow2",
+        lambda tar, out_p, log=None, **kw: out_p.write_bytes(b"qcow2"),
+    )
+    monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
+
+    build_mod.build_image(df, out, forward_python_indexes=True)
+    assert len(seen_contexts) == 1
+    assert seen_contexts[0] != ctx
+    assert seen_secrets[0] is not None
+
+
+def test_from_docker_defers_implicit_platform_kernel_check_until_after_inspect(
+    tmp_path, monkeypatch
+):
+    """Importing a pre-pulled foreign-arch tag without --platform checks that tag's arch kernel."""
+    from quicksand_image_tools import from_docker as fd
+
+    checked_platforms: list[str | None] = []
+
+    def _fake_require_kernel(platform: str | None) -> str | None:
+        checked_platforms.append(platform)
+        if platform == "linux/amd64":
+            return "0.1.0"
+        raise FileNotFoundError("arm64 kernel not installed")
+
+    monkeypatch.setattr(fd, "_require_docker", lambda: None)
+    monkeypatch.setattr(fd, "_require_quicksand_kernel_package", lambda: lambda arch=None: None)
+    monkeypatch.setattr(fd, "_require_quicksand_kernel", _fake_require_kernel)
+    monkeypatch.setattr(fd, "_ensure_pulled", lambda *a, **kw: None)
+    monkeypatch.setattr(fd, "_docker_image_id", lambda *a, **kw: "sha256:abc123")
+    monkeypatch.setattr(fd, "_docker_image_arch", lambda *a, **kw: "amd64")
+    monkeypatch.setattr(fd, "_docker_image_config", lambda *a, **kw: fd.ImageConfig())
+    monkeypatch.setattr(
+        fd,
+        "_create_and_export_container",
+        lambda ref, tmp, platform=None: (tmp / "rootfs.tar").write_bytes(b"tar"),
+    )
+    monkeypatch.setattr(
+        fd, "rootfs_tar_to_qcow2", lambda tar, out, log=None: out.write_bytes(b"qcow2")
+    )
+    monkeypatch.setattr(fd, "_is_up_to_date", lambda *a, **kw: False)
+
+    @fd.contextlib.contextmanager
+    def _fake_pin(ref, owned=False):
+        yield ref
+
+    monkeypatch.setattr(fd, "_pinned_docker_ref", _fake_pin)
+
+    out = fd.build_image_from_docker("my-amd64-tag:latest", name="myamd64", workspace=tmp_path)
+    assert out.exists()
+    assert checked_platforms == ["linux/amd64"]
+
+
 def test_write_text_atomic_replaces_via_temp_file(tmp_path, monkeypatch):
     """_write_text_atomic publishes via os.replace rather than truncating in-place."""
     from quicksand_image_tools import build as build_mod
