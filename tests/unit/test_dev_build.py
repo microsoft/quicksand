@@ -3301,3 +3301,30 @@ def test_uvr_hooks_validate_wheel_sizes_rejects_oversized_github_asset(tmp_path)
     big_whl.write_bytes(b"x" * 1024)
     with pytest.raises(RuntimeError, match="exceed GitHub Release asset limit"):
         uvr_hooks._validate_wheel_sizes(tmp_path, max_bytes=1024)
+
+
+def test_canonical_lock_key_and_overlap_guard_handle_case_aliases(tmp_path, monkeypatch):
+    """_canonical_lock_key and _same_path_or_entry coalesce case-aliased paths."""
+    from quicksand_image_tools import build as build_mod
+
+    lower_dir = tmp_path / "images"
+    lower_dir.mkdir()
+    disk = lower_dir / "root.qcow2"
+    disk.write_bytes(b"cached-disk")
+    upper_alias = tmp_path / "IMAGES" / "root.qcow2"
+
+    # On case-insensitive FS (default macOS/Windows), upper_alias refers to the exact same file.
+    if upper_alias.exists() and build_mod.os.path.samefile(disk, upper_alias):
+        assert build_mod._canonical_lock_key(disk) == build_mod._canonical_lock_key(upper_alias)
+        assert build_mod._same_path_or_entry(disk, upper_alias)
+        # Also before a file exists under the same directory:
+        assert build_mod._canonical_lock_key(lower_dir / "new.qcow2") == (
+            build_mod._canonical_lock_key(tmp_path / "IMAGES" / "NEW.qcow2")
+        )
+    else:
+        # On case-sensitive Linux, verify Darwin canonicalization logic directly.
+        monkeypatch.setattr(build_mod.sys, "platform", "darwin")
+        assert build_mod._canonical_lock_key(lower_dir / "new.qcow2") == (
+            build_mod._canonical_lock_key(lower_dir / "NEW.qcow2")
+        )
+        assert build_mod._same_path_or_entry(lower_dir / "new.qcow2", lower_dir / "NEW.qcow2")

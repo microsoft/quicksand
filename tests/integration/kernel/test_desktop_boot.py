@@ -27,10 +27,8 @@ async def test_shipped_desktop_boots_authenticated_xfce_session(image_name: str)
             "&& test -s /home/quicksand/.Xauthority "
             "&& su -s /bin/sh quicksand -c '"
             "DISPLAY=:0 XAUTHORITY=/home/quicksand/.Xauthority "
-            'sh -c "pgrep -u quicksand xfwm4 >/dev/null '
-            "&& (command -v xprop >/dev/null 2>&1 "
-            "&& xprop -root _NET_SUPPORTING_WM_CHECK >/dev/null "
-            '|| xauth -f /home/quicksand/.Xauthority list :0 | grep -q MIT-MAGIC-COOKIE-1)"'
+            "xprop -root _NET_SUPPORTING_WM_CHECK"
             "'"
         )
-        assert res.exit_code == 0, f"{image_name} desktop check failed: {res.stderr}"
+        assert res.exit_code == 0, f"{image_name} desktop X11 check failed: {res.stderr}"
+        assert "0x" in res.stdout, f"{image_name} missing live WM window ID: {res.stdout!r}"

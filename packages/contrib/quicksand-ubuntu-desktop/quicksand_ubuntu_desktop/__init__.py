@@ -92,7 +92,10 @@ class UbuntuDesktopSandbox(Sandbox):
 
     async def wait_for_desktop(self, timeout: float | None = None) -> None:
         """Wait until the guest Xfce desktop session on :0 is ready."""
-        await self._wait_for_shipped_desktop(timeout=timeout)
+        await self._wait_for_shipped_desktop(
+            timeout=timeout,
+            check_boot_hook=self._image is not None and self._image.base_chain_len is not None,
+        )
 
 
 __all__ = [

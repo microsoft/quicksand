@@ -10,6 +10,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -808,11 +809,47 @@ def _select_scratch_parent(resolved_ctx: Path, preferred: Path | None = None) ->
     )
 
 
+def _canonical_lock_key(path: Path) -> str:
+    """Return a stable, filesystem-canonical lock key for *path*.
+
+    Uses ``Path.resolve()`` (so symlinks normalize) and case-folds on macOS and
+    Windows so differently cased spellings on case-insensitive filesystems
+    (e.g. ``IMAGES/a`` vs ``images/a``) serialize on the exact same lock both
+    before and after the target directory or file is created.
+    """
+    resolved = str(path.resolve())
+    if os.name == "nt":
+        resolved = os.path.normcase(resolved)
+    elif sys.platform == "darwin":
+        resolved = resolved.lower()
+    return hashlib.sha256(resolved.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
+
+
+def _same_path_or_entry(a: Path, b: Path) -> bool:
+    """Return True if *a* and *b* refer to the same path or directory entry.
+
+    Handles case-insensitive filesystems (APFS/NTFS) where differently cased
+    spellings can alias the same file even when ``Path.resolve()`` strings differ.
+    """
+    if a.resolve() == b.resolve():
+        return True
+    try:
+        if a.exists() and b.exists() and os.path.samefile(a, b):
+            return True
+    except OSError:
+        pass
+    if os.name == "nt":
+        return os.path.normcase(str(a.resolve())) == os.path.normcase(str(b.resolve()))
+    if sys.platform == "darwin":
+        return _canonical_lock_key(a) == _canonical_lock_key(b)
+    return False
+
+
 def _output_lock(output_path: Path):
-    """Serialize cache checks and artifact publication per resolved *output_path*."""
+    """Serialize cache checks and artifact publication per canonical *output_path*."""
     import contextlib
 
-    key = hashlib.sha256(os.fsencode(output_path.resolve())).hexdigest()[:16]
+    key = _canonical_lock_key(output_path)
     lock_file = _default_lock_dir() / f"quicksand-build-{key}.lock"
 
     @contextlib.contextmanager
@@ -1015,7 +1052,7 @@ def build_image(
         snapshot_dir.mkdir(parents=True, exist_ok=True)
         if disk_path.exists():
             dst = snapshot_dir / disk_path.name
-            if dst.resolve() == disk_path.resolve():
+            if _same_path_or_entry(dst, disk_path):
                 raise ValueError(
                     f"snapshot_dir ({snapshot_dir}) must not overlap output file ({disk_path})"
                 )
@@ -1027,7 +1064,7 @@ def build_image(
                 shutil.copy2(disk_path, dst)
         if manifest_path is not None and manifest_text is not None:
             dst_manifest = snapshot_dir / manifest_path.name
-            if dst_manifest.resolve() == manifest_path.resolve():
+            if _same_path_or_entry(dst_manifest, manifest_path):
                 raise ValueError(
                     f"snapshot_dir ({snapshot_dir}) must not overlap output file ({manifest_path})"
                 )
@@ -1071,22 +1108,21 @@ def build_image(
             target_output = output_path
 
         hash_sidecar = target_output.with_name(target_output.name + ".buildhash")
-        if manifest_path is not None:
-            resolved_manifest = manifest_path.resolve()
-            if resolved_manifest in (target_output.resolve(), hash_sidecar.resolve()):
-                raise ValueError(
-                    f"manifest_path ({manifest_path}) must not overlap output_path "
-                    f"({target_output}) or its .buildhash sidecar ({hash_sidecar})"
-                )
+        if manifest_path is not None and (
+            _same_path_or_entry(manifest_path, target_output)
+            or _same_path_or_entry(manifest_path, hash_sidecar)
+        ):
+            raise ValueError(
+                f"manifest_path ({manifest_path}) must not overlap output_path "
+                f"({target_output}) or its .buildhash sidecar ({hash_sidecar})"
+            )
         if snapshot_dir is not None:
-            resolved_snap = snapshot_dir.resolve()
-            if (resolved_snap / target_output.name) == target_output.resolve():
+            if _same_path_or_entry(snapshot_dir / target_output.name, target_output):
                 raise ValueError(
                     f"snapshot_dir ({snapshot_dir}) must not overlap output_path ({target_output})"
                 )
-            if (
-                manifest_path is not None
-                and (resolved_snap / manifest_path.name) == manifest_path.resolve()
+            if manifest_path is not None and _same_path_or_entry(
+                snapshot_dir / manifest_path.name, manifest_path
             ):
                 raise ValueError(
                     f"snapshot_dir ({snapshot_dir}) must not overlap manifest_path "
