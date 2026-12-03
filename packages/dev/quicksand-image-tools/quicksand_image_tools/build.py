@@ -187,7 +187,10 @@ def _walk_context_entries(
             if not ignored:
                 entries.append(entry)
             if stat.S_ISDIR(st.st_mode) and (not ignored or has_negations):
-                entries.extend(_walk(entry))
+                sub = _walk(entry)
+                if ignored and sub:
+                    entries.append(entry)
+                entries.extend(sub)
         return entries
 
     return _walk(context_dir)
@@ -397,7 +400,7 @@ def _write_buildhash(path: Path, content_hash: str, oci_config: dict | None = No
     if oci_config is not None:
         payload["config"] = oci_config
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp = path.with_name(f".{path.stem}.{uuid.uuid4().hex[:8]}{path.suffix}")
     try:
         tmp.write_text(json.dumps(payload, indent=2) + "\n")
         os.replace(tmp, path)
@@ -565,6 +568,10 @@ def build_image(
             log.info("[3/5] Converting to VM image...")
             tar_path = tmpdir_path / "rootfs.tar"
             output_path.parent.mkdir(parents=True, exist_ok=True)
+            # Invalidate any prior sidecar before replacing output_path so a crash
+            # between publishing the new disk and writing the new sidecar cannot
+            # leave the new disk certified under the old hash/config.
+            hash_sidecar.unlink(missing_ok=True)
             rootfs_tar_to_qcow2(tar_path, output_path, log=log, min_fs_size_mb=min_fs_size_mb)
 
             if manifest_path is not None:
@@ -829,8 +836,11 @@ zerofree /tmp/rootfs.ext4
         if returncode != 0:
             raise RuntimeError(f"Failed to create ext4 image in Docker (exit code {returncode})")
 
-        # Copy image file out of container to a sibling temp file, then atomically replace
-        tmp_output = output_path.with_name(f".{output_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+        # Copy image file out of container to a sibling temp file, then atomically replace.
+        # Keep the same suffix so existing *.qcow2 ignore/exclude patterns catch orphaned temps.
+        tmp_output = output_path.with_name(
+            f".{output_path.stem}.{uuid.uuid4().hex[:8]}{output_path.suffix}"
+        )
         try:
             result = subprocess.run(
                 ["docker", "cp", f"{container_name}:{container_output}", str(tmp_output)],

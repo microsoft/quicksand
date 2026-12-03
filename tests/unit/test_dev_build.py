@@ -25,8 +25,15 @@ class TestBuildImage:
         content_hash = _context_hash(src_dir, dockerfile=dockerfile_path)
         cached_image = cache_dir / f"custom-{content_hash}.qcow2"
         cached_image.touch()
+        cached_image.with_name(cached_image.name + ".buildhash").write_text(content_hash)
 
-        with patch("shutil.which", return_value="/usr/bin/docker"):
+        with (
+            patch("shutil.which", return_value="/usr/bin/docker"),
+            patch(
+                "quicksand_image_tools.build._run_docker_build",
+                side_effect=AssertionError("cache hit should not invoke docker build"),
+            ),
+        ):
             result = build_image(dockerfile_path, cache_dir=cache_dir)
             assert result == cached_image
 
@@ -690,7 +697,7 @@ def test_dockerignore_dot_slash_negation_and_dir_modes_in_staging(tmp_path):
     ctx.mkdir()
     df = ctx / "Dockerfile"
     df.write_text("FROM scratch\nCOPY . /app\n")
-    (ctx / ".dockerignore").write_text("*\n!./app.py\n!./secret\n!./secret/key\n")
+    (ctx / ".dockerignore").write_text("*\n!./app.py\n!./secret/key\n")
     app = ctx / "app.py"
     app.write_text("v1\n")
     secret = ctx / "secret"
