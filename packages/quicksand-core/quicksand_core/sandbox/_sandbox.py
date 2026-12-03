@@ -193,6 +193,7 @@ class Sandbox(
                 self.config.enable_display
                 and self._image is not None
                 and self._image.source == "package"
+                and self._image.pristine
                 and self._image.name in {"ubuntu-desktop", "alpine-desktop"}
             ):
                 await self._wait_for_shipped_desktop()
@@ -278,12 +279,19 @@ class Sandbox(
 
         # Detect key console markers
         lines = console.splitlines()
-        has_init = any(
+        init_markers = (
+            "is starting up",
+            "Welcome to",
+            "systemd",
+            "OpenRC",
+            "quicksand-init starting",
+        )
+        has_init = any(marker in line for line in lines for marker in init_markers)
+        has_agent_start = any(
             marker in line
             for line in lines
-            for marker in ("is starting up", "Welcome to", "systemd", "OpenRC")
+            for marker in ("quicksand-guest-agent", "starting guest agent")
         )
-        has_agent_start = any("quicksand-guest-agent" in line for line in lines)
 
         if kernel_ts and has_init:
             # Kernel timestamps give us wall-clock relative to kernel start.
@@ -310,11 +318,13 @@ class Sandbox(
             init_line = 0
             agent_line = len(lines)
             for i, line in enumerate(lines):
-                if any(m in line for m in ("is starting up", "Welcome to", "systemd", "OpenRC")):
+                if any(m in line for m in init_markers):
                     init_line = i
                     break
             for i, line in enumerate(lines):
-                if "quicksand-guest-agent" in line and "starting" in line.lower():
+                if "starting guest agent" in line or (
+                    "quicksand-guest-agent" in line and "starting" in line.lower()
+                ):
                     agent_line = i
                     break
 

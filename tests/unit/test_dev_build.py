@@ -1987,12 +1987,12 @@ async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(mon
     from quicksand_core import Sandbox
     from quicksand_ubuntu_desktop import UbuntuDesktopSandbox
 
-    def _wire_fake_boot(sb, resolved_name: str, source: str):
+    def _wire_fake_boot(sb, resolved_name: str, source: str, *, pristine: bool = True):
         async def _noop(*a, **kw):
             pass
 
         def _fake_resolve():
-            sb._image = SimpleNamespace(name=resolved_name, source=source)
+            sb._image = SimpleNamespace(name=resolved_name, source=source, pristine=pristine)
 
         monkeypatch.setattr(sb, "_resolve_image", _fake_resolve)
         monkeypatch.setattr(sb, "_detect_accelerator", lambda: None)
@@ -2051,19 +2051,20 @@ async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(mon
         assert cleaned_up
         assert not saved
 
-    # Local image shadowing the desktop name must not require the shipped sentinel.
-    shadow = UbuntuDesktopSandbox()
-    _wire_fake_boot(shadow, "ubuntu-desktop", "local")
-    exec_called = False
+    # Local shadows and pre-pristine legacy desktop wheels must not require the shipped sentinel.
+    for source, pristine in (("local", True), ("package", False)):
+        skip_sb = UbuntuDesktopSandbox()
+        _wire_fake_boot(skip_sb, "ubuntu-desktop", source, pristine=pristine)
+        exec_called = False
 
-    async def _unexpected_exec(*a, **kw):
-        nonlocal exec_called
-        exec_called = True
-        return SimpleNamespace(exit_code=0, stdout="", stderr="")
+        async def _unexpected_exec(*a, **kw):
+            nonlocal exec_called
+            exec_called = True
+            return SimpleNamespace(exit_code=0, stdout="", stderr="")
 
-    monkeypatch.setattr(shadow, "execute", _unexpected_exec)
-    await shadow.start()
-    assert not exec_called
+        monkeypatch.setattr(skip_sb, "execute", _unexpected_exec)
+        await skip_sb.start()
+        assert not exec_called
 
 
 def test_find_packaged_qcow2_rejects_ambiguous_arch_matches(tmp_path, monkeypatch):
@@ -2462,3 +2463,44 @@ def test_stage_build_context_copies_directory_xattrs_before_chmod(tmp_path, monk
     dest = tmp_path / "staged"
     build_mod._stage_build_context(ctx, dest, dockerfile=df, extra_context_files={})
     assert recorded == [(dest / "dir", "user.tag", b"val")]
+
+
+def test_build_image_rejects_overlapping_manifest_path(tmp_path):
+    """manifest_path overlapping output_path or its .buildhash raises without modifying files."""
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    (ctx / "Dockerfile").write_text("FROM scratch\n")
+    out = tmp_path / "out" / "image.qcow2"
+    sidecar = out.with_name(out.name + ".buildhash")
+    out.parent.mkdir()
+    out.write_bytes(b"real-qcow2")
+    sidecar.write_text("cached-hash\n")
+
+    for bad_manifest in (out, sidecar):
+        with pytest.raises(ValueError, match="must not overlap"):
+            build_mod.build_image(
+                ctx, output_path=out, manifest_path=bad_manifest, platform="linux/amd64"
+            )
+
+    assert out.read_bytes() == b"real-qcow2"
+    assert sidecar.read_text() == "cached-hash\n"
+
+
+def test_parse_boot_sub_phases_recognizes_quicksand_init():
+    """Sandbox._parse_boot_sub_phases populates kernel/init breakdown for quicksand-init logs."""
+    from quicksand_core import Sandbox
+    from quicksand_core.sandbox._sandbox import BootTiming
+
+    timing = BootTiming(
+        connect_agent_s=1.5,
+        console_log=(
+            "[    0.400000] Run /init as init process\n"
+            "quicksand-init starting\n"
+            "starting guest agent\n"
+        ),
+    )
+    Sandbox._parse_boot_sub_phases(timing)
+    assert timing.kernel_boot_s == 0.4
+    assert timing.agent_startup_s is not None

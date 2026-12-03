@@ -957,6 +957,13 @@ def build_image(
             target_output = output_path
 
         hash_sidecar = target_output.with_name(target_output.name + ".buildhash")
+        if manifest_path is not None:
+            resolved_manifest = manifest_path.resolve()
+            if resolved_manifest in (target_output.resolve(), hash_sidecar.resolve()):
+                raise ValueError(
+                    f"manifest_path ({manifest_path}) must not overlap output_path "
+                    f"({target_output}) or its .buildhash sidecar ({hash_sidecar})"
+                )
 
         with _output_lock(target_output):
             # Compute hash under the lock so concurrent context edits while waiting
@@ -1078,6 +1085,7 @@ def build_image(
                     staged_output = target_output.with_name(f".{target_output.name}.{nonce}.tmp")
                     staged_manifest: Path | None = None
                     backup_output: Path | None = None
+                    keep_backup = False
                     try:
                         rootfs_tar_to_qcow2(
                             tar_path, staged_output, log=log, min_fs_size_mb=min_fs_size_mb
@@ -1098,23 +1106,32 @@ def build_image(
                             backup_output = target_output.with_name(
                                 f".{target_output.name}.{nonce}.bak"
                             )
-                            os.replace(target_output, backup_output)
+                            try:
+                                os.link(target_output, backup_output)
+                            except OSError:
+                                shutil.copy2(target_output, backup_output)
 
+                        published_output = False
                         try:
                             os.replace(staged_output, target_output)
+                            published_output = True
                             if staged_manifest is not None and manifest_path is not None:
                                 os.replace(staged_manifest, manifest_path)
                         except BaseException:
-                            if backup_output is not None and backup_output.exists():
-                                os.replace(backup_output, target_output)
-                            elif staged_manifest is not None:
-                                target_output.unlink(missing_ok=True)
+                            if published_output and staged_manifest is not None:
+                                try:
+                                    if backup_output is not None and backup_output.exists():
+                                        os.replace(backup_output, target_output)
+                                    else:
+                                        target_output.unlink(missing_ok=True)
+                                except BaseException:
+                                    keep_backup = True
                             raise
                     finally:
                         staged_output.unlink(missing_ok=True)
                         if staged_manifest is not None:
                             staged_manifest.unlink(missing_ok=True)
-                        if backup_output is not None:
+                        if backup_output is not None and not keep_backup:
                             backup_output.unlink(missing_ok=True)
 
                 finally:
