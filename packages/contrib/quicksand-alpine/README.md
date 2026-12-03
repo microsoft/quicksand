@@ -17,7 +17,7 @@ Use Alpine when you need fast, lightweight sandboxes. Use Ubuntu when you need b
 ## Installation
 
 ```bash
-pip install 'quick-sandbox[qemu,alpine]'
+pip install 'quick-sandbox[alpine]'
 ```
 
 Or install separately:

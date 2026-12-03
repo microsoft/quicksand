@@ -67,3 +67,48 @@ class TestQuicksandExports:
         assert hasattr(quicksand, "__version__")
         assert isinstance(quicksand.__version__, str)
         assert len(quicksand.__version__) > 0
+
+
+class TestQuickSandboxPackaging:
+    """Tests for quick-sandbox default dependencies and platform markers."""
+
+    def test_kernel_and_qemu_are_required_defaults(self):
+        """Require quicksand-kernel everywhere and quicksand-qemu on supported platforms."""
+        import tomllib
+        from pathlib import Path
+
+        from packaging.requirements import Requirement
+
+        pyproject = Path(__file__).parents[2] / "packages" / "quicksand" / "pyproject.toml"
+        data = tomllib.loads(pyproject.read_text())
+        deps = [Requirement(r) for r in data["project"]["dependencies"]]
+        by_name = {r.name: r for r in deps}
+
+        assert "quicksand-core" in by_name
+        assert "quicksand-kernel" in by_name
+        assert by_name["quicksand-kernel"].marker is None
+
+        assert "quicksand-qemu" in by_name
+        qemu_marker = by_name["quicksand-qemu"].marker
+        assert qemu_marker is not None
+
+        supported = [
+            ("darwin", "arm64"),
+            ("linux", "x86_64"),
+            ("linux", "aarch64"),
+            ("win32", "AMD64"),
+            ("win32", "ARM64"),
+        ]
+        unsupported = [
+            ("darwin", "x86_64"),
+            ("linux", "riscv64"),
+            ("win32", "x86"),
+        ]
+        for plat, mach in supported:
+            assert qemu_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
+        for plat, mach in unsupported:
+            assert not qemu_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
+
+        extras = data["project"]["optional-dependencies"]
+        assert "qemu" in extras
+        assert "kernel" in extras

@@ -7,7 +7,7 @@ Ubuntu is ideal for AI agents that need a full Linux environment with the apt pa
 ## Installation
 
 ```bash
-pip install 'quick-sandbox[qemu,ubuntu]'
+pip install 'quick-sandbox[ubuntu]'
 ```
 
 Or install separately:

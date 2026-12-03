@@ -39,10 +39,10 @@ features:
 
 ## Example: Boot Any Container Image in a Real VM
 
-Install directly from PyPI with bundled QEMU and the shared Linux kernel (`quicksand-kernel`). No Docker daemon and no root privileges required:
+Install directly from PyPI. Bundled QEMU and the shared Linux kernel (`quicksand-kernel`) are included by default. No Docker daemon and no root privileges required:
 
 ```bash
-pip install 'quick-sandbox[qemu,kernel]'
+pip install quick-sandbox
 ```
 
 Boot any container image from Docker Hub, GHCR, MCR, or ECR in a real hardware-isolated Linux VM (~1.8s cold, ~0.6s warm):
@@ -59,11 +59,11 @@ async def main():
     ) as sb:
         result = await sb.execute("python3 --version && ls /mnt/workspace")
         print(result.stdout)
-    # VM is gone — nothing left on the host
+    # VM is gone. Nothing left on the host.
 
 asyncio.run(main())
 ```
 
-Prefer an offline pre-built base image instead? Install `quick-sandbox[qemu,alpine]` (~8 MB) or `quick-sandbox[qemu,ubuntu]` (~48 MB) and pass `image="alpine"` or `image="ubuntu"`.
+Prefer an offline pre-built base image instead? Install `quick-sandbox[alpine]` (~8 MB) or `quick-sandbox[ubuntu]` (~48 MB) and pass `image="alpine"` or `image="ubuntu"`.
 
 That's it. No Docker daemon, no root, no cloud account. Just a normal user process with hypervisor-level isolation.

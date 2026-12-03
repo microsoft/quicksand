@@ -4,20 +4,19 @@
 
 ## Install quicksand
 
-Install directly from PyPI to boot any OCI or Docker container image in a real hardware-isolated Linux VM. No Docker daemon and no root required:
+Install directly from PyPI to boot any OCI or Docker container image in a real hardware-isolated Linux VM. Bundled QEMU and `quicksand-kernel` are included by default. No Docker daemon and no root required:
 
 ```bash
-pip install 'quick-sandbox[qemu,kernel]'
+pip install quick-sandbox
 ```
 
-Or include pre-built offline base images (`alpine` ~8 MB, `ubuntu` ~48 MB. Both pull `quicksand-kernel` automatically):
+Or include pre-built offline base images (`alpine` ~8 MB, `ubuntu` ~48 MB):
 
 ```bash
-pip install 'quick-sandbox[qemu,alpine,ubuntu]'
+pip install 'quick-sandbox[alpine,ubuntu]'
 ```
 
-This installs the core Python library, CLI, QEMU, and image packages. On platforms
-with a compatible bundled QEMU wheel, no system QEMU installation is needed.
+This installs the core Python library, CLI, `quicksand-kernel`, and bundled `quicksand-qemu` on supported platforms (macOS ARM64, Linux x86_64/ARM64, Windows x86_64/ARM64). On those platforms, no system QEMU installation is needed.
 
 Packages whose platform wheels fit under PyPI's 100 MB limit (`quicksand-qemu`,
 `quicksand-kernel`, `quicksand-alpine`, and `quicksand-ubuntu`) publish full
@@ -35,20 +34,18 @@ To declare it as a dependency in your `pyproject.toml`:
 ```toml
 [project]
 dependencies = [
-    "quick-sandbox[qemu,kernel]",  # or include alpine, ubuntu, etc.
+    "quick-sandbox",  # or "quick-sandbox[alpine,ubuntu]" for offline images
 ]
 ```
 
-## Install QEMU, kernel, and images
+## Install optional images
 
-Use the `quicksand install` CLI to download bundled QEMU binaries, the shared kernel, and images.
+Bundled QEMU and `quicksand-kernel` are installed automatically with `quick-sandbox`. Use the `quicksand install` CLI to add optional pre-built images (or reinstall/upgrade `qemu` or `kernel`).
 See [Requirements](#requirements) for platform compatibility.
 
 ```bash
-quicksand install qemu       # Bundled QEMU (~15-44 MB depending on platform)
-quicksand install kernel     # Shared Linux kernel + initramfs (~15 MB). Unlocks OCI container images.
-quicksand install alpine     # Alpine 3.23 headless (~8 MB, pulls kernel)
-quicksand install ubuntu     # Ubuntu 24.04 headless (~48 MB, pulls kernel)
+quicksand install alpine     # Alpine 3.23 headless (~8 MB)
+quicksand install ubuntu     # Ubuntu 24.04 headless (~48 MB)
 ```
 
 That's enough to start using Quicksand:
@@ -125,18 +122,24 @@ glibc 2.38 or newer; use a compatible system QEMU on older Linux distributions.
 
 ## Building from a local Dockerfile
 
-To run existing registry images, you only need `quick-sandbox[qemu,kernel]`. No Docker daemon and no root required.
+To run existing registry images, you only need `quick-sandbox`. No Docker daemon and no root required.
 
 To build from a local `Dockerfile` (or export an image to a single-file `.qsi` archive), install the `dev` extra (which requires Docker on the host):
 
 ```bash
-pip install 'quick-sandbox[qemu,dev]'
+pip install 'quick-sandbox[dev]'
 quicksand dev build-image ./Dockerfile --name my-tool
 quicksand dev build-image ./Dockerfile -o app.qsi
 ```
 
 See [Docker & OCI Images](docker-images.md) for the full guide covering registry images, custom Dockerfiles, `.qsi` export, and registry authentication.
 
-## Using system QEMU
+## Using system QEMU (opt out of bundled QEMU)
 
-If you already have QEMU installed, Quicksand will find it on `PATH` as a fallback. But the bundled QEMU (`quicksand install qemu`) is recommended. It's tested and includes the right firmware files.
+If you prefer your system's QEMU (`brew install qemu`, `apt install qemu-system`) or run on a host without a bundled QEMU wheel (such as Intel macOS or Alpine/musl Linux), install `quicksand-core` and `quicksand-kernel` instead of `quick-sandbox`:
+
+```bash
+pip install quicksand-core quicksand-kernel
+```
+
+Quicksand automatically detects `qemu-system-x86_64` / `qemu-system-aarch64` on `PATH` when `quicksand-qemu` is not installed. On Intel macOS, `pip install quick-sandbox` automatically skips `quicksand-qemu` via an environment marker and falls back to system QEMU.

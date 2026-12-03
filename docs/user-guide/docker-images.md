@@ -6,10 +6,10 @@ Quicksand runs unmodified container filesystems from Docker Hub, GHCR, MCR, ECR,
 
 ## Boot Any Registry Image Without Docker or Root
 
-Install Quicksand directly from PyPI with bundled QEMU and the shared kernel:
+Install Quicksand directly from PyPI (bundled QEMU and `quicksand-kernel` are included by default):
 
 ```bash
-pip install 'quick-sandbox[qemu,kernel]'
+pip install quick-sandbox
 ```
 
 Prefix an OCI image reference with `docker://` when passing it to `Sandbox` or `quicksand run`:

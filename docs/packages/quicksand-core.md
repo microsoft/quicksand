@@ -6,13 +6,19 @@ It includes the abstractions for running VMs that AI agents can interact with, i
 
 ## Installation
 
-For most users, install the main package:
+For most users, install the main package (includes `quicksand-kernel` and bundled QEMU):
 
 ```bash
-pip install 'quick-sandbox[qemu,ubuntu]'
+pip install quick-sandbox
 ```
 
-For core-only (no bundled images):
+To opt out of bundled QEMU and use your system's QEMU instead:
+
+```bash
+pip install quicksand-core quicksand-kernel
+```
+
+For pure-Python core only (no bundled QEMU or kernel):
 
 ```bash
 pip install quicksand-core
@@ -106,7 +112,7 @@ guest-user APIs, argv execution, and native mount/resize syscalls.
 Install `quick-sandbox` with a bundled image for zero-configuration usage:
 
 ```bash
-pip install 'quick-sandbox[qemu,ubuntu]'
+pip install 'quick-sandbox[ubuntu]'
 ```
 
 ```python

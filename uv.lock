@@ -952,6 +952,8 @@ source = { editable = "packages/quicksand" }
 dependencies = [
     { name = "packaging" },
     { name = "quicksand-core" },
+    { name = "quicksand-kernel" },
+    { name = "quicksand-qemu", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32'" },
 ]
 
 [package.optional-dependencies]
@@ -980,7 +982,6 @@ cua = [
 ]
 dev = [
     { name = "quicksand-image-tools" },
-    { name = "quicksand-kernel" },
 ]
 kernel = [
     { name = "quicksand-kernel" },
@@ -1009,9 +1010,10 @@ requires-dist = [
     { name = "quicksand-cua", marker = "extra == 'cua'", editable = "packages/contrib/quicksand-cua" },
     { name = "quicksand-image-tools", marker = "extra == 'all'", editable = "packages/dev/quicksand-image-tools" },
     { name = "quicksand-image-tools", marker = "extra == 'dev'", editable = "packages/dev/quicksand-image-tools" },
+    { name = "quicksand-kernel", editable = "packages/quicksand-kernel" },
     { name = "quicksand-kernel", marker = "extra == 'all'", editable = "packages/quicksand-kernel" },
-    { name = "quicksand-kernel", marker = "extra == 'dev'", editable = "packages/quicksand-kernel" },
     { name = "quicksand-kernel", marker = "extra == 'kernel'", editable = "packages/quicksand-kernel" },
+    { name = "quicksand-qemu", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32'", editable = "packages/quicksand-qemu" },
     { name = "quicksand-qemu", marker = "extra == 'all'", editable = "packages/quicksand-qemu" },
     { name = "quicksand-qemu", marker = "extra == 'qemu'", editable = "packages/quicksand-qemu" },
     { name = "quicksand-ubuntu", marker = "extra == 'all'", editable = "packages/contrib/quicksand-ubuntu" },
@@ -1019,7 +1021,7 @@ requires-dist = [
     { name = "quicksand-ubuntu-desktop", marker = "extra == 'all'", editable = "packages/contrib/quicksand-ubuntu-desktop" },
     { name = "quicksand-ubuntu-desktop", marker = "extra == 'ubuntu-desktop'", editable = "packages/contrib/quicksand-ubuntu-desktop" },
 ]
-provides-extras = ["qemu", "ubuntu", "alpine", "alpine-desktop", "ubuntu-desktop", "agent", "cua", "kernel", "dev", "all"]
+provides-extras = ["qemu", "kernel", "ubuntu", "alpine", "alpine-desktop", "ubuntu-desktop", "agent", "cua", "dev", "all"]
 
 [[package]]
 name = "quicksand-agent"

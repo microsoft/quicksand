@@ -29,30 +29,35 @@ See the [changelog](CHANGELOG.md) for details.
 
 ## Installation
 
-Install directly from PyPI to boot any OCI or Docker container image in a real VM. No Docker daemon and no root required:
-
-```bash
-pip install 'quick-sandbox[qemu,kernel]'
-```
-
-Or include a pre-built offline base image (`alpine` ~8 MB or `ubuntu` ~48 MB. Both pull `quicksand-kernel` automatically):
-
-```bash
-pip install 'quick-sandbox[qemu,alpine]'
-```
-
-You can also install the core package and add components with the CLI:
+Install directly from PyPI to boot any OCI or Docker container image in a real VM. Bundled QEMU and `quicksand-kernel` are included by default (no Docker daemon and no root required):
 
 ```bash
 pip install quick-sandbox
-quicksand install qemu kernel    # or: quicksand install qemu alpine
+```
+
+Or include a pre-built offline base image (`alpine` ~8 MB or `ubuntu` ~48 MB):
+
+```bash
+pip install 'quick-sandbox[alpine]'
+```
+
+You can also add extra images with the CLI:
+
+```bash
+quicksand install alpine    # or: quicksand install ubuntu
+```
+
+Prefer your own system QEMU instead of the bundled binary? Install `quicksand-core` and `quicksand-kernel` directly:
+
+```bash
+pip install quicksand-core quicksand-kernel
 ```
 
 ## Usage
 
 ### Boot any container image without Docker or root
 
-Pull any container image directly over HTTPS from Docker Hub, GHCR, MCR, ECR, or any OCI registry and boot it in a hardware-isolated Linux VM (~0.6s warm, ~1.8s cold for `python:3.12-slim`):
+Boot any container image from Docker Hub, GHCR, or any OCI registry:
 
 ```python
 import asyncio
@@ -72,7 +77,7 @@ Or open an interactive shell from the terminal:
 quicksand run docker://alpine:3.23
 ```
 
-Because `quicksand-kernel` provides the kernel, `quicksand-init`, and static guest agent outside the root disk, unmodified container filesystems boot as-is. This includes minimal, distroless, and `scratch` images with no `/bin/sh`. Pass a list of arguments to `execute()` to run binaries directly, and read container metadata (`ENV`, `WORKDIR`) from `sb.image_config`:
+Distroless and `scratch` images without `/bin/sh` work too by passing an argument list to `execute()`:
 
 ```python
 async with Sandbox(image="docker://gcr.io/distroless/python3-debian12") as sb:
@@ -80,36 +85,11 @@ async with Sandbox(image="docker://gcr.io/distroless/python3-debian12") as sb:
     print(result.stdout)
 ```
 
-Mounts, disk resizing, snapshots, saves, and networking all work natively through the guest agent.
-
-### Custom Dockerfiles and image export
-
-To build a custom `Dockerfile` (or export a local image), install the `dev` extra (`pip install 'quick-sandbox[dev]'`):
-
-```bash
-# Build into a local named image (~/.quicksand/images/<name>/)
-quicksand dev build-image ./Dockerfile --name my-tool
-
-# Or export as a single-file .qsi archive to share across machines
-quicksand dev build-image ./Dockerfile -o app.qsi
-quicksand dev export-image my-tool -o app.qsi
-```
-
-Boot local images by name or exported `.qsi` files by path:
-
-```python
-async with Sandbox(image="my-tool", memory="2G") as sb:
-    result = await sb.execute("python3 --version")
-
-async with Sandbox(image="./app.qsi") as sb:
-    result = await sb.execute("uname -a")
-```
-
-See the [Docker & OCI Images guide](docs/user-guide/docker-images.md) for registry auth, digest pinning, caching, and `quicksand dev scaffold`.
+See the [Docker & OCI Images guide](docs/user-guide/docker-images.md) for custom Dockerfiles, `.qsi` image export, and registry auth.
 
 ### Pre-built images & running commands
 
-Pre-built images (`alpine`, `ubuntu`, desktops, `agent`, `cua`) work completely offline once installed:
+Pre-built images (`alpine`, `ubuntu`, [and more](docs/user-guide/01-installation.md#pre-built-images)) work completely offline once installed:
 
 ```python
 async with Sandbox(image="ubuntu", network_mode=NetworkMode.FULL) as sb:

@@ -4,7 +4,7 @@ hardware-isolated Linux VM on macOS, Windows, or Linux. Install directly from
 PyPI. No Docker daemon and no root required. Pre-built Alpine and Ubuntu
 images are also available.
 
-Quick start with any container image (pip install 'quick-sandbox[qemu,kernel]'):
+Quick start with any container image (pip install quick-sandbox):
     import asyncio
     from quicksand import Sandbox
 
@@ -15,17 +15,17 @@ Quick start with any container image (pip install 'quick-sandbox[qemu,kernel]'):
 
     asyncio.run(main())
 
-Or with pre-built Alpine (pip install 'quick-sandbox[qemu,alpine]'):
+Or with pre-built Alpine (pip install 'quick-sandbox[alpine]'):
     from quicksand import Sandbox
 
     async with Sandbox(image="alpine") as sb:
         result = await sb.execute("cat /etc/os-release")
 
 Install extras:
-    pip install 'quick-sandbox[qemu,kernel]'  # Bundled QEMU + shared kernel (~15 MB, OCI images)
-    pip install 'quick-sandbox[qemu,alpine]'  # Bundled Alpine image (~8 MB wheel, fastest boot)
-    pip install 'quick-sandbox[qemu,ubuntu]'  # Bundled Ubuntu image (~48 MB wheel)
-    pip install 'quick-sandbox[qemu,dev]'     # Build custom Dockerfiles and export images
+    pip install quick-sandbox            # Bundled QEMU + shared kernel (boots any OCI image)
+    pip install 'quick-sandbox[alpine]'  # Add bundled Alpine image (~8 MB wheel, fastest boot)
+    pip install 'quick-sandbox[ubuntu]'  # Add bundled Ubuntu image (~48 MB wheel)
+    pip install 'quick-sandbox[dev]'     # Build custom Dockerfiles and export images
 """
 
 # Re-export everything from quicksand-core
@@ -84,7 +84,7 @@ class _MissingOptionalSandbox:
     def __call__(self, *args, **kwargs):
         raise ImportError(
             f"{self._sandbox_type} requires the '{self._install_extra}' extra.\n"
-            f"Install with: pip install 'quicksand[{self._install_extra}]'"
+            f"Install with: pip install 'quick-sandbox[{self._install_extra}]'"
         )
 
     def __repr__(self):

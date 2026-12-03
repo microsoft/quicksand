@@ -5,7 +5,7 @@ Example for Persona 2: "I Want My Own Image"
 Build a sandbox image from any Docker image or Dockerfile, then launch it by
 name. Requires Docker and the dev extra:
 
-    pip install 'quick-sandbox[qemu,dev]'
+    pip install 'quick-sandbox[dev]'
 
 Build once (exports the container filesystem into a pristine ext4 qcow2 booted
 with quicksand-kernel, stored under ~/.quicksand/images/py312/):
@@ -14,7 +14,7 @@ with quicksand-kernel, stored under ~/.quicksand/images/py312/):
 
 Note: if you don't need a custom Dockerfile, you can also pass
 ``image="docker://python:3.12"`` directly to ``Sandbox()`` with zero Docker
-required (only ``quick-sandbox[qemu,kernel]``).
+required (only ``quick-sandbox``).
 
 Or from a Dockerfile whose FROM can be anything:
 

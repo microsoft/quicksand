@@ -4,10 +4,10 @@ Quicksand lets you boot any OCI or Docker container image in a real hardware-iso
 
 ## Quick Start
 
-**1. Install quicksand from PyPI with bundled QEMU and the shared kernel**
+**1. Install quicksand from PyPI (bundled QEMU and `quicksand-kernel` are included by default)**
 
 ```bash
-pip install 'quick-sandbox[qemu,kernel]'
+pip install quick-sandbox
 ```
 
 **2. Boot any container image in Python (no Docker daemon or root needed)**
@@ -26,7 +26,7 @@ asyncio.run(main())
 
 That's it. Docker? Don't need it. WSL2? Nope. Batteries? Included.
 
-Or install an offline pre-built base image (`quick-sandbox[qemu,alpine]` ~8 MB, or `quick-sandbox[qemu,ubuntu]` ~48 MB):
+Or install an offline pre-built base image (`quick-sandbox[alpine]` ~8 MB, or `quick-sandbox[ubuntu]` ~48 MB):
 
 ```python
 import asyncio

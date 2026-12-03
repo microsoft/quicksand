@@ -4,13 +4,13 @@ Each example is a standalone script that can be run directly.
 
 ## Installation
 
-First install quicksand and QEMU:
+First install quicksand (includes bundled QEMU and `quicksand-kernel` by default):
 
 ```bash
-pip install 'quick-sandbox[qemu,kernel]'
+pip install quick-sandbox
 ```
 
-With `qemu` and `kernel` installed, you can boot any `docker://` OCI registry image directly with zero Docker required (e.g. `Sandbox(image="docker://python:3.12-slim")`).
+With `quick-sandbox` installed, you can boot any `docker://` OCI registry image directly with zero Docker required (e.g. `Sandbox(image="docker://python:3.12-slim")`).
 
 **For most examples (Ubuntu):**
 ```bash
