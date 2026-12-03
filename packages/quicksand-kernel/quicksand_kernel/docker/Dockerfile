@@ -22,7 +22,7 @@ RUN cargo build --release --bins \
 # ---- Stage 2: kernel + modules + assembly -----------------------------------
 FROM alpine:${ALPINE_VERSION} AS kernel
 ARG ALPINE_VERSION=3.23
-RUN apk add --no-cache linux-virt python3 cpio spdx-licenses-text
+RUN apk add --no-cache linux-virt e2fsprogs python3 cpio spdx-licenses-text
 WORKDIR /work
 COPY --from=builder /build/target/release/quicksand-init ./init
 COPY --from=builder /build/target/release/quicksand-guest-agent ./quicksand-guest-agent

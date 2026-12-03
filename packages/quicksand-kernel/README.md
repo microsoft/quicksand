@@ -24,9 +24,9 @@ print(k.version)          # 6.18.55-0-virt
 | File | Contents |
 |------|----------|
 | `quicksand-<arch>.kernel` | Alpine's `linux-virt` kernel (`vmlinuz`). About 10 MB. |
-| `quicksand-<arch>.initrd` | gzip newc cpio with `/init`, the guest agent, and modules. About 3 MB. |
+| `quicksand-<arch>.initrd` | gzip newc cpio with `/init`, the guest agent, `/sbin/mke2fs`, and modules. About 4 MB. |
 | `quicksand-<arch>.version` | The Linux release string. |
-| `licenses/COPYING`, `licenses/SOURCES.md` | GPL-2.0 license text and upstream kernel / Alpine aports source URLs. |
+| `licenses/COPYING`, `licenses/COPYING.LGPL`, `licenses/SOURCES.md` | GPL-2.0/LGPL-2.1 license texts and upstream kernel / Alpine aports source URLs. |
 
 Boot-critical modules (`virtio_mmio`, `virtio_pci`, `virtio_console`, `virtio_blk`, `virtio_net`, `ext4`) are listed in `/modules/boot.load` and loaded eagerly by `/init`. Share, crypto, and NLS modules (`9pnet_virtio`, `9p`, `cifs`, `crypto/*`, `nls/*`) are shipped alongside filtered `modules.dep` and `modules.alias` tables and loaded on demand by `/run/quicksand/modprobe` (a multi-call entry point of `quicksand-init`). Modules are stored decompressed so `finit_module` loads them without in-kernel decompression.
 
@@ -58,7 +58,7 @@ The build is a three-stage Dockerfile under `quicksand_kernel/docker/`. Stage 1 
 
 ## Status
 
-This package is the shared boot path for all shipped and local pristine images: `quicksand dev build-image <source> --name <name>` stores a container filesystem unmodified with a manifest that names this package, and the resolver supplies the kernel and initramfs from here at launch. The guest agent in the initramfs mounts shares, grows the root filesystem, and syncs through syscalls, and runs argv commands without a shell, so a pristine image needs no tooling at all.
+This package is the shared boot path for all shipped and local pristine images (`quicksand dev build-image <source> --name <name>`) as well as Dockerless OCI images (`Sandbox(image="docker://alpine:3.23")`). For `docker://` references, `quicksand-core` pulls OCI layers directly over HTTPS, merges whiteouts in Python, and boots this initramfs once with `quicksand.mkfs=1` to format and populate an ext4 `image.qcow2` via the bundled `/sbin/mke2fs` without needing Docker on the host. The guest agent in the initramfs mounts shares, grows the root filesystem, and syncs through syscalls, and runs argv commands without a shell, so a pristine image needs no tooling at all.
 
 ## License
 

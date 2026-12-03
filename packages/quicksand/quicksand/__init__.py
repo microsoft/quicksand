@@ -50,6 +50,7 @@ from quicksand_core import (
     Mount,
     MountType,
     NetworkMode,
+    OciImageRef,
     PlatformConfig,
     PortForward,
     RuntimeInfo,
@@ -66,9 +67,12 @@ from quicksand_core import (
     get_runtime,
     inspect_qsi,
     install_qemu,
+    is_oci_ref,
     is_qsi_path,
     is_runtime_available,
     pack_qsi,
+    parse_oci_ref,
+    pull_oci_image,
     unpack_qsi,
 )
 
@@ -135,6 +139,11 @@ __all__ = [  # noqa: RUF022
     "unpack_qsi",
     "inspect_qsi",
     "is_qsi_path",
+    # Dockerless OCI images
+    "OciImageRef",
+    "is_oci_ref",
+    "parse_oci_ref",
+    "pull_oci_image",
     # Runtime management
     "get_runtime",
     "RuntimeInfo",

@@ -47,6 +47,7 @@ from .qemu.arch import (
 )
 from .qemu.image_resolver import resolve_packaged_image
 from .qemu.installer import ensure_runtime, install_qemu
+from .qemu.oci import OciImageRef, is_oci_ref, parse_oci_ref, pull_oci_image
 from .qemu.platform import (
     PlatformConfig,
     RuntimeInfo,
@@ -85,6 +86,11 @@ __all__ = [  # noqa: RUF022
     "unpack_qsi",
     "inspect_qsi",
     "is_qsi_path",
+    # Dockerless OCI images
+    "OciImageRef",
+    "is_oci_ref",
+    "parse_oci_ref",
+    "pull_oci_image",
     # Runtime management
     "get_runtime",
     "RuntimeInfo",

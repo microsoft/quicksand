@@ -1,7 +1,9 @@
-"""Image resolution — unified lookup for base images, local images, and saves.
+"""Image resolution — unified lookup for OCI refs, base images, local images, and saves.
 
 Resolution order for string image references:
 
+0. ``docker://...`` OCI registry reference — pulled without Docker via
+   :mod:`quicksand_core.qemu.oci` and cached under ``~/.quicksand/cache/oci/``
 1. Explicit path (file or directory on disk) — load as save or local image
 2. ``$CWD/.quicksand/sandboxes/{name}/`` — local save
 3. ``~/.quicksand/sandboxes/{name}/`` — global save
@@ -684,12 +686,21 @@ class ImageResolver:
         """Resolve an image reference to concrete paths.
 
         Args:
-            image: Image name (``"ubuntu"``), local image name, save name,
-                or filesystem path.
+            image: Image name (``"ubuntu"``), ``docker://...`` OCI reference,
+                local image name, save name, or filesystem path.
             arch: Force a specific image architecture (e.g. ``"amd64"``).
                   When set, the sandbox will use TCG emulation if the host
                   architecture differs.
         """
+        # 0. Direct OCI registry reference (docker://...) — pulled & converted
+        #    without Docker into ~/.quicksand/cache/oci/images/<digest>/.
+        if image.startswith("docker://"):
+            from .oci import pull_oci_image
+
+            logger.info("Resolving OCI image without Docker: %s", image)
+            cached_dir = pull_oci_image(image, arch=arch)
+            return self._resolve_local_image(cached_dir, arch=arch)
+
         # 1. Explicit filesystem path (save or local image) always takes
         #    priority over named stores, and path-like arguments never fall
         #    through to named save/image/package lookups.
