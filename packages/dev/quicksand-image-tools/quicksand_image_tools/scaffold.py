@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import keyword
 import re
+import sys
 from pathlib import Path
 
 _VALID_PACKAGE_NAME = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
@@ -52,9 +53,19 @@ def scaffold(
             f"Invalid package name {name!r}: must start with a letter and contain only "
             "lowercase letters, digits, and single hyphens"
         )
+    if name in {"base", "overlay"}:
+        raise ValueError(
+            f"Package name {name!r} is reserved (the old 'scaffold {name} <name>' syntax was "
+            "removed; run 'quicksand dev scaffold <name>' directly)."
+        )
     pkg_under = _to_under(name)
     if not pkg_under.isidentifier() or keyword.iskeyword(pkg_under):
         raise ValueError(f"Invalid Python package identifier derived from {name!r}: {pkg_under!r}")
+    if pkg_under in sys.stdlib_module_names:
+        raise ValueError(
+            f"Package name {name!r} collides with Python standard library module {pkg_under!r}; "
+            "choose a distinct name (e.g. quicksand-<name>)."
+        )
 
     dest = output_dir if output_dir is not None else Path(name)
     if dest.exists():
@@ -156,7 +167,8 @@ exclude = [
 
 [project.entry-points."quicksand.images"]
 {image_name} = "{pkg_under}:image"
-"""
+""",
+        encoding="utf-8",
     )
 
     (dest / "README.md").write_text(
@@ -175,7 +187,8 @@ async with {class_name}() as sb:
     result = await sb.execute("cat /etc/os-release")
     print(result.stdout)
 ```
-"""
+""",
+        encoding="utf-8",
     )
 
     (dest / "hatch_build.py").write_text(
@@ -221,7 +234,8 @@ class ImageBuildHook(BuildHookInterface):
         force_include[str(image_path)] = f"{pkg_under}/images/{{image_path.name}}"
         force_include[str(manifest_path)] = "{pkg_under}/images/manifest.json"
         self.app.display_info(f"Including image: {{image_path}}")
-'''
+''',
+        encoding="utf-8",
     )
 
     (pkg_dir / "__init__.py").write_text(
@@ -287,7 +301,8 @@ __all__ = [
     "__version__",
     "image",
 ]
-'''
+''',
+        encoding="utf-8",
     )
 
     (docker_dir / "Dockerfile").write_text(
@@ -295,10 +310,13 @@ __all__ = [
 
 # Customize your image with standard Dockerfile instructions.
 # No kernel, init system, or guest agent is needed — quicksand-kernel supplies them at boot.
-"""
+""",
+        encoding="utf-8",
     )
 
-    (images_dir / ".gitignore").write_text("*.qcow2\n*.buildhash\nmanifest*.json\n")
+    (images_dir / ".gitignore").write_text(
+        "*.qcow2\n*.buildhash\nmanifest*.json\n", encoding="utf-8"
+    )
 
     print(f"Scaffolded pristine image package: {dest}")
     print()

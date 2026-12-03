@@ -34,7 +34,7 @@ packages build on GitHub-hosted runners (`ubuntu-24.04`, `ubuntu-24.04-arm`,
 `macos-15`, `windows-2025`, and `windows-11-arm`) because all images build
 purely via Docker without requiring hardware virtualization.
 
-Build jobs use uv 0.12.13 and install `quick-sandbox`, its extras, and the explicit
+Build jobs use uv 0.13.4 and install `quick-sandbox`, its extras, and the explicit
 `dev` group containing the release CLI. Azure runner-management dependencies are
 not needed to build wheels and are intentionally excluded from this bootstrap
 environment.
@@ -42,8 +42,8 @@ environment.
 Each build job uses an isolated `UV_CACHE_DIR` for that run and attempt.
 uv treats filenames in `--find-links` directories as immutable, so a persistent
 cache can silently install an earlier wheel when an unreleased version is rebuilt.
-Disabling the setup action's cache does not disable a self-hosted runner's local
-uv cache. Docker's build cache remains available across attempts.
+GitHub-hosted runners start clean on each job attempt, so neither uv nor Docker
+caches carry over across release attempts.
 
 Agent and CUA Docker builds inherit the host's `PIP_INDEX_URL`,
 `PIP_EXTRA_INDEX_URL`, `UV_DEFAULT_INDEX`, `UV_INDEX_URL`, and

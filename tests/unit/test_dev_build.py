@@ -2633,3 +2633,57 @@ def test_build_image_rebuilds_when_cached_disk_bytes_are_replaced(tmp_path, monk
     assert build_calls == 2
     assert out.read_bytes() == b"good-qcow2"
     assert json.loads(manifest.read_text())["image_sha256"] == orig_sha
+
+
+def test_resolve_packaged_image_verifies_sha256_even_with_malformed_oci_config(
+    tmp_path, monkeypatch
+):
+    """A malformed OCI config in manifest.json cannot bypass image_sha256 verification."""
+    import json
+    import struct
+
+    from quicksand_core.qemu import image_resolver as ir
+
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    disk = images_dir / "demo-amd64.qcow2"
+    hdr = bytearray(104)
+    hdr[0:4] = b"QFI\xfb"
+    struct.pack_into(">I", hdr, 4, 3)
+    disk.write_bytes(bytes(hdr))
+    (images_dir / "manifest.json").write_text(
+        json.dumps({"arch": "amd64", "image_sha256": "0" * 64, "config": {"env": 12345}})
+    )
+
+    monkeypatch.setattr(
+        ir, "_get_quicksand_kernel", lambda name, arch: (tmp_path / "vmlinuz", tmp_path / "initrd")
+    )
+    with pytest.raises(RuntimeError, match="does not match manifest"):
+        ir.resolve_packaged_image("demo", "quicksand-demo", images_dir, arch="amd64")
+
+
+def test_scaffold_rejects_stdlib_and_legacy_subcommand_names(tmp_path):
+    """scaffold() rejects stdlib module names (e.g. email) and legacy base/overlay names."""
+    from quicksand_image_tools.scaffold import scaffold
+
+    with pytest.raises(ValueError, match="standard library"):
+        scaffold("email", output_dir=tmp_path / "email")
+    for legacy in ("base", "overlay"):
+        with pytest.raises(ValueError, match="removed"):
+            scaffold(legacy, output_dir=tmp_path / legacy)
+
+
+def test_reject_ignore_file_overrides_handles_symlinked_dockerfile(tmp_path):
+    """Symlinked Dockerfile -> recipes/base blocks both lexical and resolved ignore files."""
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    (ctx / "recipes").mkdir(parents=True)
+    target = ctx / "recipes" / "base"
+    target.write_text("FROM scratch\n")
+    link = ctx / "Dockerfile"
+    link.symlink_to(target)
+
+    for blocked in ("Dockerfile.dockerignore", "recipes/base.dockerignore"):
+        with pytest.raises(ValueError, match="cannot override the active ignore file"):
+            build_mod._reject_ignore_file_overrides(ctx, link, {blocked: b""})

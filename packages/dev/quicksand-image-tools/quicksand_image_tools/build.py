@@ -352,19 +352,29 @@ def _reject_ignore_file_overrides(
     if not extra_context_files:
         return
     import posixpath
+    import sys
 
-    blocked = {".dockerignore"}
-    try:
-        df_rel = dockerfile.resolve().relative_to(context_dir.resolve()).as_posix()
-        blocked.add(f"{df_rel}.dockerignore")
-    except ValueError:
-        # Dockerfile lives outside context_dir; only root .dockerignore applies.
-        pass
+    case_insensitive = os.name == "nt" or sys.platform == "darwin"
+
+    def _key(p: str) -> str:
+        norm = posixpath.normpath(p.replace("\\", "/")).lstrip("/")
+        return norm.lower() if case_insensitive else norm
+
+    blocked = {_key(".dockerignore")}
+    for df_cand, ctx_cand in (
+        (dockerfile, context_dir),
+        (dockerfile.resolve(), context_dir.resolve()),
+    ):
+        try:
+            df_rel = df_cand.relative_to(ctx_cand).as_posix()
+            blocked.add(_key(f"{df_rel}.dockerignore"))
+        except ValueError:
+            # Dockerfile lives outside context_dir; only root .dockerignore applies.
+            pass
     for rel_path in extra_context_files:
-        norm = posixpath.normpath(rel_path.replace("\\", "/")).lstrip("/")
-        if norm in blocked:
+        if _key(rel_path) in blocked:
             raise ValueError(
-                f"extra_context_files cannot override the active ignore file {norm!r}; "
+                f"extra_context_files cannot override the active ignore file {rel_path!r}; "
                 "edit the ignore file in the build context directly."
             )
 
@@ -1145,6 +1155,7 @@ def build_image(
                     backup_output: Path | None = None
                     keep_backup = False
                     built_sha256: str | None = None
+                    context_mutated_before_publish = False
                     try:
                         rootfs_tar_to_qcow2(
                             tar_path, staged_output, log=log, min_fs_size_mb=min_fs_size_mb
@@ -1159,36 +1170,45 @@ def build_image(
                                 _manifest_payload(oci_config or {}, image_sha256=built_sha256)
                             )
 
-                        # Invalidate any prior sidecar before publishing the new disk/manifest pair
-                        # so a crash before recertification cannot certify the new disk under the
-                        # old hash/config.
-                        hash_sidecar.unlink(missing_ok=True)
+                        # Check whether the context mutated mid-build BEFORE publishing in
+                        # default-cache mode so we never expose a stale disk or manifest.
+                        if (
+                            not sensitive_python_index
+                            and not explicit_output
+                            and _compute_hash() != content_hash
+                        ):
+                            context_mutated_before_publish = True
+                        else:
+                            # Invalidate any prior sidecar before publishing the new disk/manifest
+                            # pair so a crash before recertification cannot certify the new disk
+                            # under the old hash/config.
+                            hash_sidecar.unlink(missing_ok=True)
 
-                        if staged_manifest is not None and target_output.exists():
-                            backup_output = target_output.with_name(
-                                f".{target_output.name}.{nonce}.bak"
-                            )
-                            try:
-                                os.link(target_output, backup_output)
-                            except OSError:
-                                shutil.copy2(target_output, backup_output)
-
-                        published_output = False
-                        try:
-                            os.replace(staged_output, target_output)
-                            published_output = True
-                            if staged_manifest is not None and manifest_path is not None:
-                                os.replace(staged_manifest, manifest_path)
-                        except BaseException:
-                            if published_output and staged_manifest is not None:
+                            if staged_manifest is not None and target_output.exists():
+                                backup_output = target_output.with_name(
+                                    f".{target_output.name}.{nonce}.bak"
+                                )
                                 try:
-                                    if backup_output is not None and backup_output.exists():
-                                        os.replace(backup_output, target_output)
-                                    else:
-                                        target_output.unlink(missing_ok=True)
-                                except BaseException:
-                                    keep_backup = True
-                            raise
+                                    os.link(target_output, backup_output)
+                                except OSError:
+                                    shutil.copy2(target_output, backup_output)
+
+                            published_output = False
+                            try:
+                                os.replace(staged_output, target_output)
+                                published_output = True
+                                if staged_manifest is not None and manifest_path is not None:
+                                    os.replace(staged_manifest, manifest_path)
+                            except BaseException:
+                                if published_output and staged_manifest is not None:
+                                    try:
+                                        if backup_output is not None and backup_output.exists():
+                                            os.replace(backup_output, target_output)
+                                        else:
+                                            target_output.unlink(missing_ok=True)
+                                    except BaseException:
+                                        keep_backup = True
+                                raise
                     finally:
                         staged_output.unlink(missing_ok=True)
                         if staged_manifest is not None:
@@ -1199,6 +1219,16 @@ def build_image(
                 finally:
                     log.info("[4/5] Cleaning up...")
                     _remove_docker_image(tag)
+
+            if context_mutated_before_publish:
+                content_retries += 1
+                if content_retries >= max_content_retries:
+                    raise RuntimeError(
+                        "Build context kept changing during build after "
+                        f"{max_content_retries} attempts"
+                    )
+                log.warning("Build context changed during build; retrying under updated cache key")
+                continue
 
             log.info("[5/5] Done!")
             if sensitive_python_index:

@@ -216,7 +216,10 @@ class Sandbox(
             timeout=max(5.0, budget + 5.0),
         )
         if result.exit_code != 0:
-            raise TimeoutError(f"Guest X11 desktop (:0) did not become ready within {budget:.1f}s")
+            raise TimeoutError(
+                f"Guest X11 desktop (:0) did not become ready within {budget:.1f}s "
+                "(check /var/log/quicksand-boot.log and ensure enable_display=True)"
+            )
 
     async def stop(self) -> None:
         """Stop the sandbox VM.

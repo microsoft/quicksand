@@ -73,4 +73,3 @@ Reference: `packages/contrib/quicksand-ubuntu/` and `packages/contrib/quicksand-
 ## Release integration
 
 All image packages build via Docker on hosted Linux x64 (`ubuntu-24.04`) and arm64 (`ubuntu-24.04-arm`) runners — no self-hosted KVM runners required.
-
