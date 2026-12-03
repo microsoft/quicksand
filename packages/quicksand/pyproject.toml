@@ -1,12 +1,12 @@
 [project]
 name = "quick-sandbox"
-version = "0.13.4.dev0"
+version = "0.14.1.dev0"
 description = "A VM harness for AI agents that works on macOS, Linux, and Windows."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 dependencies = [
-    "quicksand-core>=0.14.4,<0.15.0",
+    "quicksand-core>=0.15.0,<0.16.0",
     "quicksand-kernel>=0.1.0,<0.2.0",
     "quicksand-qemu>=0.4.3; (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'ARM64'))",
     "packaging>=23",
