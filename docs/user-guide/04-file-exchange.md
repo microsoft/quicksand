@@ -105,7 +105,7 @@ For larger file transfers, mounts are more efficient.
 
 ```python
 for handle in sb.active_mounts:
-    print(f"{handle.host_path} → {handle.guest_path} (readonly={handle.readonly})")
+    print(f"{handle.host} → {handle.guest} (readonly={handle.readonly})")
 ```
 
 ## 9p mounts (no network)

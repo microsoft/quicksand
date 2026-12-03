@@ -8,8 +8,8 @@ Instead of booting through BIOS/UEFI firmware (slow), Quicksand passes the kerne
 
 ```bash
 qemu-system-aarch64 \
-  -kernel /path/to/ubuntu-24.04-arm64.kernel \
-  -initrd /path/to/ubuntu-24.04-arm64.initrd \
+  -kernel /path/to/quicksand-arm64.kernel \
+  -initrd /path/to/quicksand-arm64.initrd \
   -append "root=/dev/vda rw rootflags=rw console=ttyAMA0 rootfstype=ext4 quiet loglevel=0 raid=noautodetect quicksand_token=abc123 quicksand_port=8080"
 ```
 
@@ -17,7 +17,7 @@ This skips the entire firmware boot sequence and starts the Linux kernel immedia
 
 ## Agent token injection
 
-The guest agent is a minimal Rust server bundled in the VM image. It reads its auth token and port from the kernel command line (`/proc/cmdline`):
+The guest agent is a static Rust binary bundled inside `quicksand-kernel`'s initramfs and staged into `/run/quicksand` by `quicksand-init` at boot (so guest rootfs images do not embed an agent). It reads its auth token and port from the kernel command line (`/proc/cmdline`):
 
 ```
 quicksand_token=abc123 quicksand_port=8080

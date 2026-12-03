@@ -7,10 +7,14 @@ name. Requires Docker and the dev extra:
 
     pip install 'quick-sandbox[qemu,dev]'
 
-Build once (pulls the image, provisions it as a quicksand guest, and stores it
-under ~/.quicksand/images/py312/):
+Build once (exports the container filesystem into a pristine ext4 qcow2 booted
+with quicksand-kernel, stored under ~/.quicksand/images/py312/):
 
     quicksand dev build-image python:3.12 --name py312
+
+Note: if you don't need a custom Dockerfile, you can also pass
+``image="docker://python:3.12"`` directly to ``Sandbox()`` with zero Docker
+required (only ``quick-sandbox[qemu,kernel]``).
 
 Or from a Dockerfile whose FROM can be anything:
 

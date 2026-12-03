@@ -92,9 +92,9 @@ qemu-system-aarch64 \
   -cpu host \
   -accel hvf \
   -qmp tcp:127.0.0.1:4444,server,nowait \
-  -kernel /path/to/ubuntu-24.04-arm64.kernel \
+  -kernel /path/to/quicksand-arm64.kernel \
   -append "root=/dev/vda rw rootflags=rw console=ttyAMA0 rootfstype=ext4 quiet loglevel=0 raid=noautodetect quicksand_token=abc123 quicksand_port=8080" \
-  -initrd /path/to/ubuntu-24.04-arm64.initrd \
+  -initrd /path/to/quicksand-arm64.initrd \
   -netdev user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:8080-:8080,guestfwd=tcp:10.0.2.100:445-cmd:/path/to/smb_server \
   -device virtio-net-device,netdev=net0
 ```

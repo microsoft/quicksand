@@ -1,6 +1,6 @@
 # Creating Images
 
-If you just want to run an existing Docker image or Dockerfile locally, use `quicksand dev build-image` (see [quicksand-image-tools](../packages/quicksand-image-tools.md)) — it stores the container filesystem unmodified and boots it with `quicksand-kernel`, so no kernel, init system, or guest agent needs to be added.
+If you just want to run an existing OCI registry image without building a Dockerfile, pass `image="docker://..."` directly to `Sandbox` — no Docker daemon required (see [Docker & OCI Images](../user-guide/docker-images.md)). To build a custom local image or portable `.qsi` archive from a Dockerfile, use `quicksand dev build-image` (see [quicksand-image-tools](../packages/quicksand-image-tools.md)) — it stores the container filesystem unmodified and boots it with `quicksand-kernel`, so no kernel, init system, or guest agent needs to be added.
 
 This guide covers authoring publishable image packages. All shipped image packages (`quicksand-ubuntu`, `quicksand-alpine`, `quicksand-agent`, `quicksand-cua`, `quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`) are **pristine rootfs packages**: built from a standard `Dockerfile` via `quicksand-image-tools` and booted with the shared `quicksand-kernel` package.
 
@@ -12,7 +12,7 @@ quicksand install dev
 # or: pip install 'quick-sandbox[dev]'
 ```
 
-This gives you the `quicksand dev` CLI with `scaffold` and `build-image` commands.
+This gives you the `quicksand dev` CLI with `scaffold`, `build-image`, and `export-image` commands.
 
 ---
 

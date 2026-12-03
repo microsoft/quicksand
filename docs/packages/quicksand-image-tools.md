@@ -1,6 +1,8 @@
 # Quicksand Image Tools
 
-This package provides development tools for building custom VM images for the [quicksand](https://github.com/microsoft/quicksand) agent harness.
+This package provides development tools for building custom VM images from Dockerfiles, exporting portable `.qsi` archives, and scaffolding publishable image packages for the [quicksand](https://github.com/microsoft/quicksand) agent harness.
+
+> **Just want to boot an existing registry image?** You don't need this package or Docker — install `quick-sandbox[qemu,kernel]` and pass `Sandbox(image="docker://python:3.12-slim")` directly to pull and boot OCI images without Docker. Use `quicksand-image-tools` when building from a custom `Dockerfile`, exporting `.qsi` archives, or authoring an image package.
 
 ## Installation
 
@@ -134,7 +136,15 @@ asyncio.run(main())
 
 Convert a Docker image reference or a Dockerfile into a local pristine quicksand image. Also available as `quicksand dev build-image`.
 
-### `quicksand-image-tools build-image <dockerfile> [-o output] [--cache-dir dir] [--platform P]`
+### `quicksand-image-tools build-image <source> -o <file.qsi> [--name <name>] [--force] [--platform P] [--rebuild] [--workspace DIR]`
+
+Build a Docker image reference or Dockerfile directly into a portable single-file `.qsi` archive. Also available as `quicksand dev build-image <source> -o <file.qsi>`.
+
+### `quicksand-image-tools export-image <name-or-dir> -o <file.qsi> [--force]`
+
+Export an existing local image (by name or directory path) into a portable single-file `.qsi` archive. Also available as `quicksand dev export-image`.
+
+### `quicksand-image-tools build-image <dockerfile> [-o output.qcow2] [--cache-dir dir] [--platform P]`
 
 Raw mode. Build a Dockerfile to a pristine qcow2 file.
 

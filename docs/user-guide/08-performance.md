@@ -15,6 +15,10 @@ Measured with `quicksand benchmark -n 5` on macOS ARM64 (Apple M3 Max, HVF):
 | `quicksand-agent` | 0.91s | 0.92s |
 | `quicksand-cua` | 0.85s | 1.01s |
 
+For Dockerless OCI images (`docker://`), first launch includes pulling layers over HTTPS and formatting the ext4 disk in a one-shot `quicksand-kernel` VM, after which the disk is cached under `~/.quicksand/cache/oci/`:
+
+- `docker://python:3.12-slim`: **~1.8s cold** (pull + ext4 creation + boot), **~0.6s warm** (cached).
+
 Boot time is measured from `start()` to sandbox ready (agent connected, mounts configured). The biggest factor is hardware acceleration (TCG is 10-50x slower).
 
 ## CPU performance
@@ -73,7 +77,8 @@ Plus ~50-100MB of overhead for the QEMU process itself. Multiple sandboxes run c
 
 ## Tips
 
-- **Use the smallest image that works.** Alpine (~75MB) boots faster than Ubuntu (~340MB).
+- **Use the smallest image that works.** Alpine (~8 MB wheel) boots faster than Ubuntu (~48 MB wheel), and both share the ~15 MB `quicksand-kernel`.
+- **Pin digests for reproducible `docker://` launches.** `docker://python:3.12-slim@sha256:...` skips registry metadata checks on warm boots.
 - **Use `save()` to avoid repeated setup.** Install packages once, save, and resume from the save.
 - **Avoid TCG for CPU-heavy workloads.** If you're in CI, ensure KVM is available (`/dev/kvm`).
 - **Use `disk_size` sparingly.** Expanding the disk adds time to boot.

@@ -4,11 +4,11 @@ Companion to [Performance](../user-guide/08-performance.md).
 
 ## Boot time: machine type
 
-The machine type affects boot time:
+The machine type and boot path determine cold startup overhead:
 
 | Machine | Boot time | Why |
 |---|---|---|
-| `q35` / `virt` | ~2-3 seconds | Full chipset emulation, firmware device scan |
+| `q35` / `virt` (with `quicksand-kernel`) | ~0.4–1.0s (HW accel) | Direct kernel boot + minimal `quicksand-init` skips BIOS/UEFI and systemd/OpenRC |
 
 Direct kernel boot (see below) is the primary boot-time optimization, skipping BIOS/UEFI entirely.
 

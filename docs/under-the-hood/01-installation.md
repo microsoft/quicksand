@@ -104,7 +104,9 @@ operating systems. Retag runs only on `RETAG_RUNNERS`; these are the two image b
 - **Acceleration** — requires support in both the host and QEMU build. The table lists the preferred accelerator, not a guarantee that it is available on every host.
 - **Single-architecture wheels** — all current QEMU wheels contain one architecture. Large image wheels also use the term "fat", but that means they carry VM image data rather than being a small PyPI stub.
 
-## `quicksand install ubuntu`
+## `quicksand install ubuntu` (and PyPI vs GitHub Releases)
+
+Packages whose platform wheels stay under PyPI's 100 MB limit (`quicksand-alpine` ~8 MB, `quicksand-ubuntu` ~48 MB, `quicksand-kernel` ~15 MB, and `quicksand-qemu`) publish platform wheels directly to PyPI. Larger image packages (>100 MB: `quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`, `quicksand-agent`, `quicksand-cua`) publish a small pure-Python stub to PyPI and host their platform wheels on GitHub Releases (`https://microsoft.github.io/quicksand/simple/`).
 
 All shipped image packages (`quicksand-ubuntu`, `quicksand-alpine`, `quicksand-ubuntu-desktop`, `quicksand-alpine-desktop`, `quicksand-agent`, `quicksand-cua`) are standalone pristine rootfs packages that depend on `quicksand-kernel` for the shared Linux kernel and initramfs:
 
@@ -124,3 +126,5 @@ qemu-system-aarch64 \
 ```
 
 The `-drive` never points directly at the base qcow2. Quicksand creates a copy-on-write overlay on top of it (see [Save and Rollback](05-save-and-rollback.md)), so the base image is never modified.
+
+For `docker://` OCI images and `.qsi` archives, Quicksand caches extracted/built pristine images under `~/.quicksand/cache/oci/` and `~/.quicksand/cache/qsi/` respectively (see [Docker & OCI Images: Under the Hood](docker-images.md)).

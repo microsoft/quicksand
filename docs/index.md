@@ -4,76 +4,66 @@ layout: home
 hero:
   name: Quicksand
   # text: Full Linux VMs from Python
-  tagline: <span>Launch, control, and snapshot <a href="https://www.qemu.org">QEMU</a> virtual machines through an async Python API. No root, no Docker, no cloud.</span>
+  tagline: <span>Boot any Docker/OCI container image as an isolated <a href="https://www.qemu.org">QEMU</a> Linux VM from Python. No Docker daemon, no root, no cloud.</span>
   actions:
     - theme: brand
       text: Get Started
       link: /user-guide/01-installation
     - theme: alt
+      text: Docker & OCI Images
+      link: /user-guide/docker-images
+    - theme: alt
       text: Go Under the Hood
       link: /under-the-hood/
 
 features:
+  - title: 📦 Pristine Docker / OCI Images
+    details: Pull and boot any container image via docker:// without Docker installed — even distroless or scratch images — in ~0.6s warm.
+    link: /user-guide/docker-images
   - title: ⚡ Run Commands
-    details: Execute shell commands inside a VM and get stdout, stderr, and exit code back.
+    details: Execute shell or direct argv commands inside a VM and get stdout, stderr, and exit code back.
     link: /user-guide/03-running-commands
   - title: 💾 Save & Rollback
-    details: Checkpoint before risky operations and revert on failure. Save progress to disk and resume later.
+    details: Checkpoint before risky operations and revert on failure. Save progress to disk or export portable .qsi archives.
     link: /user-guide/05-save-and-rollback
   - title: 🖥️ Desktop Control
     details: Take screenshots, type text, click buttons, and move the mouse through a full graphical desktop.
     link: /user-guide/06-desktop-control
   - title: 🔒 Network Isolation
-    details: VMs are isolated by default. Opt in to internet access and port forwarding when you need it.
+    details: VMs are isolated by default. Opt in to internet access and bidirectional port forwarding when you need it.
     link: /user-guide/07-network-and-isolation
   - title: 📁 File Sharing
     details: Mount host directories into the VM at boot or on the fly. CIFS and 9p protocols supported.
     link: /user-guide/04-file-exchange
-  - title: 🌍 Cross-Platform
-    details: Works on macOS, Linux, and Windows with hardware acceleration. No system dependencies.
-    link: /user-guide/08-performance
 ---
 
-## Example: Ubuntu Hello, World
+## Example: Boot Any Docker Image Without Docker
 
-Install quicksand with QEMU and an Ubuntu VM image. Everything you need in one line.
+Install Quicksand with QEMU and the shared Linux kernel (`quicksand-kernel`). No Docker daemon required.
 
 ```bash
-pip install 'quick-sandbox[qemu,ubuntu]'
+pip install 'quick-sandbox[qemu,kernel]'
 ```
 
-Launch a sandbox, install a package, and use it. All inside an isolated VM that boots in ~2 seconds.
+Boot any OCI image from Docker Hub, GHCR, MCR, or ECR as a real hardware-accelerated Linux VM (~1.8s cold, ~0.6s warm):
 
 ```python
 import asyncio
-from quicksand import Sandbox, Mount, NetworkMode
+from quicksand import Sandbox, Mount
 
 async def main():
-    # Each sandbox is a real Ubuntu VM with its own kernel
+    # Pulls python:3.12-slim over HTTPS and boots it as an isolated Linux VM
     async with Sandbox(
-        image="ubuntu",
-        network_mode=NetworkMode.FULL,  # Enable internet for apt
+        image="docker://python:3.12-slim",
         mounts=[Mount(".", "/mnt/workspace")],  # Share your project into the VM
     ) as sb:
-        # Full apt ecosystem — install anything you'd install on a real machine
-        await sb.execute("apt-get update && apt-get install -y figlet")
-        # Your files are right there inside the VM
-        await sb.execute("ls /mnt/workspace")
-        # Run it just like you would in a terminal
-        result = await sb.execute("figlet Quicksand")
+        result = await sb.execute("python3 --version && ls /mnt/workspace")
         print(result.stdout)
     # VM is gone — nothing left on the host
 
 asyncio.run(main())
 ```
 
-```
-  ___        _      _                        _
- / _ \ _   _(_) ___| | _____  __ _ _ __   __| |
-| | | | | | | |/ __| |/ / __|/ _` | '_ \ / _` |
-| |_| | |_| | | (__|   <\__ \ (_| | | | | (_| |
- \__\_\\__,_|_|\___|_|\_\___/\__,_|_| |_|\__,_|
+Prefer an offline pre-built base image instead? Install `quick-sandbox[qemu,alpine]` (~8 MB) or `quick-sandbox[qemu,ubuntu]` (~48 MB) and pass `image="alpine"` or `image="ubuntu"`. Or build a custom `Dockerfile` into a portable single-file `.qsi` archive with `quicksand dev build-image ./Dockerfile -o app.qsi`.
 
-```
-
-That's it. No Docker, no root, no cloud account. Just a normal user process with hypervisor-level isolation.
+That's it. No Docker daemon, no root, no cloud account. Just a normal user process with hypervisor-level isolation.

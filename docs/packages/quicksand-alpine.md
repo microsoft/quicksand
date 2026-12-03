@@ -7,8 +7,8 @@ Alpine is lightweight and boots quickly, making it ideal for AI agents that need
 ## Why Alpine?
 
 Alpine Linux is a lightweight distribution that offers:
-- **Smaller image size**: ~75MB vs ~300MB for Ubuntu
-- **Faster boot time**: Less to load means quicker startup
+- **Smaller image size**: ~8 MB wheel vs ~48 MB for Ubuntu (both share the ~15 MB `quicksand-kernel`)
+- **Faster boot time**: Less to load means quicker startup (~0.37s p50 with HVF)
 - **Minimal attack surface**: Only essential packages included
 - **musl libc**: Smaller, simpler C library
 
@@ -84,7 +84,7 @@ async with AlpineSandbox() as sb:
 
 ## Package Size
 
-The wheel is ~75MB, much smaller than Ubuntu (~300MB) because Alpine is a minimal distribution. This makes it faster to download and install.
+The wheel is ~8 MB (+ ~15 MB for the shared `quicksand-kernel` dependency), much smaller than Ubuntu (~48 MB) because Alpine is a minimal distribution. Because it fits well under PyPI's 100 MB limit, platform wheels are published directly to PyPI.
 
 ## License
 
