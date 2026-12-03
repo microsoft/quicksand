@@ -1649,8 +1649,8 @@ func TestRound2IngressCapsAndPeerAuth(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dial udp %d: %v", i, err)
 		}
+		defer u.Close() // Keep open so Windows does not reuse the same ephemeral source port.
 		_, _ = u.Write([]byte("ping"))
-		_ = u.Close()
 	}
 	deadlineEv := time.Now().Add(2 * time.Second)
 	sawTCPCap, sawUDPCap := false, false
