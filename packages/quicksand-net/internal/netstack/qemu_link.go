@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
@@ -18,8 +19,11 @@ import (
 )
 
 const (
-	maxEthernetFrameSize = 65536
-	maxRejectedQemuPeers = 16
+	maxEthernetFrameSize        = 65536
+	qemuAuthLogBurst            = 5
+	qemuAuthLogInterval         = 100
+	qemuAuthBackoffAfter        = 32
+	qemuAuthBackoffDelay        = 10 * time.Millisecond
 )
 
 // QemuStreamLink bridges QEMU's `-netdev stream` (4-byte big-endian length-prefixed
@@ -34,12 +38,23 @@ type QemuStreamLink struct {
 	cancel            context.CancelFunc
 	closeMu           sync.Mutex
 	listenerClosed    bool
-	wg                sync.WaitGroup
+	// peerVerifier defaults to verifyQemuPeer (injectable in unit tests).
+	peerVerifier func(conn net.Conn, expectedParentPID int) error
+	wg           sync.WaitGroup
 }
 
 // ListenQemuStream binds a listener for QEMU `-netdev stream` ("unix:/path" or "tcp:127.0.0.1:0").
 // Refuses to overwrite an existing file at a Unix socket path and refuses non-loopback TCP binds.
 func ListenQemuStream(listenSpec string, chEP *channel.Endpoint, expectedParentPID int) (*QemuStreamLink, error) {
+	return listenQemuStreamWithVerifier(listenSpec, chEP, expectedParentPID, verifyQemuPeer)
+}
+
+func listenQemuStreamWithVerifier(
+	listenSpec string,
+	chEP *channel.Endpoint,
+	expectedParentPID int,
+	verifier func(net.Conn, int) error,
+) (*QemuStreamLink, error) {
 	var ln net.Listener
 	var createdUnixPath string
 	var err error
@@ -84,6 +99,7 @@ func ListenQemuStream(listenSpec string, chEP *channel.Endpoint, expectedParentP
 		expectedParentPID: expectedParentPID,
 		chEP:              chEP,
 		cancel:            cancel,
+		peerVerifier:      verifier,
 	}
 	link.wg.Add(1)
 	go link.acceptLoop(ctx)
@@ -137,14 +153,23 @@ func (l *QemuStreamLink) acceptLoop(ctx context.Context) {
 			return
 		}
 
-		if err := verifyQemuPeer(conn, l.expectedParentPID); err != nil {
-			log.Printf("quicksand-net: rejected unauthorized qemu peer (%v): %v", conn.RemoteAddr(), err)
+		if err := l.peerVerifier(conn, l.expectedParentPID); err != nil {
 			_ = conn.Close()
 			rejected++
-			if rejected >= maxRejectedQemuPeers {
-				log.Printf("quicksand-net: too many unauthorized qemu peer attempts; closing listener")
-				_ = l.closeListener()
-				return
+			// Rate-limit logs and apply a short backoff after bursts, but NEVER close
+			// the listener: an unauthorized local process probing the Windows loopback
+			// port must not permanently forfeit the link before legitimate QEMU connects.
+			if rejected <= qemuAuthLogBurst || rejected%qemuAuthLogInterval == 0 {
+				log.Printf("quicksand-net: rejected unauthorized qemu peer (%v, count=%d): %v", conn.RemoteAddr(), rejected, err)
+			}
+			if rejected >= qemuAuthBackoffAfter {
+				timer := time.NewTimer(qemuAuthBackoffDelay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
 			}
 			continue
 		}

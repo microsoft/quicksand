@@ -205,8 +205,8 @@ _TEST_PACKAGES = {
     "quicksand-smb",
 }
 
-# Packages that bundle GPL/LGPL artifacts checked by verify_licenses.py.
-_LICENSE_VERIFIED_PACKAGES = {"quicksand-qemu", "quicksand-kernel"}
+# Packages that bundle GPL/LGPL or third-party binary artifacts checked by verify_licenses.py.
+_LICENSE_VERIFIED_PACKAGES = {"quicksand-qemu", "quicksand-kernel", "quicksand-net"}
 
 
 class Hooks(ReleaseHook):

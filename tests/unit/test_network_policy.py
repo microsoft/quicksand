@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import socket
+import sys
+import tempfile
+import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -445,6 +450,27 @@ class TestHostNetStackLive:
             after_ids = {b.id for b in await stack.list_ingress()}
             assert after_ids == {"updated-web", "hostfwd-0"}
 
+            # Removing a policy-managed ingress rule then reapplying the same policy
+            # must reconcile against live bindings and re-open the removed listener.
+            await stack.remove_ingress("updated-web")
+            assert {b.id for b in await stack.list_ingress()} == {"hostfwd-0"}
+            await stack.update_policy(updated)
+            assert {b.id for b in await stack.list_ingress()} == {"updated-web", "hostfwd-0"}
+
+            # Concurrent update_policy calls serialize cleanly without leaving orphaned listeners.
+            p_a = NetworkPolicy(
+                egress=[EgressRule(domains=["a.example"], ports=[443])],
+                ingress=[IngressRule(id="ing-a", guest_port=8010, host_port=0)],
+            )
+            p_b = NetworkPolicy(
+                egress=[EgressRule(domains=["b.example"], ports=[443])],
+                ingress=[IngressRule(id="ing-b", guest_port=8011, host_port=0)],
+            )
+            await asyncio.gather(stack.update_policy(p_a), stack.update_policy(p_b))
+            final_ids = {b.id for b in await stack.list_ingress()}
+            expected_policy_id = stack.policy.ingress[0].id
+            assert final_ids == {expected_policy_id, "hostfwd-0"}
+
             # Audit events endpoint returns structured events (including the ingress probe).
             events = await stack.get_events()
             assert any(e.direction == "ingress" and e.allowed for e in events)
@@ -459,3 +485,92 @@ class TestHostNetStackLive:
         assert not (work_dir / "netstack-config.json").exists()
         if endpoint.network == "unix":
             assert not Path(endpoint.address).exists()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX Unix socket test")
+    def test_failed_startup_preserves_preexisting_net_sock_file(self):
+        from quicksand_net import get_binary_path
+
+        try:
+            binary = get_binary_path()
+        except FileNotFoundError:
+            if os.environ.get("QUICKSAND_NET_REQUIRE_LIVE") == "1":
+                raise
+            pytest.skip("quicksand-net binary not built in this environment")
+
+        # Use a short 0700 directory so HostNetStack targets work_dir/net.sock directly.
+        with tempfile.TemporaryDirectory(prefix="qs-r2-", dir="/tmp") as short_dir:
+            work_dir = Path(short_dir)
+            os.chmod(work_dir, 0o700)
+            sentinel = work_dir / "net.sock"
+            sentinel.write_text("keep-me", encoding="utf-8")
+
+            stack = HostNetStack(
+                NetworkPolicy(),
+                work_dir,
+                binary_path=binary,
+            )
+            with pytest.raises(RuntimeError, match="exited before ready"):
+                stack.start(timeout=5.0)
+
+            assert sentinel.exists()
+            assert sentinel.read_text(encoding="utf-8") == "keep-me"
+
+    def test_validate_ingress_id_rejects_dot_and_trailing_newline(self):
+        with pytest.raises(ValidationError):
+            IngressRule(id=".", guest_port=8000)
+        with pytest.raises(ValidationError):
+            IngressRule(id="web\n", guest_port=8000)
+
+    @pytest.mark.asyncio
+    async def test_sandbox_start_runs_launch_off_event_loop_and_cancels_cleanly(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        sb = Sandbox(image="alpine", network_policy=NetworkPolicy())
+        monkeypatch.setattr(sb, "_resolve_image", lambda: None)
+        monkeypatch.setattr(sb, "_detect_accelerator", lambda: None)
+        monkeypatch.setattr(sb, "_load_runtime", lambda: None)
+        monkeypatch.setattr(sb, "_setup_disk", lambda: None)
+
+        started = threading.Event()
+        stopped = threading.Event()
+
+        class _StalledNetStack:
+            def start(self) -> None:
+                started.set()
+                stopped.wait(timeout=5.0)
+                raise RuntimeError("stopped during startup")
+
+            def stop(self) -> None:
+                stopped.set()
+
+        def _fake_launch() -> None:
+            stalled = _StalledNetStack()
+            monkeypatch.setattr(sb, "_netstack", stalled)
+            stalled.start()
+
+        monkeypatch.setattr(sb, "_launch_process", _fake_launch)
+
+        ticks = 0
+
+        async def _ticker() -> None:
+            nonlocal ticks
+            for _ in range(5):
+                await asyncio.sleep(0.02)
+                ticks += 1
+
+        start_task = asyncio.create_task(sb.start())
+        ticker_task = asyncio.create_task(_ticker())
+
+        # Event loop must keep ticking while _launch_process blocks in a worker thread.
+        await ticker_task
+        assert ticks == 5
+        assert started.is_set()
+
+        # Cancelling Sandbox.start() promptly unblocks and stops the sidecar.
+        t0 = time.monotonic()
+        start_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start_task
+        elapsed = time.monotonic() - t0
+        assert stopped.is_set()
+        assert elapsed < 2.0

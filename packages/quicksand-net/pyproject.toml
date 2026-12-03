@@ -5,6 +5,7 @@ description = "Bundled host-side userspace network stack binary for quicksand ne
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT AND Apache-2.0 AND BSD-3-Clause"
+license-files = ["LICENSE"]
 dependencies = []
 
 [build-system]

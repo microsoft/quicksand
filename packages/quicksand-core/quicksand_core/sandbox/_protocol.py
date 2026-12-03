@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -49,6 +50,7 @@ class _SandboxProtocol(Protocol):
     _smb_server: SMBServer | None
     _dns_proxy: HostDnsProxy | None
     _netstack: HostNetStack | None
+    _launch_cancelled: threading.Event
     _dynamic_mounts: list[MountHandle]
     _progress_callback: Callable[[str, int, int], None] | None
     _overlay_manager: OverlayManager | None

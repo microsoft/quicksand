@@ -142,7 +142,7 @@ def _normalize_domain_pattern(raw: str) -> str:
     return d
 
 
-_INGRESS_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_INGRESS_ID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
 _INTERNAL_INGRESS_PREFIX = "_quicksand_"
 
 
@@ -156,9 +156,10 @@ def validate_ingress_id(rule_id: str, *, allow_empty: bool = False) -> str:
         raise ValueError(
             f"Ingress rule id {rule_id!r} uses reserved prefix {_INTERNAL_INGRESS_PREFIX!r}"
         )
-    if ".." in rule_id or not _INGRESS_ID_RE.match(rule_id):
+    if rule_id == "." or ".." in rule_id or not _INGRESS_ID_RE.fullmatch(rule_id):
         raise ValueError(
-            f"Invalid ingress rule id {rule_id!r}: must match [A-Za-z0-9._-]{{1,64}} without '..'"
+            f"Invalid ingress rule id {rule_id!r}: "
+            "must match [A-Za-z0-9._-]{1,64} without '.' or '..'"
         )
     return rule_id
 

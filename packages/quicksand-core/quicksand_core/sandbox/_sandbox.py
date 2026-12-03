@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -110,6 +112,7 @@ class Sandbox(
         self._smb_server: Any = None
         self._dns_proxy: Any = None
         self._netstack: Any = None
+        self._launch_cancelled = threading.Event()
         self._dynamic_mounts: list = []
         self._agent_client: AgentClient | None = None
         self._agent_port: int | None = None
@@ -159,6 +162,7 @@ class Sandbox(
             raise RuntimeError("Sandbox is already running")
 
         timing = BootTiming()
+        self._launch_cancelled.clear()
 
         try:
             t = time.perf_counter()
@@ -178,7 +182,18 @@ class Sandbox(
             timing.setup_disk_s = round(time.perf_counter() - t, 4)
 
             t = time.perf_counter()
-            self._launch_process()
+            launch_task = asyncio.create_task(asyncio.to_thread(self._launch_process))
+            try:
+                await launch_task
+            except BaseException:
+                self._launch_cancelled.set()
+                netstack = self._netstack
+                if netstack is not None:
+                    with contextlib.suppress(BaseException):
+                        await asyncio.shield(asyncio.to_thread(netstack.stop))
+                with contextlib.suppress(BaseException):
+                    await asyncio.shield(launch_task)
+                raise
             timing.launch_process_s = round(time.perf_counter() - t, 4)
 
             t = time.perf_counter()

@@ -59,20 +59,11 @@ func verifyQemuPeer(conn net.Conn, expectedParentPID int) error {
 }
 
 func darwinHasAncestor(pid, target int) bool {
-	cur := pid
-	for depth := 0; depth < 4 && cur > 1; depth++ {
-		if cur == target {
-			return true
-		}
+	return hasAncestorPID(pid, target, func(cur int) (int, bool) {
 		kp, err := unix.SysctlKinfoProc("kern.proc.pid", cur)
 		if err != nil {
-			return false
+			return 0, false
 		}
-		ppid := int(kp.Eproc.Ppid)
-		if ppid == cur || ppid <= 0 {
-			return false
-		}
-		cur = ppid
-	}
-	return false
+		return int(kp.Eproc.Ppid), true
+	})
 }

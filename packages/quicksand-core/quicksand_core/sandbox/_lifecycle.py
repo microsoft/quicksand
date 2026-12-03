@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import os
@@ -186,7 +187,12 @@ class _LifecycleMixin(_SandboxProtocol):
 
         assert self._temp_dir is not None
         console_log_path = self._temp_dir / FilePatterns.CONSOLE_LOG
+        if self._launch_cancelled.is_set():
+            raise RuntimeError("Sandbox launch cancelled")
         self._process_manager.start(cmd, env, console_log_path)
+        if self._launch_cancelled.is_set():
+            self._process_manager.terminate()
+            raise RuntimeError("Sandbox launch cancelled")
 
         # Re-verify backing disks after QEMU starts so a concurrent rebuild
         # between digest verification and QEMU opening the backing file
@@ -252,8 +258,11 @@ class _LifecycleMixin(_SandboxProtocol):
             guest_forwards=guest_forwards,
             extra_ingress=extra_ingress,
         )
-        netstack.start()
         self._netstack = netstack
+        if self._launch_cancelled.is_set():
+            netstack.stop()
+            raise RuntimeError("Sandbox launch cancelled")
+        netstack.start()
 
     def _maybe_start_dns_proxy(self) -> None:
         """Start the host DNS proxy when appropriate.
@@ -607,6 +616,7 @@ class _LifecycleMixin(_SandboxProtocol):
     async def _cleanup(self) -> None:
         """Clean up resources. Logs errors but continues cleanup."""
         self._is_running = False
+        self._launch_cancelled.set()
         cleanup_errors: list[tuple[str, Exception]] = []
 
         cleanup_errors.extend(await self._cleanup_mounts())
@@ -637,12 +647,13 @@ class _LifecycleMixin(_SandboxProtocol):
         cleanup_errors.extend(process_errors)
 
         if self._netstack is not None:
+            netstack = self._netstack
+            self._netstack = None
             try:
-                self._netstack.stop()
+                await asyncio.to_thread(netstack.stop)
             except Exception as e:
                 cleanup_errors.append(("network stack", e))
                 logger.warning("Failed to stop network stack: %s", e)
-            self._netstack = None
 
         if self._temp_dir and self._temp_dir.exists():
             try:

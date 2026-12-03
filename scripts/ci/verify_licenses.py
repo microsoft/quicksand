@@ -139,7 +139,7 @@ def verify_kernel_wheel(wheel_path: Path) -> bool:
 
 
 def verify_net_wheel(wheel_path: Path) -> bool:
-    """Check that third-party Go/gVisor licenses and SOURCES.md exist in a quicksand-net wheel."""
+    """Check Quicksand MIT LICENSE, Go/gVisor licenses, and SOURCES.md in a quicksand-net wheel."""
     ok = True
     with zipfile.ZipFile(wheel_path) as zf:
         names = zf.namelist()
@@ -147,6 +147,20 @@ def verify_net_wheel(wheel_path: Path) -> bool:
 
         print(f"\n{wheel_path.name}:")
         print(f"  License files found: {len(license_files)}")
+
+        dist_info_licenses = [
+            n for n in names if ".dist-info/licenses/" in n and Path(n).name == "LICENSE"
+        ]
+        if not dist_info_licenses:
+            print("  FAIL: Missing Quicksand MIT LICENSE in .dist-info/licenses/LICENSE")
+            ok = False
+        else:
+            mit_text = zf.read(dist_info_licenses[0]).decode(errors="replace")
+            if "MIT License" not in mit_text or "Microsoft Corporation" not in mit_text:
+                print(f"  FAIL: {dist_info_licenses[0]} does not contain Quicksand MIT notice")
+                ok = False
+            else:
+                print(f"  OK: Quicksand MIT license present ({dist_info_licenses[0]})")
 
         required_subpaths = ("/licenses/go/LICENSE", "/licenses/gvisor.dev_gvisor/LICENSE")
         for req in required_subpaths:

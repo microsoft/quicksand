@@ -245,6 +245,27 @@ func (pe *PolicyEngine) HasDomainDeny() bool {
 	return pe.hasDomainDeny
 }
 
+// HasPrecedingDomainDeny reports whether any domain-based deny rule applicable
+// to (proto, port) precedes beforeRuleIdx (pass -1 to inspect all rules, e.g.
+// when no explicit CIDR rule matched and default_egress applied).
+func (pe *PolicyEngine) HasPrecedingDomainDeny(proto string, port uint16, beforeRuleIdx int) bool {
+	proto = strings.ToLower(proto)
+	pe.mu.RLock()
+	defer pe.mu.RUnlock()
+
+	limit := len(pe.rules)
+	if beforeRuleIdx >= 0 && beforeRuleIdx < limit {
+		limit = beforeRuleIdx
+	}
+	for i := 0; i < limit; i++ {
+		r := pe.rules[i]
+		if !r.allow && len(r.domains) > 0 && r.matchesProtoPort(proto, port) {
+			return true
+		}
+	}
+	return false
+}
+
 func compileRule(r EgressRule) (compiledRule, error) {
 	action := strings.ToLower(strings.TrimSpace(r.Action))
 	if action == "" {
@@ -423,6 +444,66 @@ func (pe *PolicyEngine) EvaluateIP(addr netip.Addr, proto string, port uint16) D
 			Reason:            "matched egress CIDR allow rule",
 			RuleIndex:         i,
 			ExplicitCIDRAllow: true,
+		}
+	}
+
+	if pe.blockPrivate && isPriv {
+		return Decision{Allowed: false, Reason: "blocked private/reserved IP", RuleIndex: -1}
+	}
+	if pe.defaultAllow {
+		return Decision{Allowed: true, Reason: "default egress allow", RuleIndex: -1}
+	}
+	return Decision{Allowed: false, Reason: "default egress deny", RuleIndex: -1}
+}
+
+// EvaluateDirectIPWithHost evaluates a direct-IP connection whose L7 hostname
+// (TLS SNI or HTTP Host) has been inspected, honoring exact first-match-wins
+// precedence across both domain and CIDR rules.
+func (pe *PolicyEngine) EvaluateDirectIPWithHost(
+	addr netip.Addr,
+	l7Host string,
+	proto string,
+	port uint16,
+) Decision {
+	addr = addr.Unmap()
+	host := normalizeDomain(l7Host)
+	proto = strings.ToLower(proto)
+	isPriv := IsPrivateAddr(addr)
+
+	pe.mu.RLock()
+	defer pe.mu.RUnlock()
+
+	for i, r := range pe.rules {
+		if !r.matchesProtoPort(proto, port) {
+			continue
+		}
+		if !r.allow {
+			if host != "" && len(r.domains) > 0 && matchesAnyDomain(r.domains, host) {
+				return Decision{Allowed: false, Reason: "matched egress domain deny rule", RuleIndex: i}
+			}
+			if len(r.prefixes) > 0 {
+				if _, ok := matchingPrefix(r.prefixes, addr); ok {
+					return Decision{Allowed: false, Reason: "matched egress CIDR deny rule", RuleIndex: i}
+				}
+			}
+			continue
+		}
+		if len(r.prefixes) > 0 {
+			if matchedPrefix, ok := matchingPrefix(r.prefixes, addr); ok {
+				if !pe.blockPrivate || !isPriv || isPrivatePrefix(matchedPrefix) {
+					return Decision{
+						Allowed:           true,
+						Reason:            "matched egress CIDR allow rule",
+						RuleIndex:         i,
+						ExplicitCIDRAllow: true,
+					}
+				}
+			}
+		}
+		if host != "" && len(r.domains) > 0 && matchesAnyDomain(r.domains, host) {
+			if !pe.blockPrivate || !isPriv {
+				return Decision{Allowed: true, Reason: "matched egress domain allow rule", RuleIndex: i}
+			}
 		}
 	}
 

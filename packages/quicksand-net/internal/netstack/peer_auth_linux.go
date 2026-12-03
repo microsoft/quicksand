@@ -51,18 +51,7 @@ func verifyQemuPeer(conn net.Conn, expectedParentPID int) error {
 }
 
 func linuxHasAncestor(pid, target int) bool {
-	cur := pid
-	for depth := 0; depth < 4 && cur > 1; depth++ {
-		if cur == target {
-			return true
-		}
-		ppid, ok := linuxParentPID(cur)
-		if !ok || ppid == cur {
-			return false
-		}
-		cur = ppid
-	}
-	return false
+	return hasAncestorPID(pid, target, linuxParentPID)
 }
 
 func linuxParentPID(pid int) (int, bool) {

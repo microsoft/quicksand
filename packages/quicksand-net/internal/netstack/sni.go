@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"strings"
@@ -331,8 +332,10 @@ func parseHTTPHeaderBlockHost(data []byte) (string, error) {
 		return "", err
 	}
 
-	// Per RFC 9110 §7.2 / RFC 7230 §5.4, if request-target is absolute-form or
-	// authority-form (CONNECT), its host MUST match the Host header.
+	// Per RFC 9110 §7.2 / RFC 9112 §3.2, if request-target is authority-form (CONNECT)
+	// or carries a host component (absolute-form or scheme-relative target parsed by
+	// net/http.ReadRequest), its host MUST match the Host header. Origin-form targets
+	// such as "/login?next=https://example.org/" have u.Host == "" and are valid.
 	if method == "CONNECT" {
 		targetHost, err := normalizeAuthorityHost(target)
 		if err != nil {
@@ -341,24 +344,73 @@ func parseHTTPHeaderBlockHost(data []byte) (string, error) {
 		if targetHost != normHost {
 			return "", fmt.Errorf("CONNECT target %q conflicts with Host %q", targetHost, normHost)
 		}
-	} else if strings.Contains(target, "://") {
-		u, err := url.Parse(target)
-		if err != nil || u.Host == "" {
-			return "", fmt.Errorf("invalid absolute-form HTTP target %q", target)
-		}
-		if u.User != nil {
-			return "", errors.New("userinfo not allowed in absolute-form HTTP target")
-		}
-		targetHost, err := normalizeAuthorityHost(u.Host)
+	} else if target != "*" {
+		u, err := url.ParseRequestURI(target)
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("invalid HTTP request target %q: %w", target, err)
 		}
-		if targetHost != normHost {
-			return "", fmt.Errorf("absolute-form target %q conflicts with Host %q", targetHost, normHost)
+		if !strings.HasPrefix(target, "/") {
+			if u.Scheme == "" || u.Host == "" {
+				return "", fmt.Errorf("invalid absolute-form HTTP target %q", target)
+			}
+		}
+		if u.Host != "" {
+			if u.User != nil {
+				return "", errors.New("userinfo not allowed in HTTP target")
+			}
+			targetHost, err := normalizeAuthorityHost(u.Host)
+			if err != nil {
+				return "", err
+			}
+			if targetHost != normHost {
+				return "", fmt.Errorf("request target host %q conflicts with Host %q", targetHost, normHost)
+			}
 		}
 	}
 
 	return normHost, nil
+}
+
+func readBoundedHTTPHeaderBlock(
+	conn net.Conn,
+	br *bufio.Reader,
+	maxBytes int,
+	timeout time.Duration,
+	requireCRLF bool,
+	label string,
+) ([]byte, error) {
+	_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
+
+	var raw bytes.Buffer
+	continued := false
+	for {
+		line, err := br.ReadSlice('\n')
+		if len(line) > 0 {
+			if raw.Len()+len(line) > maxBytes {
+				return nil, fmt.Errorf("%s headers exceed %d-byte limit", label, maxBytes)
+			}
+			raw.Write(line)
+		}
+		if err != nil {
+			if errors.Is(err, bufio.ErrBufferFull) {
+				if raw.Len() >= maxBytes {
+					return nil, fmt.Errorf("%s header line exceeds %d-byte limit", label, maxBytes)
+				}
+				continued = true
+				continue
+			}
+			return nil, err
+		}
+		if requireCRLF && !bytes.HasSuffix(line, []byte("\r\n")) {
+			return nil, fmt.Errorf("%s header line missing CRLF terminator", label)
+		}
+		if !continued && (bytes.Equal(line, []byte("\r\n")) || (!requireCRLF && bytes.Equal(line, []byte("\n")))) {
+			break
+		}
+		continued = false
+	}
+	return raw.Bytes(), nil
 }
 
 // ReadHTTPRequestHeaderBlock reads a complete HTTP/1.x header block (up to \r\n\r\n)
@@ -369,41 +421,58 @@ func ReadHTTPRequestHeaderBlock(
 	maxBytes int,
 	timeout time.Duration,
 ) ([]byte, string, error) {
-	_ = conn.SetReadDeadline(time.Now().Add(timeout))
-	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
-
-	var raw bytes.Buffer
-	for {
-		line, err := br.ReadSlice('\n')
-		if len(line) > 0 {
-			if raw.Len()+len(line) > maxBytes {
-				return nil, "", fmt.Errorf("HTTP request headers exceed %d-byte limit", maxBytes)
-			}
-			raw.Write(line)
-		}
-		if err != nil {
-			if errors.Is(err, bufio.ErrBufferFull) {
-				if raw.Len() >= maxBytes {
-					return nil, "", fmt.Errorf("HTTP request header line exceeds %d-byte limit", maxBytes)
-				}
-				continue
-			}
-			return nil, "", err
-		}
-		if !bytes.HasSuffix(line, []byte("\r\n")) {
-			return nil, "", errors.New("HTTP header line missing CRLF terminator")
-		}
-		if bytes.Equal(line, []byte("\r\n")) {
-			break
-		}
+	rawBytes, err := readBoundedHTTPHeaderBlock(conn, br, maxBytes, timeout, true, "HTTP request")
+	if err != nil {
+		return nil, "", err
 	}
-
-	rawBytes := raw.Bytes()
 	host, err := parseHTTPHeaderBlockHost(rawBytes)
 	if err != nil {
 		return rawBytes, "", err
 	}
 	return rawBytes, host, nil
+}
+
+// ReadHTTPResponseHeaderBlock reads a complete HTTP/1.x response status line and
+// MIME header block (up to the blank line), bounded by maxBytes and timeout so a
+// misbehaving upstream server cannot exhaust host memory via unbounded headers.
+func ReadHTTPResponseHeaderBlock(
+	conn net.Conn,
+	br *bufio.Reader,
+	maxBytes int,
+	timeout time.Duration,
+) ([]byte, error) {
+	return readBoundedHTTPHeaderBlock(conn, br, maxBytes, timeout, false, "HTTP response")
+}
+
+// replayReader buffers pushed-back bytes ahead of an underlying io.Reader so a
+// single persistent bufio.Reader can inspect bounded headers and then parse the
+// exact same stream without discarding prefetched pipelined bytes.
+type replayReader struct {
+	buf []byte
+	r   io.Reader
+}
+
+func (rr *replayReader) Read(p []byte) (int, error) {
+	if len(rr.buf) > 0 {
+		n := copy(p, rr.buf)
+		rr.buf = rr.buf[n:]
+		return n, nil
+	}
+	return rr.r.Read(p)
+}
+
+func pushBackToReader(rr *replayReader, br *bufio.Reader, prefix []byte) {
+	var leftover []byte
+	if n := br.Buffered(); n > 0 {
+		peeked, _ := br.Peek(n)
+		leftover = append([]byte(nil), peeked...)
+	}
+	combined := make([]byte, 0, len(prefix)+len(leftover)+len(rr.buf))
+	combined = append(combined, prefix...)
+	combined = append(combined, leftover...)
+	combined = append(combined, rr.buf...)
+	rr.buf = combined
+	br.Reset(rr)
 }
 
 // prefixedConn replays already-peeked bytes before reading from the underlying net.Conn,

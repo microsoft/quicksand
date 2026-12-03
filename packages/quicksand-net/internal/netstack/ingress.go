@@ -18,6 +18,13 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
+const (
+	// DefaultMaxIngressTCPConns caps concurrent accepted TCP connections per ingress listener.
+	DefaultMaxIngressTCPConns = 256
+	// DefaultMaxIngressUDPSessions caps concurrent UDP peer sessions per ingress listener.
+	DefaultMaxIngressUDPSessions = 256
+)
+
 // ErrReservedIngressID is returned when an external caller tries to create or remove
 // a rule in the internal "_quicksand_" namespace (such as the guest-agent tunnel).
 var ErrReservedIngressID = errors.New("reserved internal ingress rule id")
@@ -28,6 +35,7 @@ var ErrIngressNotFound = errors.New("ingress rule not found")
 type activeIngress struct {
 	spec      IngressSpec
 	allowFrom []netip.Prefix
+	tcpSem    chan struct{}
 	closed    atomic.Bool
 	closeFn   func() error
 
@@ -78,6 +86,9 @@ type IngressManager struct {
 	guestIP netip.Addr
 	policy  *PolicyEngine
 
+	maxTCPConns    int
+	maxUDPSessions int
+
 	mu      sync.Mutex
 	rules   map[string]*activeIngress
 	pending map[string]struct{}
@@ -87,12 +98,14 @@ type IngressManager struct {
 // NewIngressManager constructs an IngressManager bound to s and default guestIP.
 func NewIngressManager(s *stack.Stack, nicID tcpip.NICID, guestIP netip.Addr, policy *PolicyEngine) *IngressManager {
 	return &IngressManager{
-		stack:   s,
-		nicID:   nicID,
-		guestIP: guestIP,
-		policy:  policy,
-		rules:   make(map[string]*activeIngress),
-		pending: make(map[string]struct{}),
+		stack:          s,
+		nicID:          nicID,
+		guestIP:        guestIP,
+		policy:         policy,
+		maxTCPConns:    DefaultMaxIngressTCPConns,
+		maxUDPSessions: DefaultMaxIngressUDPSessions,
+		rules:          make(map[string]*activeIngress),
+		pending:        make(map[string]struct{}),
 	}
 }
 
@@ -184,9 +197,14 @@ func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec,
 	spec.GuestAddr = guestIP.String()
 
 	bindAddr := net.JoinHostPort(hostAddr, strconv.Itoa(int(spec.HostPort)))
+	maxTCP := m.maxTCPConns
+	if maxTCP <= 0 {
+		maxTCP = DefaultMaxIngressTCPConns
+	}
 	entry := &activeIngress{
 		spec:      spec,
 		allowFrom: allowFrom,
+		tcpSem:    make(chan struct{}, maxTCP),
 	}
 
 	if proto == "tcp" {
@@ -336,25 +354,53 @@ func (m *IngressManager) serveTCP(
 		backoff = 0
 
 		srcIP, allowed := m.isSourceAllowed(clientConn.RemoteAddr(), allowFrom)
+		if !allowed {
+			m.policy.RecordEvent(NetworkEvent{
+				Direction: "ingress",
+				Protocol:  "tcp",
+				Source:    srcIP.String(),
+				Target:    guestIP.String(),
+				Port:      guestPort,
+				Allowed:   false,
+				Reason:    ingressReason(false),
+			})
+			_ = clientConn.Close()
+			continue
+		}
+		// Enforce per-listener TCP connection budget before spawning a goroutine
+		// or dialing the guest endpoint.
+		select {
+		case entry.tcpSem <- struct{}{}:
+		default:
+			m.policy.RecordEvent(NetworkEvent{
+				Direction: "ingress",
+				Protocol:  "tcp",
+				Source:    srcIP.String(),
+				Target:    guestIP.String(),
+				Port:      guestPort,
+				Allowed:   false,
+				Reason:    "ingress TCP connection limit reached",
+			})
+			_ = clientConn.Close()
+			continue
+		}
+		if !entry.trackConn(clientConn) {
+			<-entry.tcpSem
+			_ = clientConn.Close()
+			return
+		}
 		m.policy.RecordEvent(NetworkEvent{
 			Direction: "ingress",
 			Protocol:  "tcp",
 			Source:    srcIP.String(),
 			Target:    guestIP.String(),
 			Port:      guestPort,
-			Allowed:   allowed,
-			Reason:    ingressReason(allowed),
+			Allowed:   true,
+			Reason:    ingressReason(true),
 		})
-		if !allowed {
-			_ = clientConn.Close()
-			continue
-		}
-		if !entry.trackConn(clientConn) {
-			_ = clientConn.Close()
-			return
-		}
 		go func(c net.Conn) {
 			defer func() {
+				<-entry.tcpSem
 				entry.untrackConn(c)
 				_ = c.Close()
 			}()
@@ -422,6 +468,23 @@ func (m *IngressManager) serveUDP(
 		mu.Lock()
 		sess, exists := sessions[key]
 		if !exists {
+			maxUDP := m.maxUDPSessions
+			if maxUDP <= 0 {
+				maxUDP = DefaultMaxIngressUDPSessions
+			}
+			if len(sessions) >= maxUDP {
+				mu.Unlock()
+				m.policy.RecordEvent(NetworkEvent{
+					Direction: "ingress",
+					Protocol:  "udp",
+					Source:    srcIP.String(),
+					Target:    guestIP.String(),
+					Port:      guestPort,
+					Allowed:   false,
+					Reason:    "ingress UDP session limit reached",
+				})
+				continue
+			}
 			gc, err := gonet.DialUDP(m.stack, nil, &target, ipv4.ProtocolNumber)
 			if err != nil {
 				mu.Unlock()
