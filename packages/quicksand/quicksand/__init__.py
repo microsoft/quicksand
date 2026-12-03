@@ -64,8 +64,12 @@ from quicksand_core import (
     get_machine_type,
     get_platform_config,
     get_runtime,
+    inspect_qsi,
     install_qemu,
+    is_qsi_path,
     is_runtime_available,
+    pack_qsi,
+    unpack_qsi,
 )
 
 from quicksand.cli.install import install
@@ -126,6 +130,11 @@ __all__ = [  # noqa: RUF022
     "BootTiming",
     # Save
     "SaveManifest",
+    # Portable .qsi images
+    "pack_qsi",
+    "unpack_qsi",
+    "inspect_qsi",
+    "is_qsi_path",
     # Runtime management
     "get_runtime",
     "RuntimeInfo",
