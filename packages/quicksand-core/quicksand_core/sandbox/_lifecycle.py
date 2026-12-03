@@ -388,10 +388,12 @@ class _LifecycleMixin(_SandboxProtocol):
             except OSError as e:
                 raise RuntimeError(f"Base image disk {base} disappeared before VM start.") from e
             if pre_stat != verified_stats[base]:
-                raise RuntimeError(
-                    f"Base image disk {base} was replaced before VM start; "
+                reason = (
                     "refusing to attach the save overlay to a different disk."
+                    if saved_overlays
+                    else "refusing to boot against a disk that changed after verification."
                 )
+                raise RuntimeError(f"Base image disk {base} was replaced before VM start; {reason}")
 
         self._overlay_manager.create_overlay(
             base,

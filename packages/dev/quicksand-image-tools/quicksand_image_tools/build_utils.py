@@ -92,8 +92,16 @@ def stage_wheel_image(
 
     from quicksand_image_tools.build import DEFAULT_CACHE_DIR, build_image
 
+    image_path.parent.mkdir(parents=True, exist_ok=True)
     snap_root = DEFAULT_CACHE_DIR.parent / "wheel-snapshots"
     snap_root.mkdir(parents=True, exist_ok=True)
+    try:
+        if snap_root.stat().st_dev != image_path.parent.stat().st_dev:
+            # Prefer a same-filesystem root outside the package directory so os.link stays O(1).
+            snap_root = image_path.parent.parent.parent / ".quicksand-wheel-snapshots"
+            snap_root.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
     snap_dir = snap_root / f"{pkg_under}-{uuid.uuid4().hex[:8]}"
     snap_dir.mkdir(parents=True, exist_ok=True)
     atexit.register(shutil.rmtree, snap_dir, ignore_errors=True)

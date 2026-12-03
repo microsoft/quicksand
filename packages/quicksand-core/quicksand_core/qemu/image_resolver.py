@@ -210,17 +210,33 @@ def _load_packaged_image_config(
             return ImageConfig()
         try:
             data = json.loads(manifest_path.read_text())
-        except Exception:
+        except Exception as exc:
             if attempt == 0:
                 time.sleep(0.05)
                 continue
+            if require_manifest:
+                raise RuntimeError(
+                    f"Packaged image manifest {manifest_path} is unreadable or corrupt. "
+                    "Rebuild or reinstall the image package."
+                ) from exc
             logger.warning("Ignoring unreadable image config in %s", manifest_path, exc_info=True)
             return ImageConfig()
+
+        if require_manifest and not isinstance(data, dict):
+            raise RuntimeError(
+                f"Packaged image manifest {manifest_path} is malformed (expected JSON object). "
+                "Rebuild or reinstall the image package."
+            )
 
         if isinstance(data, dict) and arch and manifest_path.name == FilePatterns.MANIFEST:
             declared = data.get("arch")
             norm_declared = _normalize_declared_arch(declared)
             if norm_declared is not None and norm_declared != arch:
+                if require_manifest:
+                    raise RuntimeError(
+                        f"Packaged image manifest {manifest_path} is declared for arch "
+                        f"{declared!r}, expected {arch!r}. Rebuild or reinstall the image package."
+                    )
                 logger.warning(
                     "Ignoring %s config declared for arch %r when resolving arch %r",
                     manifest_path,
@@ -229,12 +245,18 @@ def _load_packaged_image_config(
                 )
                 return ImageConfig()
 
-        if (
+        has_sha = (
             isinstance(data, dict)
-            and image_path is not None
             and isinstance(data.get("image_sha256"), str)
-            and data["image_sha256"].strip()
-        ):
+            and bool(data["image_sha256"].strip())
+        )
+        if require_manifest and image_path is not None and not has_sha:
+            raise RuntimeError(
+                f"Packaged image manifest {manifest_path} is missing required image_sha256 "
+                "digest. Rebuild or reinstall the image package."
+            )
+
+        if isinstance(data, dict) and image_path is not None and has_sha:
             expected_sha = data["image_sha256"].strip().lower()
             actual_sha, verified_stat = _verify_packaged_image_sha256(image_path, expected_sha)
             if actual_sha is None or actual_sha != expected_sha:
@@ -260,7 +282,12 @@ def _load_packaged_image_config(
             if isinstance(data, dict) and "config" in data and isinstance(data["config"], dict):
                 return ImageConfig.model_validate(data["config"])
             return ImageConfig.model_validate(data)
-        except Exception:
+        except Exception as exc:
+            if require_manifest:
+                raise RuntimeError(
+                    f"Packaged image manifest {manifest_path} has an invalid config section. "
+                    "Rebuild or reinstall the image package."
+                ) from exc
             logger.warning("Ignoring unreadable image config in %s", manifest_path, exc_info=True)
             return ImageConfig()
 

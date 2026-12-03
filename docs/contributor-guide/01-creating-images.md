@@ -50,6 +50,8 @@ cd ..  # run from outside the source tree so Python imports the installed wheel
 
 The hatch build hook runs `quicksand_image_tools.build_image()` automatically: Docker build, export rootfs, create ext4, convert to qcow2, and write `manifest.json`. No KVM or QEMU is needed at build time.
 
+To boot the wheel in a smoke test, make sure QEMU is installed (`quicksand install qemu` or a system QEMU binary):
+
 ```python
 import asyncio
 from quicksand import Sandbox

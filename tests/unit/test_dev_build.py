@@ -3056,7 +3056,7 @@ def test_stage_wheel_image_isolates_snapshot_from_subsequent_overwrites(tmp_path
 
 
 def test_stage_build_context_materializes_external_dockerignore_symlink(tmp_path):
-    """An active .dockerignore symlink pointing outside context is materialized in staging."""
+    """External .dockerignore symlink is materialized in staging and hashed by bytes."""
     from quicksand_image_tools import build as build_mod
 
     outside = tmp_path / "shared.dockerignore"
@@ -3065,7 +3065,14 @@ def test_stage_build_context_materializes_external_dockerignore_symlink(tmp_path
     ctx.mkdir()
     df = ctx / "Dockerfile"
     df.write_text("FROM scratch\n")
-    (ctx / ".dockerignore").symlink_to("../shared.dockerignore")
+    link = ctx / ".dockerignore"
+    link.symlink_to(Path("..") / "shared.dockerignore")
+    assert link.read_text() == "secret.txt\n"
+
+    h1 = build_mod._context_hash(ctx, dockerfile=df, platform="linux/amd64")
+    outside.write_text("# comment edit leaving selected files unchanged\nsecret.txt\n")
+    h2 = build_mod._context_hash(ctx, dockerfile=df, platform="linux/amd64")
+    assert h1 != h2
 
     staged = tmp_path / "staged"
     build_mod._stage_build_context(
@@ -3073,11 +3080,13 @@ def test_stage_build_context_materializes_external_dockerignore_symlink(tmp_path
     )
     staged_ignore = staged / ".dockerignore"
     assert not staged_ignore.is_symlink()
-    assert staged_ignore.read_text() == "secret.txt\n"
+    assert (
+        staged_ignore.read_text() == "# comment edit leaving selected files unchanged\nsecret.txt\n"
+    )
 
 
 def test_scaffold_strips_local_and_dev_version_suffixes(tmp_path, monkeypatch):
-    """scaffold() emits valid PEP 440 release floors even from dev/local installed versions."""
+    """scaffold() emits valid PEP 440 ranges that satisfy installed prereleases and strip +local."""
     import importlib.metadata
 
     from quicksand_image_tools.scaffold import scaffold
@@ -3091,5 +3100,73 @@ def test_scaffold_strips_local_and_dev_version_suffixes(tmp_path, monkeypatch):
     dest = scaffold("quicksand-demo", output_dir=tmp_path / "quicksand-demo")
     pyproject = (dest / "pyproject.toml").read_text()
     assert '"quicksand-core>=0.14.4,<0.15.0"' in pyproject
-    assert '"quicksand-kernel>=0.1.0,<0.2.0"' in pyproject
-    assert '"quicksand-image-tools>=1.2.3,<2.0.0"' in pyproject
+    assert '"quicksand-kernel>=0.1.0.dev0,<0.2.0"' in pyproject
+    assert '"quicksand-image-tools>=1.2.3.dev0,<2.0.0"' in pyproject
+
+
+def test_build_image_rejects_overlapping_snapshot_dir_without_deleting_output(
+    tmp_path, monkeypatch
+):
+    """snapshot_dir overlapping output_path or manifest_path fails before touching artifacts."""
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\n")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    out = out_dir / "image.qcow2"
+    manifest = out_dir / "manifest.json"
+    out.write_bytes(b"existing-disk")
+    manifest.write_text('{"config": {}}')
+
+    monkeypatch.setattr(build_mod.shutil, "which", lambda cmd: "/usr/bin/docker")
+    with pytest.raises(ValueError, match="snapshot_dir"):
+        build_mod.build_image(
+            df,
+            output_path=out,
+            manifest_path=manifest,
+            snapshot_dir=out_dir,
+            platform="linux/amd64",
+        )
+    assert out.read_bytes() == b"existing-disk"
+    assert manifest.read_text() == '{"config": {}}'
+
+
+def test_require_manifest_rejects_corrupt_wrong_arch_and_missing_digest(tmp_path, monkeypatch):
+    """require_manifest=True fails on truncated JSON, wrong arch, or missing image_sha256."""
+    import json
+    import struct
+
+    from quicksand_core.qemu import image_resolver as ir
+
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    disk = images_dir / "demo-amd64.qcow2"
+    hdr = bytearray(104)
+    hdr[0:4] = b"QFI\xfb"
+    struct.pack_into(">I", hdr, 4, 3)
+    disk.write_bytes(bytes(hdr))
+    manifest = images_dir / "manifest.json"
+    monkeypatch.setattr(
+        ir, "_get_quicksand_kernel", lambda name, arch: (tmp_path / "vmlinuz", tmp_path / "initrd")
+    )
+
+    manifest.write_text("{truncated")
+    with pytest.raises(RuntimeError, match="unreadable or corrupt"):
+        ir.resolve_packaged_image(
+            "demo", "quicksand-demo", images_dir, arch="amd64", require_manifest=True
+        )
+
+    manifest.write_text(json.dumps({"arch": "arm64", "image_sha256": "0" * 64, "config": {}}))
+    with pytest.raises(RuntimeError, match="declared for arch"):
+        ir.resolve_packaged_image(
+            "demo", "quicksand-demo", images_dir, arch="amd64", require_manifest=True
+        )
+
+    manifest.write_text(json.dumps({"arch": "amd64", "config": {}}))
+    with pytest.raises(RuntimeError, match="missing required image_sha256"):
+        ir.resolve_packaged_image(
+            "demo", "quicksand-demo", images_dir, arch="amd64", require_manifest=True
+        )

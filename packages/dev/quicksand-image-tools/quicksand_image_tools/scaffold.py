@@ -133,12 +133,14 @@ def scaffold(
             raw = version(dist_name)
         except Exception:
             return fallback
-        match = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?", raw)
+        public = raw.split("+", 1)[0]
+        match = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?", public)
         if not match:
             return fallback
         major, minor = int(match.group(1)), int(match.group(2))
         patch = int(match.group(3)) if match.group(3) is not None else 0
-        floor = f"{major}.{minor}.{patch}"
+        is_prerelease = bool(re.search(r"(?:\.dev|a|b|rc)\d*", public[match.end() :]))
+        floor = f"{major}.{minor}.{patch}.dev0" if is_prerelease else f"{major}.{minor}.{patch}"
         upper = f"{major}.{minor + 1}.0" if major == 0 else f"{major + 1}.0.0"
         return f"{dist_name}>={floor},<{upper}"
 

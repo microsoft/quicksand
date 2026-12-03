@@ -561,6 +561,14 @@ def _context_hash(
                     h.update(chunk)
             h.update(b"\0")
 
+    active_ignore = _resolve_dockerignore_file(context_dir, dockerfile)
+    if active_ignore is not None and active_ignore.is_symlink() and active_ignore.is_file():
+        h.update(b"dockerignore_bytes:")
+        with active_ignore.open("rb") as fh:
+            while chunk := fh.read(65536):
+                h.update(chunk)
+        h.update(b"\0")
+
     seen_inodes: dict[tuple[int, int], bytes] = {}
     for p in _walk_context_entries(context_dir, dockerfile=dockerfile, exclude_paths=exclude_paths):
         rel_bytes = os.fsencode(p.relative_to(context_dir).as_posix())
@@ -1009,10 +1017,15 @@ def build_image(
             if src is None or not src.exists():
                 continue
             dst = snapshot_dir / src.name
+            if dst.resolve() == src.resolve():
+                raise ValueError(
+                    f"snapshot_dir ({snapshot_dir}) must not overlap output file ({src})"
+                )
             dst.unlink(missing_ok=True)
             try:
                 os.link(src, dst)
             except OSError:
+                log.debug("Hard-linking %s to %s failed; falling back to copy", src, dst)
                 shutil.copy2(src, dst)
 
     def _manifest_payload(cfg: dict, *, image_sha256: str | None = None) -> str:
@@ -1059,6 +1072,20 @@ def build_image(
                 raise ValueError(
                     f"manifest_path ({manifest_path}) must not overlap output_path "
                     f"({target_output}) or its .buildhash sidecar ({hash_sidecar})"
+                )
+        if snapshot_dir is not None:
+            resolved_snap = snapshot_dir.resolve()
+            if (resolved_snap / target_output.name) == target_output.resolve():
+                raise ValueError(
+                    f"snapshot_dir ({snapshot_dir}) must not overlap output_path ({target_output})"
+                )
+            if (
+                manifest_path is not None
+                and (resolved_snap / manifest_path.name) == manifest_path.resolve()
+            ):
+                raise ValueError(
+                    f"snapshot_dir ({snapshot_dir}) must not overlap manifest_path "
+                    f"({manifest_path})"
                 )
 
         with _output_lock(target_output):
