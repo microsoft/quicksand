@@ -322,6 +322,27 @@ def _walk_context_entries(
     return _walk(context_dir)
 
 
+def _copy_xattrs(src: Path, dst: Path) -> None:
+    """Copy ``security.capability`` and ``user.*`` extended attributes from *src* to *dst*."""
+    listxattr = getattr(os, "listxattr", None)
+    getxattr = getattr(os, "getxattr", None)
+    setxattr = getattr(os, "setxattr", None)
+    if listxattr is None or getxattr is None or setxattr is None:
+        return
+    try:
+        names = listxattr(src, follow_symlinks=False)
+    except OSError:
+        return
+    for name in sorted(names):
+        if name != "security.capability" and not name.startswith("user."):
+            continue
+        try:
+            value = getxattr(src, name, follow_symlinks=False)
+            setxattr(dst, name, value, follow_symlinks=False)
+        except OSError:
+            continue
+
+
 def _stage_build_context(
     context_dir: Path,
     dest_dir: Path,
@@ -332,7 +353,7 @@ def _stage_build_context(
 ) -> None:
     """Copy non-ignored build-context entries to *dest_dir* and overlay *extra_context_files*."""
     dest_dir.mkdir(parents=True, exist_ok=True)
-    dir_modes: list[tuple[Path, int]] = []
+    dir_meta: list[tuple[Path, Path, int]] = []
     seen_inodes: dict[tuple[int, int], Path] = {}
     for src in _walk_context_entries(
         context_dir, dockerfile=dockerfile, exclude_paths=exclude_paths
@@ -353,7 +374,7 @@ def _stage_build_context(
                 os.symlink(os.readlink(src), dst, target_is_directory=src.is_dir())
         elif stat.S_ISDIR(st.st_mode):
             dst.mkdir(parents=True, exist_ok=True)
-            dir_modes.append((dst, stat.S_IMODE(st.st_mode)))
+            dir_meta.append((src, dst, stat.S_IMODE(st.st_mode)))
         elif stat.S_ISFIFO(st.st_mode) and hasattr(os, "mkfifo"):
             dst.parent.mkdir(parents=True, exist_ok=True)
             mode = stat.S_IMODE(st.st_mode)
@@ -391,8 +412,9 @@ def _stage_build_context(
             dest.unlink()
         dest.write_bytes(content)
 
-    # Restore original directory modes bottom-up after populating all files.
-    for dst, mode in reversed(dir_modes):
+    # Restore original directory xattrs and modes bottom-up after populating all files.
+    for src, dst, mode in reversed(dir_meta):
+        _copy_xattrs(src, dst)
         dst.chmod(mode)
 
 
@@ -1049,16 +1071,51 @@ def build_image(
                     log.info("[3/5] Converting to VM image...")
                     tar_path = tmpdir_path / "rootfs.tar"
                     target_output.parent.mkdir(parents=True, exist_ok=True)
-                    # Invalidate any prior sidecar before replacing target_output so a crash
-                    # between publishing the new disk and writing the new sidecar cannot
-                    # leave the new disk certified under the old hash/config.
-                    hash_sidecar.unlink(missing_ok=True)
-                    rootfs_tar_to_qcow2(
-                        tar_path, target_output, log=log, min_fs_size_mb=min_fs_size_mb
-                    )
+                    # Stage the new qcow2 (and optional manifest) as sibling temp files before
+                    # publishing so a conversion or manifest-write failure never leaves a newly
+                    # replaced disk paired with a stale manifest.
+                    nonce = uuid.uuid4().hex[:8]
+                    staged_output = target_output.with_name(f".{target_output.name}.{nonce}.tmp")
+                    staged_manifest: Path | None = None
+                    backup_output: Path | None = None
+                    try:
+                        rootfs_tar_to_qcow2(
+                            tar_path, staged_output, log=log, min_fs_size_mb=min_fs_size_mb
+                        )
+                        if manifest_path is not None:
+                            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+                            staged_manifest = manifest_path.with_name(
+                                f".{manifest_path.name}.{nonce}.tmp"
+                            )
+                            staged_manifest.write_text(_manifest_payload(oci_config or {}))
 
-                    if manifest_path is not None:
-                        _write_text_atomic(manifest_path, _manifest_payload(oci_config or {}))
+                        # Invalidate any prior sidecar before publishing the new disk/manifest pair
+                        # so a crash before recertification cannot certify the new disk under the
+                        # old hash/config.
+                        hash_sidecar.unlink(missing_ok=True)
+
+                        if staged_manifest is not None and target_output.exists():
+                            backup_output = target_output.with_name(
+                                f".{target_output.name}.{nonce}.bak"
+                            )
+                            os.replace(target_output, backup_output)
+
+                        try:
+                            os.replace(staged_output, target_output)
+                            if staged_manifest is not None and manifest_path is not None:
+                                os.replace(staged_manifest, manifest_path)
+                        except BaseException:
+                            if backup_output is not None and backup_output.exists():
+                                os.replace(backup_output, target_output)
+                            elif staged_manifest is not None:
+                                target_output.unlink(missing_ok=True)
+                            raise
+                    finally:
+                        staged_output.unlink(missing_ok=True)
+                        if staged_manifest is not None:
+                            staged_manifest.unlink(missing_ok=True)
+                        if backup_output is not None:
+                            backup_output.unlink(missing_ok=True)
 
                 finally:
                     log.info("[4/5] Cleaning up...")

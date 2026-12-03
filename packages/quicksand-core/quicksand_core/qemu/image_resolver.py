@@ -66,6 +66,19 @@ def _quicksand_kernel_artifacts(manifest: LocalImageManifest, arch: str) -> tupl
     return _get_quicksand_kernel(manifest.name, arch, expected_version=manifest.kernel_version)
 
 
+def _normalize_declared_arch(raw: object) -> str | None:
+    """Normalize a manifest ``arch`` value to an image arch (or lowercase string if unknown)."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        return Architecture.from_str(cleaned).image_arch
+    except ValueError:
+        return cleaned.lower()
+
+
 def _manifest_declared_arch(images_dir: Path) -> str | None:
     """Return normalized arch declared in ``manifest.json``, if any."""
     manifest_path = images_dir / FilePatterns.MANIFEST
@@ -75,14 +88,8 @@ def _manifest_declared_arch(images_dir: Path) -> str | None:
         import json
 
         data = json.loads(manifest_path.read_text())
-        if isinstance(data, dict) and isinstance(data.get("arch"), str):
-            raw_arch = data["arch"].strip()
-            if not raw_arch:
-                return None
-            try:
-                return Architecture.from_str(raw_arch).image_arch
-            except ValueError:
-                return raw_arch.lower()
+        if isinstance(data, dict):
+            return _normalize_declared_arch(data.get("arch"))
     except Exception:
         return None
     return None
@@ -148,19 +155,15 @@ def _load_packaged_image_config(images_dir: Path, *, arch: str | None = None) ->
         data = json.loads(manifest_path.read_text())
         if isinstance(data, dict) and arch and manifest_path.name == FilePatterns.MANIFEST:
             declared = data.get("arch")
-            if isinstance(declared, str) and declared:
-                try:
-                    norm_declared = Architecture.from_str(declared).image_arch
-                except ValueError:
-                    norm_declared = declared.strip().lower()
-                if norm_declared != arch:
-                    logger.warning(
-                        "Ignoring %s config declared for arch %r when resolving arch %r",
-                        manifest_path,
-                        declared,
-                        arch,
-                    )
-                    return ImageConfig()
+            norm_declared = _normalize_declared_arch(declared)
+            if norm_declared is not None and norm_declared != arch:
+                logger.warning(
+                    "Ignoring %s config declared for arch %r when resolving arch %r",
+                    manifest_path,
+                    declared,
+                    arch,
+                )
+                return ImageConfig()
         if isinstance(data, dict) and "config" in data and isinstance(data["config"], dict):
             return ImageConfig.model_validate(data["config"])
         return ImageConfig.model_validate(data)

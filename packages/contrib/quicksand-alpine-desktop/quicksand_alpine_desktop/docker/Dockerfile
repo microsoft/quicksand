@@ -29,7 +29,7 @@ RUN apk add --no-cache \
         'SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="QEMU*Tablet*", ENV{ID_INPUT_MOUSE}="1"' \
         'SUBSYSTEM=="input", KERNEL=="event*", TAG+="seat"' \
         > /etc/udev/rules.d/90-quicksand-input.rules \
-    && rm -rf /var/cache/apk/* /tmp/*
+    && rm -rf /var/cache/apk/* /tmp/* /etc/machine-id /var/lib/dbus/machine-id
 
 COPY xfwm4.xml xfce4-screensaver.xml xfce4-power-manager.xml /home/quicksand/.config/xfce4/xfconf/xfce-perchannel-xml/
 # Staged by hatch_build.py via extra_context_files (not checked into docker/).

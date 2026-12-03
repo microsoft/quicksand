@@ -1962,39 +1962,59 @@ def test_scaffold_rejects_reserved_shipped_image_name(tmp_path):
 
 
 def test_desktop_boot_hooks_avoid_cookie_in_argv_and_signal_ready():
-    """Desktop docker/boot hooks feed X11 cookie via stdin and mark /run/quicksand/desktop-ready."""
-    for rel in (
-        "packages/contrib/quicksand-alpine-desktop/quicksand_alpine_desktop/docker/boot",
-        "packages/contrib/quicksand-ubuntu-desktop/quicksand_ubuntu_desktop/docker/boot",
-    ):
-        text = (Path(__file__).resolve().parents[2] / rel).read_text()
-        assert 'xauth -f "$XAUTH_FILE" source -' in text
-        assert 'xauth -f "$XAUTH_FILE" add' not in text
-        assert 'grep -q "$COOKIE"' not in text
-        assert "/run/quicksand/desktop-ready" in text
-        assert "probe_desktop" in text
+    """Desktop boot hooks pass X11 cookie via stdin, clear machine-id, and signal desktop-ready."""
+    repo_root = Path(__file__).resolve().parents[2]
+    for pkg in ("quicksand-alpine-desktop", "quicksand-ubuntu-desktop"):
+        mod = pkg.replace("-", "_")
+        boot = (repo_root / "packages/contrib" / pkg / mod / "docker/boot").read_text()
+        dockerfile = (repo_root / "packages/contrib" / pkg / mod / "docker/Dockerfile").read_text()
+        assert 'xauth -f "$XAUTH_FILE" source -' in boot
+        assert 'xauth -f "$XAUTH_FILE" add' not in boot
+        assert 'grep -q "$COOKIE"' not in boot
+        assert "/run/quicksand/desktop-ready" in boot
+        assert "probe_desktop" in boot
+        assert "dbus-uuidgen --ensure=/etc/machine-id" in boot
+        assert "/etc/machine-id" in dockerfile
+        assert "/var/lib/dbus/machine-id" in dockerfile
 
 
 @pytest.mark.asyncio
 async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(monkeypatch):
-    """Desktop sandboxes check resolved lineage, effective boot_timeout, and safe cleanup."""
+    """Generic Sandbox and desktop subclasses wait for desktop readiness and clean up safely."""
     from types import SimpleNamespace
 
     from quicksand_alpine_desktop import AlpineDesktopSandbox
     from quicksand_core import Sandbox
     from quicksand_ubuntu_desktop import UbuntuDesktopSandbox
 
-    for cls, expected_name in (
-        (UbuntuDesktopSandbox, "ubuntu-desktop"),
-        (AlpineDesktopSandbox, "alpine-desktop"),
+    def _wire_fake_boot(sb, resolved_name: str, source: str):
+        async def _noop(*a, **kw):
+            pass
+
+        def _fake_resolve():
+            sb._image = SimpleNamespace(name=resolved_name, source=source)
+
+        monkeypatch.setattr(sb, "_resolve_image", _fake_resolve)
+        monkeypatch.setattr(sb, "_detect_accelerator", lambda: None)
+        monkeypatch.setattr(sb, "_load_runtime", lambda: None)
+        monkeypatch.setattr(sb, "_setup_disk", lambda: None)
+        monkeypatch.setattr(sb, "_launch_process", lambda: None)
+        monkeypatch.setattr(sb, "_connect_to_guest_agent", _noop)
+        monkeypatch.setattr(sb, "_get_console_output", lambda **kw: "")
+        monkeypatch.setattr(sb, "_parse_boot_sub_phases", lambda timing: None)
+        monkeypatch.setattr(sb, "_connect_to_qmp", _noop)
+        monkeypatch.setattr(sb, "_verify_live_base_after_boot", lambda: None)
+        monkeypatch.setattr(sb, "_post_boot_setup", _noop)
+
+    for sb, expected_name in (
+        (UbuntuDesktopSandbox(image="saved-gui", save="existing"), "ubuntu-desktop"),
+        (AlpineDesktopSandbox(image="saved-gui", save="existing"), "alpine-desktop"),
+        (Sandbox(image="ubuntu-desktop", enable_display=True), "ubuntu-desktop"),
+        (Sandbox(image="alpine-desktop", enable_display=True), "alpine-desktop"),
     ):
-        # Restoring a named save whose resolved parent is the shipped desktop package.
-        sb = cls(image="saved-gui", save="existing")
+        _wire_fake_boot(sb, expected_name, "package")
         cleaned_up = False
         saved = False
-
-        async def _fake_start(self, _name=expected_name):
-            self._image = SimpleNamespace(name=_name, source="package")
 
         async def _fake_cleanup():
             nonlocal cleaned_up
@@ -2011,8 +2031,7 @@ async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(mon
             _timeouts.append(kwargs["timeout"])
             return SimpleNamespace(exit_code=0, stdout="", stderr="")
 
-        monkeypatch.setattr(Sandbox, "start", _fake_start)
-        monkeypatch.setattr(cls, "boot_timeout", property(lambda self: 600.0))
+        monkeypatch.setattr(type(sb), "boot_timeout", property(lambda self: 600.0))
         monkeypatch.setattr(sb, "_cleanup", _fake_cleanup)
         monkeypatch.setattr(sb, "save", _fake_save)
         monkeypatch.setattr(sb, "execute", _fake_exec_ok)
@@ -2020,6 +2039,8 @@ async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(mon
         assert not cleaned_up
         assert not saved
         assert seen_timeouts == [605.0]
+
+        sb._is_running = False
 
         async def _fake_exec_fail(cmd, **kwargs):
             return SimpleNamespace(exit_code=1, stdout="", stderr="")
@@ -2030,22 +2051,19 @@ async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(mon
         assert cleaned_up
         assert not saved
 
-        # Local image shadowing the desktop name must not require the shipped sentinel.
-        shadow = cls()
-        exec_called = False
+    # Local image shadowing the desktop name must not require the shipped sentinel.
+    shadow = UbuntuDesktopSandbox()
+    _wire_fake_boot(shadow, "ubuntu-desktop", "local")
+    exec_called = False
 
-        async def _fake_start_local(self, _name=expected_name):
-            self._image = SimpleNamespace(name=_name, source="local")
+    async def _unexpected_exec(*a, **kw):
+        nonlocal exec_called
+        exec_called = True
+        return SimpleNamespace(exit_code=0, stdout="", stderr="")
 
-        async def _unexpected_exec(*a, **kw):
-            nonlocal exec_called
-            exec_called = True
-            return SimpleNamespace(exit_code=0, stdout="", stderr="")
-
-        monkeypatch.setattr(Sandbox, "start", _fake_start_local)
-        monkeypatch.setattr(shadow, "execute", _unexpected_exec)
-        await shadow.start()
-        assert not exec_called
+    monkeypatch.setattr(shadow, "execute", _unexpected_exec)
+    await shadow.start()
+    assert not exec_called
 
 
 def test_find_packaged_qcow2_rejects_ambiguous_arch_matches(tmp_path, monkeypatch):
@@ -2358,3 +2376,89 @@ def test_qemu_hook_bundles_x86_vgabios_and_linux_display_modules(tmp_path):
         "hw-display-virtio-vga.so",
     ]
     assert bundler.bundle_linux_module.call_count == 4
+
+
+def test_build_image_rolls_back_disk_when_manifest_publish_fails(tmp_path, monkeypatch):
+    """If publishing manifest_path fails, the prior qcow2 + manifest pair is preserved."""
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    (ctx / "Dockerfile").write_text("FROM scratch\n")
+    out = tmp_path / "out" / "image.qcow2"
+    manifest = tmp_path / "out" / "manifest.json"
+    out.parent.mkdir()
+    out.write_bytes(b"old-qcow2")
+    manifest.write_text('{"arch": "amd64", "config": {"env": ["OLD=1"]}}\n')
+
+    monkeypatch.setattr(build_mod, "_run_docker_build", lambda *a, **kw: None)
+    monkeypatch.setattr(build_mod, "_inspect_oci_config", lambda *a, **kw: {"env": ["NEW=1"]})
+    monkeypatch.setattr(
+        build_mod,
+        "_create_and_export_container",
+        lambda tag, tmpdir, platform=None: (tmpdir / "rootfs.tar").write_bytes(b"tar"),
+    )
+    monkeypatch.setattr(
+        build_mod,
+        "rootfs_tar_to_qcow2",
+        lambda tar, target, log=None, min_fs_size_mb=None: target.write_bytes(b"new-qcow2"),
+    )
+    monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
+
+    real_replace = build_mod.os.replace
+
+    def _fail_manifest_replace(src, dst):
+        if Path(dst) == manifest:
+            raise OSError("simulated manifest publish failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(build_mod.os, "replace", _fail_manifest_replace)
+
+    with pytest.raises(OSError, match="simulated manifest publish failure"):
+        build_mod.build_image(
+            ctx,
+            output_path=out,
+            manifest_path=manifest,
+            platform="linux/amd64",
+            force=True,
+        )
+
+    assert out.read_bytes() == b"old-qcow2"
+    assert '"OLD=1"' in manifest.read_text()
+    assert sorted(p.name for p in out.parent.iterdir()) == ["image.qcow2", "manifest.json"]
+
+
+def test_stage_build_context_copies_directory_xattrs_before_chmod(tmp_path, monkeypatch):
+    """_stage_build_context preserves user.* directory xattrs bottom-up before applying modes."""
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    sub = ctx / "dir"
+    sub.mkdir(parents=True)
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\n")
+    (sub / "f.txt").write_text("hi\n")
+
+    recorded: list[tuple[Path, str, bytes]] = []
+    monkeypatch.setattr(
+        build_mod.os,
+        "listxattr",
+        lambda p, follow_symlinks=False: ["user.tag", "system.ignored"] if Path(p) == sub else [],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        build_mod.os,
+        "getxattr",
+        lambda p, name, follow_symlinks=False: b"val",
+        raising=False,
+    )
+    monkeypatch.setattr(
+        build_mod.os,
+        "setxattr",
+        lambda p, name, val, follow_symlinks=False: recorded.append((Path(p), name, val)),
+        raising=False,
+    )
+
+    dest = tmp_path / "staged"
+    build_mod._stage_build_context(ctx, dest, dockerfile=df, extra_context_files={})
+    assert recorded == [(dest / "dir", "user.tag", b"val")]

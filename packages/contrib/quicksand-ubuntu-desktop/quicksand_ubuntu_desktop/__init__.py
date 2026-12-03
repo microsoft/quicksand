@@ -90,31 +90,7 @@ class UbuntuDesktopSandbox(Sandbox):
 
     async def wait_for_desktop(self, timeout: float | None = None) -> None:
         """Wait until the guest Xfce desktop session on :0 is ready."""
-        budget = float(self.boot_timeout) if timeout is None else float(timeout)
-        ticks = max(1, int(budget * 10))
-        result = await self.execute(
-            "i=0; while [ ! -f /run/quicksand/desktop-ready ] "
-            "|| [ ! -S /tmp/.X11-unix/X0 ] "
-            "|| [ ! -s /home/quicksand/.Xauthority ]; do "
-            f"[ $i -ge {ticks} ] && exit 1; sleep 0.1; i=$((i + 1)); done",
-            timeout=max(5.0, budget + 5.0),
-        )
-        if result.exit_code != 0:
-            raise TimeoutError(f"Guest X11 desktop (:0) did not become ready within {budget:.1f}s")
-
-    async def start(self) -> None:
-        await super().start()
-        if (
-            self.config.enable_display
-            and self._image is not None
-            and self._image.source == "package"
-            and self._image.name == "ubuntu-desktop"
-        ):
-            try:
-                await self.wait_for_desktop()
-            except BaseException:
-                await self._cleanup()
-                raise
+        await self._wait_for_shipped_desktop(timeout=timeout)
 
 
 __all__ = [

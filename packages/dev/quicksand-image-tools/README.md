@@ -9,7 +9,7 @@ pip install quick-sandbox
 quicksand install qemu dev
 ```
 
-`quicksand install qemu` bundles `qemu-img` (a system `qemu-img` on `PATH` works as an alternative). Docker must be installed and running for every command below.
+`quicksand install qemu` bundles `qemu-img` (a system `qemu-img` on `PATH` works as an alternative). Image-building commands require Docker; `quicksand dev scaffold` requires neither Docker nor QEMU.
 
 ## Build from a Docker image or Dockerfile
 

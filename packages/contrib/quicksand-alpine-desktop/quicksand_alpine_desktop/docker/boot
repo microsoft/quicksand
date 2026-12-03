@@ -27,7 +27,13 @@ fi
 rm -rf /run/dbus
 mkdir -p /run/dbus
 if command -v dbus-uuidgen >/dev/null 2>&1; then
-    dbus-uuidgen --ensure || echo "quicksand-boot: warning: dbus-uuidgen failed"
+    mkdir -p /var/lib/dbus
+    if [ ! -s /etc/machine-id ]; then
+        dbus-uuidgen --ensure=/etc/machine-id || echo "quicksand-boot: warning: dbus-uuidgen failed"
+    fi
+    if [ -s /etc/machine-id ] && [ ! -s /var/lib/dbus/machine-id ]; then
+        cp /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true
+    fi
 fi
 dbus-daemon --system --fork || echo "quicksand-boot: warning: dbus-daemon failed"
 
