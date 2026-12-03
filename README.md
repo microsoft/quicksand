@@ -7,7 +7,7 @@
 
 ![Quicksand](docs/banner-light.png)
 
-**Quicksand is Linux on wheels.** Install directly from PyPI (`pip install 'quick-sandbox[qemu,kernel]'`) and **boot any OCI or Docker container image in a real hardware-isolated Linux VM** on macOS, Windows, or Linux — **no Docker daemon, no root privileges, and no cloud required**.
+Install directly from PyPI (`pip install 'quick-sandbox[qemu,kernel]'`) and **boot any OCI or Docker container image in a real hardware-isolated Linux VM** on macOS, Windows, or Linux — **no Docker daemon, no root privileges, and no cloud required**.
 
 Built for sandboxing AI agents, Quicksand runs unmodified container images from Docker Hub, GHCR, MCR, ECR, or any OCI registry (including distroless and `scratch`), plus lightweight pre-built Alpine and Ubuntu [QEMU](https://www.qemu.org) VMs across x86_64 and ARM64, all through an async Python API.
 
