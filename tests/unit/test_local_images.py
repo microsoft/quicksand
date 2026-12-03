@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from quicksand_core._types import FilePatterns, LocalImageManifest, SandboxConfig, SaveManifest
@@ -52,7 +53,15 @@ def _write_local_image(
     return image_dir
 
 
-def _write_save(root: Path, name: str, *, parent: str) -> Path:
+def _write_save(
+    root: Path,
+    name: str,
+    *,
+    parent: str,
+    base_source: Literal["local", "package"] | None = "local",
+    base_sha256: str | None = None,
+    base_path: str | None = None,
+) -> Path:
     save_dir = root / ".quicksand" / FilePatterns.SAVES_DIR / name
     overlays = save_dir / FilePatterns.OVERLAYS_DIR
     overlays.mkdir(parents=True)
@@ -61,6 +70,9 @@ def _write_save(root: Path, name: str, *, parent: str) -> Path:
         version=SAVE_VERSION,
         config=SandboxConfig(image=parent),
         arch=str(_detect_architecture()),
+        base_source=base_source,
+        base_sha256=base_sha256,
+        base_path=base_path,
     )
     (save_dir / FilePatterns.MANIFEST).write_text(manifest.model_dump_json())
     return save_dir
@@ -373,6 +385,21 @@ class TestCleanNamed:
         assert not link.is_symlink()
         assert not gen_dir.exists()
 
+    def test_rejects_internal_dot_directories(self, home, workspace, monkeypatch):
+        from quicksand.cli import clean as clean_mod
+
+        monkeypatch.setattr(clean_mod, "LOCAL_DIR", workspace / ".quicksand")
+        monkeypatch.setattr(clean_mod, "GLOBAL_DIR", home / ".quicksand")
+        images_dir = workspace / ".quicksand" / FilePatterns.LOCAL_IMAGES_DIR
+        gen_dir = images_dir / ".generations" / "genimg.abc123"
+        gen_dir.mkdir(parents=True)
+        (gen_dir / "image.qcow2").write_bytes(b"qcow2")
+
+        for internal in (".generations", ".staging"):
+            with pytest.raises(ValueError, match="must not start with"):
+                clean_mod.clean_named(internal)
+        assert gen_dir.exists()
+
 
 class TestCrossArchResolutionAndSave:
     def test_list_local_images_deduplicates_when_cwd_is_home(self, home, monkeypatch):
@@ -389,11 +416,7 @@ class TestCrossArchResolutionAndSave:
         image_dir = _write_local_image(workspace, "rebuilt")
         orig_sha = _sha256_file(image_dir / FilePatterns.LOCAL_IMAGE_QCOW2)
 
-        save_dir = _write_save(workspace, "snap", parent="rebuilt")
-        manifest_path = save_dir / FilePatterns.MANIFEST
-        manifest = SaveManifest.model_validate_json(manifest_path.read_text())
-        manifest = manifest.model_copy(update={"base_sha256": orig_sha})
-        manifest_path.write_text(manifest.model_dump_json())
+        _write_save(workspace, "snap", parent="rebuilt", base_sha256=orig_sha)
 
         # Matches original disk -> loads cleanly
         resolved = ImageResolver().resolve("snap")
@@ -404,34 +427,133 @@ class TestCrossArchResolutionAndSave:
         with pytest.raises(RuntimeError, match="does not match the base disk"):
             ImageResolver().resolve("snap")
 
-    def test_step6_preserves_pristine_and_config_for_local_quicksand_prefixed_image(
+    def test_legacy_save_resolves_package_not_same_named_local_image(
         self, home, workspace, monkeypatch
     ):
-        from quicksand_core._types import ImageConfig
+        """A legacy pre-PR save (no base_source, no base_sha256) must resolve
+        to the packaged provider even if a local image has the same name."""
+        from types import SimpleNamespace
+
+        from quicksand_core._types import ResolvedImage
+        from quicksand_core.qemu import image_resolver
+
+        _write_local_image(workspace, "ubuntu")
+        pkg_disk = home / "pkg-ubuntu.qcow2"
+        pkg_disk.write_bytes(b"packaged-ubuntu")
+
+        class _FakeProvider:
+            def resolve(self, arch=None):
+                return ResolvedImage(name="ubuntu", chain=[pkg_disk])
+
+        fake_ep = SimpleNamespace(name="ubuntu", load=lambda: _FakeProvider())
+        monkeypatch.setattr(image_resolver, "entry_points", lambda *, group: [fake_ep])
+
+        _write_save(workspace, "legacy-snap", parent="ubuntu", base_source=None, base_sha256=None)
+        resolved = ImageResolver().resolve("legacy-snap")
+        assert resolved.chain[0] == pkg_disk
+        assert resolved.source == "package"
+
+    def test_save_from_explicit_workspace_image_reopens_from_different_cwd(
+        self, home, workspace, tmp_path
+    ):
+        from quicksand_core.qemu.image_resolver import _sha256_file
+
+        other_ws = tmp_path / "other-project"
+        other_ws.mkdir()
+        other_image = _write_local_image(other_ws, "custom-tool")
+        disk_sha = _sha256_file(other_image / FilePatterns.LOCAL_IMAGE_QCOW2)
+
+        # Boot from explicit path while cwd is `workspace`, save manifest records base_path.
+        boot_resolved = ImageResolver().resolve(str(other_image))
+        assert boot_resolved.source == "local"
+        assert boot_resolved.local_dir == other_image.resolve()
+
+        _write_save(
+            workspace,
+            "explicit-snap",
+            parent=boot_resolved.name,
+            base_source=boot_resolved.source,
+            base_sha256=disk_sha,
+            base_path=str(boot_resolved.local_dir),
+        )
+
+        restored = ImageResolver().resolve("explicit-snap")
+        assert (
+            restored.chain[0].resolve() == (other_image / FilePatterns.LOCAL_IMAGE_QCOW2).resolve()
+        )
+
+    def test_live_save_refuses_if_local_base_rebuilt_between_boot_and_save(self, home, workspace):
+        from quicksand_core.sandbox._saves import _verify_live_base_unchanged
+
+        images_dir = workspace / ".quicksand" / FilePatterns.LOCAL_IMAGES_DIR
+        gen1 = images_dir / ".generations" / "live.1"
+        gen2 = images_dir / ".generations" / "live.2"
+        gen1.mkdir(parents=True)
+        gen2.mkdir(parents=True)
+        for gen, data in ((gen1, b"disk-A"), (gen2, b"disk-B")):
+            (gen / FilePatterns.LOCAL_IMAGE_QCOW2).write_bytes(data)
+            (gen / "image.kernel").write_bytes(b"kernel")
+            (gen / FilePatterns.MANIFEST).write_text(
+                json.dumps(
+                    LocalImageManifest(
+                        version=LOCAL_IMAGE_VERSION,
+                        name="live",
+                        source="alpine:3.23",
+                        arch=HOST_ARCH,
+                    ).model_dump()
+                )
+            )
+
+        public = images_dir / "live"
+        public.symlink_to(Path(".generations") / gen1.name, target_is_directory=True)
+
+        # Boot resolves and pins chain[0] to gen1's concrete disk.
+        resolved = ImageResolver().resolve("live")
+        assert resolved.chain[0] == (gen1 / FilePatterns.LOCAL_IMAGE_QCOW2).resolve()
+        st = resolved.chain[0].stat()
+        boot_stat = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+        # Before rebuild: save check passes.
+        _verify_live_base_unchanged(resolved, boot_stat)
+
+        # Rebuild flips public symlink to gen2 (even if gen1 still exists on disk).
+        tmp_link = images_dir / "live.tmp"
+        tmp_link.symlink_to(Path(".generations") / gen2.name, target_is_directory=True)
+        tmp_link.replace(public)
+
+        with pytest.raises(RuntimeError, match="rebuilt or removed while this sandbox was running"):
+            _verify_live_base_unchanged(resolved, boot_stat)
+
+    def test_step6_and_aliased_entry_point_preserve_pristine_and_config(
+        self, home, workspace, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        from quicksand_core._types import ImageConfig, ResolvedImage
         from quicksand_core.host.arch import Architecture
         from quicksand_core.qemu import image_resolver
 
         other = "amd64" if Architecture.from_str("arm64") == Architecture.ARM64 else "arm64"
         monkeypatch.setattr(image_resolver, "_detect_architecture", lambda: Architecture.ARM64)
-        fake_kernel = home / "vmlinuz"
-        fake_initrd = home / "initrd"
-        fake_kernel.touch()
-        fake_initrd.touch()
-        monkeypatch.setattr(
-            image_resolver,
-            "_quicksand_kernel_artifacts",
-            lambda manifest, arch: (fake_kernel, fake_initrd),
-        )
-        _write_local_image(
-            home,
-            "quicksand-custom",
-            arch=other,
-            kernel=image_resolver.QUICKSAND_KERNEL,
-            config=ImageConfig(env={"FOO": "bar"}, workdir="/app"),
-        )
+        fake_disk = home / "pkg-custom.qcow2"
+        fake_disk.touch()
+
+        class _FakeProvider:
+            def resolve(self, arch=None):
+                return ResolvedImage(
+                    name="generic",
+                    chain=[fake_disk],
+                    pristine=True,
+                    config=ImageConfig(env={"FOO": "bar"}, workdir="/app"),
+                )
+
+        fake_ep = SimpleNamespace(name="quicksand-custom", load=lambda: _FakeProvider())
+        monkeypatch.setattr(image_resolver, "entry_points", lambda *, group: [fake_ep])
 
         resolved = ImageResolver().resolve("custom", arch=other)
+        assert resolved.name == "quicksand-custom"
         assert resolved.guest_arch == other
         assert resolved.pristine is True
+        assert resolved.source == "package"
         assert resolved.config is not None
         assert resolved.config.workdir == "/app"

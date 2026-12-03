@@ -13,6 +13,7 @@ Resolution order for string image references:
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import logging
 from importlib.metadata import entry_points
@@ -165,24 +166,16 @@ class ImageResolver:
             return self._resolve_local_image(image_dir, arch=arch)
 
         # 6. Entry points (quicksand.images)
-        result = self._resolve_base_by_name(image, arch=arch)
+        result = self._resolve_package_by_name(image, arch=arch)
         if result is None and not image.startswith("quicksand-"):
-            result = self._resolve_base_by_name(f"quicksand-{image}", arch=arch)
+            result = self._resolve_package_by_name(f"quicksand-{image}", arch=arch)
         if result is not None:
             # Tag with guest_arch when cross-building
             if arch is not None:
                 host_arch = _detect_architecture()
                 image_arch = Architecture.from_str(arch).image_arch
                 if image_arch != host_arch.image_arch:
-                    result = ResolvedImage(
-                        name=result.name,
-                        chain=result.chain,
-                        kernel=result.kernel,
-                        initrd=result.initrd,
-                        guest_arch=image_arch,
-                        pristine=result.pristine,
-                        config=result.config,
-                    )
+                    result = dataclasses.replace(result, guest_arch=image_arch)
             return result
 
         # 7. Fail
@@ -265,9 +258,12 @@ class ImageResolver:
                 host_arch,
             )
 
-        # Recursively resolve the parent image to get its full chain
+        # Resolve the parent image according to its recorded source. Legacy
+        # saves (no base_source and no base_sha256) predate local images and
+        # must resolve only via installed packages so a same-named local image
+        # cannot silently shadow the packaged backing disk.
         parent_name = manifest.config.image
-        parent_resolved = self._resolve_base_by_name(parent_name, arch=image_arch)
+        parent_resolved = self._resolve_save_parent(manifest, arch=image_arch)
 
         if parent_resolved is None:
             arch_msg = f" for {image_arch}" if image_arch else ""
@@ -307,7 +303,58 @@ class ImageResolver:
             guest_arch=image_arch or parent_resolved.guest_arch,
             pristine=parent_resolved.pristine,
             config=parent_resolved.config,
+            source=parent_resolved.source,
+            local_dir=parent_resolved.local_dir,
         )
+
+    def _resolve_save_parent(
+        self, manifest: SaveManifest, *, arch: str | None
+    ) -> ResolvedImage | None:
+        """Resolve a save's parent base image honoring ``base_source`` and ``base_path``."""
+        parent_name = manifest.config.image
+
+        # Legacy saves (no base_source and no base_sha256) and explicit
+        # package saves must only resolve via installed entry points.
+        if manifest.base_source == "package" or (
+            manifest.base_source is None and manifest.base_sha256 is None
+        ):
+            return self._resolve_package_by_name(parent_name, arch=arch)
+
+        candidates: list[ResolvedImage] = []
+        first_error: RuntimeError | None = None
+
+        local_dir = find_local_image_dir(parent_name)
+        if local_dir is not None:
+            try:
+                candidates.append(self._resolve_local_image(local_dir, arch=arch))
+            except RuntimeError as e:
+                first_error = e
+
+        if manifest.base_path:
+            explicit_dir = Path(manifest.base_path)
+            if is_local_image_dir(explicit_dir) and (
+                local_dir is None or explicit_dir.resolve() != local_dir.resolve()
+            ):
+                try:
+                    candidates.append(self._resolve_local_image(explicit_dir, arch=arch))
+                except RuntimeError as e:
+                    if first_error is None:
+                        first_error = e
+
+        if manifest.base_source is None:
+            pkg = self._resolve_package_by_name(parent_name, arch=arch)
+            if pkg is not None:
+                candidates.append(pkg)
+
+        if not candidates:
+            if first_error is not None:
+                raise first_error
+            return None
+        if manifest.base_sha256 is not None:
+            for candidate in candidates:
+                if _sha256_file(candidate.chain[0]) == manifest.base_sha256:
+                    return candidate
+        return candidates[0]
 
     # =================================================================
     # Internal: local image resolution
@@ -336,7 +383,11 @@ class ImageResolver:
                 f"version {LOCAL_IMAGE_VERSION}"
             )
 
-        qcow2 = image_dir / FilePatterns.LOCAL_IMAGE_QCOW2
+        # Pin symlinked generation directories to their concrete target so a
+        # rebuild while a VM runs cannot repoint chain[0] under a live overlay.
+        public_dir = image_dir.parent.resolve() / image_dir.name
+        concrete_dir = image_dir.resolve() if image_dir.is_symlink() else image_dir
+        qcow2 = concrete_dir / FilePatterns.LOCAL_IMAGE_QCOW2
 
         # A local image has exactly one architecture, so a requested arch that
         # differs from it cannot be honored.
@@ -394,6 +445,8 @@ class ImageResolver:
             guest_arch=guest_arch,
             pristine=pristine,
             config=manifest.config,
+            source="local",
+            local_dir=public_dir,
         )
 
     # =================================================================
@@ -401,37 +454,32 @@ class ImageResolver:
     # =================================================================
 
     @classmethod
-    def _resolve_base_by_name(cls, name: str, *, arch: str | None = None) -> ResolvedImage | None:
-        """Look up a base image by name: local image store first, then entry points.
-
-        Local images are checked first so that a save built on a local image
-        reloads against the same disk.
-        """
-        image_dir = find_local_image_dir(name)
-        if image_dir is not None:
-            return cls._resolve_local_image(image_dir, arch=arch)
-
+    def _resolve_package_by_name(
+        cls, name: str, *, arch: str | None = None
+    ) -> ResolvedImage | None:
+        """Look up a packaged base image by entry-point name."""
         for ep in entry_points(group="quicksand.images"):
             if ep.name != name:
                 continue
             try:
                 provider = ep.load()
                 result = provider.resolve(arch=arch)
-                if result.name != name:
-                    # Provider may return a generic name; override with the
-                    # entry-point name for consistency.
-                    result = ResolvedImage(
-                        name=name,
-                        chain=result.chain,
-                        kernel=result.kernel,
-                        initrd=result.initrd,
-                    )
+                if result.name != name or result.source != "package":
+                    result = dataclasses.replace(result, name=name, source="package")
                 logger.info("Resolved base image via entry point: %s", name)
                 return result
             except Exception:
                 logger.debug("Failed to load entry point %s", ep.name, exc_info=True)
                 continue
         return None
+
+    @classmethod
+    def _resolve_base_by_name(cls, name: str, *, arch: str | None = None) -> ResolvedImage | None:
+        """Look up a base image by name: local image store first, then entry points."""
+        image_dir = find_local_image_dir(name)
+        if image_dir is not None:
+            return cls._resolve_local_image(image_dir, arch=arch)
+        return cls._resolve_package_by_name(name, arch=arch)
 
     # =================================================================
     # Internal: utilities

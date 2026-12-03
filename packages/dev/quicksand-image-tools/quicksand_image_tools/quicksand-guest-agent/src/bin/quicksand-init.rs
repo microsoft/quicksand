@@ -799,7 +799,9 @@ mod imp {
         } else {
             Duration::from_secs(2)
         };
-        link_virtio_ports(port_timeout, net_disabled);
+        // Quicksand always attaches quicksand.agent.0, so wait for it to
+        // register and receive its VIRTIO_CONSOLE_PORT_NAME in all modes.
+        link_virtio_ports(port_timeout, true);
 
         bring_up_loopback();
         if net_disabled {
@@ -818,14 +820,12 @@ mod imp {
             }
         }
         // Re-scan in case a virtio-serial port appeared while mounting root.
-        link_virtio_ports(
-            if net_disabled {
-                Duration::from_secs(2)
-            } else {
-                Duration::ZERO
-            },
-            net_disabled,
-        );
+        // If ports exist without names yet (or serial is the only transport),
+        // wait briefly for QEMU's async VIRTIO_CONSOLE_PORT_NAME delivery.
+        let (total, linked) = link_virtio_ports_once();
+        if net_disabled || (!Path::new(AGENT_VIRTIO_PORT).exists() && total > linked) {
+            link_virtio_ports(Duration::from_secs(2), net_disabled);
+        }
         if let Err(e) = stage_agent(net_disabled) {
             log(&format!("FATAL: {}", e));
             loop {

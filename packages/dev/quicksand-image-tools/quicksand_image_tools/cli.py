@@ -356,6 +356,13 @@ def cmd_build_image(args: argparse.Namespace) -> int:
     if args.name:
         return cmd_build_image_named(args)
 
+    if getattr(args, "workspace", None) is not None or getattr(args, "pristine", None) is not None:
+        print(
+            "Error: --workspace, --pristine, and --provision require --name",
+            file=sys.stderr,
+        )
+        return 1
+
     dockerfile = Path(args.source)
     if not dockerfile.is_file():
         print(
@@ -371,6 +378,7 @@ def cmd_build_image(args: argparse.Namespace) -> int:
             dockerfile,
             output_path=args.output,
             cache_dir=args.cache_dir,
+            force=getattr(args, "rebuild", False),
             platform=args.platform,
         )
         print(f"Built image: {output_path}")

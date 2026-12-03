@@ -87,6 +87,7 @@ class Sandbox(
 
         # Resolution outputs (set during start)
         self._image: ResolvedImage | None = None
+        self._base_disk_stat: tuple[int, int, int, int] | None = None
         self._accel: ResolvedAccelerator | None = None
 
         # Runtime state

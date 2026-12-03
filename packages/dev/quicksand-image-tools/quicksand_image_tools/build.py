@@ -384,7 +384,7 @@ def _get_dir_stats(path: Path) -> tuple[int, int]:
         for name in files:
             fp = Path(root) / name
             try:
-                st = fp.lstat()
+                st = fp.stat(follow_symlinks=False)
             except OSError:
                 continue
             if stat.S_ISREG(st.st_mode):

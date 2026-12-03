@@ -177,7 +177,11 @@ def main() -> int:
             stdin=find.stdout,
             stdout=subprocess.PIPE,
         )
+        assert find.stdout is not None
+        find.stdout.close()
         gz = subprocess.Popen(["gzip", "-9"], stdin=cpio.stdout, stdout=f)
+        assert cpio.stdout is not None
+        cpio.stdout.close()
         gz.wait()
         if find.wait() or cpio.wait() or gz.returncode:
             print("cpio failed", file=sys.stderr)

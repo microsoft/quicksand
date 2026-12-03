@@ -6,10 +6,10 @@ This package provides development tools for building custom VM images for the [q
 
 ```bash
 pip install quick-sandbox
-quicksand install dev
+quicksand install qemu dev
 ```
 
-Docker must be installed and running for every command below.
+`quicksand install qemu` bundles `qemu-img` (a system `qemu-img` on `PATH` works as an alternative). Docker must be installed and running for every command below.
 
 ## Build from a Docker image or Dockerfile
 

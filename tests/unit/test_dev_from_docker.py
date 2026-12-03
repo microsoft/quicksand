@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -93,6 +94,12 @@ def fake_docker(monkeypatch):
     state = {"exists": True, "id": "sha256:111", "arch": "arm64"}
 
     monkeypatch.setattr(from_docker, "_require_docker", lambda: None)
+
+    @contextlib.contextmanager
+    def fake_pinned(ref):
+        yield ref
+
+    monkeypatch.setattr(from_docker, "_pinned_docker_ref", fake_pinned)
     monkeypatch.setattr(
         from_docker, "_docker_image_exists", lambda ref, *, platform=None: state["exists"]
     )
@@ -123,6 +130,10 @@ def fake_docker(monkeypatch):
     def fake_pull(ref, *, platform, force, log):
         if force or not state["exists"]:
             calls["pull"].append((ref, platform))
+            if platform:
+                parsed = from_docker._parse_platform_arch(platform)
+                if parsed:
+                    state["arch"] = parsed
 
     def fake_user_build(dockerfile, *, platform, pull=False, log):
         calls["build"].append((dockerfile, platform))
@@ -754,3 +765,137 @@ class TestDockerBuildHardening:
         assert gen2 != gen1
         assert gen2.exists()
         assert not gen1.exists()
+
+    def test_publish_generation_windows_symlink_replace_fallback(self, tmp_path, monkeypatch):
+        """When os.replace raises PermissionError on an existing directory symlink
+        (Windows WinError 5), _publish_generation falls back to a locked backup swap."""
+        images_root = tmp_path / "images"
+        gen_root = images_root / ".generations"
+        gen1 = gen_root / "img.1"
+        gen2 = gen_root / "img.2"
+        gen1.mkdir(parents=True)
+        gen2.mkdir(parents=True)
+        (gen1 / "image.qcow2").write_bytes(b"v1")
+        (gen2 / "image.qcow2").write_bytes(b"v2")
+
+        target = images_root / "img"
+        from_docker._publish_generation(gen1, target, generations_root=gen_root)
+        assert target.is_symlink()
+        assert (target / "image.qcow2").read_bytes() == b"v1"
+
+        real_replace = from_docker.os.replace
+
+        def win_like_replace(src, dst):
+            if Path(dst) == target and Path(dst).is_symlink():
+                raise PermissionError(13, "Access is denied")
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(from_docker.os, "replace", win_like_replace)
+        from_docker._publish_generation(gen2, target, generations_root=gen_root)
+
+        assert target.is_symlink()
+        assert (target / "image.qcow2").read_bytes() == b"v2"
+        assert not gen1.exists()
+
+    def test_publish_generation_no_symlink_privilege_fallback(self, tmp_path, monkeypatch):
+        """When creating symlinks fails (Windows without Developer Mode),
+        _publish_generation falls back to a locked directory swap."""
+        images_root = tmp_path / "images"
+        gen_root = images_root / ".generations"
+        gen1 = gen_root / "img.1"
+        gen2 = gen_root / "img.2"
+        gen1.mkdir(parents=True)
+        gen2.mkdir(parents=True)
+        (gen1 / "image.qcow2").write_bytes(b"v1")
+        (gen2 / "image.qcow2").write_bytes(b"v2")
+
+        def deny_symlink(self, *args, **kwargs):
+            raise OSError("privilege not held")
+
+        monkeypatch.setattr(Path, "symlink_to", deny_symlink)
+        target = images_root / "img"
+        from_docker._publish_generation(gen1, target, generations_root=gen_root)
+        assert target.is_dir() and not target.is_symlink()
+        assert (target / "image.qcow2").read_bytes() == b"v1"
+
+        from_docker._publish_generation(gen2, target, generations_root=gen_root)
+        assert target.is_dir() and not target.is_symlink()
+        assert (target / "image.qcow2").read_bytes() == b"v2"
+
+    def test_docker_inspect_falls_back_on_old_daemon_api_version(self, monkeypatch):
+        seen: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            seen.append(list(cmd))
+            if "--platform" in cmd:
+                return MagicMock(
+                    returncode=1,
+                    stdout="",
+                    stderr='Error response from daemon: "--platform" requires API version 1.49, '
+                    "but the Docker daemon API version is 1.48",
+                )
+            return MagicMock(returncode=0, stdout="amd64\n", stderr="")
+
+        monkeypatch.setattr(from_docker.subprocess, "run", fake_run)
+        assert from_docker._docker_image_exists("multi:latest", platform="linux/amd64") is True
+        assert from_docker._docker_image_arch("multi:latest", platform="linux/amd64") == "amd64"
+        assert any("--platform" in c for c in seen)
+        assert any("--platform" not in c for c in seen)
+
+    def test_provision_and_store_rejects_mismatched_arch_after_fallback(
+        self, tmp_path, fake_docker
+    ):
+        _, state = fake_docker
+        state["arch"] = "arm64"
+        with pytest.raises(RuntimeError, match="resolved to arm64, not requested platform"):
+            from_docker.build_image_from_docker(
+                "alpine:3.23",
+                "wrong-arch",
+                workspace=tmp_path,
+                platform="linux/amd64",
+                pristine=True,
+            )
+
+    def test_pinned_docker_ref_tags_and_cleans_up(self, monkeypatch):
+        docker_calls: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            docker_calls.append(list(cmd))
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(from_docker.subprocess, "run", fake_run)
+        with from_docker._pinned_docker_ref("python:3.12") as pinned:
+            assert pinned.startswith("quicksand-pinned:")
+            assert docker_calls[0] == ["docker", "tag", "python:3.12", pinned]
+
+        assert docker_calls[1] == ["docker", "rmi", "-f", pinned]
+
+    def test_raw_mode_cli_forwards_rebuild_and_rejects_named_only_flags(
+        self, tmp_path, monkeypatch
+    ):
+        from quicksand_image_tools import cli as tools_cli
+
+        df = tmp_path / "Dockerfile"
+        df.write_text("FROM quicksand/ubuntu-base:24.04.0\n")
+        out = tmp_path / "out.qcow2"
+        captured: dict = {}
+
+        def fake_build(dockerfile, **kwargs):
+            captured["dockerfile"] = dockerfile
+            captured.update(kwargs)
+            return out
+
+        monkeypatch.setattr(tools_cli, "build_image", fake_build)
+        monkeypatch.setattr(
+            "sys.argv",
+            ["quicksand-image-tools", "build-image", str(df), "-o", str(out), "--rebuild"],
+        )
+        assert tools_cli.main() == 0
+        assert captured["force"] is True
+
+        for bad_flag in (["--pristine"], ["--provision"], ["--workspace", str(tmp_path)]):
+            monkeypatch.setattr(
+                "sys.argv",
+                ["quicksand-image-tools", "build-image", str(df), "-o", str(out), *bad_flag],
+            )
+            assert tools_cli.main() == 1

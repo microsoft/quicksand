@@ -814,6 +814,14 @@ class ResolvedImage:
     # Runtime defaults recorded from the source Docker image (local images
     # only). ``execute`` applies ``env`` and ``workdir`` unless overridden.
     config: ImageConfig | None = None
+    # Origin of the base image ("local" store / explicit directory vs.
+    # "package" entry point). Persisted in saves so restore doesn't confuse
+    # packaged and local images that share a name.
+    source: Literal["local", "package"] | None = None
+    # Public directory of a local base image (e.g. ~/.quicksand/images/py312 or
+    # an explicit --workspace path), preserved for save verification and
+    # explicit-path restore fallback.
+    local_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -1045,6 +1053,8 @@ class SaveManifest(BaseModel):
     config: SandboxConfig
     arch: str | None = None
     base_sha256: str | None = None
+    base_source: Literal["local", "package"] | None = None
+    base_path: str | None = None
 
 
 class ImageConfig(BaseModel):

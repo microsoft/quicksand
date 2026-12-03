@@ -16,10 +16,41 @@ import logging
 import time
 from pathlib import Path
 
-from .._types import SaveManifest
+from .._types import FilePatterns, ResolvedImage, SaveManifest
 from ._protocol import _SandboxProtocol
 
 logger = logging.getLogger("quicksand.sandbox")
+
+
+def _verify_live_base_unchanged(
+    image: ResolvedImage,
+    expected_stat: tuple[int, int, int, int] | None,
+) -> None:
+    """Refuse saving if the VM's backing base disk was replaced or removed since boot."""
+    base = image.chain[0]
+    try:
+        st = base.stat()
+    except OSError as e:
+        raise RuntimeError(
+            f"Base image disk {base} was removed while this sandbox was running; "
+            "refusing to save an overlay whose backing disk is no longer present."
+        ) from e
+
+    if expected_stat is not None:
+        current_stat = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        if current_stat != expected_stat:
+            raise RuntimeError(
+                f"Base image disk {base} was replaced while this sandbox was running; "
+                "refusing to save an overlay against a different backing disk."
+            )
+
+    if image.local_dir is not None:
+        public_qcow2 = image.local_dir / FilePatterns.LOCAL_IMAGE_QCOW2
+        if not public_qcow2.exists() or public_qcow2.resolve() != base.resolve():
+            raise RuntimeError(
+                f"Local image '{image.name}' ({image.local_dir}) was rebuilt or removed while "
+                "this sandbox was running; refusing to save an overlay against a replaced base."
+            )
 
 
 class _SaveMixin(_SandboxProtocol):
@@ -91,6 +122,11 @@ class _SaveMixin(_SandboxProtocol):
         assert self._temp_dir is not None
         assert self._image is not None
 
+        # Verify the backing base disk QEMU booted from is still intact before
+        # touching guest state or pivoting the overlay.
+        expected_base_stat = getattr(self, "_base_disk_stat", None)
+        _verify_live_base_unchanged(self._image, expected_base_stat)
+
         # 1. Sync guest filesystem buffers and TRIM freed blocks so QEMU can
         #    deallocate qcow2 clusters. Native through the agent when it can.
         await self._guest_sync(timeout=60.0, trim=True)
@@ -151,11 +187,17 @@ class _SaveMixin(_SandboxProtocol):
             if self._image.guest_arch
             else str(_detect_architecture())
         )
+        base_sha256 = _sha256_file(base)
+        # Re-check after hashing so a concurrent rebuild during save cannot slip in.
+        _verify_live_base_unchanged(self._image, expected_base_stat)
+
         manifest = SaveManifest(
             version=SAVE_VERSION,
             config=save_config,
             arch=save_arch,
-            base_sha256=_sha256_file(base),
+            base_sha256=base_sha256,
+            base_source=self._image.source,
+            base_path=str(self._image.local_dir) if self._image.local_dir is not None else None,
         )
 
         writer = SaveWriter(name, workspace=workspace)

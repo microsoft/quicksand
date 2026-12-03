@@ -29,35 +29,88 @@ staff:x:50:
     // Named user
     let (name, pw) = resolve_user_spec("alice", passwd, group).unwrap();
     assert_eq!(name, "alice");
-    assert_eq!((pw.uid, pw.gid, pw.from_passwd), (1000, 1000, true));
+    assert_eq!(
+        (pw.uid, pw.gid, pw.from_passwd, pw.explicit_group),
+        (1000, 1000, true, false)
+    );
     assert_eq!(pw.home, "/home/alice");
 
     // Numeric UID present in /etc/passwd inherits passwd metadata
     let (name, pw) = resolve_user_spec("65532", passwd, group).unwrap();
     assert_eq!(name, "nonroot");
-    assert_eq!((pw.uid, pw.gid, pw.from_passwd), (65532, 65532, true));
+    assert_eq!(
+        (pw.uid, pw.gid, pw.from_passwd, pw.explicit_group),
+        (65532, 65532, true, false)
+    );
     assert_eq!(pw.home, "/home/nonroot");
 
     // Bare numeric UID absent from /etc/passwd (e.g. scratch/minimal container)
     let (name, pw) = resolve_user_spec("1234", passwd, group).unwrap();
     assert_eq!(name, "1234");
-    assert_eq!((pw.uid, pw.gid, pw.from_passwd), (1234, 1234, false));
+    assert_eq!(
+        (pw.uid, pw.gid, pw.from_passwd, pw.explicit_group),
+        (1234, 1234, false, false)
+    );
     assert_eq!(pw.home, "/");
 
-    // Numeric uid:gid override
+    // Numeric uid:gid override clears supplementary groups (explicit_group=true)
     let (name, pw) = resolve_user_spec("65532:50", passwd, group).unwrap();
     assert_eq!(name, "nonroot");
-    assert_eq!((pw.uid, pw.gid, pw.from_passwd), (65532, 50, true));
+    assert_eq!(
+        (pw.uid, pw.gid, pw.from_passwd, pw.explicit_group),
+        (65532, 50, true, true)
+    );
 
-    // Named user:group override
+    // Named user:group override clears supplementary groups (explicit_group=true)
     let (name, pw) = resolve_user_spec("alice:staff", passwd, group).unwrap();
     assert_eq!(name, "alice");
-    assert_eq!((pw.uid, pw.gid, pw.from_passwd), (1000, 50, true));
+    assert_eq!(
+        (pw.uid, pw.gid, pw.from_passwd, pw.explicit_group),
+        (1000, 50, true, true)
+    );
 
     // Unknown named user or group fails
     assert!(resolve_user_spec("nobody_here", passwd, group).is_err());
     assert!(resolve_user_spec("alice:nogroup", passwd, group).is_err());
     assert!(resolve_user_spec("", passwd, group).is_err());
+}
+
+#[test]
+fn configure_user_clears_supplementary_groups_for_explicit_group() {
+    // Only runnable when the test process has root privileges (e.g. in rust:alpine).
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+
+    // Without an explicit group, `root` loads its supplementary groups from /etc/group.
+    let root_only = resolve_user(&Some("root".to_string())).unwrap().unwrap();
+    let mut cmd_default = Command::new("/bin/sh");
+    cmd_default.args(["-c", "id -G"]);
+    configure_user(&mut cmd_default, Some("/"), Some(&root_only));
+    let out_default = cmd_default.output().unwrap();
+    assert!(out_default.status.success());
+    let default_groups: Vec<String> = String::from_utf8_lossy(&out_default.stdout)
+        .split_whitespace()
+        .map(|s| s.to_string())
+        .collect();
+    assert!(
+        default_groups.len() > 1,
+        "expected root to have supplementary groups, got {:?}",
+        default_groups
+    );
+
+    // With an explicit group (`root:65534`), supplementary groups must be cleared.
+    let explicit = resolve_user(&Some("root:65534".to_string())).unwrap().unwrap();
+    let mut cmd_explicit = Command::new("/bin/sh");
+    cmd_explicit.args(["-c", "id -G"]);
+    configure_user(&mut cmd_explicit, Some("/"), Some(&explicit));
+    let out_explicit = cmd_explicit.output().unwrap();
+    assert!(out_explicit.status.success());
+    let explicit_groups: Vec<String> = String::from_utf8_lossy(&out_explicit.stdout)
+        .split_whitespace()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(explicit_groups, vec!["65534".to_string()]);
 }
 
 #[test]

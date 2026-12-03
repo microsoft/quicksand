@@ -251,6 +251,10 @@ struct PwEntry {
     home: String,
     /// True when the account came from `/etc/passwd` (safe to pass to `initgroups`).
     from_passwd: bool,
+    /// True when the caller explicitly specified a group (`user:group` / `uid:gid`).
+    /// Per Docker/OCI semantics, an explicit group clears supplementary groups
+    /// rather than loading `/etc/group` memberships via `initgroups`.
+    explicit_group: bool,
 }
 
 /// Look up an existing user in /etc/passwd by name. Returns None if absent.
@@ -268,6 +272,7 @@ fn parse_passwd_by_name(content: &str, name: &str) -> Option<PwEntry> {
                 gid: f[3].parse().ok()?,
                 home: f[5].to_string(),
                 from_passwd: true,
+                explicit_group: false,
             });
         }
     }
@@ -285,6 +290,7 @@ fn parse_passwd_by_uid(content: &str, uid: u32) -> Option<(String, PwEntry)> {
                     gid: f[3].parse().ok()?,
                     home: f[5].to_string(),
                     from_passwd: true,
+                    explicit_group: false,
                 },
             ));
         }
@@ -422,6 +428,7 @@ fn create_user(name: &str) -> Result<PwEntry, String> {
         gid: id,
         home,
         from_passwd: true,
+        explicit_group: false,
     })
 }
 
@@ -471,6 +478,7 @@ fn resolve_user_spec(spec: &str, passwd: &str, group_file: &str) -> Result<(Stri
                     gid: uid,
                     home: "/".to_string(),
                     from_passwd: false,
+                    explicit_group: false,
                 },
             )
         }
@@ -490,6 +498,7 @@ fn resolve_user_spec(spec: &str, passwd: &str, group_file: &str) -> Result<(Stri
             return Err(format!("No such group: {}", g));
         };
         pw.gid = gid;
+        pw.explicit_group = true;
     }
 
     Ok((name, pw))
@@ -511,9 +520,10 @@ fn resolve_user(user: &Option<String>) -> Result<Option<(String, PwEntry)>, Stri
 /// Configure std commands and tokio commands (via `as_std_mut`) identically:
 /// explicit cwd overrides the user's home, and the child joins supplementary
 /// groups before dropping gid and uid. For bare numeric UIDs absent from
-/// `/etc/passwd`, supplementary groups are cleared instead of calling
-/// `initgroups`. The privilege drop happens only in pre_exec, while the forked
-/// child is still root.
+/// `/etc/passwd`, or when an explicit group (`user:group` / `uid:gid`) is
+/// supplied, supplementary groups are cleared instead of calling `initgroups`.
+/// The privilege drop happens only in pre_exec, while the forked child is
+/// still root.
 fn configure_user(cmd: &mut Command, cwd: Option<&str>, user_pw: Option<&(String, PwEntry)>) {
     if let Some(cwd) = cwd {
         cmd.current_dir(cwd);
@@ -523,14 +533,14 @@ fn configure_user(cmd: &mut Command, cwd: Option<&str>, user_pw: Option<&(String
     if let Some((name, pw)) = user_pw {
         let uid = pw.uid;
         let gid = pw.gid;
-        let from_passwd = pw.from_passwd;
+        let load_supplementary_groups = pw.from_passwd && !pw.explicit_group;
         let name_c = CString::new(name.as_str()).expect("validated username");
         cmd.env("HOME", &pw.home).env("USER", name).env("LOGNAME", name);
         unsafe {
             cmd.pre_exec(move || {
                 // `as _` adapts to the target's libc types (e.g. initgroups'
                 // basegroup is gid_t on Linux but c_int on macOS).
-                if from_passwd {
+                if load_supplementary_groups {
                     if libc::initgroups(name_c.as_ptr(), gid as _) != 0 {
                         return Err(std::io::Error::last_os_error());
                     }

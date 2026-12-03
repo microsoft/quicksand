@@ -62,14 +62,15 @@ def _validate_clean_name(name: str) -> str:
     """Ensure *name* is a single safe directory component (no path traversal)."""
     if (
         not name
-        or name in (".", "..")
+        or name.startswith(".")
         or "/" in name
         or "\\" in name
         or Path(name).name != name
         or Path(name).is_absolute()
     ):
         raise ValueError(
-            f"Invalid image or save name {name!r}: must be a single name with no path separators."
+            f"Invalid image or save name {name!r}: must be a single name with no path separators "
+            "and must not start with '.'."
         )
     return name
 

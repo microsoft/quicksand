@@ -212,90 +212,96 @@ def _provision_and_store(
     the manifest points at the quicksand-kernel package; otherwise the image
     is provisioned through the wrapper Dockerfile first.
     """
-    digest = _docker_image_id(base_ref, platform=platform)
-    image_arch = _docker_image_arch(base_ref, platform=platform)
-    image_config = _docker_image_config(base_ref, platform=platform)
+    with _pinned_docker_ref(base_ref) as pinned_ref:
+        digest = _docker_image_id(pinned_ref, platform=platform)
+        image_arch = _docker_image_arch(pinned_ref, platform=platform)
+        expected_arch = _parse_platform_arch(platform)
+        if expected_arch is not None and image_arch is not None and image_arch != expected_arch:
+            raise RuntimeError(
+                f"Docker image {base_ref} resolved to {image_arch}, not requested platform "
+                f"{platform}."
+            )
+        image_config = _docker_image_config(pinned_ref, platform=platform)
 
-    # If the user imported a local cross-arch tag without --platform, verify
-    # quicksand-kernel against the image's actual architecture rather than host.
-    if platform is None and image_arch is not None:
-        if pristine_requested is True:
-            kernel_version = _require_quicksand_kernel(f"linux/{image_arch}")
-        elif pristine_requested is None:
-            kernel_version = _quicksand_kernel_version(f"linux/{image_arch}")
+        # If the user imported a local cross-arch tag without --platform, verify
+        # quicksand-kernel against the image's actual architecture rather than host.
+        if platform is None and image_arch is not None:
+            if pristine_requested is True:
+                kernel_version = _require_quicksand_kernel(f"linux/{image_arch}")
+            elif pristine_requested is None:
+                kernel_version = _quicksand_kernel_version(f"linux/{image_arch}")
 
-    pristine = kernel_version is not None
-    # Preserve the image's actual architecture for downstream Docker operations
-    # (especially provisioned mode's rust:alpine agent build) even when the
-    # caller imported a local cross-arch tag without passing --platform.
-    effective_platform = platform or (f"linux/{image_arch}" if image_arch else None)
+        pristine = kernel_version is not None
+        # Preserve the image's actual architecture for downstream Docker operations
+        # (especially provisioned mode's rust:alpine agent build) even when the
+        # caller imported a local cross-arch tag without passing --platform.
+        effective_platform = platform or (f"linux/{image_arch}" if image_arch else None)
 
-    image_dir = local_images_root(workspace) / name
-    if not rebuild and _is_up_to_date(image_dir, digest, pristine=pristine, arch=image_arch):
-        log.info("Image '%s' is up to date (source %s); skipping build.", name, digest)
-        return image_dir
+        image_dir = local_images_root(workspace) / name
+        if not rebuild and _is_up_to_date(image_dir, digest, pristine=pristine, arch=image_arch):
+            log.info("Image '%s' is up to date (source %s); skipping build.", name, digest)
+            return image_dir
 
-    # Build into a private per-invocation immutable generation directory under
-    # .generations/ on the same filesystem so publication can atomically flip a
-    # relative symlink (zero window where the public image path is missing).
-    generations_root = image_dir.parent / ".generations"
-    generations_root.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f"{name}.", dir=generations_root))
+        # Build into a private per-invocation immutable generation directory under
+        # .generations/ on the same filesystem so publication can atomically flip a
+        # relative symlink (zero window where the public image path is missing).
+        generations_root = image_dir.parent / ".generations"
+        generations_root.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=f"{name}.", dir=generations_root))
 
-    try:
-        qcow2 = staging / FilePatterns.LOCAL_IMAGE_QCOW2
-        if pristine:
-            with tempfile.TemporaryDirectory(
-                prefix="quicksand-from-docker-", ignore_cleanup_errors=True
-            ) as tmp:
-                log.info("Exporting %s unmodified (boots with quicksand-kernel) ...", base_ref)
-                _create_and_export_container(base_ref, Path(tmp), platform=effective_platform)
-                rootfs_tar_to_qcow2(Path(tmp) / "rootfs.tar", qcow2, log=log)
-        else:
-            with tempfile.TemporaryDirectory(
-                prefix="quicksand-from-docker-", ignore_cleanup_errors=True
-            ) as tmp:
-                context = Path(tmp)
-                shutil.copytree(PROVISION_DIR, context / "provision")
-                wrapper = context / "Dockerfile"
-                wrapper.write_text(generate_wrapper_dockerfile(base_ref, digest=digest))
+        try:
+            qcow2 = staging / FilePatterns.LOCAL_IMAGE_QCOW2
+            if pristine:
+                with tempfile.TemporaryDirectory(
+                    prefix="quicksand-from-docker-", ignore_cleanup_errors=True
+                ) as tmp:
+                    log.info("Exporting %s unmodified (boots with quicksand-kernel) ...", base_ref)
+                    _create_and_export_container(pinned_ref, Path(tmp), platform=effective_platform)
+                    rootfs_tar_to_qcow2(Path(tmp) / "rootfs.tar", qcow2, log=log)
+            else:
+                with tempfile.TemporaryDirectory(
+                    prefix="quicksand-from-docker-", ignore_cleanup_errors=True
+                ) as tmp:
+                    context = Path(tmp)
+                    shutil.copytree(PROVISION_DIR, context / "provision")
+                    wrapper = context / "Dockerfile"
+                    wrapper.write_text(generate_wrapper_dockerfile(pinned_ref, digest=digest))
 
-                log.info("Provisioning %s as a quicksand guest ...", base_ref)
-                # pull=False: base_ref is already pulled or built locally
-                # (e.g. a user Dockerfile tag), so --pull would fail on it.
-                build_image(
-                    wrapper,
-                    output_path=qcow2,
-                    force=True,
-                    log=log,
-                    platform=effective_platform,
-                    pull=False,
-                )
+                    log.info("Provisioning %s as a quicksand guest ...", base_ref)
+                    # pull=False: pinned_ref is already local, so --pull would fail on it.
+                    build_image(
+                        wrapper,
+                        output_path=qcow2,
+                        force=True,
+                        log=log,
+                        platform=effective_platform,
+                        pull=False,
+                    )
 
-            # build_image leaves a cache sidecar next to explicit outputs; the
-            # manifest's digest is the cache key here, so drop it.
-            sidecar = staging / (FilePatterns.LOCAL_IMAGE_QCOW2 + ".buildhash")
-            sidecar.unlink(missing_ok=True)
+                # build_image leaves a cache sidecar next to explicit outputs; the
+                # manifest's digest is the cache key here, so drop it.
+                sidecar = staging / (FilePatterns.LOCAL_IMAGE_QCOW2 + ".buildhash")
+                sidecar.unlink(missing_ok=True)
 
-        manifest = LocalImageManifest(
-            version=LOCAL_IMAGE_VERSION,
-            name=name,
-            source=source_str,
-            arch=image_arch,
-            digest=digest,
-            created=_dt.datetime.now(_dt.UTC).isoformat(timespec="seconds"),
-            kernel=QUICKSAND_KERNEL if pristine else None,
-            kernel_version=kernel_version,
-            config=image_config,
-        )
-        (staging / FilePatterns.MANIFEST).write_text(
-            json.dumps(manifest.model_dump(), indent=2) + "\n"
-        )
+            manifest = LocalImageManifest(
+                version=LOCAL_IMAGE_VERSION,
+                name=name,
+                source=source_str,
+                arch=image_arch,
+                digest=digest,
+                created=_dt.datetime.now(_dt.UTC).isoformat(timespec="seconds"),
+                kernel=QUICKSAND_KERNEL if pristine else None,
+                kernel_version=kernel_version,
+                config=image_config,
+            )
+            (staging / FilePatterns.MANIFEST).write_text(
+                json.dumps(manifest.model_dump(), indent=2) + "\n"
+            )
 
-        _publish_generation(staging, image_dir, generations_root=generations_root)
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
+            _publish_generation(staging, image_dir, generations_root=generations_root)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
 
     log.info("Stored image '%s' at %s", name, image_dir)
     return image_dir
@@ -327,16 +333,30 @@ def _publish_lock(lock_path: Path) -> Iterator[None]:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
+def _remove_backup_entry(backup: Path) -> None:
+    """Remove a backup symlink or directory created during a locked swap."""
+    if backup.is_symlink():
+        try:
+            backup.unlink(missing_ok=True)
+        except OSError:
+            # Windows directory symlinks may require rmdir if unlink fails.
+            with contextlib.suppress(OSError):
+                backup.rmdir()
+    else:
+        shutil.rmtree(backup, ignore_errors=True)
+
+
 def _publish_generation(
     generation: Path, target: Path, *, generations_root: Path | None = None
 ) -> None:
-    """Atomically publish *generation* at *target* via a relative symlink.
+    """Publish *generation* at *target* via a relative symlink (atomic on POSIX).
 
-    On POSIX (and Windows with symlink privileges), replacing a symlink with
-    ``os.replace`` is atomic, so concurrent readers never observe a missing
-    image and an interrupted swap leaves either the previous complete
-    generation or the new one. Falls back to a locked directory swap when
-    symlinks cannot be created.
+    On POSIX, replacing a symlink with ``os.replace`` is atomic, so concurrent
+    readers never observe a missing image and an interrupted swap leaves either
+    the previous complete generation or the new one. On Windows, ``os.replace``
+    cannot overwrite an existing directory symlink (``WinError 5``), so
+    replacements use a locked backup-rename swap with rollback; hosts without
+    symlink privileges fall back to a locked directory swap.
     """
     gen_root = generations_root if generations_root is not None else target.parent / ".generations"
     staging_root = target.parent / ".staging"
@@ -360,11 +380,32 @@ def _publish_generation(
             resolved = target.resolve()
             if resolved.parent == gen_root.resolve() and resolved != generation.resolve():
                 old_gen = resolved
+            if os.name != "nt":
+                try:
+                    os.replace(tmp_link, target)
+                    if old_gen is not None:
+                        shutil.rmtree(old_gen, ignore_errors=True)
+                    return
+                except PermissionError:
+                    # Fall through to the locked backup-rename swap below.
+                    pass
+                except BaseException:
+                    _remove_backup_entry(tmp_link)
+                    raise
+            # Windows (or PermissionError replacing a directory symlink): swap
+            # via a backup name under the publish lock with rollback on error.
+            backup = staging_root / f"{target.name}.{uuid.uuid4().hex[:8]}.old"
+            target.rename(backup)
             try:
                 os.replace(tmp_link, target)
             except BaseException:
-                tmp_link.unlink(missing_ok=True)
+                _remove_backup_entry(tmp_link)
+                if (backup.exists() or backup.is_symlink()) and not (
+                    target.exists() or target.is_symlink()
+                ):
+                    backup.rename(target)
                 raise
+            _remove_backup_entry(backup)
             if old_gen is not None:
                 shutil.rmtree(old_gen, ignore_errors=True)
             return
@@ -376,8 +417,8 @@ def _publish_generation(
             try:
                 os.replace(tmp_link, target)
             except BaseException:
-                tmp_link.unlink(missing_ok=True)
-                if backup.exists() and not target.exists():
+                _remove_backup_entry(tmp_link)
+                if backup.exists() and not (target.exists() or target.is_symlink()):
                     backup.rename(target)
                 raise
             shutil.rmtree(backup, ignore_errors=True)
@@ -386,7 +427,7 @@ def _publish_generation(
         try:
             os.replace(tmp_link, target)
         except BaseException:
-            tmp_link.unlink(missing_ok=True)
+            _remove_backup_entry(tmp_link)
             raise
 
 
@@ -399,14 +440,15 @@ def _swap_directory_unlocked(staging: Path, target: Path, *, staging_root: Path)
     try:
         staging.rename(target)
     except BaseException:
-        if had_existing and (backup.exists() or backup.is_symlink()) and not target.exists():
+        if (
+            had_existing
+            and (backup.exists() or backup.is_symlink())
+            and not (target.exists() or target.is_symlink())
+        ):
             backup.rename(target)
         raise
     if had_existing:
-        if backup.is_symlink():
-            backup.unlink(missing_ok=True)
-        else:
-            shutil.rmtree(backup, ignore_errors=True)
+        _remove_backup_entry(backup)
 
 
 def _swap_directory(staging: Path, target: Path, *, staging_root: Path | None = None) -> None:
@@ -500,6 +542,35 @@ def _docker(args: list[str], *, error: str) -> str:
     return result.stdout.strip()
 
 
+@contextlib.contextmanager
+def _pinned_docker_ref(ref: str) -> Iterator[str]:
+    """Pin a mutable Docker tag to a private local tag across inspect and export.
+
+    Private ``quicksand-source:`` tags built from a Dockerfile are already
+    unique per invocation and are returned unchanged.
+    """
+    if ref.startswith("quicksand-source:"):
+        yield ref
+        return
+    tag = f"quicksand-pinned:{uuid.uuid4().hex[:12]}"
+    _docker(["tag", ref, tag], error=f"Docker image not found: {ref}")
+    try:
+        yield tag
+    finally:
+        with contextlib.suppress(OSError):
+            subprocess.run(["docker", "rmi", "-f", tag], capture_output=True)
+
+
+def _is_platform_flag_unsupported(detail: str) -> bool:
+    """True when ``docker image inspect --platform`` failed due to CLI/daemon version."""
+    lower = detail.lower()
+    return (
+        "unknown flag" in lower
+        or ("platform" in lower and "requires api version" in lower)
+        or ("flag provided but not defined" in lower and "platform" in lower)
+    )
+
+
 def _docker_inspect(
     ref: str, *, platform: str | None = None, fmt: str | None = None, error: str
 ) -> str:
@@ -511,7 +582,7 @@ def _docker_inspect(
         try:
             return _docker([*base_args, "--platform", platform, ref], error=error)
         except RuntimeError as e:
-            if "unknown flag" not in str(e).lower():
+            if not _is_platform_flag_unsupported(str(e)):
                 raise
     return _docker([*base_args, ref], error=error)
 
@@ -525,7 +596,7 @@ def _docker_image_exists(ref: str, *, platform: str | None = None) -> bool:
         )
         if result.returncode == 0:
             return True
-        if "unknown flag" not in (result.stderr or "").lower():
+        if not _is_platform_flag_unsupported(result.stderr or ""):
             return False
     result = subprocess.run(["docker", "image", "inspect", ref], capture_output=True)
     return result.returncode == 0

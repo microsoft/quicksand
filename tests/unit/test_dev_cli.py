@@ -364,6 +364,7 @@ class TestCmdBuildImage:
                 dockerfile,
                 output_path=None,
                 cache_dir=tmp_dir / "cache",
+                force=False,
                 platform=None,
             )
 
@@ -415,6 +416,7 @@ class TestCmdBuildImage:
                 dockerfile,
                 output_path=output,
                 cache_dir=None,
+                force=False,
                 platform=None,
             )
 

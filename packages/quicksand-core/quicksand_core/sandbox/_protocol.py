@@ -40,6 +40,7 @@ class _SandboxProtocol(Protocol):
     config: SandboxConfig
     _is_running: bool
     _image: ResolvedImage | None
+    _base_disk_stat: tuple[int, int, int, int] | None
     _accel: ResolvedAccelerator | None
     _overlay_path: Path | None
     _temp_dir: Path | None
