@@ -679,6 +679,75 @@ def test_context_hash_includes_qcow2_inputs_and_staging_honors_negations(tmp_pat
     assert not (staged / "run" / "daemon.sock").exists()
 
 
+def test_dockerignore_dot_slash_negation_and_dir_modes_in_staging(tmp_path):
+    """`!./app.py` is normalized per Docker semantics and staged dirs preserve POSIX modes."""
+    import os
+    import stat
+
+    from quicksand_image_tools.build import _context_hash, _stage_build_context
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\nCOPY . /app\n")
+    (ctx / ".dockerignore").write_text("*\n!./app.py\n!./secret\n!./secret/key\n")
+    app = ctx / "app.py"
+    app.write_text("v1\n")
+    secret = ctx / "secret"
+    secret.mkdir()
+    (secret / "key").write_text("k\n")
+    if os.name == "posix":
+        secret.chmod(0o700)
+
+    h1 = _context_hash(ctx, dockerfile=df)
+    app.write_text("v2\n")
+    h2 = _context_hash(ctx, dockerfile=df)
+    assert h1 != h2
+
+    staged = tmp_path / "staged"
+    _stage_build_context(ctx, staged, dockerfile=df, extra_context_files={"extra": b"1"})
+    assert (staged / "app.py").read_text() == "v2\n"
+    assert (staged / "secret" / "key").read_text() == "k\n"
+    if os.name == "posix":
+        assert stat.S_IMODE((staged / "secret").stat().st_mode) == 0o700
+
+
+def test_build_image_excludes_in_context_cache_dir(tmp_path, monkeypatch):
+    """In-context cache_dir is excluded from both hashing and Docker context (no rebuild loop)."""
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\nCOPY . /app\n")
+    cache = ctx / "cache"
+
+    docker_builds: list[Path] = []
+
+    def _fake_docker_build(df_p, build_ctx, tag, **kw):
+        assert not (build_ctx / "cache").exists()
+        docker_builds.append(build_ctx)
+
+    monkeypatch.setattr(build_mod.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(build_mod, "_run_docker_build", _fake_docker_build)
+    monkeypatch.setattr(
+        build_mod,
+        "_create_and_export_container",
+        lambda tag, tmpdir, platform=None: (tmpdir / "rootfs.tar").write_bytes(b"tar"),
+    )
+    monkeypatch.setattr(
+        build_mod,
+        "rootfs_tar_to_qcow2",
+        lambda tar, out, log=None, **kw: out.write_bytes(b"qcow2"),
+    )
+    monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
+
+    out1 = build_mod.build_image(df, cache_dir=cache)
+    out2 = build_mod.build_image(df, cache_dir=cache)
+    assert out1 == out2
+    assert len(docker_builds) == 1
+
+
 def test_agent_source_hash_ignores_ancestor_target_directory(tmp_path, monkeypatch):
     """_agent_source_hash only excludes `target/` relative to agent_dir, not ancestor dirs."""
     from quicksand_image_tools import build as build_mod

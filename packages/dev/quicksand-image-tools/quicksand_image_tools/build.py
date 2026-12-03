@@ -49,6 +49,8 @@ def _load_dockerignore_rules(
     context_dir: Path, *, dockerfile: Path | None = None
 ) -> tuple[Path | None, list[tuple[bool, str]]]:
     """Parse active dockerignore into ``(ignore_file, [(negated, pattern), ...])``."""
+    import posixpath
+
     ignore_file = _resolve_dockerignore_file(context_dir, dockerfile)
     if ignore_file is None:
         return None, []
@@ -60,9 +62,11 @@ def _load_dockerignore_rules(
         negated = line.startswith("!")
         if negated:
             line = line[1:].strip()
-        line = line.lstrip("/").rstrip("/")
-        if line:
-            rules.append((negated, line))
+        if not line:
+            continue
+        cleaned = posixpath.normpath(line.replace("\\", "/")).lstrip("/")
+        if cleaned and cleaned != ".":
+            rules.append((negated, cleaned))
     return ignore_file, rules
 
 
@@ -142,7 +146,7 @@ def _walk_context_entries(
 
     Honors ``<dockerfile>.dockerignore`` / ``.dockerignore`` including ``!``
     negations: ignored directories are descended only when negation rules exist,
-    and excluded files/sockets/FIFOs are never yielded.
+    and ignored entries are never yielded (callers skip non-regular files).
     """
     resolved_ctx = context_dir.resolve()
     df_rel: str | None = None
@@ -195,6 +199,7 @@ def _stage_build_context(
 ) -> None:
     """Copy non-ignored build-context entries to *dest_dir* and overlay *extra_context_files*."""
     dest_dir.mkdir(parents=True, exist_ok=True)
+    dir_modes: list[tuple[Path, int]] = []
     for src in _walk_context_entries(
         context_dir, dockerfile=dockerfile, exclude_paths=exclude_paths
     ):
@@ -206,6 +211,7 @@ def _stage_build_context(
             os.symlink(os.readlink(src), dst)
         elif stat.S_ISDIR(st.st_mode):
             dst.mkdir(parents=True, exist_ok=True)
+            dir_modes.append((dst, stat.S_IMODE(st.st_mode)))
         elif stat.S_ISREG(st.st_mode):
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
@@ -229,6 +235,10 @@ def _stage_build_context(
         if not dest.parent.resolve().is_relative_to(resolved_root):
             raise ValueError(f"Extra context path escapes build context: {rel_path!r}")
         dest.write_bytes(content)
+
+    # Restore original directory modes bottom-up after populating all files.
+    for dst, mode in reversed(dir_modes):
+        dst.chmod(mode)
 
 
 def _context_hash(
@@ -414,13 +424,18 @@ def build_image(
         raise RuntimeError(f"Dockerfile not found: {dockerfile_path}")
 
     context_dir = dockerfile_path.parent
+    resolved_ctx = context_dir.resolve()
     explicit_output = output_path is not None
     exclude_paths: set[Path] = set()
     if output_path is not None:
         exclude_paths.add(output_path)
         exclude_paths.add(output_path.with_name(output_path.name + ".buildhash"))
+    else:
+        exclude_paths.add(cache)
     if manifest_path is not None:
         exclude_paths.add(manifest_path)
+
+    in_context_excludes = {p for p in exclude_paths if p.resolve().is_relative_to(resolved_ctx)}
 
     content_hash = _context_hash(
         context_dir,
@@ -428,7 +443,7 @@ def build_image(
         extra_files=extra_context_files,
         platform=platform,
         min_fs_size_mb=min_fs_size_mb,
-        exclude_paths=exclude_paths,
+        exclude_paths=in_context_excludes,
     )
 
     if output_path is None:
@@ -459,14 +474,14 @@ def build_image(
     ) as tmpdir:
         tmpdir_path = Path(tmpdir)
 
-        if extra_context_files:
+        if extra_context_files or in_context_excludes:
             build_context = tmpdir_path / "context"
             _stage_build_context(
                 context_dir,
                 build_context,
                 dockerfile=dockerfile_path,
-                extra_context_files=extra_context_files,
-                exclude_paths=exclude_paths,
+                extra_context_files=extra_context_files or {},
+                exclude_paths=in_context_excludes,
             )
             effective_dockerfile = build_context / dockerfile_path.name
         else:
