@@ -1850,6 +1850,62 @@ def test_build_image_default_cache_retries_on_mid_build_context_change(tmp_path,
     assert result.with_name(result.name + ".buildhash").exists()
 
 
+def test_build_image_bounds_pre_build_context_change_retries(tmp_path, monkeypatch):
+    """Pre-build context mutation counts toward max_content_retries instead of looping forever."""
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    (ctx / "Dockerfile").write_text("FROM scratch\n")
+    cache_dir = tmp_path / "cache"
+
+    counter = 0
+
+    def _changing_hash(*a, **kw):
+        nonlocal counter
+        counter += 1
+        return f"{counter:016x}"
+
+    monkeypatch.setattr(build_mod, "_context_hash", _changing_hash)
+
+    with pytest.raises(RuntimeError, match="Build context kept changing"):
+        build_mod.build_image(ctx, cache_dir=cache_dir, platform="linux/amd64")
+    # 3 attempts * 2 hashes each (initial_hash + under-lock content_hash).
+    assert counter == 6
+
+
+def test_load_packaged_image_config_ignores_mismatched_generic_manifest_arch(tmp_path):
+    """Generic manifest.json declaring arm64 is ignored when resolving amd64."""
+    from quicksand_core.qemu.image_resolver import _load_packaged_image_config
+
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    (images_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "arch": "arm64",
+                "config": {"env": {"ARCH_PATH": "/opt/arm64"}, "workdir": "/arm64"},
+            }
+        )
+    )
+
+    arm_cfg = _load_packaged_image_config(images_dir, arch="arm64")
+    assert arm_cfg.workdir == "/arm64"
+    assert arm_cfg.env == {"ARCH_PATH": "/opt/arm64"}
+
+    amd_cfg = _load_packaged_image_config(images_dir, arch="amd64")
+    assert amd_cfg.workdir is None
+    assert amd_cfg.env == {}
+
+
+def test_scaffold_rejects_reserved_shipped_image_name(tmp_path):
+    """Scaffolding a package whose derived image name collides with a shipped image raises."""
+    from quicksand_image_tools.scaffold import scaffold
+
+    with pytest.raises(ValueError, match="conflicts with a reserved or shipped"):
+        scaffold("quicksand-ubuntu", output_dir=tmp_path / "out")
+
+
 def test_dockerignore_char_class_escaping_and_unknown_posix_class():
     """Literal specials in [...] don't emit FutureWarning and unknown [:class:] raises."""
     import warnings

@@ -124,7 +124,7 @@ await sb.execute("chromium-browser 'https://example.com' </dev/null >/dev/null 2
 
 **Take a screenshot after a command:**
 ```python
-await sb.execute("xdg-open /mnt/data/document.pdf </dev/null >/dev/null 2>&1 &", user="quicksand")
+await sb.execute("firefox-esr /mnt/data/document.pdf </dev/null >/dev/null 2>&1 &", user="quicksand")
 import asyncio; await asyncio.sleep(2)
 await sb.screenshot("document.png")
 ```

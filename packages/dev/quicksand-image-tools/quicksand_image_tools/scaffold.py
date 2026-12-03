@@ -65,6 +65,23 @@ def scaffold(
 
     title = _to_title(name)
     image_name = name.removeprefix("quicksand-") or name
+    _reserved_image_names = {
+        "ubuntu",
+        "alpine",
+        "agent",
+        "cua",
+        "ubuntu-desktop",
+        "alpine-desktop",
+        "kernel",
+        "qemu",
+        "dev",
+        "all",
+    }
+    if image_name in _reserved_image_names:
+        raise ValueError(
+            f"Image name {image_name!r} (derived from {name!r}) conflicts with a reserved or "
+            "shipped quicksand image name; choose a distinct package name"
+        )
     class_name = f"{title}Sandbox"
 
     pkg_dir = dest / pkg_under

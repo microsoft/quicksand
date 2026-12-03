@@ -134,6 +134,22 @@ def _load_packaged_image_config(images_dir: Path, *, arch: str | None = None) ->
         import json
 
         data = json.loads(manifest_path.read_text())
+        if isinstance(data, dict) and arch and manifest_path.name == FilePatterns.MANIFEST:
+            declared = data.get("arch")
+            if isinstance(declared, str) and declared:
+                norm_declared = (
+                    "arm64"
+                    if declared == "aarch64"
+                    else ("amd64" if declared == "x86_64" else declared)
+                )
+                if norm_declared != arch:
+                    logger.warning(
+                        "Ignoring %s config declared for arch %r when resolving arch %r",
+                        manifest_path,
+                        declared,
+                        arch,
+                    )
+                    return ImageConfig()
         if isinstance(data, dict) and "config" in data and isinstance(data["config"], dict):
             return ImageConfig.model_validate(data["config"])
         return ImageConfig.model_validate(data)
@@ -715,7 +731,8 @@ class ImageResolver:
         ):
             try:
                 cand = self._resolve_package_by_name(parent_name, arch=arch)
-            except FileNotFoundError:
+            except FileNotFoundError as exc:
+                logger.warning("Failed to resolve package parent %r: %s", parent_name, exc)
                 return None, {}, [], None
             if cand is None:
                 return None, {}, [], None

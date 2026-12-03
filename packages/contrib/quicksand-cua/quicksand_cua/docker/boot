@@ -11,6 +11,8 @@ keep_alive() {
     (
         while true; do
             "$@" >/dev/null 2>&1
+            rc=$?
+            echo "quicksand-boot: $1 exited ($rc), restarting in ${delay}s"
             sleep "$delay"
         done
     ) &

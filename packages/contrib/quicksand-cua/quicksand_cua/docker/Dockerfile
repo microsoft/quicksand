@@ -67,6 +67,7 @@ RUN --mount=type=secret,id=python_indexes \
     && rm -rf /opt/playwright/chromium_headless_shell-* \
     && rm -f /usr/lib/*/libvulkan_*.so* /usr/lib/*/libnode.so*
 
+# Staged by hatch_build.py via extra_context_files (not checked into docker/).
 COPY quicksand-ca-distrust.json /etc/opt/chrome_for_testing/policies/managed/quicksand-ca-distrust.json
 COPY boot /etc/quicksand/boot
 RUN chmod 0644 /etc/opt/chrome_for_testing/policies/managed/quicksand-ca-distrust.json \

@@ -919,6 +919,8 @@ def build_image(
         if not explicit_output:
             initial_hash: str | None = _compute_hash()
             if sensitive_python_index:
+                # Uncached per-invocation path so credentialed/query indexes never collide
+                # or reuse stale disks. Callers wanting repeatable builds should pass output_path.
                 target_output = cache / f"custom-{initial_hash}-{uuid.uuid4().hex[:8]}.qcow2"
             else:
                 target_output = cache / f"custom-{initial_hash}.qcow2"
@@ -937,6 +939,15 @@ def build_image(
                 # Context changed while waiting for initial_hash's lock; retry
                 # under the new hash's filename and lock instead of overwriting
                 # custom-<initial_hash>.qcow2 with different contents.
+                content_retries += 1
+                if content_retries >= max_content_retries:
+                    raise RuntimeError(
+                        "Build context kept changing during build after "
+                        f"{max_content_retries} attempts"
+                    )
+                log.warning(
+                    "Build context changed before build started; retrying under updated cache key"
+                )
                 continue
 
             # Check cache: require matching .buildhash (and cached OCI config if requested).

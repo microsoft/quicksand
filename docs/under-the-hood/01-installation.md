@@ -83,7 +83,7 @@ operating systems. Retag runs only on `RETAG_RUNNERS`; these are the two image b
 | Runner | Builds | Retag produces |
 |--------|--------|----------------|
 | `[linux, x64]` | `manylinux_2_17_x86_64` | + `macosx_10_13_x86_64`, `win_amd64` |
-| `[macos, arm64]` | `macosx_11_0_arm64` | + `manylinux_2_17_aarch64`, `win_arm64` |
+| `[linux, arm64]` | `manylinux_2_17_aarch64` | + `macosx_11_0_arm64`, `win_arm64` |
 
 #### quicksand-qemu: host → pip install
 
