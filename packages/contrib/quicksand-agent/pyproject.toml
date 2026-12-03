@@ -1,6 +1,6 @@
 [project]
 name = "quicksand-agent"
-version = "0.5.0"
+version = "0.5.1.dev0"
 description = "Pre-built Ubuntu Python agent VM image for quicksand"
 readme = "README.md"
 requires-python = ">=3.11"
