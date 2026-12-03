@@ -16,7 +16,7 @@
 
 ## 🚀 Recent Releases
 
-- **quick-sandbox v0.14.0a0 / quicksand-core v0.15.0a0 / quicksand-kernel v0.1.0a0** (2026-12-03, *alpha pre-release*)
+- **quick-sandbox v0.14.0a0 / quicksand-core v0.15.0a0 / quicksand-kernel v0.1.0a0** (2026-12-03, *alpha pre-release*). Install with `pip install --pre 'quick-sandbox[qemu,kernel]'`.
   - 📦 **Dockerless OCI images:** Pull and boot container images directly from Docker Hub, GHCR, or any OCI registry via `Sandbox(image="docker://...")`, without Docker even installed.
   - 🪶 **Smaller, unified images:** All shipped images now share `quicksand-kernel`, shrinking Alpine to ~8 MB and Ubuntu to ~48 MB (now published directly on PyPI).
 - **quick-sandbox v0.13.0 / quicksand-core v0.14.0** (2026-10-14)
