@@ -45,6 +45,7 @@ OCI `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, and `CMD` from the Dockerfile are ca
 cd quicksand-mylinux
 uv build
 uv pip install dist/*.whl
+cd ..  # run from outside the source tree so Python imports the installed wheel
 ```
 
 The hatch build hook runs `quicksand_image_tools.build_image()` automatically: Docker build, export rootfs, create ext4, convert to qcow2, and write `manifest.json`. No KVM or QEMU is needed at build time.

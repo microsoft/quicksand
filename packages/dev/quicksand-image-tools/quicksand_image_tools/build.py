@@ -343,6 +343,31 @@ def _copy_xattrs(src: Path, dst: Path) -> None:
             continue
 
 
+def _reject_ignore_file_overrides(
+    context_dir: Path,
+    dockerfile: Path,
+    extra_context_files: dict[str, bytes] | None,
+) -> None:
+    """Reject ``extra_context_files`` entries that would override the active ``.dockerignore``."""
+    if not extra_context_files:
+        return
+    import posixpath
+
+    blocked = {".dockerignore"}
+    try:
+        df_rel = dockerfile.resolve().relative_to(context_dir.resolve()).as_posix()
+        blocked.add(f"{df_rel}.dockerignore")
+    except ValueError:
+        pass
+    for rel_path in extra_context_files:
+        norm = posixpath.normpath(rel_path.replace("\\", "/")).lstrip("/")
+        if norm in blocked:
+            raise ValueError(
+                f"extra_context_files cannot override the active ignore file {norm!r}; "
+                "edit the ignore file in the build context directly."
+            )
+
+
 def _stage_build_context(
     context_dir: Path,
     dest_dir: Path,
@@ -352,6 +377,7 @@ def _stage_build_context(
     exclude_paths: set[Path] | None = None,
 ) -> None:
     """Copy non-ignored build-context entries to *dest_dir* and overlay *extra_context_files*."""
+    _reject_ignore_file_overrides(context_dir, dockerfile, extra_context_files)
     dest_dir.mkdir(parents=True, exist_ok=True)
     dir_meta: list[tuple[Path, Path, int]] = []
     seen_inodes: dict[tuple[int, int], Path] = {}
@@ -923,11 +949,19 @@ def build_image(
     ).strip() or _default_host_platform()
     target_arch = _platform_image_arch(effective_platform)
 
-    def _manifest_payload(cfg: dict) -> str:
+    def _file_sha256(path: Path) -> str:
+        with path.open("rb") as f:
+            return hashlib.file_digest(f, "sha256").hexdigest()
+
+    def _manifest_payload(cfg: dict, *, image_path: Path | None = None) -> str:
         payload: dict[str, object] = {"config": cfg}
         if target_arch is not None:
             payload["arch"] = target_arch
+        if image_path is not None and image_path.is_file():
+            payload["image_sha256"] = _file_sha256(image_path)
         return json.dumps(payload, indent=2) + "\n"
+
+    _reject_ignore_file_overrides(context_dir, dockerfile_path, extra_context_files)
 
     def _compute_hash() -> str:
         return _context_hash(
@@ -1004,7 +1038,10 @@ def build_image(
                     log.info("Rebuilding image (%s): %s", reason, target_output)
                 else:
                     if manifest_path is not None:
-                        _write_text_atomic(manifest_path, _manifest_payload(cached_config or {}))
+                        _write_text_atomic(
+                            manifest_path,
+                            _manifest_payload(cached_config or {}, image_path=target_output),
+                        )
                     log.info("Using cached image: %s", target_output)
                     return target_output
 
@@ -1095,7 +1132,9 @@ def build_image(
                             staged_manifest = manifest_path.with_name(
                                 f".{manifest_path.name}.{nonce}.tmp"
                             )
-                            staged_manifest.write_text(_manifest_payload(oci_config or {}))
+                            staged_manifest.write_text(
+                                _manifest_payload(oci_config or {}, image_path=staged_output)
+                            )
 
                         # Invalidate any prior sidecar before publishing the new disk/manifest pair
                         # so a crash before recertification cannot certify the new disk under the
@@ -1172,7 +1211,7 @@ def build_image(
 
 
 def _python_index_redactions() -> list[tuple[str, str]]:
-    """Return ``(secret_text, replacement)`` pairs to scrub sensitive index URLs from logs."""
+    """Return ``(secret_text, replacement)`` pairs to scrub forwarded index URLs from logs."""
     from urllib.parse import unquote, urlsplit
 
     pairs: list[tuple[str, str]] = []
@@ -1183,10 +1222,19 @@ def _python_index_redactions() -> list[tuple[str, str]]:
         for tok in raw.split():
             _, url = _split_named_index_token(tok)
             parsed = urlsplit(url)
+            if not parsed.scheme:
+                continue
+            host = parsed.hostname or ""
+            try:
+                port = f":{parsed.port}" if parsed.port else ""
+            except ValueError:
+                port = ""
+            # Always redact the full URL (including path tokens like Cloudsmith URLs) to host-only.
+            host_only = f"{parsed.scheme}://{host}{port}/<redacted>"
+            pairs.append((url, host_only))
+            if url.endswith("/"):
+                pairs.append((url.rstrip("/"), host_only))
             if parsed.username is not None or parsed.password is not None or parsed.query:
-                sanitized = _sanitize_index_url(tok)
-                _, sanitized_url = _split_named_index_token(sanitized)
-                pairs.append((url, sanitized_url))
                 if parsed.query:
                     pairs.append((f"?{parsed.query}", "?<redacted>"))
                 for raw_pw in (

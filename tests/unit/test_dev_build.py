@@ -2504,3 +2504,77 @@ def test_parse_boot_sub_phases_recognizes_quicksand_init():
     Sandbox._parse_boot_sub_phases(timing)
     assert timing.kernel_boot_s == 0.4
     assert timing.agent_startup_s is not None
+
+
+def test_python_index_redactions_scrub_path_tokenized_urls(monkeypatch):
+    """Forwarded index URLs with path tokens (no userinfo/query) are redacted to host-only."""
+    from quicksand_image_tools import build as build_mod
+
+    for var in build_mod._PYTHON_INDEX_VARIABLES:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv(
+        "PIP_EXTRA_INDEX_URL",
+        "https://dl.cloudsmith.io/SECRET_ENTITLEMENT_TOKEN/org/repo/python/simple/",
+    )
+
+    redactions = build_mod._python_index_redactions()
+    line = (
+        "Looking in indexes: https://pypi.org/simple, "
+        "https://dl.cloudsmith.io/SECRET_ENTITLEMENT_TOKEN/org/repo/python/simple"
+    )
+    for secret, repl in redactions:
+        line = line.replace(secret, repl)
+    assert "SECRET_ENTITLEMENT_TOKEN" not in line
+    assert "https://dl.cloudsmith.io/<redacted>" in line
+
+
+def test_stage_build_context_rejects_dockerignore_override(tmp_path):
+    """extra_context_files cannot override .dockerignore or <dockerfile>.dockerignore."""
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\n")
+
+    for bad_name in (".dockerignore", "Dockerfile.dockerignore"):
+        with pytest.raises(ValueError, match="cannot override the active ignore file"):
+            build_mod._stage_build_context(
+                ctx, tmp_path / "out", dockerfile=df, extra_context_files={bad_name: b""}
+            )
+
+
+def test_resolve_packaged_image_checks_standalone_qcow2_and_manifest_sha256(tmp_path, monkeypatch):
+    """resolve_packaged_image rejects backing-file qcow2s and disk/manifest sha256 mismatches."""
+    import json
+    import struct
+
+    from quicksand_core.qemu import image_resolver as ir
+
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    disk = images_dir / "demo-amd64.qcow2"
+    # Minimal valid standalone qcow2 header (no backing file, no external data file).
+    standalone_hdr = bytearray(104)
+    standalone_hdr[0:4] = b"QFI\xfb"
+    struct.pack_into(">I", standalone_hdr, 4, 3)  # version 3
+    disk.write_bytes(bytes(standalone_hdr))
+    (images_dir / "manifest.json").write_text(
+        json.dumps({"arch": "amd64", "image_sha256": "0" * 64, "config": {}})
+    )
+
+    monkeypatch.setattr(
+        ir, "_get_quicksand_kernel", lambda name, arch: (tmp_path / "vmlinuz", tmp_path / "initrd")
+    )
+
+    with pytest.raises(RuntimeError, match="does not match manifest"):
+        ir.resolve_packaged_image("demo", "quicksand-demo", images_dir, arch="amd64")
+
+    # Write a qcow2 header with a non-zero backing_file_offset -> rejected before manifest check.
+    backing_hdr = bytearray(standalone_hdr)
+    struct.pack_into(">Q", backing_hdr, 8, 104)  # backing_file_offset
+    struct.pack_into(">I", backing_hdr, 16, 4)  # backing_file_size
+    disk.write_bytes(bytes(backing_hdr) + b"base")
+
+    with pytest.raises(ValueError, match="backing"):
+        ir.resolve_packaged_image("demo", "quicksand-demo", images_dir, arch="amd64")

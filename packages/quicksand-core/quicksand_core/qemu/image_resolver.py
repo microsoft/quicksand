@@ -140,7 +140,12 @@ def _find_packaged_qcow2(
     return None
 
 
-def _load_packaged_image_config(images_dir: Path, *, arch: str | None = None) -> ImageConfig:
+def _load_packaged_image_config(
+    images_dir: Path,
+    *,
+    arch: str | None = None,
+    image_path: Path | None = None,
+) -> ImageConfig:
     """Load optional OCI image config from ``manifest.json`` (or ``manifest-<arch>.json``)."""
     candidates: list[Path] = []
     if arch:
@@ -164,9 +169,26 @@ def _load_packaged_image_config(images_dir: Path, *, arch: str | None = None) ->
                     arch,
                 )
                 return ImageConfig()
+        if (
+            isinstance(data, dict)
+            and image_path is not None
+            and isinstance(data.get("image_sha256"), str)
+            and data["image_sha256"]
+        ):
+            expected_sha = data["image_sha256"].strip().lower()
+            with image_path.open("rb") as f:
+                actual_sha = hashlib.file_digest(f, "sha256").hexdigest()
+            if actual_sha != expected_sha:
+                raise RuntimeError(
+                    f"Packaged image {image_path} does not match manifest {manifest_path} "
+                    f"(expected sha256 {expected_sha[:12]}..., got {actual_sha[:12]}...). "
+                    "Rebuild or reinstall the image package."
+                )
         if isinstance(data, dict) and "config" in data and isinstance(data["config"], dict):
             return ImageConfig.model_validate(data["config"])
         return ImageConfig.model_validate(data)
+    except RuntimeError:
+        raise
     except Exception:
         logger.warning("Ignoring unreadable image config in %s", manifest_path, exc_info=True)
         return ImageConfig()
@@ -256,8 +278,11 @@ def resolve_packaged_image(
             f"  quicksand install {package_name}"
         )
 
+    _validate_standalone_qcow2(image_path)
     kernel, initrd = _get_quicksand_kernel(name, resolved_arch)
-    image_config = _load_packaged_image_config(images_dir, arch=resolved_arch)
+    image_config = _load_packaged_image_config(
+        images_dir, arch=resolved_arch, image_path=image_path
+    )
     return ResolvedImage(
         name=name,
         chain=[image_path],
@@ -679,11 +704,16 @@ class ImageResolver:
 
         if parent_resolved is None:
             arch_msg = f" for {image_arch}" if image_arch else ""
+            install_hint = (
+                f"Install the {image_arch} wheel for '{parent_name}' "
+                f"(or run on a {image_arch} host)"
+                if image_arch
+                else f"Install it with: quicksand install {parent_name}"
+            )
             raise RuntimeError(
                 f"Base image '{parent_name}'{arch_msg} not installed.\n"
-                f"Install it with: quicksand install {parent_name}"
-                + (f" --arch {image_arch}" if image_arch else "")
-                + f"\nOr rebuild it with: quicksand dev build-image <source> --name {parent_name}"
+                f"{install_hint}\n"
+                f"Or rebuild it with: quicksand dev build-image <source> --name {parent_name}"
             )
 
         if mismatch is not None:

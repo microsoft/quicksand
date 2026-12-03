@@ -889,9 +889,34 @@ mod imp {
     // Step 9: supervise the agent
     // -----------------------------------------------------------------------
 
+    fn root_home() -> String {
+        if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
+            for line in passwd.lines() {
+                let mut fields = line.split(':');
+                let _name = fields.next();
+                let _pw = fields.next();
+                let uid = fields.next();
+                let _gid = fields.next();
+                let _gecos = fields.next();
+                let home = fields.next();
+                if uid == Some("0") {
+                    if let Some(h) = home.filter(|s| !s.is_empty()) {
+                        return h.to_string();
+                    }
+                }
+            }
+        }
+        if Path::new("/root").is_dir() {
+            "/root".to_string()
+        } else {
+            "/".to_string()
+        }
+    }
+
     fn run_agent_forever() -> ! {
         install_signal_handlers();
         let agent = format!("{}/quicksand-guest-agent", AGENT_RUN_DIR);
+        let default_home = root_home();
         loop {
             if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
                 power_off(None);
@@ -904,6 +929,7 @@ mod imp {
                     "PATH",
                     "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                 )
+                .env("HOME", &default_home)
                 .spawn()
             {
                 Ok(c) => c,

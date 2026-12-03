@@ -64,11 +64,21 @@ exec 3>&1
 keep_alive() {
     name="$1"
     shift
+    delay=1
     while true; do
+        start=$(date +%s)
         "$@" >/dev/null 2>&1
         rc=$?
-        echo "quicksand-boot: $name exited with status $rc; restarting"
-        sleep 1
+        now=$(date +%s)
+        if [ $((now - start)) -ge 10 ]; then
+            delay=1
+        fi
+        echo "quicksand-boot: $name exited with status $rc; restarting in ${delay}s"
+        sleep "$delay"
+        if [ "$delay" -lt 30 ]; then
+            delay=$((delay * 2))
+            [ "$delay" -gt 30 ] && delay=30
+        fi
     done
 }
 
