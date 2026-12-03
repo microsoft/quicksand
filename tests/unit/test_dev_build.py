@@ -1478,30 +1478,32 @@ def test_dockerignore_posix_character_class_allowlist(tmp_path):
     assert not (staged / "filea.txt").exists()
 
 
-def test_build_image_stages_disjoint_context_when_tmpdir_is_inside_context(tmp_path, monkeypatch):
-    """When TMPDIR is inside the context, python_indexes.env is excluded from build_context."""
+def test_build_image_keeps_scratch_and_locks_outside_context_when_tmpdir_is_inside_context(
+    tmp_path, monkeypatch
+):
+    """When TMPDIR is inside context, scratch/secrets/locks stay outside and cache hits work."""
     from quicksand_image_tools import build as build_mod
 
     ctx = tmp_path / "ctx"
     inner_tmp = ctx / "tmp"
     inner_tmp.mkdir(parents=True)
+    cache = tmp_path / "cache"
     df = ctx / "Dockerfile"
     df.write_text("FROM alpine:3.23\nCOPY . /app\n")
-    out = tmp_path / "out.qcow2"
-    seen_contexts: list[Path] = []
     seen_secrets: list[dict[str, Path] | None] = []
+    seen_platforms: list[str | None] = []
 
-    def _fake_docker_build(df_p, build_ctx, tag, secrets=None, **kw):
-        seen_contexts.append(build_ctx)
+    def _fake_docker_build(df_p, build_ctx, tag, platform=None, secrets=None, **kw):
         seen_secrets.append(secrets)
+        seen_platforms.append(platform)
         assert not list(build_ctx.rglob("python_indexes.env"))
-        if (build_ctx / "tmp").exists():
-            assert list((build_ctx / "tmp").iterdir()) == []
-        if secrets:
-            for secret_path in secrets.values():
-                assert not secret_path.resolve().is_relative_to(build_ctx.resolve())
+        assert list(inner_tmp.iterdir()) == []
+        assert secrets is not None
+        for secret_path in secrets.values():
+            assert not secret_path.resolve().is_relative_to(ctx.resolve())
 
     monkeypatch.setattr(build_mod.tempfile, "tempdir", str(inner_tmp))
+    monkeypatch.delenv("DOCKER_DEFAULT_PLATFORM", raising=False)
     monkeypatch.setenv("PIP_INDEX_URL", "https://user:secret@mirror.example/simple")
     monkeypatch.setattr(build_mod.shutil, "which", lambda name: "/usr/bin/docker")
     monkeypatch.setattr(build_mod, "_run_docker_build", _fake_docker_build)
@@ -1517,10 +1519,32 @@ def test_build_image_stages_disjoint_context_when_tmpdir_is_inside_context(tmp_p
     )
     monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
 
-    build_mod.build_image(df, out, forward_python_indexes=True)
-    assert len(seen_contexts) == 1
-    assert seen_contexts[0] != ctx
-    assert seen_secrets[0] is not None
+    out1 = build_mod.build_image(df, cache_dir=cache, forward_python_indexes=True)
+    out2 = build_mod.build_image(df, cache_dir=cache, forward_python_indexes=True)
+    assert out1 == out2
+    assert len(seen_secrets) == 1
+    assert list(inner_tmp.iterdir()) == []
+    assert seen_platforms == [build_mod._default_host_platform()]
+
+
+def test_dockerignore_char_class_escaping_and_unknown_posix_class():
+    """Literal specials in [...] don't emit FutureWarning and unknown [:class:] raises."""
+    import warnings
+
+    from quicksand_image_tools.build import _dockerignore_pattern_to_regex
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert _dockerignore_pattern_to_regex("x[[]").match("x[")
+        assert _dockerignore_pattern_to_regex("x[&&]").match("x&")
+        assert _dockerignore_pattern_to_regex("x[--]").match("x-")
+        assert _dockerignore_pattern_to_regex("x[~~]").match("x~")
+        assert _dockerignore_pattern_to_regex("x[||]").match("x|")
+        assert _dockerignore_pattern_to_regex("x[a-z]").match("xm")
+    assert caught == []
+
+    with pytest.raises(ValueError, match="Unsupported POSIX character class"):
+        _dockerignore_pattern_to_regex("x[[:bogus:]]")
 
 
 def test_from_docker_defers_implicit_platform_kernel_check_until_after_inspect(

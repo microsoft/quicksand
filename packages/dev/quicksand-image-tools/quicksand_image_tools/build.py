@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import logging
 import os
+import platform as _platform
 import shlex
 import shutil
 import stat
@@ -144,15 +145,28 @@ def _dockerignore_pattern_to_regex(pattern: str):
             while j < n and pattern[j] != "]":
                 if pattern[j : j + 2] == "[:":
                     end = pattern.find(":]", j + 2)
-                    if end != -1 and pattern[j + 2 : end] in _POSIX_CHAR_CLASSES:
-                        cls_parts.append(_POSIX_CHAR_CLASSES[pattern[j + 2 : end]])
+                    if end != -1:
+                        cls_name = pattern[j + 2 : end]
+                        if cls_name not in _POSIX_CHAR_CLASSES:
+                            raise ValueError(
+                                f"Unsupported POSIX character class '[:{cls_name}:]' "
+                                f"in .dockerignore pattern {pattern!r}"
+                            )
+                        cls_parts.append(_POSIX_CHAR_CLASSES[cls_name])
                         j = end + 2
                         continue
                 if pattern[j] == "\\" and os.name != "nt" and j + 1 < n:
                     cls_parts.append(re.escape(pattern[j + 1]))
                     j += 2
                     continue
-                cls_parts.append(pattern[j])
+                ch = pattern[j]
+                if ch == "-":
+                    is_first = not cls_parts or (len(cls_parts) == 1 and cls_parts[0] == "^")
+                    is_last = j + 1 < n and pattern[j + 1] == "]"
+                    follows_dash = bool(cls_parts) and cls_parts[-1] == "-"
+                    cls_parts.append(r"\-" if (is_first or is_last or follows_dash) else "-")
+                else:
+                    cls_parts.append(re.escape(ch))
                 j += 1
             if j >= n:
                 out.append(re.escape(c))
@@ -409,8 +423,10 @@ def _context_hash(
             h.update(b"\0")
             h.update(extra_files[name])
             h.update(b"\0")
-    if platform:
-        h.update(f"\0platform={platform.strip()}".encode())
+    resolved_platform = (
+        platform or os.environ.get("DOCKER_DEFAULT_PLATFORM") or ""
+    ).strip() or _default_host_platform()
+    h.update(f"\0platform={resolved_platform}".encode())
     if min_fs_size_mb is not None:
         h.update(f"\0min_fs_size_mb={min_fs_size_mb}".encode())
     if forward_python_indexes:
@@ -519,9 +535,47 @@ def _write_text_atomic(path: Path, text: str) -> None:
         raise
 
 
+def _default_host_platform() -> str:
+    """Return the concrete Linux Docker platform for the current host."""
+    machine = _platform.machine().lower()
+    if machine in ("aarch64", "arm64"):
+        return "linux/arm64"
+    if machine in ("x86_64", "amd64"):
+        return "linux/amd64"
+    return f"linux/{machine}"
+
+
+def _select_scratch_parent(resolved_ctx: Path, preferred: Path | None = None) -> Path:
+    """Return a writable directory strictly outside *resolved_ctx* for build scratch/secrets."""
+    candidates: list[Path] = [Path(tempfile.gettempdir())]
+    if preferred is not None:
+        candidates.append(preferred)
+    if os.name != "nt":
+        candidates.extend([Path("/tmp"), Path("/var/tmp")])
+
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved.is_relative_to(resolved_ctx):
+            continue
+        try:
+            if candidate == preferred and not resolved.exists():
+                resolved.mkdir(parents=True, exist_ok=True)
+            if resolved.is_dir() and os.access(resolved, os.W_OK | os.X_OK):
+                return resolved
+        except OSError:
+            continue
+    raise RuntimeError(
+        f"Cannot allocate build scratch directory outside Docker build context "
+        f"{resolved_ctx}; set TMPDIR to a directory outside the build context."
+    )
+
+
 def _output_lock_path(output_path: Path) -> Path:
-    key = hashlib.sha256(str(output_path.resolve()).encode()).hexdigest()[:16]
-    return Path(tempfile.gettempdir()) / f"quicksand-build-{key}.lock"
+    resolved = output_path.resolve()
+    return resolved.with_name(f".{resolved.name}.lock")
 
 
 def _output_lock(output_path: Path):
@@ -535,6 +589,7 @@ def _output_lock(output_path: Path):
     def _cm():
         thread_lock = _get_thread_lock(key)
         with thread_lock:
+            lock_file.parent.mkdir(parents=True, exist_ok=True)
             fh = lock_file.open("a+b")
             try:
                 if os.name == "nt":
@@ -683,6 +738,7 @@ def build_image(
     if output_path is not None:
         exclude_paths.add(output_path)
         exclude_paths.add(output_path.with_name(output_path.name + ".buildhash"))
+        exclude_paths.add(_output_lock_path(output_path))
     else:
         exclude_paths.add(cache)
     if manifest_path is not None:
@@ -692,7 +748,7 @@ def build_image(
 
     effective_platform = (
         platform or os.environ.get("DOCKER_DEFAULT_PLATFORM") or ""
-    ).strip() or None
+    ).strip() or _default_host_platform()
 
     def _compute_hash() -> str:
         return _context_hash(
@@ -715,25 +771,11 @@ def build_image(
             target_output = output_path
 
         hash_sidecar = target_output.with_name(target_output.name + ".buildhash")
-        lock_file = _output_lock_path(target_output)
-        lock_excludes = (
-            in_context_excludes | {lock_file}
-            if lock_file.resolve().is_relative_to(resolved_ctx)
-            else in_context_excludes
-        )
 
         with _output_lock(target_output):
             # Compute hash under the lock so concurrent context edits while waiting
             # cannot certify a newly built disk under a pre-wait hash.
-            content_hash = _context_hash(
-                context_dir,
-                dockerfile=dockerfile_path,
-                extra_files=extra_context_files,
-                platform=effective_platform,
-                min_fs_size_mb=min_fs_size_mb,
-                exclude_paths=lock_excludes,
-                forward_python_indexes=forward_python_indexes,
-            )
+            content_hash = _compute_hash()
             if not explicit_output and content_hash != initial_hash:
                 # Context changed while waiting for initial_hash's lock; retry
                 # under the new hash's filename and lock instead of overwriting
@@ -758,23 +800,20 @@ def build_image(
 
             log.info("[1/5] Building Docker image...")
 
+            scratch_parent = _select_scratch_parent(resolved_ctx, preferred=target_output.parent)
             with tempfile.TemporaryDirectory(
-                prefix="quicksand-build-", ignore_cleanup_errors=True
+                prefix="quicksand-build-", dir=scratch_parent, ignore_cleanup_errors=True
             ) as tmpdir:
                 tmpdir_path = Path(tmpdir)
-                tmpdir_in_context = tmpdir_path.resolve().is_relative_to(resolved_ctx)
-                effective_excludes = (
-                    lock_excludes | {tmpdir_path} if tmpdir_in_context else lock_excludes
-                )
 
-                if extra_context_files or effective_excludes:
+                if extra_context_files or in_context_excludes:
                     build_context = tmpdir_path / "context"
                     _stage_build_context(
                         context_dir,
                         build_context,
                         dockerfile=dockerfile_path,
                         extra_context_files=extra_context_files or {},
-                        exclude_paths=effective_excludes,
+                        exclude_paths=in_context_excludes,
                     )
                     effective_dockerfile = build_context / dockerfile_path.name
                 else:
@@ -847,18 +886,7 @@ def build_image(
                     _remove_docker_image(tag)
 
             log.info("[5/5] Done!")
-            if (
-                _context_hash(
-                    context_dir,
-                    dockerfile=dockerfile_path,
-                    extra_files=extra_context_files,
-                    platform=effective_platform,
-                    min_fs_size_mb=min_fs_size_mb,
-                    exclude_paths=lock_excludes,
-                    forward_python_indexes=forward_python_indexes,
-                )
-                == content_hash
-            ):
+            if _compute_hash() == content_hash:
                 _write_buildhash(
                     hash_sidecar,
                     content_hash,

@@ -41,6 +41,8 @@ xauth -f "$XAUTH_FILE" add :0 . "$COOKIE"
 chown quicksand:quicksand "$XAUTH_FILE"
 chmod 0600 "$XAUTH_FILE"
 
+exec 3>&1
+
 keep_alive() {
     name="$1"
     shift
@@ -65,7 +67,7 @@ run_xfce() {
         sleep 0.1
         waited=$((waited + 1))
         if [ $((waited % 300)) -eq 0 ]; then
-            echo "quicksand-boot: still waiting for /tmp/.X11-unix/X0 ($((waited / 10))s)"
+            echo "quicksand-boot: still waiting for /tmp/.X11-unix/X0 ($((waited / 10))s)" >&3
         fi
     done
     su - quicksand -c "DISPLAY=:0 XAUTHORITY=$XAUTH_FILE LIBGL_ALWAYS_SOFTWARE=1 dbus-run-session startxfce4"

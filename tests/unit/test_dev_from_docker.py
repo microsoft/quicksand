@@ -540,6 +540,7 @@ class TestDockerBuildHardening:
         )
         monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
 
+        monkeypatch.delenv("DOCKER_DEFAULT_PLATFORM", raising=False)
         out_default = build_mod.build_image(df, None, cache, False, custom_log)
         out_amd64 = build_mod.build_image(
             df, None, cache, False, custom_log, platform="linux/amd64"
@@ -548,10 +549,14 @@ class TestDockerBuildHardening:
             df, None, cache, False, custom_log, platform="linux/arm64"
         )
 
-        assert len({out_default, out_amd64, out_arm64}) == 3
-        assert recorded[0] == (None, custom_log, False)
-        assert recorded[1] == ("linux/amd64", custom_log, False)
-        assert recorded[2] == ("linux/arm64", custom_log, False)
+        host_platform = build_mod._default_host_platform()
+        other_platform = "linux/amd64" if host_platform == "linux/arm64" else "linux/arm64"
+        assert out_amd64 != out_arm64
+        assert out_default == (out_arm64 if host_platform == "linux/arm64" else out_amd64)
+        assert recorded == [
+            (host_platform, custom_log, False),
+            (other_platform, custom_log, False),
+        ]
 
     def test_ext4_sizing_handles_many_small_files(self):
         from quicksand_image_tools import build as build_mod
