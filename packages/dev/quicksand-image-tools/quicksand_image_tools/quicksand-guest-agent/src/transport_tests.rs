@@ -985,6 +985,37 @@ async fn serial_cancel_is_dispatched_while_a_pipe_write_is_blocked() {
 }
 
 #[tokio::test]
+async fn serial_rejects_malformed_argv_and_env_instead_of_running_empty_command() {
+    let serial = SerialTest::new();
+    serial.authenticate().await;
+
+    serial
+        .send(20, "execute", json!({"argv": [1, 2]}))
+        .await;
+    let resp = serial.recv().await;
+    assert_eq!(resp["id"], 20);
+    assert!(resp["error"]["message"].as_str().unwrap().contains("argv"));
+
+    serial
+        .send(21, "execute", json!({"command": "true", "env": "not-an-object"}))
+        .await;
+    let resp2 = serial.recv().await;
+    assert_eq!(resp2["id"], 21);
+    assert!(resp2["error"]["message"].as_str().unwrap().contains("env"));
+
+    serial
+        .send(22, "execute_stream", json!({"argv": [1, 2]}))
+        .await;
+    let err_frame = serial.recv().await;
+    let exit_frame = serial.recv().await;
+    assert_eq!(err_frame["id"], 22);
+    assert!(err_frame["error"]["message"].as_str().unwrap().contains("argv"));
+    assert_eq!(exit_frame["exit_code"], -1);
+
+    serial.disconnect().await;
+}
+
+#[tokio::test]
 async fn serial_validation_duplicate_ids_and_startup_errors_are_terminal() {
     let serial = SerialTest::new();
     serial.authenticate().await;

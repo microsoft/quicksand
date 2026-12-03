@@ -678,6 +678,225 @@ class TestCrossArchResolutionAndSave:
         # ReadTimeout must NOT replay mount(2).
         assert fake_http.post.await_count == 1
 
+        # ReadTimeout must NOT replay umount2(2) either.
+        fake_http.post.reset_mock()
+        res_unmount = asyncio.run(
+            client.send_request(
+                QuicksandGuestAgentMethod.UNMOUNT,
+                {"target": "/mnt/x", "lazy": False},
+            )
+        )
+        assert "error" in res_unmount
+        assert fake_http.post.await_count == 1
+
         asyncio.run(client.close())
         assert client.capabilities == frozenset()
         assert client.supports("stdin_streaming") is False
+
+    def test_resaving_restored_sandbox_preserves_prior_overlays_and_restores(
+        self, home, workspace, monkeypatch
+    ):
+        """Re-saving a sandbox booted from a save must preserve earlier overlays
+        and only record base provider layers in base_layer_sha256s."""
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+
+        from quicksand_core.sandbox._sandbox import Sandbox
+
+        img_dir = _write_local_image(workspace, "base1")
+        base_qcow2 = (img_dir / FilePatterns.LOCAL_IMAGE_QCOW2).resolve()
+
+        # Create initial save "s1" from base1.
+        from quicksand_core.qemu.image_resolver import _sha256_disk
+
+        s1_dir = workspace / ".quicksand" / "sandboxes" / "s1"
+        (s1_dir / FilePatterns.OVERLAYS_DIR).mkdir(parents=True)
+        (s1_dir / FilePatterns.OVERLAYS_DIR / "0.qcow2").write_bytes(b"layer-round1")
+        s1_manifest = SaveManifest(
+            version=SAVE_VERSION,
+            config=SandboxConfig(image="base1"),
+            arch=HOST_ARCH,
+            base_sha256=_sha256_disk(base_qcow2),
+            base_layer_sha256s=[_sha256_disk(base_qcow2)],
+            base_source="local",
+            base_path=str(img_dir),
+        )
+        (s1_dir / FilePatterns.MANIFEST).write_text(s1_manifest.model_dump_json())
+
+        resolved = ImageResolver().resolve("s1")
+        assert resolved.base_chain_len == 1
+        assert len(resolved.chain) == 2
+
+        # Boot a sandbox from s1 and simulate _create_overlay + _save back to "s1".
+        sb = Sandbox(image="s1")
+        sb._image = resolved
+        temp_dir = workspace / "tmp-session"
+        temp_dir.mkdir()
+        sb._temp_dir = temp_dir
+        sb._overlay_path = temp_dir / "overlay.qcow2"
+        sb._overlay_path.write_bytes(b"layer-round2")
+
+        fake_om = MagicMock()
+
+        def fake_create(base, overlay_path, restore_chain=None, disk_size=None):
+            assert restore_chain is not None and len(restore_chain) == 1
+            # Restored overlay was copied into _temp_dir so s1 stays immutable.
+            assert restore_chain[0].resolve().is_relative_to(temp_dir.resolve())
+            fake_om._copied_prior = restore_chain[0]
+
+        fake_om.create_overlay.side_effect = fake_create
+        sb._overlay_manager = fake_om
+        sb._create_overlay()
+
+        fake_om.get_overlay_chain.return_value = [fake_om._copied_prior, sb._overlay_path]
+        sb._qmp_client = AsyncMock()
+        sb._qmp_checkpoints = []
+        monkeypatch.setattr(sb, "_guest_sync", AsyncMock())
+
+        resaved = asyncio.run(sb._save("s1", workspace / ".quicksand" / "sandboxes", False, False))
+        assert resaved.base_layer_sha256s == [_sha256_disk(base_qcow2)]
+        saved_files = sorted((s1_dir / FilePatterns.OVERLAYS_DIR).glob("*.qcow2"))
+        assert [p.read_bytes() for p in saved_files] == [b"layer-round1", b"layer-round2"]
+
+        # Re-saved directory must resolve cleanly with 1 base + 2 saved overlays.
+        reloaded = ImageResolver().resolve("s1")
+        assert reloaded.base_chain_len == 1
+        assert len(reloaded.chain) == 3
+
+    def test_sha256_disk_invariant_across_qcow2_backing_path_rebase(self, tmp_path):
+        """Rewriting a qcow2 overlay's installation-specific backing path in cluster 0
+        must not change its portable digest, while changing data clusters must."""
+        import struct
+
+        from quicksand_core.qemu.image_resolver import _sha256_disk
+
+        def make_qcow2_overlay(backing_path: bytes, payload: bytes) -> bytes:
+            cluster_bits = 12  # 4096-byte clusters
+            cluster_size = 1 << cluster_bits
+            hdr = bytearray(cluster_size)
+            hdr[0:4] = b"QFI\xfb"
+            struct.pack_into(">I", hdr, 4, 3)  # version 3
+            struct.pack_into(">Q", hdr, 8, 104)  # backing_file_offset
+            struct.pack_into(">I", hdr, 16, len(backing_path))
+            struct.pack_into(">I", hdr, 20, cluster_bits)
+            struct.pack_into(">Q", hdr, 24, 1024 * 1024)  # virtual size
+            hdr[104 : 104 + len(backing_path)] = backing_path
+            return bytes(hdr) + payload
+
+        ov_a = tmp_path / "venv_a.qcow2"
+        ov_b = tmp_path / "venv_b.qcow2"
+        ov_c = tmp_path / "modified.qcow2"
+        ov_a.write_bytes(make_qcow2_overlay(b"/venv/a/ubuntu.qcow2", b"cluster1-data"))
+        ov_b.write_bytes(
+            make_qcow2_overlay(b"/different/very/long/venv/b/ubuntu.qcow2", b"cluster1-data")
+        )
+        ov_c.write_bytes(make_qcow2_overlay(b"/venv/a/ubuntu.qcow2", b"cluster1-CHANGED"))
+
+        assert _sha256_disk(ov_a) == _sha256_disk(ov_b)
+        assert _sha256_disk(ov_a) != _sha256_disk(ov_c)
+
+    def test_explicit_relative_local_image_beats_same_named_save(
+        self, home, workspace, monkeypatch
+    ):
+        """Sandbox(image='./tool') must resolve the explicit local image directory
+        even if a save named 'tool' exists in .quicksand/sandboxes/tool."""
+        local_tool = workspace / "tool"
+        local_tool.mkdir(parents=True)
+        (local_tool / FilePatterns.LOCAL_IMAGE_QCOW2).write_bytes(b"qcow2")
+        (local_tool / "image.kernel").write_bytes(b"kernel")
+        (local_tool / "image.initrd").write_bytes(b"initrd")
+        (local_tool / FilePatterns.MANIFEST).write_text(
+            json.dumps(
+                LocalImageManifest(
+                    version=LOCAL_IMAGE_VERSION,
+                    name="tool",
+                    source="python:3.12",
+                    arch=HOST_ARCH,
+                ).model_dump()
+            )
+        )
+        save_dir = workspace / ".quicksand" / "sandboxes" / "tool"
+        (save_dir / FilePatterns.OVERLAYS_DIR).mkdir(parents=True)
+        (save_dir / FilePatterns.OVERLAYS_DIR / "0.qcow2").write_bytes(b"ov")
+        (save_dir / FilePatterns.MANIFEST).write_text(
+            SaveManifest(
+                version=SAVE_VERSION, config=SandboxConfig(image="ubuntu"), arch=HOST_ARCH
+            ).model_dump_json()
+        )
+
+        monkeypatch.chdir(workspace)
+        resolved = ImageResolver().resolve("./tool")
+        assert resolved.source == "local"
+        assert [p.resolve() for p in resolved.chain] == [
+            (local_tool / FilePatterns.LOCAL_IMAGE_QCOW2).resolve()
+        ]
+
+    def test_resolve_save_parent_falls_back_when_workspace_image_is_corrupt(self, home, workspace):
+        """An invalid/newer manifest on a same-named workspace image must not block
+        falling back to the save's valid recorded base_path."""
+        from quicksand_core.qemu.image_resolver import _sha256_disk
+
+        real_base = _write_local_image(home / "custom-ws", "app")
+        # Same-named workspace image with unsupported future manifest version (raises ValueError).
+        corrupt = workspace / ".quicksand" / "images" / "app"
+        corrupt.mkdir(parents=True)
+        (corrupt / FilePatterns.LOCAL_IMAGE_QCOW2).write_bytes(b"corrupt")
+        (corrupt / FilePatterns.MANIFEST).write_text(
+            json.dumps(
+                LocalImageManifest(
+                    version=LOCAL_IMAGE_VERSION + 99,
+                    name="app",
+                    source="alpine:3.23",
+                    arch=HOST_ARCH,
+                ).model_dump()
+            )
+        )
+
+        save_dir = workspace / ".quicksand" / "sandboxes" / "my-save"
+        (save_dir / FilePatterns.OVERLAYS_DIR).mkdir(parents=True)
+        (save_dir / FilePatterns.OVERLAYS_DIR / "0.qcow2").write_bytes(b"ov")
+        digest = _sha256_disk(real_base / FilePatterns.LOCAL_IMAGE_QCOW2)
+        (save_dir / FilePatterns.MANIFEST).write_text(
+            SaveManifest(
+                version=SAVE_VERSION,
+                config=SandboxConfig(image="app"),
+                arch=HOST_ARCH,
+                base_sha256=digest,
+                base_layer_sha256s=[digest],
+                base_source="local",
+                base_path=str(real_base),
+            ).model_dump_json()
+        )
+
+        resolved = ImageResolver().resolve("my-save")
+        assert resolved.chain[0] == real_base / FilePatterns.LOCAL_IMAGE_QCOW2
+
+    def test_clean_named_refuses_symlinked_store_and_unmanaged_dirs(
+        self, home, workspace, monkeypatch
+    ):
+        """clean_named must refuse symlinked store dirs and skip unmanaged dirs."""
+        from quicksand.cli import clean as clean_cli
+
+        outside = workspace / "outside"
+        victim = outside / "victim"
+        victim.mkdir(parents=True)
+        (victim / "important.txt").write_text("keep")
+
+        qs_dir = workspace / ".quicksand"
+        qs_dir.mkdir(parents=True)
+        (qs_dir / "images").symlink_to(outside, target_is_directory=True)
+
+        monkeypatch.setattr(clean_cli, "LOCAL_DIR", qs_dir)
+        monkeypatch.setattr(clean_cli, "GLOBAL_DIR", home / ".quicksand")
+
+        with pytest.raises(ValueError, match="symlinked store directory"):
+            clean_cli.clean_named("victim")
+        assert (victim / "important.txt").exists()
+
+        # Replace symlink with real store dir containing an unmanaged folder.
+        (qs_dir / "images").unlink()
+        unmanaged = qs_dir / "images" / "not-an-image"
+        unmanaged.mkdir(parents=True)
+        (unmanaged / "notes.txt").write_text("keep")
+        assert clean_cli.clean_named("not-an-image") is False
+        assert (unmanaged / "notes.txt").exists()

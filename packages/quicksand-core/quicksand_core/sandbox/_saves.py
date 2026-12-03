@@ -12,6 +12,7 @@ QMP is always started alongside QEMU, so save() is always non-destructive.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from pathlib import Path
@@ -128,7 +129,7 @@ class _SaveMixin(_SandboxProtocol):
     ) -> SaveManifest:
         """Save using QMP blockdev-snapshot-sync — VM keeps running."""
         from ..host.arch import Architecture, _detect_architecture
-        from ..qemu.image_resolver import SAVE_VERSION, _sha256_file
+        from ..qemu.image_resolver import SAVE_VERSION, _sha256_disk
         from ..qemu.save import SaveWriter
 
         assert self._overlay_path is not None
@@ -137,8 +138,15 @@ class _SaveMixin(_SandboxProtocol):
 
         # Verify the backing disks QEMU booted from are still intact before
         # touching guest state or pivoting the overlay.
+        base_len = (
+            self._image.base_chain_len
+            if self._image.base_chain_len is not None
+            else len(self._image.chain)
+        )
         expected_base_stats = getattr(self, "_base_disk_stats", None)
-        _verify_live_base_unchanged(self._image, expected_base_stats)
+        _verify_live_base_unchanged(
+            self._image, expected_base_stats, layers=self._image.chain[:base_len]
+        )
 
         # 1. Sync guest filesystem buffers and TRIM freed blocks so QEMU can
         #    deallocate qcow2 clusters. Native through the agent when it can.
@@ -175,25 +183,28 @@ class _SaveMixin(_SandboxProtocol):
         )
         self._overlay_path = new_overlay
 
-        # 5. Collect the overlay chain, keeping only this session's overlays.
-        #    Overlays from installed packages (outside our temp dir) are
-        #    excluded — they'll be resolved by name at load time.
-        #    We also track each overlay's backing file so that compress can
-        #    pass -B to qemu-img convert (avoids flattening the chain).
+        # 5. Collect the overlay chain, keeping all session overlays and any
+        #    restored save overlays, while excluding base/packaged provider
+        #    layers (resolved by name and verified via base_layer_sha256s on
+        #    load). We also track each overlay's backing file so that compress
+        #    can pass -B to qemu-img convert (avoids flattening the chain).
         assert self._overlay_manager is not None
         base = self._image.chain[0]
+        provider_layers = {p.resolve() for p in self._image.chain[:base_len]}
         full_chain = self._overlay_manager.get_overlay_chain(snapshot_overlay, base)
         chain: list[Path] = []
         backing_files: list[Path] = []
         external_layers: list[Path] = [base]
         prev: Path = base
         for p in full_chain:
-            if p.resolve().is_relative_to(self._temp_dir.resolve()):
-                chain.append(p)
-                backing_files.append(prev)
-            else:
+            if p.resolve() in provider_layers and not p.resolve().is_relative_to(
+                self._temp_dir.resolve()
+            ):
                 _verify_overlay_from_package(p)
                 external_layers.append(p)
+            else:
+                chain.append(p)
+                backing_files.append(prev)
             prev = p
 
         save_config = self.config.model_copy(update={"image": self._image.name, "mounts": []})
@@ -202,7 +213,9 @@ class _SaveMixin(_SandboxProtocol):
             if self._image.guest_arch
             else str(_detect_architecture())
         )
-        base_layer_sha256s = [_sha256_file(layer) for layer in external_layers]
+        base_layer_sha256s = await asyncio.to_thread(
+            lambda: [_sha256_disk(layer) for layer in external_layers]
+        )
         base_sha256 = base_layer_sha256s[0]
         # Re-check every external backing layer after hashing so a concurrent
         # rebuild or package replacement during save cannot slip in.

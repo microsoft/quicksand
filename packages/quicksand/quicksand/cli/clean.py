@@ -11,6 +11,7 @@ Programmatic API::
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 from pathlib import Path
 
@@ -33,6 +34,8 @@ def _fmt_size(size: int) -> str:
 
 
 def _remove(path: Path) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Refusing to recursively remove symlinked directory: {path}")
     if not path.exists():
         return
     size = _dir_size(path)
@@ -75,22 +78,48 @@ def _validate_clean_name(name: str) -> str:
     return name
 
 
+def _is_managed_entry(entry: Path, sub: str) -> bool:
+    """True when *entry* is a symlink or a valid quicksand image/save directory."""
+    from quicksand_core._types import FilePatterns
+
+    if entry.is_symlink():
+        return True
+    if not entry.is_dir():
+        return False
+    if sub == FilePatterns.LOCAL_IMAGES_DIR:
+        return (entry / FilePatterns.MANIFEST).is_file() or (
+            entry / FilePatterns.LOCAL_IMAGE_QCOW2
+        ).is_file()
+    if sub == FilePatterns.SAVES_DIR:
+        return (entry / FilePatterns.MANIFEST).is_file() or (
+            entry / FilePatterns.OVERLAYS_DIR
+        ).is_dir()
+    return False
+
+
 def _remove_named(entry: Path, base: Path) -> None:
     """Remove a single named image/save entry without following user symlinks."""
     if entry.is_symlink():
-        target = entry.resolve()
-        generations_dir = (base / ".generations").resolve()
-        is_managed_generation = target.is_dir() and target.parent == generations_dir
+        generations_raw = base / ".generations"
+        owned_gen: Path | None = None
+        if generations_raw.is_dir() and not generations_raw.is_symlink():
+            generations_dir = generations_raw.resolve()
+            raw_target = Path(os.readlink(entry))
+            direct = raw_target if raw_target.is_absolute() else (entry.parent / raw_target)
+            if direct.parent.resolve() == generations_dir and not direct.is_symlink():
+                resolved = direct.resolve()
+                if resolved.is_dir() and resolved.parent == generations_dir:
+                    owned_gen = resolved
         entry.unlink()
-        if is_managed_generation:
+        if owned_gen is not None:
             still_referenced = any(
-                p.is_symlink() and p.resolve() == target
+                p.is_symlink() and p.resolve() == owned_gen
                 for p in base.iterdir()
                 if p.name != ".generations"
             )
             if not still_referenced:
-                size = _dir_size(target)
-                shutil.rmtree(target)
+                size = _dir_size(owned_gen)
+                shutil.rmtree(owned_gen)
                 print(f"  Removed {entry} ({_fmt_size(size)})")
                 return
         print(f"  Removed symlink {entry}")
@@ -115,15 +144,21 @@ def clean_named(name: str, *, global_: bool = False, all_: bool = False) -> bool
     matches: list[tuple[Path, Path]] = []
     seen: set[Path] = set()
     for root in roots:
+        if root.is_symlink():
+            raise ValueError(f"Refusing to clean through symlinked store directory: {root}")
         for sub in (FilePatterns.LOCAL_IMAGES_DIR, FilePatterns.SAVES_DIR):
             parent = root / sub
+            if parent.is_symlink():
+                raise ValueError(f"Refusing to clean through symlinked store directory: {parent}")
             if not parent.is_dir():
                 continue
             base = parent.resolve()
             entry = base / name
             if entry.parent != base or entry in seen:
                 continue
-            if entry.is_symlink() or (entry.is_dir() and entry.resolve().parent == base):
+            if _is_managed_entry(entry, sub) and (
+                entry.is_symlink() or entry.resolve().parent == base
+            ):
                 matches.append((entry, base))
                 seen.add(entry)
 

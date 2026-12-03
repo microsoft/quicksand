@@ -16,6 +16,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import logging
+import struct
 from importlib.metadata import entry_points
 from pathlib import Path
 
@@ -74,52 +75,126 @@ def local_images_root(workspace: Path | None = None) -> Path:
     return base / ".quicksand" / FilePatterns.LOCAL_IMAGES_DIR
 
 
-def _sha256_file(path: Path) -> str:
-    """Return ``sha256:<hex>`` digest of *path* for backing-disk verification."""
+def _stat_identity(path: Path) -> tuple[int, int, int, int]:
+    """Return ``(st_dev, st_ino, st_size, st_mtime_ns)`` for *path*."""
+    st = path.stat()
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _sha256_disk(path: Path) -> str:
+    """Return a portable ``sha256:<hex>`` digest of backing disk *path*.
+
+    For qcow2 overlay files with a backing-file reference, hashes the fixed
+    qcow2 header fields excluding the backing-file pointer (bytes 8..20) plus
+    all clusters from cluster 1 to EOF. This keeps the digest invariant across
+    ``qemu-img rebase -u`` updates that rewrite installation-specific absolute
+    backing paths inside cluster 0, while still detecting any data, size,
+    table, or snapshot change. For base disks without a backing file (and
+    non-qcow2 files), hashes the entire file.
+    """
     with open(path, "rb") as fh:
+        header = fh.read(104)
+        if len(header) >= 72 and header[:4] == b"QFI\xfb":
+            backing_offset, backing_size, cluster_bits = struct.unpack(">QII", header[8:24])
+            if backing_offset != 0 and backing_size != 0 and 9 <= cluster_bits <= 21:
+                h = hashlib.sha256()
+                h.update(header[:8])
+                h.update(header[20:72])
+                fh.seek(1 << cluster_bits)
+                while chunk := fh.read(1024 * 1024):
+                    h.update(chunk)
+                return f"sha256:{h.hexdigest()}"
+        fh.seek(0)
         return f"sha256:{hashlib.file_digest(fh, 'sha256').hexdigest()}"
 
 
-def _verify_manifest_digests(candidate: ResolvedImage, manifest: SaveManifest) -> str | None:
+def _sha256_file(path: Path) -> str:
+    """Return ``sha256:<hex>`` digest of *path* for backing-disk verification."""
+    return _sha256_disk(path)
+
+
+def _verify_manifest_digests_with_stats(
+    candidate: ResolvedImage, manifest: SaveManifest
+) -> tuple[str | None, dict[Path, tuple[int, int, int, int]], list[str]]:
     """Verify every external backing layer recorded in *manifest*.
 
-    Returns ``None`` if all recorded digests match *candidate.chain*, or an
-    actionable error message describing the mismatch.
+    Returns ``(error_message_or_none, stats_by_layer, digests)``. Also checks
+    that each layer's stat identity did not change while hashing it.
     """
     parent_name = manifest.config.image
+    stats: dict[Path, tuple[int, int, int, int]] = {}
+    digests: list[str] = []
+
+    def _hash_checked(layer: Path) -> tuple[str | None, str]:
+        try:
+            before = _stat_identity(layer)
+            digest = _sha256_disk(layer)
+            after = _stat_identity(layer)
+        except OSError as e:
+            return f"Base image disk {layer} could not be read: {e}", ""
+        if before != after:
+            return (
+                f"Base image disk {layer} changed while verifying its digest; "
+                "refusing to attach the save overlay to a modified disk."
+            ), ""
+        stats[layer] = before
+        digests.append(digest)
+        return None, digest
+
     if manifest.base_layer_sha256s is not None:
         if len(candidate.chain) != len(manifest.base_layer_sha256s):
             return (
                 f"Base image '{parent_name}' has {len(candidate.chain)} backing layer(s), "
                 f"but this save expects {len(manifest.base_layer_sha256s)}.\n"
                 f"The base image or packaged overlay changed; refusing to attach the save "
-                f"overlay to a different backing chain."
+                f"overlay to a different backing chain.",
+                {},
+                [],
             )
         for idx, (layer, expected) in enumerate(
             zip(candidate.chain, manifest.base_layer_sha256s, strict=True)
         ):
-            actual = _sha256_file(layer)
+            err, actual = _hash_checked(layer)
+            if err is not None:
+                return err, {}, []
             if actual != expected:
                 return (
                     f"Base image '{parent_name}' layer {idx} ({layer}) does not match "
                     f"the backing disk this save was created from.\n"
                     f"Expected {expected}, found {actual}.\n"
                     f"The base image or packaged overlay was rebuilt, updated, or shadowed; "
-                    f"refusing to attach the save overlay to a different disk."
+                    f"refusing to attach the save overlay to a different disk.",
+                    {},
+                    [],
                 )
-        return None
+        return None, stats, digests
 
     if manifest.base_sha256 is not None:
-        actual_sha256 = _sha256_file(candidate.chain[0])
+        err, actual_sha256 = _hash_checked(candidate.chain[0])
+        if err is not None:
+            return err, {}, []
         if actual_sha256 != manifest.base_sha256:
             return (
                 f"Base image '{parent_name}' ({candidate.chain[0]}) does not match "
                 f"the base disk this save was created from.\n"
                 f"Expected {manifest.base_sha256}, found {actual_sha256}.\n"
                 f"The base image was rebuilt, updated, or shadowed by another image with "
-                f"the same name; refusing to attach the save overlay to a different disk."
+                f"the same name; refusing to attach the save overlay to a different disk.",
+                {},
+                [],
             )
-    return None
+    return None, stats, digests
+
+
+def _verify_manifest_digests(candidate: ResolvedImage, manifest: SaveManifest) -> str | None:
+    """Verify every external backing layer recorded in *manifest*."""
+    err, _, _ = _verify_manifest_digests_with_stats(candidate, manifest)
+    return err
+
+
+def _is_explicit_path(image: str) -> bool:
+    """True when *image* specifies a filesystem path rather than a bare store name."""
+    return image in (".", "..") or "/" in image or "\\" in image or Path(image).is_absolute()
 
 
 def local_image_search_dirs() -> list[Path]:
@@ -198,28 +273,48 @@ class ImageResolver:
                   When set, the sandbox will use TCG emulation if the host
                   architecture differs.
         """
-        # 1-3. Check filesystem: explicit path, local save, global save
-        save_dir = self._find_save_dir(image)
-        if save_dir is not None:
-            return self._resolve_save(save_dir)
+        # 1. Explicit filesystem path (save or local image) always takes
+        #    priority over named stores, and path-like arguments never fall
+        #    through to named save/image/package lookups.
+        explicit = Path(image)
+        if explicit.is_file() and explicit.name.endswith((".tar.gz", ".tar")):
+            raise RuntimeError(
+                f"Tar save files are no longer supported: {explicit}\n"
+                f"Extract the archive first: tar xzf {explicit}"
+            )
+        if explicit.is_dir():
+            if (explicit / FilePatterns.MANIFEST).exists() and (
+                explicit / FilePatterns.OVERLAYS_DIR
+            ).is_dir():
+                logger.info("Found save directory: %s", explicit)
+                return self._resolve_save(explicit)
+            if is_local_image_dir(explicit):
+                logger.info("Found local image directory: %s", explicit)
+                return self._resolve_local_image(explicit, arch=arch)
 
-        # 1, 4-5. Local images: explicit path, workspace store, global store
-        image_dir = self._find_local_image_dir(image)
-        if image_dir is not None:
-            return self._resolve_local_image(image_dir, arch=arch)
+        if not _is_explicit_path(image):
+            # 2-3. Named saves: workspace store, global store
+            save_dir = self._find_save_dir(image)
+            if save_dir is not None:
+                return self._resolve_save(save_dir)
 
-        # 6. Entry points (quicksand.images)
-        result = self._resolve_package_by_name(image, arch=arch)
-        if result is None and not image.startswith("quicksand-"):
-            result = self._resolve_package_by_name(f"quicksand-{image}", arch=arch)
-        if result is not None:
-            # Tag with guest_arch when cross-building
-            if arch is not None:
-                host_arch = _detect_architecture()
-                image_arch = Architecture.from_str(arch).image_arch
-                if image_arch != host_arch.image_arch:
-                    result = dataclasses.replace(result, guest_arch=image_arch)
-            return result
+            # 4-5. Named local images: workspace store, global store
+            image_dir = self._find_local_image_dir(image)
+            if image_dir is not None:
+                return self._resolve_local_image(image_dir, arch=arch)
+
+            # 6. Entry points (quicksand.images)
+            result = self._resolve_package_by_name(image, arch=arch)
+            if result is None and not image.startswith("quicksand-"):
+                result = self._resolve_package_by_name(f"quicksand-{image}", arch=arch)
+            if result is not None:
+                # Tag with guest_arch when cross-building
+                if arch is not None:
+                    host_arch = _detect_architecture()
+                    image_arch = Architecture.from_str(arch).image_arch
+                    if image_arch != host_arch.image_arch:
+                        result = dataclasses.replace(result, guest_arch=image_arch)
+                return result
 
         # 7. Fail
         raise RuntimeError(
@@ -317,7 +412,9 @@ class ImageResolver:
                 + f"\nOr rebuild it with: quicksand dev build-image <source> --name {parent_name}"
             )
 
-        mismatch = _verify_manifest_digests(parent_resolved, manifest)
+        mismatch, verified_stats, verified_digests = _verify_manifest_digests_with_stats(
+            parent_resolved, manifest
+        )
         if mismatch is not None:
             raise RuntimeError(mismatch)
 
@@ -341,12 +438,22 @@ class ImageResolver:
             config=parent_resolved.config,
             source=parent_resolved.source,
             local_dir=parent_resolved.local_dir,
+            base_chain_len=len(parent_resolved.chain),
+            verified_base_stats=verified_stats or None,
+            verified_base_digests=verified_digests or None,
         )
 
     def _resolve_save_parent(
         self, manifest: SaveManifest, *, arch: str | None
     ) -> ResolvedImage | None:
-        """Resolve a save's parent base image honoring ``base_source`` and ``base_path``."""
+        """Resolve a save's parent base image honoring ``base_source`` and ``base_path``.
+
+        Evaluates candidates lazily in priority order, returning immediately on
+        the first candidate whose digests match. A load error on one candidate
+        does not prevent trying fallback candidates; if none match, returns the
+        first resolved candidate (for mismatch reporting) or re-raises the first
+        load error.
+        """
         parent_name = manifest.config.image
 
         # Legacy saves (no base_source and no base_sha256) and explicit
@@ -356,41 +463,59 @@ class ImageResolver:
         ):
             return self._resolve_package_by_name(parent_name, arch=arch)
 
-        candidates: list[ResolvedImage] = []
-        first_error: RuntimeError | None = None
+        has_digest = manifest.base_layer_sha256s is not None or manifest.base_sha256 is not None
+        first_candidate: ResolvedImage | None = None
+        first_error: Exception | None = None
+
+        def _try_candidate(loader) -> ResolvedImage | None:
+            nonlocal first_candidate, first_error
+            try:
+                cand = loader()
+            except (RuntimeError, ValueError, OSError) as e:
+                if first_error is None:
+                    first_error = e
+                return None
+            if cand is None:
+                return None
+            if not has_digest:
+                return cand
+            if _verify_manifest_digests(cand, manifest) is None:
+                return cand
+            if first_candidate is None:
+                first_candidate = cand
+            return None
 
         local_dir = find_local_image_dir(parent_name)
         if local_dir is not None:
-            try:
-                candidates.append(self._resolve_local_image(local_dir, arch=arch))
-            except RuntimeError as e:
-                first_error = e
+            matched = _try_candidate(lambda d=local_dir: self._resolve_local_image(d, arch=arch))
+            if matched is not None:
+                return matched
 
         if manifest.base_path:
             explicit_dir = Path(manifest.base_path)
-            if is_local_image_dir(explicit_dir) and (
-                local_dir is None or explicit_dir.resolve() != local_dir.resolve()
-            ):
+            same_as_local = False
+            if local_dir is not None:
                 try:
-                    candidates.append(self._resolve_local_image(explicit_dir, arch=arch))
-                except RuntimeError as e:
-                    if first_error is None:
-                        first_error = e
+                    same_as_local = explicit_dir.resolve() == local_dir.resolve()
+                except OSError:
+                    same_as_local = False
+            if not same_as_local and is_local_image_dir(explicit_dir):
+                matched = _try_candidate(
+                    lambda d=explicit_dir: self._resolve_local_image(d, arch=arch)
+                )
+                if matched is not None:
+                    return matched
 
         if manifest.base_source is None:
-            pkg = self._resolve_package_by_name(parent_name, arch=arch)
-            if pkg is not None:
-                candidates.append(pkg)
+            matched = _try_candidate(lambda: self._resolve_package_by_name(parent_name, arch=arch))
+            if matched is not None:
+                return matched
 
-        if not candidates:
-            if first_error is not None:
-                raise first_error
-            return None
-        if manifest.base_layer_sha256s is not None or manifest.base_sha256 is not None:
-            for candidate in candidates:
-                if _verify_manifest_digests(candidate, manifest) is None:
-                    return candidate
-        return candidates[0]
+        if first_candidate is not None:
+            return first_candidate
+        if first_error is not None:
+            raise first_error
+        return None
 
     # =================================================================
     # Internal: local image resolution
@@ -403,6 +528,8 @@ class ImageResolver:
         if is_local_image_dir(explicit):
             logger.info("Found local image directory: %s", explicit)
             return explicit
+        if _is_explicit_path(image):
+            return None
         found = find_local_image_dir(image)
         if found is not None:
             logger.info("Found local image: %s", found)
@@ -418,8 +545,8 @@ class ImageResolver:
         # target.
         public_dir = image_dir.parent.resolve() / image_dir.name
         manifest: LocalImageManifest | None = None
-        concrete_dir = image_dir
-        qcow2 = image_dir / FilePatterns.LOCAL_IMAGE_QCOW2
+        concrete_dir: Path | None = None
+        qcow2: Path | None = None
         for _ in range(3):
             is_link = image_dir.is_symlink()
             concrete_dir = image_dir.resolve() if is_link else image_dir
@@ -433,7 +560,7 @@ class ImageResolver:
                 if is_link and image_dir.is_symlink() and image_dir.resolve() != concrete_dir:
                     continue
                 raise
-        assert manifest is not None
+        assert manifest is not None and concrete_dir is not None and qcow2 is not None
 
         if manifest.version > LOCAL_IMAGE_VERSION:
             raise ValueError(

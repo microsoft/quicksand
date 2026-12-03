@@ -241,10 +241,14 @@ class QuicksandGuestAgentClient:
                     return await client.post(endpoint, json=params, timeout=timeout)
 
             try:
-                if method == QuicksandGuestAgentMethod.MOUNT:
-                    # Only retry connect-phase errors for mount(): a read timeout
-                    # or lost response after sending could replay a mount that
-                    # already succeeded in the guest.
+                if method in (
+                    QuicksandGuestAgentMethod.MOUNT,
+                    QuicksandGuestAgentMethod.UNMOUNT,
+                ):
+                    # Only retry connect-phase errors for mount/unmount: a read
+                    # timeout or lost response after sending could replay an
+                    # operation that already succeeded in the guest (stacking
+                    # duplicate mounts or detaching an underlying mount).
                     response = await _retry_on_transient_error(
                         do_request,
                         max_retries=3,

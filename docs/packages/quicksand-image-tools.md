@@ -45,7 +45,7 @@ Options:
 | Flag | Meaning |
 |------|---------|
 | `--platform linux/amd64` | Build for a specific architecture. Defaults to the host. Cross-architecture builds compile the agent under emulation and are slow. The resulting image boots under TCG on a host of a different architecture. |
-| `--rebuild` | Pull and rebuild even if the stored image already matches the source's image ID. Use this when a tag has moved. |
+| `--rebuild` | Pull and rebuild even if the stored image already matches the source's image ID. Use this when a tag has moved. Rebuilding replaces the backing disk, so saves created from an earlier build of that image are rejected on restore rather than attached to the new disk. |
 | `--workspace DIR` | Store under `DIR/.quicksand/images/` instead of `~/.quicksand/images/`. Images in `$CWD/.quicksand/images/` are found before global ones. |
 | `--pristine` | Store the container filesystem unmodified and boot it with the [quicksand-kernel](quicksand-kernel.md) package. This is the default whenever `quicksand-kernel` is installed (it is part of the `dev` extra). Any image works, including distroless and scratch. The image directory holds only `image.qcow2` and `manifest.json`, and the manifest records `kernel: quicksand-kernel`. |
 | `--provision` | Install a kernel, init system, networking, the `quicksand` sudo user, and the agent into the image instead. Alpine (apk) and Debian-family (apt-get) images only. Used automatically when `quicksand-kernel` is not installed. |

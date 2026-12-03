@@ -185,6 +185,28 @@ class _LifecycleMixin(_SandboxProtocol):
         console_log_path = self._temp_dir / FilePatterns.CONSOLE_LOG
         self._process_manager.start(cmd, env, console_log_path)
 
+        # Re-verify backing disks after QEMU starts so a concurrent rebuild
+        # between digest verification and QEMU opening the backing file
+        # (including on Windows without symlinks) cannot attach the save to a
+        # replaced base.
+        if self._image is not None and self._base_disk_stats:
+            from ._saves import _verify_live_base_unchanged
+
+            base_len = (
+                self._image.base_chain_len
+                if self._image.base_chain_len is not None
+                else len(self._image.chain)
+            )
+            try:
+                _verify_live_base_unchanged(
+                    self._image,
+                    self._base_disk_stats,
+                    layers=self._image.chain[:base_len],
+                )
+            except RuntimeError:
+                self._process_manager.terminate()
+                raise
+
     def _maybe_start_dns_proxy(self) -> None:
         """Start the host DNS proxy when appropriate.
 
@@ -284,25 +306,82 @@ class _LifecycleMixin(_SandboxProtocol):
             )
 
     def _create_overlay(self) -> None:
+        from ..qemu.image_resolver import _sha256_disk, _stat_identity
+
         assert self._overlay_manager is not None
         assert self._image is not None
         assert self._overlay_path is not None
+        assert self._temp_dir is not None
 
         base = self._image.chain[0]
-        self._base_disk_stats = {}
-        for layer in self._image.chain:
+        base_len = (
+            self._image.base_chain_len
+            if self._image.base_chain_len is not None
+            else len(self._image.chain)
+        )
+        base_layers = self._image.chain[:base_len]
+        saved_overlays = self._image.chain[base_len:]
+
+        # Copy restored save overlays into our private temp dir before rebasing
+        # so the source save directory stays immutable, re-saving to the same
+        # name works cleanly on Windows/Unix, and all prior saved layers are
+        # preserved in subsequent saves.
+        copied_saved: list[Path] = []
+        for idx, overlay in enumerate(saved_overlays):
+            dest = self._temp_dir / f"restored-{idx}.qcow2"
+            shutil.copy2(overlay, dest)
+            copied_saved.append(dest)
+
+        restore_chain = list(base_layers[1:]) + copied_saved
+
+        verified_stats = self._image.verified_base_stats
+        verified_digests = self._image.verified_base_digests
+        if verified_stats is not None and base in verified_stats:
             try:
-                st = layer.stat()
-                self._base_disk_stats[layer] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-            except OSError:
-                pass
+                pre_stat = _stat_identity(base)
+            except OSError as e:
+                raise RuntimeError(f"Base image disk {base} disappeared before VM start.") from e
+            if pre_stat != verified_stats[base]:
+                raise RuntimeError(
+                    f"Base image disk {base} was replaced before VM start; "
+                    "refusing to attach the save overlay to a different disk."
+                )
 
         self._overlay_manager.create_overlay(
             base,
             self._overlay_path,
-            restore_chain=self._image.chain[1:] or None,
+            restore_chain=restore_chain or None,
             disk_size=self.config.disk_size,
         )
+
+        # Record backing-layer stats AFTER create_overlay so a legitimate
+        # first-boot rebase of a packaged overlay doesn't look like an external
+        # replacement. If save verification captured expected stats/digests,
+        # confirm each layer is still unchanged (or still has the same portable
+        # digest after a packaged-overlay header rebase).
+        self._base_disk_stats = {}
+        for idx, layer in enumerate(base_layers):
+            try:
+                current_stat = _stat_identity(layer)
+            except OSError as e:
+                logger.debug("Could not stat base layer %s: %s", layer, e)
+                continue
+            if (
+                verified_stats is not None
+                and layer in verified_stats
+                and current_stat != verified_stats[layer]
+                and not (
+                    idx > 0
+                    and verified_digests is not None
+                    and idx < len(verified_digests)
+                    and _sha256_disk(layer) == verified_digests[idx]
+                )
+            ):
+                raise RuntimeError(
+                    f"Base image disk {layer} was replaced before VM start; "
+                    "refusing to attach the save overlay to a different disk."
+                )
+            self._base_disk_stats[layer] = current_stat
 
     async def _expand_guest_filesystem(self) -> None:
         from .._types import AgentCapability, GuestCommands, QuicksandGuestAgentMethod

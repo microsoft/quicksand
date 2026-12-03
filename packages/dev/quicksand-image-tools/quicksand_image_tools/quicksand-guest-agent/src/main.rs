@@ -588,19 +588,25 @@ pub(crate) fn apply_env(cmd: &mut Command, env: Option<&std::collections::HashMa
 }
 
 /// Parse an optional `env` object out of a virtio-serial params object.
-fn env_param(params: &serde_json::Value) -> Option<std::collections::HashMap<String, String>> {
-    params
-        .get("env")
-        .filter(|v| !v.is_null())
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
+fn env_param(
+    params: &serde_json::Value,
+) -> Result<Option<std::collections::HashMap<String, String>>, String> {
+    match params.get("env") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value(v.clone())
+            .map(Some)
+            .map_err(|e| format!("Invalid 'env': {e}")),
+    }
 }
 
 /// Parse an optional `argv` array out of a virtio-serial params object.
-fn argv_param(params: &serde_json::Value) -> Option<Vec<String>> {
-    params
-        .get("argv")
-        .filter(|v| !v.is_null())
-        .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+fn argv_param(params: &serde_json::Value) -> Result<Option<Vec<String>>, String> {
+    match params.get("argv") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value::<Vec<String>>(v.clone())
+            .map(Some)
+            .map_err(|e| format!("Invalid 'argv': {e}")),
+    }
 }
 
 // ============================================================================
@@ -1322,9 +1328,21 @@ async fn serve_virtio_serial(
                 let cwd = params.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
                 let user = params.get("user").and_then(|v| v.as_str()).map(|s| s.to_string());
                 let is_exclusive = params.get("exclusive").and_then(|v| v.as_bool()).unwrap_or(false);
-                let argv = argv_param(&params);
+                let argv = match argv_param(&params) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        send_frame(&tx, serde_json::json!({"id": id, "error": {"message": e}}));
+                        continue;
+                    }
+                };
                 let shell = params.get("shell").and_then(|v| v.as_str()).map(|s| s.to_string());
-                let env = env_param(&params);
+                let env = match env_param(&params) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        send_frame(&tx, serde_json::json!({"id": id, "error": {"message": e}}));
+                        continue;
+                    }
+                };
 
                 let user_pw = match resolve_user(&user) {
                     Ok(v) => v,
@@ -1410,9 +1428,23 @@ async fn serve_virtio_serial(
                 let cwd = params.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
                 let user = params.get("user").and_then(|v| v.as_str()).map(|s| s.to_string());
                 let is_exclusive = params.get("exclusive").and_then(|v| v.as_bool()).unwrap_or(false);
-                let argv = argv_param(&params);
+                let argv = match argv_param(&params) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        send_frame(&tx, serde_json::json!({"id": id, "error": {"message": e}}));
+                        send_frame(&tx, serde_json::json!({"id": id, "stream": "exit", "exit_code": -1}));
+                        continue;
+                    }
+                };
                 let shell = params.get("shell").and_then(|v| v.as_str()).map(|s| s.to_string());
-                let env = env_param(&params);
+                let env = match env_param(&params) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        send_frame(&tx, serde_json::json!({"id": id, "error": {"message": e}}));
+                        send_frame(&tx, serde_json::json!({"id": id, "stream": "exit", "exit_code": -1}));
+                        continue;
+                    }
+                };
 
                 // Resolve the target user before claiming the exclusive lock.
                 let user_pw = match resolve_user(&user) {

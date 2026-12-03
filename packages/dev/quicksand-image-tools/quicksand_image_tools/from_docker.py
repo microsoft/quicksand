@@ -55,20 +55,26 @@ _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 # Image names that collide with resolver syntax or packaged images.
 _RESERVED_NAMES = frozenset({"qemu", "dev", "all"})
+# Windows reserved DOS device names (invalid as directory names on Win32, even
+# with an extension such as ``CON.1``).
+_WINDOWS_RESERVED_STEMS = frozenset(
+    {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(10)} | {f"lpt{i}" for i in range(10)}
+)
 
 
 def validate_image_name(name: str) -> str:
     """Validate a local image name and return it unchanged.
 
     Names are used as directory names and as ``Sandbox(image=...)`` values, so
-    they must be a single path component with no separators.
+    they must be a single cross-platform-safe path component with no separators,
+    trailing dots, or Windows DOS device names.
     """
-    if not _NAME_RE.match(name):
+    if not _NAME_RE.match(name) or name.endswith("."):
         raise ValueError(
             f"Invalid image name {name!r}. Use letters, digits, '.', '_' or '-', "
-            f"starting with a letter or digit (e.g. py312, my-tool)."
+            f"starting with a letter or digit and not ending with '.' (e.g. py312, my-tool)."
         )
-    if name in _RESERVED_NAMES:
+    if name in _RESERVED_NAMES or name.split(".", 1)[0].lower() in _WINDOWS_RESERVED_STEMS:
         raise ValueError(f"Image name {name!r} is reserved.")
     return name
 

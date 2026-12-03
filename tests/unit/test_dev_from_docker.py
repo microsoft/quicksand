@@ -952,3 +952,46 @@ class TestDockerBuildHardening:
                 ["quicksand-image-tools", "build-image", str(df), "-o", str(out), *bad_flag],
             )
             assert tools_cli.main() == 1
+
+    @pytest.mark.parametrize("bad_name", ["app.", "CON", "con", "nul.1", "COM1", "LPT9.img"])
+    def test_validate_image_name_rejects_windows_reserved_and_trailing_dot(self, bad_name):
+        with pytest.raises(ValueError):
+            from_docker.validate_image_name(bad_name)
+
+    def test_extract_boot_artifacts_from_tar_rejects_host_symlink_escape(self, tmp_path):
+        """A tar member /boot/vmlinuz -> /etc/passwd must NOT copy a host file."""
+        import io
+        import tarfile
+
+        from quicksand_image_tools.build import _extract_boot_artifacts_from_tar
+
+        host_secret = tmp_path / "host_secret.txt"
+        host_secret.write_bytes(b"SECRET_HOST_DATA")
+
+        tar_path = tmp_path / "malicious.tar"
+        with tarfile.open(tar_path, "w") as tf:
+            link = tarfile.TarInfo("boot/vmlinuz-6.1")
+            link.type = tarfile.SYMTYPE
+            link.linkname = str(host_secret)
+            tf.addfile(link)
+
+        kernel_dst = tmp_path / "out.kernel"
+        initrd_dst = tmp_path / "out.initrd"
+        with pytest.raises(RuntimeError, match="No kernel found"):
+            _extract_boot_artifacts_from_tar(tar_path, kernel_dst, initrd_dst)
+        assert not kernel_dst.exists()
+
+        # In-archive symlink pointing to a real regular file inside the tar succeeds.
+        good_tar = tmp_path / "good.tar"
+        with tarfile.open(good_tar, "w") as tf:
+            payload = b"REAL_KERNEL_BYTES"
+            real_k = tarfile.TarInfo("boot/vmlinuz-real")
+            real_k.size = len(payload)
+            tf.addfile(real_k, io.BytesIO(payload))
+            link = tarfile.TarInfo("boot/vmlinuz")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "/boot/vmlinuz-real"
+            tf.addfile(link)
+
+        _extract_boot_artifacts_from_tar(good_tar, kernel_dst, initrd_dst)
+        assert kernel_dst.read_bytes() == b"REAL_KERNEL_BYTES"

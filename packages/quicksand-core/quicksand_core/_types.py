@@ -822,6 +822,15 @@ class ResolvedImage:
     # an explicit --workspace path), preserved for save verification and
     # explicit-path restore fallback.
     local_dir: Path | None = None
+    # Number of leading entries in ``chain`` owned by the base image provider
+    # (base disk + any packaged overlays). Remaining entries are restored save
+    # overlays. ``None`` means all entries belong to the base provider.
+    base_chain_len: int | None = None
+    # Stat tuples and portable digests captured when verifying a save's backing
+    # layers so startup can detect a concurrent replacement before QEMU opens
+    # the disk.
+    verified_base_stats: dict[Path, tuple[int, int, int, int]] | None = None
+    verified_base_digests: list[str] | None = None
 
 
 @dataclass(frozen=True)

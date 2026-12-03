@@ -106,6 +106,71 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Resolve `guest_path` relative to `root`, expanding any symlinks strictly
+/// within `root` (matching guest semantics after `switch_root`).
+fn resolve_in_root(root: &std::path::Path, guest_path: &str) -> Result<std::path::PathBuf, String> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::path::{Component, Path, PathBuf};
+
+    let mut rel_parts: Vec<OsString> = Vec::new();
+    let mut pending: VecDeque<OsString> = Path::new(guest_path)
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_os_string()),
+            Component::ParentDir => Some(OsString::from("..")),
+            _ => None,
+        })
+        .collect();
+
+    let mut depth = 0usize;
+    while let Some(part) = pending.pop_front() {
+        if part == "." || part.is_empty() {
+            continue;
+        }
+        if part == ".." {
+            rel_parts.pop();
+            continue;
+        }
+        rel_parts.push(part);
+        let mut candidate = PathBuf::from(root);
+        for seg in &rel_parts {
+            candidate.push(seg);
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+            if meta.file_type().is_symlink() {
+                depth += 1;
+                if depth > 40 {
+                    return Err(format!("Too many symlinks resolving {}", guest_path));
+                }
+                let target = std::fs::read_link(&candidate)
+                    .map_err(|e| format!("readlink {}: {}", candidate.display(), e))?;
+                rel_parts.pop();
+                if target.is_absolute() {
+                    rel_parts.clear();
+                }
+                let mut target_parts: Vec<OsString> = Vec::new();
+                for c in target.components() {
+                    match c {
+                        Component::Normal(s) => target_parts.push(s.to_os_string()),
+                        Component::ParentDir => target_parts.push(OsString::from("..")),
+                        _ => {}
+                    }
+                }
+                for seg in target_parts.into_iter().rev() {
+                    pending.push_front(seg);
+                }
+            }
+        }
+    }
+
+    let mut out = PathBuf::from(root);
+    for seg in rel_parts {
+        out.push(seg);
+    }
+    Ok(out)
+}
+
 /// True if `cmdline` contains a whitespace-delimited token equal to `token`.
 fn cmdline_has_token(cmdline: &str, token: &str) -> bool {
     cmdline.split_whitespace().any(|part| part == token)
@@ -162,7 +227,7 @@ fn resolve_module_targets(
 mod imp {
     use super::{
         DEFAULT_HOSTNAME, cmdline_has_token, create_dev_stdio_symlinks, normalize_mod_name,
-        parse_modprobe_args, resolve_module_targets, write_etc_defaults,
+        parse_modprobe_args, resolve_in_root, resolve_module_targets, write_etc_defaults,
     };
     use std::collections::{HashMap, HashSet};
     use std::ffi::CString;
@@ -569,38 +634,41 @@ mod imp {
     }
 
     fn stage_agent(net_disabled: bool) -> Result<(), String> {
-        let run_dir = format!("{}{}", NEWROOT, AGENT_RUN_DIR);
-        fs::create_dir_all(&run_dir).map_err(|e| format!("mkdir {}: {}", run_dir, e))?;
+        let newroot = Path::new(NEWROOT);
+        let run_dir = resolve_in_root(newroot, AGENT_RUN_DIR)?;
+        let run_dir_str = run_dir.to_string_lossy().into_owned();
+        fs::create_dir_all(&run_dir).map_err(|e| format!("mkdir {}: {}", run_dir_str, e))?;
         mount(
             "tmpfs",
-            &run_dir,
+            &run_dir_str,
             "tmpfs",
             libc::MS_NOSUID | libc::MS_NODEV,
             "mode=0755",
         )?;
 
-        let agent_dst = format!("{}/quicksand-guest-agent", run_dir);
+        let agent_dst = run_dir.join("quicksand-guest-agent");
         fs::copy(AGENT_SRC, &agent_dst).map_err(|e| format!("copy agent: {}", e))?;
         fs::set_permissions(&agent_dst, fs::Permissions::from_mode(0o755))
             .map_err(|e| e.to_string())?;
 
         // Stage ourselves as /run/quicksand/modprobe so the kernel can load
         // cifs, 9p, crypto, and NLS modules on demand after switch_root.
-        let modprobe_dst = format!("{}/modprobe", run_dir);
+        let modprobe_dst = run_dir.join("modprobe");
         fs::copy(INIT_SRC, &modprobe_dst).map_err(|e| format!("copy modprobe: {}", e))?;
         fs::set_permissions(&modprobe_dst, fs::Permissions::from_mode(0o755))
             .map_err(|e| e.to_string())?;
 
         // Copy on-demand modules + metadata into tmpfs so initramfs can be freed.
-        let mod_dst = format!("{}/modules", run_dir);
+        let mod_dst = run_dir.join("modules");
         if Path::new(MODULES_DIR).is_dir() {
-            copy_dir(Path::new(MODULES_DIR), Path::new(&mod_dst))?;
+            copy_dir(Path::new(MODULES_DIR), &mod_dst)?;
         }
 
         // Resolver config for slirp DNS. Only when the image has /etc.
-        let etc = format!("{}/etc", NEWROOT);
-        if Path::new(&etc).is_dir() {
-            write_etc_defaults(Path::new(&etc), net_disabled);
+        if let Ok(etc) = resolve_in_root(newroot, "/etc") {
+            if etc.is_dir() {
+                write_etc_defaults(&etc, net_disabled);
+            }
         }
         Ok(())
     }
@@ -1037,6 +1105,29 @@ mod tests {
             std::fs::read_link(dir.join("stderr")).unwrap(),
             std::path::PathBuf::from("/proc/self/fd/2")
         );
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_in_root_keeps_absolute_and_escaping_symlinks_inside_guest_root() {
+        let root = std::env::temp_dir().join(format!(
+            "quicksand-init-resolve-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("var/run")).unwrap();
+        // Absolute symlink /run -> /var/run must resolve inside root, not host /var/run.
+        std::os::unix::fs::symlink("/var/run", root.join("run")).unwrap();
+        let resolved = resolve_in_root(&root, "/run/quicksand").unwrap();
+        assert_eq!(resolved, root.join("var/run/quicksand"));
+
+        // Relative symlink with excessive .. must stay clamped inside root.
+        std::os::unix::fs::symlink("../../../../etc", root.join("escape")).unwrap();
+        let clamped = resolve_in_root(&root, "/escape/hosts").unwrap();
+        assert_eq!(clamped, root.join("etc/hosts"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

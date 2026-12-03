@@ -275,59 +275,154 @@ def _remove_docker_image(tag: str) -> None:
     subprocess.run(["docker", "rmi", "-f", tag], capture_output=True)
 
 
-def _tar_to_qcow2(tar_path: Path, qcow2_path: Path, log: logging.Logger = logger) -> None:
+def _normalize_tar_path(name: str) -> str:
+    """Normalize a tar member path to a clean guest-relative POSIX path."""
+    import posixpath
+
+    cleaned = name.lstrip("/")
+    norm = posixpath.normpath(cleaned)
+    return "" if norm == "." else norm
+
+
+def _resolve_tar_regular_file(
+    members: dict[str, tarfile.TarInfo],
+    path: str,
+    *,
+    max_depth: int = 40,
+) -> tarfile.TarInfo | None:
+    """Resolve *path* strictly within the tar archive, returning a regular file.
+
+    Follows symlinks and hardlinks purely against *members* (never the host
+    filesystem). Returns ``None`` if the target does not exist, escapes the
+    archive, exceeds *max_depth*, or is not a regular file.
     """
-    Convert a rootfs tar to a qcow2 image with kernel/initrd extracted.
+    import posixpath
 
-    Uses Docker to create the ext4 image, ensuring proper root ownership.
+    current = _normalize_tar_path(path)
+    for _ in range(max_depth):
+        if not current or current == ".." or current.startswith("../"):
+            return None
+        info = members.get(current)
+        if info is None:
+            return None
+        if info.isreg():
+            return info
+        if info.islnk():
+            current = _normalize_tar_path(info.linkname)
+            continue
+        if info.issym():
+            target = info.linkname
+            if target.startswith("/"):
+                current = _normalize_tar_path(target)
+            else:
+                parent = posixpath.dirname(current)
+                joined = posixpath.normpath(posixpath.join(parent, target))
+                if joined == ".." or joined.startswith("../"):
+                    return None
+                current = "" if joined == "." else joined
+            continue
+        return None
+    return None
+
+
+def _extract_boot_artifacts_from_tar(
+    tar_path: Path,
+    kernel_dst: Path,
+    initrd_dst: Path,
+    log: logging.Logger = logger,
+) -> None:
+    """Locate and extract kernel/initrd directly from *tar_path* without host extraction.
+
+    Resolving symlinks strictly inside the tar archive prevents a malicious
+    image from using ``/boot/vmlinuz -> /etc/shadow`` to exfiltrate host files.
     """
-    qemu_img = _find_qemu_img()
+    import fnmatch
+    import posixpath
+    import tarfile
 
-    # ignore_cleanup_errors: the extracted Linux rootfs contains files whose
-    # permissions Windows cannot remove, so tolerate rmtree failures on exit
-    # (the OS reclaims the temp dir eventually).
-    with tempfile.TemporaryDirectory(
-        prefix="quicksand-convert-", ignore_cleanup_errors=True
-    ) as tmpdir:
-        tmpdir_path = Path(tmpdir)
+    with tarfile.open(tar_path, "r:*") as tf:
+        members: dict[str, tarfile.TarInfo] = {}
+        for info in tf.getmembers():
+            norm = _normalize_tar_path(info.name)
+            if norm and not norm.startswith("../") and norm != "..":
+                members[norm] = info
 
-        # Extract tar on host to get kernel/initrd
-        rootfs_dir = tmpdir_path / "rootfs"
-        rootfs_dir.mkdir()
+        # Collect direct entries under boot/
+        boot_entries = {posixpath.basename(p): p for p in members if posixpath.dirname(p) == "boot"}
 
-        log.debug("Extracting tar for kernel/initrd discovery...")
-        result = subprocess.run(
-            ["tar", "-xf", str(tar_path), "-C", str(rootfs_dir)],
-            capture_output=True,
-            text=True,
+        kernel_names = sorted(
+            (n for n in boot_entries if fnmatch.fnmatch(n, "vmlinuz-*")), reverse=True
         )
-        if result.returncode != 0:
-            raise RuntimeError(f"Failed to extract tar: {result.stderr}")
+        if not kernel_names and "vmlinuz" in boot_entries:
+            kernel_names = ["vmlinuz"]
 
-        # Find kernel and initrd
-        kernel_src = _find_kernel(rootfs_dir)
-        initrd_src = _find_initrd(rootfs_dir)
+        kernel_member: tarfile.TarInfo | None = None
+        kernel_label: str | None = None
+        for name in kernel_names:
+            resolved = _resolve_tar_regular_file(members, boot_entries[name])
+            if resolved is not None:
+                kernel_member = resolved
+                kernel_label = name
+                break
 
-        if not kernel_src:
+        if kernel_member is None:
             raise RuntimeError(
                 "No kernel found in image. Your Dockerfile must install a kernel package.\n"
                 "For Ubuntu: RUN apt-get install -y linux-image-virtual\n"
                 "For Alpine: RUN apk add linux-virt"
             )
 
-        log.info("Kernel: %s", kernel_src.name)
-        if initrd_src:
-            log.info("Initrd: %s", initrd_src.name)
+        initrd_member: tarfile.TarInfo | None = None
+        initrd_label: str | None = None
+        for pattern in ("initrd.img-*", "initrd-*", "initramfs-*"):
+            matches = sorted((n for n in boot_entries if fnmatch.fnmatch(n, pattern)), reverse=True)
+            for name in matches:
+                resolved = _resolve_tar_regular_file(members, boot_entries[name])
+                if resolved is not None:
+                    initrd_member = resolved
+                    initrd_label = name
+                    break
+            if initrd_member is not None:
+                break
+        if initrd_member is None:
+            for name in ("initrd.img", "initrd", "initramfs"):
+                if name in boot_entries:
+                    resolved = _resolve_tar_regular_file(members, boot_entries[name])
+                    if resolved is not None:
+                        initrd_member = resolved
+                        initrd_label = name
+                        break
 
-        # Copy kernel and initrd to output location
-        kernel_dst = qcow2_path.with_suffix(FilePatterns.KERNEL_SUFFIX)
-        shutil.copy(kernel_src, kernel_dst)
+        log.info("Kernel: %s", kernel_label)
+        kernel_dst.parent.mkdir(parents=True, exist_ok=True)
+        src_f = tf.extractfile(kernel_member)
+        assert src_f is not None
+        with src_f, open(kernel_dst, "wb") as dst_f:
+            shutil.copyfileobj(src_f, dst_f)
 
-        if initrd_src:
-            initrd_dst = qcow2_path.with_suffix(FilePatterns.INITRD_SUFFIX)
-            shutil.copy(initrd_src, initrd_dst)
+        if initrd_member is not None:
+            log.info("Initrd: %s", initrd_label)
+            src_initrd = tf.extractfile(initrd_member)
+            assert src_initrd is not None
+            with src_initrd, open(initrd_dst, "wb") as dst_f:
+                shutil.copyfileobj(src_initrd, dst_f)
 
-        _rootfs_to_qcow2(tar_path, rootfs_dir, qcow2_path, qemu_img, log=log)
+
+def _tar_to_qcow2(tar_path: Path, qcow2_path: Path, log: logging.Logger = logger) -> None:
+    """
+    Convert a rootfs tar to a qcow2 image with kernel/initrd extracted.
+
+    Extracts kernel/initrd directly from the tar archive (never following host
+    symlinks) and uses Docker to create the ext4 image with proper root ownership.
+    """
+    qemu_img = _find_qemu_img()
+    kernel_dst = qcow2_path.with_suffix(FilePatterns.KERNEL_SUFFIX)
+    initrd_dst = qcow2_path.with_suffix(FilePatterns.INITRD_SUFFIX)
+    _extract_boot_artifacts_from_tar(tar_path, kernel_dst, initrd_dst, log=log)
+    rootfs_size, entry_count = _tar_unpacked_stats(tar_path)
+    _rootfs_size_to_qcow2(
+        tar_path, rootfs_size, qcow2_path, qemu_img, entry_count=entry_count, log=log
+    )
 
 
 def _find_qemu_img() -> str:

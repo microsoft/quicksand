@@ -251,7 +251,10 @@ class TestBuildHook:
         class FakeProc:
             def __init__(self, cmd, **kwargs):
                 out_dir = Path(cmd[cmd.index("-o") + 1])
-                assert (docker_dir / "agent" / "Cargo.toml").exists(), "agent not in context"
+                ctx_dir = Path(cmd[-1])
+                assert ctx_dir != docker_dir, "build must use private staging context"
+                assert (ctx_dir / "agent" / "Cargo.toml").exists(), "agent not in context"
+                assert not (docker_dir / "agent").exists(), "docker_dir must remain untouched"
                 assert "--platform" in cmd and cmd[cmd.index("--platform") + 1] == "linux/arm64"
                 for suffix in (".kernel", ".initrd", ".version"):
                     (out_dir / f"quicksand-arm64{suffix}").write_text("x")

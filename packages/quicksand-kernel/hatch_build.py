@@ -84,59 +84,65 @@ def build_kernel(
     platform = {"arm64": "linux/arm64", "amd64": "linux/amd64"}[arch]
     licenses_target = licenses_dir or (images_dir.parent / "licenses")
 
-    agent_dest = docker_dir / "agent"
-    if agent_dest.exists():
-        shutil.rmtree(agent_dest)
-    shutil.copytree(
-        get_agent_source_dir(), agent_dest, ignore=shutil.ignore_patterns("target", ".git")
-    )
+    # Stage the build context in a private temp dir per invocation so concurrent
+    # kernel builds from the same checkout never delete each other's inputs.
+    with (
+        tempfile.TemporaryDirectory(prefix="quicksand-kernel-ctx-") as ctx_tmp,
+        tempfile.TemporaryDirectory(prefix="quicksand-kernel-") as tmp,
+    ):
+        ctx_dir = Path(ctx_tmp)
+        for item in docker_dir.iterdir():
+            if item.name == "agent":
+                continue
+            dest = ctx_dir / item.name
+            if item.is_dir():
+                shutil.copytree(item, dest)
+            else:
+                shutil.copy2(item, dest)
+        shutil.copytree(
+            get_agent_source_dir(),
+            ctx_dir / "agent",
+            ignore=shutil.ignore_patterns("target", ".git"),
+        )
 
-    try:
-        with tempfile.TemporaryDirectory(prefix="quicksand-kernel-") as tmp:
-            cmd = ["docker", "build"]
-            if force:
-                cmd.extend(["--pull", "--no-cache"])
-            cmd.extend(
-                [
-                    "--platform",
-                    platform,
-                    "--build-arg",
-                    f"ALPINE_VERSION={alpine_version}",
-                    "--build-arg",
-                    f"IMAGE_ARCH={arch}",
-                    "-o",
-                    tmp,
-                    str(docker_dir),
-                ]
-            )
-            log.info("Building quicksand-kernel for %s ...", arch)
-            process = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-            )
-            assert process.stdout is not None
-            for line in process.stdout:
-                log.info("%s", line.rstrip())
-            if process.wait() != 0:
-                raise RuntimeError("Docker build of quicksand-kernel failed")
-
-            tmp_path = Path(tmp)
-            images_dir.mkdir(parents=True, exist_ok=True)
-            produced = [
-                p for p in tmp_path.iterdir() if p.is_file() and p.suffix in ARTIFACT_SUFFIXES
+        cmd = ["docker", "build"]
+        if force:
+            cmd.extend(["--pull", "--no-cache"])
+        cmd.extend(
+            [
+                "--platform",
+                platform,
+                "--build-arg",
+                f"ALPINE_VERSION={alpine_version}",
+                "--build-arg",
+                f"IMAGE_ARCH={arch}",
+                "-o",
+                tmp,
+                str(ctx_dir),
             ]
-            if not produced:
-                raise RuntimeError(f"Docker build produced no kernel artifacts in {tmp}")
-            for src in produced:
-                shutil.copy(src, images_dir / src.name)
+        )
+        log.info("Building quicksand-kernel for %s ...", arch)
+        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert process.stdout is not None
+        for line in process.stdout:
+            log.info("%s", line.rstrip())
+        if process.wait() != 0:
+            raise RuntimeError("Docker build of quicksand-kernel failed")
 
-            exported_licenses = tmp_path / "licenses"
-            if exported_licenses.is_dir():
-                licenses_target.mkdir(parents=True, exist_ok=True)
-                for src in exported_licenses.iterdir():
-                    if src.is_file():
-                        shutil.copy(src, licenses_target / src.name)
-    finally:
-        shutil.rmtree(agent_dest, ignore_errors=True)
+        tmp_path = Path(tmp)
+        images_dir.mkdir(parents=True, exist_ok=True)
+        produced = [p for p in tmp_path.iterdir() if p.is_file() and p.suffix in ARTIFACT_SUFFIXES]
+        if not produced:
+            raise RuntimeError(f"Docker build produced no kernel artifacts in {tmp}")
+        for src in produced:
+            shutil.copy(src, images_dir / src.name)
+
+        exported_licenses = tmp_path / "licenses"
+        if exported_licenses.is_dir():
+            licenses_target.mkdir(parents=True, exist_ok=True)
+            for src in exported_licenses.iterdir():
+                if src.is_file():
+                    shutil.copy(src, licenses_target / src.name)
 
     kernel = images_dir / f"quicksand-{arch}.kernel"
     if not kernel.exists():
