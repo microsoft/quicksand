@@ -74,7 +74,7 @@ quicksand dev scaffold quicksand-mylinux --from ubuntu:24.04
 Customize the generated `Dockerfile` and build with `uv build`, or build a raw qcow2 directly:
 
 ```bash
-quicksand-image-tools build-image ./my-image/Dockerfile -o my-image.qcow2
+quicksand-image-tools build-image ./quicksand-mylinux/quicksand_mylinux/docker/Dockerfile -o mylinux.qcow2
 ```
 
 The raw qcow2 is written to `-o`. This mode does not write a `manifest.json` or register the image by name, so pass `--name` instead of `-o` when you want to launch it with `Sandbox(image=...)`.

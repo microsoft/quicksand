@@ -12,6 +12,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 
@@ -81,14 +82,15 @@ def _dockerignore_pattern_to_regex(pattern: str):
     """
     import re
 
-    # Moby's suffix optimization: leading `**` followed purely by a literal
-    # suffix (no wildcards, `/`, or POSIX escapes) matches `.*<literal>`
-    # (e.g. `**.py` matches `app.py`). Once any wildcard or `/` appears, Moby
-    # compiles a regex where non-terminal `**` matches `(?:.*/)?`.
+    # Moby's suffix optimization: leading `**` (not `**/`) followed purely by
+    # a literal suffix (no wildcards or POSIX escapes; `/` is allowed, e.g.
+    # `**foo/bar.txt` matches `appfoo/bar.txt`) matches `.*<literal>`.
     if pattern.startswith("**") and len(pattern) > 2:
         rest = pattern[2:]
-        if not any(ch in rest for ch in ("*", "?", "[", "/")) and (
-            os.name == "nt" or "\\" not in rest
+        if (
+            not rest.startswith("/")
+            and not any(ch in rest for ch in ("*", "?", "["))
+            and (os.name == "nt" or "\\" not in rest)
         ):
             return re.compile(f"^.*{re.escape(rest)}$")
 
@@ -217,6 +219,7 @@ def _stage_build_context(
     """Copy non-ignored build-context entries to *dest_dir* and overlay *extra_context_files*."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     dir_modes: list[tuple[Path, int]] = []
+    seen_inodes: dict[tuple[int, int], Path] = {}
     for src in _walk_context_entries(
         context_dir, dockerfile=dockerfile, exclude_paths=exclude_paths
     ):
@@ -231,7 +234,13 @@ def _stage_build_context(
             dir_modes.append((dst, stat.S_IMODE(st.st_mode)))
         elif stat.S_ISREG(st.st_mode):
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
+            inode_key = (st.st_dev, st.st_ino) if st.st_nlink > 1 and st.st_ino != 0 else None
+            if inode_key is not None and inode_key in seen_inodes:
+                os.link(seen_inodes[inode_key], dst)
+            else:
+                shutil.copy2(src, dst)
+                if inode_key is not None:
+                    seen_inodes[inode_key] = dst
 
     resolved_root = dest_dir.resolve()
     for rel_path, content in extra_context_files.items():
@@ -251,6 +260,8 @@ def _stage_build_context(
             raise ValueError(f"Refusing to overwrite symlink in staged context: {rel_path!r}")
         if not dest.parent.resolve().is_relative_to(resolved_root):
             raise ValueError(f"Extra context path escapes build context: {rel_path!r}")
+        if dest.exists():
+            dest.unlink()
         dest.write_bytes(content)
 
     # Restore original directory modes bottom-up after populating all files.
@@ -276,6 +287,7 @@ def _context_hash(
             df_rel = dockerfile.name
         h.update(f"dockerfile={df_rel}\0".encode())
 
+    seen_inodes: dict[tuple[int, int], str] = {}
     for p in _walk_context_entries(context_dir, dockerfile=dockerfile, exclude_paths=exclude_paths):
         rel = p.relative_to(context_dir)
         st = p.lstat()
@@ -286,6 +298,12 @@ def _context_hash(
         elif stat.S_ISDIR(st.st_mode):
             h.update(f"dir:{rel.as_posix()}\0mode={mode:04o}\0".encode())
         elif stat.S_ISREG(st.st_mode):
+            inode_key = (st.st_dev, st.st_ino) if st.st_nlink > 1 and st.st_ino != 0 else None
+            if inode_key is not None and inode_key in seen_inodes:
+                h.update(f"hardlink:{rel.as_posix()}\0target={seen_inodes[inode_key]}\0".encode())
+                continue
+            if inode_key is not None:
+                seen_inodes[inode_key] = rel.as_posix()
             h.update(f"file:{rel.as_posix()}\0mode={mode:04o}\0".encode())
             with p.open("rb") as fh:
                 while chunk := fh.read(65536):
@@ -380,22 +398,29 @@ def _write_python_index_secret(tmpdir: Path) -> Path | None:
     return secret_path
 
 
-_OUTPUT_LOCKS_GUARD = None
+_OUTPUT_LOCKS_GUARD = threading.Lock()
+_OUTPUT_LOCKS: dict[str, threading.Lock] = {}
 
 
-def _get_thread_lock(key: str):
-    import threading
-
-    global _OUTPUT_LOCKS_GUARD
-    if _OUTPUT_LOCKS_GUARD is None:
-        _OUTPUT_LOCKS_GUARD = (threading.Lock(), {})
-    guard, locks = _OUTPUT_LOCKS_GUARD
-    with guard:
-        lock = locks.get(key)
+def _get_thread_lock(key: str) -> threading.Lock:
+    with _OUTPUT_LOCKS_GUARD:
+        lock = _OUTPUT_LOCKS.get(key)
         if lock is None:
             lock = threading.Lock()
-            locks[key] = lock
+            _OUTPUT_LOCKS[key] = lock
         return lock
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    """Atomically write *text* to *path* via a sibling temporary file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp_path.write_text(text)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _output_lock(output_path: Path):
@@ -593,8 +618,9 @@ def build_image(
                 log.info("Rebuilding image (%s): %s", reason, output_path)
             else:
                 if manifest_path is not None:
-                    manifest_path.parent.mkdir(parents=True, exist_ok=True)
-                    manifest_path.write_text(json.dumps({"config": cached_config}, indent=2) + "\n")
+                    _write_text_atomic(
+                        manifest_path, json.dumps({"config": cached_config}, indent=2) + "\n"
+                    )
                 log.info("Using cached image: %s", output_path)
                 return output_path
 
@@ -660,8 +686,7 @@ def build_image(
 
                 if manifest_path is not None:
                     manifest_json = json.dumps({"config": oci_config or {}}, indent=2) + "\n"
-                    manifest_path.parent.mkdir(parents=True, exist_ok=True)
-                    manifest_path.write_text(manifest_json)
+                    _write_text_atomic(manifest_path, manifest_json)
 
             finally:
                 log.info("[4/5] Cleaning up...")

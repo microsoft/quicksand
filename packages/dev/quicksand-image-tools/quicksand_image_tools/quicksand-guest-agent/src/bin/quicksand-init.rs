@@ -27,6 +27,25 @@ const GUEST_DNS: &str = "10.0.2.3";
 const DEFAULT_HOSTNAME: &str = "quicksand";
 const BOOT_HOOK: &str = "/etc/quicksand/boot";
 
+/// Open `path` for appending without blocking on non-regular files (such as FIFOs).
+#[cfg(unix)]
+fn open_boot_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "boot log path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// True if `path` exists, is a regular file, and has any execute bit set.
 #[cfg(unix)]
 fn is_executable_file(path: &std::path::Path) -> bool {
@@ -800,10 +819,7 @@ mod imp {
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         );
         let _ = fs::create_dir_all("/var/log");
-        match fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/var/log/quicksand-boot.log")
+        match open_boot_log(Path::new("/var/log/quicksand-boot.log"))
             .and_then(|log_file| Ok((log_file.try_clone()?, log_file)))
         {
             Ok((stderr_file, log_file)) => {
@@ -1010,7 +1026,7 @@ fn main() {
 #[cfg(not(target_os = "linux"))]
 fn main() {
     #[cfg(unix)]
-    let _ = (create_dev_stdio_symlinks, is_executable_file);
+    let _ = (create_dev_stdio_symlinks, is_executable_file, open_boot_log);
     let _ = (
         BOOT_HOOK,
         write_etc_defaults,
@@ -1158,6 +1174,27 @@ mod tests {
 
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(is_executable_file(&hook));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_boot_log_rejects_fifo_without_blocking() {
+        let dir = std::env::temp_dir().join(format!(
+            "quicksand-init-boot-log-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fifo = dir.join("quicksand-boot.log");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
+        assert!(open_boot_log(&fifo).is_err());
+
+        let regular = dir.join("regular.log");
+        assert!(open_boot_log(&regular).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

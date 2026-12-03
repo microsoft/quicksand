@@ -1113,6 +1113,91 @@ def test_dockerignore_leading_double_star_with_later_wildcard_matches_moby(tmp_p
     assert not (staged / "test_api.py").exists()
 
 
+def test_dockerignore_leading_double_star_slash_literal_suffix_matches_moby(tmp_path):
+    """`*` followed by `!**foo/bar.txt` allows `appfoo/bar.txt` while `**/foo/bar.txt` does not."""
+    from quicksand_image_tools.build import _context_hash, _is_dockerignored, _stage_build_context
+
+    rules = [(False, "*"), (True, "**foo/bar.txt")]
+    assert _is_dockerignored("appfoo/bar.txt", rules) is False
+    assert _is_dockerignored("foo/bar.txt", rules) is False
+    assert _is_dockerignored("a/bfoo/bar.txt", rules) is False
+    assert _is_dockerignored("other.txt", rules) is True
+
+    # `**/` still requires a segment boundary before `foo/bar.txt`.
+    seg_rules = [(False, "*"), (True, "**/foo/bar.txt")]
+    assert _is_dockerignored("appfoo/bar.txt", seg_rules) is True
+    assert _is_dockerignored("foo/bar.txt", seg_rules) is False
+
+    ctx = tmp_path / "ctx"
+    (ctx / "appfoo").mkdir(parents=True)
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\nCOPY appfoo/bar.txt /proof\n")
+    (ctx / ".dockerignore").write_text("*\n!**foo/bar.txt\n")
+    target = ctx / "appfoo" / "bar.txt"
+    target.write_text("v1\n")
+
+    h1 = _context_hash(ctx, dockerfile=df)
+    target.write_text("v2\n")
+    h2 = _context_hash(ctx, dockerfile=df)
+    assert h1 != h2
+
+    staged = tmp_path / "staged"
+    _stage_build_context(ctx, staged, dockerfile=df, extra_context_files={"extra": b"1"})
+    assert (staged / "appfoo" / "bar.txt").read_text() == "v2\n"
+
+
+def test_stage_and_hash_preserve_hard_links(tmp_path):
+    """Hard links are preserved in staged contexts and detected by _context_hash."""
+    import os
+
+    from quicksand_image_tools.build import _context_hash, _stage_build_context
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\nCOPY a b /app/\n")
+    a = ctx / "a"
+    b = ctx / "b"
+    a.write_text("shared\n")
+    os.link(a, b)
+
+    h_linked = _context_hash(ctx, dockerfile=df)
+    staged = tmp_path / "staged"
+    _stage_build_context(ctx, staged, dockerfile=df, extra_context_files={"extra": b"1"})
+    st_a = (staged / "a").lstat()
+    st_b = (staged / "b").lstat()
+    assert (st_a.st_dev, st_a.st_ino) == (st_b.st_dev, st_b.st_ino)
+
+    # Replacing one hard link with an independent identical file changes the hash.
+    b.unlink()
+    b.write_text("shared\n")
+    h_unlinked = _context_hash(ctx, dockerfile=df)
+    assert h_linked != h_unlinked
+
+
+def test_write_text_atomic_replaces_via_temp_file(tmp_path, monkeypatch):
+    """_write_text_atomic publishes via os.replace rather than truncating in-place."""
+    from quicksand_image_tools import build as build_mod
+
+    target = tmp_path / "manifest.json"
+    target.write_text('{"config": {"old": true}}\n')
+
+    replaced: list[tuple[str, str]] = []
+    real_replace = build_mod.os.replace
+
+    def _spy_replace(src, dst):
+        replaced.append((str(src), str(dst)))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(build_mod.os, "replace", _spy_replace)
+    build_mod._write_text_atomic(target, '{"config": {"new": true}}\n')
+
+    assert len(replaced) == 1
+    assert replaced[0][1] == str(target)
+    assert replaced[0][0] != str(target)
+    assert target.read_text() == '{"config": {"new": true}}\n'
+
+
 def test_build_image_cache_key_honors_docker_default_platform(tmp_path, monkeypatch):
     """Changing DOCKER_DEFAULT_PLATFORM invalidates cache when platform=None."""
     from quicksand_image_tools import build as build_mod
