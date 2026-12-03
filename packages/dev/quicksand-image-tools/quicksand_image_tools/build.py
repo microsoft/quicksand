@@ -300,6 +300,23 @@ def _stage_build_context(
         dst.chmod(mode)
 
 
+def _python_index_cache_key() -> str:
+    """Return a non-secret fingerprint of configured host Python index URLs."""
+    from urllib.parse import urlsplit
+
+    parts: list[str] = []
+    for name in _PYTHON_INDEX_VARIABLES:
+        raw = os.environ.get(name)
+        if not raw:
+            continue
+        parsed = urlsplit(raw)
+        host = parsed.hostname or ""
+        port = f":{parsed.port}" if parsed.port else ""
+        sanitized = f"{parsed.scheme}://{host}{port}{parsed.path}" if parsed.scheme else raw
+        parts.append(f"{name}={sanitized}")
+    return ";".join(parts)
+
+
 def _context_hash(
     context_dir: Path,
     *,
@@ -308,6 +325,7 @@ def _context_hash(
     platform: str | None = None,
     min_fs_size_mb: int | None = None,
     exclude_paths: set[Path] | None = None,
+    forward_python_indexes: bool = False,
 ) -> str:
     """Hash all build-context files, modes, selected Dockerfile, extra files, and platform."""
     h = hashlib.sha256()
@@ -353,6 +371,8 @@ def _context_hash(
         h.update(f"\0platform={platform.strip()}".encode())
     if min_fs_size_mb is not None:
         h.update(f"\0min_fs_size_mb={min_fs_size_mb}".encode())
+    if forward_python_indexes:
+        h.update(f"\0python_indexes={_python_index_cache_key()}".encode())
     h.update(f"\0recipe={_IMAGE_RECIPE_VERSION}".encode())
     return h.hexdigest()[:16]
 
@@ -627,23 +647,31 @@ def build_image(
         platform or os.environ.get("DOCKER_DEFAULT_PLATFORM") or ""
     ).strip() or None
 
-    content_hash = _context_hash(
-        context_dir,
-        dockerfile=dockerfile_path,
-        extra_files=extra_context_files,
-        platform=effective_platform,
-        min_fs_size_mb=min_fs_size_mb,
-        exclude_paths=in_context_excludes,
-    )
+    def _compute_hash() -> str:
+        return _context_hash(
+            context_dir,
+            dockerfile=dockerfile_path,
+            extra_files=extra_context_files,
+            platform=effective_platform,
+            min_fs_size_mb=min_fs_size_mb,
+            exclude_paths=in_context_excludes,
+            forward_python_indexes=forward_python_indexes,
+        )
 
     if output_path is None:
-        output_path = cache / f"custom-{content_hash}.qcow2"
+        initial_hash = _compute_hash()
+        output_path = cache / f"custom-{initial_hash}.qcow2"
 
     hash_sidecar = output_path.with_name(output_path.name + ".buildhash")
 
     with _output_lock(output_path):
+        # Compute hash under the lock so concurrent context edits while waiting
+        # cannot certify a newly built disk under a pre-wait hash.
+        content_hash = _compute_hash()
+
         # Check cache: require matching .buildhash (and cached OCI config when manifest_path is set)
-        if output_path.exists():
+        had_existing_output = output_path.exists()
+        if had_existing_output:
             cached_hash, cached_config = _read_buildhash(hash_sidecar)
             manifest_ok = manifest_path is None or cached_config is not None
             stale = cached_hash != content_hash or not manifest_ok
@@ -685,6 +713,15 @@ def build_image(
                 if secret_file is not None:
                     secrets = {"python_indexes": secret_file}
 
+            # BuildKit does not invalidate RUN layers when a mounted secret's value
+            # changes; disable layer cache when rebuilding an existing output with
+            # forwarded Python indexes unless the caller opted into a specific mode.
+            effective_no_cache = (
+                no_cache
+                if no_cache is not None
+                else (force or (had_existing_output and bool(secrets)))
+            )
+
             tag = f"quicksand-build:{content_hash}-{uuid.uuid4().hex[:8]}"
             _run_docker_build(
                 effective_dockerfile,
@@ -694,7 +731,7 @@ def build_image(
                 log=log,
                 force=force,
                 pull=force if pull is None else pull,
-                no_cache=force if no_cache is None else no_cache,
+                no_cache=effective_no_cache,
                 secrets=secrets,
                 buildkit=forward_python_indexes or bool(secrets),
             )
@@ -727,11 +764,17 @@ def build_image(
                 _remove_docker_image(tag)
 
         log.info("[5/5] Done!")
-        _write_buildhash(
-            hash_sidecar,
-            content_hash,
-            oci_config=(oci_config or {}) if manifest_path is not None else None,
-        )
+        if _compute_hash() == content_hash:
+            _write_buildhash(
+                hash_sidecar,
+                content_hash,
+                oci_config=(oci_config or {}) if manifest_path is not None else None,
+            )
+        else:
+            log.warning(
+                "Build context changed during build; skipping cache certification for %s",
+                output_path,
+            )
         final_size_mb = output_path.stat().st_size / (1024 * 1024)
         log.info("Output: %s (%.1f MB)", output_path, final_size_mb)
         return output_path

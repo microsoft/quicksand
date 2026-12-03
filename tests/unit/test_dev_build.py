@@ -1257,6 +1257,95 @@ def test_walk_prunes_unreadable_excluded_dir_with_unrelated_negation(tmp_path):
         pgdata.chmod(0o755)
 
 
+def test_forward_python_indexes_invalidates_cache_without_leaking_credentials(
+    tmp_path, monkeypatch
+):
+    """Toggling forward_python_indexes or changing mirror URL rebuilds without storing creds."""
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM alpine:3.23\n")
+    out = tmp_path / "out.qcow2"
+    builds: list[bool | None] = []
+
+    def _fake_docker_build(df_p, build_ctx, tag, no_cache=None, **kw):
+        builds.append(no_cache)
+
+    monkeypatch.setattr(build_mod.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(build_mod, "_run_docker_build", _fake_docker_build)
+    monkeypatch.setattr(
+        build_mod,
+        "_create_and_export_container",
+        lambda tag, tmpdir, platform=None: (tmpdir / "rootfs.tar").write_bytes(b"tar"),
+    )
+    monkeypatch.setattr(
+        build_mod,
+        "rootfs_tar_to_qcow2",
+        lambda tar, out_p, log=None, **kw: out_p.write_bytes(b"qcow2"),
+    )
+    monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
+
+    monkeypatch.delenv("PIP_INDEX_URL", raising=False)
+    build_mod.build_image(df, out, forward_python_indexes=False)
+    assert len(builds) == 1
+
+    monkeypatch.setenv("PIP_INDEX_URL", "https://user:supersecret@mirror.example.com/simple")
+    build_mod.build_image(df, out, forward_python_indexes=True)
+    assert len(builds) == 2
+    assert builds[1] is True
+    sidecar = out.with_name(out.name + ".buildhash").read_text()
+    assert "supersecret" not in sidecar
+
+
+def test_concurrent_context_edit_during_build_skips_buildhash_certification(tmp_path, monkeypatch):
+    """If the build context changes mid-build, .buildhash is not written for the stale hash."""
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\nCOPY data.txt /\n")
+    data = ctx / "data.txt"
+    data.write_text("A\n")
+    out = tmp_path / "out.qcow2"
+
+    def _mutating_docker_build(df_p, build_ctx, tag, **kw):
+        data.write_text("B\n")
+
+    monkeypatch.setattr(build_mod.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(build_mod, "_run_docker_build", _mutating_docker_build)
+    monkeypatch.setattr(
+        build_mod,
+        "_create_and_export_container",
+        lambda tag, tmpdir, platform=None: (tmpdir / "rootfs.tar").write_bytes(b"tar"),
+    )
+    monkeypatch.setattr(
+        build_mod,
+        "rootfs_tar_to_qcow2",
+        lambda tar, out_p, log=None, **kw: out_p.write_bytes(b"qcow2"),
+    )
+    monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
+
+    build_mod.build_image(df, out)
+    assert out.exists()
+    assert not out.with_name(out.name + ".buildhash").exists()
+
+
+def test_find_packaged_qcow2_rejects_unqualified_fallback_for_foreign_arch(tmp_path):
+    """Generic image.qcow2 does not match a foreign architecture request."""
+    from quicksand_core.qemu.image_resolver import _find_packaged_qcow2
+
+    (tmp_path / "image.qcow2").write_bytes(b"qcow2")
+    assert _find_packaged_qcow2(tmp_path, "custom", "arm64", host_arch="arm64") is not None
+    assert _find_packaged_qcow2(tmp_path, "custom", "amd64", host_arch="arm64") is None
+
+    (tmp_path / "manifest.json").write_text('{"arch": "amd64"}\n')
+    assert _find_packaged_qcow2(tmp_path, "custom", "amd64", host_arch="arm64") is not None
+    assert _find_packaged_qcow2(tmp_path, "custom", "arm64", host_arch="arm64") is None
+
+
 def test_write_text_atomic_replaces_via_temp_file(tmp_path, monkeypatch):
     """_write_text_atomic publishes via os.replace rather than truncating in-place."""
     from quicksand_image_tools import build as build_mod

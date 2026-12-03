@@ -42,7 +42,9 @@ OCI `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, and `CMD` from the Dockerfile are ca
 ## Build and test
 
 ```bash
+cd quicksand-mylinux
 uv build
+uv pip install dist/*.whl
 ```
 
 The hatch build hook runs `quicksand_image_tools.build_image()` automatically: Docker build, export rootfs, create ext4, convert to qcow2, and write `manifest.json`. No KVM or QEMU is needed at build time.

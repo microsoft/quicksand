@@ -481,12 +481,12 @@ Desktop mode (`enable_display=True`):
 
 ### Desktop Image Variants
 
-| Image | Boot | Desktop | Browser | Size |
-|-------|------|---------|---------|------|
-| Alpine Desktop | `quicksand-init` + `/etc/quicksand/boot` | Xorg + Xfce4 | Chromium | ~300MB |
-| Ubuntu Desktop | `quicksand-init` + `/etc/quicksand/boot` | Xorg + Xfce4 | Firefox ESR | ~600MB |
+| Image | Boot | Desktop | Browser |
+|-------|------|---------|---------|
+| Alpine Desktop | `quicksand-init` + `/etc/quicksand/boot` | Xorg + Xfce4 | Chromium |
+| Ubuntu Desktop | `quicksand-init` + `/etc/quicksand/boot` | Xorg + Xfce4 | Firefox ESR |
 
-Both use auto-login (no password prompt), Mesa software rendering (`LIBGL_ALWAYS_SOFTWARE=1`), and the quicksand guest agent for command execution.
+Both start Xfce4 directly as the `quicksand` user (no display manager), use Mesa software rendering (`LIBGL_ALWAYS_SOFTWARE=1`), and run the quicksand guest agent for command execution.
 
 ---
 

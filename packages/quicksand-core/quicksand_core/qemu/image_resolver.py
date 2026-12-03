@@ -66,8 +66,29 @@ def _quicksand_kernel_artifacts(manifest: LocalImageManifest, arch: str) -> tupl
     return _get_quicksand_kernel(manifest.name, arch, expected_version=manifest.kernel_version)
 
 
+def _manifest_declared_arch(images_dir: Path) -> str | None:
+    """Return normalized arch declared in ``manifest.json``, if any."""
+    manifest_path = images_dir / FilePatterns.MANIFEST
+    if not manifest_path.is_file():
+        return None
+    try:
+        import json
+
+        data = json.loads(manifest_path.read_text())
+        if isinstance(data, dict) and isinstance(data.get("arch"), str):
+            return Architecture.from_str(data["arch"]).image_arch
+    except Exception:
+        return None
+    return None
+
+
 def _find_packaged_qcow2(
-    images_dir: Path, name: str, arch: str, *, filename: str | None = None
+    images_dir: Path,
+    name: str,
+    arch: str,
+    *,
+    filename: str | None = None,
+    host_arch: str | None = None,
 ) -> Path | None:
     """Locate the qcow2 rootfs image for *arch* inside a package's ``images/`` dir."""
     if not images_dir.is_dir():
@@ -83,7 +104,11 @@ def _find_packaged_qcow2(
         return arch_matches[0]
     fallback = images_dir / FilePatterns.LOCAL_IMAGE_QCOW2
     if fallback.is_file():
-        return fallback
+        declared_arch = _manifest_declared_arch(images_dir)
+        if declared_arch is not None:
+            return fallback if declared_arch == arch else None
+        if host_arch is None or arch == host_arch:
+            return fallback
     return None
 
 
@@ -133,7 +158,9 @@ def resolve_packaged_image(
     resolved_arch = host_arch if arch is None else Architecture.from_str(arch).image_arch
 
     resolved_filename = filename.format(arch=resolved_arch) if filename is not None else None
-    image_path = _find_packaged_qcow2(images_dir, name, resolved_arch, filename=resolved_filename)
+    image_path = _find_packaged_qcow2(
+        images_dir, name, resolved_arch, filename=resolved_filename, host_arch=host_arch
+    )
     available = (
         [p for p in images_dir.glob("*.qcow2") if not p.name.startswith(".")]
         if images_dir.exists()
@@ -144,7 +171,7 @@ def resolve_packaged_image(
 
         if auto_install_images(package_name, images_dir):
             image_path = _find_packaged_qcow2(
-                images_dir, name, resolved_arch, filename=resolved_filename
+                images_dir, name, resolved_arch, filename=resolved_filename, host_arch=host_arch
             )
             available = (
                 [p for p in images_dir.glob("*.qcow2") if not p.name.startswith(".")]

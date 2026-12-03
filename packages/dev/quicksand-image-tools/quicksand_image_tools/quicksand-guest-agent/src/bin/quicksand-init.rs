@@ -1011,7 +1011,8 @@ mod imp {
             }
         }
         setup_post_switch_root();
-        // Install before spawn_boot_hook() so boot-hook children are reaped immediately;
+        // Install before spawn_boot_hook() so SIGTERM/SIGINT arriving during hook
+        // startup is captured immediately (children are reaped in run_agent_forever()).
         // run_agent_forever() also calls install_signal_handlers() (idempotent).
         install_signal_handlers();
         spawn_boot_hook();
