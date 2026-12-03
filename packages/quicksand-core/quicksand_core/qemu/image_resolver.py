@@ -76,7 +76,13 @@ def _manifest_declared_arch(images_dir: Path) -> str | None:
 
         data = json.loads(manifest_path.read_text())
         if isinstance(data, dict) and isinstance(data.get("arch"), str):
-            return Architecture.from_str(data["arch"]).image_arch
+            raw_arch = data["arch"].strip()
+            if not raw_arch:
+                return None
+            try:
+                return Architecture.from_str(raw_arch).image_arch
+            except ValueError:
+                return raw_arch.lower()
     except Exception:
         return None
     return None

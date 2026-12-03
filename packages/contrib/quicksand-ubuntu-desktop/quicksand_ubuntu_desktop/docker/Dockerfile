@@ -48,6 +48,7 @@ RUN apt-get update --error-on=any && apt-get install -y --no-install-recommends 
         'SUBSYSTEM=="input", KERNEL=="event*", TAG+="seat"' \
         > /etc/udev/rules.d/90-quicksand-input.rules \
     && chown -R quicksand:quicksand /home/quicksand/.config \
+    && rm -f /etc/machine-id /var/lib/dbus/machine-id \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /tmp/*
 

@@ -1771,6 +1771,11 @@ def test_find_packaged_qcow2_checks_arch_for_fixed_filename(tmp_path):
         is None
     )
 
+    # An explicitly unsupported arch (e.g. s390x) must NOT fall back to host_arch.
+    (images_dir / "manifest.json").write_text(json.dumps({"arch": "s390x"}))
+    assert _find_packaged_qcow2(images_dir, "demo", "arm64", host_arch="arm64") is None
+    assert _find_packaged_qcow2(images_dir, "demo", "amd64", host_arch="amd64") is None
+
 
 def test_build_image_writes_arch_to_manifest_on_fresh_and_cached_builds(tmp_path, monkeypatch):
     """build_image records top-level arch in manifest.json on both fresh and cached runs."""

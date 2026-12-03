@@ -33,6 +33,7 @@ _COMPROMISED_URLS = (
 def _local_image_files() -> Iterator[None]:
     """Treat staged artifacts as named providers without replacing installed images."""
     resolve_base = ImageResolver._resolve_base_by_name
+    resolve_pkg = ImageResolver._resolve_package_by_name
     original_resolve = ImageResolver.resolve
 
     def _resolve_qcow2_file(path: Path, name: str, *, arch: str | None = None) -> ResolvedImage:
@@ -53,13 +54,25 @@ def _local_image_files() -> Iterator[None]:
             config=_load_packaged_image_config(path.parent, arch=resolved_arch),
         )
 
-    def resolve(name: str, *, arch: str | None = None) -> ResolvedImage | None:
+    def _resolve_staged(name: str, *, arch: str | None = None) -> ResolvedImage | None:
         path = Path(name)
         if path.is_file() and path.suffix == ".qcow2":
             return _resolve_qcow2_file(path, name, arch=arch)
         if path.is_dir() and (path / "manifest.json").is_file():
             return ImageResolver()._resolve_save(path)
+        return None
+
+    def resolve(name: str, *, arch: str | None = None) -> ResolvedImage | None:
+        staged = _resolve_staged(name, arch=arch)
+        if staged is not None:
+            return staged
         return resolve_base(name, arch=arch)
+
+    def resolve_package(name: str, *, arch: str | None = None) -> ResolvedImage | None:
+        staged = _resolve_staged(name, arch=arch)
+        if staged is not None:
+            return staged
+        return resolve_pkg(name, arch=arch)
 
     def resolve_image(
         resolver: ImageResolver, image: str, *, arch: str | None = None
@@ -75,6 +88,7 @@ def _local_image_files() -> Iterator[None]:
 
     with (
         patch.object(ImageResolver, "_resolve_base_by_name", staticmethod(resolve)),
+        patch.object(ImageResolver, "_resolve_package_by_name", staticmethod(resolve_package)),
         patch.object(ImageResolver, "resolve", resolve_image),
     ):
         yield
