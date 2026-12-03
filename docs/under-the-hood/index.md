@@ -110,7 +110,7 @@ packages/
 
 **quicksand-ubuntu / quicksand-alpine** — optional packages bundling pre-built headless VM images. Each provides `<Distro>Sandbox` (a `Sandbox` subclass that accepts `**kwargs`).
 
-**quicksand-kernel** — Alpine's `linux-virt` kernel plus an initramfs holding `quicksand-init`, the guest agent, and the virtio, ext4, 9p, and cifs modules (with on-demand `modprobe`). Default boot path for pristine local images built with `quicksand dev build-image`, so any container image can run without an embedded kernel, init system, or agent.
+**quicksand-kernel** — Alpine's `linux-virt` kernel plus an initramfs holding `quicksand-init`, the guest agent, and the virtio (including GPU/input for desktops), ext4, 9p, and cifs modules (with on-demand `modprobe`). Shared boot path for all shipped pristine images and local images built with `quicksand dev build-image`, so any container image can run without an embedded kernel, init system, or agent.
 
 **quicksand-ubuntu-desktop / quicksand-alpine-desktop** — optional packages bundling pristine desktop VM images with Xorg + Xfce4 started via `/etc/quicksand/boot` (booted with `quicksand-kernel`), enabling GUI input (keyboard, mouse) and screenshot capture.
 

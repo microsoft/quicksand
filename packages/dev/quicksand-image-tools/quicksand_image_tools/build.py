@@ -151,6 +151,24 @@ def _is_dockerignored(rel_posix: str, rules: list[tuple[bool, str]]) -> bool:
     return ignored
 
 
+_IMAGE_RECIPE_VERSION = "ext4-qcow2-v1"
+
+
+def _negation_can_match_under(dir_rel: str, pattern: str) -> bool:
+    """Return True if a `.dockerignore` negation *pattern* could match a descendant of *dir_rel*."""
+    dir_parts = dir_rel.split("/")
+    pat_parts = pattern.split("/")
+    for i, dir_part in enumerate(dir_parts):
+        if i >= len(pat_parts):
+            return False
+        pat_part = pat_parts[i]
+        if "**" in pat_part:
+            return True
+        if _dockerignore_pattern_to_regex(pat_part).match(dir_part) is None:
+            return False
+    return len(pat_parts) > len(dir_parts)
+
+
 def _walk_context_entries(
     context_dir: Path,
     *,
@@ -160,31 +178,39 @@ def _walk_context_entries(
     """Return non-ignored entries under *context_dir* in deterministic order.
 
     Honors ``<dockerfile>.dockerignore`` / ``.dockerignore`` including ``!``
-    negations: ignored directories are descended only when negation rules exist,
-    and ignored entries are yielded only as ancestor directories of re-included
-    descendants (callers skip non-regular files).
+    negations: ignored directories are descended only when an applicable
+    negation rule (or a kept Dockerfile / ignore file path) can match a
+    descendant, and ignored entries are yielded only as ancestor directories
+    of re-included descendants.
     """
     resolved_ctx = context_dir.resolve()
-    df_rel: str | None = None
-    if dockerfile is not None:
-        try:
-            df_rel = dockerfile.resolve().relative_to(resolved_ctx).as_posix()
-        except ValueError:
-            df_rel = None
+    keep_always_rels: set[str] = set()
+
+    def _add_keep_paths(path: Path | None) -> None:
+        if path is None:
+            return
+        with contextlib.suppress(ValueError):
+            keep_always_rels.add(path.resolve().relative_to(resolved_ctx).as_posix())
+        with contextlib.suppress(ValueError):
+            parent_rel = path.parent.resolve().relative_to(resolved_ctx)
+            keep_always_rels.add((parent_rel / path.name).as_posix())
+
+    _add_keep_paths(dockerfile)
 
     ignore_file, ignore_rules = _load_dockerignore_rules(context_dir, dockerfile=dockerfile)
-    ignore_rel: str | None = None
-    if ignore_file is not None:
-        try:
-            ignore_rel = ignore_file.resolve().relative_to(resolved_ctx).as_posix()
-        except ValueError:
-            ignore_rel = None
-    has_negations = any(neg for neg, _ in ignore_rules)
+    _add_keep_paths(ignore_file)
+    negation_patterns = [pat for neg, pat in ignore_rules if neg]
 
     excluded_rels: set[str] = set()
     for p in exclude_paths or ():
         with contextlib.suppress(ValueError):
             excluded_rels.add(p.resolve().relative_to(resolved_ctx).as_posix())
+
+    def _can_reinclude_under(dir_rel: str) -> bool:
+        prefix = f"{dir_rel}/"
+        if any(rel.startswith(prefix) for rel in keep_always_rels):
+            return True
+        return any(_negation_can_match_under(dir_rel, pat) for pat in negation_patterns)
 
     def _walk(directory: Path) -> list[Path]:
         entries: list[Path] = []
@@ -193,12 +219,12 @@ def _walk_context_entries(
             rel_posix = rel.as_posix()
             if rel_posix in excluded_rels:
                 continue
-            keep_always = rel_posix in {df_rel, ignore_rel}
+            keep_always = rel_posix in keep_always_rels
             ignored = not keep_always and _is_dockerignored(rel_posix, ignore_rules)
             st = entry.lstat()
             if not ignored:
                 entries.append(entry)
-            if stat.S_ISDIR(st.st_mode) and (not ignored or has_negations):
+            if stat.S_ISDIR(st.st_mode) and (not ignored or _can_reinclude_under(rel_posix)):
                 sub = _walk(entry)
                 if ignored and sub:
                     entries.append(entry)
@@ -327,6 +353,7 @@ def _context_hash(
         h.update(f"\0platform={platform.strip()}".encode())
     if min_fs_size_mb is not None:
         h.update(f"\0min_fs_size_mb={min_fs_size_mb}".encode())
+    h.update(f"\0recipe={_IMAGE_RECIPE_VERSION}".encode())
     return h.hexdigest()[:16]
 
 

@@ -1203,6 +1203,60 @@ def test_stage_and_hash_preserve_fifo(tmp_path):
     assert stat.S_IMODE(st.st_mode) == stat.S_IMODE(fifo.lstat().st_mode)
 
 
+def test_stage_and_hash_preserve_symlinked_ignored_dockerfile(tmp_path):
+    """A symlinked Dockerfile ignored in .dockerignore is still staged at its lexical path."""
+    import os
+
+    from quicksand_image_tools.build import _context_hash, _stage_build_context
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    recipe = ctx / "shared.recipe"
+    recipe.write_text("FROM scratch\n")
+    df = ctx / "Dockerfile"
+    os.symlink("shared.recipe", df)
+    (ctx / ".dockerignore").write_text("Dockerfile\n")
+
+    h1 = _context_hash(ctx, dockerfile=df)
+    recipe.write_text("FROM scratch\nENV A=1\n")
+    h2 = _context_hash(ctx, dockerfile=df)
+    assert h1 != h2
+
+    staged = tmp_path / "staged"
+    _stage_build_context(ctx, staged, dockerfile=df, extra_context_files={"extra": b"1"})
+    assert (staged / "Dockerfile").is_symlink()
+    assert os.readlink(staged / "Dockerfile") == "shared.recipe"
+    assert (staged / "shared.recipe").read_text() == "FROM scratch\nENV A=1\n"
+
+
+def test_walk_prunes_unreadable_excluded_dir_with_unrelated_negation(tmp_path):
+    """An unrelated `!` rule does not descend into an unreadable excluded directory."""
+    import os
+
+    from quicksand_image_tools.build import _context_hash, _walk_context_entries
+
+    ctx = tmp_path / "ctx"
+    (ctx / "pgdata").mkdir(parents=True)
+    (ctx / "docs").mkdir(parents=True)
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\nCOPY . /app\n")
+    (ctx / ".dockerignore").write_text("pgdata\ndocs\n!docs/keep.md\n")
+    (ctx / "docs" / "keep.md").write_text("keep\n")
+    (ctx / "pgdata" / "secret").write_text("secret\n")
+
+    pgdata = ctx / "pgdata"
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        pgdata.chmod(0o000)
+    try:
+        entries = _walk_context_entries(ctx, dockerfile=df)
+        rels = {p.relative_to(ctx).as_posix() for p in entries}
+        assert "docs/keep.md" in rels
+        assert "pgdata" not in rels
+        assert _context_hash(ctx, dockerfile=df)
+    finally:
+        pgdata.chmod(0o755)
+
+
 def test_write_text_atomic_replaces_via_temp_file(tmp_path, monkeypatch):
     """_write_text_atomic publishes via os.replace rather than truncating in-place."""
     from quicksand_image_tools import build as build_mod
