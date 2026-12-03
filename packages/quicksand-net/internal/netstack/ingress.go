@@ -1,9 +1,11 @@
 package netstack
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,10 +18,56 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
+// ErrReservedIngressID is returned when an external caller tries to create or remove
+// a rule in the internal "_quicksand_" namespace (such as the guest-agent tunnel).
+var ErrReservedIngressID = errors.New("reserved internal ingress rule id")
+
+// ErrIngressNotFound is returned when removing an ingress rule ID that does not exist.
+var ErrIngressNotFound = errors.New("ingress rule not found")
+
 type activeIngress struct {
 	spec      IngressSpec
 	allowFrom []netip.Prefix
+	closed    atomic.Bool
 	closeFn   func() error
+
+	connsMu sync.Mutex
+	conns   map[net.Conn]struct{}
+}
+
+func (a *activeIngress) trackConn(c net.Conn) bool {
+	a.connsMu.Lock()
+	defer a.connsMu.Unlock()
+	if a.closed.Load() {
+		return false
+	}
+	if a.conns == nil {
+		a.conns = make(map[net.Conn]struct{})
+	}
+	a.conns[c] = struct{}{}
+	return true
+}
+
+func (a *activeIngress) untrackConn(c net.Conn) {
+	a.connsMu.Lock()
+	delete(a.conns, c)
+	a.connsMu.Unlock()
+}
+
+func (a *activeIngress) closeAll() error {
+	a.closed.Store(true)
+	err := a.closeFn()
+	a.connsMu.Lock()
+	conns := make([]net.Conn, 0, len(a.conns))
+	for c := range a.conns {
+		conns = append(conns, c)
+	}
+	a.conns = nil
+	a.connsMu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	return err
 }
 
 // IngressManager manages host-side TCP and UDP listeners that forward traffic into
@@ -30,9 +78,10 @@ type IngressManager struct {
 	guestIP netip.Addr
 	policy  *PolicyEngine
 
-	mu     sync.Mutex
-	rules  map[string]*activeIngress
-	nextID atomic.Uint64
+	mu      sync.Mutex
+	rules   map[string]*activeIngress
+	pending map[string]struct{}
+	nextID  atomic.Uint64
 }
 
 // NewIngressManager constructs an IngressManager bound to s and default guestIP.
@@ -43,13 +92,28 @@ func NewIngressManager(s *stack.Stack, nicID tcpip.NICID, guestIP netip.Addr, po
 		guestIP: guestIP,
 		policy:  policy,
 		rules:   make(map[string]*activeIngress),
+		pending: make(map[string]struct{}),
 	}
 }
 
-// Add starts a host listener for spec and registers it under a unique rule ID.
-// When spec.HostPort is 0, the OS assigns an ephemeral port and the returned
-// IngressSpec contains the actual bound HostPort.
+// Add starts a user-facing host listener for spec (rejecting reserved "_quicksand_" IDs).
 func (m *IngressManager) Add(spec IngressSpec) (IngressSpec, error) {
+	return m.add(spec, false)
+}
+
+// AddInternal starts a listener allowing the reserved "_quicksand_" namespace (startup only).
+func (m *IngressManager) AddInternal(spec IngressSpec) (IngressSpec, error) {
+	return m.add(spec, true)
+}
+
+func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec, error) {
+	if err := ValidateIngressID(spec.ID, allowInternal); err != nil {
+		if strings.HasPrefix(spec.ID, InternalIngressPrefix) && !allowInternal {
+			return IngressSpec{}, fmt.Errorf("%w: %s", ErrReservedIngressID, spec.ID)
+		}
+		return IngressSpec{}, err
+	}
+
 	proto := strings.ToLower(strings.TrimSpace(spec.Protocol))
 	if proto == "" {
 		proto = "tcp"
@@ -65,14 +129,20 @@ func (m *IngressManager) Add(spec IngressSpec) (IngressSpec, error) {
 	if hostAddr == "" {
 		hostAddr = "127.0.0.1"
 	}
+	if _, err := netip.ParseAddr(hostAddr); err != nil {
+		return IngressSpec{}, fmt.Errorf("invalid host_address %q: %w", hostAddr, err)
+	}
 
 	guestIP := m.guestIP
 	if spec.GuestAddr != "" {
 		parsed, err := netip.ParseAddr(spec.GuestAddr)
 		if err != nil {
-			return IngressSpec{}, fmt.Errorf("invalid guest_addr %q: %w", spec.GuestAddr, err)
+			return IngressSpec{}, fmt.Errorf("invalid guest_address %q: %w", spec.GuestAddr, err)
 		}
 		guestIP = parsed.Unmap()
+	}
+	if !guestIP.Is4() {
+		return IngressSpec{}, fmt.Errorf("invalid guest_address %q: guest network is IPv4-only", guestIP)
 	}
 
 	allowFrom := make([]netip.Prefix, 0, len(spec.AllowFrom))
@@ -89,12 +159,24 @@ func (m *IngressManager) Add(spec IngressSpec) (IngressSpec, error) {
 		id = fmt.Sprintf("ing-%d", m.nextID.Add(1))
 	}
 
+	// Reserve the ID atomically before binding so concurrent adds cannot race and leak listeners.
 	m.mu.Lock()
 	if _, exists := m.rules[id]; exists {
 		m.mu.Unlock()
 		return IngressSpec{}, fmt.Errorf("ingress rule id %q already exists", id)
 	}
+	if _, inFlight := m.pending[id]; inFlight {
+		m.mu.Unlock()
+		return IngressSpec{}, fmt.Errorf("ingress rule id %q already exists", id)
+	}
+	m.pending[id] = struct{}{}
 	m.mu.Unlock()
+
+	releasePending := func() {
+		m.mu.Lock()
+		delete(m.pending, id)
+		m.mu.Unlock()
+	}
 
 	spec.ID = id
 	spec.Protocol = proto
@@ -102,42 +184,50 @@ func (m *IngressManager) Add(spec IngressSpec) (IngressSpec, error) {
 	spec.GuestAddr = guestIP.String()
 
 	bindAddr := net.JoinHostPort(hostAddr, strconv.Itoa(int(spec.HostPort)))
+	entry := &activeIngress{
+		spec:      spec,
+		allowFrom: allowFrom,
+	}
 
-	var closeFn func() error
 	if proto == "tcp" {
 		ln, err := net.Listen("tcp", bindAddr)
 		if err != nil {
+			releasePending()
 			return IngressSpec{}, fmt.Errorf("listen tcp %s: %w", bindAddr, err)
 		}
 		if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
 			spec.HostPort = uint16(tcpAddr.Port)
+			entry.spec.HostPort = spec.HostPort
 		}
-		closeFn = ln.Close
-		go m.serveTCP(ln, guestIP, spec.GuestPort, allowFrom)
+		entry.closeFn = ln.Close
+		go m.serveTCP(ln, entry, guestIP, spec.GuestPort, allowFrom)
 	} else {
 		pc, err := net.ListenPacket("udp", bindAddr)
 		if err != nil {
+			releasePending()
 			return IngressSpec{}, fmt.Errorf("listen udp %s: %w", bindAddr, err)
 		}
 		if udpAddr, ok := pc.LocalAddr().(*net.UDPAddr); ok {
 			spec.HostPort = uint16(udpAddr.Port)
+			entry.spec.HostPort = spec.HostPort
 		}
-		closeFn = pc.Close
-		go m.serveUDP(pc, guestIP, spec.GuestPort, allowFrom)
+		entry.closeFn = pc.Close
+		go m.serveUDP(pc, entry, guestIP, spec.GuestPort, allowFrom)
 	}
 
 	m.mu.Lock()
-	m.rules[id] = &activeIngress{
-		spec:      spec,
-		allowFrom: allowFrom,
-		closeFn:   closeFn,
-	}
+	delete(m.pending, id)
+	m.rules[id] = entry
 	m.mu.Unlock()
 	return spec, nil
 }
 
-// Remove stops and unregisters the ingress listener with the given id.
+// Remove stops the ingress listener with the given id and closes all of its active
+// connections/sessions. Rejects reserved "_quicksand_" internal rules.
 func (m *IngressManager) Remove(id string) error {
+	if strings.HasPrefix(id, InternalIngressPrefix) {
+		return fmt.Errorf("%w: %s", ErrReservedIngressID, id)
+	}
 	m.mu.Lock()
 	entry, ok := m.rules[id]
 	if ok {
@@ -145,23 +235,27 @@ func (m *IngressManager) Remove(id string) error {
 	}
 	m.mu.Unlock()
 	if !ok {
-		return fmt.Errorf("ingress rule %q not found", id)
+		return fmt.Errorf("%w: %q", ErrIngressNotFound, id)
 	}
-	return entry.closeFn()
+	return entry.closeAll()
 }
 
-// List returns the specs of all active ingress listeners.
+// List returns the specs of all active ingress listeners sorted deterministically by ID.
 func (m *IngressManager) List() []IngressSpec {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	out := make([]IngressSpec, 0, len(m.rules))
 	for _, r := range m.rules {
 		out = append(out, r.spec)
 	}
+	m.mu.Unlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
 	return out
 }
 
-// CloseAll tears down all active ingress listeners.
+// CloseAll tears down all active ingress listeners and their active connections.
 func (m *IngressManager) CloseAll() {
 	m.mu.Lock()
 	entries := make([]*activeIngress, 0, len(m.rules))
@@ -169,10 +263,11 @@ func (m *IngressManager) CloseAll() {
 		entries = append(entries, r)
 	}
 	m.rules = make(map[string]*activeIngress)
+	m.pending = make(map[string]struct{})
 	m.mu.Unlock()
 
 	for _, e := range entries {
-		_ = e.closeFn()
+		_ = e.closeAll()
 	}
 }
 
@@ -209,17 +304,37 @@ func (m *IngressManager) isSourceAllowed(remote net.Addr, allowFrom []netip.Pref
 	return ip, false
 }
 
-func (m *IngressManager) serveTCP(ln net.Listener, guestIP netip.Addr, guestPort uint16, allowFrom []netip.Prefix) {
+func (m *IngressManager) serveTCP(
+	ln net.Listener,
+	entry *activeIngress,
+	guestIP netip.Addr,
+	guestPort uint16,
+	allowFrom []netip.Prefix,
+) {
 	target := tcpip.FullAddress{
 		NIC:  m.nicID,
 		Addr: tcpip.AddrFrom4(guestIP.As4()),
 		Port: guestPort,
 	}
+	var backoff time.Duration
 	for {
 		clientConn, err := ln.Accept()
 		if err != nil {
-			return
+			if entry.closed.Load() || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			// Transient error (e.g. EMFILE): retry with bounded exponential backoff
+			// instead of leaving a dead listener registered.
+			if backoff == 0 {
+				backoff = 5 * time.Millisecond
+			} else if backoff < 250*time.Millisecond {
+				backoff *= 2
+			}
+			time.Sleep(backoff)
+			continue
 		}
+		backoff = 0
+
 		srcIP, allowed := m.isSourceAllowed(clientConn.RemoteAddr(), allowFrom)
 		m.policy.RecordEvent(NetworkEvent{
 			Direction: "ingress",
@@ -234,27 +349,47 @@ func (m *IngressManager) serveTCP(ln net.Listener, guestIP netip.Addr, guestPort
 			_ = clientConn.Close()
 			continue
 		}
+		if !entry.trackConn(clientConn) {
+			_ = clientConn.Close()
+			return
+		}
 		go func(c net.Conn) {
-			defer c.Close()
+			defer func() {
+				entry.untrackConn(c)
+				_ = c.Close()
+			}()
 			guestConn, err := gonet.DialTCP(m.stack, target, ipv4.ProtocolNumber)
 			if err != nil {
 				return
 			}
-			defer guestConn.Close()
+			if !entry.trackConn(guestConn) {
+				_ = guestConn.Close()
+				return
+			}
+			defer func() {
+				entry.untrackConn(guestConn)
+				_ = guestConn.Close()
+			}()
 			spliceBidirectional(c, guestConn)
 		}(clientConn)
 	}
 }
 
-func (m *IngressManager) serveUDP(pc net.PacketConn, guestIP netip.Addr, guestPort uint16, allowFrom []netip.Prefix) {
+func (m *IngressManager) serveUDP(
+	pc net.PacketConn,
+	entry *activeIngress,
+	guestIP netip.Addr,
+	guestPort uint16,
+	allowFrom []netip.Prefix,
+) {
 	target := tcpip.FullAddress{
 		NIC:  m.nicID,
 		Addr: tcpip.AddrFrom4(guestIP.As4()),
 		Port: guestPort,
 	}
 	type udpSession struct {
-		guestConn *gonet.UDPConn
-		lastSeen  time.Time
+		guestConn    *gonet.UDPConn
+		lastActivity atomic.Int64
 	}
 	var mu sync.Mutex
 	sessions := make(map[string]*udpSession)
@@ -292,7 +427,13 @@ func (m *IngressManager) serveUDP(pc net.PacketConn, guestIP netip.Addr, guestPo
 				mu.Unlock()
 				continue
 			}
-			sess = &udpSession{guestConn: gc, lastSeen: time.Now()}
+			if !entry.trackConn(gc) {
+				_ = gc.Close()
+				mu.Unlock()
+				return
+			}
+			sess = &udpSession{guestConn: gc}
+			sess.lastActivity.Store(time.Now().UnixNano())
 			sessions[key] = sess
 			m.policy.RecordEvent(NetworkEvent{
 				Direction: "ingress",
@@ -303,23 +444,35 @@ func (m *IngressManager) serveUDP(pc net.PacketConn, guestIP netip.Addr, guestPo
 				Allowed:   true,
 				Reason:    "ingress allowed",
 			})
-			go func(k string, peer net.Addr, c *gonet.UDPConn) {
+			go func(k string, peer net.Addr, s *udpSession) {
+				defer func() {
+					entry.untrackConn(s.guestConn)
+					_ = s.guestConn.Close()
+					mu.Lock()
+					if cur, ok := sessions[k]; ok && cur == s {
+						delete(sessions, k)
+					}
+					mu.Unlock()
+				}()
 				rbuf := make([]byte, 65535)
 				for {
-					_ = c.SetReadDeadline(time.Now().Add(30 * time.Second))
-					rn, err := c.Read(rbuf)
+					_ = s.guestConn.SetReadDeadline(time.Now().Add(udpPollInterval))
+					rn, err := s.guestConn.Read(rbuf)
 					if err != nil {
-						_ = c.Close()
-						mu.Lock()
-						delete(sessions, k)
-						mu.Unlock()
+						if ne, ok := err.(net.Error); ok && ne.Timeout() {
+							last := time.Unix(0, s.lastActivity.Load())
+							if time.Since(last) < defaultUDPIdleTimeout {
+								continue
+							}
+						}
 						return
 					}
+					s.lastActivity.Store(time.Now().UnixNano())
 					_, _ = pc.WriteTo(rbuf[:rn], peer)
 				}
-			}(key, peerAddr, gc)
+			}(key, peerAddr, sess)
 		} else {
-			sess.lastSeen = time.Now()
+			sess.lastActivity.Store(time.Now().UnixNano())
 		}
 		gc := sess.guestConn
 		mu.Unlock()

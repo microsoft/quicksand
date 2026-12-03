@@ -388,6 +388,12 @@ class PlatformConfig:
         if config.network_mode is NetworkMode.NONE:
             return ["-nic", "none"]
 
+        if config.network_policy is not None and netstack_endpoint is None:
+            raise ValueError(
+                "netstack_endpoint is required when config.network_policy is set; "
+                "refusing to fall back to unfiltered SLIRP networking."
+            )
+
         if netstack_endpoint is not None:
             virtio_net = self._get_virtio_net_device()
             if netstack_endpoint.network == "unix":

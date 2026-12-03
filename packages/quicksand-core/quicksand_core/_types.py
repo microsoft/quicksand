@@ -14,10 +14,11 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
 import subprocess
 import sys
 import warnings
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -141,12 +142,43 @@ def _normalize_domain_pattern(raw: str) -> str:
     return d
 
 
+_INGRESS_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_INTERNAL_INGRESS_PREFIX = "_quicksand_"
+
+
+def validate_ingress_id(rule_id: str, *, allow_empty: bool = False) -> str:
+    """Validate a user-facing ingress rule ID (path-safe and non-reserved)."""
+    if not rule_id:
+        if allow_empty:
+            return ""
+        raise ValueError("Ingress rule id must not be empty")
+    if rule_id.startswith(_INTERNAL_INGRESS_PREFIX):
+        raise ValueError(
+            f"Ingress rule id {rule_id!r} uses reserved prefix {_INTERNAL_INGRESS_PREFIX!r}"
+        )
+    if ".." in rule_id or not _INGRESS_ID_RE.match(rule_id):
+        raise ValueError(
+            f"Invalid ingress rule id {rule_id!r}: must match [A-Za-z0-9._-]{{1,64}} without '..'"
+        )
+    return rule_id
+
+
 def _normalize_cidr(raw: str) -> str:
-    """Normalize an IP address or CIDR string to canonical CIDR form."""
+    """Normalize an IP address or CIDR string to canonical CIDR form.
+
+    IPv4-mapped IPv6 prefixes (``::ffff:a.b.c.d/96..128``) are normalized to
+    their equivalent IPv4 CIDR so policy checks match dual-stack addresses
+    identically on both Python and Go sides.
+    """
     s = raw.strip()
     if not s:
         raise ValueError("CIDR must not be empty")
-    return str(ipaddress.ip_network(s, strict=False))
+    net = ipaddress.ip_network(s, strict=False)
+    if isinstance(net, ipaddress.IPv6Network) and net.prefixlen >= 96:
+        mapped = net.network_address.ipv4_mapped
+        if mapped is not None:
+            return str(ipaddress.IPv4Network((mapped, net.prefixlen - 96), strict=False))
+    return str(net)
 
 
 class EgressRule(BaseModel):
@@ -157,31 +189,32 @@ class EgressRule(BaseModel):
     destination ports match.
     """
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     action: RuleAction = RuleAction.ALLOW
-    domains: list[str] = Field(default_factory=list)
-    cidrs: list[str] = Field(default_factory=list)
-    ports: list[int] = Field(default_factory=list)
+    domains: Sequence[str] = ()
+    cidrs: Sequence[str] = ()
+    ports: Sequence[int] = ()
     protocol: NetworkProtocol = NetworkProtocol.ANY
 
     @field_validator("domains")
     @classmethod
-    def _validate_domains(cls, v: list[str]) -> list[str]:
-        return [_normalize_domain_pattern(item) for item in v]
+    def _validate_domains(cls, v: Sequence[str]) -> tuple[str, ...]:
+        return tuple(_normalize_domain_pattern(item) for item in v)
 
     @field_validator("cidrs")
     @classmethod
-    def _validate_cidrs(cls, v: list[str]) -> list[str]:
-        return [_normalize_cidr(item) for item in v]
+    def _validate_cidrs(cls, v: Sequence[str]) -> tuple[str, ...]:
+        return tuple(_normalize_cidr(item) for item in v)
 
     @field_validator("ports")
     @classmethod
-    def _validate_ports(cls, v: list[int]) -> list[int]:
-        for port in v:
+    def _validate_ports(cls, v: Sequence[int]) -> tuple[int, ...]:
+        ports = tuple(v)
+        for port in ports:
             if not 1 <= port <= 65535:
                 raise ValueError(f"EgressRule port must be in 1..65535, got {port}")
-        return v
+        return ports
 
     @model_validator(mode="after")
     def _validate_selector(self) -> EgressRule:
@@ -198,13 +231,14 @@ class IngressRule(BaseModel):
     returned by :meth:`Sandbox.add_ingress`).
     """
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     guest_port: int
     host_port: int = 0
     host_address: str = "127.0.0.1"
+    guest_address: str | None = None
     protocol: Literal["tcp", "udp"] = "tcp"
-    allow_from: list[str] = Field(default_factory=list)
+    allow_from: Sequence[str] = ()
     id: str = ""
 
     @field_validator("guest_port")
@@ -227,10 +261,23 @@ class IngressRule(BaseModel):
         ipaddress.ip_address(v)
         return v
 
+    @field_validator("guest_address")
+    @classmethod
+    def _validate_guest_address(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        ipaddress.IPv4Address(v)
+        return v
+
     @field_validator("allow_from")
     @classmethod
-    def _validate_allow_from(cls, v: list[str]) -> list[str]:
-        return [_normalize_cidr(item) for item in v]
+    def _validate_allow_from(cls, v: Sequence[str]) -> tuple[str, ...]:
+        return tuple(_normalize_cidr(item) for item in v)
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, v: str) -> str:
+        return validate_ingress_id(v, allow_empty=True)
 
 
 class NetworkPolicy(BaseModel):
@@ -242,18 +289,40 @@ class NetworkPolicy(BaseModel):
     cannot bypass policy rules.
     """
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     default_egress: RuleAction = RuleAction.DENY
-    egress: list[EgressRule] = Field(default_factory=list)
-    ingress: list[IngressRule] = Field(default_factory=list)
+    egress: Sequence[EgressRule] = ()
+    ingress: Sequence[IngressRule] = ()
     block_private: bool = True
     """Block loopback, RFC1918, link-local / cloud IMDS (169.254.169.254),
-    CGNAT, multicast, and IPv6 ULA/link-local addresses on resolved DNS
-    targets (anti-DNS-rebinding SSRF) and on default-allow raw-IP egress."""
+    Azure WireServer (168.63.129.16), CGNAT, NAT64, multicast, and IPv6
+    ULA/link-local addresses on resolved DNS targets (anti-DNS-rebinding SSRF)
+    and on raw-IP egress unless matched by a specific private CIDR allow rule."""
     inspect_sni: bool = True
-    """Verify TLS ClientHello SNI on port 443 and HTTP Host header on port 80
-    match the resolved domain to prevent domain fronting."""
+    """Verify TLS ClientHello SNI on port 443 and HTTP/1.x Host headers on
+    port 80 match the resolved domain to prevent domain fronting, and block
+    UDP/QUIC on ports 80 and 443 while enabled."""
+
+    @field_validator("egress")
+    @classmethod
+    def _freeze_egress(cls, v: Sequence[EgressRule]) -> tuple[EgressRule, ...]:
+        return tuple(v)
+
+    @field_validator("ingress")
+    @classmethod
+    def _freeze_ingress(cls, v: Sequence[IngressRule]) -> tuple[IngressRule, ...]:
+        return tuple(v)
+
+    @model_validator(mode="after")
+    def _validate_ingress_ids(self) -> NetworkPolicy:
+        seen: set[str] = set()
+        for rule in self.ingress:
+            if rule.id:
+                if rule.id in seen:
+                    raise ValueError(f"Duplicate ingress rule id {rule.id!r} in NetworkPolicy")
+                seen.add(rule.id)
+        return self
 
 
 class IngressBinding(BaseModel):
@@ -264,9 +333,15 @@ class IngressBinding(BaseModel):
     id: str
     host_address: str
     host_port: int
+    guest_address: str = ""
     guest_port: int
     protocol: Literal["tcp", "udp"]
-    allow_from: list[str] = Field(default_factory=list)
+    allow_from: Sequence[str] = ()
+
+    @field_validator("allow_from")
+    @classmethod
+    def _freeze_allow_from(cls, v: Sequence[str]) -> tuple[str, ...]:
+        return tuple(v)
 
 
 class NetworkEvent(BaseModel):

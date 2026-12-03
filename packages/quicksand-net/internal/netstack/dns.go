@@ -30,6 +30,7 @@ type DNSServer struct {
 	resolver HostResolver
 	udpConn  *gonet.UDPConn
 	tcpLn    *gonet.TCPListener
+	sem      chan struct{}
 	cancel   context.CancelFunc
 }
 
@@ -41,9 +42,13 @@ func StartDNSServer(
 	policy *PolicyEngine,
 	fakeIPs *FakeIPPool,
 	resolver HostResolver,
+	maxWorkers int,
 ) (*DNSServer, error) {
 	if resolver == nil {
 		resolver = net.DefaultResolver
+	}
+	if maxWorkers <= 0 {
+		maxWorkers = DefaultMaxDNSWorkers
 	}
 	addr := tcpip.FullAddress{
 		NIC:  nicID,
@@ -68,6 +73,7 @@ func StartDNSServer(
 		resolver: resolver,
 		udpConn:  udpConn,
 		tcpLn:    tcpLn,
+		sem:      make(chan struct{}, maxWorkers),
 		cancel:   cancel,
 	}
 	go srv.serveUDP(ctx)
@@ -99,13 +105,22 @@ func (d *DNSServer) serveUDP(ctx context.Context) {
 		}
 		query := make([]byte, n)
 		copy(query, buf[:n])
-		go func(q []byte, peer net.Addr) {
-			resp, err := d.HandleQuery(ctx, q)
-			if err != nil || len(resp) == 0 {
-				return
+		select {
+		case d.sem <- struct{}{}:
+			go func(q []byte, peer net.Addr) {
+				defer func() { <-d.sem }()
+				resp, err := d.HandleQuery(ctx, q)
+				if err != nil || len(resp) == 0 {
+					return
+				}
+				_, _ = d.udpConn.WriteTo(resp, peer)
+			}(query, remoteAddr)
+		default:
+			// Concurrency limit reached; respond SERVFAIL without spawning an unbounded goroutine.
+			if resp, err := buildDNSServFail(query); err == nil && len(resp) > 0 {
+				_, _ = d.udpConn.WriteTo(resp, remoteAddr)
 			}
-			_, _ = d.udpConn.WriteTo(resp, peer)
-		}(query, remoteAddr)
+		}
 	}
 }
 
@@ -119,7 +134,15 @@ func (d *DNSServer) serveTCP(ctx context.Context) {
 			log.Printf("quicksand-net: dns tcp accept error: %v", err)
 			return
 		}
-		go d.handleTCPConn(ctx, conn)
+		select {
+		case d.sem <- struct{}{}:
+			go func(c net.Conn) {
+				defer func() { <-d.sem }()
+				d.handleTCPConn(ctx, c)
+			}(conn)
+		default:
+			_ = conn.Close()
+		}
 	}
 }
 
@@ -183,11 +206,11 @@ func (d *DNSServer) HandleQuery(ctx context.Context, raw []byte) ([]byte, error)
 		return buildDNSResponse(hdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
 	}
 
-	// Verify the domain resolves on the host (honoring OS/VPN/split-DNS) before
-	// allocating a fake IP so nonexistent names accurately return NXDOMAIN.
+	// Verify the domain resolves on the host (honoring OS/VPN/split-DNS) using an
+	// absolute FQDN (trailing root dot) so local search domains cannot silently rewrite it.
 	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	addrs, err := d.resolver.LookupIPAddr(lookupCtx, domain)
+	addrs, err := d.resolver.LookupIPAddr(lookupCtx, toFQDN(domain))
 	if err != nil {
 		var dnsErr *net.DNSError
 		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
@@ -199,8 +222,24 @@ func (d *DNSServer) HandleQuery(ctx context.Context, raw []byte) ([]byte, error)
 		return buildDNSResponse(hdr, q, dnsmessage.RCodeNameError, netip.Addr{})
 	}
 
-	fakeIP := d.fakeIPs.Allocate(domain)
+	fakeIP, err := d.fakeIPs.Allocate(domain)
+	if err != nil {
+		return buildDNSResponse(hdr, q, dnsmessage.RCodeServerFailure, netip.Addr{})
+	}
 	return buildDNSResponse(hdr, q, dnsmessage.RCodeSuccess, fakeIP)
+}
+
+func buildDNSServFail(raw []byte) ([]byte, error) {
+	var p dnsmessage.Parser
+	hdr, err := p.Start(raw)
+	if err != nil {
+		return nil, err
+	}
+	q, err := p.Question()
+	if err != nil {
+		return nil, err
+	}
+	return buildDNSResponse(hdr, q, dnsmessage.RCodeServerFailure, netip.Addr{})
 }
 
 func buildDNSResponse(
@@ -233,7 +272,7 @@ func buildDNSResponse(
 				Name:  q.Name,
 				Type:  dnsmessage.TypeA,
 				Class: dnsmessage.ClassINET,
-				TTL:   60,
+				TTL:   FakeIPDNSTTLSeconds,
 			},
 			dnsmessage.AResource{A: answerIP.As4()},
 		); err != nil {

@@ -105,7 +105,7 @@ Each guest connection becomes its own connection on the host, so concurrent requ
 
 ## Network policy (host-enforced egress and ingress)
 
-Pass a `NetworkPolicy` to enforce fine-grained egress and ingress rules outside the VM using the bundled `quicksand-net` userspace network stack (`pip install 'quick-sandbox[net]'`). Even root inside the guest cannot bypass these rules, and no proxy environment variables or root privileges on the host are required.
+Pass a `NetworkPolicy` to enforce fine-grained egress and ingress rules outside the VM using the bundled `quicksand-net` userspace network stack (`pip install 'quick-sandbox[net]'`). Network packet routing, DNS resolution, IP/port/protocol enforcement, and ingress filtering all run in the host sidecar outside the guest kernel, so code inside the VM (including root) cannot tamper with the policy engine or bypass L3/L4 rules, and no proxy environment variables or host root privileges are required.
 
 ```python
 from quicksand import EgressRule, IngressRule, NetworkPolicy, Sandbox
@@ -129,20 +129,23 @@ async with Sandbox(image="alpine", network_policy=policy) as sb:
     # Allowed domain on port 443 succeeds; other domains, raw IPs, and
     # private/IMDS addresses (169.254.169.254, RFC1918, loopback) are blocked.
     bindings = await sb.list_ingress()
-    print(f"Guest port 8000 exposed on 127.0.0.1:{bindings[0].host_port}")
+    web = next(b for b in bindings if b.id == "web")
+    print(f"Guest port 8000 exposed on 127.0.0.1:{web.host_port}")
 
-    # Rules and ingress bindings can be updated live while the VM runs:
+    # Rules and ingress bindings can be updated live while the VM runs;
+    # existing connections that violate the new policy are terminated.
     await sb.update_network_policy(
         NetworkPolicy(egress=[EgressRule(domains=["example.com"], ports=[80, 443])])
     )
     events = await sb.get_network_events()
 ```
 
-Key protections enabled by default:
-- **Default-deny egress** (`default_egress=RuleAction.DENY`): rules evaluate top-to-bottom (first match wins) across domains (`example.com`, `*.example.com`, `*`), CIDRs, ports, and TCP/UDP protocols.
+What is enforced by default:
+- **Default-deny L3/L4 egress** (`default_egress=RuleAction.DENY`): rules evaluate top-to-bottom (first match wins) across domains (`example.com`, `*.example.com`, `*`), CIDRs, ports, and TCP/UDP protocols. Direct IP connections (including attempts to guess synthetic fake IPs) cannot match domain-only allow rules.
 - **Fake-IP DNS binding & DNS filtering**: only policy-permitted domains resolve (returning synthetic `198.18.0.0/15` addresses); disallowed queries return `REFUSED` to block DNS exfiltration.
-- **Anti-fronting (`inspect_sni=True`)**: verifies TLS `ClientHello` SNI on port 443 and HTTP `Host` header on port 80 match the resolved domain.
+- **TLS SNI and HTTP `Host` inspection (`inspect_sni=True`)**: on domain-matched connections to port 443, the sidecar parses the TLS `ClientHello` SNI (failing closed if missing, unparsable, or mismatched against the resolved domain) and blocks UDP/443 (QUIC) for domain rules; on port 80, it verifies HTTP/1.x `Host` headers on every request (including keep-alive requests) and fails closed on malformed requests. Because `quicksand-net` does not perform TLS MITM, it cannot inspect HTTP `Host`/`:authority` headers inside an encrypted TLS stream — do not treat domain allowlists as a defense against classic inside-TLS CDN domain fronting across hosts sharing an allowed TLS certificate/SNI.
 - **SSRF & DNS-rebinding defense (`block_private=True`)**: blocks loopback, RFC1918, link-local / cloud IMDS (`169.254.169.254`), CGNAT, and IPv6 ULA/link-local targets after host DNS resolution and dials the validated IP directly.
+- **Live policy updates & active-flow revocation**: `update_network_policy()` atomically replaces egress rules, terminates active egress flows that are no longer permitted, and reconciles `policy.ingress` bindings (removing stale policy-managed rules and adding new ones while preserving `Forward(Host, Guest)` bindings).
 - **Source-filtered dynamic ingress**: `IngressRule(allow_from=[...])` restricts which client CIDRs may reach forwarded guest ports, with runtime `add_ingress()`, `remove_ingress()`, and `list_ingress()`.
 - **Mounts & guest forwards preserved**: CIFS mounts and `Forward(Guest, Host)` tunnels continue to work seamlessly under a default-deny `NetworkPolicy`.
 

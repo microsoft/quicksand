@@ -98,6 +98,11 @@ jobs:
         enable-cache: false
         python-version: ${{ fromJSON(inputs.plan).python_version }}
         version: "0.13.4"
+    - id: setup-go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: packages/quicksand-net/go.mod
+        cache: false
 
     - id: build
       name: Build packages

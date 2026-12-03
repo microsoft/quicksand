@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -34,7 +35,7 @@ func main() {
 	}
 
 	var cfg netstack.Config
-	if err := json.Unmarshal(raw, &cfg); err != nil {
+	if err := netstack.DecodeStrictJSON(bytes.NewReader(raw), &cfg); err != nil {
 		log.Fatalf("quicksand-net: parse config: %v", err)
 	}
 

@@ -1,31 +1,41 @@
 package netstack
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/netip"
 	"strings"
 )
 
 const (
-	DefaultGuestIP    = "10.0.2.15"
-	DefaultGatewayIP  = "10.0.2.2"
-	DefaultDNSIP      = "10.0.2.3"
-	DefaultGatewayMAC = "52:55:0a:00:02:02"
-	DefaultSubnetBits = 24
-	DefaultMTU        = 1500
+	DefaultGuestIP           = "10.0.2.15"
+	DefaultGatewayIP         = "10.0.2.2"
+	DefaultDNSIP             = "10.0.2.3"
+	DefaultGatewayMAC        = "52:55:0a:00:02:02"
+	DefaultSubnetBits        = 24
+	DefaultMTU               = 1500
+	DefaultMaxTCPEgressFlows = 512
+	DefaultMaxUDPEgressFlows = 256
+	DefaultMaxDNSWorkers     = 64
+	InternalIngressPrefix    = "_quicksand_"
 )
 
 // Config is the top-level JSON configuration passed to quicksand-net at startup.
 type Config struct {
-	QemuListen    string         `json:"qemu_listen"`              // "unix:/path" or "tcp:127.0.0.1:0"
-	ControlListen string         `json:"control_listen,omitempty"` // "tcp:127.0.0.1:0" (default)
-	ControlToken  string         `json:"control_token,omitempty"`
-	GuestIP       string         `json:"guest_ip,omitempty"`
-	GatewayIP     string         `json:"gateway_ip,omitempty"`
-	DNSIP         string         `json:"dns_ip,omitempty"`
-	Policy        PolicyConfig   `json:"policy"`
-	GuestForwards []GuestForward `json:"guest_forwards,omitempty"`
-	Ingress       []IngressSpec  `json:"ingress,omitempty"`
+	QemuListen            string         `json:"qemu_listen"`                        // "unix:/path" or "tcp:127.0.0.1:0"
+	QemuExpectedParentPID int            `json:"qemu_expected_parent_pid,omitempty"` // optional parent PID for peer auth
+	ControlListen         string         `json:"control_listen,omitempty"`           // "tcp:127.0.0.1:0" (default)
+	ControlToken          string         `json:"control_token,omitempty"`
+	GuestIP               string         `json:"guest_ip,omitempty"`
+	GatewayIP             string         `json:"gateway_ip,omitempty"`
+	DNSIP                 string         `json:"dns_ip,omitempty"`
+	MaxTCPEgressFlows     int            `json:"max_tcp_egress_flows,omitempty"`
+	MaxUDPEgressFlows     int            `json:"max_udp_egress_flows,omitempty"`
+	MaxDNSWorkers         int            `json:"max_dns_workers,omitempty"`
+	Policy                PolicyConfig   `json:"policy"`
+	GuestForwards         []GuestForward `json:"guest_forwards,omitempty"`
+	Ingress               []IngressSpec  `json:"ingress,omitempty"`
 }
 
 // PolicyConfig describes egress enforcement rules and toggles.
@@ -59,7 +69,7 @@ type IngressSpec struct {
 	ID        string   `json:"id,omitempty"`
 	HostAddr  string   `json:"host_address"`
 	HostPort  uint16   `json:"host_port"`
-	GuestAddr string   `json:"guest_addr,omitempty"` // defaults to GuestIP
+	GuestAddr string   `json:"guest_address,omitempty"` // defaults to GuestIP
 	GuestPort uint16   `json:"guest_port"`
 	Protocol  string   `json:"protocol,omitempty"` // "tcp" (default) or "udp"
 	AllowFrom []string `json:"allow_from,omitempty"`
@@ -81,6 +91,15 @@ func (c *Config) applyDefaults() {
 	if c.Policy.DefaultEgress == "" {
 		c.Policy.DefaultEgress = "deny"
 	}
+	if c.MaxTCPEgressFlows <= 0 {
+		c.MaxTCPEgressFlows = DefaultMaxTCPEgressFlows
+	}
+	if c.MaxUDPEgressFlows <= 0 {
+		c.MaxUDPEgressFlows = DefaultMaxUDPEgressFlows
+	}
+	if c.MaxDNSWorkers <= 0 {
+		c.MaxDNSWorkers = DefaultMaxDNSWorkers
+	}
 }
 
 func (p PolicyConfig) blockPrivate() bool {
@@ -97,13 +116,33 @@ func (p PolicyConfig) inspectSNI() bool {
 	return *p.InspectSNI
 }
 
+// DecodeStrictJSON decodes a single JSON object from r, rejecting unknown fields
+// and trailing tokens so typos or injected fields fail loudly instead of silently.
+func DecodeStrictJSON(r io.Reader, dst any) error {
+	dec := json.NewDecoder(r)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return fmt.Errorf("unexpected trailing data after JSON payload")
+	}
+	return nil
+}
+
 // parseCIDROrIP parses either CIDR notation ("10.0.0.0/8") or a bare IP ("1.1.1.1").
+// IPv4-mapped IPv6 addresses and prefixes (::ffff:a.b.c.d/96..128) are normalized
+// to their equivalent IPv4 prefixes so they match unmapped IPv4 destinations.
 func parseCIDROrIP(raw string) (netip.Prefix, error) {
 	s := strings.TrimSpace(raw)
 	if strings.Contains(s, "/") {
 		p, err := netip.ParsePrefix(s)
 		if err != nil {
 			return netip.Prefix{}, fmt.Errorf("invalid CIDR %q: %w", raw, err)
+		}
+		if p.Addr().Is4In6() && p.Bits() >= 96 {
+			return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96).Masked(), nil
 		}
 		return p.Masked(), nil
 	}
@@ -113,6 +152,34 @@ func parseCIDROrIP(raw string) (netip.Prefix, error) {
 	}
 	addr = addr.Unmap()
 	return netip.PrefixFrom(addr, addr.BitLen()), nil
+}
+
+// ValidateIngressID checks that id is URL/path-safe (ASCII alphanumerics, '.', '_', '-')
+// and optionally enforces that the internal "_quicksand_" namespace is not used.
+func ValidateIngressID(id string, allowInternal bool) error {
+	if id == "" {
+		return nil
+	}
+	if len(id) > 64 {
+		return fmt.Errorf("ingress id %q exceeds 64 characters", id)
+	}
+	if id == "." || id == ".." || strings.Contains(id, "..") {
+		return fmt.Errorf("invalid ingress id %q: dot segments are not allowed", id)
+	}
+	for i := 0; i < len(id); i++ {
+		ch := id[i]
+		ok := (ch >= 'a' && ch <= 'z') ||
+			(ch >= 'A' && ch <= 'Z') ||
+			(ch >= '0' && ch <= '9') ||
+			ch == '.' || ch == '_' || ch == '-'
+		if !ok {
+			return fmt.Errorf("invalid ingress id %q: allowed characters are [A-Za-z0-9._-]", id)
+		}
+	}
+	if !allowInternal && strings.HasPrefix(id, InternalIngressPrefix) {
+		return fmt.Errorf("ingress id %q uses reserved prefix %q", id, InternalIngressPrefix)
+	}
+	return nil
 }
 
 // normalizeDomain lowercases and strips trailing dots from a domain or wildcard pattern.
@@ -129,4 +196,13 @@ func normalizeDomain(d string) string {
 		return "*." + suffix
 	}
 	return strings.TrimRight(s, ".")
+}
+
+// toFQDN returns an absolute DNS name ending with a root dot so OS resolvers do not
+// apply local search domains / ndots expansion.
+func toFQDN(normDomain string) string {
+	if normDomain == "" || strings.HasSuffix(normDomain, ".") {
+		return normDomain
+	}
+	return normDomain + "."
 }

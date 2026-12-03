@@ -33,8 +33,14 @@ func TestMatchDomain(t *testing.T) {
 func TestIsPrivateAddr(t *testing.T) {
 	private := []string{
 		"127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1",
-		"169.254.169.254", "100.64.0.1", "198.18.0.1", "0.0.0.0",
-		"::1", "fc00::1", "fe80::1", "::ffff:127.0.0.1", "::ffff:169.254.169.254",
+		"169.254.169.254", "168.63.129.16", // AWS/Azure IMDS + Azure WireServer
+		"100.64.0.1", "198.18.0.1", "0.0.0.0",
+		"192.0.2.1", "198.51.100.1", "203.0.113.1", "192.88.99.1",
+		"224.0.0.1", "240.0.0.1", "255.255.255.255",
+		"::1", "::", "fc00::1", "fe80::1", "fec0::1", "100::1", "2001:db8::1", "ff02::1",
+		"::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:168.63.129.16",
+		"64:ff9b::169.254.169.254", "64:ff9b::127.0.0.1", "64:ff9b:1::10.0.0.1",
+		"2002:7f00:0001::1", "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
 	}
 	for _, s := range private {
 		addr := netip.MustParseAddr(s)
@@ -125,16 +131,106 @@ func TestPolicyBlockPrivateAndExplicitCIDR(t *testing.T) {
 	}
 
 	// Post-DNS resolution always blocks private/IMDS when block_private=true (defeats DNS rebinding).
-	if pe.EvaluateResolvedIP(netip.MustParseAddr("127.0.0.1"), "tcp", 443).Allowed {
+	if pe.EvaluateResolvedIP(netip.MustParseAddr("127.0.0.1"), "tcp", 443, -1).Allowed {
 		t.Error("expected resolved loopback IP blocked")
 	}
-	if pe.EvaluateResolvedIP(netip.MustParseAddr("169.254.169.254"), "tcp", 80).Allowed {
+	if pe.EvaluateResolvedIP(netip.MustParseAddr("169.254.169.254"), "tcp", 80, -1).Allowed {
 		t.Error("expected resolved IMDS IP blocked")
 	}
 
 	// Domain deny rule blocks DNS and connections.
 	if pe.EvaluateDNS("sub.evil.com").Allowed {
 		t.Error("expected sub.evil.com denied at DNS")
+	}
+}
+
+func TestPolicySelectorlessRuleAndBroadCIDRBlockPrivate(t *testing.T) {
+	// Selectorless rules must fail closed instead of matching everything.
+	if _, err := NewPolicyEngine(PolicyConfig{
+		DefaultEgress: "deny",
+		Egress:        []EgressRule{{Ports: []int{443}, Action: "allow"}},
+	}); err == nil {
+		t.Fatal("expected selectorless rule to be rejected")
+	}
+
+	// 0.0.0.0/0 and ::/0 must NOT bypass block_private=true.
+	pe, err := NewPolicyEngine(PolicyConfig{
+		DefaultEgress: "deny",
+		BlockPrivate:  boolPtr(true),
+		Egress: []EgressRule{
+			{CIDRs: []string{"0.0.0.0/0", "::/0"}, Ports: []int{80, 443}, Action: "allow"},
+			// IPv4-mapped IPv6 CIDR normalizes to IPv4 and specifically allows 10.20.30.40.
+			{CIDRs: []string{"::ffff:10.20.30.40/128"}, Ports: []int{8443}, Action: "allow"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine: %v", err)
+	}
+	if !pe.EvaluateIP(netip.MustParseAddr("1.1.1.1"), "tcp", 443).Allowed {
+		t.Error("expected public IP allowed by 0.0.0.0/0")
+	}
+	if pe.EvaluateIP(netip.MustParseAddr("169.254.169.254"), "tcp", 80).Allowed {
+		t.Error("0.0.0.0/0 must NOT bypass block_private for IMDS")
+	}
+	if pe.EvaluateIP(netip.MustParseAddr("168.63.129.16"), "tcp", 80).Allowed {
+		t.Error("0.0.0.0/0 must NOT bypass block_private for Azure WireServer")
+	}
+	if pe.EvaluateIP(netip.MustParseAddr("::1"), "tcp", 443).Allowed {
+		t.Error("::/0 must NOT bypass block_private for ::1")
+	}
+	if !pe.EvaluateIP(netip.MustParseAddr("10.20.30.40"), "tcp", 8443).Allowed {
+		t.Error("expected normalized IPv4-mapped IPv6 private CIDR allow to match 10.20.30.40:8443")
+	}
+}
+
+func TestPolicyResolvedIPRulePrecedence(t *testing.T) {
+	// Rule 0: deny 93.184.216.0/24
+	// Rule 1: allow example.com
+	// Rule 2: deny 1.2.3.4/32
+	pe, err := NewPolicyEngine(PolicyConfig{
+		DefaultEgress: "deny",
+		Egress: []EgressRule{
+			{CIDRs: []string{"93.184.216.0/24"}, Action: "deny"},
+			{Domains: []string{"example.com"}, Ports: []int{443}, Action: "allow"},
+			{CIDRs: []string{"1.2.3.4/32"}, Action: "deny"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine: %v", err)
+	}
+	domDec := pe.EvaluateDomain("example.com", "tcp", 443)
+	if !domDec.Allowed || domDec.RuleIndex != 1 {
+		t.Fatalf("EvaluateDomain = %+v, want Allowed with RuleIndex=1", domDec)
+	}
+	// Earlier CIDR deny (rule 0) must override later domain allow (rule 1).
+	if pe.EvaluateResolvedIP(netip.MustParseAddr("93.184.216.34"), "tcp", 443, domDec.RuleIndex).Allowed {
+		t.Error("earlier CIDR deny rule 0 must take precedence over domain allow rule 1")
+	}
+	// Earlier domain allow (rule 1) must win over later CIDR deny (rule 2).
+	if !pe.EvaluateResolvedIP(netip.MustParseAddr("1.2.3.4"), "tcp", 443, domDec.RuleIndex).Allowed {
+		t.Error("earlier domain allow rule 1 must take precedence over later CIDR deny rule 2")
+	}
+}
+
+func TestPolicyAuditRingPreservesDenyUnderAllowFlood(t *testing.T) {
+	pe, err := NewPolicyEngine(PolicyConfig{DefaultEgress: "deny"})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine: %v", err)
+	}
+	pe.RecordEvent(NetworkEvent{Direction: "egress", Allowed: false, Target: "blocked.example", Reason: "default_deny"})
+	for i := 0; i < 600; i++ {
+		pe.RecordEvent(NetworkEvent{Direction: "egress", Allowed: true, Target: "allowed.example"})
+	}
+	events := pe.Events()
+	foundDeny := false
+	for _, ev := range events {
+		if !ev.Allowed && ev.Target == "blocked.example" {
+			foundDeny = true
+			break
+		}
+	}
+	if !foundDeny {
+		t.Fatal("deny audit event was evicted by allow flood")
 	}
 }
 

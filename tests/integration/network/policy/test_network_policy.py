@@ -85,15 +85,36 @@ class TestNetworkPolicyVM:
 
     @pytest.mark.asyncio
     async def test_http_host_domain_fronting_blocked(self, policy_sandbox):
-        # Send HTTP request to example.com's fake-IP with a spoofed Host header.
-        script = (
+        # First verify raw HTTP over nc with a matching Host header reaches upstream.
+        ok_script = (
+            "IP=$(getent hosts example.com | awk '{print $1}'); "
+            "printf 'GET / HTTP/1.1\\r\\nHost: example.com\\r\\n"
+            "Connection: close\\r\\n\\r\\n' "
+            '| nc -w 5 "$IP" 80'
+        )
+        ok_res = await policy_sandbox.execute(ok_script, timeout=15.0)
+        assert "HTTP/1." in ok_res.stdout, f"expected matching Host to reach upstream: {ok_res}"
+
+        before_events = len(await policy_sandbox.get_network_events())
+
+        # Now send an HTTP request to the same fake-IP with a spoofed Host header.
+        spoof_script = (
             "IP=$(getent hosts example.com | awk '{print $1}'); "
             "printf 'GET / HTTP/1.1\\r\\nHost: evil.example.org\\r\\n"
             "Connection: close\\r\\n\\r\\n' "
             '| nc -w 5 "$IP" 80'
         )
-        res = await policy_sandbox.execute(script, timeout=15.0)
-        assert "HTTP/1.1 200" not in res.stdout
+        spoof_res = await policy_sandbox.execute(spoof_script, timeout=15.0)
+        assert "HTTP/" not in spoof_res.stdout, f"spoofed Host reached upstream: {spoof_res.stdout}"
+
+        new_events = (await policy_sandbox.get_network_events())[before_events:]
+        assert any(
+            not e.allowed
+            and e.direction == "egress"
+            and e.target == "evil.example.org"
+            and "host" in e.reason.lower()
+            for e in new_events
+        ), f"expected host-mismatch denial event, got {new_events}"
 
     @pytest.mark.asyncio
     async def test_ingress_allow_from_and_dynamic_lifecycle(self, policy_sandbox):
@@ -135,14 +156,31 @@ class TestNetworkPolicyVM:
     @pytest.mark.asyncio
     async def test_live_policy_hot_update_and_audit_events(self, policy_sandbox):
         try:
-            # Swap policy to deny example.com and verify enforcement updates immediately.
+            # Swap policy to deny example.com and replace ingress boot-web -> hot-web.
             await policy_sandbox.update_network_policy(
-                NetworkPolicy(egress=[EgressRule(domains=["iana.org"], ports=[80])])
+                NetworkPolicy(
+                    egress=[EgressRule(domains=["iana.org"], ports=[80])],
+                    ingress=[
+                        IngressRule(
+                            id="hot-web",
+                            guest_port=GUEST_INGRESS_PORT,
+                            host_port=0,
+                            allow_from=["127.0.0.1/32"],
+                        )
+                    ],
+                )
             )
             blocked = await policy_sandbox.execute(
                 f"{_FETCH} fetch http://example.com/ >/dev/null", timeout=15.0
             )
             assert blocked.exit_code != 0
+
+            bindings = await policy_sandbox.list_ingress()
+            ids = {b.id for b in bindings}
+            assert "hot-web" in ids and "boot-web" not in ids
+            hot_web = next(b for b in bindings if b.id == "hot-web")
+            with socket.create_connection(("127.0.0.1", hot_web.host_port), timeout=5) as sock:
+                assert sock.recv(1024).strip() == b"guest-ingress-ok"
 
             # And audit events captured both allow and deny decisions.
             events = await policy_sandbox.get_network_events()

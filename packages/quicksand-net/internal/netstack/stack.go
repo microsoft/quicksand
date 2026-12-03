@@ -33,11 +33,12 @@ type Engine struct {
 	Control *ControlServer
 }
 
-// EngineOptions allows tests to inject a custom resolver or skip binding sockets.
+// EngineOptions allows tests to inject a custom resolver/dialer or skip binding sockets.
 type EngineOptions struct {
-	Resolver      HostResolver
-	SkipQemuLink  bool
-	SkipControl   bool
+	Resolver     HostResolver
+	DialContext  DialContextFunc
+	SkipQemuLink bool
+	SkipControl  bool
 }
 
 // StartEngine builds and starts all components from cfg.
@@ -100,12 +101,19 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 	// IP so gVisor's ARP layer responds for all local-subnet endpoints automatically.
 	localIPs := []netip.Addr{gwIP, dnsIP}
 	seen := map[netip.Addr]struct{}{gwIP: {}, dnsIP: {}}
-	for _, gf := range cfg.GuestForwards {
-		if ip, parseErr := netip.ParseAddr(gf.GuestIP); parseErr == nil && ip.Is4() {
-			if _, dup := seen[ip]; !dup {
-				seen[ip] = struct{}{}
-				localIPs = append(localIPs, ip)
-			}
+	for i, gf := range cfg.GuestForwards {
+		ip, parseErr := netip.ParseAddr(gf.GuestIP)
+		if parseErr != nil || !ip.Is4() {
+			s.Close()
+			return nil, fmt.Errorf("guest_forwards[%d]: invalid IPv4 guest_ip %q", i, gf.GuestIP)
+		}
+		if gf.GuestPort == 0 || gf.HostAddr == "" || gf.HostPort == 0 {
+			s.Close()
+			return nil, fmt.Errorf("guest_forwards[%d]: guest_port, host_addr, and host_port are required", i)
+		}
+		if _, dup := seen[ip]; !dup {
+			seen[ip] = struct{}{}
+			localIPs = append(localIPs, ip)
 		}
 	}
 	for _, ip := range localIPs {
@@ -142,21 +150,31 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 	}
 
 	// Egress forwarders (handles internal guest_forwards, FakeIP domains, raw IPs).
-	eng.Egress = NewEgressHandler(policy, fakeIPs, opts.Resolver, cfg.GuestForwards)
+	eng.Egress = NewEgressHandler(
+		policy,
+		fakeIPs,
+		opts.Resolver,
+		cfg.GuestForwards,
+		EgressOptions{
+			MaxTCPFlows: cfg.MaxTCPEgressFlows,
+			MaxUDPFlows: cfg.MaxUDPEgressFlows,
+			DialContext: opts.DialContext,
+		},
+	)
 	eng.Egress.RegisterForwarders(s)
 
 	// Built-in DNS server on 10.0.2.3:53 (explicit endpoint takes precedence over forwarders).
-	dnsSrv, err := StartDNSServer(s, nicID, dnsIP, policy, fakeIPs, opts.Resolver)
+	dnsSrv, err := StartDNSServer(s, nicID, dnsIP, policy, fakeIPs, opts.Resolver, cfg.MaxDNSWorkers)
 	if err != nil {
 		eng.Close()
 		return nil, fmt.Errorf("start DNS server: %w", err)
 	}
 	eng.DNS = dnsSrv
 
-	// Ingress manager (initial rules + dynamic runtime updates).
+	// Ingress manager (initial rules, including internal _quicksand_* channels, + dynamic runtime updates).
 	eng.Ingress = NewIngressManager(s, nicID, guestIP, policy)
 	for i, spec := range cfg.Ingress {
-		if _, err := eng.Ingress.Add(spec); err != nil {
+		if _, err := eng.Ingress.AddInternal(spec); err != nil {
 			eng.Close()
 			return nil, fmt.Errorf("ingress[%d]: %w", i, err)
 		}
@@ -164,7 +182,7 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 
 	// QEMU -netdev stream listener.
 	if !opts.SkipQemuLink {
-		link, err := ListenQemuStream(cfg.QemuListen, chEP)
+		link, err := ListenQemuStream(cfg.QemuListen, chEP, cfg.QemuExpectedParentPID)
 		if err != nil {
 			eng.Close()
 			return nil, fmt.Errorf("start qemu stream link: %w", err)
@@ -174,7 +192,13 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 
 	// Control HTTP API.
 	if !opts.SkipControl {
-		ctrl, err := StartControlServer(cfg.ControlListen, cfg.ControlToken, policy, eng.Ingress)
+		ctrl, err := StartControlServer(
+			cfg.ControlListen,
+			cfg.ControlToken,
+			policy,
+			eng.Ingress,
+			eng.Egress.RevokeDisallowed,
+		)
 		if err != nil {
 			eng.Close()
 			return nil, fmt.Errorf("start control server: %w", err)
@@ -195,6 +219,9 @@ func (e *Engine) Close() {
 	}
 	if e.Ingress != nil {
 		e.Ingress.CloseAll()
+	}
+	if e.Egress != nil {
+		e.Egress.CloseAll()
 	}
 	if e.DNS != nil {
 		e.DNS.Close()

@@ -232,22 +232,14 @@ class _LifecycleMixin(_SandboxProtocol):
             assert f.guest.address is not None
             guest_forwards.append((f.guest.address, f.guest.port, f.host.address, f.host.port))
 
-        extra_ingress: list[IngressRule] = [
-            IngressRule(
-                id="_quicksand_agent",
-                host_address=NetworkConstants.LOCALHOST,
-                host_port=self._agent_port,
-                guest_port=self._agent_port,
-                protocol="tcp",
-                allow_from=["127.0.0.1/32"],
-            )
-        ]
+        extra_ingress: list[IngressRule] = []
         for idx, f in enumerate(self.config.host_forwards):
             extra_ingress.append(
                 IngressRule(
                     id=f"hostfwd-{idx}",
                     host_address=f.host.address,
                     host_port=f.host.port,
+                    guest_address=f.guest.address,
                     guest_port=f.guest.port,
                     protocol="tcp",
                 )
@@ -256,6 +248,7 @@ class _LifecycleMixin(_SandboxProtocol):
         netstack = HostNetStack(
             self.config.network_policy,
             self._temp_dir,
+            agent_port=self._agent_port,
             guest_forwards=guest_forwards,
             extra_ingress=extra_ingress,
         )

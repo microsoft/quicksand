@@ -96,18 +96,20 @@ async def policy_sandbox(real_image, real_kernel, host_http_server, policy_mount
         network_policy=initial_policy(),
     )
     await sandbox.start()
-    await _wait_for_network(sandbox)
+    try:
+        await _wait_for_network(sandbox)
 
-    # Start a tiny deterministic TCP responder inside the guest for ingress tests.
-    await sandbox.execute(
-        f"setsid nc -lk -p {GUEST_INGRESS_PORT} "
-        "-e /bin/sh -c 'echo guest-ingress-ok' </dev/null >/dev/null 2>&1 &\n"
-        "sleep 0.2",
-        timeout=10.0,
-    )
+        # Start a tiny deterministic TCP responder inside the guest for ingress tests.
+        await sandbox.execute(
+            f"setsid nc -lk -p {GUEST_INGRESS_PORT} "
+            "-e /bin/sh -c 'echo guest-ingress-ok' </dev/null >/dev/null 2>&1 &\n"
+            "sleep 0.2",
+            timeout=10.0,
+        )
 
-    yield sandbox
-    await sandbox.stop()
+        yield sandbox
+    finally:
+        await sandbox.stop()
 
 
 async def _wait_for_network(sandbox: Sandbox, timeout: float = 15.0) -> None:

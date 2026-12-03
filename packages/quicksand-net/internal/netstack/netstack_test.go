@@ -1,8 +1,10 @@
 package netstack
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,8 +12,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -454,3 +460,557 @@ func freeTCPPort(t *testing.T) uint16 {
 	_ = ln.Close()
 	return port
 }
+
+func TestL7InspectionSNIBindingHTTPKeepAliveAndQUICBlock(t *testing.T) {
+	// Upstream HTTP server supporting keep-alive and HTTP/1.0 close-delimited responses.
+	httpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen http upstream: %v", err)
+	}
+	defer httpLn.Close()
+	httpSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/close" {
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					http.Error(w, "no hijack", 500)
+					return
+				}
+				c, rw, err := hj.Hijack()
+				if err != nil {
+					return
+				}
+				_, _ = rw.WriteString("HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nclose-delimited-payload")
+				_ = rw.Flush()
+				_ = c.Close()
+				return
+			}
+			_, _ = fmt.Fprintf(w, "host=%s path=%s", r.Host, r.URL.Path)
+		}),
+	}
+	go func() { _ = httpSrv.Serve(httpLn) }()
+	defer httpSrv.Close()
+
+	// Upstream TLS echo server (reads client's TLS ClientHello and echoes raw bytes back? Better: real TLS server).
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "tls-ok host=%s", r.Host)
+	}))
+	defer tlsSrv.Close()
+
+	// Redirect dials to public IP 93.184.216.34:80 -> httpLn, :443 -> tlsSrv.
+	dialFn := func(ctx context.Context, network, address string) (net.Conn, error) {
+		_, port, _ := net.SplitHostPort(address)
+		d := &net.Dialer{Timeout: 3 * time.Second}
+		switch port {
+		case "80":
+			return d.DialContext(ctx, network, httpLn.Addr().String())
+		case "443":
+			return d.DialContext(ctx, network, tlsSrv.Listener.Addr().String())
+		default:
+			return nil, fmt.Errorf("unexpected dial %s", address)
+		}
+	}
+
+	resolver := &stubResolver{
+		records: map[string][]net.IP{
+			"a.example": {net.ParseIP("93.184.216.34")},
+			"b.example": {net.ParseIP("93.184.216.34")},
+		},
+	}
+
+	cfg := Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "l7-token",
+		Policy: PolicyConfig{
+			DefaultEgress: "deny",
+			BlockPrivate:  boolPtr(true),
+			InspectSNI:    boolPtr(true),
+			Egress: []EgressRule{
+				{Domains: []string{"a.example", "b.example"}, Ports: []int{80, 443}, Protocol: "any", Action: "allow"},
+			},
+		},
+	}
+	eng, err := StartEngine(cfg, EngineOptions{
+		Resolver:     resolver,
+		DialContext:  dialFn,
+		SkipQemuLink: true,
+	})
+	if err != nil {
+		t.Fatalf("StartEngine: %v", err)
+	}
+	defer eng.Close()
+
+	gs, cleanupGuest := buildMockGuestStack(t, eng.ChEP)
+	defer cleanupGuest()
+
+	rcode, ipsA := queryGuestDNS(t, gs, "a.example", dnsmessage.TypeA)
+	if rcode != dnsmessage.RCodeSuccess || len(ipsA) != 1 {
+		t.Fatalf("DNS a.example failed: %v", rcode)
+	}
+	fakeA := ipsA[0]
+
+	// 1. TLS SNI matching a.example succeeds.
+	c1, err := gonet.DialTCP(gs, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(fakeA.As4()), Port: 443}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial a.example:443: %v", err)
+	}
+	tc1 := tls.Client(c1, &tls.Config{ServerName: "a.example", InsecureSkipVerify: true})
+	_ = tc1.SetDeadline(time.Now().Add(3 * time.Second))
+	if err := tc1.Handshake(); err != nil {
+		t.Fatalf("TLS handshake for matching SNI a.example failed: %v", err)
+	}
+	_, _ = fmt.Fprintf(tc1, "GET / HTTP/1.1\r\nHost: a.example\r\nConnection: close\r\n\r\n")
+	out1, _ := io.ReadAll(tc1)
+	_ = tc1.Close()
+	if !strings.Contains(string(out1), "tls-ok host=a.example") {
+		t.Fatalf("unexpected TLS response: %q", string(out1))
+	}
+
+	// 2. TLS SNI for b.example over a.example's FakeIP MUST fail closed (exact binding).
+	c2, err := gonet.DialTCP(gs, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(fakeA.As4()), Port: 443}, ipv4.ProtocolNumber)
+	if err == nil {
+		tc2 := tls.Client(c2, &tls.Config{ServerName: "b.example", InsecureSkipVerify: true})
+		_ = tc2.SetDeadline(time.Now().Add(2 * time.Second))
+		if err := tc2.Handshake(); err == nil {
+			_ = tc2.Close()
+			t.Fatal("expected SNI=b.example over a.example FakeIP to be rejected")
+		}
+		_ = tc2.Close()
+	}
+
+	// 3. TLS ClientHello without SNI over port 443 MUST fail closed.
+	c3, err := gonet.DialTCP(gs, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(fakeA.As4()), Port: 443}, ipv4.ProtocolNumber)
+	if err == nil {
+		tc3 := tls.Client(c3, &tls.Config{ServerName: "", InsecureSkipVerify: true})
+		_ = tc3.SetDeadline(time.Now().Add(2 * time.Second))
+		if err := tc3.Handshake(); err == nil {
+			_ = tc3.Close()
+			t.Fatal("expected missing SNI on port 443 to fail closed")
+		}
+		_ = tc3.Close()
+	}
+
+	// 4. HTTP/1.1 keep-alive: 1st request Host: a.example succeeds, 2nd request Host: evil.example is blocked!
+	c4, err := gonet.DialTCP(gs, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(fakeA.As4()), Port: 80}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial a.example:80: %v", err)
+	}
+	defer c4.Close()
+	_ = c4.SetDeadline(time.Now().Add(3 * time.Second))
+	_, _ = fmt.Fprintf(c4, "GET /one HTTP/1.1\r\nHost: a.example\r\n\r\n")
+	br := bufio.NewReader(c4)
+	resp1, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("read 1st keep-alive response: %v", err)
+	}
+	b1, _ := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	if !strings.Contains(string(b1), "host=a.example path=/one") {
+		t.Fatalf("1st keep-alive body = %q", string(b1))
+	}
+	// Send 2nd request on same connection with fronted Host: evil.example.
+	_, _ = fmt.Fprintf(c4, "GET /two HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+	if resp2, err := http.ReadResponse(br, nil); err == nil {
+		b2, _ := io.ReadAll(resp2.Body)
+		_ = resp2.Body.Close()
+		t.Fatalf("expected 2nd keep-alive request with evil.example to be rejected, got %q", string(b2))
+	}
+
+	// 5. HTTP/1.0 close-delimited response (no Content-Length) streams completely.
+	c5, err := gonet.DialTCP(gs, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(fakeA.As4()), Port: 80}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial a.example:80 for close-delimited: %v", err)
+	}
+	_ = c5.SetDeadline(time.Now().Add(3 * time.Second))
+	_, _ = fmt.Fprintf(c5, "GET /close HTTP/1.0\r\nHost: a.example\r\n\r\n")
+	b5, _ := io.ReadAll(c5)
+	_ = c5.Close()
+	if !strings.Contains(string(b5), "close-delimited-payload") {
+		t.Fatalf("expected HTTP/1.0 close-delimited body, got %q", string(b5))
+	}
+
+	// 6. UDP/443 (QUIC) is denied when inspect_sni=true, recording a quic_blocked_inspect_sni deny event.
+	udpAddr := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(fakeA.As4()), Port: 443}
+	uc, err := gonet.DialUDP(gs, nil, &udpAddr, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	_, _ = uc.Write([]byte("quic-initial"))
+	_ = uc.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	foundQUICDeny := false
+	for time.Now().Before(deadline) {
+		for _, ev := range eng.Policy.Events() {
+			if !ev.Allowed && strings.Contains(ev.Reason, "UDP/QUIC") {
+				foundQUICDeny = true
+				break
+			}
+		}
+		if foundQUICDeny {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !foundQUICDeny {
+		t.Fatal("expected UDP/443 QUIC packet to be denied with quic_blocked_inspect_sni")
+	}
+}
+
+func TestDirectIPDomainDenyEnforcementAndFlowRevocation(t *testing.T) {
+	// Echo TCP server used both for HTTP port 80 and long-lived raw TCP flow revocation.
+	httpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen http: %v", err)
+	}
+	defer httpLn.Close()
+	httpSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = fmt.Fprintf(w, "direct-ok host=%s", r.Host)
+		}),
+	}
+	go func() { _ = httpSrv.Serve(httpLn) }()
+	defer httpSrv.Close()
+
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen echo: %v", err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	dialFn := func(ctx context.Context, network, address string) (net.Conn, error) {
+		_, port, _ := net.SplitHostPort(address)
+		d := &net.Dialer{Timeout: 3 * time.Second}
+		if port == "80" {
+			return d.DialContext(ctx, network, httpLn.Addr().String())
+		}
+		return d.DialContext(ctx, network, echoLn.Addr().String())
+	}
+
+	resolver := &stubResolver{
+		records: map[string][]net.IP{
+			"stream.example": {net.ParseIP("93.184.216.34")},
+		},
+	}
+
+	cfg := Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "revoke-token",
+		Policy: PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  boolPtr(true),
+			InspectSNI:    boolPtr(true),
+			Egress: []EgressRule{
+				{Domains: []string{"evil.example"}, Action: "deny"},
+			},
+		},
+	}
+	eng, err := StartEngine(cfg, EngineOptions{
+		Resolver:     resolver,
+		DialContext:  dialFn,
+		SkipQemuLink: true,
+	})
+	if err != nil {
+		t.Fatalf("StartEngine: %v", err)
+	}
+	defer eng.Close()
+
+	gs, cleanupGuest := buildMockGuestStack(t, eng.ChEP)
+	defer cleanupGuest()
+
+	pubIP := tcpip.AddrFrom4([4]byte{93, 184, 216, 34})
+
+	// 1. Direct-IP HTTP with denied Host: evil.example MUST be blocked!
+	cDeny, err := gonet.DialTCP(gs, tcpip.FullAddress{NIC: 1, Addr: pubIP, Port: 80}, ipv4.ProtocolNumber)
+	if err == nil {
+		_ = cDeny.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = fmt.Fprintf(cDeny, "GET / HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n")
+		body, _ := io.ReadAll(cDeny)
+		_ = cDeny.Close()
+		if len(body) != 0 {
+			t.Fatalf("expected direct-IP HTTP with denied Host to be blocked, got %q", string(body))
+		}
+	}
+
+	// 2. Direct-IP HTTP with allowed Host: good.example succeeds.
+	cAllow, err := gonet.DialTCP(gs, tcpip.FullAddress{NIC: 1, Addr: pubIP, Port: 80}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("direct-IP HTTP good.example dial: %v", err)
+	}
+	_ = cAllow.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = fmt.Fprintf(cAllow, "GET / HTTP/1.1\r\nHost: good.example\r\nConnection: close\r\n\r\n")
+	bodyAllow, _ := io.ReadAll(cAllow)
+	_ = cAllow.Close()
+	if !strings.Contains(string(bodyAllow), "direct-ok host=good.example") {
+		t.Fatalf("unexpected direct-IP HTTP response: %q", string(bodyAllow))
+	}
+
+	// 3. Direct-IP non-L7 port (9000) without explicit CIDR allow is denied while domain deny rules exist.
+	if cRaw, err := gonet.DialTCP(gs, tcpip.FullAddress{NIC: 1, Addr: pubIP, Port: 9000}, ipv4.ProtocolNumber); err == nil {
+		_ = cRaw.Close()
+		t.Fatal("expected direct-IP non-L7 connection to be denied when domain-deny rule exists without CIDR allow")
+	}
+
+	// 4. Open an active long-lived flow via FakeIP (stream.example:9000), then revoke via PUT /policy!
+	rcode, streamIPs := queryGuestDNS(t, gs, "stream.example", dnsmessage.TypeA)
+	if rcode != dnsmessage.RCodeSuccess || len(streamIPs) != 1 {
+		t.Fatalf("DNS stream.example failed: %v", rcode)
+	}
+	liveConn, err := gonet.DialTCP(gs, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(streamIPs[0].As4()), Port: 9000}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial stream.example:9000: %v", err)
+	}
+	defer liveConn.Close()
+	_ = liveConn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := liveConn.Write([]byte("ping")); err != nil {
+		t.Fatalf("write ping: %v", err)
+	}
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(liveConn, buf); err != nil || string(buf) != "ping" {
+		t.Fatalf("read echo = %q, %v", string(buf), err)
+	}
+
+	// Hot-update policy to default-deny with no allow rules -> active flow MUST be closed!
+	ctrlBase := "http://" + eng.Control.Addr()
+	denyAll, _ := json.Marshal(PolicyConfig{DefaultEgress: "deny"})
+	req, _ := http.NewRequest(http.MethodPut, ctrlBase+"/policy", bytes.NewReader(denyAll))
+	req.Header.Set("Authorization", "Bearer revoke-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /policy deny-all failed: %v / %v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	// Next read on liveConn must promptly return EOF/error because RevokeDisallowed closed it.
+	_ = liveConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, readErr := liveConn.Read(buf)
+	if readErr == nil || n != 0 {
+		t.Fatalf("expected active connection to be revoked on policy update, got n=%d err=%v", n, readErr)
+	}
+}
+
+func TestControlAPIAndIngressSecurityHardening(t *testing.T) {
+	pe, _ := NewPolicyEngine(PolicyConfig{DefaultEgress: "deny"})
+
+	// Empty token and non-loopback control_listen must fail closed.
+	if _, err := StartControlServer("tcp:127.0.0.1:0", "", pe, nil, nil); err == nil {
+		t.Fatal("expected StartControlServer with empty token to fail")
+	}
+	if _, err := StartControlServer("tcp:0.0.0.0:0", "tok", pe, nil, nil); err == nil {
+		t.Fatal("expected StartControlServer on 0.0.0.0 to fail")
+	}
+
+	cfg := Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "ctrl-secret",
+		Policy:        PolicyConfig{DefaultEgress: "deny"},
+		Ingress: []IngressSpec{
+			{ID: "_quicksand_agent", HostAddr: "127.0.0.1", HostPort: 0, GuestPort: 2222},
+		},
+	}
+	eng, err := StartEngine(cfg, EngineOptions{SkipQemuLink: true})
+	if err != nil {
+		t.Fatalf("StartEngine: %v", err)
+	}
+	defer eng.Close()
+
+	gs, cleanupGuest := buildMockGuestStack(t, eng.ChEP)
+	defer cleanupGuest()
+
+	ctrlBase := "http://" + eng.Control.Addr()
+	doReq := func(method, path string, body string) *http.Response {
+		req, _ := http.NewRequest(method, ctrlBase+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer ctrl-secret")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		return res
+	}
+
+	// Unknown JSON field in PUT /policy returns 400.
+	res := doReq(http.MethodPut, "/policy", `{"default_egress":"deny","typo_field":true}`)
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unknown field PUT /policy status = %d, want 400", res.StatusCode)
+	}
+
+	// Reserved _quicksand_* prefix returns 403 on POST and DELETE.
+	res = doReq(http.MethodPost, "/ingress", `{"id":"_quicksand_evil","guest_port":80}`)
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusForbidden {
+		t.Fatalf("POST reserved ingress status = %d, want 403", res.StatusCode)
+	}
+	res = doReq(http.MethodDelete, "/ingress/_quicksand_agent", "")
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusForbidden {
+		t.Fatalf("DELETE reserved ingress status = %d, want 403", res.StatusCode)
+	}
+
+	// IPv6 guest_address returns 400 synchronously without panicking.
+	res = doReq(http.MethodPost, "/ingress", `{"id":"badv6","guest_address":"::1","guest_port":80}`)
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("IPv6 guest_address status = %d, want 400", res.StatusCode)
+	}
+
+	// Concurrent POST /ingress with identical ID must succeed exactly once.
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	createdCount := 0
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := doReq(http.MethodPost, "/ingress", `{"id":"race-id","host_address":"127.0.0.1","host_port":0,"guest_port":8081}`)
+			_ = r.Body.Close()
+			if r.StatusCode == http.StatusCreated {
+				mu.Lock()
+				createdCount++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if createdCount != 1 {
+		t.Fatalf("concurrent duplicate POST /ingress created %d times, want 1", createdCount)
+	}
+
+	// Active ingress connection must be closed when DELETE /ingress/{id} is called.
+	guestLn, err := gonet.ListenTCP(gs, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{10, 0, 2, 15}), Port: 8090}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("guest ListenTCP: %v", err)
+	}
+	defer guestLn.Close()
+	go func() {
+		for {
+			c, err := guestLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	res = doReq(http.MethodPost, "/ingress", `{"id":"live-ing","host_address":"127.0.0.1","host_port":0,"guest_port":8090}`)
+	var created IngressSpec
+	_ = json.NewDecoder(res.Body).Decode(&created)
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("POST live-ing status = %d", res.StatusCode)
+	}
+
+	c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", created.HostPort), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial live-ing: %v", err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = c.Write([]byte("hi"))
+	echoBuf := make([]byte, 2)
+	if _, err := io.ReadFull(c, echoBuf); err != nil || string(echoBuf) != "hi" {
+		t.Fatalf("ingress echo failed: %q, %v", string(echoBuf), err)
+	}
+
+	res = doReq(http.MethodDelete, "/ingress/live-ing", "")
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE live-ing status = %d", res.StatusCode)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, err := c.Read(echoBuf); err == nil || n != 0 {
+		t.Fatalf("expected active ingress conn to close on DELETE, got n=%d err=%v", n, err)
+	}
+}
+
+func TestQemuStreamLinkHardening(t *testing.T) {
+	chEP := channel.New(16, DefaultMTU+header.EthernetMinimumSize, "")
+	defer chEP.Close()
+
+	// Non-loopback TCP listen must fail closed.
+	if _, err := ListenQemuStream("tcp:0.0.0.0:0", chEP, 0); err == nil {
+		t.Fatal("expected non-loopback qemu_listen tcp:0.0.0.0:0 to fail")
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	tmpDir, err := os.MkdirTemp("/tmp", "qslink-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+	// Existing regular file at Unix socket path must NOT be removed or overwritten.
+	existingFile := filepath.Join(tmpDir, "important.txt")
+	if err := os.WriteFile(existingFile, []byte("keep-me"), 0o600); err != nil {
+		t.Fatalf("write existing file: %v", err)
+	}
+	if _, err := ListenQemuStream("unix:"+existingFile, chEP, 0); err == nil {
+		t.Fatal("expected ListenQemuStream to refuse overwriting existing path")
+	}
+	if data, err := os.ReadFile(existingFile); err != nil || string(data) != "keep-me" {
+		t.Fatalf("existing file was damaged or removed: %q, %v", string(data), err)
+	}
+
+	// Single-accept + peer PID auth + immediate unlink on accept.
+	sockPath := filepath.Join(tmpDir, "qemu.sock")
+	link, err := ListenQemuStream("unix:"+sockPath, chEP, os.Getpid())
+	if err != nil {
+		t.Fatalf("ListenQemuStream: %v", err)
+	}
+	defer link.Close()
+
+	c1, err := net.DialTimeout("unix", sockPath, 2*time.Second)
+	if err != nil {
+		t.Fatalf("first authorized dial failed: %v", err)
+	}
+	defer c1.Close()
+
+	// Wait briefly for acceptLoop to close listener and unlink the socket path.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, statErr := os.Lstat(sockPath); os.IsNotExist(statErr) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, statErr := os.Lstat(sockPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected Unix socket %s to be unlinked immediately after first accept", sockPath)
+	}
+
+	// Wrong expectedParentPID rejects peer connection.
+	sockPath2 := filepath.Join(tmpDir, "qemu-auth.sock")
+	link2, err := ListenQemuStream("unix:"+sockPath2, chEP, 99999999)
+	if err != nil {
+		t.Fatalf("ListenQemuStream auth: %v", err)
+	}
+	defer link2.Close()
+
+	cBad, err := net.DialTimeout("unix", sockPath2, 2*time.Second)
+	if err == nil {
+		_ = cBad.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var one [1]byte
+		_, rerr := cBad.Read(one[:])
+		_ = cBad.Close()
+		if rerr == nil {
+			t.Fatal("expected peer with mismatched expectedParentPID to be closed immediately")
+		}
+	}
+}
+

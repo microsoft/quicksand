@@ -5,13 +5,16 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // Decision is the result of evaluating an egress or ingress policy check.
 type Decision struct {
-	Allowed bool
-	Reason  string
+	Allowed           bool
+	Reason            string
+	RuleIndex         int  // index of matched rule, or -1 if default_egress applied
+	ExplicitCIDRAllow bool // true when matched by an explicit CIDR allow rule
 }
 
 // NetworkEvent records an allow/deny decision for debugging and auditing.
@@ -26,13 +29,47 @@ type NetworkEvent struct {
 	Reason    string `json:"reason"`
 }
 
+type sequencedEvent struct {
+	seq uint64
+	ev  NetworkEvent
+}
+
+type eventRing struct {
+	buf   []sequencedEvent
+	next  int
+	count int
+}
+
+func newEventRing(capacity int) eventRing {
+	return eventRing{buf: make([]sequencedEvent, capacity)}
+}
+
+func (r *eventRing) push(ev sequencedEvent) {
+	if len(r.buf) == 0 {
+		return
+	}
+	r.buf[r.next] = ev
+	r.next = (r.next + 1) % len(r.buf)
+	if r.count < len(r.buf) {
+		r.count++
+	}
+}
+
+func (r *eventRing) snapshot() []sequencedEvent {
+	out := make([]sequencedEvent, r.count)
+	start := (r.next - r.count + len(r.buf)) % len(r.buf)
+	for i := 0; i < r.count; i++ {
+		out[i] = r.buf[(start+i)%len(r.buf)]
+	}
+	return out
+}
+
 type compiledRule struct {
-	domains   []string
-	prefixes  []netip.Prefix
-	ports     map[uint16]struct{}
-	protocol  string // "any", "tcp", "udp"
-	allow     bool
-	hasTarget bool // true if domains or prefixes is non-empty
+	domains  []string
+	prefixes []netip.Prefix
+	ports    map[uint16]struct{}
+	protocol string // "any", "tcp", "udp"
+	allow    bool
 }
 
 // PolicyEngine evaluates egress rules and records recent audit events.
@@ -42,49 +79,108 @@ type PolicyEngine struct {
 	defaultAllow  bool
 	blockPrivate  bool
 	inspectSNI    bool
+	hasDomainDeny bool
 	rules         []compiledRule
-	events        []NetworkEvent
-	maxEvents     int
+	version       atomic.Uint64
+
+	eventsMu    sync.Mutex
+	eventSeq    uint64
+	allowEvents eventRing
+	denyEvents  eventRing
 }
 
 // privatePrefixes covers loopback, RFC1918, link-local (including cloud IMDS 169.254.169.254),
-// CGNAT, benchmarking/fake-IP, multicast, unspecified, and IPv6 ULA/link-local/loopback.
+// Azure WireServer (168.63.129.16), CGNAT, benchmarking/fake-IP, IANA special-purpose/TEST-NET,
+// multicast, unspecified, IPv6 ULA/link-local/loopback, NAT64 (RFC 6052 / RFC 8215), 6to4,
+// Teredo, IPv4-compatible IPv6, deprecated site-local, discard, and documentation prefixes.
 var privatePrefixes = mustParsePrefixes([]string{
 	"0.0.0.0/8",
 	"10.0.0.0/8",
 	"100.64.0.0/10",
 	"127.0.0.0/8",
-	"169.254.0.0/16",
+	"168.63.129.16/32", // Azure WireServer
+	"169.254.0.0/16",   // Link-local / cloud IMDS
 	"172.16.0.0/12",
-	"192.0.0.0/24",
+	"192.0.0.0/24",     // IETF Protocol Assignments
+	"192.0.2.0/24",     // TEST-NET-1
+	"192.88.99.0/24",   // 6to4 Relay Anycast
 	"192.168.0.0/16",
-	"198.18.0.0/15",
-	"224.0.0.0/4",
-	"240.0.0.0/4",
-	"::/128",
-	"::1/128",
-	"fc00::/7",
-	"fe80::/10",
-	"ff00::/8",
+	"198.18.0.0/15",    // Benchmarking / synthetic FakeIP range
+	"198.51.100.0/24",  // TEST-NET-2
+	"203.0.113.0/24",   // TEST-NET-3
+	"224.0.0.0/4",      // Multicast
+	"240.0.0.0/4",      // Reserved / Broadcast
+	"::/96",            // Unspecified, loopback ::1, and deprecated IPv4-compatible IPv6
+	"64:ff9b::/96",     // Well-Known NAT64 (RFC 6052)
+	"64:ff9b:1::/48",   // Local-Use NAT64 (RFC 8215)
+	"100::/64",         // Discard-Only (RFC 6666)
+	"2001::/32",        // Teredo
+	"2001:db8::/32",    // Documentation
+	"2002::/16",        // 6to4
+	"fc00::/7",         // IPv6 ULA
+	"fe80::/10",        // IPv6 Link-Local
+	"fec0::/10",        // Deprecated IPv6 Site-Local
+	"ff00::/8",         // IPv6 Multicast
 })
+
+var (
+	nat64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
+	sixToFour      = netip.MustParsePrefix("2002::/16")
+	teredoPrefix   = netip.MustParsePrefix("2001::/32")
+	ipv4Compat     = netip.MustParsePrefix("::/96")
+)
 
 func mustParsePrefixes(raw []string) []netip.Prefix {
 	out := make([]netip.Prefix, 0, len(raw))
 	for _, s := range raw {
-		out = append(out, netip.MustParsePrefix(s))
+		out = append(out, netip.MustParsePrefix(s).Masked())
 	}
 	return out
 }
 
 // IsPrivateAddr returns true if addr falls in any loopback, private, link-local,
-// cloud metadata, multicast, or reserved range. Unmaps IPv4-mapped IPv6 addresses first.
+// cloud metadata (IMDS / Azure WireServer), NAT64/6to4/Teredo translation range,
+// multicast, non-global-unicast, or reserved range. Unmaps IPv4-mapped IPv6 first.
 func IsPrivateAddr(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return true
 	}
 	addr = addr.Unmap()
+	if !addr.IsGlobalUnicast() {
+		return true
+	}
 	for _, p := range privatePrefixes {
 		if p.Contains(addr) {
+			return true
+		}
+	}
+	// Defense-in-depth: also inspect embedded IPv4 addresses for IPv6 transition schemes.
+	if addr.Is6() {
+		b := addr.As16()
+		switch {
+		case nat64WellKnown.Contains(addr) || ipv4Compat.Contains(addr):
+			v4 := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+			return IsPrivateAddr(v4)
+		case sixToFour.Contains(addr):
+			v4 := netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
+			return IsPrivateAddr(v4)
+		case teredoPrefix.Contains(addr):
+			v4 := netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]})
+			return IsPrivateAddr(v4)
+		}
+	}
+	return false
+}
+
+// isPrivatePrefix returns true iff every address covered by p falls inside one of
+// privatePrefixes (e.g., 10.1.0.0/16 or 169.254.169.254/32, but NOT 0.0.0.0/0).
+func isPrivatePrefix(p netip.Prefix) bool {
+	if !p.IsValid() {
+		return false
+	}
+	p = p.Masked()
+	for _, priv := range privatePrefixes {
+		if priv.Addr().Is4() == p.Addr().Is4() && priv.Contains(p.Addr()) && p.Bits() >= priv.Bits() {
 			return true
 		}
 	}
@@ -93,14 +189,17 @@ func IsPrivateAddr(addr netip.Addr) bool {
 
 // NewPolicyEngine compiles cfg into an active PolicyEngine.
 func NewPolicyEngine(cfg PolicyConfig) (*PolicyEngine, error) {
-	pe := &PolicyEngine{maxEvents: 500}
+	pe := &PolicyEngine{
+		allowEvents: newEventRing(250),
+		denyEvents:  newEventRing(250),
+	}
 	if err := pe.Update(cfg); err != nil {
 		return nil, err
 	}
 	return pe, nil
 }
 
-// Update atomically replaces the compiled policy rules.
+// Update atomically replaces the compiled policy rules and increments Version().
 func (pe *PolicyEngine) Update(cfg PolicyConfig) error {
 	defaultAction := strings.ToLower(strings.TrimSpace(cfg.DefaultEgress))
 	if defaultAction == "" {
@@ -111,10 +210,14 @@ func (pe *PolicyEngine) Update(cfg PolicyConfig) error {
 	}
 
 	compiled := make([]compiledRule, 0, len(cfg.Egress))
+	hasDomainDeny := false
 	for i, r := range cfg.Egress {
 		cr, err := compileRule(r)
 		if err != nil {
 			return fmt.Errorf("egress[%d]: %w", i, err)
+		}
+		if !cr.allow && len(cr.domains) > 0 {
+			hasDomainDeny = true
 		}
 		compiled = append(compiled, cr)
 	}
@@ -123,9 +226,23 @@ func (pe *PolicyEngine) Update(cfg PolicyConfig) error {
 	pe.defaultAllow = defaultAction == "allow"
 	pe.blockPrivate = cfg.blockPrivate()
 	pe.inspectSNI = cfg.inspectSNI()
+	pe.hasDomainDeny = hasDomainDeny
 	pe.rules = compiled
+	pe.version.Add(1)
 	pe.mu.Unlock()
 	return nil
+}
+
+// Version returns a monotonically increasing counter bumped on every policy update.
+func (pe *PolicyEngine) Version() uint64 {
+	return pe.version.Load()
+}
+
+// HasDomainDeny reports whether any active rule denies traffic by domain name.
+func (pe *PolicyEngine) HasDomainDeny() bool {
+	pe.mu.RLock()
+	defer pe.mu.RUnlock()
+	return pe.hasDomainDeny
 }
 
 func compileRule(r EgressRule) (compiledRule, error) {
@@ -163,6 +280,10 @@ func compileRule(r EgressRule) (compiledRule, error) {
 		prefixes = append(prefixes, p)
 	}
 
+	if len(domains) == 0 && len(prefixes) == 0 {
+		return compiledRule{}, fmt.Errorf("egress rule must specify at least one domain or CIDR")
+	}
+
 	var ports map[uint16]struct{}
 	if len(r.Ports) > 0 {
 		ports = make(map[uint16]struct{}, len(r.Ports))
@@ -175,12 +296,11 @@ func compileRule(r EgressRule) (compiledRule, error) {
 	}
 
 	return compiledRule{
-		domains:   domains,
-		prefixes:  prefixes,
-		ports:     ports,
-		protocol:  proto,
-		allow:     action == "allow",
-		hasTarget: len(domains) > 0 || len(prefixes) > 0,
+		domains:  domains,
+		prefixes: prefixes,
+		ports:    ports,
+		protocol: proto,
+		allow:    action == "allow",
 	}, nil
 }
 
@@ -218,36 +338,30 @@ func MatchDomain(pattern, host string) bool {
 }
 
 // EvaluateDNS decides whether the guest is permitted to resolve a domain name.
-// A domain is allowed at DNS time if:
-//   - a matching domain-level rule allows it (ignoring port/proto since DNS has neither),
-//   - unless a higher-precedence unconditional domain deny rule (no port restriction) denies it.
-// Note: port-specific rules are re-evaluated when the connection actually opens.
+// A domain is allowed at DNS time if a matching domain rule allows it (ignoring
+// port/proto since DNS has neither), unless a higher-precedence unconditional
+// domain deny rule (no port/proto restriction) denies it.
 func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 	host := normalizeDomain(domain)
 	pe.mu.RLock()
 	defer pe.mu.RUnlock()
 
-	for _, r := range pe.rules {
-		if len(r.domains) == 0 && r.hasTarget {
-			// CIDR-only rule does not apply to DNS queries.
-			continue
-		}
-		if len(r.domains) > 0 && !matchesAnyDomain(r.domains, host) {
+	for i, r := range pe.rules {
+		if len(r.domains) == 0 || !matchesAnyDomain(r.domains, host) {
 			continue
 		}
 		if r.allow {
-			return Decision{Allowed: true, Reason: "matched egress allow rule"}
+			return Decision{Allowed: true, Reason: "matched egress allow rule", RuleIndex: i}
 		}
-		// Only short-circuit DNS on deny rules that apply to all ports and protocols.
 		if len(r.ports) == 0 && r.protocol == "any" {
-			return Decision{Allowed: false, Reason: "matched egress deny rule"}
+			return Decision{Allowed: false, Reason: "matched egress deny rule", RuleIndex: i}
 		}
 	}
 
 	if pe.defaultAllow {
-		return Decision{Allowed: true, Reason: "default egress allow"}
+		return Decision{Allowed: true, Reason: "default egress allow", RuleIndex: -1}
 	}
-	return Decision{Allowed: false, Reason: "default egress deny"}
+	return Decision{Allowed: false, Reason: "default egress deny", RuleIndex: -1}
 }
 
 // EvaluateDomain checks whether an outbound connection to (domain, proto, port) is permitted.
@@ -258,83 +372,116 @@ func (pe *PolicyEngine) EvaluateDomain(domain, proto string, port uint16) Decisi
 	pe.mu.RLock()
 	defer pe.mu.RUnlock()
 
-	for _, r := range pe.rules {
+	for i, r := range pe.rules {
 		if !r.matchesProtoPort(proto, port) {
 			continue
 		}
-		if r.hasTarget {
-			if len(r.domains) == 0 || !matchesAnyDomain(r.domains, host) {
-				continue
-			}
+		if len(r.domains) == 0 || !matchesAnyDomain(r.domains, host) {
+			continue
 		}
 		if r.allow {
-			return Decision{Allowed: true, Reason: "matched egress domain allow rule"}
+			return Decision{Allowed: true, Reason: "matched egress domain allow rule", RuleIndex: i}
 		}
-		return Decision{Allowed: false, Reason: "matched egress domain deny rule"}
+		return Decision{Allowed: false, Reason: "matched egress domain deny rule", RuleIndex: i}
 	}
 
 	if pe.defaultAllow {
-		return Decision{Allowed: true, Reason: "default egress allow"}
+		return Decision{Allowed: true, Reason: "default egress allow", RuleIndex: -1}
 	}
-	return Decision{Allowed: false, Reason: "default egress deny"}
+	return Decision{Allowed: false, Reason: "default egress deny", RuleIndex: -1}
 }
 
 // EvaluateIP checks whether a direct-IP outbound connection to (addr, proto, port) is permitted.
-// Explicit CIDR allow rules may permit a specific private IP when the user explicitly listed it;
-// default-allow catch-all never permits private IPs when block_private is enabled.
+// When block_private is enabled, broad CIDR allow rules such as 0.0.0.0/0 never permit
+// private/IMDS addresses — only an allow rule whose matching prefix is itself strictly
+// contained within private/reserved space (e.g. 10.1.0.0/16 or 169.254.169.254/32) overrides it.
 func (pe *PolicyEngine) EvaluateIP(addr netip.Addr, proto string, port uint16) Decision {
 	addr = addr.Unmap()
 	proto = strings.ToLower(proto)
+	isPriv := IsPrivateAddr(addr)
 
 	pe.mu.RLock()
 	defer pe.mu.RUnlock()
 
-	for _, r := range pe.rules {
-		if !r.matchesProtoPort(proto, port) {
+	for i, r := range pe.rules {
+		if !r.matchesProtoPort(proto, port) || len(r.prefixes) == 0 {
 			continue
 		}
-		if r.hasTarget {
-			if len(r.prefixes) == 0 || !matchesAnyPrefix(r.prefixes, addr) {
-				continue
-			}
-		} else if pe.blockPrivate && IsPrivateAddr(addr) {
-			// Wildcard (targetless) rules do not bypass block_private.
+		matchedPrefix, ok := matchingPrefix(r.prefixes, addr)
+		if !ok {
 			continue
 		}
-		if r.allow {
-			return Decision{Allowed: true, Reason: "matched egress CIDR allow rule"}
+		if !r.allow {
+			return Decision{Allowed: false, Reason: "matched egress CIDR deny rule", RuleIndex: i}
 		}
-		return Decision{Allowed: false, Reason: "matched egress CIDR deny rule"}
+		if pe.blockPrivate && isPriv && !isPrivatePrefix(matchedPrefix) {
+			// Broad prefix (e.g. 0.0.0.0/0) must not silently bypass block_private.
+			continue
+		}
+		return Decision{
+			Allowed:           true,
+			Reason:            "matched egress CIDR allow rule",
+			RuleIndex:         i,
+			ExplicitCIDRAllow: true,
+		}
 	}
 
-	if pe.blockPrivate && IsPrivateAddr(addr) {
-		return Decision{Allowed: false, Reason: "blocked private/reserved IP"}
+	if pe.blockPrivate && isPriv {
+		return Decision{Allowed: false, Reason: "blocked private/reserved IP", RuleIndex: -1}
 	}
 	if pe.defaultAllow {
-		return Decision{Allowed: true, Reason: "default egress allow"}
+		return Decision{Allowed: true, Reason: "default egress allow", RuleIndex: -1}
 	}
-	return Decision{Allowed: false, Reason: "default egress deny"}
+	return Decision{Allowed: false, Reason: "default egress deny", RuleIndex: -1}
 }
 
-// EvaluateResolvedIP validates an upstream IP resolved from a domain right before dialing.
-// Blocks private/loopback/metadata IPs when block_private is enabled (defeating DNS rebinding),
-// and honors explicit CIDR deny rules.
-func (pe *PolicyEngine) EvaluateResolvedIP(addr netip.Addr, proto string, port uint16) Decision {
+// EvaluateResolvedIP validates an upstream IP resolved from a domain right before dialing,
+// honoring ordered first-match-wins precedence relative to domainRuleIdx (pass -1 if the
+// domain was allowed by default_egress rather than an explicit rule).
+//
+// Rules earlier than domainRuleIdx with matching CIDRs take precedence (both allow and deny).
+// When block_private is enabled, private/metadata IPs are always blocked unless explicitly
+// permitted by a higher-priority allow rule whose prefix is strictly private-scoped.
+func (pe *PolicyEngine) EvaluateResolvedIP(
+	addr netip.Addr,
+	proto string,
+	port uint16,
+	domainRuleIdx int,
+) Decision {
 	addr = addr.Unmap()
 	proto = strings.ToLower(proto)
+	isPriv := IsPrivateAddr(addr)
 
 	pe.mu.RLock()
 	defer pe.mu.RUnlock()
 
-	if pe.blockPrivate && IsPrivateAddr(addr) {
-		return Decision{Allowed: false, Reason: "resolved IP is private/reserved (SSRF protection)"}
+	limit := len(pe.rules)
+	if domainRuleIdx >= 0 && domainRuleIdx < limit {
+		limit = domainRuleIdx
 	}
-	for _, r := range pe.rules {
-		if !r.allow && len(r.prefixes) > 0 && r.matchesProtoPort(proto, port) && matchesAnyPrefix(r.prefixes, addr) {
-			return Decision{Allowed: false, Reason: "resolved IP matched CIDR deny rule"}
+
+	for i := 0; i < limit; i++ {
+		r := pe.rules[i]
+		if !r.matchesProtoPort(proto, port) || len(r.prefixes) == 0 {
+			continue
 		}
+		matchedPrefix, ok := matchingPrefix(r.prefixes, addr)
+		if !ok {
+			continue
+		}
+		if !r.allow {
+			return Decision{Allowed: false, Reason: "resolved IP matched CIDR deny rule", RuleIndex: i}
+		}
+		if pe.blockPrivate && isPriv && !isPrivatePrefix(matchedPrefix) {
+			continue
+		}
+		return Decision{Allowed: true, Reason: "resolved IP matched CIDR allow rule", RuleIndex: i}
 	}
-	return Decision{Allowed: true, Reason: "resolved IP allowed"}
+
+	if pe.blockPrivate && isPriv {
+		return Decision{Allowed: false, Reason: "resolved IP is private/reserved (SSRF protection)", RuleIndex: -1}
+	}
+	return Decision{Allowed: true, Reason: "resolved IP allowed", RuleIndex: domainRuleIdx}
 }
 
 func (r compiledRule) matchesProtoPort(proto string, port uint16) bool {
@@ -358,35 +505,55 @@ func matchesAnyDomain(patterns []string, host string) bool {
 	return false
 }
 
-func matchesAnyPrefix(prefixes []netip.Prefix, addr netip.Addr) bool {
+func matchingPrefix(prefixes []netip.Prefix, addr netip.Addr) (netip.Prefix, bool) {
 	for _, p := range prefixes {
 		if p.Contains(addr) {
-			return true
+			return p, true
 		}
 	}
-	return false
+	return netip.Prefix{}, false
 }
 
-// RecordEvent appends an event to the bounded audit ring buffer.
+// RecordEvent appends an event to separate allow/deny circular ring buffers so high-volume
+// allowed traffic cannot flush deny records or contend with policy rule evaluations.
 func (pe *PolicyEngine) RecordEvent(ev NetworkEvent) {
 	if ev.Timestamp == "" {
 		ev.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
 	}
-	pe.mu.Lock()
-	if len(pe.events) >= pe.maxEvents {
-		copy(pe.events, pe.events[1:])
-		pe.events[len(pe.events)-1] = ev
+	pe.eventsMu.Lock()
+	pe.eventSeq++
+	se := sequencedEvent{seq: pe.eventSeq, ev: ev}
+	if ev.Allowed {
+		pe.allowEvents.push(se)
 	} else {
-		pe.events = append(pe.events, ev)
+		pe.denyEvents.push(se)
 	}
-	pe.mu.Unlock()
+	pe.eventsMu.Unlock()
 }
 
-// Events returns a snapshot copy of recorded audit events.
+// Events returns a chronological snapshot copy of recorded audit events.
 func (pe *PolicyEngine) Events() []NetworkEvent {
-	pe.mu.RLock()
-	defer pe.mu.RUnlock()
-	out := make([]NetworkEvent, len(pe.events))
-	copy(out, pe.events)
+	pe.eventsMu.Lock()
+	allows := pe.allowEvents.snapshot()
+	denies := pe.denyEvents.snapshot()
+	pe.eventsMu.Unlock()
+
+	out := make([]NetworkEvent, 0, len(allows)+len(denies))
+	i, j := 0, 0
+	for i < len(allows) && j < len(denies) {
+		if allows[i].seq < denies[j].seq {
+			out = append(out, allows[i].ev)
+			i++
+		} else {
+			out = append(out, denies[j].ev)
+			j++
+		}
+	}
+	for ; i < len(allows); i++ {
+		out = append(out, allows[i].ev)
+	}
+	for ; j < len(denies); j++ {
+		out = append(out, denies[j].ev)
+	}
 	return out
 }

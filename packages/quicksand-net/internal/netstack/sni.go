@@ -1,35 +1,66 @@
 package netstack
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
-	"io"
+	"errors"
+	"fmt"
 	"net"
+	"net/url"
 	"strings"
 	"time"
 )
 
-// ExtractTLSSNI parses a TLS ClientHello record and returns the SNI hostname, if present.
-// Returns ("", false) if data is not a TLS ClientHello or carries no SNI extension.
+const (
+	// maxInspectBytes caps buffered TLS ClientHello / HTTP request headers during L7 inspection.
+	// 16 KiB accommodates post-quantum TLS ClientHellos (e.g. X25519MLKEM768) and large HTTP headers.
+	maxInspectBytes = 16 * 1024
+	// inspectReadTimeout bounds how long we wait for a complete TLS ClientHello or HTTP headers.
+	inspectReadTimeout = 5 * time.Second
+)
+
+// ExtractTLSSNI parses one or more TLS handshake records containing a ClientHello
+// and returns the SNI hostname, if present. Supports ClientHellos fragmented across
+// multiple TLS records per RFC 8446 §5.1.
 func ExtractTLSSNI(data []byte) (string, bool) {
-	// TLS record header: type(1)=0x16, version(2)=0x03xx, length(2)
-	if len(data) < 5 || data[0] != 0x16 || data[1] != 0x03 {
+	var hsBuf []byte
+	pos := 0
+	for pos < len(data) {
+		if len(data)-pos < 5 {
+			break
+		}
+		if data[pos] != 0x16 || data[pos+1] != 0x03 {
+			return "", false
+		}
+		recLen := int(binary.BigEndian.Uint16(data[pos+3 : pos+5]))
+		if recLen == 0 || pos+5+recLen > len(data) {
+			break
+		}
+		hsBuf = append(hsBuf, data[pos+5:pos+5+recLen]...)
+		pos += 5 + recLen
+		if len(hsBuf) >= 4 {
+			if hsBuf[0] != 0x01 {
+				return "", false
+			}
+			hsLen := int(hsBuf[1])<<16 | int(hsBuf[2])<<8 | int(hsBuf[3])
+			if len(hsBuf) >= 4+hsLen {
+				return extractSNIFromHandshake(hsBuf[:4+hsLen])
+			}
+		}
+	}
+	return "", false
+}
+
+func extractSNIFromHandshake(hsRecord []byte) (string, bool) {
+	if len(hsRecord) < 4 || hsRecord[0] != 0x01 {
 		return "", false
 	}
-	recordLen := int(binary.BigEndian.Uint16(data[3:5]))
-	payload := data[5:]
-	if len(payload) > recordLen {
-		payload = payload[:recordLen]
-	}
-	// Handshake header: type(1)=0x01 (ClientHello), length(3)
-	if len(payload) < 4 || payload[0] != 0x01 {
+	hsLen := int(hsRecord[1])<<16 | int(hsRecord[2])<<8 | int(hsRecord[3])
+	if len(hsRecord) < 4+hsLen {
 		return "", false
 	}
-	hsLen := int(payload[1])<<16 | int(payload[2])<<8 | int(payload[3])
-	hs := payload[4:]
-	if len(hs) > hsLen {
-		hs = hs[:hsLen]
-	}
+	hs := hsRecord[4 : 4+hsLen]
 
 	// ClientHello: legacy_version(2) + random(32)
 	pos := 2 + 32
@@ -57,17 +88,18 @@ func ExtractTLSSNI(data []byte) (string, bool) {
 	// extensions
 	extTotalLen := int(binary.BigEndian.Uint16(hs[pos : pos+2]))
 	pos += 2
-	end := pos + extTotalLen
-	if end > len(hs) {
-		end = len(hs)
+	if pos+extTotalLen > len(hs) {
+		return "", false
 	}
+	end := pos + extTotalLen
 
+	var foundSNI string
 	for pos+4 <= end {
 		extType := binary.BigEndian.Uint16(hs[pos : pos+2])
 		extLen := int(binary.BigEndian.Uint16(hs[pos+2 : pos+4]))
 		pos += 4
 		if pos+extLen > end {
-			break
+			return "", false
 		}
 		if extType == 0x0000 { // server_name extension
 			ext := hs[pos : pos+extLen]
@@ -76,7 +108,7 @@ func ExtractTLSSNI(data []byte) (string, bool) {
 			}
 			listLen := int(binary.BigEndian.Uint16(ext[0:2]))
 			if listLen+2 > len(ext) {
-				listLen = len(ext) - 2
+				return "", false
 			}
 			p := 2
 			listEnd := 2 + listLen
@@ -85,78 +117,298 @@ func ExtractTLSSNI(data []byte) (string, bool) {
 				nameLen := int(binary.BigEndian.Uint16(ext[p+1 : p+3]))
 				p += 3
 				if p+nameLen > listEnd {
-					break
+					return "", false
 				}
 				if nameType == 0x00 { // host_name
-					return normalizeDomain(string(ext[p : p+nameLen])), true
+					rawName := string(ext[p : p+nameLen])
+					norm := normalizeDomain(rawName)
+					if norm == "" || strings.ContainsAny(norm, " \t\r\n/:@") {
+						return "", false
+					}
+					if foundSNI != "" && foundSNI != norm {
+						// Ambiguous multiple distinct host_name entries.
+						return "", false
+					}
+					foundSNI = norm
 				}
 				p += nameLen
 			}
 		}
 		pos += extLen
 	}
-	return "", false
+	if foundSNI == "" {
+		return "", false
+	}
+	return foundSNI, true
 }
 
-// ExtractHTTPHost parses an HTTP/1.x request prefix and returns the Host header hostname
-// (without port). Returns ("", false) if data does not look like an HTTP request with Host.
-func ExtractHTTPHost(data []byte) (string, bool) {
-	// Quick check for an HTTP method prefix.
-	methods := [][]byte{
-		[]byte("GET "), []byte("POST "), []byte("PUT "), []byte("DELETE "),
-		[]byte("HEAD "), []byte("OPTIONS "), []byte("PATCH "), []byte("CONNECT "),
+// ReadTLSClientHello reads from conn across TCP segments and TLS handshake records
+// until a complete TLS ClientHello is buffered (bounded by maxBytes and timeout),
+// then extracts its SNI hostname. Fails closed on non-TLS data, fragmentation
+// exceeding limits, timeout, malformed records, or missing SNI.
+func ReadTLSClientHello(conn net.Conn, maxBytes int, timeout time.Duration) ([]byte, string, error) {
+	deadline := time.Now().Add(timeout)
+	_ = conn.SetReadDeadline(deadline)
+	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
+
+	raw := make([]byte, 0, 2048)
+	var hsBuf []byte
+	recOffset := 0
+
+	readAtLeast := func(need int) error {
+		if need > maxBytes {
+			return fmt.Errorf("TLS ClientHello exceeds %d-byte inspection limit", maxBytes)
+		}
+		for len(raw) < need {
+			tmp := make([]byte, min(4096, maxBytes-len(raw)))
+			n, err := conn.Read(tmp)
+			if n > 0 {
+				raw = append(raw, tmp[:n]...)
+			}
+			if err != nil {
+				if len(raw) >= need {
+					return nil
+				}
+				return err
+			}
+		}
+		return nil
 	}
-	isHTTP := false
-	for _, m := range methods {
-		if bytes.HasPrefix(data, m) {
-			isHTTP = true
+
+	for {
+		if err := readAtLeast(recOffset + 5); err != nil {
+			return raw, "", fmt.Errorf("incomplete TLS record header: %w", err)
+		}
+		if raw[recOffset] != 0x16 || raw[recOffset+1] != 0x03 {
+			return raw, "", errors.New("expected TLS handshake record on port 443")
+		}
+		recLen := int(binary.BigEndian.Uint16(raw[recOffset+3 : recOffset+5]))
+		if recLen == 0 {
+			return raw, "", errors.New("empty TLS handshake record")
+		}
+		if err := readAtLeast(recOffset + 5 + recLen); err != nil {
+			return raw, "", fmt.Errorf("incomplete TLS record payload: %w", err)
+		}
+		hsBuf = append(hsBuf, raw[recOffset+5:recOffset+5+recLen]...)
+		recOffset += 5 + recLen
+
+		if len(hsBuf) < 4 {
+			continue
+		}
+		if hsBuf[0] != 0x01 {
+			return raw, "", errors.New("expected TLS ClientHello handshake message")
+		}
+		hsLen := int(hsBuf[1])<<16 | int(hsBuf[2])<<8 | int(hsBuf[3])
+		if 4+hsLen > maxBytes {
+			return raw, "", fmt.Errorf("TLS ClientHello message (%d bytes) exceeds inspection limit", 4+hsLen)
+		}
+		if len(hsBuf) >= 4+hsLen {
+			sni, ok := extractSNIFromHandshake(hsBuf[:4+hsLen])
+			if !ok {
+				return raw, "", errors.New("TLS ClientHello missing valid SNI extension")
+			}
+			return raw, sni, nil
+		}
+	}
+}
+
+// ExtractHTTPHost strictly parses a complete HTTP/1.x request header block (terminated
+// by \r\n\r\n) and returns the effective normalized authority hostname.
+// Rejects HTTP/2 prior-knowledge ("PRI * HTTP/2.0"), invalid methods/versions,
+// missing or duplicate Host headers, and conflicting absolute-form / CONNECT targets.
+func ExtractHTTPHost(data []byte) (string, bool) {
+	host, err := parseHTTPHeaderBlockHost(data)
+	if err != nil {
+		return "", false
+	}
+	return host, true
+}
+
+func isHTTPToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeAuthorityHost(raw string) (string, error) {
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		return "", errors.New("empty HTTP host")
+	}
+	if strings.ContainsAny(val, " \t\r\n/@\\") {
+		return "", fmt.Errorf("invalid HTTP host %q", raw)
+	}
+	if h, portStr, err := net.SplitHostPort(val); err == nil {
+		if portStr == "" {
+			return "", fmt.Errorf("empty port in HTTP host %q", raw)
+		}
+		for i := 0; i < len(portStr); i++ {
+			if portStr[i] < '0' || portStr[i] > '9' {
+				return "", fmt.Errorf("invalid port in HTTP host %q", raw)
+			}
+		}
+		val = h
+	} else if strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]") {
+		val = strings.Trim(val, "[]")
+	} else if strings.Contains(val, ":") {
+		return "", fmt.Errorf("malformed HTTP host %q", raw)
+	}
+	norm := normalizeDomain(val)
+	if norm == "" {
+		return "", fmt.Errorf("empty normalized HTTP host %q", raw)
+	}
+	return norm, nil
+}
+
+func parseHTTPHeaderBlockHost(data []byte) (string, error) {
+	headerEnd := bytes.Index(data, []byte("\r\n\r\n"))
+	if headerEnd < 0 {
+		return "", errors.New("incomplete HTTP header block")
+	}
+	block := string(data[:headerEnd])
+	lines := strings.Split(block, "\r\n")
+	if len(lines) < 2 {
+		return "", errors.New("HTTP request missing headers")
+	}
+
+	// Validate request line: METHOD SP request-target SP HTTP/1.x
+	reqLine := lines[0]
+	parts := strings.Split(reqLine, " ")
+	if len(parts) != 3 {
+		return "", errors.New("malformed HTTP request line")
+	}
+	method, target, version := parts[0], parts[1], parts[2]
+	if method == "PRI" || !isHTTPToken(method) {
+		return "", fmt.Errorf("unsupported HTTP method %q", method)
+	}
+	if version != "HTTP/1.1" && version != "HTTP/1.0" {
+		return "", fmt.Errorf("unsupported HTTP version %q", version)
+	}
+	if target == "" {
+		return "", errors.New("empty HTTP request-target")
+	}
+
+	// Scan header lines for Host (must appear exactly once; no bare LF smuggling).
+	hostCount := 0
+	var hostHeader string
+	for _, line := range lines[1:] {
+		if strings.ContainsRune(line, '\n') || strings.ContainsRune(line, '\r') {
+			return "", errors.New("invalid CR/LF inside HTTP header line")
+		}
+		colon := strings.IndexByte(line, ':')
+		if colon <= 0 {
+			return "", errors.New("malformed HTTP header line")
+		}
+		name := line[:colon]
+		if !isHTTPToken(name) {
+			return "", fmt.Errorf("invalid HTTP header name %q", name)
+		}
+		if strings.EqualFold(name, "host") {
+			hostCount++
+			hostHeader = strings.TrimSpace(line[colon+1:])
+		}
+	}
+	if hostCount == 0 {
+		return "", errors.New("HTTP request missing Host header")
+	}
+	if hostCount > 1 {
+		return "", errors.New("HTTP request contains duplicate Host headers")
+	}
+
+	normHost, err := normalizeAuthorityHost(hostHeader)
+	if err != nil {
+		return "", err
+	}
+
+	// Per RFC 9110 §7.2 / RFC 7230 §5.4, if request-target is absolute-form or
+	// authority-form (CONNECT), its host MUST match the Host header.
+	if method == "CONNECT" {
+		targetHost, err := normalizeAuthorityHost(target)
+		if err != nil {
+			return "", fmt.Errorf("invalid CONNECT authority %q: %w", target, err)
+		}
+		if targetHost != normHost {
+			return "", fmt.Errorf("CONNECT target %q conflicts with Host %q", targetHost, normHost)
+		}
+	} else if strings.Contains(target, "://") {
+		u, err := url.Parse(target)
+		if err != nil || u.Host == "" {
+			return "", fmt.Errorf("invalid absolute-form HTTP target %q", target)
+		}
+		if u.User != nil {
+			return "", errors.New("userinfo not allowed in absolute-form HTTP target")
+		}
+		targetHost, err := normalizeAuthorityHost(u.Host)
+		if err != nil {
+			return "", err
+		}
+		if targetHost != normHost {
+			return "", fmt.Errorf("absolute-form target %q conflicts with Host %q", targetHost, normHost)
+		}
+	}
+
+	return normHost, nil
+}
+
+// ReadHTTPRequestHeaderBlock reads a complete HTTP/1.x header block (up to \r\n\r\n)
+// from br across TCP segments, bounded by maxBytes and timeout, and validates its Host.
+func ReadHTTPRequestHeaderBlock(
+	conn net.Conn,
+	br *bufio.Reader,
+	maxBytes int,
+	timeout time.Duration,
+) ([]byte, string, error) {
+	_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
+
+	var raw bytes.Buffer
+	for {
+		line, err := br.ReadSlice('\n')
+		if len(line) > 0 {
+			if raw.Len()+len(line) > maxBytes {
+				return nil, "", fmt.Errorf("HTTP request headers exceed %d-byte limit", maxBytes)
+			}
+			raw.Write(line)
+		}
+		if err != nil {
+			if errors.Is(err, bufio.ErrBufferFull) {
+				if raw.Len() >= maxBytes {
+					return nil, "", fmt.Errorf("HTTP request header line exceeds %d-byte limit", maxBytes)
+				}
+				continue
+			}
+			return nil, "", err
+		}
+		if !bytes.HasSuffix(line, []byte("\r\n")) {
+			return nil, "", errors.New("HTTP header line missing CRLF terminator")
+		}
+		if bytes.Equal(line, []byte("\r\n")) {
 			break
 		}
 	}
-	if !isHTTP {
-		return "", false
-	}
 
-	// Scan header lines up to blank line (\r\n\r\n).
-	headerEnd := bytes.Index(data, []byte("\r\n\r\n"))
-	if headerEnd < 0 {
-		headerEnd = len(data)
+	rawBytes := raw.Bytes()
+	host, err := parseHTTPHeaderBlockHost(rawBytes)
+	if err != nil {
+		return rawBytes, "", err
 	}
-	lines := strings.Split(string(data[:headerEnd]), "\r\n")
-	for _, line := range lines[1:] {
-		if len(line) > 5 && strings.EqualFold(line[:5], "host:") {
-			val := strings.TrimSpace(line[5:])
-			if val == "" {
-				return "", false
-			}
-			// Strip optional :port (handle bracketed IPv6 if present).
-			if h, _, err := net.SplitHostPort(val); err == nil {
-				val = h
-			}
-			val = strings.Trim(val, "[]")
-			return normalizeDomain(val), true
-		}
-	}
-	return "", false
+	return rawBytes, host, nil
 }
 
-// peekClientInitial reads the first chunk of client bytes (up to maxBytes) with a short
-// deadline so we can inspect TLS SNI or HTTP Host without hanging non-HTTP/TLS protocols.
-func peekClientInitial(conn net.Conn, maxBytes int, timeout time.Duration) ([]byte, error) {
-	buf := make([]byte, maxBytes)
-	_ = conn.SetReadDeadline(time.Now().Add(timeout))
-	n, err := conn.Read(buf)
-	_ = conn.SetReadDeadline(time.Time{})
-	if n > 0 {
-		return buf[:n], nil
-	}
-	if err == io.EOF {
-		return nil, io.EOF
-	}
-	return nil, err
-}
-
-// prefixedConn replays already-peeked bytes before reading from the underlying net.Conn.
+// prefixedConn replays already-peeked bytes before reading from the underlying net.Conn,
+// while forwarding TCP half-close methods (CloseWrite / CloseRead) so bidirectional
+// splicing propagates upstream/downstream EOF cleanly.
 type prefixedConn struct {
 	net.Conn
 	prefix []byte
@@ -169,4 +421,18 @@ func (c *prefixedConn) Read(p []byte) (int, error) {
 		return n, nil
 	}
 	return c.Conn.Read(p)
+}
+
+func (c *prefixedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+func (c *prefixedConn) CloseRead() error {
+	if cr, ok := c.Conn.(interface{ CloseRead() error }); ok {
+		return cr.CloseRead()
+	}
+	return nil
 }

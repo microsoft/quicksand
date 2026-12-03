@@ -13,9 +13,13 @@ import json
 import logging
 import os
 import secrets
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
+import urllib.parse
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -26,8 +30,10 @@ from .._types import (
     NO_WINDOW_CREATIONFLAGS,
     IngressBinding,
     IngressRule,
+    NetworkConstants,
     NetworkEvent,
     NetworkPolicy,
+    validate_ingress_id,
 )
 
 logger = logging.getLogger("quicksand.netstack")
@@ -63,16 +69,40 @@ def _serialize_policy(policy: NetworkPolicy) -> dict[str, Any]:
     }
 
 
-def _serialize_ingress(rule: IngressRule) -> dict[str, Any]:
+def _serialize_ingress(rule: IngressRule, *, rule_id: str | None = None) -> dict[str, Any]:
     """Serialize an :class:`IngressRule` to ``quicksand-net`` wire JSON."""
-    return {
-        "id": rule.id,
+    spec: dict[str, Any] = {
+        "id": rule_id if rule_id is not None else rule.id,
         "protocol": rule.protocol,
         "host_address": rule.host_address,
         "host_port": rule.host_port,
         "guest_port": rule.guest_port,
         "allow_from": list(rule.allow_from),
     }
+    if rule.guest_address is not None:
+        spec["guest_address"] = rule.guest_address
+    return spec
+
+
+def _assign_policy_ingress_ids(
+    rules: Sequence[IngressRule],
+    reserved: set[str],
+) -> dict[str, IngressRule]:
+    """Map policy ingress rules to stable, collision-free IDs."""
+    used = set(reserved) | {r.id for r in rules if r.id}
+    assigned: dict[str, IngressRule] = {}
+    auto_idx = 1
+    for rule in rules:
+        if rule.id:
+            rule_id = rule.id
+        else:
+            while f"policy-ing-{auto_idx}" in used:
+                auto_idx += 1
+            rule_id = f"policy-ing-{auto_idx}"
+            used.add(rule_id)
+            auto_idx += 1
+        assigned[rule_id] = rule
+    return assigned
 
 
 def _resolve_netstack_binary() -> Path:
@@ -96,12 +126,14 @@ class HostNetStack:
         policy: NetworkPolicy,
         work_dir: Path,
         *,
+        agent_port: int | None = None,
         guest_forwards: list[tuple[str, int, str, int]] | None = None,
         extra_ingress: list[IngressRule] | None = None,
         binary_path: Path | None = None,
     ) -> None:
         self._policy = policy
         self._work_dir = work_dir
+        self._agent_port = agent_port
         self._guest_forwards = list(guest_forwards or [])
         self._extra_ingress = list(extra_ingress or [])
         self._binary_path = binary_path
@@ -110,8 +142,11 @@ class HostNetStack:
         self._config_path = work_dir / "netstack-config.json"
         self._log_path = work_dir / "netstack.log"
         self._socket_path: Path | None = None
+        self._socket_temp_dir: Path | None = None
+        self._policy_ingress: dict[str, IngressRule] = {}
 
         self._proc: subprocess.Popen[bytes] | None = None
+        self._ready_thread: threading.Thread | None = None
         self._endpoint: NetStackEndpoint | None = None
         self._control_addr: str | None = None
 
@@ -139,20 +174,54 @@ class HostNetStack:
         return self._proc is not None and self._proc.poll() is None
 
     def _choose_qemu_listen(self) -> str:
-        """Choose Unix socket on POSIX (when path fits sun_path) or loopback TCP."""
+        """Choose a private Unix socket on POSIX, or loopback TCP on Windows.
+
+        On POSIX, always bind a Unix domain socket inside a ``0700`` directory
+        so ``SO_PEERCRED`` / ``LOCAL_PEERCRED`` and filesystem permissions
+        authenticate the QEMU peer. When ``work_dir`` produces a path exceeding
+        the 96-byte safety margin for ``sun_path`` (common on macOS under
+        ``/var/folders``) or is not mode ``0700``, create a short private temp
+        directory in ``/tmp`` cleaned up on :meth:`stop`.
+        """
         if sys.platform != "win32":
+            self._work_dir.mkdir(parents=True, exist_ok=True)
             sock_path = self._work_dir / "net.sock"
-            if len(str(sock_path).encode("utf-8")) <= 96:
+            work_dir_private = (os.stat(self._work_dir).st_mode & 0o077) == 0
+            if work_dir_private and len(str(sock_path).encode("utf-8")) <= 96:
                 self._socket_path = sock_path
                 return f"unix:{sock_path}"
+
+            short_base = "/tmp" if Path("/tmp").is_dir() else None
+            temp_dir = Path(tempfile.mkdtemp(prefix="qsnet-", dir=short_base))
+            os.chmod(temp_dir, 0o700)
+            self._socket_temp_dir = temp_dir
+            self._socket_path = temp_dir / "n.sock"
+            return f"unix:{self._socket_path}"
         return "tcp:127.0.0.1:0"
 
     def _write_config(self) -> None:
-        ingress_specs = [_serialize_ingress(r) for r in self._extra_ingress]
-        ingress_specs.extend(_serialize_ingress(r) for r in self._policy.ingress)
+        ingress_specs: list[dict[str, Any]] = []
+        if self._agent_port is not None:
+            ingress_specs.append(
+                {
+                    "id": f"{_INTERNAL_INGRESS_PREFIX}agent",
+                    "protocol": "tcp",
+                    "host_address": NetworkConstants.LOCALHOST,
+                    "host_port": self._agent_port,
+                    "guest_port": self._agent_port,
+                    "allow_from": ["127.0.0.1/32"],
+                }
+            )
+        reserved_ids = {r.id for r in self._extra_ingress if r.id}
+        ingress_specs.extend(_serialize_ingress(r) for r in self._extra_ingress)
+
+        self._policy_ingress = _assign_policy_ingress_ids(self._policy.ingress, reserved_ids)
+        for rule_id, rule in self._policy_ingress.items():
+            ingress_specs.append(_serialize_ingress(rule, rule_id=rule_id))
 
         cfg = {
             "qemu_listen": self._choose_qemu_listen(),
+            "qemu_expected_parent_pid": os.getpid(),
             "control_listen": "127.0.0.1:0",
             "control_token": self._token,
             "policy": _serialize_policy(self._policy),
@@ -218,15 +287,16 @@ class HostNetStack:
         assert self._proc is not None and self._proc.stdout is not None
         stdout = self._proc.stdout
         result: list[bytes] = []
-        error: list[BaseException] = []
+        error: list[Exception] = []
 
         def _reader() -> None:
             try:
                 result.append(stdout.readline())
-            except BaseException as exc:
+            except Exception as exc:
                 error.append(exc)
 
         thread = threading.Thread(target=_reader, name="quicksand-net-ready", daemon=True)
+        self._ready_thread = thread
         thread.start()
         thread.join(timeout=timeout)
 
@@ -235,6 +305,7 @@ class HostNetStack:
                 f"quicksand-net did not report readiness within {timeout:.1f}s. "
                 f"Log:\n{self._read_log()}"
             )
+        self._ready_thread = None
         if error:
             raise RuntimeError(f"Failed reading quicksand-net readiness: {error[0]}") from error[0]
 
@@ -268,13 +339,16 @@ class HostNetStack:
         """Stop ``quicksand-net`` and remove temporary config/socket files."""
         proc = self._proc
         self._proc = None
+        ready_thread = self._ready_thread
+        self._ready_thread = None
+
         if proc is not None:
+            # Close stdin and terminate/reap the child BEFORE closing stdout so any
+            # still-running startup reader thread unblocks via pipe EOF rather than
+            # blocking on BufferedReader's internal lock.
             if proc.stdin is not None:
                 with contextlib.suppress(OSError):
                     proc.stdin.close()
-            if proc.stdout is not None:
-                with contextlib.suppress(OSError):
-                    proc.stdout.close()
             if proc.poll() is None:
                 with contextlib.suppress(OSError):
                     proc.terminate()
@@ -285,15 +359,25 @@ class HostNetStack:
                         proc.kill()
                     with contextlib.suppress(subprocess.TimeoutExpired, OSError):
                         proc.wait(timeout=2.0)
+            if ready_thread is not None and ready_thread.is_alive():
+                ready_thread.join(timeout=2.0)
+            if proc.stdout is not None:
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
 
         if self._socket_path is not None:
             with contextlib.suppress(OSError):
                 self._socket_path.unlink()
             self._socket_path = None
 
+        if self._socket_temp_dir is not None:
+            shutil.rmtree(self._socket_temp_dir, ignore_errors=True)
+            self._socket_temp_dir = None
+
         with contextlib.suppress(OSError):
             self._config_path.unlink()
 
+        self._policy_ingress.clear()
         self._endpoint = None
         self._control_addr = None
 
@@ -307,10 +391,13 @@ class HostNetStack:
     async def _request(
         self, method: str, path: str, *, json_body: dict[str, Any] | None = None
     ) -> Any:
+        # Disable proxy environment inheritance so HTTP_PROXY/ALL_PROXY cannot
+        # intercept loopback control traffic or exfiltrate the bearer token.
         async with httpx.AsyncClient(
             base_url=self.control_url,
             headers=self._headers(),
             timeout=10.0,
+            trust_env=False,
         ) as client:
             resp = await client.request(method, path, json=json_body)
         if resp.status_code >= 400:
@@ -327,8 +414,37 @@ class HostNetStack:
         return resp.json()
 
     async def update_policy(self, policy: NetworkPolicy) -> None:
-        """Atomically replace egress rules and policy flags on the running stack."""
+        """Atomically replace egress rules and reconcile policy-declared ingress rules."""
         await self._request("PUT", "/policy", json_body=_serialize_policy(policy))
+
+        if policy.ingress != self._policy.ingress:
+            reserved_ids = {r.id for r in self._extra_ingress if r.id}
+            desired = _assign_policy_ingress_ids(policy.ingress, reserved_ids)
+            try:
+                # Remove deleted or changed policy-managed ingress rules first so any
+                # reused host_port is freed before re-binding.
+                for old_id, old_rule in list(self._policy_ingress.items()):
+                    if old_id not in desired or desired[old_id] != old_rule:
+                        encoded = urllib.parse.quote(old_id, safe="")
+                        await self._request("DELETE", f"/ingress/{encoded}")
+                        self._policy_ingress.pop(old_id, None)
+
+                # Add new or modified policy-managed ingress rules.
+                for new_id, new_rule in desired.items():
+                    if self._policy_ingress.get(new_id) == new_rule:
+                        continue
+                    await self._request(
+                        "POST",
+                        "/ingress",
+                        json_body=_serialize_ingress(new_rule, rule_id=new_id),
+                    )
+                    self._policy_ingress[new_id] = new_rule
+            except BaseException:
+                self._policy = policy.model_copy(
+                    update={"ingress": tuple(self._policy_ingress.values())}
+                )
+                raise
+
         self._policy = policy
 
     async def add_ingress(self, rule: IngressRule) -> IngressBinding:
@@ -338,7 +454,10 @@ class HostNetStack:
 
     async def remove_ingress(self, rule_id: str) -> None:
         """Close and remove an active ingress listener by ID."""
-        await self._request("DELETE", f"/ingress/{rule_id}")
+        validate_ingress_id(rule_id, allow_empty=False)
+        encoded = urllib.parse.quote(rule_id, safe="")
+        await self._request("DELETE", f"/ingress/{encoded}")
+        self._policy_ingress.pop(rule_id, None)
 
     async def list_ingress(self) -> list[IngressBinding]:
         """Return active user-facing ingress listeners."""

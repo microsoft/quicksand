@@ -1,2 +1,3 @@
-# Compiled static binaries are built per-platform during wheel builds or local dev.
+# Compiled static binaries and bundled third-party licenses are generated per-platform during builds.
 quicksand_net/bin/
+quicksand_net/licenses/

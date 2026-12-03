@@ -330,6 +330,7 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", 0))
         sock.listen(8)
+        sock.settimeout(0.2)
         self._port_value = sock.getsockname()[1]
         self._server_sock = sock
         self._stopping.clear()
@@ -346,7 +347,10 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
     def stop(self) -> None:
         self._stopping.set()
         if self._server_sock is not None:
-            # Closing the listening socket unblocks accept().
+            # Shutdown + close wakes accept() on both Linux and macOS/Windows;
+            # the short socket timeout guarantees _accept_loop exits promptly.
+            with contextlib.suppress(OSError):
+                self._server_sock.shutdown(socket.SHUT_RDWR)
             with contextlib.suppress(OSError):
                 self._server_sock.close()
             self._server_sock = None
@@ -366,6 +370,8 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
         while not self._stopping.is_set():
             try:
                 conn, _addr = sock.accept()
+            except TimeoutError:
+                continue
             except OSError:
                 break  # listener closed during stop()
 

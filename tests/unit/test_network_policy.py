@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import urllib.error
 import urllib.request
@@ -30,6 +31,7 @@ from quicksand_core.host.netstack import (
     _serialize_ingress,
     _serialize_policy,
 )
+from quicksand_core.host.smb import QuicksandSMBTCPServer
 from quicksand_core.qemu.platform import RuntimeInfo, get_platform_config
 
 
@@ -39,14 +41,49 @@ class TestPolicyValidation:
     def test_egress_rule_normalizes_domains_and_cidrs(self):
         rule = EgressRule(
             domains=["  Example.COM. ", "*.GitHub.COM", "*"],
-            cidrs=["1.1.1.1", "2001:db8::1", "10.20.0.5/16"],
+            cidrs=[
+                "1.1.1.1",
+                "2001:db8::1",
+                "10.20.0.5/16",
+                "::ffff:127.0.0.1/128",
+                "::ffff:10.1.2.0/104",
+            ],
             ports=[80, 443],
             protocol=NetworkProtocol.TCP,
         )
-        assert rule.domains == ["example.com", "*.github.com", "*"]
-        assert rule.cidrs == ["1.1.1.1/32", "2001:db8::1/128", "10.20.0.0/16"]
+        assert rule.domains == ("example.com", "*.github.com", "*")
+        assert rule.cidrs == (
+            "1.1.1.1/32",
+            "2001:db8::1/128",
+            "10.20.0.0/16",
+            "127.0.0.1/32",
+            "10.0.0.0/8",
+        )
+        assert rule.ports == (80, 443)
         assert rule.action is RuleAction.ALLOW
         assert rule.protocol is NetworkProtocol.TCP
+
+    def test_policy_models_are_immutable_and_forbid_extra_fields(self):
+        rule = EgressRule(domains=["example.com"], ports=[443])
+        assert isinstance(rule.domains, tuple)
+        with pytest.raises(ValidationError):
+            rule.action = RuleAction.DENY  # type: ignore[misc]
+        with pytest.raises(ValidationError):
+            EgressRule.model_validate({"domain": ["example.com"]})
+
+        ing = IngressRule(id="web", guest_port=8080)
+        with pytest.raises(ValidationError):
+            ing.guest_port = 9090  # type: ignore[misc]
+        with pytest.raises(ValidationError):
+            IngressRule.model_validate({"guest_port": 80, "guest_addr": "10.0.2.15"})
+
+        policy = NetworkPolicy(egress=[rule], ingress=[ing])
+        assert isinstance(policy.egress, tuple)
+        assert isinstance(policy.ingress, tuple)
+        with pytest.raises(ValidationError):
+            policy.default_egress = RuleAction.ALLOW  # type: ignore[misc]
+        with pytest.raises(ValidationError):
+            NetworkPolicy.model_validate({"unknown_field": True})
 
     def test_egress_rule_requires_selector(self):
         with pytest.raises(ValidationError, match="at least one domain or CIDR"):
@@ -71,14 +108,17 @@ class TestPolicyValidation:
 
     def test_ingress_rule_validation_and_normalization(self):
         rule = IngressRule(
+            id="web_1-ok",
             guest_port=8080,
+            guest_address="10.0.2.15",
             host_port=0,
             host_address="127.0.0.1",
             protocol="tcp",
             allow_from=["127.0.0.1", "10.0.0.5/24"],
         )
         assert rule.host_port == 0
-        assert rule.allow_from == ["127.0.0.1/32", "10.0.0.0/24"]
+        assert rule.guest_address == "10.0.2.15"
+        assert rule.allow_from == ("127.0.0.1/32", "10.0.0.0/24")
 
         with pytest.raises(ValidationError):
             IngressRule(guest_port=0)
@@ -87,7 +127,26 @@ class TestPolicyValidation:
         with pytest.raises(ValidationError):
             IngressRule(guest_port=80, host_address="not-an-ip")
         with pytest.raises(ValidationError):
+            IngressRule(guest_port=80, guest_address="::1")
+        with pytest.raises(ValidationError):
             IngressRule(guest_port=80, allow_from=["bad-cidr"])
+
+    @pytest.mark.parametrize(
+        "bad_id",
+        ["   ", "_quicksand_agent", "_quicksand_x", "a/b", "../x", "a b", "x?y=1"],
+    )
+    def test_ingress_rule_rejects_invalid_or_reserved_ids(self, bad_id: str):
+        with pytest.raises(ValidationError):
+            IngressRule(id=bad_id, guest_port=80)
+
+    def test_network_policy_rejects_duplicate_ingress_ids(self):
+        with pytest.raises(ValidationError, match="Duplicate ingress rule id"):
+            NetworkPolicy(
+                ingress=[
+                    IngressRule(id="dup", guest_port=8000, host_port=0),
+                    IngressRule(id="dup", guest_port=8001, host_port=0),
+                ]
+            )
 
 
 class TestSandboxConfigNetworkPolicy:
@@ -165,16 +224,22 @@ class TestSandboxConfigNetworkPolicy:
 class TestQemuNetdevStreamArgs:
     """PlatformConfig builds -netdev stream args when netstack_endpoint is provided."""
 
-    def _build_cmd(self, endpoint: NetStackEndpoint | None) -> list[str]:
+    def _build_cmd(
+        self,
+        endpoint: NetStackEndpoint | None,
+        *,
+        policy: NetworkPolicy | None = None,
+    ) -> list[str]:
         platform = get_platform_config()
         runtime = RuntimeInfo(
             qemu_binary=Path("/usr/bin/qemu-system-fake"),
             qemu_img=Path("/usr/bin/qemu-img"),
             runtime_dir=Path("/usr/bin"),
         )
+        effective_policy = policy if policy is not None else (NetworkPolicy() if endpoint else None)
         config = SandboxConfig(
             image="alpine",
-            network_policy=NetworkPolicy() if endpoint is not None else None,
+            network_policy=effective_policy,
         )
         return platform.build_qemu_command(
             config=config,
@@ -204,9 +269,13 @@ class TestQemuNetdevStreamArgs:
         idx = cmd.index("-netdev")
         assert cmd[idx + 1].startswith("user,id=net0,restrict=on,")
 
+    def test_policy_without_endpoint_fails_closed(self):
+        with pytest.raises(ValueError, match="netstack_endpoint is required"):
+            self._build_cmd(None, policy=NetworkPolicy())
+
 
 class TestWireSerializationAndMixinGuards:
-    """Wire serialization and unstarted Sandbox guard errors."""
+    """Wire serialization, SMB TCP stop behavior, and unstarted Sandbox guard errors."""
 
     def test_wire_serialization_matches_go_contract(self):
         policy = NetworkPolicy(
@@ -240,6 +309,7 @@ class TestWireSerializationAndMixinGuards:
         ing = IngressRule(
             id="web",
             guest_port=8080,
+            guest_address="10.0.2.20",
             host_port=0,
             host_address="127.0.0.1",
             protocol="tcp",
@@ -251,8 +321,21 @@ class TestWireSerializationAndMixinGuards:
             "host_address": "127.0.0.1",
             "host_port": 0,
             "guest_port": 8080,
+            "guest_address": "10.0.2.20",
             "allow_from": ["127.0.0.1/32"],
         }
+
+    def test_smb_tcp_server_stops_cleanly_without_clients(self):
+        server = QuicksandSMBTCPServer()
+        server.start()
+        try:
+            assert server.port > 0
+            assert server._accept_thread is not None
+            assert server._accept_thread.is_alive()
+        finally:
+            server.stop()
+        assert server.port == 0
+        assert server._accept_thread is None
 
     @pytest.mark.asyncio
     async def test_sandbox_network_methods_reject_unstarted_sandbox(self):
@@ -269,17 +352,30 @@ class TestWireSerializationAndMixinGuards:
             await sb.get_network_events()
 
 
-class TestHostNetStackLiveBinary:
+class TestHostNetStackLive:
     """Direct sidecar lifecycle and authenticated control API tests against quicksand-net."""
 
     @pytest.mark.asyncio
-    async def test_start_control_api_and_stop(self, tmp_path: Path):
+    async def test_start_control_api_reconcile_and_stop(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
         from quicksand_net import get_binary_path
 
         try:
             binary = get_binary_path()
         except FileNotFoundError:
+            if os.environ.get("QUICKSAND_NET_REQUIRE_LIVE") == "1":
+                raise
             pytest.skip("quicksand-net binary not built in this environment")
+
+        # Proxy environment variables must not intercept loopback control-API traffic.
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
+        monkeypatch.delenv("NO_PROXY", raising=False)
+
+        # Use a deep work_dir to also exercise the POSIX short-socket path fallback.
+        work_dir = tmp_path / ("long_segment_" * 7)
+        work_dir.mkdir(parents=True)
 
         policy = NetworkPolicy(
             egress=[EgressRule(domains=["example.com"], ports=[443])],
@@ -287,11 +383,12 @@ class TestHostNetStackLiveBinary:
         )
         stack = HostNetStack(
             policy,
-            tmp_path,
+            work_dir,
+            agent_port=20001,
             extra_ingress=[
                 IngressRule(
-                    id="_quicksand_agent",
-                    guest_port=20001,
+                    id="hostfwd-0",
+                    guest_port=8080,
                     host_port=0,
                     allow_from=["127.0.0.1/32"],
                 )
@@ -302,17 +399,21 @@ class TestHostNetStackLiveBinary:
         try:
             assert stack.is_running
             assert endpoint.network in ("unix", "tcp")
+            if os.name != "nt":
+                assert endpoint.network == "unix"
 
             # Unauthenticated control API call must be rejected with 401.
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             req = urllib.request.Request(f"{stack.control_url}/events")
             with pytest.raises(urllib.error.HTTPError) as exc_info:
-                urllib.request.urlopen(req, timeout=5)
+                opener.open(req, timeout=5)
             assert exc_info.value.code == 401
 
-            # Internal _quicksand_* ingress is hidden from user-facing list_ingress().
+            # Internal _quicksand_agent is hidden; init-web and hostfwd-0 are visible.
             bindings = await stack.list_ingress()
-            assert [b.id for b in bindings] == ["init-web"]
-            assert bindings[0].host_port > 0
+            assert {b.id for b in bindings} == {"init-web", "hostfwd-0"}
+            init_web = next(b for b in bindings if b.id == "init-web")
+            assert init_web.host_port > 0
 
             # Dynamic ingress add/remove works and binds an ephemeral port.
             added = await stack.add_ingress(
@@ -323,24 +424,38 @@ class TestHostNetStackLiveBinary:
             with socket.create_connection(("127.0.0.1", added.host_port), timeout=2):
                 pass
 
-            await stack.remove_ingress("dyn")
-            assert [b.id for b in await stack.list_ingress()] == ["init-web"]
+            # remove_ingress rejects empty/invalid/reserved IDs before touching the network.
+            with pytest.raises(ValueError):
+                await stack.remove_ingress("")
+            with pytest.raises(ValueError):
+                await stack.remove_ingress("_quicksand_agent")
+            with pytest.raises(ValueError):
+                await stack.remove_ingress("../bad")
 
-            # Live policy update succeeds.
+            await stack.remove_ingress("dyn")
+            assert {b.id for b in await stack.list_ingress()} == {"init-web", "hostfwd-0"}
+
+            # Live policy update reconciles policy.ingress while keeping hostfwd-0 intact.
             updated = NetworkPolicy(
                 egress=[EgressRule(domains=["pypi.org"], ports=[443])],
+                ingress=[IngressRule(id="updated-web", guest_port=8001, host_port=0)],
             )
             await stack.update_policy(updated)
             assert stack.policy == updated
+            after_ids = {b.id for b in await stack.list_ingress()}
+            assert after_ids == {"updated-web", "hostfwd-0"}
 
             # Audit events endpoint returns structured events (including the ingress probe).
             events = await stack.get_events()
             assert any(e.direction == "ingress" and e.allowed for e in events)
 
-            # Config file written with guest_forwards using wire schema.
-            assert json.loads((tmp_path / "netstack-config.json").read_text())["control_token"]
+            cfg = json.loads((work_dir / "netstack-config.json").read_text())
+            assert cfg["control_token"]
+            assert cfg["qemu_expected_parent_pid"] == os.getpid()
         finally:
             stack.stop()
 
         assert not stack.is_running
-        assert not (tmp_path / "netstack-config.json").exists()
+        assert not (work_dir / "netstack-config.json").exists()
+        if endpoint.network == "unix":
+            assert not Path(endpoint.address).exists()

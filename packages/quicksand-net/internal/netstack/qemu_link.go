@@ -17,34 +17,58 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-const maxEthernetFrameSize = 65536
+const (
+	maxEthernetFrameSize = 65536
+	maxRejectedQemuPeers = 16
+)
 
 // QemuStreamLink bridges QEMU's `-netdev stream` (4-byte big-endian length-prefixed
-// raw Ethernet frames) to a gVisor channel.Endpoint.
+// raw Ethernet frames) to a gVisor channel.Endpoint. Accepts exactly ONE authenticated
+// QEMU peer connection, immediately closes the listener (and unlinks any Unix socket),
+// and stops when that connection terminates.
 type QemuStreamLink struct {
-	listener   net.Listener
-	unixPath   string
-	chEP       *channel.Endpoint
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
+	listener          net.Listener
+	createdUnixPath   string
+	expectedParentPID int
+	chEP              *channel.Endpoint
+	cancel            context.CancelFunc
+	closeMu           sync.Mutex
+	listenerClosed    bool
+	wg                sync.WaitGroup
 }
 
-// ListenQemuStream binds a listener for QEMU `-netdev stream` ("unix:/path" or "tcp:host:port").
-func ListenQemuStream(listenSpec string, chEP *channel.Endpoint) (*QemuStreamLink, error) {
+// ListenQemuStream binds a listener for QEMU `-netdev stream` ("unix:/path" or "tcp:127.0.0.1:0").
+// Refuses to overwrite an existing file at a Unix socket path and refuses non-loopback TCP binds.
+func ListenQemuStream(listenSpec string, chEP *channel.Endpoint, expectedParentPID int) (*QemuStreamLink, error) {
 	var ln net.Listener
-	var unixPath string
+	var createdUnixPath string
 	var err error
 
 	switch {
 	case strings.HasPrefix(listenSpec, "unix:"):
-		unixPath = strings.TrimPrefix(listenSpec, "unix:")
-		_ = os.Remove(unixPath)
+		unixPath := strings.TrimPrefix(listenSpec, "unix:")
+		if unixPath == "" {
+			return nil, errors.New("empty unix socket path in qemu_listen")
+		}
+		if _, statErr := os.Lstat(unixPath); statErr == nil {
+			return nil, fmt.Errorf("refusing to overwrite existing path %q for qemu_listen", unixPath)
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("stat qemu_listen path %q: %w", unixPath, statErr)
+		}
 		ln, err = net.Listen("unix", unixPath)
 		if err == nil {
-			_ = os.Chmod(unixPath, 0o600)
+			createdUnixPath = unixPath
+			if chmodErr := os.Chmod(unixPath, 0o600); chmodErr != nil {
+				_ = ln.Close()
+				_ = os.Remove(unixPath)
+				return nil, fmt.Errorf("chmod qemu socket %q: %w", unixPath, chmodErr)
+			}
 		}
 	case strings.HasPrefix(listenSpec, "tcp:"):
 		addr := strings.TrimPrefix(listenSpec, "tcp:")
+		if err := requireLoopbackListenAddr(addr); err != nil {
+			return nil, fmt.Errorf("qemu_listen %q: %w", listenSpec, err)
+		}
 		ln, err = net.Listen("tcp", addr)
 	default:
 		return nil, fmt.Errorf("unsupported qemu_listen %q (expected 'unix:...' or 'tcp:...')", listenSpec)
@@ -55,10 +79,11 @@ func ListenQemuStream(listenSpec string, chEP *channel.Endpoint) (*QemuStreamLin
 
 	ctx, cancel := context.WithCancel(context.Background())
 	link := &QemuStreamLink{
-		listener: ln,
-		unixPath: unixPath,
-		chEP:     chEP,
-		cancel:   cancel,
+		listener:          ln,
+		createdUnixPath:   createdUnixPath,
+		expectedParentPID: expectedParentPID,
+		chEP:              chEP,
+		cancel:            cancel,
 	}
 	link.wg.Add(1)
 	go link.acceptLoop(ctx)
@@ -70,19 +95,38 @@ func (l *QemuStreamLink) Addr() net.Addr {
 	return l.listener.Addr()
 }
 
+func (l *QemuStreamLink) closeListener() error {
+	l.closeMu.Lock()
+	if l.listenerClosed {
+		l.closeMu.Unlock()
+		return nil
+	}
+	l.listenerClosed = true
+	unixPath := l.createdUnixPath
+	l.createdUnixPath = ""
+	l.closeMu.Unlock()
+
+	err := l.listener.Close()
+	if unixPath != "" {
+		// Only unlink if it is still a socket (never an arbitrary file).
+		if fi, statErr := os.Lstat(unixPath); statErr == nil && fi.Mode().Type() == os.ModeSocket {
+			_ = os.Remove(unixPath)
+		}
+	}
+	return err
+}
+
 // Close stops accepting connections, closes the listener, and cleans up any Unix socket file.
 func (l *QemuStreamLink) Close() error {
 	l.cancel()
-	err := l.listener.Close()
+	err := l.closeListener()
 	l.wg.Wait()
-	if l.unixPath != "" {
-		_ = os.Remove(l.unixPath)
-	}
 	return err
 }
 
 func (l *QemuStreamLink) acceptLoop(ctx context.Context) {
 	defer l.wg.Done()
+	rejected := 0
 	for {
 		conn, err := l.listener.Accept()
 		if err != nil {
@@ -92,10 +136,28 @@ func (l *QemuStreamLink) acceptLoop(ctx context.Context) {
 			log.Printf("quicksand-net: qemu accept error: %v", err)
 			return
 		}
+
+		if err := verifyQemuPeer(conn, l.expectedParentPID); err != nil {
+			log.Printf("quicksand-net: rejected unauthorized qemu peer (%v): %v", conn.RemoteAddr(), err)
+			_ = conn.Close()
+			rejected++
+			if rejected >= maxRejectedQemuPeers {
+				log.Printf("quicksand-net: too many unauthorized qemu peer attempts; closing listener")
+				_ = l.closeListener()
+				return
+			}
+			continue
+		}
+
+		// Close listener and unlink Unix socket immediately after accepting the single
+		// authenticated QEMU connection so no other local process can connect later.
+		_ = l.closeListener()
+
 		if tc, ok := conn.(*net.TCPConn); ok {
 			_ = tc.SetNoDelay(true)
 		}
 		l.serveConn(ctx, conn)
+		return
 	}
 }
 

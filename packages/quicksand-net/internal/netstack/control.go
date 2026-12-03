@@ -4,41 +4,56 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 )
 
-// ControlServer exposes a local HTTP JSON API for runtime policy updates,
-// dynamic ingress management, and audit event retrieval.
+const maxControlBodyBytes = 1 << 20 // 1 MiB
+
+// ControlServer exposes an authenticated loopback HTTP JSON API for runtime
+// policy updates, dynamic ingress management, and audit event retrieval.
 type ControlServer struct {
-	listener net.Listener
-	server   *http.Server
-	token    string
-	policy   *PolicyEngine
-	ingress  *IngressManager
+	listener        net.Listener
+	server          *http.Server
+	token           string
+	policy          *PolicyEngine
+	ingress         *IngressManager
+	onPolicyUpdated func()
 }
 
 // StartControlServer binds a loopback TCP listener and starts serving control requests.
+// Refuses to start without a non-empty bearer token or on a non-loopback address.
 func StartControlServer(
 	listenSpec string,
 	token string,
 	policy *PolicyEngine,
 	ingress *IngressManager,
+	onPolicyUpdated func(),
 ) (*ControlServer, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("control_token must be non-empty (refusing to start unauthenticated control server)")
+	}
 	addr := strings.TrimPrefix(listenSpec, "tcp:")
+	if err := requireLoopbackListenAddr(addr); err != nil {
+		return nil, fmt.Errorf("control_listen %q: %w", listenSpec, err)
+	}
+
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("listen control %s: %w", addr, err)
 	}
 
 	cs := &ControlServer{
-		listener: ln,
-		token:    token,
-		policy:   policy,
-		ingress:  ingress,
+		listener:        ln,
+		token:           token,
+		policy:          policy,
+		ingress:         ingress,
+		onPolicyUpdated: onPolicyUpdated,
 	}
 
 	mux := http.NewServeMux()
@@ -58,6 +73,18 @@ func StartControlServer(
 	return cs, nil
 }
 
+func requireLoopbackListenAddr(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid host:port: %w", err)
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil || !ip.IsLoopback() {
+		return fmt.Errorf("must bind to a loopback IP (127.0.0.1 or ::1), got %q", host)
+	}
+	return nil
+}
+
 // Addr returns the bound TCP address (e.g. "127.0.0.1:54321").
 func (c *ControlServer) Addr() string {
 	return c.listener.Addr().String()
@@ -72,12 +99,10 @@ func (c *ControlServer) Close() error {
 
 func (c *ControlServer) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if c.token != "" {
-			got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if subtle.ConstantTimeCompare([]byte(got), []byte(c.token)) != 1 {
-				writeJSONError(w, http.StatusUnauthorized, "unauthorized")
-				return
-			}
+		got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || subtle.ConstantTimeCompare([]byte(got), []byte(c.token)) != 1 {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
 		}
 		next(w, r)
 	}
@@ -97,13 +122,17 @@ func (c *ControlServer) handlePolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var cfg PolicyConfig
-	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+	limited := http.MaxBytesReader(w, r.Body, maxControlBodyBytes)
+	if err := DecodeStrictJSON(limited, &cfg); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
 		return
 	}
 	if err := c.policy.Update(cfg); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if c.onPolicyUpdated != nil {
+		c.onPolicyUpdated()
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
 }
@@ -114,13 +143,18 @@ func (c *ControlServer) handleIngress(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ingress": c.ingress.List()})
 	case http.MethodPost:
 		var spec IngressSpec
-		if err := json.NewDecoder(r.Body).Decode(&spec); err != nil {
+		limited := http.MaxBytesReader(w, r.Body, maxControlBodyBytes)
+		if err := DecodeStrictJSON(limited, &spec); err != nil {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
 			return
 		}
 		created, err := c.ingress.Add(spec)
 		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
+			status := http.StatusBadRequest
+			if errors.Is(err, ErrReservedIngressID) {
+				status = http.StatusForbidden
+			}
+			writeJSONError(w, status, err.Error())
 			return
 		}
 		writeJSON(w, http.StatusCreated, created)
@@ -139,8 +173,20 @@ func (c *ControlServer) handleIngressByID(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusBadRequest, "missing ingress rule id")
 		return
 	}
+	if err := ValidateIngressID(id, false); err != nil {
+		status := http.StatusBadRequest
+		if strings.HasPrefix(id, InternalIngressPrefix) {
+			status = http.StatusForbidden
+		}
+		writeJSONError(w, status, err.Error())
+		return
+	}
 	if err := c.ingress.Remove(id); err != nil {
-		writeJSONError(w, http.StatusNotFound, err.Error())
+		status := http.StatusNotFound
+		if errors.Is(err, ErrReservedIngressID) {
+			status = http.StatusForbidden
+		}
+		writeJSONError(w, status, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "removed"})

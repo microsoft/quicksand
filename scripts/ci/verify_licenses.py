@@ -138,6 +138,36 @@ def verify_kernel_wheel(wheel_path: Path) -> bool:
     return ok
 
 
+def verify_net_wheel(wheel_path: Path) -> bool:
+    """Check that third-party Go/gVisor licenses and SOURCES.md exist in a quicksand-net wheel."""
+    ok = True
+    with zipfile.ZipFile(wheel_path) as zf:
+        names = zf.namelist()
+        license_files = [n for n in names if "/licenses/" in n]
+
+        print(f"\n{wheel_path.name}:")
+        print(f"  License files found: {len(license_files)}")
+
+        required_subpaths = ("/licenses/go/LICENSE", "/licenses/gvisor.dev_gvisor/LICENSE")
+        for req in required_subpaths:
+            if not any(n.endswith(req) for n in license_files):
+                print(f"  FAIL: Missing required license file matching *{req}")
+                ok = False
+        if ok:
+            print("  OK: Required Go and gVisor license files present")
+
+        sources_files = [n for n in license_files if n.endswith("SOURCES.md")]
+        if not sources_files:
+            print("  FAIL: SOURCES.md not found in licenses/")
+            ok = False
+        else:
+            content = zf.read(sources_files[0]).decode()
+            ok = _verify_sources_md(content, required_component="gvisor.dev/gvisor") and ok
+            ok = _verify_sources_md(content, required_component="Go") and ok
+
+    return ok
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("Usage: verify_licenses.py <wheel> [wheel ...]")
@@ -151,9 +181,10 @@ def main() -> int:
         if ("quicksand_kernel" in w.name or "quicksand-kernel" in w.name)
         and not w.name.endswith("-any.whl")
     ]
+    net_wheels = [w for w in wheels if "quicksand_net" in w.name or "quicksand-net" in w.name]
 
-    if not qemu_wheels and not kernel_wheels:
-        print("No quicksand-qemu or platform quicksand-kernel wheels found to verify.")
+    if not qemu_wheels and not kernel_wheels and not net_wheels:
+        print("No quicksand-qemu, platform quicksand-kernel, or quicksand-net wheels to verify.")
         return 0
 
     results: list[bool] = []
@@ -163,6 +194,9 @@ def main() -> int:
     if kernel_wheels:
         print(f"Verifying {len(kernel_wheels)} quicksand-kernel wheel(s)...")
         results.extend(verify_kernel_wheel(w) for w in kernel_wheels)
+    if net_wheels:
+        print(f"Verifying {len(net_wheels)} quicksand-net wheel(s)...")
+        results.extend(verify_net_wheel(w) for w in net_wheels)
 
     print(f"\n{'=' * 60}")
     passed = sum(results)

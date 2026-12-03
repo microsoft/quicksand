@@ -19,7 +19,7 @@ class _NetworkMixin(_SandboxProtocol):
         return self._netstack
 
     async def update_network_policy(self, policy: NetworkPolicy) -> None:
-        """Atomically replace the sandbox's active egress network policy."""
+        """Replace active egress rules (revoking disallowed flows) and reconcile policy ingress."""
         await self._require_netstack().update_policy(policy)
 
     async def add_ingress(self, rule: IngressRule) -> IngressBinding:

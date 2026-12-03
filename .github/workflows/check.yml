@@ -39,15 +39,146 @@ jobs:
       - run: cargo check --locked --bins --manifest-path packages/dev/quicksand-image-tools/quicksand_image_tools/quicksand-guest-agent/Cargo.toml
       - run: cargo test --locked --bin quicksand-init --manifest-path packages/dev/quicksand-image-tools/quicksand_image_tools/quicksand-guest-agent/Cargo.toml
   go-net:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
     env:
       GOTOOLCHAIN: auto
-    defaults:
-      run:
-        working-directory: packages/quicksand-net
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           clean: true
-      - run: go vet ./...
-      - run: go test -race ./...
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: packages/quicksand-net/go.mod
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Go vet
+        working-directory: packages/quicksand-net
+        run: go vet ./...
+      - name: Go tests (Unix, race detector)
+        if: runner.os != 'Windows'
+        working-directory: packages/quicksand-net
+        run: go test -race ./...
+      - name: Go tests (Windows)
+        if: runner.os == 'Windows'
+        working-directory: packages/quicksand-net
+        run: go test ./...
+      - name: Build quicksand-net wheel
+        run: uv build packages/quicksand-net --wheel --out-dir dist-net
+      - name: Verify bundled licenses in wheel
+        shell: bash
+        run: uv run python scripts/ci/verify_licenses.py dist-net/quicksand_net-*.whl
+      - name: Verify macOS wheel tag matches Mach-O minos and arch
+        if: runner.os == 'macOS'
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, tempfile, zipfile
+          from pathlib import Path
+
+          wheels = sorted(Path("dist-net").glob("quicksand_net-*.whl"))
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          whl = wheels[0]
+          m = re.search(r"macosx_(\d+)_(\d+)_(\w+)\.whl$", whl.name)
+          assert m, f"Unexpected macOS wheel filename: {whl.name}"
+          tag_ver = (int(m.group(1)), int(m.group(2)))
+          tag_arch = m.group(3)
+
+          with tempfile.TemporaryDirectory() as td:
+              with zipfile.ZipFile(whl) as zf:
+                  zf.extract("quicksand_net/bin/quicksand-net", td)
+              bin_path = Path(td) / "quicksand_net/bin/quicksand-net"
+              archs = subprocess.check_output(["lipo", "-archs", str(bin_path)], text=True).strip().split()
+              assert archs == [tag_arch], f"Mach-O arch {archs} != wheel tag arch {tag_arch}"
+              otool = subprocess.check_output(["otool", "-l", str(bin_path)], text=True)
+              mm = re.search(r"cmd LC_BUILD_VERSION\b.*?\bminos\s+(\d+)\.(\d+)", otool, re.DOTALL)
+              assert mm, f"LC_BUILD_VERSION minos not found in {bin_path}"
+              minos = (int(mm.group(1)), int(mm.group(2)))
+              assert tag_ver >= minos, f"Wheel tag macosx_{tag_ver[0]}_{tag_ver[1]} < Mach-O minos {minos}"
+              print(f"Verified {whl.name}: arch={tag_arch}, tag={tag_ver} >= minos={minos}")
+          PY
+      - name: Run live Python/Go sidecar contract tests against built wheel
+        shell: bash
+        env:
+          QUICKSAND_NET_REQUIRE_LIVE: "1"
+        run: |
+          uv venv .venv-net-smoke
+          uv pip install --python .venv-net-smoke dist-net/quicksand_net-*.whl ./packages/quicksand-core ./packages/quicksand-smb ./packages/quicksand pytest pytest-asyncio
+          uv run --no-project --python .venv-net-smoke pytest tests/unit/test_network_policy.py -k TestHostNetStackLive -v
+
+  detect-net-changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      net_changed: ${{ steps.check.outputs.net_changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            HEAD="${{ github.event.pull_request.head.sha }}"
+            CHANGED=$(git diff --name-only "$BASE" "$HEAD")
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            BEFORE="${{ github.event.before }}"
+            if [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || [ -z "$BEFORE" ]; then
+              echo "net_changed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            CHANGED=$(git diff --name-only "$BEFORE" "${{ github.sha }}")
+          else
+            echo "net_changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Changed files:"
+          echo "$CHANGED"
+          if echo "$CHANGED" | grep -Eq '^(packages/quicksand-net/|packages/quicksand-core/quicksand_core/(host/(netstack|smb)\.py|sandbox/(_network|_lifecycle)\.py|qemu/platform\.py|_types\.py)|tests/integration/network/|\.github/workflows/check\.yml$)'; then
+            echo "net_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "net_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  integration-network-policy:
+    needs: [detect-net-changes]
+    if: needs.detect-net-changes.outputs.net_changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GOTOOLCHAIN: auto
+      QUICKSAND_TEST_VM: alpine
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: packages/quicksand-net/go.mod
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Configure KVM access
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm || true
+          ls -la /dev/kvm
+      - name: Build quicksand-net wheel
+        run: uv build packages/quicksand-net --wheel --out-dir dist-net
+      - name: Install VM integration test environment
+        run: |
+          uv venv .venv-net-int
+          uv pip install --python .venv-net-int \
+            dist-net/quicksand_net-*.whl \
+            ./packages/quicksand-core \
+            ./packages/quicksand-smb \
+            ./packages/quicksand \
+            pytest pytest-asyncio pytest-timeout
+          uv pip install --python .venv-net-int --no-deps quicksand-qemu quicksand-alpine
+      - name: Run network policy and guest-forward VM integration tests
+        run: |
+          uv run --no-project --python .venv-net-int pytest \
+            tests/integration/network/policy \
+            tests/integration/network/guest_forward \
+            -v --timeout=300
