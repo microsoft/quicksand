@@ -64,8 +64,14 @@ def scaffold(
             raise FileExistsError(f"{dest} already exists and is non-empty")
 
     title = _to_title(name)
+    if not title:
+        raise ValueError(
+            f"Package name {name!r} produces an empty sandbox class prefix; "
+            "choose a more specific package name"
+        )
     image_name = name.removeprefix("quicksand-") or name
     _reserved_package_names = {
+        "quick-sandbox",
         "quicksand",
         "quicksand-core",
         "quicksand-kernel",

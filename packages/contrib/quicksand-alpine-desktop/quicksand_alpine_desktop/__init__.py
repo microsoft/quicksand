@@ -89,26 +89,27 @@ class AlpineDesktopSandbox(Sandbox):
             **kwargs,
         )
 
-    async def wait_for_desktop(self, timeout: float = 30.0) -> None:
-        """Wait until the guest Xorg display (:0) and user Xauthority are ready."""
-        ticks = max(1, int(timeout * 10))
+    async def wait_for_desktop(self, timeout: float | None = None) -> None:
+        """Wait until the guest Xfce desktop session on :0 is ready."""
+        budget = float(self.config.boot_timeout) if timeout is None else float(timeout)
+        ticks = max(1, int(budget * 10))
         result = await self.execute(
             "i=0; while [ ! -f /run/quicksand/desktop-ready ] "
             "|| [ ! -S /tmp/.X11-unix/X0 ] "
             "|| [ ! -s /home/quicksand/.Xauthority ]; do "
             f"[ $i -ge {ticks} ] && exit 1; sleep 0.1; i=$((i + 1)); done",
-            timeout=max(5.0, timeout + 5.0),
+            timeout=max(5.0, budget + 5.0),
         )
         if result.exit_code != 0:
-            raise TimeoutError(f"Guest X11 desktop (:0) did not become ready within {timeout:.1f}s")
+            raise TimeoutError(f"Guest X11 desktop (:0) did not become ready within {budget:.1f}s")
 
     async def start(self) -> None:
         await super().start()
-        if self.config.enable_display:
+        if self.config.enable_display and self.config.image == "alpine-desktop":
             try:
                 await self.wait_for_desktop()
             except BaseException:
-                await self.stop()
+                await self._cleanup()
                 raise
 
 

@@ -1949,6 +1949,12 @@ def test_scaffold_rejects_reserved_shipped_image_name(tmp_path):
     with pytest.raises(ValueError, match="conflicts with a reserved or dependency"):
         scaffold("hatchling", output_dir=tmp_path / "out-hatch")
 
+    with pytest.raises(ValueError, match="conflicts with a reserved or dependency"):
+        scaffold("quick-sandbox", output_dir=tmp_path / "out-qs")
+
+    with pytest.raises(ValueError, match="empty sandbox class prefix"):
+        scaffold("sandbox", output_dir=tmp_path / "out-sb")
+
 
 def test_desktop_boot_hooks_avoid_cookie_in_argv_and_signal_ready():
     """Desktop docker/boot hooks feed X11 cookie via stdin and mark /run/quicksand/desktop-ready."""
@@ -1961,11 +1967,12 @@ def test_desktop_boot_hooks_avoid_cookie_in_argv_and_signal_ready():
         assert 'xauth -f "$XAUTH_FILE" add' not in text
         assert 'grep -q "$COOKIE"' not in text
         assert "/run/quicksand/desktop-ready" in text
+        assert "probe_desktop" in text
 
 
 @pytest.mark.asyncio
-async def test_desktop_sandboxes_wait_for_desktop_and_stop_on_timeout(monkeypatch):
-    """Desktop sandboxes wait for X11 readiness in start() and stop() if readiness times out."""
+async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(monkeypatch):
+    """Desktop sandboxes honor boot_timeout, skip custom images, and cleanup without auto-saving."""
     from types import SimpleNamespace
 
     from quicksand_alpine_desktop import AlpineDesktopSandbox
@@ -1973,33 +1980,58 @@ async def test_desktop_sandboxes_wait_for_desktop_and_stop_on_timeout(monkeypatc
     from quicksand_ubuntu_desktop import UbuntuDesktopSandbox
 
     for cls in (UbuntuDesktopSandbox, AlpineDesktopSandbox):
-        sb = cls()
-        stopped = False
+        sb = cls(save="existing", boot_timeout=90.0)
+        cleaned_up = False
+        saved = False
 
         async def _fake_start(self):
             return None
 
-        async def _fake_stop():
-            nonlocal stopped
-            stopped = True
+        async def _fake_cleanup():
+            nonlocal cleaned_up
+            cleaned_up = True
 
-        async def _fake_exec_ok(cmd, **kwargs):
+        async def _fake_save(*a, **kw):
+            nonlocal saved
+            saved = True
+
+        seen_timeouts: list[float] = []
+
+        async def _fake_exec_ok(cmd, _timeouts=seen_timeouts, **kwargs):
             assert "/run/quicksand/desktop-ready" in cmd
+            _timeouts.append(kwargs["timeout"])
             return SimpleNamespace(exit_code=0, stdout="", stderr="")
 
         monkeypatch.setattr(Sandbox, "start", _fake_start)
-        monkeypatch.setattr(sb, "stop", _fake_stop)
+        monkeypatch.setattr(sb, "_cleanup", _fake_cleanup)
+        monkeypatch.setattr(sb, "save", _fake_save)
         monkeypatch.setattr(sb, "execute", _fake_exec_ok)
         await sb.start()
-        assert not stopped
+        assert not cleaned_up
+        assert not saved
+        assert seen_timeouts == [95.0]
 
         async def _fake_exec_fail(cmd, **kwargs):
             return SimpleNamespace(exit_code=1, stdout="", stderr="")
 
         monkeypatch.setattr(sb, "execute", _fake_exec_fail)
-        with pytest.raises(TimeoutError, match="Guest X11 desktop"):
+        with pytest.raises(TimeoutError, match=r"90\.0s"):
             await sb.start()
-        assert stopped
+        assert cleaned_up
+        assert not saved
+
+        # Custom image overrides must not require the shipped boot-hook sentinel.
+        custom = cls(image="my-custom-desktop")
+        exec_called = False
+
+        async def _unexpected_exec(*a, **kw):
+            nonlocal exec_called
+            exec_called = True
+            return SimpleNamespace(exit_code=0, stdout="", stderr="")
+
+        monkeypatch.setattr(custom, "execute", _unexpected_exec)
+        await custom.start()
+        assert not exec_called
 
 
 def test_dockerignore_char_class_escaping_and_unknown_posix_class():
