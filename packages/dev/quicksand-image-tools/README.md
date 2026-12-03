@@ -89,7 +89,7 @@ async with Sandbox(image="python312.qsi") as sb:
 quicksand run ./python312.qsi
 ```
 
-A `.qsi` file is an uncompressed (`ZIP_STORED`) ZIP archive containing `manifest.json`, `image.qcow2`, and optional `image.kernel` / `image.initrd`. On first boot it is verified and unpacked once into `~/.quicksand/cache/qsi/<sha256>/`, so repeat boots are instant and `save()` / restore work across macOS, Linux, and Windows (use `quicksand clean --global` to clear the cache).
+A `.qsi` file is an uncompressed (`ZIP_STORED`) ZIP archive containing `manifest.json`, `image.qcow2`, and optional `image.kernel` / `image.initrd`. On first boot it is verified and unpacked once into `~/.quicksand/cache/qsi/<sha256>/`, so repeat boots are instant and `save()` / restore work across macOS, Linux, and Windows (stop any sandboxes using it and remove `~/.quicksand/cache/qsi` to reclaim cache space).
 
 ## Scaffold an image package
 

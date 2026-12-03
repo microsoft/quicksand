@@ -33,9 +33,14 @@ pytestmark = [
 ]
 
 
-async def test_qsi_pack_boot_save_and_restore_after_cache_clear(tmp_path):
+async def test_qsi_pack_boot_save_and_restore_after_cache_clear(tmp_path, monkeypatch):
     """Build a pristine Alpine image, pack to .qsi, boot it, save a checkpoint,
     clear the .qsi unpack cache, and restore the checkpoint seamlessly."""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+
     ws = tmp_path / "build-ws"
     ws.mkdir()
     image_dir = build_image_from_docker(

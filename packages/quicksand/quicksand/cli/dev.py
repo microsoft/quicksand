@@ -153,7 +153,7 @@ def _cmd_build_image(args: argparse.Namespace) -> int:
         print("Error: specify --name and/or -o/--output <file.qsi>", file=sys.stderr)
         return 1
 
-    overwrite = bool(args.force or args.rebuild)
+    overwrite = bool(args.force)
     if args.output is not None:
         try:
             _check_qsi_output_writable(args.output, overwrite=overwrite)
@@ -229,8 +229,20 @@ def _cmd_export_image(args: argparse.Namespace) -> int:
         return 1
 
     explicit = Path(args.image)
+    is_path_like = (
+        explicit.is_absolute()
+        or "/" in args.image
+        or "\\" in args.image
+        or args.image in (".", "..")
+    )
     if is_local_image_dir(explicit):
         image_dir = explicit
+    elif is_path_like:
+        print(
+            f"Error: Local image directory not found or incomplete: {explicit}",
+            file=sys.stderr,
+        )
+        return 1
     else:
         found = find_local_image_dir(args.image)
         if found is None:

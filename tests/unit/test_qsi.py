@@ -262,7 +262,8 @@ class TestQsiImageResolverAndCli:
         assert resolved.chain[0].is_relative_to(home / ".quicksand" / "cache" / "qsi")
         assert resolved.kernel is not None and resolved.kernel.is_file()
 
-        # Simulate a save created from this .qsi image
+        # Simulate a save created from this .qsi image (matching save()'s real shape:
+        # config.image is the manifest name, base_path points to the .qsi file)
         disk_digest = _sha256_disk(resolved.chain[0])
         save_dir = ws / ".quicksand" / "sandboxes" / "from-qsi"
         ov_dir = save_dir / FilePatterns.OVERLAYS_DIR
@@ -271,7 +272,7 @@ class TestQsiImageResolverAndCli:
         (save_dir / FilePatterns.MANIFEST).write_text(
             SaveManifest(
                 version=SAVE_VERSION,
-                config=SandboxConfig(image=str(qsi_file)),
+                config=SandboxConfig(image="portable"),
                 arch=HOST_ARCH,
                 base_sha256=disk_digest,
                 base_layer_sha256s=[disk_digest],
@@ -289,10 +290,67 @@ class TestQsiImageResolverAndCli:
         assert restored.chain[0].is_file()
         assert restored.chain[1].name == "0.qcow2"
 
+        # Moving the save and .qsi together to a new directory also restores via sibling fallback.
+        moved_dir = ws / "shared-bundle"
+        moved_dir.mkdir()
+        moved_save = moved_dir / "moved-save"
+        shutil.copytree(save_dir, moved_save)
+        shutil.move(str(qsi_file), str(moved_dir / qsi_file.name))
+        shutil.rmtree(home / ".quicksand" / "cache" / "qsi")
+        restored_moved = ImageResolver().resolve(str(moved_save))
+        assert len(restored_moved.chain) == 2
+        assert restored_moved.chain[0].is_file()
+
     def test_missing_qsi_does_not_fall_through_to_named_store(self, isolated_env):
-        _home, _ws = isolated_env
+        del isolated_env
         with pytest.raises(RuntimeError, match="Image not found"):
             ImageResolver().resolve("missing.qsi")
+
+    def test_rejects_compressed_qsi_member(self, tmp_path):
+        bad = tmp_path / "bomb.qsi"
+        manifest = LocalImageManifest(
+            version=LOCAL_IMAGE_VERSION,
+            name="bomb",
+            source="docker:alpine",
+            arch=HOST_ARCH,
+        )
+        with zipfile.ZipFile(bad, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("manifest.json", manifest.model_dump_json())
+            zf.writestr("image.qcow2", b"\x00" * 65536)
+
+        with pytest.raises(ValueError, match="ZIP_STORED"):
+            inspect_qsi(bad)
+        with pytest.raises(ValueError, match="ZIP_STORED"):
+            unpack_qsi(bad, cache_root=tmp_path / "cache")
+
+    def test_unpack_repairs_partially_deleted_cache_entry(self, tmp_path):
+        img_dir = _write_local_image(tmp_path / "store", "repairable", pristine=False)
+        qsi_file = pack_qsi(img_dir, tmp_path / "repairable.qsi")
+        cache = tmp_path / "cache"
+        first = unpack_qsi(qsi_file, cache_root=cache)
+        # Simulate missing disk while .complete remains.
+        (first / FilePatterns.LOCAL_IMAGE_QCOW2).unlink()
+        repaired = unpack_qsi(qsi_file, cache_root=cache)
+        assert repaired == first
+        assert (repaired / FilePatterns.LOCAL_IMAGE_QCOW2).is_file()
+
+    def test_export_image_path_does_not_fall_back_to_named_store(self, isolated_env, monkeypatch):
+        import sys
+
+        from quicksand.cli import main as cli_main
+
+        _home, ws = isolated_env
+        local_store = ws / ".quicksand" / FilePatterns.LOCAL_IMAGES_DIR
+        _write_local_image(local_store, "release", pristine=False)
+
+        out_qsi = ws / "out.qsi"
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["quicksand", "dev", "export-image", "./release", "-o", str(out_qsi)],
+        )
+        assert cli_main() == 1
+        assert not out_qsi.exists()
 
     def test_cli_export_image_and_build_image_to_qsi(self, isolated_env, monkeypatch):
         import sys

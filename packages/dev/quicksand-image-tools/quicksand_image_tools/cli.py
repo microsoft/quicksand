@@ -215,7 +215,7 @@ def cmd_build_image_named(args: argparse.Namespace) -> int:
         )
         return 1
 
-    overwrite = bool(getattr(args, "force", False) or getattr(args, "rebuild", False))
+    overwrite = bool(getattr(args, "force", False))
     if args.output is not None:
         if args.output.is_symlink():
             print(
@@ -288,8 +288,17 @@ def cmd_export_image(args: argparse.Namespace) -> int:
         return 1
 
     explicit = Path(args.image)
+    is_path_like = (
+        explicit.is_absolute()
+        or "/" in args.image
+        or "\\" in args.image
+        or args.image in (".", "..")
+    )
     if is_local_image_dir(explicit):
         image_dir = explicit
+    elif is_path_like:
+        print(f"Error: Local image directory not found or incomplete: {explicit}", file=sys.stderr)
+        return 1
     else:
         found = find_local_image_dir(args.image)
         if found is None:

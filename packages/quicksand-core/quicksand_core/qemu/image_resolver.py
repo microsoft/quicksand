@@ -838,7 +838,7 @@ class ImageResolver:
         # cannot silently shadow the packaged backing disk.
         parent_name = manifest.config.image
         parent_resolved, verified_stats, verified_digests, mismatch = self._resolve_save_parent(
-            manifest, arch=image_arch
+            manifest, arch=image_arch, save_dir=save_dir
         )
 
         if parent_resolved is None:
@@ -897,7 +897,7 @@ class ImageResolver:
         )
 
     def _resolve_save_parent(
-        self, manifest: SaveManifest, *, arch: str | None
+        self, manifest: SaveManifest, *, arch: str | None, save_dir: Path | None = None
     ) -> tuple[
         ResolvedImage | None,
         dict[Path, tuple[int, int, int, int]],
@@ -988,6 +988,24 @@ class ImageResolver:
                 elif is_local_image_dir(explicit_path):
                     matched = _try_candidate(
                         lambda d=explicit_path: self._resolve_local_image(d, arch=arch)
+                    )
+                    if matched is not None:
+                        return matched[0], matched[1], matched[2], None
+
+            # Portable fallback: if the save and its .qsi archive were moved together,
+            # look for <base_path.name> alongside the save directory.
+            if is_qsi_path(explicit_path) and save_dir is not None:
+                sibling_qsi = save_dir.parent / explicit_path.name
+                try:
+                    resolved_sibling = sibling_qsi.resolve()
+                except OSError:
+                    resolved_sibling = sibling_qsi
+                if resolved_sibling not in tried_dirs and sibling_qsi.is_file():
+                    matched = _try_candidate(
+                        lambda p=sibling_qsi: dataclasses.replace(
+                            self._resolve_local_image(unpack_qsi(p), arch=arch),
+                            local_dir=p.resolve(),
+                        )
                     )
                     if matched is not None:
                         return matched[0], matched[1], matched[2], None
