@@ -7,7 +7,7 @@ FROM ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update --error-on=any && apt-get install -y --no-install-recommends \
         iproute2 iputils-ping \
         sudo curl ca-certificates \
         cifs-utils e2fsprogs \

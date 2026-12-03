@@ -1610,6 +1610,73 @@ def test_context_hash_and_staging_follow_external_dockerfile_symlink(tmp_path):
     assert staged_df.read_text() == "FROM scratch\nENV V=2\n"
 
 
+def test_context_hash_includes_xattrs(tmp_path, monkeypatch):
+    """Changing security.capability or user.* xattrs invalidates _context_hash."""
+    import os
+
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\nCOPY bin /bin\n")
+    target = ctx / "bin"
+    target.write_bytes(b"ELF")
+
+    # Exercise real xattrs on Linux filesystems that support them, otherwise simulate.
+    setxattr = getattr(os, "setxattr", None)
+    removexattr = getattr(os, "removexattr", None)
+    used_real = False
+    if setxattr is not None and removexattr is not None:
+        try:
+            setxattr(target, "user.quicksand_test", b"v1")
+            used_real = True
+        except OSError:
+            used_real = False
+
+    if used_real and setxattr is not None and removexattr is not None:
+        h1 = build_mod._context_hash(ctx, dockerfile=df)
+        setxattr(target, "user.quicksand_test", b"v2")
+        h2 = build_mod._context_hash(ctx, dockerfile=df)
+        removexattr(target, "user.quicksand_test")
+        h3 = build_mod._context_hash(ctx, dockerfile=df)
+        assert len({h1, h2, h3}) == 3
+    else:
+        caps = {"val": b"\x01"}
+        monkeypatch.setattr(
+            os,
+            "listxattr",
+            lambda p, follow_symlinks=False: (
+                ["security.capability"] if Path(p) == target and caps["val"] else []
+            ),
+            raising=False,
+        )
+        monkeypatch.setattr(
+            os,
+            "getxattr",
+            lambda p, name, follow_symlinks=False: caps["val"],
+            raising=False,
+        )
+        h1 = build_mod._context_hash(ctx, dockerfile=df)
+        caps["val"] = b""
+        h2 = build_mod._context_hash(ctx, dockerfile=df)
+        assert h1 != h2
+
+
+def test_default_lock_dir_falls_back_when_home_cache_is_unwritable(tmp_path, monkeypatch):
+    """When ~/.cache/quicksand cannot be written, _default_lock_dir falls back cleanly."""
+    from quicksand_image_tools import build as build_mod
+
+    # Point DEFAULT_CACHE_DIR inside a regular file so mkdir() raises OSError.
+    blocker = tmp_path / "ro_file"
+    blocker.write_text("not a dir")
+    monkeypatch.setattr(build_mod, "DEFAULT_CACHE_DIR", blocker / "quicksand" / "images")
+
+    lock_dir = build_mod._default_lock_dir()
+    assert lock_dir.is_dir()
+    assert lock_dir != blocker / "quicksand" / "locks"
+
+
 def test_dockerignore_char_class_escaping_and_unknown_posix_class():
     """Literal specials in [...] don't emit FutureWarning and unknown [:class:] raises."""
     import warnings

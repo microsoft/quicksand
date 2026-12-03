@@ -31,7 +31,7 @@ RUN apk add --no-cache \
         > /etc/udev/rules.d/90-quicksand-input.rules \
     && rm -rf /var/cache/apk/* /tmp/*
 
-COPY xfwm4.xml xfce4-screensaver.xml xfce4-power-manager.xml /home/quicksand/.config/xfce4/xfconf/xfce-perchannel-xml/
+COPY xfwm4.xml /home/quicksand/.config/xfce4/xfconf/xfce-perchannel-xml/
 COPY quicksand-ca-distrust.json /etc/chromium/policies/managed/quicksand-ca-distrust.json
 COPY xorg.conf /etc/X11/xorg.conf
 COPY boot /etc/quicksand/boot

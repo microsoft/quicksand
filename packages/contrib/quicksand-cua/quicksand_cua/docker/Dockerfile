@@ -12,7 +12,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 
 RUN --mount=type=secret,id=python_indexes \
     if [ -f /run/secrets/python_indexes ]; then . /run/secrets/python_indexes; fi \
-    && apt-get update && apt-get install -y --no-install-recommends \
+    && apt-get update --error-on=any && apt-get install -y --no-install-recommends \
         iproute2 iputils-ping \
         sudo curl ca-certificates \
         cifs-utils e2fsprogs \

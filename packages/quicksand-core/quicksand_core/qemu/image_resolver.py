@@ -693,7 +693,10 @@ class ImageResolver:
         if manifest.base_source == "package" or (
             manifest.base_source is None and manifest.base_sha256 is None
         ):
-            cand = self._resolve_package_by_name(parent_name, arch=arch)
+            try:
+                cand = self._resolve_package_by_name(parent_name, arch=arch)
+            except FileNotFoundError:
+                return None, {}, [], None
             if cand is None:
                 return None, {}, [], None
             err, stats, digests = _verify_manifest_digests_with_stats(cand, manifest)

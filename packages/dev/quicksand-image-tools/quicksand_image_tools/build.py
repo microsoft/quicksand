@@ -407,6 +407,26 @@ def _has_sensitive_python_index() -> bool:
     return False
 
 
+def _hash_xattrs(h, path: Path) -> None:
+    """Mix ``security.capability`` and ``user.*`` extended attributes into *h* (Linux)."""
+    listxattr = getattr(os, "listxattr", None)
+    getxattr = getattr(os, "getxattr", None)
+    if listxattr is None or getxattr is None:
+        return
+    try:
+        names = listxattr(path, follow_symlinks=False)
+    except OSError:
+        return
+    for name in sorted(names):
+        if name != "security.capability" and not name.startswith("user."):
+            continue
+        try:
+            value = getxattr(path, name, follow_symlinks=False)
+        except OSError:
+            continue
+        h.update(b"xattr:" + os.fsencode(name) + b"=" + value + b"\0")
+
+
 def _context_hash(
     context_dir: Path,
     *,
@@ -443,8 +463,10 @@ def _context_hash(
             h.update(b"link:" + rel_bytes + mode_bytes + b"target=" + target_bytes + b"\0")
         elif stat.S_ISDIR(st.st_mode):
             h.update(b"dir:" + rel_bytes + mode_bytes)
+            _hash_xattrs(h, p)
         elif stat.S_ISFIFO(st.st_mode):
             h.update(b"fifo:" + rel_bytes + mode_bytes)
+            _hash_xattrs(h, p)
         elif stat.S_ISREG(st.st_mode):
             inode_key = (st.st_dev, st.st_ino) if st.st_nlink > 1 and st.st_ino != 0 else None
             if inode_key is not None and inode_key in seen_inodes:
@@ -453,6 +475,7 @@ def _context_hash(
             if inode_key is not None:
                 seen_inodes[inode_key] = rel_bytes
             h.update(b"file:" + rel_bytes + mode_bytes)
+            _hash_xattrs(h, p)
             with p.open("rb") as fh:
                 while chunk := fh.read(65536):
                     h.update(chunk)
@@ -585,8 +608,30 @@ def _default_host_platform() -> str:
 
 
 def _default_lock_dir() -> Path:
-    """Return the per-user lock directory, independent of TMPDIR."""
-    return DEFAULT_CACHE_DIR.parent / "locks"
+    """Return a writable, per-user lock directory independent of TMPDIR and cache_dir."""
+    primary = DEFAULT_CACHE_DIR.parent / "locks"
+    candidates: list[tuple[Path, bool]] = [(primary, False)]
+    getuid = getattr(os, "getuid", None)
+    if os.name != "nt" and getuid is not None:
+        uid = getuid()
+        candidates.append((Path("/tmp") / f"quicksand-locks-{uid}", True))
+        candidates.append((Path("/var/tmp") / f"quicksand-locks-{uid}", True))
+    candidates.append((Path(tempfile.gettempdir()) / "quicksand-locks", False))
+
+    for candidate, require_owner in candidates:
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            if require_owner and getuid is not None:
+                st = candidate.lstat()
+                if not stat.S_ISDIR(st.st_mode) or st.st_uid != getuid():
+                    continue
+                with contextlib.suppress(OSError):
+                    candidate.chmod(0o700)
+            if candidate.is_dir() and os.access(candidate, os.W_OK | os.X_OK):
+                return candidate
+        except OSError:
+            continue
+    return primary
 
 
 def _select_scratch_parent(resolved_ctx: Path, preferred: Path | None = None) -> Path:
