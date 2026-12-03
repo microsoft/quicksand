@@ -1716,20 +1716,62 @@ def test_run_docker_build_redacts_python_index_query_tokens(tmp_path, monkeypatc
 
 
 def test_stage_preserves_ignored_intermediate_dockerfile_symlink_chain(tmp_path):
-    """Staging keeps intermediate links in Dockerfile -> current -> recipes/v1 even if ignored."""
+    """Staging keeps intermediate file and directory links even when listed in .dockerignore."""
     from quicksand_image_tools.build import _stage_build_context
 
-    ctx = tmp_path / "ctx"
+    # 1. File-symlink chain: Dockerfile -> current -> recipes/v1
+    ctx = tmp_path / "ctx_file"
     (ctx / "recipes").mkdir(parents=True)
     (ctx / "recipes" / "v1").write_text("FROM scratch\n")
-    (ctx / "current").symlink_to("recipes/v1")
+    (ctx / "current").symlink_to(Path("recipes") / "v1")
     df = ctx / "Dockerfile"
     df.symlink_to("current")
     (ctx / ".dockerignore").write_text("current\n")
+    assert df.read_text() == "FROM scratch\n"
 
-    staged = tmp_path / "staged"
+    staged = tmp_path / "staged_file"
     _stage_build_context(ctx, staged, dockerfile=df, extra_context_files={"extra": b"1"})
     assert (staged / "Dockerfile").read_text() == "FROM scratch\n"
+
+    # 2. Directory-symlink hop: Dockerfile -> current/Dockerfile, current -> recipes/v1
+    ctx2 = tmp_path / "ctx_dir"
+    (ctx2 / "recipes" / "v1").mkdir(parents=True)
+    (ctx2 / "recipes" / "v1" / "Dockerfile").write_text("FROM scratch\nENV DIR=1\n")
+    (ctx2 / "current").symlink_to(Path("recipes") / "v1", target_is_directory=True)
+    df2 = ctx2 / "Dockerfile"
+    df2.symlink_to(Path("current") / "Dockerfile")
+    (ctx2 / ".dockerignore").write_text("current\n")
+    assert df2.read_text() == "FROM scratch\nENV DIR=1\n"
+
+    staged2 = tmp_path / "staged_dir"
+    _stage_build_context(ctx2, staged2, dockerfile=df2, extra_context_files={"extra": b"1"})
+    assert (staged2 / "Dockerfile").read_text() == "FROM scratch\nENV DIR=1\n"
+
+
+def test_find_packaged_qcow2_checks_arch_for_fixed_filename(tmp_path):
+    """Fixed filename='image.qcow2' respects manifest/host architecture guard."""
+    import json
+
+    from quicksand_core.qemu.image_resolver import _find_packaged_qcow2
+
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    img = images_dir / "image.qcow2"
+    img.write_bytes(b"qcow2")
+    (images_dir / "manifest.json").write_text(json.dumps({"arch": "amd64"}))
+
+    assert (
+        _find_packaged_qcow2(
+            images_dir, "demo", "amd64", filename="image.qcow2", filename_has_arch=False
+        )
+        == img
+    )
+    assert (
+        _find_packaged_qcow2(
+            images_dir, "demo", "arm64", filename="image.qcow2", filename_has_arch=False
+        )
+        is None
+    )
 
 
 def test_dockerignore_char_class_escaping_and_unknown_posix_class():

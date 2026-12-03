@@ -233,24 +233,55 @@ def _walk_context_entries(
     def _add_keep_paths(path: Path | None) -> None:
         if path is None:
             return
-        with contextlib.suppress(ValueError):
-            keep_always_rels.add(path.resolve().relative_to(resolved_ctx).as_posix())
-        # Preserve the full symlink chain inside context_dir so staging never
-        # drops an ignored intermediate link (e.g. Dockerfile -> current -> recipes/v1).
-        cur = path
         seen: set[Path] = set()
-        while cur not in seen:
-            seen.add(cur)
+
+        def _record_chain(p: Path) -> None:
+            if p in seen:
+                return
+            seen.add(p)
             with contextlib.suppress(ValueError):
-                parent_rel = cur.parent.resolve().relative_to(resolved_ctx)
-                keep_always_rels.add((parent_rel / cur.name).as_posix())
-            if not cur.is_symlink():
-                break
-            try:
-                target = Path(os.readlink(cur))
-            except OSError:
-                break
-            cur = target if target.is_absolute() else (cur.parent / target)
+                keep_always_rels.add(p.resolve().relative_to(resolved_ctx).as_posix())
+            # Walk lexical components from context_dir downward so intermediate
+            # file AND directory symlinks (e.g. Dockerfile -> current/Dockerfile
+            # where current -> recipes/v1) are kept and followed.
+            rel_parts: tuple[str, ...] = ()
+            for root in (context_dir, resolved_ctx):
+                try:
+                    rel_parts = p.relative_to(root).parts
+                    break
+                except ValueError:
+                    continue
+            if rel_parts:
+                cur = context_dir
+                for idx, part in enumerate(rel_parts):
+                    cur = cur / part
+                    keep_always_rels.add(Path(*rel_parts[: idx + 1]).as_posix())
+                    if cur.is_symlink():
+                        try:
+                            raw_target = Path(os.readlink(cur))
+                        except OSError:
+                            break
+                        resolved_target = (
+                            raw_target
+                            if raw_target.is_absolute()
+                            else Path(os.path.normpath(cur.parent / raw_target))
+                        )
+                        _record_chain(resolved_target)
+                        rest = rel_parts[idx + 1 :]
+                        if rest:
+                            _record_chain(resolved_target.joinpath(*rest))
+                        break
+            elif p.is_symlink():
+                with contextlib.suppress(OSError):
+                    raw_target = Path(os.readlink(p))
+                    next_p = (
+                        raw_target
+                        if raw_target.is_absolute()
+                        else Path(os.path.normpath(p.parent / raw_target))
+                    )
+                    _record_chain(next_p)
+
+        _record_chain(path)
 
     _add_keep_paths(dockerfile)
 
@@ -319,7 +350,7 @@ def _stage_build_context(
                 # Materialize an out-of-context symlinked Dockerfile so relative links never dangle.
                 shutil.copy2(src.resolve(), dst)
             else:
-                os.symlink(os.readlink(src), dst)
+                os.symlink(os.readlink(src), dst, target_is_directory=src.is_dir())
         elif stat.S_ISDIR(st.st_mode):
             dst.mkdir(parents=True, exist_ok=True)
             dir_modes.append((dst, stat.S_IMODE(st.st_mode)))
@@ -1024,7 +1055,7 @@ def build_image(
 
 def _python_index_redactions() -> list[tuple[str, str]]:
     """Return ``(secret_text, replacement)`` pairs to scrub sensitive index URLs from logs."""
-    from urllib.parse import urlsplit
+    from urllib.parse import unquote, urlsplit
 
     pairs: list[tuple[str, str]] = []
     for name in _PYTHON_INDEX_VARIABLES:
@@ -1040,8 +1071,22 @@ def _python_index_redactions() -> list[tuple[str, str]]:
                 pairs.append((url, sanitized_url))
                 if parsed.query:
                     pairs.append((f"?{parsed.query}", "?<redacted>"))
-                if parsed.password:
-                    pairs.append((parsed.password, "<redacted>"))
+                for raw_pw in (
+                    parsed.password,
+                    unquote(parsed.password) if parsed.password else None,
+                ):
+                    if raw_pw:
+                        pairs.append((f":{raw_pw}@", ":<redacted>@"))
+                        if len(raw_pw) >= 8:
+                            pairs.append((raw_pw, "<redacted>"))
+                for raw_user in (
+                    parsed.username,
+                    unquote(parsed.username) if parsed.username else None,
+                ):
+                    if raw_user:
+                        pairs.append((f"{raw_user}@", "<redacted>@"))
+                        if parsed.password is None and len(raw_user) >= 8:
+                            pairs.append((raw_user, "<redacted>"))
     pairs.sort(key=lambda item: len(item[0]), reverse=True)
     return pairs
 

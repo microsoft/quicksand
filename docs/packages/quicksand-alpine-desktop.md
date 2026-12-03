@@ -32,7 +32,7 @@ asyncio.run(main())
 - Alpine 3.23 with Xorg + Xfce4 desktop (auto-started via `/etc/quicksand/boot`, no login prompt)
 - Chromium browser
 - Python 3, bash, curl
-- The quicksand guest agent (pre-installed)
+- Booted via `quicksand-kernel` (`quicksand-init` + guest agent)
 
 ## Default Config
 

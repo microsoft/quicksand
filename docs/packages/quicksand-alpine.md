@@ -68,7 +68,7 @@ The Alpine 3.23 image includes:
 - Bash shell
 - curl, ca-certificates
 - Networking tools (iproute2, iputils-ping)
-- The quicksand agent (pre-installed)
+- Booted via `quicksand-kernel` (`quicksand-init` + guest agent)
 
 ## Installing Additional Packages
 

@@ -68,7 +68,6 @@ The Alpine 3.23 image includes:
 - curl, ca-certificates
 - Booted via `quicksand-kernel` (`quicksand-init` + guest agent)
 - sudo and ext4 disk-resize tools
-- The quicksand agent (pre-installed)
 
 ## Installing Additional Packages
 

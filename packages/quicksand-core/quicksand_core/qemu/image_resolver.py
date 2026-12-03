@@ -88,6 +88,7 @@ def _find_packaged_qcow2(
     arch: str,
     *,
     filename: str | None = None,
+    filename_has_arch: bool = False,
     host_arch: str | None = None,
 ) -> Path | None:
     """Locate the qcow2 rootfs image for *arch* inside a package's ``images/`` dir."""
@@ -95,7 +96,15 @@ def _find_packaged_qcow2(
         return None
     if filename is not None:
         explicit = images_dir / filename
-        return explicit if explicit.is_file() else None
+        if not explicit.is_file():
+            return None
+        if not filename_has_arch:
+            declared_arch = _manifest_declared_arch(images_dir)
+            if declared_arch is not None:
+                return explicit if declared_arch == arch else None
+            if host_arch is not None and arch != host_arch:
+                return None
+        return explicit
     exact = images_dir / f"{name}-{arch}.qcow2"
     if exact.is_file():
         return exact
@@ -157,9 +166,15 @@ def resolve_packaged_image(
     host_arch = "arm64" if host_config.arch.arch_type == Architecture.ARM64 else "amd64"
     resolved_arch = host_arch if arch is None else Architecture.from_str(arch).image_arch
 
+    filename_has_arch = filename is not None and "{arch}" in filename
     resolved_filename = filename.format(arch=resolved_arch) if filename is not None else None
     image_path = _find_packaged_qcow2(
-        images_dir, name, resolved_arch, filename=resolved_filename, host_arch=host_arch
+        images_dir,
+        name,
+        resolved_arch,
+        filename=resolved_filename,
+        filename_has_arch=filename_has_arch,
+        host_arch=host_arch,
     )
     available = (
         [p for p in images_dir.glob("*.qcow2") if not p.name.startswith(".")]
@@ -171,7 +186,12 @@ def resolve_packaged_image(
 
         if auto_install_images(package_name, images_dir):
             image_path = _find_packaged_qcow2(
-                images_dir, name, resolved_arch, filename=resolved_filename, host_arch=host_arch
+                images_dir,
+                name,
+                resolved_arch,
+                filename=resolved_filename,
+                filename_has_arch=filename_has_arch,
+                host_arch=host_arch,
             )
             available = (
                 [p for p in images_dir.glob("*.qcow2") if not p.name.startswith(".")]
