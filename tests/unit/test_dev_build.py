@@ -1055,6 +1055,104 @@ def test_build_image_serializes_concurrent_publication_for_same_output(tmp_path,
     assert final_hash == expected_hash
 
 
+def test_dockerignore_leading_double_star_suffix_allowlist(tmp_path):
+    """`*` followed by `!**.py` includes top-level and nested `.py` files per Moby semantics."""
+    from quicksand_image_tools.build import _context_hash, _is_dockerignored, _stage_build_context
+
+    rules = [(False, "*"), (True, "**.py")]
+    assert _is_dockerignored("app.py", rules) is False
+    assert _is_dockerignored("pkg/mod.py", rules) is False
+    assert _is_dockerignored("README.md", rules) is True
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM scratch\nCOPY app.py /app/\n")
+    (ctx / ".dockerignore").write_text("*\n!**.py\n")
+    app = ctx / "app.py"
+    app.write_text("v1\n")
+    (ctx / "README.md").write_text("ignored\n")
+
+    h1 = _context_hash(ctx, dockerfile=df)
+    app.write_text("v2\n")
+    h2 = _context_hash(ctx, dockerfile=df)
+    assert h1 != h2
+
+    staged = tmp_path / "staged"
+    _stage_build_context(ctx, staged, dockerfile=df, extra_context_files={"extra": b"1"})
+    assert (staged / "app.py").read_text() == "v2\n"
+    assert not (staged / "README.md").exists()
+
+
+def test_build_image_cache_key_honors_docker_default_platform(tmp_path, monkeypatch):
+    """Changing DOCKER_DEFAULT_PLATFORM invalidates cache when platform=None."""
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM alpine:3.23\n")
+    cache = tmp_path / "cache"
+    platforms_built: list[str | None] = []
+
+    def _fake_docker_build(df_p, build_ctx, tag, platform=None, **kw):
+        platforms_built.append(platform)
+
+    monkeypatch.setattr(build_mod.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(build_mod, "_run_docker_build", _fake_docker_build)
+    monkeypatch.setattr(
+        build_mod,
+        "_create_and_export_container",
+        lambda tag, tmpdir, platform=None: (tmpdir / "rootfs.tar").write_bytes(b"tar"),
+    )
+    monkeypatch.setattr(
+        build_mod,
+        "rootfs_tar_to_qcow2",
+        lambda tar, out, log=None, **kw: out.write_bytes(b"qcow2"),
+    )
+    monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
+
+    monkeypatch.setenv("DOCKER_DEFAULT_PLATFORM", "linux/amd64")
+    out_amd64 = build_mod.build_image(df, cache_dir=cache)
+
+    monkeypatch.setenv("DOCKER_DEFAULT_PLATFORM", "linux/arm64")
+    out_arm64 = build_mod.build_image(df, cache_dir=cache)
+
+    assert out_amd64 != out_arm64
+    assert platforms_built == ["linux/amd64", "linux/arm64"]
+
+
+def test_output_lock_retries_windows_lock_contention(tmp_path, monkeypatch):
+    """Windows _output_lock retries EACCES/EDEADLK contention instead of failing after 10s."""
+    import errno
+    import sys
+    import types
+
+    from quicksand_image_tools import build as build_mod
+
+    attempts = {"lock": 0, "unlock": 0}
+
+    def _fake_locking(fd, mode, nbytes):
+        if mode == 2:  # LK_NBLCK
+            attempts["lock"] += 1
+            if attempts["lock"] < 3:
+                raise OSError(errno.EACCES, "locked by another process")
+        elif mode == 0:  # LK_UNLCK
+            attempts["unlock"] += 1
+
+    fake_msvcrt = types.SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=_fake_locking)
+    cm = build_mod._output_lock(tmp_path / "img.qcow2")
+    monkeypatch.setattr(build_mod.os, "name", "nt")
+    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+    monkeypatch.setattr("time.sleep", lambda _: None)
+
+    with cm:
+        pass
+
+    assert attempts["lock"] == 3
+    assert attempts["unlock"] == 1
+
+
 def test_agent_source_hash_ignores_ancestor_target_directory(tmp_path, monkeypatch):
     """_agent_source_hash only excludes `target/` relative to agent_dir, not ancestor dirs."""
     from quicksand_image_tools import build as build_mod

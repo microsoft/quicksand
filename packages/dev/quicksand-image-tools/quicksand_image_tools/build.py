@@ -91,10 +91,12 @@ def _dockerignore_pattern_to_regex(pattern: str):
             i += 2
         elif c == "*":
             if i + 1 < n and pattern[i + 1] == "*":
+                at_start = i == 0
                 i += 2
                 if i < n and pattern[i] == "/":
                     i += 1
-                if i == n:
+                    out.append(".*" if i == n else "(?:.*/)?")
+                elif i == n or at_start:
                     out.append(".*")
                 else:
                     out.append("(?:.*/)?")
@@ -404,10 +406,19 @@ def _output_lock(output_path: Path):
             fh = lock_file.open("a+b")
             try:
                 if os.name == "nt":
+                    import errno
                     import msvcrt
+                    import time
 
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                    while True:
+                        try:
+                            fh.seek(0)
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                            break
+                        except OSError as exc:
+                            if exc.errno not in (errno.EACCES, errno.EDEADLK):
+                                raise
+                            time.sleep(0.1)
                 else:
                     import fcntl
 
@@ -547,11 +558,15 @@ def build_image(
 
     in_context_excludes = {p for p in exclude_paths if p.resolve().is_relative_to(resolved_ctx)}
 
+    effective_platform = (
+        platform or os.environ.get("DOCKER_DEFAULT_PLATFORM") or ""
+    ).strip() or None
+
     content_hash = _context_hash(
         context_dir,
         dockerfile=dockerfile_path,
         extra_files=extra_context_files,
-        platform=platform,
+        platform=effective_platform,
         min_fs_size_mb=min_fs_size_mb,
         exclude_paths=in_context_excludes,
     )
@@ -609,7 +624,7 @@ def build_image(
                 effective_dockerfile,
                 build_context,
                 tag,
-                platform=platform,
+                platform=effective_platform,
                 log=log,
                 force=force,
                 pull=force if pull is None else pull,
@@ -620,13 +635,13 @@ def build_image(
 
             try:
                 oci_config = (
-                    _inspect_oci_config(tag, platform=platform)
+                    _inspect_oci_config(tag, platform=effective_platform)
                     if manifest_path is not None
                     else None
                 )
 
                 log.info("[2/5] Exporting filesystem...")
-                _create_and_export_container(tag, tmpdir_path, platform=platform)
+                _create_and_export_container(tag, tmpdir_path, platform=effective_platform)
 
                 log.info("[3/5] Converting to VM image...")
                 tar_path = tmpdir_path / "rootfs.tar"
