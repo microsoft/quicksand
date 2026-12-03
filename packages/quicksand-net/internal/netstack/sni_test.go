@@ -138,11 +138,6 @@ func TestExtractHTTPHostStrict(t *testing.T) {
 			want: "api.example.com",
 		},
 		{
-			name: "CONNECT matching Host",
-			req:  "CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\n\r\n",
-			want: "api.example.com",
-		},
-		{
 			name: "HTTP/1.0 with Host",
 			req:  "GET / HTTP/1.0\r\nHost: legacy.example.com\r\n\r\n",
 			want: "legacy.example.com",
@@ -161,8 +156,13 @@ func TestExtractHTTPHostStrict(t *testing.T) {
 	}{
 		{"SSH banner", "SSH-2.0-OpenSSH_9.0\r\n\r\n"},
 		{"HTTP/2 cleartext preface", "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"},
+		{"CONNECT rejected in inspected HTTP mode", "CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\n\r\n"},
 		{"missing Host", "GET / HTTP/1.1\r\nUser-Agent: test\r\n\r\n"},
 		{"duplicate Host", "GET / HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\n\r\n"},
+		{"non-ASCII UTF-8 Host", "GET / HTTP/1.1\r\nHost: bücher.example\r\n\r\n"},
+		{"non-ASCII eszett Host", "GET / HTTP/1.1\r\nHost: faß.example\r\n\r\n"},
+		{"invalid hostname empty label", "GET / HTTP/1.1\r\nHost: a..b.example\r\n\r\n"},
+		{"invalid hostname leading hyphen", "GET / HTTP/1.1\r\nHost: -bad.example\r\n\r\n"},
 		{"mismatched absolute-form", "GET http://evil.example/ HTTP/1.1\r\nHost: allowed.example\r\n\r\n"},
 		{"mismatched CONNECT", "CONNECT evil.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n"},
 		{"bare LF smuggling", "GET / HTTP/1.1\nHost: allowed.example\r\n\r\n"},
@@ -237,6 +237,120 @@ func TestReadTLSClientHelloRejectsECH(t *testing.T) {
 	_ = s.Close()
 	if err == nil || err != errTLSClientHelloECH {
 		t.Fatalf("ReadTLSClientHello ECH err = %v, want %v", err, errTLSClientHelloECH)
+	}
+}
+
+func buildRawClientHelloRecord(exts []byte, extDeclaredLen int, trailingBody []byte) []byte {
+	var body bytes.Buffer
+	body.Write([]byte{0x03, 0x03})             // legacy_version
+	body.Write(make([]byte, 32))               // random
+	body.WriteByte(0)                          // session_id
+	body.Write([]byte{0x00, 0x02, 0x13, 0x01}) // cipher_suites
+	body.Write([]byte{0x01, 0x00})             // compression_methods
+	if extDeclaredLen < 0 {
+		extDeclaredLen = len(exts)
+	}
+	_ = binary.Write(&body, binary.BigEndian, uint16(extDeclaredLen))
+	body.Write(exts)
+	body.Write(trailingBody)
+
+	var hs bytes.Buffer
+	hs.WriteByte(0x01)
+	hsLen := body.Len()
+	hs.Write([]byte{byte(hsLen >> 16), byte(hsLen >> 8), byte(hsLen)})
+	hs.Write(body.Bytes())
+
+	var rec bytes.Buffer
+	rec.Write([]byte{0x16, 0x03, 0x01})
+	_ = binary.Write(&rec, binary.BigEndian, uint16(hs.Len()))
+	rec.Write(hs.Bytes())
+	return rec.Bytes()
+}
+
+func buildSNIExt(host string) []byte {
+	var sni bytes.Buffer
+	_ = binary.Write(&sni, binary.BigEndian, uint16(1+2+len(host)))
+	sni.WriteByte(0x00)
+	_ = binary.Write(&sni, binary.BigEndian, uint16(len(host)))
+	sni.WriteString(host)
+	var ext bytes.Buffer
+	_ = binary.Write(&ext, binary.BigEndian, uint16(0x0000))
+	_ = binary.Write(&ext, binary.BigEndian, uint16(sni.Len()))
+	ext.Write(sni.Bytes())
+	return ext.Bytes()
+}
+
+func TestTLSClientHelloStrictVectorsAndDuplicates(t *testing.T) {
+	validSNI := buildSNIExt("good.example")
+
+	// Sanity check: well-formed ClientHello succeeds.
+	if sni, ok := ExtractTLSSNI(buildRawClientHelloRecord(validSNI, -1, nil)); !ok || sni != "good.example" {
+		t.Fatalf("sanity ClientHello failed: sni=%q ok=%v", sni, ok)
+	}
+
+	// 1. Short extensions length leaving unconsumed trailing bytes in ClientHello body.
+	if sni, ok := ExtractTLSSNI(buildRawClientHelloRecord(validSNI, len(validSNI), []byte{0xaa, 0xbb})); ok {
+		t.Fatalf("expected trailing bytes after extensions to fail closed, got %q", sni)
+	}
+
+	// 2. Incomplete trailing 2-byte extension header inside extensions block.
+	withIncompleteExtHdr := append(append([]byte(nil), validSNI...), 0xfe, 0x0d)
+	if sni, ok := ExtractTLSSNI(buildRawClientHelloRecord(withIncompleteExtHdr, -1, nil)); ok {
+		t.Fatalf("expected incomplete trailing extension header to fail closed, got %q", sni)
+	}
+
+	// 3. Short server_name_list length leaving unconsumed bytes inside SNI extension.
+	var shortList bytes.Buffer
+	host := "good.example"
+	_ = binary.Write(&shortList, binary.BigEndian, uint16(1+2+len(host)))
+	shortList.WriteByte(0x00)
+	_ = binary.Write(&shortList, binary.BigEndian, uint16(len(host)))
+	shortList.WriteString(host)
+	shortList.Write([]byte{0x99}) // unconsumed trailing byte inside SNI ext
+	var shortListExt bytes.Buffer
+	_ = binary.Write(&shortListExt, binary.BigEndian, uint16(0x0000))
+	_ = binary.Write(&shortListExt, binary.BigEndian, uint16(shortList.Len()))
+	shortListExt.Write(shortList.Bytes())
+	if sni, ok := ExtractTLSSNI(buildRawClientHelloRecord(shortListExt.Bytes(), -1, nil)); ok {
+		t.Fatalf("expected short SNI list with trailing bytes to fail closed, got %q", sni)
+	}
+
+	// 4. Incomplete 2-byte trailing entry header inside server_name_list.
+	var badEntryList bytes.Buffer
+	_ = binary.Write(&badEntryList, binary.BigEndian, uint16(1+2+len(host)+2))
+	badEntryList.WriteByte(0x00)
+	_ = binary.Write(&badEntryList, binary.BigEndian, uint16(len(host)))
+	badEntryList.WriteString(host)
+	badEntryList.Write([]byte{0x00, 0x05}) // incomplete entry header
+	var badEntryExt bytes.Buffer
+	_ = binary.Write(&badEntryExt, binary.BigEndian, uint16(0x0000))
+	_ = binary.Write(&badEntryExt, binary.BigEndian, uint16(badEntryList.Len()))
+	badEntryExt.Write(badEntryList.Bytes())
+	if sni, ok := ExtractTLSSNI(buildRawClientHelloRecord(badEntryExt.Bytes(), -1, nil)); ok {
+		t.Fatalf("expected incomplete trailing SNI entry header to fail closed, got %q", sni)
+	}
+
+	// 5. Duplicate server_name (0x0000) extensions (even with identical hostnames).
+	dupExt := append(append([]byte(nil), validSNI...), validSNI...)
+	if sni, ok := ExtractTLSSNI(buildRawClientHelloRecord(dupExt, -1, nil)); ok {
+		t.Fatalf("expected duplicate server_name extensions to fail closed, got %q", sni)
+	}
+
+	// 6. Duplicate host_name (0x00) entries within one SNI extension (even identical).
+	var dupEntries bytes.Buffer
+	entryLen := 1 + 2 + len(host)
+	_ = binary.Write(&dupEntries, binary.BigEndian, uint16(2*entryLen))
+	for i := 0; i < 2; i++ {
+		dupEntries.WriteByte(0x00)
+		_ = binary.Write(&dupEntries, binary.BigEndian, uint16(len(host)))
+		dupEntries.WriteString(host)
+	}
+	var dupEntriesExt bytes.Buffer
+	_ = binary.Write(&dupEntriesExt, binary.BigEndian, uint16(0x0000))
+	_ = binary.Write(&dupEntriesExt, binary.BigEndian, uint16(dupEntries.Len()))
+	dupEntriesExt.Write(dupEntries.Bytes())
+	if sni, ok := ExtractTLSSNI(buildRawClientHelloRecord(dupEntriesExt.Bytes(), -1, nil)); ok {
+		t.Fatalf("expected duplicate SNI host_name entries to fail closed, got %q", sni)
 	}
 }
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import socket
@@ -717,3 +718,274 @@ class TestHostNetStackLive:
 
         assert worker_exited.is_set()
         assert cleanup_saw_worker_exited == [True]
+
+
+class TestRound4PythonHardening:
+    """Regression tests for Round 4 Python, netstack reconciliation, and SMB fixes."""
+
+    def test_idna2008_non_transitional_and_ascii_label_validation(self):
+        # IDNA2008 non-transitional preserves sharp-s as xn--fa-hia.example,
+        # distinct from fass.example (unlike stdlib IDNA2003).
+        r_eszett = EgressRule(domains=["faß.example"])
+        r_ss = EgressRule(domains=["fass.example"])
+        assert r_eszett.domains == ("xn--fa-hia.example",)
+        assert r_ss.domains == ("fass.example",)
+        assert r_eszett.domains != r_ss.domains
+
+        # Wildcard IDNA2008 also uses non-transitional A-labels.
+        r_wild = EgressRule(domains=["*.faß.example"])
+        assert r_wild.domains == ("*.xn--fa-hia.example",)
+
+        # Invalid ASCII domain labels and overlong hostnames fail closed.
+        invalid_domains = (
+            "a..b.example",
+            "-bad.example",
+            "bad-.example",
+            "a:80.example",
+            "a" * 64 + ".com",
+        )
+        for bad in invalid_domains:
+            with pytest.raises(ValidationError):
+                EgressRule(domains=[bad])
+        overlong = ".".join(["a" * 50] * 5) + ".com"  # >253 chars
+        with pytest.raises(ValidationError):
+            EgressRule(domains=[overlong])
+
+    def test_binding_matches_rule_unmaps_ipv4_mapped_ipv6(self):
+        from quicksand_core import IngressBinding
+        from quicksand_core.host.netstack import _binding_matches_rule
+
+        binding = IngressBinding(
+            id="web",
+            protocol="tcp",
+            host_address="127.0.0.1",
+            host_port=18080,
+            guest_address="10.0.2.15",
+            guest_port=8080,
+            allow_from=("127.0.0.1/32",),
+        )
+        rule = IngressRule(
+            id="web",
+            host_address="::ffff:127.0.0.1",
+            guest_address="10.0.2.15",
+            guest_port=8080,
+            allow_from=["127.0.0.1/32"],
+        )
+        assert _binding_matches_rule(binding, rule)
+
+        mapped_binding = binding.model_copy(update={"host_address": "::ffff:127.0.0.1"})
+        plain_rule = IngressRule(
+            id="web",
+            host_address="127.0.0.1",
+            guest_address="10.0.2.15",
+            guest_port=8080,
+            allow_from=["127.0.0.1/32"],
+        )
+        assert _binding_matches_rule(mapped_binding, plain_rule)
+
+    @pytest.mark.asyncio
+    async def test_update_policy_pre_put_conflict_auto_id_skip_and_ownership(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from quicksand_core.host.netstack import _NetStackHTTPError
+
+        stack = HostNetStack(NetworkPolicy(), tmp_path)
+        sidecar_bindings: dict[str, dict[str, object]] = {
+            "policy-ing-1": {
+                "id": "policy-ing-1",
+                "protocol": "tcp",
+                "host_address": "127.0.0.1",
+                "host_port": 41001,
+                "guest_address": "10.0.2.15",
+                "guest_port": 9001,
+                "allow_from": [],
+            },
+            "dyn": {
+                "id": "dyn",
+                "protocol": "tcp",
+                "host_address": "127.0.0.1",
+                "host_port": 41002,
+                "guest_address": "10.0.2.15",
+                "guest_port": 9002,
+                "allow_from": [],
+            },
+        }
+        put_calls: list[dict[str, object]] = []
+        fail_post_mode: dict[str, str] = {"mode": ""}
+
+        async def _fake_request(
+            method: str, path: str, *, json_body: dict[str, object] | None = None
+        ) -> object:
+            if method == "PUT" and path == "/policy":
+                assert json_body is not None
+                put_calls.append(json_body)
+                return {"status": "ok"}
+            if method == "GET" and path == "/ingress":
+                return {"ingress": list(sidecar_bindings.values())}
+            if method == "POST" and path == "/ingress":
+                assert json_body is not None
+                rule_id = str(json_body.get("id") or "dyn-auto")
+                if fail_post_mode["mode"] == "http500":
+                    fail_post_mode["mode"] = ""
+                    raise _NetStackHTTPError("bind failed", status_code=500)
+                if fail_post_mode["mode"] == "timeout_uncommitted":
+                    fail_post_mode["mode"] = ""
+                    raise TimeoutError("transport timeout before commit")
+                if rule_id in sidecar_bindings:
+                    raise _NetStackHTTPError(f"duplicate {rule_id}", status_code=409)
+                binding = {
+                    "id": rule_id,
+                    "protocol": json_body["protocol"],
+                    "host_address": json_body["host_address"],
+                    "host_port": json_body["host_port"] or 45005,
+                    "guest_address": json_body.get("guest_address", "10.0.2.15"),
+                    "guest_port": json_body["guest_port"],
+                    "allow_from": json_body.get("allow_from", []),
+                }
+                sidecar_bindings[rule_id] = binding
+                return binding
+            if method == "DELETE" and path.startswith("/ingress/"):
+                rule_id = path.removeprefix("/ingress/")
+                sidecar_bindings.pop(rule_id, None)
+                return {"status": "deleted"}
+            raise AssertionError(f"Unexpected request: {method} {path}")
+
+        monkeypatch.setattr(stack, "_request", _fake_request)
+
+        # 1. Explicit ID colliding with unmanaged dynamic binding fails BEFORE PUT /policy.
+        with pytest.raises(_NetStackHTTPError, match="already exists"):
+            await stack.update_policy(
+                NetworkPolicy(
+                    egress=[EgressRule(domains=["new.example"], ports=[443])],
+                    ingress=[IngressRule(id="dyn", guest_port=8080)],
+                )
+            )
+        assert put_calls == []
+        assert stack.policy.egress == ()
+
+        # 2. Anonymous policy ingress rule auto-ID skips occupied dynamic "policy-ing-1".
+        await stack.update_policy(NetworkPolicy(ingress=[IngressRule(guest_port=8080)]))
+        assert "policy-ing-2" in sidecar_bindings
+        assert "policy-ing-1" in sidecar_bindings  # dynamic binding untouched
+
+        # 3. Definite HTTP 500 on POST /ingress updates stack.policy.egress immediately AND
+        # releases ownership of the failed ID so a later dynamic add_ingress() survives.
+        fail_post_mode["mode"] = "http500"
+        new_egress = [EgressRule(domains=["applied.example"], ports=[443])]
+        with pytest.raises(_NetStackHTTPError, match="bind failed"):
+            await stack.update_policy(
+                NetworkPolicy(
+                    egress=new_egress,
+                    ingress=[IngressRule(id="web2", guest_port=8081)],
+                )
+            )
+        assert stack.policy.egress == tuple(new_egress)
+        await stack.add_ingress(IngressRule(id="web2", guest_port=8081))
+        assert "web2" in sidecar_bindings
+        # Future update_policy() must NOT delete dynamically added "web2".
+        await stack.update_policy(NetworkPolicy(egress=new_egress))
+        assert "web2" in sidecar_bindings
+
+        # 4. Transport timeout before commit followed by dynamic add_ingress() clears ownership.
+        fail_post_mode["mode"] = "timeout_uncommitted"
+        with pytest.raises(TimeoutError):
+            await stack.update_policy(
+                NetworkPolicy(ingress=[IngressRule(id="web3", guest_port=8082)])
+            )
+        await stack.add_ingress(IngressRule(id="web3", guest_port=8082))
+        await stack.update_policy(NetworkPolicy())
+        assert "web3" in sidecar_bindings
+
+    def test_smb_tcp_server_stop_closes_idle_client_and_enforces_cap(self):
+        srv = QuicksandSMBTCPServer(max_connections=2)
+        srv.start()
+        clients: list[socket.socket] = []
+        try:
+            # Open two idle connections up to the cap.
+            for _ in range(2):
+                c = socket.create_connection(("127.0.0.1", srv.port), timeout=2.0)
+                c.settimeout(2.0)
+                clients.append(c)
+
+            # Give accept loop a moment to register both connections.
+            deadline = time.monotonic() + 2.0
+            while len(srv._active_conns) < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert len(srv._active_conns) == 2
+
+            # Third connection exceeds max_connections=2 and must be closed immediately.
+            with socket.create_connection(("127.0.0.1", srv.port), timeout=2.0) as extra:
+                extra.settimeout(2.0)
+                assert extra.recv(16) == b""
+
+            # stop() must shut down active idle client sockets and join handler threads promptly.
+            t0 = time.monotonic()
+            srv.stop()
+            assert time.monotonic() - t0 < 2.0
+            assert srv._active_conns == set()
+            assert srv._conn_threads == set()
+            for c in clients:
+                with contextlib.suppress(OSError):
+                    assert c.recv(16) == b""
+        finally:
+            for c in clients:
+                c.close()
+            if srv.port:
+                srv.stop()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="Unix domain sockets are POSIX-only")
+    def test_smb_unix_server_for_netstack_has_no_tcp_port(self):
+        from quicksand_core.host.smb import QuicksandSMBUnixServer, create_smb_server
+
+        srv = create_smb_server(for_netstack=True)
+        assert isinstance(srv, QuicksandSMBUnixServer)
+        srv.start()
+        sock_path = srv.socket_path
+        client: socket.socket | None = None
+        try:
+            assert srv.port == 0
+            assert sock_path is not None and sock_path.exists()
+            assert (sock_path.stat().st_mode & 0o777) == 0o600
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client.settimeout(2.0)
+            client.connect(str(sock_path))
+
+            deadline = time.monotonic() + 2.0
+            while len(srv._active_conns) < 1 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert len(srv._active_conns) == 1
+
+            srv.stop()
+            assert not sock_path.exists()
+            with contextlib.suppress(OSError):
+                assert client.recv(16) == b""
+        finally:
+            if client is not None:
+                client.close()
+            if srv.socket_path is not None:
+                srv.stop()
+
+    def test_host_dns_proxy_true_with_network_policy_logs_warning(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ):
+        sb = Sandbox(
+            image="alpine",
+            network_policy=NetworkPolicy(),
+            host_dns_proxy=True,
+        )
+        sb._temp_dir = tmp_path
+        monkeypatch.setattr(sb, "_check_memory_budget", lambda: None)
+        monkeypatch.setattr(sb, "_ensure_smb_server", lambda: None)
+
+        def _stop_before_qemu() -> None:
+            raise RuntimeError("stop-test")
+
+        monkeypatch.setattr(sb, "_start_netstack", _stop_before_qemu)
+
+        with (
+            caplog.at_level("WARNING", logger="quicksand.sandbox"),
+            pytest.raises(RuntimeError, match="stop-test"),
+        ):
+            sb._launch_process()
+
+        assert any("host_dns_proxy=True is superseded" in r.message for r in caplog.records)

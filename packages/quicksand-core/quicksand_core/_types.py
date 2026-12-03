@@ -24,6 +24,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Literal, Protocol, TypedDict, overload, runtime_checkable
 
+import idna
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .host import Accelerator
@@ -113,15 +114,13 @@ class NetworkProtocol(StrEnum):
 
 
 def _to_idna_ascii(hostname: str, raw: str) -> str:
-    """Convert non-ASCII hostname labels to lowercase IDNA A-labels (punycode)."""
-    if hostname.isascii():
-        return hostname
+    """Validate and convert hostname labels to lowercase IDNA2008 A-labels (UTS #46)."""
     try:
-        encoded = hostname.encode("idna").decode("ascii").lower()
-    except UnicodeError as exc:
-        raise ValueError(f"Invalid internationalized domain pattern {raw!r}: {exc}") from exc
-    if not encoded:
-        raise ValueError(f"Invalid domain pattern {raw!r}")
+        encoded = idna.encode(hostname, uts46=True, transitional=False).decode("ascii").lower()
+    except (idna.IDNAError, UnicodeError) as exc:
+        raise ValueError(f"Invalid domain pattern {raw!r}: {exc}") from exc
+    if not encoded or len(encoded) > 253:
+        raise ValueError(f"Invalid domain pattern {raw!r}: hostname exceeds 253 ASCII characters")
     return encoded
 
 
@@ -201,6 +200,11 @@ class EgressRule(BaseModel):
     Specify ``domains`` (exact hostnames, ``*.example.com``, or ``*``) and/or
     ``cidrs`` (IP addresses or CIDR ranges). When ``ports`` is empty, all
     destination ports match.
+
+    CIDR-only allow rules authorize direct IP connections only and do not permit
+    guest DNS resolution (preventing DNS exfiltration on IP-allowlisted
+    sandboxes). To allow public hostnames by port while keeping private/IMDS
+    networks blocked, use ``domains=["*"]`` with ``block_private=True``.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -1224,8 +1228,10 @@ class SandboxConfig(BaseModel):
     network_mode: NetworkMode = NetworkMode.MOUNTS_ONLY
     network_policy: NetworkPolicy | None = None
     """Optional host-enforced egress/ingress policy powered by ``quicksand-net``.
-    When set, replaces QEMU SLIRP with the userspace network stack; incompatible
-    with ``network_mode=NetworkMode.NONE``."""
+    When set, replaces QEMU SLIRP with the userspace network stack, governs all
+    egress regardless of ``network_mode`` (``MOUNTS_ONLY`` vs ``FULL``), and
+    supersedes ``host_dns_proxy`` (DNS always resolves via the host OS resolver).
+    Incompatible with ``network_mode=NetworkMode.NONE``."""
     extra_qemu_args: list[str] = []
     boot_timeout: float = Timeouts.BOOT_DEFAULT
     accel: Accelerator | Literal["auto"] | None = "auto"
@@ -1235,7 +1241,8 @@ class SandboxConfig(BaseModel):
     """Route guest DNS through a host-side proxy that resolves via the OS
     resolver. Fixes macOS VPN/split-DNS failures (see host/dns_proxy.py).
     ``None`` (default) auto-enables on macOS hosts with ``network_mode=FULL``;
-    ``True``/``False`` force it on/off. No effect on Linux/Windows hosts."""
+    ``True``/``False`` force it on/off. No effect on Linux/Windows hosts, and
+    superseded when ``network_policy`` is set."""
 
     @field_validator("memory")
     @classmethod

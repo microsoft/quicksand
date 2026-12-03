@@ -91,8 +91,14 @@ type PolicyEngine struct {
 
 // privatePrefixes covers loopback, RFC1918, link-local (including cloud IMDS 169.254.169.254),
 // Azure WireServer (168.63.129.16), CGNAT, benchmarking/fake-IP, IANA special-purpose/TEST-NET,
-// multicast, unspecified, IPv6 ULA/link-local/loopback, NAT64 (RFC 6052 / RFC 8215), 6to4,
-// Teredo, IPv4-compatible IPv6, deprecated site-local, discard, and documentation prefixes.
+// multicast, unspecified, IPv6 ULA/link-local/loopback, local-use NAT64 (RFC 8215), deprecated
+// site-local, discard, and documentation prefixes.
+//
+// IPv6 transition prefixes that embed arbitrary IPv4 addresses (well-known NAT64 64:ff9b::/96,
+// 6to4 2002::/16, Teredo 2001::/32, and IPv4-compatible ::/96) are deliberately excluded from
+// privatePrefixes and classified by their embedded IPv4 address so explicitly allowing a
+// transition prefix (e.g. 64:ff9b::/96 on a DNS64 host) never disables block_private for
+// embedded RFC1918 or cloud metadata (169.254.169.254) addresses.
 var privatePrefixes = mustParsePrefixes([]string{
 	"0.0.0.0/8",
 	"10.0.0.0/8",
@@ -110,13 +116,11 @@ var privatePrefixes = mustParsePrefixes([]string{
 	"203.0.113.0/24",   // TEST-NET-3
 	"224.0.0.0/4",      // Multicast
 	"240.0.0.0/4",      // Reserved / Broadcast
-	"::/96",            // Unspecified, loopback ::1, and deprecated IPv4-compatible IPv6
-	"64:ff9b::/96",     // Well-Known NAT64 (RFC 6052)
+	"::/128",           // Unspecified
+	"::1/128",          // IPv6 Loopback
 	"64:ff9b:1::/48",   // Local-Use NAT64 (RFC 8215)
 	"100::/64",         // Discard-Only (RFC 6666)
-	"2001::/32",        // Teredo
 	"2001:db8::/32",    // Documentation
-	"2002::/16",        // 6to4
 	"fc00::/7",         // IPv6 ULA
 	"fe80::/10",        // IPv6 Link-Local
 	"fec0::/10",        // Deprecated IPv6 Site-Local
@@ -139,8 +143,9 @@ func mustParsePrefixes(raw []string) []netip.Prefix {
 }
 
 // IsPrivateAddr returns true if addr falls in any loopback, private, link-local,
-// cloud metadata (IMDS / Azure WireServer), NAT64/6to4/Teredo translation range,
-// multicast, non-global-unicast, or reserved range. Unmaps IPv4-mapped IPv6 first.
+// cloud metadata (IMDS / Azure WireServer), multicast, non-global-unicast, or
+// reserved range, or embeds a private/reserved IPv4 address via NAT64, 6to4,
+// Teredo, or IPv4-compatible IPv6. Unmaps IPv4-mapped IPv6 first.
 func IsPrivateAddr(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return true
@@ -154,7 +159,7 @@ func IsPrivateAddr(addr netip.Addr) bool {
 			return true
 		}
 	}
-	// Defense-in-depth: also inspect embedded IPv4 addresses for IPv6 transition schemes.
+	// Classify IPv6 transition addresses by their embedded IPv4 address(es).
 	if addr.Is6() {
 		b := addr.As16()
 		switch {
@@ -165,15 +170,18 @@ func IsPrivateAddr(addr netip.Addr) bool {
 			v4 := netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
 			return IsPrivateAddr(v4)
 		case teredoPrefix.Contains(addr):
-			v4 := netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]})
-			return IsPrivateAddr(v4)
+			clientV4 := netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]})
+			serverV4 := netip.AddrFrom4([4]byte{b[4], b[5], b[6], b[7]})
+			return IsPrivateAddr(clientV4) || IsPrivateAddr(serverV4)
 		}
 	}
 	return false
 }
 
-// isPrivatePrefix returns true iff every address covered by p falls inside one of
-// privatePrefixes (e.g., 10.1.0.0/16 or 169.254.169.254/32, but NOT 0.0.0.0/0).
+// isPrivatePrefix returns true iff every address covered by p is strictly inside
+// private/reserved space (e.g. 10.1.0.0/16, 169.254.169.254/32, or
+// 64:ff9b::10.0.0.0/104, but NOT 0.0.0.0/0 or broad transition prefixes like
+// 64:ff9b::/96, 2002::/16, or 2001::/32).
 func isPrivatePrefix(p netip.Prefix) bool {
 	if !p.IsValid() {
 		return false
@@ -182,6 +190,20 @@ func isPrivatePrefix(p netip.Prefix) bool {
 	for _, priv := range privatePrefixes {
 		if priv.Addr().Is4() == p.Addr().Is4() && priv.Contains(p.Addr()) && p.Bits() >= priv.Bits() {
 			return true
+		}
+	}
+	if p.Addr().Is6() {
+		b := p.Addr().As16()
+		switch {
+		case (nat64WellKnown.Contains(p.Addr()) || ipv4Compat.Contains(p.Addr())) && p.Bits() > 96:
+			v4 := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+			return isPrivatePrefix(netip.PrefixFrom(v4, p.Bits()-96).Masked())
+		case sixToFour.Contains(p.Addr()) && p.Bits() > 16:
+			v4 := netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
+			v4Bits := min(32, p.Bits()-16)
+			return isPrivatePrefix(netip.PrefixFrom(v4, v4Bits).Masked())
+		case teredoPrefix.Contains(p.Addr()) && p.Bits() == 128:
+			return IsPrivateAddr(p.Addr())
 		}
 	}
 	return false
@@ -325,6 +347,15 @@ func compileRule(r EgressRule) (compiledRule, error) {
 				return compiledRule{}, fmt.Errorf("non-ASCII domain pattern %q: encode internationalized domains as IDNA A-labels (punycode)", d)
 			}
 		}
+		if norm != "*" {
+			check := norm
+			if strings.HasPrefix(check, "*.") {
+				check = check[2:]
+			}
+			if !isValidASCIIHostname(check) {
+				return compiledRule{}, fmt.Errorf("invalid domain pattern %q", d)
+			}
+		}
 		domains = append(domains, norm)
 	}
 
@@ -395,28 +426,88 @@ func MatchDomain(pattern, host string) bool {
 }
 
 // EvaluateDNS decides whether the guest is permitted to resolve a domain name.
-// A domain is allowed at DNS time if a matching domain rule allows it (ignoring
-// port/proto since DNS has neither), unless a higher-precedence unconditional
-// domain deny rule (no port/proto restriction) denies it.
+// A domain is allowed at DNS time iff at least one (protocol, port) tuple for
+// that domain survives earlier domain deny rules and is permitted by either a
+// matching domain allow rule or default_egress="allow". Completely shadowed
+// allow rules therefore never trigger host DNS lookups.
 func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 	host := normalizeDomain(domain)
 	pe.mu.RLock()
 	defer pe.mu.RUnlock()
 
+	type protoCoverage struct {
+		allDenied   bool
+		deniedPorts map[uint16]struct{}
+	}
+	denies := [2]protoCoverage{} // 0: tcp, 1: udp
+	protosFor := func(proto string) []int {
+		switch proto {
+		case "tcp":
+			return []int{0}
+		case "udp":
+			return []int{1}
+		default:
+			return []int{0, 1}
+		}
+	}
+
+	firstDenyIdx := -1
 	for i, r := range pe.rules {
 		if len(r.domains) == 0 || !matchesAnyDomain(r.domains, host) {
 			continue
 		}
 		if r.allow {
-			return Decision{Allowed: true, Reason: "matched egress allow rule", RuleIndex: i}
+			for _, pidx := range protosFor(r.protocol) {
+				cov := &denies[pidx]
+				if cov.allDenied {
+					continue
+				}
+				if len(r.ports) == 0 {
+					return Decision{Allowed: true, Reason: "matched egress allow rule", RuleIndex: i}
+				}
+				for p := range r.ports {
+					if _, denied := cov.deniedPorts[p]; !denied {
+						return Decision{Allowed: true, Reason: "matched egress allow rule", RuleIndex: i}
+					}
+				}
+			}
+			continue
 		}
-		if len(r.ports) == 0 && r.protocol == "any" {
-			return Decision{Allowed: false, Reason: "matched egress deny rule", RuleIndex: i}
+
+		if firstDenyIdx < 0 {
+			firstDenyIdx = i
+		}
+		for _, pidx := range protosFor(r.protocol) {
+			cov := &denies[pidx]
+			if cov.allDenied {
+				continue
+			}
+			if len(r.ports) == 0 {
+				cov.allDenied = true
+				cov.deniedPorts = nil
+				continue
+			}
+			if cov.deniedPorts == nil {
+				cov.deniedPorts = make(map[uint16]struct{}, len(r.ports))
+			}
+			for p := range r.ports {
+				cov.deniedPorts[p] = struct{}{}
+			}
+			if len(cov.deniedPorts) == 65535 {
+				cov.allDenied = true
+				cov.deniedPorts = nil
+			}
+		}
+		if denies[0].allDenied && denies[1].allDenied {
+			return Decision{Allowed: false, Reason: "matched egress deny rule", RuleIndex: firstDenyIdx}
 		}
 	}
 
 	if pe.defaultAllow {
 		return Decision{Allowed: true, Reason: "default egress allow", RuleIndex: -1}
+	}
+	if firstDenyIdx >= 0 {
+		return Decision{Allowed: false, Reason: "matched egress deny rule", RuleIndex: firstDenyIdx}
 	}
 	return Decision{Allowed: false, Reason: "default egress deny", RuleIndex: -1}
 }

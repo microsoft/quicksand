@@ -1135,14 +1135,18 @@ func TestQemuStreamLinkHardening(t *testing.T) {
 	defer link2.Close()
 
 	cBad, err := net.DialTimeout("unix", sockPath2, 2*time.Second)
-	if err == nil {
-		_ = cBad.SetReadDeadline(time.Now().Add(2 * time.Second))
-		var one [1]byte
-		_, rerr := cBad.Read(one[:])
-		_ = cBad.Close()
-		if rerr == nil {
-			t.Fatal("expected peer with mismatched expectedParentPID to be closed immediately")
-		}
+	if err != nil {
+		t.Fatalf("expected unauthorized dial to reach listener for peer-auth check: %v", err)
+	}
+	defer cBad.Close()
+	_ = cBad.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var one [1]byte
+	_, rerr := cBad.Read(one[:])
+	if rerr == nil {
+		t.Fatal("expected peer with mismatched expectedParentPID to be closed immediately")
+	}
+	if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+		t.Fatalf("expected immediate close/reset for unauthorized peer, got timeout: %v", rerr)
 	}
 }
 
@@ -2080,6 +2084,455 @@ func TestRound3Hardening(t *testing.T) {
 		t.Fatal("expected host connection to close when hang-guest removed")
 	} else if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
 		t.Fatalf("expected immediate close on Remove(hang-guest), got timeout: %v", rerr)
+	}
+}
+
+type countingResolver struct {
+	records map[string][]net.IP
+	calls   atomic.Int32
+}
+
+func (r *countingResolver) LookupIPAddr(_ context.Context, host string) ([]net.IPAddr, error) {
+	r.calls.Add(1)
+	ips, ok := r.records[strings.ToLower(strings.TrimSuffix(host, "."))]
+	if !ok {
+		return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+	}
+	out := make([]net.IPAddr, len(ips))
+	for i, ip := range ips {
+		out[i] = net.IPAddr{IP: ip}
+	}
+	return out, nil
+}
+
+type failingWriteConn struct {
+	net.Conn
+}
+
+func (c failingWriteConn) Write(_ []byte) (int, error) {
+	return 0, errors.New("simulated write failure")
+}
+
+func TestRound4Hardening(t *testing.T) {
+	// 1. Shadowed allow rule must NOT trigger host DNS resolution (zero resolver calls).
+	spyRes := &countingResolver{records: map[string][]net.IP{
+		"shadow.example": {net.ParseIP("93.184.216.34")},
+	}}
+	engShadow, err := StartEngine(Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "r4-shadow-token",
+		Policy: PolicyConfig{
+			DefaultEgress: "deny",
+			Egress: []EgressRule{
+				{Action: "deny", Domains: []string{"shadow.example"}, Ports: []int{443}, Protocol: "tcp"},
+				{Action: "allow", Domains: []string{"shadow.example"}, Ports: []int{443}, Protocol: "tcp"},
+			},
+		},
+	}, EngineOptions{
+		SkipQemuLink: true,
+		Resolver:     spyRes,
+	})
+	if err != nil {
+		t.Fatalf("StartEngine shadow: %v", err)
+	}
+	defer engShadow.Close()
+
+	gsShadow, cleanupShadow := buildMockGuestStack(t, engShadow.ChEP)
+	defer cleanupShadow()
+
+	rcodeS, _ := queryGuestDNS(t, gsShadow, "shadow.example", dnsmessage.TypeA)
+	if rcodeS != dnsmessage.RCodeRefused {
+		t.Fatalf("expected REFUSED for shadowed allow rule, got %v", rcodeS)
+	}
+	if calls := spyRes.calls.Load(); calls != 0 {
+		t.Fatalf("expected 0 host DNS lookups for shadowed allow rule, got %d", calls)
+	}
+
+	// 2. Inspected HTTP edge cases:
+	// (a) CONNECT rejected before dialing (zero upstream dials)
+	// (b) Non-ASCII wire HTTP Host rejected before dialing
+	// (c) Persistent-conn early 413 on Expect: 100-continue (NO Connection: close) returns 413 + EOF promptly
+	// (d) Persistent-conn Upgrade with Content-Length (no body sent) rejects immediately without hanging
+	// (e) Late 100 Continue after ExpectContinueTimeout sends only ONE 100 Continue + delivers 200 OK
+	// (f) Ordinary large POST rejected early with 413 + close delivers the 413 cleanly
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	defer upLn.Close()
+	upAddr := upLn.Addr().String()
+
+	go func() {
+		for {
+			c, err := upLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				br := bufio.NewReader(conn)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				switch req.URL.Path {
+				case "/persist-413":
+					// Deliberately NO Connection: close (persistent HTTP/1.1 connection).
+					_, _ = io.WriteString(conn, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 7\r\n\r\ntoo-big")
+					// Keep socket open briefly to prove proxy does not hang waiting for guest body.
+					time.Sleep(500 * time.Millisecond)
+				case "/late-100":
+					// Wait longer than ExpectContinueTimeout, then send a late 100 Continue
+					// before reading the body and replying 200 OK.
+					time.Sleep(140 * time.Millisecond)
+					_, _ = io.WriteString(conn, "HTTP/1.1 100 Continue\r\n\r\n")
+					b, _ := io.ReadAll(req.Body)
+					_ = req.Body.Close()
+					body := "late100:" + string(b)
+					_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+				case "/early-413-no-expect":
+					// Immediately reject an ordinary large POST without reading its body and close.
+					_, _ = io.WriteString(conn, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 8\r\nConnection: close\r\n\r\nrejected")
+				default:
+					_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+				}
+			}(c)
+		}
+	}()
+
+	var httpDialCount atomic.Int32
+	inspectTrue := true
+	engHTTP, err := StartEngine(Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "r4-http-token",
+		Policy: PolicyConfig{
+			DefaultEgress: "deny",
+			InspectSNI:    &inspectTrue,
+			Egress:        []EgressRule{{Action: "allow", Domains: []string{"allowed.example"}, Ports: []int{80}}},
+		},
+	}, EngineOptions{
+		SkipQemuLink:          true,
+		ExpectContinueTimeout: 70 * time.Millisecond,
+		Resolver: &stubResolver{records: map[string][]net.IP{
+			"allowed.example": {net.ParseIP("93.184.216.34")},
+		}},
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			httpDialCount.Add(1)
+			var d net.Dialer
+			return d.DialContext(ctx, network, upAddr)
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartEngine HTTP: %v", err)
+	}
+	defer engHTTP.Close()
+
+	gsHTTP, cleanupHTTP := buildMockGuestStack(t, engHTTP.ChEP)
+	defer cleanupHTTP()
+
+	rcodeH, ipsH := queryGuestDNS(t, gsHTTP, "allowed.example", dnsmessage.TypeA)
+	if rcodeH != dnsmessage.RCodeSuccess || len(ipsH) != 1 {
+		t.Fatalf("DNS allowed.example: %v", rcodeH)
+	}
+	httpFake := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ipsH[0].As4()), Port: 80}
+
+	// (a) CONNECT must fail closed before dialing upstream.
+	cConn, err := gonet.DialTCP(gsHTTP, httpFake, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial CONNECT: %v", err)
+	}
+	_ = cConn.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(cConn, "CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n")
+	connOut, _ := io.ReadAll(cConn)
+	_ = cConn.Close()
+	if len(connOut) != 0 {
+		t.Fatalf("expected CONNECT to fail closed, got %q", string(connOut))
+	}
+	if dials := httpDialCount.Load(); dials != 0 {
+		t.Fatalf("expected 0 upstream dials for rejected CONNECT, got %d", dials)
+	}
+
+	// (b) Non-ASCII wire Host must fail closed before dialing upstream.
+	cUTF8, err := gonet.DialTCP(gsHTTP, httpFake, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial non-ASCII Host: %v", err)
+	}
+	_ = cUTF8.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(cUTF8, "GET / HTTP/1.1\r\nHost: faß.example\r\n\r\n")
+	utf8Out, _ := io.ReadAll(cUTF8)
+	_ = cUTF8.Close()
+	if len(utf8Out) != 0 {
+		t.Fatalf("expected non-ASCII Host to fail closed, got %q", string(utf8Out))
+	}
+	if dials := httpDialCount.Load(); dials != 0 {
+		t.Fatalf("expected 0 upstream dials for rejected non-ASCII Host, got %d", dials)
+	}
+
+	// (c) Persistent-conn early 413 on Expect: 100-continue with unsent body must NOT hang.
+	cP413, err := gonet.DialTCP(gsHTTP, httpFake, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial persist-413: %v", err)
+	}
+	_ = cP413.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(cP413, "POST /persist-413 HTTP/1.1\r\nHost: allowed.example\r\nExpect: 100-continue\r\nContent-Length: 4096\r\n\r\n")
+	p413Start := time.Now()
+	p413Out, _ := io.ReadAll(cP413)
+	_ = cP413.Close()
+	if !strings.Contains(string(p413Out), "413 Payload Too Large") || !strings.Contains(string(p413Out), "too-big") {
+		t.Fatalf("expected persistent-conn early 413 response, got %q", string(p413Out))
+	}
+	if elapsed := time.Since(p413Start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("persistent-conn early 413 took too long (%v); likely drained unsent body", elapsed)
+	}
+
+	// (d) Persistent-conn Upgrade with Content-Length and unsent body must reject immediately.
+	cUpg, err := gonet.DialTCP(gsHTTP, httpFake, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial Upgrade: %v", err)
+	}
+	_ = cUpg.SetDeadline(time.Now().Add(1500 * time.Millisecond))
+	_, _ = io.WriteString(cUpg, "POST /ws HTTP/1.1\r\nHost: allowed.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: 4096\r\n\r\n")
+	upgOut, upgErr := io.ReadAll(cUpg)
+	_ = cUpg.Close()
+	if len(upgOut) != 0 {
+		t.Fatalf("expected Upgrade to fail closed, got %q", string(upgOut))
+	}
+	if ne, ok := upgErr.(net.Error); ok && ne.Timeout() {
+		t.Fatalf("Upgrade rejection hung waiting on req.Body drain: %v", upgErr)
+	}
+
+	// (e) Late 100 Continue after ExpectContinueTimeout: guest waits for 100 Continue,
+	// receives synthetic 100 on timeout, uploads body, and does NOT receive a duplicate 100.
+	cLate, err := gonet.DialTCP(gsHTTP, httpFake, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial late-100: %v", err)
+	}
+	_ = cLate.SetDeadline(time.Now().Add(3 * time.Second))
+	_, _ = io.WriteString(cLate, "POST /late-100 HTTP/1.1\r\nHost: allowed.example\r\nExpect: 100-continue\r\nContent-Length: 9\r\nConnection: close\r\n\r\n")
+	lateBR := bufio.NewReader(cLate)
+	// Read first status block: must be 100 Continue (synthetic once timeout fires).
+	firstResp, err := http.ReadResponse(lateBR, nil)
+	if err != nil || firstResp.StatusCode != http.StatusContinue {
+		_ = cLate.Close()
+		t.Fatalf("expected initial 100 Continue, got resp=%v err=%v", firstResp, err)
+	}
+	// Now upload body after receiving 100 Continue.
+	if _, err := io.WriteString(cLate, "late-body"); err != nil {
+		_ = cLate.Close()
+		t.Fatalf("write late-100 body: %v", err)
+	}
+	// Next status block MUST be 200 OK (the origin's late 100 Continue must be suppressed).
+	finalResp, err := http.ReadResponse(lateBR, nil)
+	if err != nil {
+		_ = cLate.Close()
+		t.Fatalf("read final response after late 100: %v", err)
+	}
+	finalBody, _ := io.ReadAll(finalResp.Body)
+	_ = finalResp.Body.Close()
+	_ = cLate.Close()
+	if finalResp.StatusCode != http.StatusOK || string(finalBody) != "late100:late-body" {
+		t.Fatalf("expected single 100 + 200 late100:late-body, got status=%d body=%q", finalResp.StatusCode, string(finalBody))
+	}
+
+	// (f) Ordinary large POST without Expect rejected early with 413 delivers 413 cleanly.
+	cOrd413, err := gonet.DialTCP(gsHTTP, httpFake, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial early-413-no-expect: %v", err)
+	}
+	_ = cOrd413.SetDeadline(time.Now().Add(3 * time.Second))
+	// Declare a large Content-Length and stream chunks slowly so origin rejects mid-upload.
+	_, _ = io.WriteString(cOrd413, "POST /early-413-no-expect HTTP/1.1\r\nHost: allowed.example\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n")
+	go func() {
+		chunk := bytes.Repeat([]byte("a"), 8192)
+		for i := 0; i < 64; i++ {
+			if _, werr := cOrd413.Write(chunk); werr != nil {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	ord413Out, _ := io.ReadAll(cOrd413)
+	_ = cOrd413.Close()
+	if !strings.Contains(string(ord413Out), "413 Payload Too Large") || !strings.Contains(string(ord413Out), "rejected") {
+		t.Fatalf("expected early 413 response on ordinary upload, got %q", string(ord413Out))
+	}
+
+	// 3. FakeIP TCP on port 443 with earlier explicit CIDR allow skips SNI inspection for
+	// CIDR-authorized IPs, while still enforcing strict SNI inspection for domain-authorized IPs.
+	raw443Ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen raw443: %v", err)
+	}
+	defer raw443Ln.Close()
+	go func() {
+		for {
+			c, err := raw443Ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.WriteString(conn, "SSH-2.0-RAW443\r\n")
+			}(c)
+		}
+	}()
+
+	engCIDR443, err := StartEngine(Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "r4-cidr443-token",
+		Policy: PolicyConfig{
+			DefaultEgress: "deny",
+			InspectSNI:    &inspectTrue,
+			Egress: []EgressRule{
+				{Action: "allow", CIDRs: []string{"93.184.216.34/32"}, Ports: []int{443}},
+				{Action: "allow", Domains: []string{"cidr443.example", "dom443.example"}, Ports: []int{443}},
+			},
+		},
+	}, EngineOptions{
+		SkipQemuLink: true,
+		Resolver: &stubResolver{records: map[string][]net.IP{
+			"cidr443.example": {net.ParseIP("93.184.216.34")},
+			"dom443.example":  {net.ParseIP("93.184.216.99")},
+		}},
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, raw443Ln.Addr().String())
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartEngine cidr443: %v", err)
+	}
+	defer engCIDR443.Close()
+
+	gsC443, cleanupC443 := buildMockGuestStack(t, engCIDR443.ChEP)
+	defer cleanupC443()
+
+	_, ipsCIDR443 := queryGuestDNS(t, gsC443, "cidr443.example", dnsmessage.TypeA)
+	cRawOK, err := gonet.DialTCP(gsC443, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ipsCIDR443[0].As4()), Port: 443}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial cidr443.example: %v", err)
+	}
+	_ = cRawOK.SetDeadline(time.Now().Add(2 * time.Second))
+	rawBanner, _ := io.ReadAll(cRawOK)
+	_ = cRawOK.Close()
+	if string(rawBanner) != "SSH-2.0-RAW443\r\n" {
+		t.Fatalf("expected CIDR-authorized FakeIP port 443 server-speaks-first banner, got %q", string(rawBanner))
+	}
+
+	_, ipsDom443 := queryGuestDNS(t, gsC443, "dom443.example", dnsmessage.TypeA)
+	cRawBlocked, err := gonet.DialTCP(gsC443, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ipsDom443[0].As4()), Port: 443}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial dom443.example: %v", err)
+	}
+	_ = cRawBlocked.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(cRawBlocked, "SSH-2.0-CLIENT\r\n")
+	domBanner, _ := io.ReadAll(cRawBlocked)
+	_ = cRawBlocked.Close()
+	if len(domBanner) != 0 {
+		t.Fatalf("expected domain-only port 443 non-TLS traffic to remain blocked, got %q", string(domBanner))
+	}
+
+	// 4. spliceBidirectional must close both endpoints on hard write error so opposite side exits immediately.
+	a1, a2 := net.Pipe()
+	b1, b2 := net.Pipe()
+	defer a2.Close()
+	defer b2.Close()
+	spliceDone := make(chan struct{})
+	go func() {
+		spliceBidirectional(a1, failingWriteConn{b1})
+		close(spliceDone)
+	}()
+	// Trigger a write error on b1 by sending bytes from a2 while b2 stays silent.
+	_, _ = a2.Write([]byte("trigger"))
+	select {
+	case <-spliceDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("spliceBidirectional hung after hard io.Copy error instead of closing both endpoints")
+	}
+
+	// 5. DNSServer.Close() must close active TCP DNS connections immediately.
+	engDNS, err := StartEngine(Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "r4-dns-token",
+		Policy:        PolicyConfig{DefaultEgress: "deny"},
+	}, EngineOptions{SkipQemuLink: true})
+	if err != nil {
+		t.Fatalf("StartEngine DNS close: %v", err)
+	}
+	gsDNS, cleanupDNS := buildMockGuestStack(t, engDNS.ChEP)
+	defer cleanupDNS()
+
+	cDNS, err := gonet.DialTCP(gsDNS, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{10, 0, 2, 3}), Port: 53}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial TCP DNS: %v", err)
+	}
+	defer cDNS.Close()
+	// Give the TCP DNS handler a moment to accept and register the connection.
+	time.Sleep(50 * time.Millisecond)
+	engDNS.Close()
+	_ = cDNS.SetReadDeadline(time.Now().Add(1 * time.Second))
+	var dnsBuf [1]byte
+	if _, rerr := cDNS.Read(dnsBuf[:]); rerr == nil {
+		t.Fatal("expected active TCP DNS connection to close on Engine.Close()")
+	} else if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+		t.Fatalf("expected immediate close of active TCP DNS connection on Close(), got timeout: %v", rerr)
+	}
+
+	// 6. Unix socket GuestForward ("unix:<path>", HostPort: 0) relays guest TCP to host Unix socket.
+	if runtime.GOOS != "windows" {
+		sockPath := filepath.Join(t.TempDir(), "smb.sock")
+		uLn, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatalf("listen unix guest-forward target: %v", err)
+		}
+		defer uLn.Close()
+		go func() {
+			for {
+				c, err := uLn.Accept()
+				if err != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					buf := make([]byte, 32)
+					n, err := conn.Read(buf)
+					if err == nil {
+						_, _ = conn.Write([]byte("unix:" + string(buf[:n])))
+					}
+				}(c)
+			}
+		}()
+
+		engUnixFwd, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r4-unixfwd-token",
+			Policy:        PolicyConfig{DefaultEgress: "deny"},
+			GuestForwards: []GuestForward{{
+				GuestIP:   "10.0.2.4",
+				GuestPort: 445,
+				HostAddr:  "unix:" + sockPath,
+				HostPort:  0,
+			}},
+		}, EngineOptions{SkipQemuLink: true})
+		if err != nil {
+			t.Fatalf("StartEngine unix GuestForward: %v", err)
+		}
+		defer engUnixFwd.Close()
+
+		gsUF, cleanupUF := buildMockGuestStack(t, engUnixFwd.ChEP)
+		defer cleanupUF()
+
+		cUF, err := gonet.DialTCP(gsUF, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{10, 0, 2, 4}), Port: 445}, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("dial unix GuestForward: %v", err)
+		}
+		_ = cUF.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = io.WriteString(cUF, "hello")
+		ufOut, _ := io.ReadAll(cUF)
+		_ = cUF.Close()
+		if string(ufOut) != "unix:hello" {
+			t.Fatalf("expected unix GuestForward echo 'unix:hello', got %q", string(ufOut))
+		}
 	}
 }
 

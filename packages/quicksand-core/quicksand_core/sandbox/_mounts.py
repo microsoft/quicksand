@@ -99,7 +99,9 @@ class _MountMixin(_SandboxProtocol):
     def _ensure_smb_server(self) -> SMBServer:
         """Lazily start the SMB server on first mount."""
         if self._smb_server is None:
-            self._smb_server = create_smb_server(force_tcp=self.config.network_policy is not None)
+            self._smb_server = create_smb_server(
+                for_netstack=self.config.network_policy is not None
+            )
             self._smb_server.start()
         return self._smb_server
 

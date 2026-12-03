@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -67,8 +68,8 @@ func extractSNIFromHandshakeErr(hsRecord []byte) (string, error) {
 		return "", errors.New("not a TLS ClientHello")
 	}
 	hsLen := int(hsRecord[1])<<16 | int(hsRecord[2])<<8 | int(hsRecord[3])
-	if len(hsRecord) < 4+hsLen {
-		return "", errors.New("truncated TLS ClientHello")
+	if len(hsRecord) != 4+hsLen {
+		return "", errors.New("malformed TLS ClientHello length")
 	}
 	hs := hsRecord[4 : 4+hsLen]
 
@@ -85,26 +86,36 @@ func extractSNIFromHandshakeErr(hsRecord []byte) (string, error) {
 	}
 	// cipher_suites
 	cipherLen := int(binary.BigEndian.Uint16(hs[pos : pos+2]))
+	if cipherLen == 0 || cipherLen%2 != 0 {
+		return "", errors.New("invalid TLS ClientHello cipher_suites length")
+	}
 	pos += 2 + cipherLen
 	if len(hs) < pos+1 {
 		return "", errors.New("truncated TLS ClientHello cipher_suites")
 	}
 	// compression_methods
 	compLen := int(hs[pos])
+	if compLen == 0 {
+		return "", errors.New("invalid TLS ClientHello compression_methods length")
+	}
 	pos += 1 + compLen
 	if len(hs) < pos+2 {
 		return "", errors.New("truncated TLS ClientHello compression_methods")
 	}
-	// extensions
+	// extensions: must consume the remainder of the ClientHello message exactly.
 	extTotalLen := int(binary.BigEndian.Uint16(hs[pos : pos+2]))
 	pos += 2
-	if pos+extTotalLen > len(hs) {
-		return "", errors.New("truncated TLS ClientHello extensions")
+	if pos+extTotalLen != len(hs) {
+		return "", errors.New("malformed TLS ClientHello extensions length")
 	}
 	end := pos + extTotalLen
 
 	var foundSNI string
-	for pos+4 <= end {
+	seenSNIExt := false
+	for pos < end {
+		if end-pos < 4 {
+			return "", errors.New("truncated TLS ClientHello extension header")
+		}
 		extType := binary.BigEndian.Uint16(hs[pos : pos+2])
 		extLen := int(binary.BigEndian.Uint16(hs[pos+2 : pos+4]))
 		pos += 4
@@ -117,32 +128,40 @@ func extractSNIFromHandshakeErr(hsRecord []byte) (string, error) {
 			return "", errTLSClientHelloECH
 		}
 		if extType == 0x0000 { // server_name extension
+			if seenSNIExt {
+				return "", errors.New("duplicate TLS SNI extension")
+			}
+			seenSNIExt = true
 			ext := hs[pos : pos+extLen]
 			if len(ext) < 2 {
 				return "", errors.New("malformed TLS SNI extension")
 			}
 			listLen := int(binary.BigEndian.Uint16(ext[0:2]))
-			if listLen+2 > len(ext) {
-				return "", errors.New("truncated TLS SNI list")
+			if listLen == 0 || 2+listLen != len(ext) {
+				return "", errors.New("malformed TLS SNI list length")
 			}
 			p := 2
 			listEnd := 2 + listLen
-			for p+3 <= listEnd {
+			seenHostName := false
+			for p < listEnd {
+				if listEnd-p < 3 {
+					return "", errors.New("truncated TLS SNI entry header")
+				}
 				nameType := ext[p]
 				nameLen := int(binary.BigEndian.Uint16(ext[p+1 : p+3]))
 				p += 3
-				if p+nameLen > listEnd {
+				if nameLen == 0 || p+nameLen > listEnd {
 					return "", errors.New("truncated TLS SNI entry")
 				}
 				if nameType == 0x00 { // host_name
+					if seenHostName {
+						return "", errors.New("duplicate TLS SNI host_name entry")
+					}
+					seenHostName = true
 					rawName := string(ext[p : p+nameLen])
 					norm := normalizeDomain(rawName)
-					if norm == "" || strings.ContainsAny(norm, " \t\r\n/:@") {
+					if !isValidASCIIHostname(norm) {
 						return "", errors.New("invalid TLS SNI hostname")
-					}
-					if foundSNI != "" && foundSNI != norm {
-						// Ambiguous multiple distinct host_name entries.
-						return "", errors.New("multiple distinct TLS SNI hostnames")
 					}
 					foundSNI = norm
 				}
@@ -256,12 +275,43 @@ func isHTTPToken(s string) bool {
 	return true
 }
 
+func isValidASCIIHostname(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			ok := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+			if !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func normalizeAuthorityHost(raw string) (string, error) {
 	val := strings.TrimSpace(raw)
 	if val == "" {
 		return "", errors.New("empty HTTP host")
 	}
-	if strings.ContainsAny(val, " \t\r\n/@\\") {
+	// Reject non-ASCII bytes and control/whitespace characters on the wire so
+	// policy checks and Go's net/http serializer always see the exact same
+	// ASCII authority (preventing PunycodeHostPort rewrites after authorization).
+	for i := 0; i < len(val); i++ {
+		if val[i] <= 0x20 || val[i] >= 0x7f {
+			return "", fmt.Errorf("non-ASCII or invalid character in HTTP host %q", raw)
+		}
+	}
+	if strings.ContainsAny(val, "/@\\") {
 		return "", fmt.Errorf("invalid HTTP host %q", raw)
 	}
 	if h, portStr, err := net.SplitHostPort(val); err == nil {
@@ -279,9 +329,12 @@ func normalizeAuthorityHost(raw string) (string, error) {
 	} else if strings.Contains(val, ":") {
 		return "", fmt.Errorf("malformed HTTP host %q", raw)
 	}
+	if addr, err := netip.ParseAddr(val); err == nil {
+		return addr.Unmap().String(), nil
+	}
 	norm := normalizeDomain(val)
-	if norm == "" {
-		return "", fmt.Errorf("empty normalized HTTP host %q", raw)
+	if !isValidASCIIHostname(norm) {
+		return "", fmt.Errorf("invalid HTTP hostname %q", raw)
 	}
 	return norm, nil
 }
@@ -304,7 +357,10 @@ func parseHTTPHeaderBlockHost(data []byte) (string, error) {
 		return "", errors.New("malformed HTTP request line")
 	}
 	method, target, version := parts[0], parts[1], parts[2]
-	if method == "PRI" || !isHTTPToken(method) {
+	// Reject HTTP/2 prior-knowledge ("PRI") and CONNECT tunneling in inspected
+	// HTTP mode — CONNECT transitions to an unframed bidirectional tunnel that
+	// cannot be inspected per-request.
+	if method == "PRI" || method == "CONNECT" || !isHTTPToken(method) {
 		return "", fmt.Errorf("unsupported HTTP method %q", method)
 	}
 	if version != "HTTP/1.1" && version != "HTTP/1.0" {
@@ -380,19 +436,11 @@ func parseHTTPHeaderBlockHost(data []byte) (string, error) {
 		return "", err
 	}
 
-	// Per RFC 9110 §7.2 / RFC 9112 §3.2, if request-target is authority-form (CONNECT)
-	// or carries a host component (absolute-form or scheme-relative target parsed by
-	// net/http.ReadRequest), its host MUST match the Host header. Origin-form targets
-	// such as "/login?next=https://example.org/" have u.Host == "" and are valid.
-	if method == "CONNECT" {
-		targetHost, err := normalizeAuthorityHost(target)
-		if err != nil {
-			return "", fmt.Errorf("invalid CONNECT authority %q: %w", target, err)
-		}
-		if targetHost != normHost {
-			return "", fmt.Errorf("CONNECT target %q conflicts with Host %q", targetHost, normHost)
-		}
-	} else if target != "*" {
+	// Per RFC 9110 §7.2 / RFC 9112 §3.2, if request-target carries a host component
+	// (absolute-form or scheme-relative target parsed by net/http.ReadRequest), its
+	// host MUST match the Host header. Origin-form targets such as
+	// "/login?next=https://example.org/" have u.Host == "" and are valid.
+	if target != "*" {
 		u, err := url.ParseRequestURI(target)
 		if err != nil {
 			return "", fmt.Errorf("invalid HTTP request target %q: %w", target, err)
@@ -427,8 +475,10 @@ func readBoundedHTTPHeaderBlock(
 	requireCRLF bool,
 	label string,
 ) ([]byte, error) {
-	_ = conn.SetReadDeadline(time.Now().Add(timeout))
-	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
+	if timeout > 0 {
+		_ = conn.SetReadDeadline(time.Now().Add(timeout))
+		defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
+	}
 
 	var raw bytes.Buffer
 	continued := false

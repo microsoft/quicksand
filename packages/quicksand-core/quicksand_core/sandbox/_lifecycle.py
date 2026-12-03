@@ -162,6 +162,11 @@ class _LifecycleMixin(_SandboxProtocol):
         # Start the host-side userspace network stack when a NetworkPolicy is
         # configured, or fall back to the macOS DNS proxy for stock SLIRP.
         if self.config.network_policy is not None:
+            if self.config.host_dns_proxy is True:
+                logger.warning(
+                    "host_dns_proxy=True is superseded when network_policy is set; "
+                    "quicksand-net already resolves DNS via the host OS resolver."
+                )
             self._start_netstack()
         else:
             self._maybe_start_dns_proxy()
@@ -225,15 +230,26 @@ class _LifecycleMixin(_SandboxProtocol):
         from ..host.netstack import HostNetStack
 
         guest_forwards: list[tuple[str, int, str, int]] = []
-        if self._smb_server is not None and self._smb_server.port > 0:
-            guest_forwards.append(
-                (
-                    NetworkConstants.GUESTFWD_SMB_IP,
-                    NetworkConstants.GUESTFWD_SMB_PORT,
-                    NetworkConstants.LOCALHOST,
-                    self._smb_server.port,
+        if self._smb_server is not None:
+            smb_socket_path = getattr(self._smb_server, "socket_path", None)
+            if smb_socket_path is not None:
+                guest_forwards.append(
+                    (
+                        NetworkConstants.GUESTFWD_SMB_IP,
+                        NetworkConstants.GUESTFWD_SMB_PORT,
+                        f"unix:{smb_socket_path}",
+                        0,
+                    )
                 )
-            )
+            elif self._smb_server.port > 0:
+                guest_forwards.append(
+                    (
+                        NetworkConstants.GUESTFWD_SMB_IP,
+                        NetworkConstants.GUESTFWD_SMB_PORT,
+                        NetworkConstants.LOCALHOST,
+                        self._smb_server.port,
+                    )
+                )
         for f in self.config.guest_forwards:
             assert f.guest.address is not None
             guest_forwards.append((f.guest.address, f.guest.port, f.host.address, f.host.port))

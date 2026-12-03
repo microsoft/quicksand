@@ -17,6 +17,7 @@ import logging
 import os
 import secrets
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -312,37 +313,64 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
     privileges are required.
     """
 
-    def __init__(self) -> None:
+    MAX_CONNECTIONS = 64
+
+    def __init__(self, *, max_connections: int = MAX_CONNECTIONS) -> None:
         super().__init__()
         self._port_value = 0
+        self._max_connections = max_connections
         self._server_sock: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
         self._stopping = threading.Event()
-        self._conn_threads: list[threading.Thread] = []
+        self._conn_lock = threading.Lock()
+        self._active_conns: set[socket.socket] = set()
+        self._conn_threads: set[threading.Thread] = set()
 
     @property
     def port(self) -> int:
         return self._port_value
 
-    def start(self) -> None:
-        super().start()
+    @property
+    def socket_path(self) -> Path | None:
+        """Unix domain socket path when serving over AF_UNIX, else None."""
+        return None
+
+    def _bind_server_socket(self) -> socket.socket:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", 0))
         sock.listen(8)
-        sock.settimeout(0.2)
         self._port_value = sock.getsockname()[1]
+        return sock
+
+    def _configure_client_socket(self, conn: socket.socket) -> None:
+        # SMB is request/response with small frames; disable Nagle so the
+        # guest does not stall waiting on a delayed response (e.g. a WRITE
+        # ack), which otherwise shows up as a CIFS request timeout.
+        with contextlib.suppress(OSError):
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+    def _cleanup_server_socket(self) -> None:
+        pass
+
+    def _log_started(self) -> None:
+        logger.info(
+            "QuicksandSMBTCPServer listening on 127.0.0.1:%d (config=%s)",
+            self._port_value,
+            self._config_path,
+        )
+
+    def start(self) -> None:
+        super().start()
+        sock = self._bind_server_socket()
+        sock.settimeout(0.2)
         self._server_sock = sock
         self._stopping.clear()
         self._accept_thread = threading.Thread(
             target=self._accept_loop, args=(sock,), name="quicksand-smb-accept", daemon=True
         )
         self._accept_thread.start()
-        logger.info(
-            "QuicksandSMBTCPServer listening on 127.0.0.1:%d (config=%s)",
-            self._port_value,
-            self._config_path,
-        )
+        self._log_started()
 
     def stop(self) -> None:
         self._stopping.set()
@@ -357,11 +385,27 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
         if self._accept_thread is not None:
             self._accept_thread.join(timeout=5)
             self._accept_thread = None
+
+        with self._conn_lock:
+            active_conns = list(self._active_conns)
+            conn_threads = list(self._conn_threads)
+        for conn in active_conns:
+            with contextlib.suppress(OSError):
+                conn.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                conn.close()
+        for t in conn_threads:
+            t.join(timeout=2)
+        with self._conn_lock:
+            self._active_conns.clear()
+            self._conn_threads.clear()
+
+        self._cleanup_server_socket()
         self._port_value = 0
         super().stop()
 
     def get_guestfwd_cmd(self) -> None:
-        # Reached directly via the slirp gateway; no guestfwd tunnel.
+        # Reached directly via the slirp gateway or quicksand-net guest_forward.
         return None
 
     def _accept_loop(self, sock: socket.socket) -> None:
@@ -375,11 +419,19 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
             except OSError:
                 break  # listener closed during stop()
 
-            # SMB is request/response with small frames; disable Nagle so the
-            # guest does not stall waiting on a delayed response (e.g. a WRITE
-            # ack), which otherwise shows up as a CIFS request timeout.
-            with contextlib.suppress(OSError):
-                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            with self._conn_lock:
+                if self._stopping.is_set() or len(self._active_conns) >= self._max_connections:
+                    if not self._stopping.is_set():
+                        logger.warning(
+                            "SMB server reached max concurrent connections (%d); dropping peer",
+                            self._max_connections,
+                        )
+                    with contextlib.suppress(OSError):
+                        conn.close()
+                    continue
+                self._active_conns.add(conn)
+
+            self._configure_client_socket(conn)
 
             def _serve(conn: socket.socket = conn) -> None:
                 try:
@@ -391,19 +443,87 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
                 finally:
                     with contextlib.suppress(OSError):
                         conn.close()
+                    with self._conn_lock:
+                        self._active_conns.discard(conn)
+                        self._conn_threads.discard(threading.current_thread())
 
             t = threading.Thread(target=_serve, name="quicksand-smb-conn", daemon=True)
+            with self._conn_lock:
+                if self._stopping.is_set():
+                    self._active_conns.discard(conn)
+                    with contextlib.suppress(OSError):
+                        conn.close()
+                    break
+                self._conn_threads.add(t)
             t.start()
-            self._conn_threads.append(t)
-            # Drop references to finished handler threads.
-            self._conn_threads = [t for t in self._conn_threads if t.is_alive()]
 
 
-def create_smb_server(*, force_tcp: bool = False) -> SMBServer:
+class QuicksandSMBUnixServer(QuicksandSMBTCPServer):
+    """Pure-Python SMB3 server listening on a private mode-0600 Unix domain socket.
+
+    Used on macOS and Linux when ``network_policy`` replaces QEMU SLIRP with
+    ``quicksand-net``, preserving the zero-host-TCP-ports invariant while
+    supporting concurrent guest CIFS connections via ``quicksand-net``'s
+    ``unix:<path>`` guest forward.
+    """
+
+    def __init__(self, *, max_connections: int = QuicksandSMBTCPServer.MAX_CONNECTIONS) -> None:
+        super().__init__(max_connections=max_connections)
+        self._socket_dir: Path | None = None
+        self._socket_path: Path | None = None
+
+    @property
+    def socket_path(self) -> Path | None:
+        return self._socket_path
+
+    def _bind_server_socket(self) -> socket.socket:
+        # Use /tmp when available so sun_path stays well under macOS's 104-byte SUN_LEN.
+        short_base = "/tmp" if Path("/tmp").is_dir() else None
+        sock_dir = Path(tempfile.mkdtemp(prefix="qs-smb-", dir=short_base))
+        os.chmod(sock_dir, 0o700)
+        sock_path = sock_dir / "s.sock"
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.bind(str(sock_path))
+            os.chmod(sock_path, 0o600)
+            sock.listen(8)
+        except Exception:
+            with contextlib.suppress(OSError):
+                sock.close()
+            shutil.rmtree(sock_dir, ignore_errors=True)
+            raise
+        self._socket_dir = sock_dir
+        self._socket_path = sock_path
+        return sock
+
+    def _configure_client_socket(self, conn: socket.socket) -> None:
+        # TCP_NODELAY does not apply to AF_UNIX sockets.
+        pass
+
+    def _cleanup_server_socket(self) -> None:
+        if self._socket_path is not None:
+            with contextlib.suppress(OSError):
+                self._socket_path.unlink()
+            self._socket_path = None
+        if self._socket_dir is not None:
+            shutil.rmtree(self._socket_dir, ignore_errors=True)
+            self._socket_dir = None
+
+    def _log_started(self) -> None:
+        logger.info(
+            "QuicksandSMBUnixServer listening on %s (config=%s)",
+            self._socket_path,
+            self._config_path,
+        )
+
+
+def create_smb_server(*, for_netstack: bool = False) -> SMBServer:
     """Factory: returns the appropriate SMBServer for the current platform.
 
-    - ``force_tcp=True``: always returns ``QuicksandSMBTCPServer`` (loopback
-      TCP listener), used when ``quicksand-net`` relays SMB over TCP.
+    - ``for_netstack=True``: returns ``QuicksandSMBUnixServer`` (private Unix
+      domain socket, zero host TCP ports) on macOS/Linux, or
+      ``QuicksandSMBTCPServer`` (loopback TCP listener) on Windows, relayed by
+      ``quicksand-net``'s SMB guest forward.
     - Windows: the pure-Python ``QuicksandSMBTCPServer`` (loopback TCP listener),
       which needs no Administrator rights. The native ``WindowsSMBServer``
       (PowerShell ``New-SmbShare``) is available as an opt-in via
@@ -412,8 +532,10 @@ def create_smb_server(*, force_tcp: bool = False) -> SMBServer:
     - macOS/Linux: the pure-Python ``QuicksandSMBServer`` spawned per connection
       by QEMU guestfwd (no TCP port).
     """
-    if force_tcp:
-        return QuicksandSMBTCPServer()
+    if for_netstack:
+        if sys.platform == "win32":
+            return QuicksandSMBTCPServer()
+        return QuicksandSMBUnixServer()
 
     if sys.platform == "win32":
         if os.environ.get("QUICKSAND_WINDOWS_NATIVE_SMB") == "1":

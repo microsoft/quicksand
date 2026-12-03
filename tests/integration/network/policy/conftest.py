@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -28,6 +30,12 @@ GUEST_FWD_PORT = 8081
 GUEST_INGRESS_PORT = 8090
 
 
+def _skip_or_fail_live(reason: str) -> None:
+    if os.environ.get("QUICKSAND_NET_REQUIRE_LIVE") == "1":
+        pytest.fail(f"QUICKSAND_NET_REQUIRE_LIVE=1: {reason}")
+    pytest.skip(reason)
+
+
 class _EchoPathHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         body = f"host-ok:{self.path}\n".encode()
@@ -44,6 +52,25 @@ class _EchoPathHandler(BaseHTTPRequestHandler):
 @pytest.fixture(scope="module")
 def host_http_server():
     server = ThreadingHTTPServer(("127.0.0.1", 0), _EchoPathHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture(scope="module")
+def host_port80_server():
+    """Controlled loopback HTTP server on port 80 when host privileges allow it."""
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", 80), _EchoPathHandler)
+    except OSError as exc:
+        if os.environ.get("QUICKSAND_NET_REQUIRE_LIVE") == "1" and sys.platform == "linux":
+            pytest.fail(
+                f"QUICKSAND_NET_REQUIRE_LIVE=1 on Linux requires binding 127.0.0.1:80: {exc}"
+            )
+        yield None
+        return
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     yield server
@@ -78,14 +105,14 @@ def initial_policy() -> NetworkPolicy:
 @pytest_asyncio.fixture(scope="module")
 async def policy_sandbox(real_image, real_kernel, host_http_server, policy_mount_dir: Path):
     if not has_qemu():
-        pytest.skip("QEMU not installed")
+        _skip_or_fail_live("QEMU not installed")
 
     try:
         from quicksand_net import get_binary_path
 
         get_binary_path()
-    except (ImportError, FileNotFoundError):
-        pytest.skip("quicksand-net binary not available")
+    except (ImportError, FileNotFoundError) as exc:
+        _skip_or_fail_live(f"quicksand-net binary not available: {exc}")
 
     sandbox = Sandbox(
         image=get_vm_type(),

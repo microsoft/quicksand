@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -109,9 +110,11 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 			s.Close()
 			return nil, fmt.Errorf("guest_forwards[%d]: invalid IPv4 guest_ip %q", i, gf.GuestIP)
 		}
-		if gf.GuestPort == 0 || gf.HostAddr == "" || gf.HostPort == 0 {
+		isUnix := strings.HasPrefix(gf.HostAddr, "unix:")
+		unixPath := strings.TrimPrefix(gf.HostAddr, "unix:")
+		if gf.GuestPort == 0 || gf.HostAddr == "" || (isUnix && (unixPath == "" || gf.HostPort != 0)) || (!isUnix && gf.HostPort == 0) {
 			s.Close()
-			return nil, fmt.Errorf("guest_forwards[%d]: guest_port, host_addr, and host_port are required", i)
+			return nil, fmt.Errorf("guest_forwards[%d]: invalid target (expected host_addr+host_port or unix:<path> with host_port=0)", i)
 		}
 		if _, dup := seen[ip]; !dup {
 			seen[ip] = struct{}{}

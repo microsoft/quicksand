@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"sync"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -22,16 +23,21 @@ type HostResolver interface {
 	LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error)
 }
 
+const dnsTCPTimeout = 10 * time.Second
+
 // DNSServer answers guest DNS queries on 10.0.2.3:53 (UDP + TCP), enforcing
 // egress domain policy and returning synthetic 198.18.x.y A records.
 type DNSServer struct {
-	policy   *PolicyEngine
-	fakeIPs  *FakeIPPool
-	resolver HostResolver
-	udpConn  *gonet.UDPConn
-	tcpLn    *gonet.TCPListener
-	sem      chan struct{}
-	cancel   context.CancelFunc
+	policy     *PolicyEngine
+	fakeIPs    *FakeIPPool
+	resolver   HostResolver
+	udpConn    *gonet.UDPConn
+	tcpLn      *gonet.TCPListener
+	sem        chan struct{}
+	cancel     context.CancelFunc
+	tcpConnsMu sync.Mutex
+	tcpConns   map[net.Conn]struct{}
+	closed     bool
 }
 
 // StartDNSServer starts UDP and TCP DNS listeners inside s at dnsIP:53.
@@ -75,13 +81,14 @@ func StartDNSServer(
 		tcpLn:    tcpLn,
 		sem:      make(chan struct{}, maxWorkers),
 		cancel:   cancel,
+		tcpConns: make(map[net.Conn]struct{}),
 	}
 	go srv.serveUDP(ctx)
 	go srv.serveTCP(ctx)
 	return srv, nil
 }
 
-// Close shuts down both DNS listeners.
+// Close shuts down both DNS listeners and terminates active TCP DNS sessions.
 func (d *DNSServer) Close() {
 	d.cancel()
 	if d.udpConn != nil {
@@ -89,6 +96,17 @@ func (d *DNSServer) Close() {
 	}
 	if d.tcpLn != nil {
 		_ = d.tcpLn.Close()
+	}
+	d.tcpConnsMu.Lock()
+	d.closed = true
+	conns := make([]net.Conn, 0, len(d.tcpConns))
+	for c := range d.tcpConns {
+		conns = append(conns, c)
+	}
+	d.tcpConns = make(map[net.Conn]struct{})
+	d.tcpConnsMu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
 	}
 }
 
@@ -147,10 +165,25 @@ func (d *DNSServer) serveTCP(ctx context.Context) {
 }
 
 func (d *DNSServer) handleTCPConn(ctx context.Context, conn net.Conn) {
-	defer conn.Close()
+	d.tcpConnsMu.Lock()
+	if d.closed {
+		d.tcpConnsMu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	d.tcpConns[conn] = struct{}{}
+	d.tcpConnsMu.Unlock()
+
+	defer func() {
+		d.tcpConnsMu.Lock()
+		delete(d.tcpConns, conn)
+		d.tcpConnsMu.Unlock()
+		_ = conn.Close()
+	}()
+
 	var lenBuf [2]byte
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		_ = conn.SetReadDeadline(time.Now().Add(dnsTCPTimeout))
 		if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
 			return
 		}
@@ -167,6 +200,7 @@ func (d *DNSServer) handleTCPConn(ctx context.Context, conn net.Conn) {
 			return
 		}
 		binary.BigEndian.PutUint16(lenBuf[:], uint16(len(resp)))
+		_ = conn.SetWriteDeadline(time.Now().Add(dnsTCPTimeout))
 		if _, err := writeAll(conn, lenBuf[:], resp); err != nil {
 			return
 		}

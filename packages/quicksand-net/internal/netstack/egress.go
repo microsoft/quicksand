@@ -427,8 +427,14 @@ func (h *EgressHandler) proxyGuestForward(r *tcp.ForwarderRequest, fwd GuestForw
 	go func() {
 		defer func() { <-h.guestFwdSem }()
 		defer guestConn.Close()
-		target := net.JoinHostPort(fwd.HostAddr, strconv.Itoa(int(fwd.HostPort)))
-		upstream, err := h.dialCtx(context.Background(), "tcp", target)
+		var upstream net.Conn
+		var err error
+		if strings.HasPrefix(fwd.HostAddr, "unix:") {
+			upstream, err = h.dialCtx(context.Background(), "unix", strings.TrimPrefix(fwd.HostAddr, "unix:"))
+		} else {
+			target := net.JoinHostPort(fwd.HostAddr, strconv.Itoa(int(fwd.HostPort)))
+			upstream, err = h.dialCtx(context.Background(), "tcp", target)
+		}
 		if err != nil {
 			return
 		}
@@ -597,9 +603,22 @@ func (h *EgressHandler) proxyDomainTCP(
 		defer releaseLease()
 		defer guestConn.Close()
 
+		// When inspect_sni is enabled on port 80/443 AND an explicit CIDR allow
+		// rule precedes the matched domain rule, resolve candidates first BEFORE
+		// consuming application bytes. If a resolved IP is authorized by that
+		// explicit CIDR allow rule, dial and splice directly (matching literal-IP
+		// behavior). Domain-authorized candidates still fall through to strict L7
+		// HTTP Host / TLS SNI inspection below.
+		if h.policy.InspectSNI() && (port == 80 || port == 443) &&
+			h.policy.HasPrecedingCIDRAllow("tcp", port, dec.RuleIndex) {
+			if handled := h.tryDialExplicitCIDRDomainTCP(guestConn, domain, port); handled {
+				return
+			}
+		}
+
 		// On HTTP port 80 with inspect_sni enabled, inspect EVERY HTTP/1.x request on
 		// the connection (blocking keep-alive Host switching, duplicate Host, absolute-form
-		// mismatch, HTTP Upgrades, and HTTP/2 prior-knowledge bypasses).
+		// mismatch, HTTP Upgrades, CONNECT tunneling, and HTTP/2 prior-knowledge bypasses).
 		if h.policy.InspectSNI() && port == 80 {
 			h.proxyInspectedHTTP(guestConn, domain, netip.Addr{}, port, dec.Reason)
 			return
@@ -710,6 +729,180 @@ func (h *EgressHandler) proxyDomainTCP(
 		})
 		spliceBidirectional(clientReader, upstream)
 	}()
+}
+
+// tryDialExplicitCIDRDomainTCP checks whether domain resolves to a candidate IP
+// authorized by an explicit CIDR allow rule (which exempts the flow from L7
+// TLS/HTTP inspection) before consuming application bytes from guestConn.
+// Returns true if the connection has been fully handled (spliced or terminally
+// denied/failed), or false if a domain-authorized candidate remains and should
+// proceed to L7 inspection.
+func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
+	guestConn *gonet.TCPConn,
+	domain string,
+	port uint16,
+) bool {
+	dialCtx, dialCancel := context.WithCancel(context.Background())
+	defer dialCancel()
+
+	flow := &activeFlow{
+		proto:      "tcp",
+		domain:     domain,
+		dstPort:    port,
+		dialCancel: dialCancel,
+		guestConn:  guestConn,
+	}
+	unreg := h.registerFlow(flow)
+	defer unreg()
+
+	if !h.isFlowAllowed(flow) {
+		h.policy.RecordEvent(NetworkEvent{
+			Direction: "egress",
+			Protocol:  "tcp",
+			Target:    domain,
+			Port:      port,
+			Allowed:   false,
+			Reason:    "revoked by concurrent policy update",
+		})
+		return true
+	}
+
+	lookupCtx, lookupCancel := context.WithTimeout(dialCtx, 5*time.Second)
+	addrs, err := h.resolver.LookupIPAddr(lookupCtx, toFQDN(domain))
+	lookupCancel()
+	if err != nil {
+		reason := fmt.Sprintf("host DNS lookup failed: %v", err)
+		if dialCtx.Err() != nil {
+			reason = "revoked by concurrent policy update"
+		}
+		h.policy.RecordEvent(NetworkEvent{
+			Direction: "egress",
+			Protocol:  "tcp",
+			Target:    domain,
+			Port:      port,
+			Allowed:   false,
+			Reason:    reason,
+		})
+		return true
+	}
+
+	var cidrCandidates []netip.Addr
+	hasDomainCandidate := false
+	var blockedReason string
+	for _, a := range addrs {
+		ip, ok := netip.AddrFromSlice(a.IP)
+		if !ok {
+			continue
+		}
+		ip = ip.Unmap()
+		candDec := h.policy.EvaluateDomainAndIP(domain, ip, "tcp", port)
+		if !candDec.Allowed {
+			blockedReason = candDec.Reason
+			continue
+		}
+		if candDec.ExplicitCIDRAllow {
+			cidrCandidates = append(cidrCandidates, ip)
+		} else {
+			hasDomainCandidate = true
+		}
+	}
+
+	var lastDialErr error
+	portStr := strconv.Itoa(int(port))
+	for _, ip := range cidrCandidates {
+		if dialCtx.Err() != nil {
+			h.policy.RecordEvent(NetworkEvent{
+				Direction: "egress",
+				Protocol:  "tcp",
+				Target:    domain,
+				Port:      port,
+				Allowed:   false,
+				Reason:    "revoked by concurrent policy update",
+			})
+			return true
+		}
+		liveDec := h.policy.EvaluateDomainAndIP(domain, ip, "tcp", port)
+		if !liveDec.Allowed || !liveDec.ExplicitCIDRAllow {
+			if liveDec.Allowed {
+				hasDomainCandidate = true
+			} else {
+				blockedReason = liveDec.Reason
+			}
+			continue
+		}
+		flow.setDstIP(ip)
+		if !h.isFlowAllowed(flow) || dialCtx.Err() != nil {
+			h.policy.RecordEvent(NetworkEvent{
+				Direction: "egress",
+				Protocol:  "tcp",
+				Target:    domain,
+				Port:      port,
+				Allowed:   false,
+				Reason:    "revoked by concurrent policy update",
+			})
+			return true
+		}
+		upstream, derr := h.dialCtx(dialCtx, "tcp", net.JoinHostPort(ip.String(), portStr))
+		if derr != nil {
+			if dialCtx.Err() != nil {
+				h.policy.RecordEvent(NetworkEvent{
+					Direction: "egress",
+					Protocol:  "tcp",
+					Target:    domain,
+					Port:      port,
+					Allowed:   false,
+					Reason:    "revoked by concurrent policy update",
+				})
+				return true
+			}
+			lastDialErr = derr
+			continue
+		}
+		defer upstream.Close()
+		if !flow.attachUpstream(upstream, ip) || !h.isFlowAllowed(flow) {
+			h.policy.RecordEvent(NetworkEvent{
+				Direction: "egress",
+				Protocol:  "tcp",
+				Target:    domain,
+				Port:      port,
+				Allowed:   false,
+				Reason:    "revoked by concurrent policy update",
+			})
+			return true
+		}
+		h.policy.RecordEvent(NetworkEvent{
+			Direction: "egress",
+			Protocol:  "tcp",
+			Target:    domain,
+			Port:      port,
+			Allowed:   true,
+			Reason:    liveDec.Reason,
+		})
+		spliceBidirectional(guestConn, upstream)
+		return true
+	}
+
+	// If any domain-authorized candidate remains, let the caller inspect TLS/HTTP
+	// and dial under strict L7 inspection.
+	if hasDomainCandidate {
+		return false
+	}
+
+	reason := blockedReason
+	if lastDialErr != nil {
+		reason = fmt.Sprintf("dial failed: %v", lastDialErr)
+	} else if reason == "" {
+		reason = "no allowed upstream IPs"
+	}
+	h.policy.RecordEvent(NetworkEvent{
+		Direction: "egress",
+		Protocol:  "tcp",
+		Target:    domain,
+		Port:      port,
+		Allowed:   false,
+		Reason:    reason,
+	})
+	return true
 }
 
 // proxyInspectedHTTP enforces strict per-request HTTP/1.x Host validation across
@@ -902,7 +1095,7 @@ func (h *EgressHandler) proxyInspectedHTTP(
 	upstreamBR := bufio.NewReaderSize(upstreamStream, maxHTTPResponseHeaderBytes)
 
 	readBoundedResp := func(req *http.Request) ([]byte, *http.Response, error) {
-		rawRespHdr, err := ReadHTTPResponseHeaderBlock(upstream, upstreamBR, maxHTTPResponseHeaderBytes, httpResponseHeaderTimeout)
+		rawRespHdr, err := ReadHTTPResponseHeaderBlock(upstream, upstreamBR, maxHTTPResponseHeaderBytes, 0)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -928,8 +1121,10 @@ func (h *EgressHandler) proxyInspectedHTTP(
 
 		// Reject HTTP protocol upgrades (such as h2c) under inspect_sni so
 		// upgraded multiplexed streams cannot bypass per-request Host checks.
+		// Do not call req.Body.Close() on terminal abort paths: Go's net/http
+		// drains unread body bytes on persistent connections, which can hang
+		// waiting for a client that never sends a body.
 		if req.Header.Get("Upgrade") != "" {
-			_ = req.Body.Close()
 			h.policy.RecordEvent(NetworkEvent{
 				Direction: "egress",
 				Protocol:  "tcp",
@@ -946,50 +1141,140 @@ func (h *EgressHandler) proxyInspectedHTTP(
 			req.Header["User-Agent"] = nil
 		}
 
-		expectContinue := hasExpect100Continue(req.Header) && (req.ContentLength > 0 || len(req.TransferEncoding) > 0)
-		var resp *http.Response
-		var rawRespHdr []byte
-		interimCount := 0
+		expectContinue := req.ProtoAtLeast(1, 1) &&
+			hasExpect100Continue(req.Header) &&
+			(req.ContentLength > 0 || len(req.TransferEncoding) > 0)
+
+		uploadDone := make(chan error, 1)
+		bodyStarted := false
+		uploadFinished := false
+		var uploadErr error
+		var expectTimer *time.Timer
+		var expectCh <-chan time.Time
+		sentContinue := false
 
 		if expectContinue {
 			// Serialize canonical Go-parsed request headers (never replaying raw
 			// client bytes) so upstream framing always matches writeHTTPRequestBody.
 			if err := writeCanonicalHTTPRequestHeaders(upstream, req); err != nil {
-				_ = req.Body.Close()
 				return
 			}
-			bodySent := false
-			continueDeadline := time.Now().Add(h.expectContinueTimeout)
+			expectTimer = time.NewTimer(h.expectContinueTimeout)
+			expectCh = expectTimer.C
+		} else {
+			bodyStarted = true
+			go func() {
+				uploadDone <- req.Write(upstream)
+			}()
+		}
+
+		// Read upstream responses concurrently with the request upload so:
+		//  - early final rejections (e.g. 413) on ordinary uploads are delivered
+		//    even if the origin closes before consuming the request body, and
+		//  - late 100 Continue responses arriving after expectContinueTimeout are
+		//    handled without deadlocking or duplicating 100 Continue to the client.
+		type respMsg struct {
+			rawHdr []byte
+			resp   *http.Response
+			err    error
+		}
+		respCh := make(chan respMsg)
+		nextRespCh := make(chan struct{})
+		readerDone := make(chan struct{})
+		nextRespClosed := false
+
+		go func() {
+			defer close(readerDone)
 			for {
-				if !bodySent {
-					// Wait only up to expectContinueTimeout for an upstream 100 Continue
-					// or early final response; if the origin ignores Expect: 100-continue
-					// and waits for the body, proceed to forward the body.
-					_ = upstream.SetReadDeadline(continueDeadline)
-					_, peekErr := upstreamBR.Peek(1)
-					_ = upstream.SetReadDeadline(time.Time{})
-					if peekErr != nil {
-						if ne, ok := peekErr.(net.Error); ok && ne.Timeout() {
-							bodySent = true
-							if err := writeHTTPRequestBody(upstream, req); err != nil {
-								_ = req.Body.Close()
-								return
-							}
-							_ = req.Body.Close()
-							continue
-						}
-						_ = req.Body.Close()
-						return
+				rawHdr, r, rerr := readBoundedResp(req)
+				select {
+				case respCh <- respMsg{rawHdr: rawHdr, resp: r, err: rerr}:
+				case <-nextRespCh:
+					if r != nil {
+						_ = r.Body.Close()
 					}
-				}
-				rawRespHdr, resp, err = readBoundedResp(req)
-				if err != nil {
-					_ = req.Body.Close()
 					return
 				}
-				if resp.StatusCode == http.StatusSwitchingProtocols {
-					_ = resp.Body.Close()
-					_ = req.Body.Close()
+				if rerr != nil || r.StatusCode == http.StatusSwitchingProtocols || r.StatusCode >= 200 {
+					return
+				}
+				if _, ok := <-nextRespCh; !ok {
+					return
+				}
+			}
+		}()
+
+		var respTimer *time.Timer
+		var respTimeoutCh <-chan time.Time
+
+		abortConn := func() {
+			if expectTimer != nil {
+				expectTimer.Stop()
+			}
+			if respTimer != nil {
+				respTimer.Stop()
+			}
+			_ = upstream.Close()
+			_ = guestConn.Close()
+			if !nextRespClosed {
+				close(nextRespCh)
+				nextRespClosed = true
+			}
+			<-readerDone
+			if bodyStarted && !uploadFinished {
+				<-uploadDone
+				uploadFinished = true
+			}
+		}
+
+		var uploadCh <-chan error
+		if bodyStarted {
+			uploadCh = uploadDone
+		}
+		interimCount := 0
+		var finalResp *http.Response
+
+		for finalResp == nil {
+			select {
+			case uerr := <-uploadCh:
+				uploadFinished = true
+				uploadErr = uerr
+				uploadCh = nil
+				// Bound how long the origin may remain silent after the upload ends.
+				// Do not abort immediately on upload error: the origin may have
+				// already written an early final response (e.g. 413) before closing.
+				respTimer = time.NewTimer(httpResponseHeaderTimeout)
+				respTimeoutCh = respTimer.C
+			case <-respTimeoutCh:
+				abortConn()
+				return
+			case <-expectCh:
+				expectCh = nil
+				if !sentContinue {
+					// Unblock a guest waiting for 100 Continue when the origin is
+					// slow or ignores Expect: 100-continue; suppress any late real
+					// 100 Continue subsequently returned by the origin.
+					if _, werr := io.WriteString(guestConn, "HTTP/1.1 100 Continue\r\n\r\n"); werr != nil {
+						abortConn()
+						return
+					}
+					sentContinue = true
+				}
+				if !bodyStarted {
+					bodyStarted = true
+					uploadCh = uploadDone
+					go func() {
+						uploadDone <- writeHTTPRequestBody(upstream, req)
+					}()
+				}
+			case msg := <-respCh:
+				if msg.err != nil {
+					abortConn()
+					return
+				}
+				r := msg.resp
+				if r.StatusCode == http.StatusSwitchingProtocols {
+					_ = r.Body.Close()
 					h.policy.RecordEvent(NetworkEvent{
 						Direction: "egress",
 						Protocol:  "tcp",
@@ -998,94 +1283,101 @@ func (h *EgressHandler) proxyInspectedHTTP(
 						Allowed:   false,
 						Reason:    "upstream 101 Switching Protocols rejected while inspect_sni is enabled",
 					})
+					abortConn()
 					return
 				}
-				if resp.StatusCode >= 100 && resp.StatusCode < 200 {
+				if r.StatusCode >= 100 && r.StatusCode < 200 {
 					interimCount++
 					if interimCount > maxHTTPInterimResponses {
-						_ = resp.Body.Close()
-						_ = req.Body.Close()
+						_ = r.Body.Close()
+						abortConn()
 						return
 					}
-					if _, err := guestConn.Write(rawRespHdr); err != nil {
-						_ = resp.Body.Close()
-						_ = req.Body.Close()
-						return
-					}
-					_ = resp.Body.Close()
-					if resp.StatusCode == http.StatusContinue && !bodySent {
-						bodySent = true
-						if err := writeHTTPRequestBody(upstream, req); err != nil {
-							_ = req.Body.Close()
+					isDuplicateContinue := r.StatusCode == http.StatusContinue && sentContinue
+					if !isDuplicateContinue {
+						if _, werr := guestConn.Write(msg.rawHdr); werr != nil {
+							_ = r.Body.Close()
+							abortConn()
 							return
 						}
-						_ = req.Body.Close()
+						if r.StatusCode == http.StatusContinue {
+							sentContinue = true
+						}
 					}
+					_ = r.Body.Close()
+					if r.StatusCode == http.StatusContinue {
+						if expectTimer != nil {
+							expectTimer.Stop()
+							expectCh = nil
+						}
+						if !bodyStarted {
+							bodyStarted = true
+							uploadCh = uploadDone
+							go func() {
+								uploadDone <- writeHTTPRequestBody(upstream, req)
+							}()
+						}
+					}
+					nextRespCh <- struct{}{}
 					continue
 				}
-				// Final status (>= 200) received.
-				if !bodySent {
-					// Upstream rejected before receiving the body (e.g. 401/413/417).
-					// Relay the final response and close so unsent body state cannot desync.
-					_ = resp.Write(guestConn)
-					_ = resp.Body.Close()
-					_ = req.Body.Close()
-					_ = guestConn.CloseWrite()
-					return
+				if expectTimer != nil {
+					expectTimer.Stop()
+					expectCh = nil
 				}
-				break
-			}
-		} else {
-			if err := req.Write(upstream); err != nil {
-				_ = req.Body.Close()
-				return
-			}
-			_ = req.Body.Close()
-
-			for {
-				rawRespHdr, resp, err = readBoundedResp(req)
-				if err != nil {
-					return
+				if respTimer != nil {
+					respTimer.Stop()
+					respTimeoutCh = nil
 				}
-				if resp.StatusCode == http.StatusSwitchingProtocols {
-					_ = resp.Body.Close()
-					h.policy.RecordEvent(NetworkEvent{
-						Direction: "egress",
-						Protocol:  "tcp",
-						Target:    target,
-						Port:      dstPort,
-						Allowed:   false,
-						Reason:    "upstream 101 Switching Protocols rejected while inspect_sni is enabled",
-					})
-					return
-				}
-				if resp.StatusCode >= 100 && resp.StatusCode < 200 {
-					interimCount++
-					if interimCount > maxHTTPInterimResponses {
-						_ = resp.Body.Close()
-						return
-					}
-					if _, err := guestConn.Write(rawRespHdr); err != nil {
-						_ = resp.Body.Close()
-						return
-					}
-					_ = resp.Body.Close()
-					continue
-				}
-				break
+				finalResp = r
 			}
 		}
 
-		writeErr := resp.Write(guestConn)
-		_ = resp.Body.Close()
-		if writeErr != nil {
+		<-readerDone
+		writeErr := finalResp.Write(guestConn)
+		_ = finalResp.Body.Close()
+
+		wantClose := writeErr != nil ||
+			req.Close ||
+			finalResp.Close ||
+			strings.EqualFold(req.Header.Get("Connection"), "close") ||
+			!bodyStarted ||
+			(uploadFinished && uploadErr != nil)
+
+		if bodyStarted && !uploadFinished {
+			if !wantClose && finalResp.StatusCode < 400 {
+				grace := time.NewTimer(50 * time.Millisecond)
+				select {
+				case uploadErr = <-uploadDone:
+					uploadFinished = true
+				case <-grace.C:
+					wantClose = true
+				}
+				grace.Stop()
+			} else {
+				wantClose = true
+			}
+		}
+		if uploadFinished && uploadErr != nil {
+			wantClose = true
+		}
+
+		if wantClose {
+			if writeErr == nil {
+				_ = guestConn.CloseWrite()
+			}
+			if bodyStarted && !uploadFinished {
+				// Cancel any stalled upload without draining unread guest bytes.
+				_ = guestConn.SetReadDeadline(time.Now())
+				_ = upstream.Close()
+				<-uploadDone
+				uploadFinished = true
+			}
 			return
 		}
 
-		if req.Close || resp.Close || strings.EqualFold(req.Header.Get("Connection"), "close") {
-			_ = guestConn.CloseWrite()
-			return
-		}
+		// Upload completed cleanly (body already at EOF) and keep-alive is safe.
+		_ = req.Body.Close()
 
 		// Keep-alive / pipelining: read and validate the next request on this
 		// connection before forwarding a single byte to upstream.
@@ -1477,9 +1769,16 @@ func spliceBidirectional(a, b net.Conn) {
 	wg.Add(2)
 	copyHalf := func(dst, src net.Conn) {
 		defer wg.Done()
-		_, _ = io.Copy(dst, src)
+		_, err := io.Copy(dst, src)
+		if err != nil {
+			_ = a.Close()
+			_ = b.Close()
+			return
+		}
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
+		} else {
+			_ = dst.Close()
 		}
 	}
 	go copyHalf(a, b)

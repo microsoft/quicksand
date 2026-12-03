@@ -286,4 +286,109 @@ func TestPolicyCIDROrderInSingleRuleAndNonASCIIDomain(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected non-ASCII domain selector to be rejected")
 	}
+	// Invalid ASCII domain labels must also fail closed.
+	for _, bad := range []string{"a..b.example", "-bad.example", "bad-.example", "bad:80.example"} {
+		if _, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "deny",
+			Egress:        []EgressRule{{Domains: []string{bad}, Action: "allow"}},
+		}); err == nil {
+			t.Errorf("expected invalid ASCII domain %q to be rejected", bad)
+		}
+	}
+}
+
+func TestPolicyEvaluateDNSEffectiveCoverageAndTransitionPrefixes(t *testing.T) {
+	// 1. Completely shadowed allow rule must NOT authorize DNS lookup.
+	peShadow, err := NewPolicyEngine(PolicyConfig{
+		DefaultEgress: "deny",
+		Egress: []EgressRule{
+			{Domains: []string{"shadow.example"}, Ports: []int{443}, Protocol: "tcp", Action: "deny"},
+			{Domains: []string{"shadow.example"}, Ports: []int{443}, Protocol: "tcp", Action: "allow"},
+			// Split tcp + udp unconditional denies shadow a later wildcard-port allow.
+			{Domains: []string{"split.example"}, Protocol: "tcp", Action: "deny"},
+			{Domains: []string{"split.example"}, Protocol: "udp", Action: "deny"},
+			{Domains: []string{"split.example"}, Action: "allow"},
+			// Partial deny leaves port 80 open -> DNS must still be allowed.
+			{Domains: []string{"partial.example"}, Ports: []int{443}, Protocol: "tcp", Action: "deny"},
+			{Domains: []string{"partial.example"}, Ports: []int{80, 443}, Protocol: "tcp", Action: "allow"},
+			// Protocol-distinct deny (tcp:443) leaves udp:443 open -> DNS allowed.
+			{Domains: []string{"proto.example"}, Ports: []int{443}, Protocol: "tcp", Action: "deny"},
+			{Domains: []string{"proto.example"}, Ports: []int{443}, Protocol: "udp", Action: "allow"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine shadow: %v", err)
+	}
+	if peShadow.EvaluateDNS("shadow.example").Allowed {
+		t.Error("expected completely shadowed allow (tcp:443) to deny DNS")
+	}
+	if peShadow.EvaluateDNS("split.example").Allowed {
+		t.Error("expected tcp+udp shadowed allow to deny DNS")
+	}
+	if !peShadow.EvaluateDNS("partial.example").Allowed {
+		t.Error("expected partially surviving allow (tcp:80) to allow DNS")
+	}
+	if !peShadow.EvaluateDNS("proto.example").Allowed {
+		t.Error("expected protocol-distinct allow (udp:443) to allow DNS")
+	}
+
+	// Under default_egress="allow", split tcp + udp denies must still deny DNS.
+	peDefaultAllow, err := NewPolicyEngine(PolicyConfig{
+		DefaultEgress: "allow",
+		Egress: []EgressRule{
+			{Domains: []string{"blocked-both.example"}, Protocol: "tcp", Action: "deny"},
+			{Domains: []string{"blocked-both.example"}, Protocol: "udp", Action: "deny"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine default-allow: %v", err)
+	}
+	if peDefaultAllow.EvaluateDNS("blocked-both.example").Allowed {
+		t.Error("expected split tcp+udp denies to block DNS even under default_egress=allow")
+	}
+
+	// 2. IPv6 transition prefixes classify by embedded IPv4 and never disable block_private
+	// when broadly allowed (e.g. 64:ff9b::/96 on a DNS64/NAT64 host).
+	if IsPrivateAddr(netip.MustParseAddr("64:ff9b::93.184.216.34")) {
+		t.Error("NAT64 embedding public 93.184.216.34 should not be classified private")
+	}
+	if !IsPrivateAddr(netip.MustParseAddr("64:ff9b::169.254.169.254")) {
+		t.Error("NAT64 embedding IMDS 169.254.169.254 must be classified private")
+	}
+	if IsPrivateAddr(netip.MustParseAddr("2002:0101:0101::1")) {
+		t.Error("6to4 embedding public 1.1.1.1 should not be classified private")
+	}
+	if !IsPrivateAddr(netip.MustParseAddr("2002:a9fe:a9fe::1")) {
+		t.Error("6to4 embedding IMDS 169.254.169.254 must be classified private")
+	}
+
+	peTrans, err := NewPolicyEngine(PolicyConfig{
+		DefaultEgress: "deny",
+		BlockPrivate:  boolPtr(true),
+		Egress: []EgressRule{
+			{CIDRs: []string{"64:ff9b::/96", "2002::/16", "2001::/32"}, Ports: []int{80, 443}, Action: "allow"},
+			{CIDRs: []string{"64:ff9b::10.0.0.0/104"}, Ports: []int{8443}, Action: "allow"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine transition: %v", err)
+	}
+	if !peTrans.EvaluateIP(netip.MustParseAddr("64:ff9b::93.184.216.34"), "tcp", 443).Allowed {
+		t.Error("expected NAT64 public IPv4 target to be allowed by 64:ff9b::/96")
+	}
+	if peTrans.EvaluateIP(netip.MustParseAddr("64:ff9b::169.254.169.254"), "tcp", 80).Allowed {
+		t.Error("64:ff9b::/96 allow must NOT bypass block_private for embedded IMDS 169.254.169.254")
+	}
+	if peTrans.EvaluateIP(netip.MustParseAddr("64:ff9b::10.0.0.1"), "tcp", 443).Allowed {
+		t.Error("64:ff9b::/96 allow must NOT bypass block_private for embedded RFC1918 10.0.0.1")
+	}
+	if peTrans.EvaluateIP(netip.MustParseAddr("2002:a9fe:a9fe::1"), "tcp", 80).Allowed {
+		t.Error("2002::/16 allow must NOT bypass block_private for embedded IMDS")
+	}
+	if peTrans.EvaluateIP(netip.MustParseAddr("2001:0000:4136:e378:8000:63bf:3fff:fdd2"), "tcp", 443).Allowed {
+		t.Error("2001::/32 allow must NOT bypass block_private for Teredo private/TEST-NET client")
+	}
+	if !peTrans.EvaluateIP(netip.MustParseAddr("64:ff9b::10.0.0.1"), "tcp", 8443).Allowed {
+		t.Error("expected explicit private-scoped NAT64 sub-prefix 64:ff9b::10.0.0.0/104 to allow 64:ff9b::10.0.0.1:8443")
+	}
 }
