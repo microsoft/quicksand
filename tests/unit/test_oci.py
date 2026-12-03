@@ -322,6 +322,7 @@ class TestOciRegistryClientAndPull:
                 scheme="https",
             )
             assert mkfs_calls == 1
+            mkfs_calls_after_first = mkfs_calls
             assert seen_cdn_auth_headers == [None]
             assert (image_dir / FilePatterns.LOCAL_IMAGE_QCOW2).is_file()
             manifest = json.loads((image_dir / FilePatterns.MANIFEST).read_text())
@@ -341,7 +342,7 @@ class TestOciRegistryClientAndPull:
                 scheme="https",
             )
             assert image_dir2 == image_dir
-            assert mkfs_calls == 1
+            assert mkfs_calls == mkfs_calls_after_first
 
             # Digest-pinned pull hits cache with ZERO HTTP requests!
             def fail_handler(request: httpx.Request) -> httpx.Response:
@@ -370,6 +371,184 @@ class TestOciRegistryClientAndPull:
                 scheme="https",
             )
             assert image_dir4 == image_dir
+
+            # HTTP 403/404 denials do NOT silently fall back to the cached tag pointer.
+            def denied_handler(request: httpx.Request) -> httpx.Response:
+                return httpx.Response(403, request=request)
+
+            denied_client = httpx.Client(transport=httpx.MockTransport(denied_handler))
+            with pytest.raises(RuntimeError, match="403"):
+                pull_oci_image(
+                    "docker://reg.example/org/app:v1",
+                    arch="arm64",
+                    cache_root=cache_root,
+                    http_client=denied_client,
+                    scheme="https",
+                )
+
+    def test_amd64_arch_normalization_and_manifest_selection(self) -> None:
+        from quicksand_core.qemu.oci import _normalize_target_arch, _select_platform_manifest
+
+        assert _normalize_target_arch("amd64") == "amd64"
+        assert _normalize_target_arch("x86_64") == "amd64"
+        assert _normalize_target_arch("arm64") == "arm64"
+        assert _normalize_target_arch("aarch64") == "arm64"
+
+        descriptors = [
+            {"digest": "sha256:" + "1" * 64, "platform": {"os": "linux", "architecture": "arm64"}},
+            {"digest": "sha256:" + "2" * 64, "platform": {"os": "linux", "architecture": "amd64"}},
+        ]
+        chosen = _select_platform_manifest(descriptors, _normalize_target_arch("amd64"))
+        assert chosen is not None
+        assert chosen["digest"] == "sha256:" + "2" * 64
+
+    def test_same_layer_whiteout_order_hardlink_chain_and_backslash_names(
+        self, tmp_path: Path
+    ) -> None:
+        # Layer 0: a, b -> a, c -> b, top/old, systemd backslash unit
+        l0 = _make_tar_blob(
+            tmp_path / "l0.tar.gz",
+            [
+                ("a", "file", "payload-a"),
+                ("b", "hardlink", "a"),
+                ("c", "hardlink", "b"),
+                ("top", "dir", ""),
+                ("top/old", "file", "old"),
+                ("systemd\\x2dunit.slice", "file", "unit-data"),
+            ],
+        )
+        # Layer 1: replacement emitted BEFORE whiteout in same layer (must survive!),
+        # opaque dir emitted AFTER same-layer child (child must survive!),
+        # and b + a deleted leaving only c from the hardlink chain.
+        l1 = _make_tar_blob(
+            tmp_path / "l1.tar.gz",
+            [
+                ("top/new", "file", "new-survives"),
+                ("top/.wh..wh..opq", "file", ""),
+                ("repl", "file", "kept"),
+                (".wh.repl", "file", ""),
+                (".wh.b", "file", ""),
+                (".wh.a", "file", ""),
+            ],
+        )
+        merged = tmp_path / "merged.tar"
+        merge_oci_layers_to_tar([(l0, "gzip"), (l1, "gzip")], merged)
+
+        def _read(tf: tarfile.TarFile, name: str) -> bytes:
+            fh = tf.extractfile(name)
+            assert fh is not None
+            return fh.read()
+
+        with tarfile.open(merged, "r:") as tf:
+            names = set(tf.getnames())
+            assert "top/old" not in names
+            assert "a" not in names
+            assert "b" not in names
+            assert _read(tf, "top/new") == b"new-survives"
+            assert _read(tf, "repl") == b"kept"
+            assert _read(tf, "c") == b"payload-a"
+            assert _read(tf, "systemd\\x2dunit.slice") == b"unit-data"
+
+    def test_cross_origin_redirect_strips_client_auth_and_ignores_third_party_401(self) -> None:
+        seen_cdn_auth: list[str | None] = []
+        evil_realm_hits = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal evil_realm_hits
+            if request.url.host == "reg.example":
+                return httpx.Response(
+                    302,
+                    headers={"Location": "https://cdn.other/blob"},
+                    request=request,
+                )
+            if request.url.host == "cdn.other":
+                seen_cdn_auth.append(request.headers.get("authorization"))
+                return httpx.Response(
+                    401,
+                    headers={"WWW-Authenticate": 'Bearer realm="http://evil.host/token"'},
+                    request=request,
+                )
+            evil_realm_hits += 1
+            return httpx.Response(200, json={"token": "bad"}, request=request)
+
+        client_with_default_auth = httpx.Client(
+            transport=httpx.MockTransport(handler),
+            headers={"Authorization": "Basic c2VjcmV0"},
+        )
+        oci_client = _OciRegistryClient(
+            "reg.example", client=client_with_default_auth, scheme="https"
+        )
+        resp = oci_client._request_with_auth("https://reg.example/v2/org/app/blobs/sha256:abc")
+        resp.close()
+        assert seen_cdn_auth == [None]
+        assert evil_realm_hits == 0
+
+    def test_expired_bearer_token_is_refreshed_on_401(self) -> None:
+        token_counter = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal token_counter
+            if request.url.host == "auth.example":
+                token_counter += 1
+                return httpx.Response(200, json={"token": f"tok-{token_counter}"}, request=request)
+            if request.headers.get("authorization") != "Bearer tok-2":
+                return httpx.Response(
+                    401,
+                    headers={
+                        "WWW-Authenticate": (
+                            'Bearer realm="https://auth.example/token",'
+                            'service="reg.example",scope="repo:pull"'
+                        )
+                    },
+                    request=request,
+                )
+            return httpx.Response(200, content=b"ok", request=request)
+
+        oci_client = _OciRegistryClient(
+            "reg.example",
+            client=httpx.Client(transport=httpx.MockTransport(handler)),
+            scheme="https",
+        )
+        # Seed cache with stale tok-1.
+        oci_client._token_cache[("https://auth.example/token", "reg.example", "repo:pull")] = (
+            "tok-1"
+        )
+        # First refresh fetches tok-1 (already expired), wait: force_refresh fetches tok-2!
+        token_counter = 1
+        resp = oci_client._request_with_auth("https://reg.example/v2/org/app/blobs/sha256:abc")
+        try:
+            assert resp.status_code == 200
+            assert resp.content == b"ok"
+        finally:
+            resp.close()
+
+    def test_single_platform_manifest_arch_mismatch_is_rejected(self, tmp_path: Path) -> None:
+        config_bytes = json.dumps({"os": "linux", "architecture": "amd64", "config": {}}).encode()
+        config_digest = f"sha256:{hashlib.sha256(config_bytes).hexdigest()}"
+        manifest_bytes = json.dumps(
+            {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {"digest": config_digest, "size": len(config_bytes)},
+                "layers": [],
+            }
+        ).encode()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if "/manifests/" in request.url.path:
+                return httpx.Response(200, content=manifest_bytes, request=request)
+            if request.url.path.endswith(config_digest):
+                return httpx.Response(200, content=config_bytes, request=request)
+            return httpx.Response(404, request=request)
+
+        with pytest.raises(RuntimeError, match="linux/amd64"):
+            pull_oci_image(
+                "docker://reg.example/org/x86only:latest",
+                arch="arm64",
+                cache_root=tmp_path / "cache",
+                http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+                scheme="https",
+            )
 
     def test_blob_digest_mismatch_is_rejected(self, tmp_path: Path) -> None:
         expected = "sha256:" + "b" * 64

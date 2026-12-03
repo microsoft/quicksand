@@ -779,10 +779,17 @@ mod tar_extract {
 
         // Apply deferred directory ownership, modes (including 0555/1777), and mtimes
         // deepest-first so read-only parent directories never block child updates.
+        // Guard with symlink_metadata so a later entry replacing a directory with a
+        // symlink cannot redirect chmod outside /newroot.
         for dir in deferred_dirs.into_iter().rev() {
-            apply_lchown(&dir.path, dir.uid, dir.gid);
-            let _ = fs::set_permissions(&dir.path, fs::Permissions::from_mode(dir.mode));
-            apply_mtime(&dir.path, dir.mtime);
+            if fs::symlink_metadata(&dir.path)
+                .map(|m| m.file_type().is_dir())
+                .unwrap_or(false)
+            {
+                apply_lchown(&dir.path, dir.uid, dir.gid);
+                let _ = fs::set_permissions(&dir.path, fs::Permissions::from_mode(dir.mode));
+                apply_mtime(&dir.path, dir.mtime);
+            }
         }
 
         Ok(count)

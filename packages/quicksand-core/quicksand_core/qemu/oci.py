@@ -18,7 +18,6 @@ import datetime as _dt
 import gzip
 import hashlib
 import importlib
-import io
 import json
 import logging
 import os
@@ -74,6 +73,8 @@ _DISK_HEADROOM_FACTOR = 1.45
 _DISK_FIXED_OVERHEAD = 64 * 1024 * 1024
 _MKFS_TIMEOUT_SECS = 180
 _MAX_REDIRECTS = 10
+_DEFAULT_MAX_OCI_ENTRIES = 500_000
+_DEFAULT_MAX_OCI_BYTES = 16 * 1024 * 1024 * 1024  # 16 GiB uncompressed cap
 
 
 # =====================================================================
@@ -199,15 +200,21 @@ def parse_oci_ref(ref: str) -> OciImageRef:
 
 
 def _normalize_target_arch(arch: str | None) -> str:
-    """Return ``'amd64'`` or ``'arm64'`` for *arch* (defaults to host arch)."""
+    """Return OCI architecture string (``'amd64'`` or ``'arm64'``) for *arch*."""
     if arch is None:
-        return str(_detect_architecture())
-    norm = arch.lower()
-    if norm in ("amd64", "x86_64"):
-        return str(Architecture.X86_64)
-    if norm in ("arm64", "aarch64"):
-        return str(Architecture.ARM64)
-    raise ValueError(f"Unsupported architecture {arch!r}; expected 'amd64' or 'arm64'")
+        return _detect_architecture().image_arch
+    try:
+        return Architecture.from_str(arch).image_arch
+    except ValueError as e:
+        raise ValueError(f"Unsupported architecture {arch!r}; expected 'amd64' or 'arm64'") from e
+
+
+def _mkdir_private(path: Path, *, parents: bool = True, exist_ok: bool = True) -> None:
+    """Create *path* with owner-only permissions (``0o700``) on POSIX."""
+    path.mkdir(mode=0o700, parents=parents, exist_ok=exist_ok)
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o700)
 
 
 # =====================================================================
@@ -307,6 +314,7 @@ class _OciRegistryClient:
         )
         self._basic_auth = _load_docker_basic_auth(registry)
         self._token_cache: dict[tuple[str, str, str], str] = {}
+        self._registry_origin = _url_origin(self._base_url())
 
     def close(self) -> None:
         if self._owns_client:
@@ -321,12 +329,17 @@ class _OciRegistryClient:
     def _base_url(self) -> str:
         return f"{self._scheme}://{self.registry}"
 
-    def _fetch_bearer_token(self, challenge: dict[str, str]) -> str:
+    def _fetch_bearer_token(
+        self,
+        challenge: dict[str, str],
+        *,
+        force_refresh: bool = False,
+    ) -> str:
         realm = challenge["realm"]
         service = challenge.get("service", "")
         scope = challenge.get("scope", "")
         cache_key = (realm, service, scope)
-        if cache_key in self._token_cache:
+        if not force_refresh and cache_key in self._token_cache:
             return self._token_cache[cache_key]
 
         params: dict[str, str] = {}
@@ -336,12 +349,28 @@ class _OciRegistryClient:
             params["scope"] = scope
 
         headers: dict[str, str] = {}
-        if self._basic_auth:
+        realm_origin = _url_origin(realm)
+        # Never downgrade Basic credentials to plaintext HTTP on a third-party host.
+        if self._basic_auth and (
+            realm_origin[0] == "https" or realm_origin == self._registry_origin
+        ):
             headers["Authorization"] = self._basic_auth
 
-        resp = self._client.get(realm, params=params, headers=headers, follow_redirects=True)
-        resp.raise_for_status()
-        payload = resp.json()
+        full_url = realm
+        if params:
+            sep = "&" if "?" in realm else "?"
+            full_url = f"{realm}{sep}{urllib.parse.urlencode(params)}"
+        resp = self._send_following_redirects(
+            full_url,
+            headers,
+            stream=False,
+            trusted_origin=realm_origin,
+        )
+        try:
+            resp.raise_for_status()
+            payload = resp.json()
+        finally:
+            resp.close()
         token = payload.get("token") or payload.get("access_token")
         if not isinstance(token, str) or not token:
             raise RuntimeError(f"OCI auth endpoint {realm} returned no bearer token")
@@ -358,14 +387,30 @@ class _OciRegistryClient:
         """Issue GET with Bearer challenge handling and origin-checked redirects."""
         req_headers = dict(headers or {})
         resp = self._send_following_redirects(url, req_headers, stream=stream)
-        if resp.status_code == 401:
+        if resp.status_code == 401 and _url_origin(str(resp.request.url)) == self._registry_origin:
             www_auth = resp.headers.get("www-authenticate", "")
             challenge = _parse_bearer_challenge(www_auth)
             if challenge is not None:
                 resp.close()
+                cache_key = (
+                    challenge["realm"],
+                    challenge.get("service", ""),
+                    challenge.get("scope", ""),
+                )
+                had_cached = cache_key in self._token_cache
                 token = self._fetch_bearer_token(challenge)
                 req_headers["Authorization"] = f"Bearer {token}"
                 resp = self._send_following_redirects(url, req_headers, stream=stream)
+                # Refresh once if a previously cached bearer token expired mid-pull.
+                if (
+                    resp.status_code == 401
+                    and had_cached
+                    and _url_origin(str(resp.request.url)) == self._registry_origin
+                ):
+                    resp.close()
+                    token = self._fetch_bearer_token(challenge, force_refresh=True)
+                    req_headers["Authorization"] = f"Bearer {token}"
+                    resp = self._send_following_redirects(url, req_headers, stream=stream)
             elif self._basic_auth and "Authorization" not in req_headers:
                 resp.close()
                 req_headers["Authorization"] = self._basic_auth
@@ -378,20 +423,27 @@ class _OciRegistryClient:
         headers: dict[str, str],
         *,
         stream: bool,
+        trusted_origin: tuple[str, str, int | None] | None = None,
     ) -> httpx.Response:
+        origin = trusted_origin if trusted_origin is not None else self._registry_origin
         current_url = url
         current_headers = dict(headers)
         for _ in range(_MAX_REDIRECTS + 1):
+            same_origin = _url_origin(current_url) == origin
             req = self._client.build_request("GET", current_url, headers=current_headers)
-            resp = self._client.send(req, stream=stream, follow_redirects=False)
+            send_kwargs: dict[str, Any] = {"stream": stream, "follow_redirects": False}
+            if not same_origin:
+                # Strip both per-request and client-default Authorization headers/auth.
+                req.headers.pop("authorization", None)
+                send_kwargs["auth"] = None
+            resp = self._client.send(req, **send_kwargs)
             if resp.status_code not in (301, 302, 303, 307, 308):
                 return resp
             location = resp.headers.get("location")
             if not location:
                 return resp
             next_url = urllib.parse.urljoin(current_url, location)
-            # Strip Authorization on cross-origin redirects (e.g. registry -> CDN/S3).
-            if _url_origin(next_url) != _url_origin(current_url):
+            if _url_origin(next_url) != origin:
                 current_headers.pop("Authorization", None)
             resp.close()
             current_url = next_url
@@ -550,9 +602,11 @@ def _normalize_tar_path(raw: str) -> str:
 
     Returns ``""`` for the archive root (``"."`` or ``"/"``). Raises
     :class:`ValueError` if any component attempts ``..`` traversal.
+    Backslashes are preserved because they are valid POSIX filename characters
+    (e.g. systemd escaped unit names).
     """
     parts: list[str] = []
-    for seg in raw.replace("\\", "/").split("/"):
+    for seg in raw.split("/"):
         if not seg or seg == ".":
             continue
         if seg == "..":
@@ -609,125 +663,166 @@ def _open_layer_tar(blob_path: Path, media_type: str = "") -> Iterator[tarfile.T
 def merge_oci_layers_to_tar(
     layers: list[tuple[Path, str]],
     out_tar: Path,
+    *,
+    max_entries: int = _DEFAULT_MAX_OCI_ENTRIES,
+    max_uncompressed_bytes: int = _DEFAULT_MAX_OCI_BYTES,
 ) -> tuple[int, int]:
     """Merge OCI image layers (bottom-to-top) into a single POSIX PAX tar.
 
-    Applies OCI whiteouts (``.wh.<name>`` and ``.wh..wh..opq``) purely in
-    memory without ever extracting Linux files onto the host filesystem.
-    Preserves hardlink payloads even when an upper layer whiteouts the
-    original hardlink target.
+    Applies OCI whiteouts (``.wh.<name>`` and ``.wh..wh..opq``) per the OCI
+    Image Spec (whiteouts hide lower-layer entries only, never same-layer
+    additions) purely in memory without touching the host filesystem. Preserves
+    hardlink payloads across arbitrary link chains even when an upper layer
+    whiteouts earlier link targets.
 
     Returns ``(total_payload_bytes, entry_count)``.
     """
-    # Pass 1: single streaming scan per layer to compute winning entries after
-    # all overwrites and OCI whiteouts.
-    # active_paths[path] = (layer_idx, member_idx) whose payload/metadata backs path.
-    active_paths: dict[str, tuple[int, int]] = {}
+    # Pass 1: per-layer streaming scan applying whiteouts to lower layers first,
+    # then applying this layer's additions in O(N) total time.
+    # active_origin[path] = (layer_idx, member_idx) of the concrete tar entry
+    # whose payload/metadata backs this path (for hardlinks, follows the chain
+    # back to the original regular-file entry).
+    active_origin: dict[str, tuple[int, int]] = {}
     is_dir_map: dict[str, bool] = {}
-    # hardlinks[path] = normalized target path (only for non-promoted hardlinks).
-    hardlinks: dict[str, str] = {}
+    children_by_parent: dict[str, set[str]] = {}
+    # inode_paths[(layer_idx, member_idx)] = surviving paths sharing this entry.
+    inode_paths: dict[tuple[int, int], list[str]] = {}
 
-    def _delete_path(target: str) -> None:
-        """Remove *target* (and descendants if a directory), promoting surviving hardlinks."""
-        prefix = target + "/"
-        to_remove = [p for p in list(active_paths) if p == target or p.startswith(prefix)]
-        removed_set = set(to_remove)
-        for p in to_remove:
-            orig_key = active_paths.pop(p, None)
-            is_dir_map.pop(p, None)
-            hardlinks.pop(p, None)
+    def _register_parent_links(path: str) -> None:
+        cur = path
+        while cur:
+            parent = cur.rpartition("/")[0]
+            kids = children_by_parent.setdefault(parent, set())
+            if cur in kids:
+                break
+            kids.add(cur)
+            cur = parent
 
-            if orig_key is None:
-                continue
-            # If any surviving hardlink outside the deleted subtree pointed to p,
-            # promote the first survivor to carry p's payload and repoint the rest.
-            dependents = [hl for hl, tgt in hardlinks.items() if tgt == p and hl not in removed_set]
-            if dependents:
-                promoted = dependents[0]
-                hardlinks.pop(promoted, None)
-                active_paths[promoted] = orig_key
-                for sibling in dependents[1:]:
-                    hardlinks[sibling] = promoted
+    def _unlink_single(path: str) -> None:
+        origin = active_origin.pop(path, None)
+        is_dir_map.pop(path, None)
+        parent = path.rpartition("/")[0]
+        kids = children_by_parent.get(parent)
+        if kids is not None:
+            kids.discard(path)
+            if not kids:
+                children_by_parent.pop(parent, None)
+        if origin is not None:
+            siblings = inode_paths.get(origin)
+            if siblings is not None:
+                with contextlib.suppress(ValueError):
+                    siblings.remove(path)
+                if not siblings:
+                    inode_paths.pop(origin, None)
 
+    def _delete_subtree(target: str) -> None:
+        """Delete *target* and all active descendants in O(subtree size)."""
+        stack = [target]
+        while stack:
+            cur = stack.pop()
+            kids = children_by_parent.pop(cur, None)
+            if kids:
+                stack.extend(kids)
+            if cur in active_origin:
+                _unlink_single(cur)
+
+    def _delete_children_of(parent: str) -> None:
+        """Delete all active descendants strictly under *parent* (opaque whiteout)."""
+        kids = children_by_parent.pop(parent, None)
+        if not kids:
+            return
+        for child in list(kids):
+            _delete_subtree(child)
+
+    seen_entries = 0
+    seen_payload_bytes = 0
     for layer_idx, (blob_path, media_type) in enumerate(layers):
+        opaque_dirs: list[str] = []
+        whiteouts: list[str] = []
+        additions: list[tuple[int, str, bool, str | None]] = []
+
         with _open_layer_tar(blob_path, media_type) as tf:
             for member_idx, member in enumerate(tf):
+                seen_entries += 1
+                if seen_entries > max_entries:
+                    raise ValueError(f"OCI image exceeds maximum entry count ({max_entries})")
+                if member.isfile():
+                    seen_payload_bytes += member.size
+                    if seen_payload_bytes > max_uncompressed_bytes:
+                        raise ValueError(
+                            f"OCI image exceeds maximum uncompressed size "
+                            f"({max_uncompressed_bytes} bytes)"
+                        )
                 norm = _normalize_tar_path(member.name)
                 if not norm:
                     continue
                 parent, _, base = norm.rpartition("/")
-
                 if base == ".wh..wh..opq":
-                    # Opaque directory: drop earlier-layer entries strictly under parent.
-                    dir_prefix = (parent + "/") if parent else ""
-                    stale = [
-                        p
-                        for p, (l_idx, _) in list(active_paths.items())
-                        if l_idx < layer_idx and (not dir_prefix or p.startswith(dir_prefix))
-                    ]
-                    for p in stale:
-                        _delete_path(p)
-                    continue
-
-                if base.startswith(".wh."):
+                    opaque_dirs.append(parent)
+                elif base.startswith(".wh."):
                     target_name = base[4:]
-                    if not target_name:
-                        continue
-                    target = f"{parent}/{target_name}" if parent else target_name
-                    _delete_path(target)
-                    continue
-
-                # Overwriting an existing entry: if directory <-> non-directory
-                # type changes (or replacing a file with a new file), remove old
-                # state cleanly so surviving hardlinks are promoted.
-                if norm in active_paths:
-                    was_dir = is_dir_map.get(norm, False)
-                    now_dir = member.isdir()
-                    if not (was_dir and now_dir):
-                        _delete_path(norm)
-
-                active_paths[norm] = (layer_idx, member_idx)
-                is_dir_map[norm] = member.isdir()
-                if member.islnk():
-                    hardlinks[norm] = _normalize_tar_path(member.linkname)
+                    if target_name:
+                        whiteouts.append(f"{parent}/{target_name}" if parent else target_name)
                 else:
-                    hardlinks.pop(norm, None)
+                    link_target = _normalize_tar_path(member.linkname) if member.islnk() else None
+                    additions.append((member_idx, norm, member.isdir(), link_target))
 
-    # Reverse index: (layer_idx, member_idx) -> list of surviving paths backed by it.
-    key_to_paths: dict[tuple[int, int], list[str]] = {}
-    for path, key in active_paths.items():
-        key_to_paths.setdefault(key, []).append(path)
+        # Phase A: apply whiteouts strictly against lower layers.
+        for parent in opaque_dirs:
+            _delete_children_of(parent)
+        for target in whiteouts:
+            _delete_subtree(target)
 
-    # Pass 2: stream surviving entries (including promoted hardlinks) into out_tar.
+        # Phase B: apply this layer's additions in tar order.
+        for member_idx, norm, is_dir, link_target in additions:
+            if norm in active_origin:
+                if is_dir and is_dir_map.get(norm, False):
+                    _unlink_single(norm)
+                else:
+                    _delete_subtree(norm)
+
+            if link_target is not None and link_target in active_origin:
+                origin = active_origin[link_target]
+            else:
+                origin = (layer_idx, member_idx)
+
+            active_origin[norm] = origin
+            is_dir_map[norm] = is_dir
+            _register_parent_links(norm)
+            inode_paths.setdefault(origin, []).append(norm)
+
+    # Pass 2: stream surviving entries into out_tar. For each surviving inode,
+    # the first surviving path is emitted with the real payload and any
+    # remaining surviving paths are emitted immediately after as hardlinks to it.
     total_bytes = 0
     entry_count = 0
     with tarfile.open(out_tar, "w", format=tarfile.PAX_FORMAT) as out_tf:
         for layer_idx, (blob_path, media_type) in enumerate(layers):
             with _open_layer_tar(blob_path, media_type) as tf:
                 for member_idx, member in enumerate(tf):
-                    out_paths = key_to_paths.get((layer_idx, member_idx))
+                    out_paths = inode_paths.get((layer_idx, member_idx))
                     if not out_paths:
                         continue
 
-                    data_bytes: bytes | None = None
-                    extracted = tf.extractfile(member) if member.isfile() else None
-                    if extracted is not None and len(out_paths) > 1:
-                        data_bytes = extracted.read()
+                    primary = out_paths[0]
+                    primary_info = _clone_tarinfo(member, primary)
+                    if primary_info.islnk():
+                        primary_info.linkname = _normalize_tar_path(member.linkname)
 
-                    for out_path in out_paths:
-                        info = _clone_tarinfo(member, out_path)
-                        if info.islnk():
-                            info.linkname = hardlinks.get(
-                                out_path, _normalize_tar_path(info.linkname)
-                            )
-                        if info.isfile():
-                            if data_bytes is not None:
-                                out_tf.addfile(info, io.BytesIO(data_bytes))
-                            else:
-                                out_tf.addfile(info, extracted)
-                            total_bytes += info.size
-                        else:
-                            out_tf.addfile(info)
+                    if primary_info.isfile():
+                        extracted = tf.extractfile(member)
+                        out_tf.addfile(primary_info, extracted)
+                        total_bytes += primary_info.size
+                    else:
+                        out_tf.addfile(primary_info)
+                    entry_count += 1
+
+                    for alias in out_paths[1:]:
+                        link_info = _clone_tarinfo(member, alias)
+                        link_info.type = tarfile.LNKTYPE
+                        link_info.size = 0
+                        link_info.linkname = primary
+                        out_tf.addfile(link_info)
                         entry_count += 1
 
     return total_bytes, entry_count
@@ -757,12 +852,19 @@ def _clone_tarinfo(src: tarfile.TarInfo, new_name: str) -> tarfile.TarInfo:
 
 def _compute_disk_geometry(total_payload_bytes: int, entry_count: int) -> tuple[int, int]:
     """Return ``(virtual_disk_bytes, inode_count)`` for an ext4 rootfs."""
-    raw_bytes = int(total_payload_bytes * _DISK_HEADROOM_FACTOR) + _DISK_FIXED_OVERHEAD
+    inodes = max(entry_count * 2 + 8192, 16384)
+    # Account for 4 KiB per-file block rounding and 256-byte ext4 inode table overhead.
+    block_rounding = entry_count * 4096
+    inode_table_bytes = inodes * 256
+    raw_bytes = (
+        int((total_payload_bytes + block_rounding) * _DISK_HEADROOM_FACTOR)
+        + inode_table_bytes
+        + _DISK_FIXED_OVERHEAD
+    )
     disk_bytes = max(raw_bytes, _MIN_DISK_BYTES)
     rem = disk_bytes % _DISK_ALIGN_BYTES
     if rem:
         disk_bytes += _DISK_ALIGN_BYTES - rem
-    inodes = max(entry_count * 2 + 8192, 16384)
     return disk_bytes, inodes
 
 
@@ -866,6 +968,16 @@ def _build_ext4_qcow2_via_vm(
 
     qcow2_escaped = str(out_qcow2).replace(",", ",,")
     tar_escaped = str(rootfs_tar).replace(",", ",,")
+    kernel_params = [
+        f"console={platform_cfg.console_device}",
+        "quiet",
+        "loglevel=0",
+        "raid=noautodetect",
+        *platform_cfg.os.extra_kernel_params,
+        "quicksand.mkfs=1",
+        f"quicksand.tar_bytes={tar_size}",
+        f"quicksand.inodes={inodes}",
+    ]
     cmd.extend(
         [
             "-drive",
@@ -883,10 +995,7 @@ def _build_ext4_qcow2_via_vm(
             "-initrd",
             str(initrd_path),
             "-append",
-            (
-                f"console={platform_cfg.console_device} quiet loglevel=0 raid=noautodetect "
-                f"quicksand.mkfs=1 quicksand.tar_bytes={tar_size} quicksand.inodes={inodes}"
-            ),
+            " ".join(kernel_params),
         ]
     )
 
@@ -910,8 +1019,10 @@ def _build_ext4_qcow2_via_vm(
         ) from e
 
     stdout = proc.stdout or ""
-    if "QUICKSAND_MKFS_OK" not in stdout:
-        err_lines = [ln for ln in stdout.splitlines() if "QUICKSAND_MKFS_ERR" in ln]
+    lines = [ln.strip() for ln in stdout.splitlines()]
+    err_lines = [ln for ln in lines if ln.startswith("QUICKSAND_MKFS_ERR")]
+    ok_lines = [ln for ln in lines if ln.startswith("QUICKSAND_MKFS_OK ")]
+    if proc.returncode != 0 or err_lines or not ok_lines:
         detail = (
             err_lines[-1]
             if err_lines
@@ -937,12 +1048,33 @@ def _tag_pointer_path(cache_root: Path, canonical_ref: str, target_arch: str) ->
     return cache_root / "tags" / f"{key}.json"
 
 
-def _is_cached_image_ready(image_dir: Path) -> bool:
-    return (
+def _write_tag_pointer(tag_ptr: Path, canonical_ref: str, target_arch: str, digest: str) -> None:
+    _mkdir_private(tag_ptr.parent, parents=True, exist_ok=True)
+    tmp = tag_ptr.parent / f".{tag_ptr.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    payload = json.dumps({"ref": canonical_ref, "arch": target_arch, "digest": digest})
+    try:
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, tag_ptr)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _is_cached_image_ready(image_dir: Path, *, expected_arch: str | None = None) -> bool:
+    manifest_path = image_dir / FilePatterns.MANIFEST
+    if not (
         (image_dir / _COMPLETE_MARKER).is_file()
-        and (image_dir / FilePatterns.MANIFEST).is_file()
+        and manifest_path.is_file()
         and (image_dir / FilePatterns.LOCAL_IMAGE_QCOW2).is_file()
-    )
+    ):
+        return False
+    if expected_arch is None:
+        return True
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return data.get("arch") == expected_arch
 
 
 def pull_oci_image(
@@ -975,13 +1107,14 @@ def pull_oci_image(
     parsed = parse_oci_ref(ref)
     target_arch = _normalize_target_arch(arch)
     root = Path(cache_root) if cache_root is not None else default_oci_cache_dir()
+    _mkdir_private(root, parents=True, exist_ok=True)
     blobs_dir = root / "blobs"
     tag_ptr = _tag_pointer_path(root, parsed.canonical, target_arch)
 
     # Fast path: digest-pinned reference already cached -> zero network calls.
     if not force and parsed.digest is not None:
         direct_dir = _image_cache_dir(root, parsed.digest)
-        if _is_cached_image_ready(direct_dir):
+        if _is_cached_image_ready(direct_dir, expected_arch=target_arch):
             logger.debug("Using cached digest-pinned OCI image: %s", direct_dir)
             return direct_dir
 
@@ -992,16 +1125,16 @@ def pull_oci_image(
                 parsed.reference,
                 target_arch=target_arch,
             )
-        except httpx.HTTPError as e:
-            # Offline resilience: if we previously resolved this tag and the
-            # unpacked image is still cached, reuse it with a warning.
+        except httpx.TransportError as e:
+            # Offline resilience: only on transport/network errors, reuse a
+            # previously resolved cached image if still complete on disk.
             if not force and tag_ptr.is_file():
                 try:
                     saved = json.loads(tag_ptr.read_text(encoding="utf-8"))
                     cached_digest = saved.get("digest")
                     if isinstance(cached_digest, str):
                         fallback_dir = _image_cache_dir(root, cached_digest)
-                        if _is_cached_image_ready(fallback_dir):
+                        if _is_cached_image_ready(fallback_dir, expected_arch=target_arch):
                             logger.warning(
                                 "Registry unreachable for %s (%s); using cached image %s",
                                 ref,
@@ -1009,29 +1142,43 @@ def pull_oci_image(
                                 cached_digest,
                             )
                             return fallback_dir
-                except (OSError, ValueError):
-                    pass
+                except (OSError, ValueError) as cache_err:
+                    logger.debug(
+                        "Failed to read cached OCI tag pointer %s: %s",
+                        tag_ptr,
+                        cache_err,
+                    )
+            raise RuntimeError(f"Failed to fetch OCI manifest for {ref}: {e}") from e
+        except httpx.HTTPError as e:
             raise RuntimeError(f"Failed to fetch OCI manifest for {ref}: {e}") from e
 
-        # Record tag -> digest mapping for offline resilience.
-        tag_ptr.parent.mkdir(parents=True, exist_ok=True)
-        tag_ptr.write_text(
-            json.dumps({"ref": parsed.canonical, "arch": target_arch, "digest": manifest_digest}),
-            encoding="utf-8",
-        )
-
-        # Also check digest-pinned cache dir if the manifest was resolved via an index.
+        # Check digest-pinned cache dir if the manifest was resolved via an index or tag.
         cached_dir = _image_cache_dir(root, manifest_digest)
-        if not force and _is_cached_image_ready(cached_dir):
+        if not force and _is_cached_image_ready(cached_dir, expected_arch=target_arch):
+            _write_tag_pointer(tag_ptr, parsed.canonical, target_arch, manifest_digest)
             logger.info("Using cached OCI image %s (%s)", ref, manifest_digest[:19])
             return cached_dir
 
         logger.info("Pulling OCI image %s (%s)...", ref, target_arch)
 
-        # Download image config blob.
+        # Download and validate image config blob (including OS/architecture for
+        # single-platform leaf manifests).
         config_desc = manifest["config"]
         config_path = client.download_blob(parsed.repository, config_desc["digest"], blobs_dir)
         raw_config = json.loads(config_path.read_text(encoding="utf-8"))
+        cfg_os = raw_config.get("os")
+        if isinstance(cfg_os, str) and cfg_os and cfg_os.lower() != "linux":
+            raise RuntimeError(
+                f"OCI image {ref} targets OS {cfg_os!r}, but Quicksand requires 'linux'"
+            )
+        cfg_arch = raw_config.get("architecture")
+        if isinstance(cfg_arch, str) and cfg_arch:
+            actual_arch = _normalize_target_arch(cfg_arch)
+            if actual_arch != target_arch:
+                raise RuntimeError(
+                    f"OCI image {ref} is built for linux/{actual_arch}, "
+                    f"but linux/{target_arch} was requested"
+                )
         image_config = parse_oci_image_config(raw_config)
 
         # Download layer blobs (content-addressed, shared across images).
@@ -1043,9 +1190,9 @@ def pull_oci_image(
             layer_files.append((blob_path, layer_media))
 
     # Merge layers into a single POSIX tar and build ext4 qcow2 via mkfs VM.
-    cached_dir.parent.mkdir(parents=True, exist_ok=True)
+    _mkdir_private(cached_dir.parent, parents=True, exist_ok=True)
     tmp_dir = cached_dir.parent / f".tmp-{cached_dir.name}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
+    _mkdir_private(tmp_dir, parents=True, exist_ok=True)
     try:
         with tempfile.TemporaryDirectory(prefix="quicksand-oci-tar-") as tar_tmp:
             merged_tar = Path(tar_tmp) / "rootfs.tar"
@@ -1078,18 +1225,26 @@ def pull_oci_image(
         (tmp_dir / _COMPLETE_MARKER).write_text("ok\n", encoding="utf-8")
 
         if force and cached_dir.exists():
-            shutil.rmtree(cached_dir, ignore_errors=True)
+            stale = (
+                cached_dir.parent / f".stale-{cached_dir.name}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+            )
+            with contextlib.suppress(OSError):
+                os.rename(cached_dir, stale)
+                shutil.rmtree(stale, ignore_errors=True)
         try:
             os.replace(tmp_dir, cached_dir)
         except OSError:
             # Another concurrent process may have published the exact same digest.
-            if _is_cached_image_ready(cached_dir):
+            if _is_cached_image_ready(cached_dir, expected_arch=target_arch):
                 shutil.rmtree(tmp_dir, ignore_errors=True)
+                _write_tag_pointer(tag_ptr, parsed.canonical, target_arch, manifest_digest)
                 return cached_dir
             raise
     except Exception:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
 
+    # Advance offline tag pointer only after the target image is complete on disk.
+    _write_tag_pointer(tag_ptr, parsed.canonical, target_arch, manifest_digest)
     logger.info("Cached OCI image %s at %s", ref, cached_dir)
     return cached_dir
