@@ -1291,12 +1291,18 @@ def test_forward_python_indexes_invalidates_cache_without_leaking_credentials(
     build_mod.build_image(df, out, forward_python_indexes=False)
     assert len(builds) == 1
 
-    monkeypatch.setenv("PIP_INDEX_URL", "https://user:supersecret@mirror.example.com/simple")
+    monkeypatch.setenv("PIP_INDEX_URL", "https://mirror.example.com/simple")
     build_mod.build_image(df, out, forward_python_indexes=True)
     assert len(builds) == 2
     assert builds[1] is True
-    sidecar = out.with_name(out.name + ".buildhash").read_text()
-    assert "supersecret" not in sidecar
+    sidecar_path = out.with_name(out.name + ".buildhash")
+    assert sidecar_path.exists()
+
+    monkeypatch.setenv("PIP_INDEX_URL", "https://user:supersecret@mirror.example.com/simple")
+    build_mod.build_image(df, out, forward_python_indexes=True)
+    assert len(builds) == 3
+    assert builds[2] is True
+    assert not sidecar_path.exists()
 
 
 def test_concurrent_context_edit_during_build_skips_buildhash_certification(tmp_path, monkeypatch):
@@ -1388,7 +1394,7 @@ def test_hash_named_build_retries_when_context_changes_before_lock(tmp_path, mon
     mutated = {"done": False}
 
     @contextlib.contextmanager
-    def _mutating_lock(path):
+    def _mutating_lock(path, **kw):
         if not mutated["done"]:
             mutated["done"] = True
             data.write_text("B\n")
@@ -1504,7 +1510,7 @@ def test_build_image_keeps_scratch_and_locks_outside_context_when_tmpdir_is_insi
 
     monkeypatch.setattr(build_mod.tempfile, "tempdir", str(inner_tmp))
     monkeypatch.delenv("DOCKER_DEFAULT_PLATFORM", raising=False)
-    monkeypatch.setenv("PIP_INDEX_URL", "https://user:secret@mirror.example/simple")
+    monkeypatch.setenv("PIP_INDEX_URL", "https://mirror.example/simple")
     monkeypatch.setattr(build_mod.shutil, "which", lambda name: "/usr/bin/docker")
     monkeypatch.setattr(build_mod, "_run_docker_build", _fake_docker_build)
     monkeypatch.setattr(
@@ -1524,7 +1530,67 @@ def test_build_image_keeps_scratch_and_locks_outside_context_when_tmpdir_is_insi
     assert out1 == out2
     assert len(seen_secrets) == 1
     assert list(inner_tmp.iterdir()) == []
+    assert not list(cache.glob("*.lock"))
     assert seen_platforms == [build_mod._default_host_platform()]
+
+
+def test_build_image_bypasses_disk_cache_for_credentialed_python_index(tmp_path, monkeypatch):
+    """Credentialed or query-bearing Python index URLs bypass disk-cache reuse."""
+    from quicksand_image_tools import build as build_mod
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.write_text("FROM alpine:3.23\n")
+    out = tmp_path / "out.qcow2"
+    builds = 0
+
+    def _fake_docker_build(*a, **kw):
+        nonlocal builds
+        builds += 1
+
+    monkeypatch.setenv("PIP_INDEX_URL", "https://alice:tok1@mirror.example/simple")
+    monkeypatch.setattr(build_mod.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(build_mod, "_run_docker_build", _fake_docker_build)
+    monkeypatch.setattr(
+        build_mod,
+        "_create_and_export_container",
+        lambda tag, tmpdir, platform=None: (tmpdir / "rootfs.tar").write_bytes(b"tar"),
+    )
+    monkeypatch.setattr(
+        build_mod,
+        "rootfs_tar_to_qcow2",
+        lambda tar, out_p, log=None, **kw: out_p.write_bytes(b"qcow2"),
+    )
+    monkeypatch.setattr(build_mod, "_remove_docker_image", lambda tag: None)
+
+    build_mod.build_image(df, out, forward_python_indexes=True)
+    monkeypatch.setenv("PIP_INDEX_URL", "https://bob:tok2@mirror.example/simple")
+    build_mod.build_image(df, out, forward_python_indexes=True)
+    assert builds == 2
+
+
+def test_context_hash_and_staging_follow_external_dockerfile_symlink(tmp_path):
+    """Editing an external symlinked Dockerfile invalidates hash and stages resolved bytes."""
+    from quicksand_image_tools.build import _context_hash, _stage_build_context
+
+    shared = tmp_path / "shared.Dockerfile"
+    shared.write_text("FROM scratch\nENV V=1\n")
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    df = ctx / "Dockerfile"
+    df.symlink_to(Path("..") / "shared.Dockerfile")
+
+    h1 = _context_hash(ctx, dockerfile=df)
+    shared.write_text("FROM scratch\nENV V=2\n")
+    h2 = _context_hash(ctx, dockerfile=df)
+    assert h1 != h2
+
+    staged = tmp_path / "deep" / "staged"
+    _stage_build_context(ctx, staged, dockerfile=df, extra_context_files={})
+    staged_df = staged / "Dockerfile"
+    assert not staged_df.is_symlink()
+    assert staged_df.read_text() == "FROM scratch\nENV V=2\n"
 
 
 def test_dockerignore_char_class_escaping_and_unknown_posix_class():

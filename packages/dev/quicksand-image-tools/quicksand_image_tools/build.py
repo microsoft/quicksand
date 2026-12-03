@@ -6,7 +6,6 @@ import contextlib
 import hashlib
 import logging
 import os
-import platform as _platform
 import shlex
 import shutil
 import stat
@@ -299,7 +298,15 @@ def _stage_build_context(
         st = src.lstat()
         if stat.S_ISLNK(st.st_mode):
             dst.parent.mkdir(parents=True, exist_ok=True)
-            os.symlink(os.readlink(src), dst)
+            if (
+                src == dockerfile
+                and src.is_file()
+                and not src.resolve().is_relative_to(context_dir.resolve())
+            ):
+                # Materialize an out-of-context symlinked Dockerfile so relative links never dangle.
+                shutil.copy2(src.resolve(), dst)
+            else:
+                os.symlink(os.readlink(src), dst)
         elif stat.S_ISDIR(st.st_mode):
             dst.mkdir(parents=True, exist_ok=True)
             dir_modes.append((dst, stat.S_IMODE(st.st_mode)))
@@ -373,6 +380,21 @@ def _python_index_cache_key() -> str:
     return ";".join(parts)
 
 
+def _has_sensitive_python_index() -> bool:
+    """Return True if any configured Python index URL contains credentials or query params."""
+    from urllib.parse import urlsplit
+
+    for name in _PYTHON_INDEX_VARIABLES:
+        raw = os.environ.get(name)
+        if not raw:
+            continue
+        for tok in raw.split():
+            parsed = urlsplit(tok)
+            if parsed.username is not None or parsed.password is not None or parsed.query:
+                return True
+    return False
+
+
 def _context_hash(
     context_dir: Path,
     *,
@@ -390,28 +412,35 @@ def _context_hash(
             df_rel = dockerfile.resolve().relative_to(context_dir.resolve()).as_posix()
         except ValueError:
             df_rel = dockerfile.name
-        h.update(f"dockerfile={df_rel}\0".encode())
+        h.update(b"dockerfile=" + os.fsencode(df_rel) + b"\0")
+        if dockerfile.is_file():
+            h.update(b"dockerfile_bytes:")
+            with dockerfile.open("rb") as fh:
+                while chunk := fh.read(65536):
+                    h.update(chunk)
+            h.update(b"\0")
 
-    seen_inodes: dict[tuple[int, int], str] = {}
+    seen_inodes: dict[tuple[int, int], bytes] = {}
     for p in _walk_context_entries(context_dir, dockerfile=dockerfile, exclude_paths=exclude_paths):
-        rel = p.relative_to(context_dir)
+        rel_bytes = os.fsencode(p.relative_to(context_dir).as_posix())
         st = p.lstat()
         mode = stat.S_IMODE(st.st_mode)
+        mode_bytes = f"\0mode={mode:04o}\0".encode()
         if stat.S_ISLNK(st.st_mode):
-            target = os.readlink(p)
-            h.update(f"link:{rel.as_posix()}\0mode={mode:04o}\0target={target}\0".encode())
+            target_bytes = os.fsencode(os.readlink(p))
+            h.update(b"link:" + rel_bytes + mode_bytes + b"target=" + target_bytes + b"\0")
         elif stat.S_ISDIR(st.st_mode):
-            h.update(f"dir:{rel.as_posix()}\0mode={mode:04o}\0".encode())
+            h.update(b"dir:" + rel_bytes + mode_bytes)
         elif stat.S_ISFIFO(st.st_mode):
-            h.update(f"fifo:{rel.as_posix()}\0mode={mode:04o}\0".encode())
+            h.update(b"fifo:" + rel_bytes + mode_bytes)
         elif stat.S_ISREG(st.st_mode):
             inode_key = (st.st_dev, st.st_ino) if st.st_nlink > 1 and st.st_ino != 0 else None
             if inode_key is not None and inode_key in seen_inodes:
-                h.update(f"hardlink:{rel.as_posix()}\0target={seen_inodes[inode_key]}\0".encode())
+                h.update(b"hardlink:" + rel_bytes + b"\0target=" + seen_inodes[inode_key] + b"\0")
                 continue
             if inode_key is not None:
-                seen_inodes[inode_key] = rel.as_posix()
-            h.update(f"file:{rel.as_posix()}\0mode={mode:04o}\0".encode())
+                seen_inodes[inode_key] = rel_bytes
+            h.update(b"file:" + rel_bytes + mode_bytes)
             with p.open("rb") as fh:
                 while chunk := fh.read(65536):
                     h.update(chunk)
@@ -536,22 +565,19 @@ def _write_text_atomic(path: Path, text: str) -> None:
 
 
 def _default_host_platform() -> str:
-    """Return the concrete Linux Docker platform for the current host."""
-    machine = _platform.machine().lower()
-    if machine in ("aarch64", "arm64"):
-        return "linux/arm64"
-    if machine in ("x86_64", "amd64"):
-        return "linux/amd64"
-    return f"linux/{machine}"
+    """Return the concrete Linux Docker platform for the current native host."""
+    from quicksand_core.host.arch import _detect_architecture
+
+    return f"linux/{_detect_architecture().image_arch}"
 
 
 def _select_scratch_parent(resolved_ctx: Path, preferred: Path | None = None) -> Path:
     """Return a writable directory strictly outside *resolved_ctx* for build scratch/secrets."""
     candidates: list[Path] = [Path(tempfile.gettempdir())]
-    if preferred is not None:
-        candidates.append(preferred)
     if os.name != "nt":
         candidates.extend([Path("/tmp"), Path("/var/tmp")])
+    if preferred is not None:
+        candidates.append(preferred)
 
     for candidate in candidates:
         try:
@@ -573,17 +599,12 @@ def _select_scratch_parent(resolved_ctx: Path, preferred: Path | None = None) ->
     )
 
 
-def _output_lock_path(output_path: Path) -> Path:
-    resolved = output_path.resolve()
-    return resolved.with_name(f".{resolved.name}.lock")
-
-
-def _output_lock(output_path: Path):
+def _output_lock(output_path: Path, *, lock_dir: Path | None = None):
     """Serialize cache checks and artifact publication per resolved *output_path*."""
     import contextlib
 
     key = hashlib.sha256(str(output_path.resolve()).encode()).hexdigest()[:16]
-    lock_file = _output_lock_path(output_path)
+    lock_file = (lock_dir or Path(tempfile.gettempdir())) / f"quicksand-build-{key}.lock"
 
     @contextlib.contextmanager
     def _cm():
@@ -738,13 +759,16 @@ def build_image(
     if output_path is not None:
         exclude_paths.add(output_path)
         exclude_paths.add(output_path.with_name(output_path.name + ".buildhash"))
-        exclude_paths.add(_output_lock_path(output_path))
     else:
         exclude_paths.add(cache)
     if manifest_path is not None:
         exclude_paths.add(manifest_path)
 
     in_context_excludes = {p for p in exclude_paths if p.resolve().is_relative_to(resolved_ctx)}
+    scratch_parent = _select_scratch_parent(
+        resolved_ctx, preferred=cache if not explicit_output else output_path.parent
+    )
+    sensitive_python_index = forward_python_indexes and _has_sensitive_python_index()
 
     effective_platform = (
         platform or os.environ.get("DOCKER_DEFAULT_PLATFORM") or ""
@@ -772,7 +796,7 @@ def build_image(
 
         hash_sidecar = target_output.with_name(target_output.name + ".buildhash")
 
-        with _output_lock(target_output):
+        with _output_lock(target_output, lock_dir=scratch_parent):
             # Compute hash under the lock so concurrent context edits while waiting
             # cannot certify a newly built disk under a pre-wait hash.
             content_hash = _compute_hash()
@@ -782,13 +806,23 @@ def build_image(
                 # custom-<initial_hash>.qcow2 with different contents.
                 continue
 
-            # Check cache: require matching .buildhash (and cached OCI config if requested)
+            # Check cache: require matching .buildhash (and cached OCI config if requested).
+            # Credentialed/query Python indexes bypass disk-cache reuse so switching
+            # accounts or query parameters on the same mirror cannot return stale packages.
             if target_output.exists():
                 cached_hash, cached_config = _read_buildhash(hash_sidecar)
                 manifest_ok = manifest_path is None or cached_config is not None
-                stale = cached_hash != content_hash or not manifest_ok
+                stale = sensitive_python_index or cached_hash != content_hash or not manifest_ok
                 if force or stale:
-                    reason = "forced" if force else "inputs changed"
+                    reason = (
+                        "forced"
+                        if force
+                        else (
+                            "credentialed python index"
+                            if sensitive_python_index
+                            else "inputs changed"
+                        )
+                    )
                     log.info("Rebuilding image (%s): %s", reason, target_output)
                 else:
                     if manifest_path is not None:
@@ -800,7 +834,6 @@ def build_image(
 
             log.info("[1/5] Building Docker image...")
 
-            scratch_parent = _select_scratch_parent(resolved_ctx, preferred=target_output.parent)
             with tempfile.TemporaryDirectory(
                 prefix="quicksand-build-", dir=scratch_parent, ignore_cleanup_errors=True
             ) as tmpdir:
@@ -886,7 +919,12 @@ def build_image(
                     _remove_docker_image(tag)
 
             log.info("[5/5] Done!")
-            if _compute_hash() == content_hash:
+            if sensitive_python_index:
+                log.debug(
+                    "Skipping cache certification for %s (credentialed/query python index)",
+                    target_output,
+                )
+            elif _compute_hash() == content_hash:
                 _write_buildhash(
                     hash_sidecar,
                     content_hash,
