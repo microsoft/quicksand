@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import Callable
@@ -11,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Unpack
 from .._types import (
     BootTiming,
     ExecuteResult,
+    ImageConfig,
     QuicksandGuestAgentMethod,
     ResolvedAccelerator,
     ResolvedImage,
@@ -86,6 +88,7 @@ class Sandbox(
 
         # Resolution outputs (set during start)
         self._image: ResolvedImage | None = None
+        self._base_disk_stats: dict[Path, tuple[int, int, int, int]] = {}
         self._accel: ResolvedAccelerator | None = None
 
         # Runtime state
@@ -111,6 +114,11 @@ class Sandbox(
     @property
     def is_running(self) -> bool:
         return self._is_running and self._process_manager.is_running
+
+    @property
+    def image_config(self) -> ImageConfig | None:
+        """Recorded OCI image config (``env``, ``workdir``, ``user``, ``entrypoint``, ``cmd``)."""
+        return self._image.config if self._image is not None else None
 
     @property
     def accelerator(self):
@@ -139,45 +147,54 @@ class Sandbox(
 
         timing = BootTiming()
 
-        t = time.perf_counter()
-        self._resolve_image()
-        timing.resolve_image_s = round(time.perf_counter() - t, 4)
+        try:
+            t = time.perf_counter()
+            await asyncio.to_thread(self._resolve_image)
+            timing.resolve_image_s = round(time.perf_counter() - t, 4)
 
-        t = time.perf_counter()
-        self._detect_accelerator()
-        timing.detect_accelerator_s = round(time.perf_counter() - t, 4)
+            t = time.perf_counter()
+            self._detect_accelerator()
+            timing.detect_accelerator_s = round(time.perf_counter() - t, 4)
 
-        t = time.perf_counter()
-        self._load_runtime()
-        timing.load_runtime_s = round(time.perf_counter() - t, 4)
+            t = time.perf_counter()
+            self._load_runtime()
+            timing.load_runtime_s = round(time.perf_counter() - t, 4)
 
-        t = time.perf_counter()
-        self._setup_disk()
-        timing.setup_disk_s = round(time.perf_counter() - t, 4)
+            t = time.perf_counter()
+            await asyncio.to_thread(self._setup_disk)
+            timing.setup_disk_s = round(time.perf_counter() - t, 4)
 
-        t = time.perf_counter()
-        self._launch_process()
-        timing.launch_process_s = round(time.perf_counter() - t, 4)
+            t = time.perf_counter()
+            self._launch_process()
+            timing.launch_process_s = round(time.perf_counter() - t, 4)
 
-        t = time.perf_counter()
-        await self._connect_to_guest_agent()
-        timing.connect_agent_s = round(time.perf_counter() - t, 4)
+            t = time.perf_counter()
+            await self._connect_to_guest_agent()
+            timing.connect_agent_s = round(time.perf_counter() - t, 4)
 
-        # Parse console log to break down connect_agent into sub-phases.
-        timing.console_log = self._get_console_output(max_bytes=16000)
-        self._parse_boot_sub_phases(timing)
+            # Parse console log to break down connect_agent into sub-phases.
+            timing.console_log = self._get_console_output(max_bytes=16000)
+            self._parse_boot_sub_phases(timing)
 
-        t = time.perf_counter()
-        await self._connect_to_qmp()
-        timing.connect_qmp_s = round(time.perf_counter() - t, 4)
+            t = time.perf_counter()
+            await self._connect_to_qmp()
+            timing.connect_qmp_s = round(time.perf_counter() - t, 4)
 
-        self._is_running = True
+            # Re-verify backing disks AFTER QEMU is booted and has opened drive0
+            # so a Windows no-symlink rebuild between reaper spawn and disk-open
+            # cannot attach a verified save to different bytes.
+            self._verify_live_base_after_boot()
 
-        t = time.perf_counter()
-        await self._post_boot_setup()
-        timing.post_boot_s = round(time.perf_counter() - t, 4)
+            self._is_running = True
 
-        self._boot_timing = timing
+            t = time.perf_counter()
+            await self._post_boot_setup()
+            timing.post_boot_s = round(time.perf_counter() - t, 4)
+
+            self._boot_timing = timing
+        except BaseException:
+            await self._cleanup()
+            raise
 
     async def stop(self) -> None:
         """Stop the sandbox VM.

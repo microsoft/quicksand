@@ -58,3 +58,9 @@ images skip these cases. To use a local save containing the updated agent:
 QUICKSAND_STDIN_TEST_IMAGE=/path/to/updated-save \
   uv run pytest tests/integration/execution/test_stdin.py -v
 ```
+
+## Pristine kernel and Docker image integration
+
+- `tests/integration/kernel/` (`test_kernel_boot.py`, `test_native_ops.py`) boots unmodified container images (such as Alpine and distroless) with `quicksand-kernel` and exercises `quicksand-init`, on-demand `modprobe`, argv execution, and native `mount`/`resize_fs`/`sync`/`fstrim` RPCs. Requires QEMU, Docker, and built `quicksand-kernel` artifacts (`uv build --package quicksand-kernel`).
+- `tests/integration/dev/test_from_docker.py` tests `quicksand dev build-image` end-to-end against Docker.
+- Rust unit tests for `quicksand-guest-agent` and `quicksand-init` live in `packages/dev/quicksand-image-tools/quicksand_image_tools/quicksand-guest-agent/` and run via `cargo test --bins` (or inside `rust:alpine` via Docker).

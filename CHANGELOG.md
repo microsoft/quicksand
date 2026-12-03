@@ -4,6 +4,23 @@ All notable changes to the quicksand project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Added
+- **quicksand-kernel v0.1.0 (new):** A pre-built Linux kernel (Alpine `linux-virt`) and an initramfs carrying `quicksand-init`, the guest agent, and the virtio, ext4, 9p, and cifs modules (loaded on demand via `/run/quicksand/modprobe`). With it, an unmodified container filesystem boots as a quicksand guest with no init system, shell, or agent inside the image. `get_kernel()` returns the artifact paths. Install with `quicksand install kernel` or the `kernel` extra.
+- **quicksand-core / quicksand-image-tools (guest agent):** `execute()` accepts a list of program and arguments, run directly with no shell, so images without `/bin/sh` can run commands. The agent now honors the `shell` field, which older agents silently ignored. New agent endpoints mount and unmount filesystems, grow the root ext4 online, and sync and trim through syscalls; the host uses them for CIFS and 9p mounts, `disk_size`, `save()`, and shutdown when the agent advertises the `mount`, `resize_fs`, and `sync` capabilities, and falls back to the shell commands otherwise. Pristine images therefore need no `sudo`, `mount`, `resize2fs`, or shell in the guest.
+- **quicksand-image-tools / quicksand-core:** `quicksand dev build-image` stores the container filesystem unmodified by default whenever `quicksand-kernel` is installed (now part of the `dev` extra) and records `kernel: quicksand-kernel` in the manifest; the resolver boots such images with the quicksand-kernel package and the host omits `sudo` in mount commands for them. `--provision` selects the old in-image provisioning. Every local image manifest records the Docker image's `Env`, `WorkingDir`, `User`, `Entrypoint`, and `Cmd`; `execute()` applies `Env` and defaults `cwd` to `WorkingDir`, and accepts an `env=` mapping of its own (agents advertising `env`).
+- **quicksand-image-tools:** The guest-agent crate gains a second binary, `quicksand-init`, a libc-only static PID 1 used by the quicksand-kernel initramfs.
+- **quicksand-image-tools / quick-sandbox:** `quicksand dev build-image <docker-tag-or-Dockerfile> --name <name>` turns any Alpine or Debian-family Docker image (or a Dockerfile with any `FROM`) into a sandbox image. The image is provisioned with a kernel, init system, networking, the `quicksand` user, and the guest agent, then stored under `.quicksand/images/<name>/`. `--platform`, `--rebuild`, and `--workspace` control the architecture, cache, and store location. Requires Docker.
+- **quicksand-core:** `Sandbox(image=...)` resolves local images from `$CWD/.quicksand/images/<name>/` and `~/.quicksand/images/<name>/`, or from an explicit path to such a directory. Saves made on a local image reload against it.
+- **quick-sandbox:** `quicksand list` shows local images, and `quicksand clean <name>` removes one local image or save by name.
+
+### Fixed
+- **quicksand-core:** Anonymous CIFS mounts no longer pass an empty `password=` option, which the kernel rejects ("Bad value for 'password'") when no `mount.cifs` helper is present to strip it, as on pristine images.
+
+### Changed
+- **quicksand-image-tools:** `build_image()` accepts `platform=` and the `build-image` CLI takes `--platform`. The raw `build-image <Dockerfile> -o out.qcow2` mode is unchanged.
+
 ## [quicksand-qemu v0.5.13, quicksand-core v0.14.3, quick-sandbox v0.13.3, quicksand-smb v0.5.5, quicksand-build-tools v0.6.1] - 2026-12-01
 
 Cross-platform display and Windows mounting fixes across Linux x86_64 and Windows hosts.

@@ -1,6 +1,6 @@
 # Packages
 
-Quicksand is a monorepo with 15 packages organized into four groups.
+Quicksand is a monorepo with 16 packages organized into three groups.
 
 ## Runtime
 
@@ -9,6 +9,7 @@ Quicksand is a monorepo with 15 packages organized into four groups.
 | [quicksand](quicksand.md) | User-facing wrapper — re-exports core + images, CLI |
 | [quicksand-core](quicksand-core.md) | Core VM sandbox implementation |
 | [quicksand-qemu](quicksand-qemu.md) | Bundled QEMU binaries (per-platform) |
+| [quicksand-kernel](quicksand-kernel.md) | Linux kernel + initramfs (init, agent, modules) for booting unmodified container images |
 | [quicksand-smb](quicksand-smb.md) | Pure-Python SMB3 server for host-guest mounts |
 
 ## Images

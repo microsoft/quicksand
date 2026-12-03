@@ -44,6 +44,7 @@ from quicksand_core import (
     Forward,
     Guest,
     Host,
+    ImageConfig,
     Key,
     MachineType,
     Mount,
@@ -140,6 +141,7 @@ __all__ = [  # noqa: RUF022
     "get_platform_config",
     "PlatformConfig",
     # Types
+    "ImageConfig",
     "Key",
     "Accelerator",
     "Architecture",

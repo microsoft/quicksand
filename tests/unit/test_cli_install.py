@@ -41,6 +41,7 @@ class TestExpandRequirement:
             "quicksand-image-tools",
             "quicksand-overlay-scaffold",
             "quicksand-base-scaffold",
+            "quicksand-kernel",
         }
 
     def test_dev_alias_propagates_specifier(self):

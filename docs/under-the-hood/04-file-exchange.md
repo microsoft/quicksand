@@ -21,7 +21,7 @@ CIFS mounts don't add any QEMU flags for the mount itself. Instead, on macOS and
 
 On Windows, the same SMB3 server runs in-process inside quicksand-core on a loopback-only (127.0.0.1) TCP listener, which avoids requiring Administrator rights. Guest connections reach it through a guestfwd TCP relay in `MOUNTS_ONLY` network mode, or directly via the slirp gateway (`10.0.2.2`) in `FULL` mode.
 
-The guest agent then mounts the share:
+The guest agent then mounts the share directly via Linux's `mount(2)` syscall (when the agent advertises the `mount` capability, which removes any need for `/bin/mount` or `mount.cifs` in pristine images), falling back to a shell command on older packaged images:
 
 ```bash
 mount -t cifs //10.0.2.100/QUICKSAND0 /mnt/code \
@@ -47,7 +47,7 @@ handle = await sb.mount("/host/project", "/mnt/project")
 Hot-mounts use the same CIFS mechanism. The SMB server is already available (wired up at boot — via guestfwd on macOS/Linux, or the in-process TCP listener on Windows), so adding a mount just:
 
 1. Registers a new share name in the running SMB server
-2. Sends a `mount -t cifs` command to the guest via the agent
+2. Sends a native `mount` RPC (or falls back to `mount -t cifs` on older agents) to the guest via the agent
 
 No QEMU restart or new flags needed.
 

@@ -505,6 +505,28 @@ class QuicksandGuestAgentMethod(StrEnum):
     AUTHENTICATE = "authenticate"
     CREATE_USER = "create_user"
     DELETE_USER = "delete_user"
+    # Native guest operations (agents advertising the matching capability).
+    MOUNT = "mount"
+    UNMOUNT = "unmount"
+    RESIZE_FS = "resize_fs"
+    SYNC = "sync"
+    FSTRIM = "fstrim"
+
+
+class AgentCapability:
+    """Capability names a guest agent may advertise on authentication.
+
+    The host gates new behavior on these so images with older agents keep
+    working through the shell-command paths.
+    """
+
+    STDIN_STREAMING = "stdin_streaming"
+    ARGV = "argv"  # execute with an argv list, no shell
+    SHELL = "shell"  # the ``shell`` field of execute is honored
+    MOUNT = "mount"  # mount/unmount via syscalls
+    RESIZE_FS = "resize_fs"  # grow ext4 online via ioctl
+    SYNC = "sync"  # sync/fstrim via syscalls
+    ENV = "env"  # execute applies an env map
 
 
 # =============================================================================
@@ -523,6 +545,11 @@ class FilePatterns:
     SAVE_EXT = ".tar.gz"
     SAVE_EXT_LEGACY = ".tar"
     CONSOLE_LOG = "console.log"
+    # Local image store: ``.quicksand/images/<name>/`` holds a base disk built
+    # from a Docker image or Dockerfile (see ``quicksand dev build-image``).
+    LOCAL_IMAGES_DIR = "images"
+    SAVES_DIR = "sandboxes"
+    LOCAL_IMAGE_QCOW2 = "image.qcow2"
 
 
 class KernelParams:
@@ -668,7 +695,11 @@ StdinSource = AsyncIterable[bytes] | bytes | str
 
 @dataclass
 class ExecuteParams:
-    """Parameters for an execute request to the guest agent."""
+    """Parameters for an execute request to the guest agent.
+
+    Exactly one of ``command`` (run as ``<shell> -c``) or ``argv`` (run
+    directly, no shell) is meaningful; ``argv`` wins when both are present.
+    """
 
     command: str
     timeout: float
@@ -676,6 +707,8 @@ class ExecuteParams:
     cwd: str | None = None
     exclusive: bool = False
     user: str | None = None
+    argv: list[str] | None = None
+    env: dict[str, str] | None = None
 
 
 @dataclass
@@ -738,8 +771,14 @@ class MountOptions:
         socket chardev tunnel on Windows ``MOUNTS_ONLY``), omits ``nosharesock``
         so multiple concurrent mounts multiplex cleanly over one TCP connection.
         """
-        sec = "none" if not password else "ntlmssp"
-        opts = f"username={username},password={password},sec={sec},vers=3.0"
+        # An empty ``password=`` is rejected by the kernel's own option parser
+        # ("Bad value for 'password'"). The mount.cifs helper and busybox strip
+        # it, but util-linux mount without a helper (and native mount(2)) do
+        # not, so omit the option entirely for anonymous access.
+        if password:
+            opts = f"username={username},password={password},sec=ntlmssp,vers=3.0"
+        else:
+            opts = f"username={username},sec=none,vers=3.0"
         if not share_socket:
             opts += ",nosharesock"
         return opts
@@ -768,6 +807,30 @@ class ResolvedImage:
     kernel: Path | None = None
     initrd: Path | None = None
     guest_arch: str | None = None
+    # True when the disk is an unmodified container filesystem booted with the
+    # quicksand-kernel initramfs: the agent runs as root from the initramfs and
+    # the guest has no sudo, so guest commands must not be prefixed with it.
+    pristine: bool = False
+    # Runtime defaults recorded from the source Docker image (local images
+    # only). ``execute`` applies ``env`` and ``workdir`` unless overridden.
+    config: ImageConfig | None = None
+    # Origin of the base image ("local" store / explicit directory vs.
+    # "package" entry point). Persisted in saves so restore doesn't confuse
+    # packaged and local images that share a name.
+    source: Literal["local", "package"] | None = None
+    # Public directory of a local base image (e.g. ~/.quicksand/images/py312 or
+    # an explicit --workspace path), preserved for save verification and
+    # explicit-path restore fallback.
+    local_dir: Path | None = None
+    # Number of leading entries in ``chain`` owned by the base image provider
+    # (base disk + any packaged overlays). Remaining entries are restored save
+    # overlays. ``None`` means all entries belong to the base provider.
+    base_chain_len: int | None = None
+    # Stat tuples and portable digests captured when verifying a save's backing
+    # layers so startup can detect a concurrent replacement before QEMU opens
+    # the disk.
+    verified_base_stats: dict[Path, tuple[int, int, int, int]] | None = None
+    verified_base_digests: list[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -998,3 +1061,59 @@ class SaveManifest(BaseModel):
     version: int
     config: SandboxConfig
     arch: str | None = None
+    base_sha256: str | None = None
+    base_layer_sha256s: list[str] | None = None
+    base_source: Literal["local", "package"] | None = None
+    base_path: str | None = None
+
+
+class ImageConfig(BaseModel):
+    """Runtime defaults recorded from a Docker image's config at build time.
+
+    Mirrors the OCI image config fields quicksand may apply when running
+    commands: ``env`` as a mapping, ``workdir``, ``user``, and the
+    ``entrypoint`` and ``cmd`` argv lists. Recorded for every local image;
+    consumers may ignore them.
+    """
+
+    env: dict[str, str] = {}
+    workdir: str | None = None
+    user: str | None = None
+    entrypoint: list[str] = []
+    cmd: list[str] = []
+
+    @property
+    def default_command(self) -> list[str]:
+        """Effective OCI default command (``entrypoint + cmd``)."""
+        return [*self.entrypoint, *self.cmd]
+
+
+class LocalImageManifest(BaseModel):
+    """Manifest stored in a local image directory's ``manifest.json``.
+
+    A local image is a base disk (``image.qcow2`` plus ``image.kernel`` and an
+    optional ``image.initrd``) built from a Docker image or Dockerfile with
+    ``quicksand dev build-image``. It lives under ``.quicksand/images/<name>/``
+    and resolves by ``name`` exactly like an installed base image package.
+
+    ``source`` is the Docker reference or Dockerfile path the image was built
+    from. ``digest`` is the Docker image ID of that source, used to skip
+    rebuilds when the source has not changed. ``arch`` is the guest
+    architecture (``amd64`` or ``arm64``).
+    """
+
+    version: int
+    name: str
+    source: str
+    arch: str | None = None
+    digest: str | None = None
+    created: str | None = None
+    # ``"quicksand-kernel"`` when the image has no kernel of its own and boots
+    # with the quicksand-kernel package (a pristine container filesystem).
+    # None means ``image.kernel`` and ``image.initrd`` sit in the directory.
+    kernel: str | None = None
+    kernel_version: str | None = None
+    # Hash of provisioning scripts and guest agent source for provisioned builds
+    # so upgrading quicksand-image-tools triggers a rebuild.
+    provision_hash: str | None = None
+    config: ImageConfig | None = None

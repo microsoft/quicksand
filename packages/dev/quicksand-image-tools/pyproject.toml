@@ -5,7 +5,7 @@ description = "Development tools for quicksand - build custom VM images from Doc
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-dependencies = ["quicksand-core>=0.14.1,<0.15.0"]
+dependencies = ["quicksand-core>=0.14.4,<0.15.0"]
 
 [project.scripts]
 quicksand-image-tools = "quicksand_image_tools.cli:main"
@@ -18,6 +18,7 @@ build-backend = "hatchling.build"
 packages = ["quicksand_image_tools"]
 artifacts = [
   "quicksand_image_tools/templates/*",
+  "quicksand_image_tools/provision/*",
   "quicksand_image_tools/quicksand-guest-agent/**/*",
 ]
 exclude = [

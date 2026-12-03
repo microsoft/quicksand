@@ -1,0 +1,6 @@
+quicksand_kernel/images/*.kernel
+quicksand_kernel/images/*.initrd
+quicksand_kernel/images/*.version
+quicksand_kernel/images/*.buildhash
+quicksand_kernel/licenses/
+quicksand_kernel/docker/agent/

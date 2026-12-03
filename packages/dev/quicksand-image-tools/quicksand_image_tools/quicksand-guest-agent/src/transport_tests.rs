@@ -14,6 +14,115 @@ const TOKEN: &str = "test-token";
 const MISSING_USER: &str = "quicksand-no-such-stdin-user";
 
 #[test]
+fn resolve_user_spec_handles_names_numeric_uids_and_groups() {
+    let passwd = "\
+root:x:0:0:root:/root:/bin/sh
+alice:x:1000:1000:Alice:/home/alice:/bin/sh
+nonroot:x:65532:65532:nonroot:/home/nonroot:/sbin/nologin
+";
+    let group = "\
+root:x:0:
+alice:x:1000:
+staff:x:50:
+";
+
+    // Named user
+    let (name, pw) = resolve_user_spec("alice", passwd, group).unwrap();
+    assert_eq!(name, "alice");
+    assert_eq!(
+        (pw.uid, pw.gid, pw.from_passwd, pw.explicit_group),
+        (1000, 1000, true, false)
+    );
+    assert_eq!(pw.home, "/home/alice");
+
+    // Numeric UID present in /etc/passwd inherits passwd metadata
+    let (name, pw) = resolve_user_spec("65532", passwd, group).unwrap();
+    assert_eq!(name, "nonroot");
+    assert_eq!(
+        (pw.uid, pw.gid, pw.from_passwd, pw.explicit_group),
+        (65532, 65532, true, false)
+    );
+    assert_eq!(pw.home, "/home/nonroot");
+
+    // Bare numeric UID absent from /etc/passwd (e.g. scratch/minimal container)
+    // matches Docker/runc semantics: gid 0, HOME=/.
+    let (name, pw) = resolve_user_spec("1234", passwd, group).unwrap();
+    assert_eq!(name, "1234");
+    assert_eq!(
+        (pw.uid, pw.gid, pw.from_passwd, pw.explicit_group),
+        (1234, 0, false, false)
+    );
+    assert_eq!(pw.home, "/");
+
+    // Numeric uid:gid override clears supplementary groups (explicit_group=true)
+    let (name, pw) = resolve_user_spec("65532:50", passwd, group).unwrap();
+    assert_eq!(name, "nonroot");
+    assert_eq!(
+        (pw.uid, pw.gid, pw.from_passwd, pw.explicit_group),
+        (65532, 50, true, true)
+    );
+
+    // Named user:group override clears supplementary groups (explicit_group=true)
+    let (name, pw) = resolve_user_spec("alice:staff", passwd, group).unwrap();
+    assert_eq!(name, "alice");
+    assert_eq!(
+        (pw.uid, pw.gid, pw.from_passwd, pw.explicit_group),
+        (1000, 50, true, true)
+    );
+
+    // Numeric UID/GID takes precedence over numeric account/group names with different IDs
+    let tricky_passwd = "1000:x:2000:2000:Fake:/home/fake:/bin/sh\nreal:x:1000:1000:Real:/home/real:/bin/sh\n";
+    let tricky_group = "1000:x:3000:\n";
+    let (name, pw) = resolve_user_spec("1000:1000", tricky_passwd, tricky_group).unwrap();
+    assert_eq!(name, "real");
+    assert_eq!((pw.uid, pw.gid, pw.explicit_group), (1000, 1000, true));
+    assert_eq!(pw.home, "/home/real");
+
+    // Unknown named user or group fails
+    assert!(resolve_user_spec("nobody_here", passwd, group).is_err());
+    assert!(resolve_user_spec("alice:nogroup", passwd, group).is_err());
+    assert!(resolve_user_spec("", passwd, group).is_err());
+}
+
+#[test]
+fn configure_user_clears_supplementary_groups_for_explicit_group() {
+    // Only runnable when the test process has root privileges (e.g. in rust:alpine).
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+
+    // Without an explicit group, `root` loads its supplementary groups from /etc/group.
+    let root_only = resolve_user(&Some("root".to_string())).unwrap().unwrap();
+    let mut cmd_default = Command::new("/bin/sh");
+    cmd_default.args(["-c", "id -G"]);
+    configure_user(&mut cmd_default, Some("/"), Some(&root_only));
+    let out_default = cmd_default.output().unwrap();
+    assert!(out_default.status.success());
+    let default_groups: Vec<String> = String::from_utf8_lossy(&out_default.stdout)
+        .split_whitespace()
+        .map(|s| s.to_string())
+        .collect();
+    assert!(
+        default_groups.len() > 1,
+        "expected root to have supplementary groups, got {:?}",
+        default_groups
+    );
+
+    // With an explicit group (`root:65534`), supplementary groups must be cleared.
+    let explicit = resolve_user(&Some("root:65534".to_string())).unwrap().unwrap();
+    let mut cmd_explicit = Command::new("/bin/sh");
+    cmd_explicit.args(["-c", "id -G"]);
+    configure_user(&mut cmd_explicit, Some("/"), Some(&explicit));
+    let out_explicit = cmd_explicit.output().unwrap();
+    assert!(out_explicit.status.success());
+    let explicit_groups: Vec<String> = String::from_utf8_lossy(&out_explicit.stdout)
+        .split_whitespace()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(explicit_groups, vec!["65534".to_string()]);
+}
+
+#[test]
 fn stdin_request_conversion_preserves_user_and_execution_options() {
     let request: ExecuteRequest = serde_json::from_value(json!({
         "stdin_id": ID,
@@ -125,7 +234,7 @@ async fn http_capability_gating_and_control_authentication() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response_json(response).await,
-        json!({"authenticated": true, "capabilities": ["stdin_streaming"]})
+        json!({"authenticated": true, "capabilities": ["stdin_streaming", "argv", "shell", "mount", "resize_fs", "sync", "env"]})
     );
     let response = post_json(&app, "/authenticate", json!({"token": "wrong"}), false).await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
@@ -503,7 +612,7 @@ impl SerialTest {
         self.send(1, "authenticate", json!({"token": TOKEN})).await;
         assert_eq!(
             self.recv().await,
-            json!({"id": 1, "result": {"authenticated": true, "capabilities": ["stdin_streaming"]}})
+            json!({"id": 1, "result": {"authenticated": true, "capabilities": ["stdin_streaming", "argv", "shell", "mount", "resize_fs", "sync", "env"]}})
         );
     }
 
@@ -877,6 +986,37 @@ async fn serial_cancel_is_dispatched_while_a_pipe_write_is_blocked() {
 }
 
 #[tokio::test]
+async fn serial_rejects_malformed_argv_and_env_instead_of_running_empty_command() {
+    let serial = SerialTest::new();
+    serial.authenticate().await;
+
+    serial
+        .send(20, "execute", json!({"argv": [1, 2]}))
+        .await;
+    let resp = serial.recv().await;
+    assert_eq!(resp["id"], 20);
+    assert!(resp["error"]["message"].as_str().unwrap().contains("argv"));
+
+    serial
+        .send(21, "execute", json!({"command": "true", "env": "not-an-object"}))
+        .await;
+    let resp2 = serial.recv().await;
+    assert_eq!(resp2["id"], 21);
+    assert!(resp2["error"]["message"].as_str().unwrap().contains("env"));
+
+    serial
+        .send(22, "execute_stream", json!({"argv": [1, 2]}))
+        .await;
+    let err_frame = serial.recv().await;
+    let exit_frame = serial.recv().await;
+    assert_eq!(err_frame["id"], 22);
+    assert!(err_frame["error"]["message"].as_str().unwrap().contains("argv"));
+    assert_eq!(exit_frame["exit_code"], -1);
+
+    serial.disconnect().await;
+}
+
+#[tokio::test]
 async fn serial_validation_duplicate_ids_and_startup_errors_are_terminal() {
     let serial = SerialTest::new();
     serial.authenticate().await;
@@ -965,5 +1105,190 @@ async fn serial_disconnect_cancels_active_stdin_executions() {
         .await;
     assert_eq!(serial.recv().await, json!({"id": 2, "stream": "ready"}));
     assert!(serial.busy.load(Ordering::SeqCst));
+    serial.disconnect().await;
+}
+
+
+#[tokio::test]
+async fn http_argv_runs_without_a_shell_and_shell_field_is_honored() {
+    let app = http_router(state());
+    // Capabilities advertise the new behavior.
+    let response = post_json(&app, "/authenticate", json!({"token": TOKEN}), false).await;
+    let caps = response_json(response).await["capabilities"].clone();
+    for cap in ["stdin_streaming", "argv", "shell", "mount", "resize_fs", "sync", "env"] {
+        assert!(caps.as_array().unwrap().contains(&json!(cap)), "missing {cap}");
+    }
+
+    // argv: no shell expansion happens, the literal $x reaches printf.
+    let response = post_json(
+        &app,
+        "/execute",
+        json!({"argv": ["printf", "%s-%s", "a$x", "b"]}),
+        true,
+    )
+    .await;
+    assert_eq!(
+        response_json(response).await,
+        json!({"stdout": "a$x-b", "stderr": "", "exit_code": 0})
+    );
+
+    // An empty argv is rejected before anything runs.
+    let response = post_json(&app, "/execute", json!({"argv": []}), true).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // A missing program reports a spawn failure, not a shell error.
+    let response = post_json(
+        &app,
+        "/execute",
+        json!({"argv": ["/nonexistent/program"]}),
+        true,
+    )
+    .await;
+    let body = response_json(response).await;
+    assert_eq!(body["exit_code"], -1);
+    assert!(body["stderr"].as_str().unwrap().contains("No such file"));
+
+    // The shell field selects the interpreter for command strings.
+    let response = post_json(
+        &app,
+        "/execute",
+        json!({"command": "printf via-shell", "shell": "/bin/sh"}),
+        true,
+    )
+    .await;
+    assert_eq!(response_json(response).await["stdout"], "via-shell");
+
+    // Streaming honors argv too.
+    let response = post_json(
+        &app,
+        "/execute_stream",
+        json!({"argv": ["printf", "streamed\\n"]}),
+        true,
+    )
+    .await;
+    let mut output = response.into_body().into_data_stream();
+    assert_eq!(
+        sse_next(&mut output).await,
+        json!({"stream": "stdout", "data": "streamed\n"})
+    );
+    assert_eq!(
+        sse_next(&mut output).await,
+        json!({"stream": "exit", "exit_code": 0})
+    );
+}
+
+#[tokio::test]
+async fn http_native_ops_are_authenticated_and_report_errors() {
+    let app = http_router(state());
+    let response = post_json(&app, "/sync", json!({}), false).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let response = post_json(&app, "/sync", json!({}), true).await;
+    assert_eq!(response_json(response).await, json!({"synced": true}));
+
+    // Unmounting a path that is not a mount point fails with a message, not a panic.
+    let response = post_json(
+        &app,
+        "/unmount",
+        json!({"target": "/definitely/not/mounted"}),
+        true,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(response_json(response).await["detail"].is_string());
+
+    // Malformed requests are rejected by deserialization.
+    let response = post_json(&app, "/mount", json!({"source": "x"}), true).await;
+    assert_ne!(response.status(), StatusCode::OK);
+
+    // Sync and fstrim return 503 + ErrorResponse { detail } while an exclusive command is active.
+    let busy_state = state();
+    busy_state.exclusive_busy.store(true, Ordering::SeqCst);
+    let busy_app = http_router(busy_state);
+    for path in ["/sync", "/fstrim"] {
+        let response = post_json(&busy_app, path, json!({}), true).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response_json(response).await["detail"].is_string());
+    }
+}
+
+#[tokio::test]
+async fn serial_argv_execution_and_native_ops() {
+    let serial = SerialTest::new();
+    serial.authenticate().await;
+
+    serial
+        .send(30, "execute", json!({"argv": ["printf", "%s", "no-shell"]}))
+        .await;
+    assert_eq!(
+        serial.recv().await,
+        json!({"id": 30, "result": {"stdout": "no-shell", "stderr": "", "exit_code": 0}})
+    );
+
+    serial.send(31, "execute", json!({"argv": []})).await;
+    let reply = serial.recv().await;
+    assert_eq!(reply["id"], 31);
+    assert_eq!(reply["result"]["exit_code"], -1);
+
+    serial
+        .send(32, "execute_stream", json!({"argv": ["printf", "line\\n"]}))
+        .await;
+    assert_eq!(
+        serial.recv().await,
+        json!({"id": 32, "stream": "stdout", "data": "line\n"})
+    );
+    assert_eq!(
+        serial.recv().await,
+        json!({"id": 32, "stream": "exit", "exit_code": 0})
+    );
+
+    serial.send(33, "sync", json!({})).await;
+    assert_eq!(
+        serial.recv().await,
+        json!({"id": 33, "result": {"synced": true}})
+    );
+
+    serial
+        .send(34, "unmount", json!({"target": "/definitely/not/mounted"}))
+        .await;
+    let reply = serial.recv().await;
+    assert_eq!(reply["id"], 34);
+    assert!(reply["error"]["message"].is_string());
+
+    serial.disconnect().await;
+}
+
+
+#[tokio::test]
+async fn http_and_serial_execute_apply_env() {
+    let app = http_router(state());
+    let response = post_json(
+        &app,
+        "/execute",
+        json!({"command": "printf %s \"$QS_TEST_VAR\"", "env": {"QS_TEST_VAR": "from-env"}}),
+        true,
+    )
+    .await;
+    assert_eq!(response_json(response).await["stdout"], "from-env");
+
+    // argv form sees it too, with no shell involved.
+    let response = post_json(
+        &app,
+        "/execute",
+        json!({"argv": ["/bin/sh", "-c", "printf %s \"$QS_TEST_VAR\""], "env": {"QS_TEST_VAR": "argv-env"}}),
+        true,
+    )
+    .await;
+    assert_eq!(response_json(response).await["stdout"], "argv-env");
+
+    let serial = SerialTest::new();
+    serial.authenticate().await;
+    serial
+        .send(40, "execute", json!({"command": "printf %s \"$QS_TEST_VAR\"", "env": {"QS_TEST_VAR": "serial-env"}}))
+        .await;
+    assert_eq!(
+        serial.recv().await,
+        json!({"id": 40, "result": {"stdout": "serial-env", "stderr": "", "exit_code": 0}})
+    );
     serial.disconnect().await;
 }

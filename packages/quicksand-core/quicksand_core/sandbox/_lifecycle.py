@@ -185,6 +185,28 @@ class _LifecycleMixin(_SandboxProtocol):
         console_log_path = self._temp_dir / FilePatterns.CONSOLE_LOG
         self._process_manager.start(cmd, env, console_log_path)
 
+        # Re-verify backing disks after QEMU starts so a concurrent rebuild
+        # between digest verification and QEMU opening the backing file
+        # (including on Windows without symlinks) cannot attach the save to a
+        # replaced base.
+        if self._image is not None and self._base_disk_stats:
+            from ._saves import _verify_live_base_unchanged
+
+            base_len = (
+                self._image.base_chain_len
+                if self._image.base_chain_len is not None
+                else len(self._image.chain)
+            )
+            try:
+                _verify_live_base_unchanged(
+                    self._image,
+                    self._base_disk_stats,
+                    layers=self._image.chain[:base_len],
+                )
+            except RuntimeError:
+                self._process_manager.terminate()
+                raise
+
     def _maybe_start_dns_proxy(self) -> None:
         """Start the host DNS proxy when appropriate.
 
@@ -283,22 +305,150 @@ class _LifecycleMixin(_SandboxProtocol):
                 format_bytes(host_total),
             )
 
+    @staticmethod
+    def _clone_overlay_file(src: Path, dst: Path) -> None:
+        """Clone *src* to *dst* using O(1) CoW reflinks when supported, else copy2."""
+        if sys.platform == "darwin":
+            try:
+                import ctypes
+
+                libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+                clonefile = libc.clonefile
+                clonefile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+                clonefile.restype = ctypes.c_int
+                if clonefile(os.fsencode(src), os.fsencode(dst), 0) == 0:
+                    return
+            except Exception:
+                pass
+        elif sys.platform.startswith("linux"):
+            try:
+                import fcntl
+
+                ficlone = 0x40049409
+                with src.open("rb") as src_fh, dst.open("wb") as dst_fh:
+                    fcntl.ioctl(dst_fh.fileno(), ficlone, src_fh.fileno())
+                shutil.copystat(src, dst)
+                return
+            except Exception:
+                dst.unlink(missing_ok=True)
+        shutil.copy2(src, dst)
+
+    def _verify_live_base_after_boot(self) -> None:
+        """Confirm backing disks are still unchanged after QEMU has opened them."""
+        if not self._base_disk_stats or self._image is None:
+            return
+        from ._saves import _verify_live_base_unchanged
+
+        base_len = (
+            self._image.base_chain_len
+            if self._image.base_chain_len is not None
+            else len(self._image.chain)
+        )
+        _verify_live_base_unchanged(
+            self._image,
+            self._base_disk_stats,
+            layers=self._image.chain[:base_len],
+        )
+
     def _create_overlay(self) -> None:
+        from ..qemu.image_resolver import _sha256_disk, _stat_identity
+
         assert self._overlay_manager is not None
         assert self._image is not None
         assert self._overlay_path is not None
+        assert self._temp_dir is not None
+
+        base = self._image.chain[0]
+        base_len = (
+            self._image.base_chain_len
+            if self._image.base_chain_len is not None
+            else len(self._image.chain)
+        )
+        base_layers = self._image.chain[:base_len]
+        saved_overlays = self._image.chain[base_len:]
+
+        # Clone restored save overlays into our private temp dir before rebasing
+        # (O(1) CoW reflink on APFS/btrfs/XFS, falling back to copy) so the
+        # source save directory stays immutable, re-saving to the same name
+        # works cleanly on Windows/Unix, and all prior saved layers are
+        # preserved in subsequent saves.
+        copied_saved: list[Path] = []
+        for idx, overlay in enumerate(saved_overlays):
+            dest = self._temp_dir / f"restored-{idx}.qcow2"
+            self._clone_overlay_file(overlay, dest)
+            copied_saved.append(dest)
+
+        restore_chain = list(base_layers[1:]) + copied_saved
+
+        verified_stats = self._image.verified_base_stats
+        verified_digests = self._image.verified_base_digests
+        if verified_stats is not None and base in verified_stats:
+            try:
+                pre_stat = _stat_identity(base)
+            except OSError as e:
+                raise RuntimeError(f"Base image disk {base} disappeared before VM start.") from e
+            if pre_stat != verified_stats[base]:
+                raise RuntimeError(
+                    f"Base image disk {base} was replaced before VM start; "
+                    "refusing to attach the save overlay to a different disk."
+                )
 
         self._overlay_manager.create_overlay(
-            self._image.chain[0],
+            base,
             self._overlay_path,
-            restore_chain=self._image.chain[1:] or None,
+            restore_chain=restore_chain or None,
             disk_size=self.config.disk_size,
         )
 
+        # Record backing-layer stats AFTER create_overlay so a legitimate
+        # first-boot rebase of a packaged overlay doesn't look like an external
+        # replacement. If save verification captured expected stats/digests,
+        # confirm each layer is still unchanged (or still has the same portable
+        # digest after a packaged-overlay header rebase).
+        self._base_disk_stats = {}
+        for idx, layer in enumerate(base_layers):
+            try:
+                current_stat = _stat_identity(layer)
+            except OSError as e:
+                logger.debug("Could not stat base layer %s: %s", layer, e)
+                continue
+            if (
+                verified_stats is not None
+                and layer in verified_stats
+                and current_stat != verified_stats[layer]
+                and not (
+                    idx > 0
+                    and verified_digests is not None
+                    and idx < len(verified_digests)
+                    and _sha256_disk(layer) == verified_digests[idx]
+                )
+            ):
+                raise RuntimeError(
+                    f"Base image disk {layer} was replaced before VM start; "
+                    "refusing to attach the save overlay to a different disk."
+                )
+            self._base_disk_stats[layer] = current_stat
+
     async def _expand_guest_filesystem(self) -> None:
-        from .._types import GuestCommands
+        from .._types import AgentCapability, GuestCommands, QuicksandGuestAgentMethod
+        from ._capabilities import agent_supports
 
         logger.debug("Expanding guest filesystem")
+        if agent_supports(self._agent_client, AgentCapability.RESIZE_FS):
+            # Quicksand disks are whole-disk ext4: the agent grows the root
+            # filesystem online with no guest tooling.
+            response = await self._send_request(
+                QuicksandGuestAgentMethod.RESIZE_FS,
+                {"mountpoint": "/", "device": "/dev/vda"},
+                timeout=60.0,
+            )
+            if "error" not in response:
+                logger.debug("Native filesystem resize: %s", response.get("result"))
+                return
+            logger.debug("Native resize failed, trying guest tools: %s", response["error"])
+            if self._image is not None and self._image.pristine:
+                raise RuntimeError(f"Filesystem resize failed: {response['error']}")
+
         result = await self.execute(GuestCommands.DETECT_DISK_LAYOUT, timeout=30.0)
         disk_layout = result.stdout.strip()
         logger.debug(f"Disk layout: {disk_layout}")
@@ -463,14 +613,46 @@ class _LifecycleMixin(_SandboxProtocol):
                 stacklevel=2,
             )
 
+    async def _guest_sync(self, *, timeout: float = 30.0, trim: bool = False) -> None:
+        """Flush guest filesystems, natively when the agent supports it.
+
+        With *trim*, also discard freed blocks so the host qcow2 can shrink.
+        """
+        from .._types import AgentCapability, GuestCommands, QuicksandGuestAgentMethod
+        from ._capabilities import agent_supports
+
+        if agent_supports(self._agent_client, AgentCapability.SYNC):
+            sync_resp = await self._send_request(
+                QuicksandGuestAgentMethod.SYNC, {}, timeout=timeout
+            )
+            if "error" in sync_resp:
+                raise RuntimeError(f"Guest sync failed: {sync_resp['error']}")
+            if trim:
+                trim_resp = await self._send_request(
+                    QuicksandGuestAgentMethod.FSTRIM, {"mountpoint": "/"}, timeout=timeout
+                )
+                if "error" in trim_resp:
+                    err_text = str(trim_resp["error"])
+                    if any(
+                        tok in err_text.lower()
+                        for tok in ("not supported", "eopnotsupp", "inappropriate ioctl", "enotty")
+                    ):
+                        logger.debug(
+                            "Guest fstrim unsupported; continuing without trim: %s", err_text
+                        )
+                    else:
+                        raise RuntimeError(f"Guest fstrim failed: {trim_resp['error']}")
+            return
+        await self.execute(GuestCommands.SYNC, timeout=timeout, exclusive=True)
+        if trim:
+            await self.execute(GuestCommands.FSTRIM, timeout=timeout, exclusive=True)
+
     async def _graceful_shutdown(self) -> None:
         if not self._is_running:
             return
 
-        from .._types import GuestCommands
-
         with contextlib.suppress(Exception):
-            await self.execute(GuestCommands.SYNC, timeout=Timeouts.MOUNT_OPERATION)
+            await self._guest_sync(timeout=Timeouts.MOUNT_OPERATION)
 
         if self._agent_client is not None:
             with contextlib.suppress(Exception):

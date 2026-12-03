@@ -51,6 +51,9 @@ pub enum OutputEvent {
 pub struct ExecutionRequest {
     pub stdin_id: String,
     pub command: String,
+    /// Program and arguments to run directly instead of `<shell> -c <command>`.
+    pub argv: Option<Vec<String>>,
+    pub env: Option<std::collections::HashMap<String, String>>,
     pub shell: String,
     pub cwd: Option<String>,
     pub user: Option<String>,
@@ -61,15 +64,18 @@ pub struct ExecutionRequest {
 impl ExecutionRequest {
     fn build_command(&self) -> Result<Command, RequestError> {
         let user_pw = crate::resolve_user(&self.user).map_err(RequestError::Invalid)?;
-        let mut command = Command::new(&self.shell);
+        let (program, args) =
+            crate::command_spec(self.argv.as_deref(), Some(&self.shell), &self.command)
+                .map_err(RequestError::Invalid)?;
+        let mut command = Command::new(program);
         command
-            .arg("-c")
-            .arg(&self.command)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0)
             .kill_on_drop(true);
+        crate::apply_env(command.as_std_mut(), self.env.as_ref());
         crate::configure_user(command.as_std_mut(), self.cwd.as_deref(), user_pw.as_ref());
         Ok(command)
     }

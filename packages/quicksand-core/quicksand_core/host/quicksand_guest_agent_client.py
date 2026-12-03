@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import random
@@ -13,7 +14,13 @@ from uuid import uuid4
 import httpx
 
 from .._types import NetworkConstants, QuicksandGuestAgentMethod, StdinSource, Timeouts
-from ._stdin import STDIN_CAPABILITY, STDIN_UNSUPPORTED, run_with_stdin, validate_stdin
+from ._stdin import (
+    STDIN_CAPABILITY,
+    STDIN_UNSUPPORTED,
+    parse_capabilities,
+    run_with_stdin,
+    validate_stdin,
+)
 
 logger = logging.getLogger("quicksand.quicksand_guest_agent")
 
@@ -26,23 +33,27 @@ async def _retry_on_transient_error(
     max_retries: int = 3,
     base_delay: float = 0.1,
     max_delay: float = 2.0,
+    retry_exceptions: tuple[type[BaseException], ...] = (
+        ConnectionResetError,
+        BrokenPipeError,
+        httpx.TransportError,
+    ),
 ) -> Any:
     """Retry an async function on transient transport errors with exponential backoff.
 
-    Retries on: ConnectionResetError, BrokenPipeError, httpx.TransportError
-    Does NOT retry on: httpx.HTTPStatusError (4xx/5xx responses)
+    Retries on: ``retry_exceptions`` (default: ConnectionResetError,
+    BrokenPipeError, httpx.TransportError).
+    Does NOT retry on: httpx.HTTPStatusError (4xx/5xx responses).
     """
-    last_exception: Exception | None = None
+    last_exception: BaseException | None = None
 
     for attempt in range(max_retries + 1):
         try:
             return await func()
-        except (ConnectionResetError, BrokenPipeError) as e:
-            last_exception = e
-        except httpx.TransportError as e:
-            last_exception = e
         except httpx.HTTPStatusError:
             raise
+        except retry_exceptions as e:
+            last_exception = e
 
         if attempt < max_retries:
             delay = min(base_delay * (2**attempt) * (0.5 + random.random()), max_delay)
@@ -74,6 +85,7 @@ class QuicksandGuestAgentClient:
         self._token = token
         self._client: httpx.AsyncClient | None = None
         self._supports_stdin = False
+        self._capabilities: frozenset[str] = frozenset()
         # Lazy-init: asyncio.Lock() binds to the current event loop at creation
         # time, so we must not create it in __init__ (which may run outside any loop).
         self._lock: asyncio.Lock | None = None
@@ -86,6 +98,14 @@ class QuicksandGuestAgentClient:
     @property
     def supports_stdin(self) -> bool:
         return self._supports_stdin
+
+    @property
+    def capabilities(self) -> frozenset[str]:
+        """Capabilities the agent advertised on authentication."""
+        return self._capabilities
+
+    def supports(self, capability: str) -> bool:
+        return capability in self._capabilities
 
     async def connect(
         self,
@@ -138,10 +158,8 @@ class QuicksandGuestAgentClient:
                 if response.status_code == 200:
                     data = response.json()
                     if data.get("authenticated"):
-                        capabilities = data.get("capabilities", [])
-                        self._supports_stdin = (
-                            isinstance(capabilities, list) and STDIN_CAPABILITY in capabilities
-                        )
+                        self._capabilities = parse_capabilities(data.get("capabilities", []))
+                        self._supports_stdin = STDIN_CAPABILITY in self._capabilities
                         logger.debug("Quicksand guest agent authentication successful")
                         return  # Success!
                     raise RuntimeError("Authentication rejected by quicksand guest agent")
@@ -164,6 +182,7 @@ class QuicksandGuestAgentClient:
     async def close(self) -> None:
         """Close the HTTP client connection."""
         self._supports_stdin = False
+        self._capabilities = frozenset()
         if self._client:
             try:
                 await self._client.aclose()
@@ -202,6 +221,11 @@ class QuicksandGuestAgentClient:
                 QuicksandGuestAgentMethod.PING: "/ping",
                 QuicksandGuestAgentMethod.CREATE_USER: "/create_user",
                 QuicksandGuestAgentMethod.DELETE_USER: "/delete_user",
+                QuicksandGuestAgentMethod.MOUNT: "/mount",
+                QuicksandGuestAgentMethod.UNMOUNT: "/unmount",
+                QuicksandGuestAgentMethod.RESIZE_FS: "/resize_fs",
+                QuicksandGuestAgentMethod.SYNC: "/sync",
+                QuicksandGuestAgentMethod.FSTRIM: "/fstrim",
             }
 
             endpoint = endpoint_map.get(method)
@@ -217,18 +241,39 @@ class QuicksandGuestAgentClient:
                     return await client.post(endpoint, json=params, timeout=timeout)
 
             try:
-                response = await _retry_on_transient_error(do_request, max_retries=3)
+                if method in (
+                    QuicksandGuestAgentMethod.MOUNT,
+                    QuicksandGuestAgentMethod.UNMOUNT,
+                ):
+                    # Only retry connect-phase errors for mount/unmount: a read
+                    # timeout or lost response after sending could replay an
+                    # operation that already succeeded in the guest (stacking
+                    # duplicate mounts or detaching an underlying mount).
+                    response = await _retry_on_transient_error(
+                        do_request,
+                        max_retries=3,
+                        retry_exceptions=(httpx.ConnectError, httpx.ConnectTimeout),
+                    )
+                else:
+                    response = await _retry_on_transient_error(do_request, max_retries=3)
 
                 if response.status_code == 401:
                     return {"error": {"message": "Authentication failed"}}
 
                 if response.status_code != 200:
-                    return {"error": {"message": f"HTTP {response.status_code}"}}
+                    detail = ""
+                    with contextlib.suppress(ValueError):
+                        detail = response.json().get("detail", "")
+                    message = f"HTTP {response.status_code}" + (f": {detail}" if detail else "")
+                    return {"error": {"message": message}}
 
                 return {"result": response.json()}
 
             except httpx.TransportError as e:
-                return {"error": {"message": f"Connection error after retries: {e}"}}
+                err: dict[str, Any] = {"message": f"Connection error after retries: {e}"}
+                if not isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
+                    err["ambiguous"] = True
+                return {"error": err}
             except httpx.HTTPStatusError as e:
                 return {"error": {"message": str(e)}}
 

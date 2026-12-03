@@ -39,7 +39,7 @@ features:
 Install quicksand with QEMU and an Ubuntu VM image. Everything you need in one line.
 
 ```bash
-pip install 'quicksand[qemu,ubuntu]'
+pip install 'quick-sandbox[qemu,ubuntu]'
 ```
 
 Launch a sandbox, install a package, and use it. All inside an isolated VM that boots in ~2 seconds.

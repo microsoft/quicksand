@@ -57,6 +57,7 @@ class _MockSandbox(_LifecycleMixin):
         user=None,
         *,
         stdin=None,
+        env=None,
     ):
         return self._execute_fn(command, timeout)
 

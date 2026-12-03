@@ -29,8 +29,9 @@ from quicksand_core import (
     SandboxUser,
     Mount,
     ExecuteResult,
-    # Save support
+    # Save and image config support
     SaveManifest,
+    ImageConfig,
     # Image resolution
     ResolvedImage,
     # Runtime management

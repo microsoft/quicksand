@@ -75,27 +75,28 @@ QEMU is heavyweight (~60 MB bundled on macOS ARM64), but it's the only tool that
 
 ## Package Structure
 
-The project is a monorepo with 15 packages:
+The project is a monorepo with 16 packages:
 
 ```
 packages/
-├── quicksand-core/          # Core VM sandbox implementation
-├── quicksand-qemu/          # Bundled QEMU binaries (per-platform)
-├── quicksand-smb/           # Pure-Python SMB3 server for host-guest mounts
-├── dev/                    # Dev/build/release packages
-│   ├── quicksand-build-tools/   # Shared build utilities for binary bundling
-│   ├── quicksand-image-tools/   # Build tools for custom images
-│   ├── quicksand-base-scaffold/ # Scaffolding for new base image packages
-│   ├── quicksand-overlay-scaffold/ # Scaffolding for new overlay image packages
-│   └── quicksand-gh-runners/    # GitHub Actions self-hosted runner config
-├── contrib/                # Community/team image packages
-│   ├── quicksand-agent/      # Ubuntu + Python 3.12, uv, build tools
-│   └── quicksand-cua/  # Agent Sandbox + Playwright, Chromium
-├── quicksand/               # User-facing wrapper (re-exports core + images)
-├── quicksand-ubuntu/        # Bundled Ubuntu 24.04 image
-├── quicksand-alpine/        # Bundled Alpine 3.23 image
-├── quicksand-ubuntu-desktop/# Ubuntu 24.04 + Xfce4 desktop image
-└── quicksand-alpine-desktop/# Alpine 3.23 + Xfce4 desktop image
+├── quicksand-core/                 # Core VM sandbox implementation
+├── quicksand-qemu/                 # Bundled QEMU binaries (per-platform)
+├── quicksand-kernel/               # Kernel + initramfs for unmodified container images
+├── quicksand-smb/                  # Pure-Python SMB3 server for host-guest mounts
+├── quicksand/                      # User-facing wrapper (re-exports core + images)
+├── contrib/                        # Image packages
+│   ├── quicksand-ubuntu/           # Bundled Ubuntu 24.04 image
+│   ├── quicksand-alpine/           # Bundled Alpine 3.23 image
+│   ├── quicksand-ubuntu-desktop/   # Ubuntu 24.04 + Xfce4 desktop image
+│   ├── quicksand-alpine-desktop/   # Alpine 3.23 + Xfce4 desktop image
+│   ├── quicksand-agent/            # Ubuntu + Python 3.12, uv, build tools
+│   └── quicksand-cua/              # Agent Sandbox + Playwright, Chromium
+└── dev/                            # Dev/build/release packages
+    ├── quicksand-build-tools/      # Shared build utilities for binary bundling
+    ├── quicksand-image-tools/      # Build tools for custom images
+    ├── quicksand-base-scaffold/    # Scaffolding for new base image packages
+    ├── quicksand-overlay-scaffold/ # Scaffolding for new overlay image packages
+    └── quicksand-gh-runners/       # GitHub Actions self-hosted runner config
 ```
 
 **quicksand-core** — fundamental implementation. `Sandbox` class, host platform detection (`host/`), QEMU-specific subsystems (`qemu/`), and general utilities (`utils/`). No hard dependency on `quicksand-qemu`. QEMU binaries are located at runtime via `quicksand_qemu.get_bin_dir()` with a fallback to system QEMU.
@@ -109,6 +110,8 @@ packages/
 **quicksand** — user-facing package that re-exports from core and conditionally from image packages. The `quicksand install` CLI downloads and installs extras from GitHub releases: `quicksand install ubuntu`, `quicksand install alpine-desktop`, etc.
 
 **quicksand-ubuntu / quicksand-alpine** — optional packages bundling pre-built headless VM images. Each provides `<Distro>Sandbox` (a `Sandbox` subclass that accepts `**kwargs`).
+
+**quicksand-kernel** — Alpine's `linux-virt` kernel plus an initramfs holding `quicksand-init`, the guest agent, and the virtio, ext4, 9p, and cifs modules (with on-demand `modprobe`). Default boot path for pristine local images built with `quicksand dev build-image`, so any container image can run without an embedded kernel, init system, or agent.
 
 **quicksand-ubuntu-desktop / quicksand-alpine-desktop** — optional packages bundling desktop VM images with Xfce4 + LightDM auto-login. Extend the headless images with a full graphical desktop, enabling GUI input (keyboard, mouse) and screenshot capture. Ubuntu Desktop uses systemd. Alpine Desktop uses OpenRC.
 
@@ -135,7 +138,8 @@ Key methods:
 | Method | Description |
 |--------|-------------|
 | `await start()` / `await stop()` | VM lifecycle |
-| `await execute(command)` | Run a shell command, return `ExecuteResult` |
+| `await execute(command)` | Run a shell command (`str`) or direct argv (`list[str]`), return `ExecuteResult` |
+| `image_config` | `ImageConfig \| None` — Docker `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, `CMD` (and `default_command`) for local images |
 | `await save(name)` | Hot save — save disk state to `.quicksand/sandboxes/<name>/`, VM keeps running |
 | `await checkpoint(tag)` | Ephemeral in-session snapshot (RAM + disk), not persisted |
 | `await revert(tag)` | Restore VM to a named in-session checkpoint |
@@ -153,7 +157,7 @@ All configuration is passed as keyword arguments to `Sandbox(...)`:
 
 | Kwarg | Description |
 |-------|-------------|
-| `image` | Required image name (resolved via `quicksand.images` entry points or save name) |
+| `image` | Required image name (resolved in order: save, local image in `.quicksand/images/` or `~/.quicksand/images/`, then `quicksand.images` entry points) |
 | `arch` | Target architecture (e.g., `"amd64"`, `"arm64"`). Auto-detected if `None`. Forces TCG emulation when cross-arch. |
 | `memory` | Memory allocation (e.g., `"512M"`, `"2G"`) |
 | `cpus` | Number of virtual CPUs |
@@ -300,7 +304,7 @@ QMP is used for both VM control and input injection:
 
 ### QuicksandGuestAgentClient (`host/quicksand_guest_agent_client.py`)
 
-HTTP client for host→guest communication over the QEMU user-mode network port forward. Authenticates with a per-session bearer token passed via kernel cmdline. Uses exponential backoff for transient errors during startup.
+Host→guest client supporting length-prefixed JSON RPC over virtio-serial (primary, requires no guest networking) and HTTP over QEMU's user-mode port forward (fallback). Authenticates with a per-session bearer token passed via kernel cmdline and negotiates capabilities returned on authentication. Uses exponential backoff for transient errors during startup.
 
 ### SMBServer (`host/smb.py`)
 
@@ -310,26 +314,30 @@ Cross-platform SMB file sharing. `SMBServer` is the abstract base class. `Quicks
 
 ## Guest Agent (`packages/dev/quicksand-image-tools/quicksand-guest-agent/`)
 
-Minimal Rust binary running inside the VM:
-- Axum HTTP server on configurable port (~1MB binary)
-- Bearer token authentication (token passed via kernel cmdline, read from `/proc/cmdline`)
+Minimal Rust binary running inside the VM (alongside `src/bin/quicksand-init.rs` for pristine container images):
+- Virtio-serial JSON-RPC listener (primary) and Axum HTTP server fallback (~1MB static binary)
+- Bearer token authentication (token passed via kernel cmdline, read from `/proc/cmdline`), advertising supported capabilities (`stdin_streaming`, `argv`, `shell`, `env`, `mount`, `resize_fs`, `sync`)
 - Multi-threaded tokio runtime for concurrent request handling
-- Compiled during Docker image builds via a multi-stage build
+- Compiled during Docker image and `quicksand-kernel` builds via a multi-stage build
 
-Endpoints:
+Operations (exposed as virtio-serial RPC methods and HTTP endpoints):
 
-| Endpoint | Method | Purpose |
-|----------|--------|---------|
-| `/authenticate` | POST | Validate bearer token |
-| `/execute` | POST | Run shell command, return `{stdout, stderr, exit_code}` |
-| `/execute_stream` | POST | Server-Sent Events streaming of command output |
-| `/ping` | GET | Health check, returns `{pong: bool, pid: uint}` |
+| Method / Endpoint | Purpose |
+|-------------------|---------|
+| `authenticate` / `POST /authenticate` | Validate bearer token and report agent capabilities |
+| `execute` / `POST /execute` | Run a shell command or direct `argv` list, return `{stdout, stderr, exit_code}` |
+| `execute_stream` / `POST /execute_stream` | Streaming command output (events over virtio-serial or SSE over HTTP) and optional streaming stdin |
+| `create_user` / `delete_user` | Create or remove guest OS accounts |
+| `mount` / `unmount` | Native Linux `mount(2)` / `umount2(2)` syscalls (no guest `mount` binary needed) |
+| `resize_fs` | Online ext4 resize via `EXT4_IOC_RESIZE_FS` ioctl |
+| `sync` / `fstrim` | Flush dirty pages (`sync(2)`) and discard freed blocks (`FITRIM` ioctl) |
+| `ping` / `GET /ping` | Health check, returns `{pong: bool, pid: uint}` |
 
 ---
 
 ## File Sharing
 
-All mounts (boot-time and dynamic) use CIFS over QEMU's slirp gateway. The host runs an SMB server. The guest mounts shares via `mount -t cifs`.
+Default mounts (boot-time and dynamic) use CIFS over QEMU's slirp gateway (9p is also supported at boot, including with `NetworkMode.NONE`). The host runs an SMB server, and the guest mounts shares via the agent's native `mount` RPC (calling Linux `mount(2)` directly, with a `mount -t cifs` shell fallback on older agents).
 
 ### Architecture
 
@@ -362,7 +370,7 @@ Sandbox(
 )
 ```
 
-After the guest agent connects, `_mount_shares()` creates shares via `add_share()` and mounts them in the guest via `mount -t cifs`.
+After the guest agent connects, `_mount_shares()` creates shares via `add_share()` and mounts them in the guest via the agent's native `mount` RPC (or `mount -t cifs` on older agents).
 
 ### Dynamic hot-mounts
 
@@ -634,16 +642,13 @@ Starts the QMP server on a random free port alongside QEMU. TCP transport is use
 
 ### Headless
 
-1. QEMU loads kernel directly (no bootloader)
-2. initrd mounts the qcow2 overlay as root
-3. Init system (systemd/OpenRC) starts the guest agent
-4. Agent reads `quicksand_token` and `quicksand_port` from `/proc/cmdline`
-5. Agent listens on HTTP port
-6. QMP server starts alongside QEMU
-7. Host connects and authenticates with the guest agent
-8. Host connects QMPClient to the QMP port
-9. Host starts SMB server, mounts CIFS shares in guest (if mounts configured)
-10. Sandbox ready
+1. QEMU loads kernel and initrd directly (no bootloader) — either from the image package/provisioned image or from `quicksand-kernel` for pristine container images
+2. For packaged/provisioned images, the distro initrd mounts the qcow2 overlay as root and systemd/OpenRC starts the guest agent. For pristine images, `quicksand-init` in the initramfs loads boot-critical modules, brings up `lo`/`eth0`, mounts `/dev/vda`, stages the guest agent and on-demand `modprobe` into `/run/quicksand`, switches root, and supervises the agent directly as PID 1
+3. Agent reads `quicksand_token` (and `quicksand_port` for HTTP fallback) from `/proc/cmdline` and listens on virtio-serial (or HTTP)
+4. QMP server starts alongside QEMU
+5. Host connects and authenticates with the guest agent and QMPClient
+6. Host starts SMB server and mounts configured shares via native agent `mount` RPCs (falling back to shell `mount` for older agents)
+7. Sandbox ready
 
 ### Desktop
 

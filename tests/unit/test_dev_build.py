@@ -291,6 +291,33 @@ def test_release_wheel_hooks_follow_the_build_runner(
         pure.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("released", "skip_test", "skip_licenses"),
+    [
+        (["quicksand-kernel"], False, False),
+        (["quicksand-qemu"], False, False),
+        (["quicksand-core"], False, True),
+        (["quicksand-build-tools"], True, True),
+    ],
+)
+def test_post_plan_skips_test_and_license_jobs_by_released_packages(
+    released, skip_test, skip_licenses
+):
+    from types import SimpleNamespace
+
+    import uvr_hooks
+
+    fake_plan = MagicMock()
+    fake_plan.releases = [SimpleNamespace(name=n) for n in released]
+    fake_plan.skip = []
+    fake_plan.jobs = []
+    fake_plan.model_copy.side_effect = lambda *, update: fake_plan
+
+    plan = uvr_hooks.Hooks().post_plan(Path("."), "release", fake_plan)
+    assert ("test" in plan.skip) is skip_test
+    assert ("verify-licenses" in plan.skip) is skip_licenses
+
+
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.name == "nt", reason="The installer executes inside a Unix guest")
 async def test_desktop_repository_setup_stops_on_key_download_failure(tmp_path, monkeypatch):

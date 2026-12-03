@@ -1,27 +1,307 @@
-"""Image resolution — unified lookup for base images and saves.
+"""Image resolution — unified lookup for base images, local images, and saves.
 
 Resolution order for string image references:
 
-1. Explicit path (file or directory on disk) — load as save
+1. Explicit path (file or directory on disk) — load as save or local image
 2. ``$CWD/.quicksand/sandboxes/{name}/`` — local save
 3. ``~/.quicksand/sandboxes/{name}/`` — global save
-4. Entry points (``quicksand.images`` group) — base image packages
-5. Error
+4. ``$CWD/.quicksand/images/{name}/`` — local image (built from Docker)
+5. ``~/.quicksand/images/{name}/`` — global image (built from Docker)
+6. Entry points (``quicksand.images`` group) — base image packages
+7. Error
 """
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import logging
+import struct
 from importlib.metadata import entry_points
 from pathlib import Path
 
-from .._types import FilePatterns, ResolvedImage, SaveManifest
+from .._types import FilePatterns, LocalImageManifest, ResolvedImage, SaveManifest
 from ..host.arch import Architecture, _detect_architecture
 
 logger = logging.getLogger("quicksand.image")
 
-# Current save file format version
-SAVE_VERSION = 6
+# Current save file format version (v7 adds backing-layer digests and
+# base_source/base_path so older readers do not silently mis-resolve local saves).
+SAVE_VERSION = 7
+
+# Current local image directory format version
+LOCAL_IMAGE_VERSION = 1
+
+# Manifest ``kernel`` value for images that boot with the quicksand-kernel package.
+QUICKSAND_KERNEL = "quicksand-kernel"
+
+
+def _quicksand_kernel_artifacts(manifest: LocalImageManifest, arch: str) -> tuple[Path, Path]:
+    """Kernel and initramfs from the quicksand-kernel package for a pristine image."""
+    try:
+        from quicksand_kernel import get_kernel
+    except ImportError as e:
+        raise RuntimeError(
+            f"Local image '{manifest.name}' boots with the quicksand-kernel package, "
+            f"which is not installed.\nInstall it with:  quicksand install kernel"
+        ) from e
+    try:
+        artifacts = get_kernel(arch)
+    except FileNotFoundError as e:
+        raise RuntimeError(
+            f"Local image '{manifest.name}' needs quicksand-kernel for {arch}.\n{e}"
+        ) from e
+    if manifest.kernel_version and artifacts.version != manifest.kernel_version:
+        logger.info(
+            "Local image '%s' was built against kernel %s; booting with installed %s",
+            manifest.name,
+            manifest.kernel_version,
+            artifacts.version,
+        )
+    return artifacts.kernel, artifacts.initrd
+
+
+# =====================================================================
+# Local image store helpers (shared by the resolver and the CLI)
+# =====================================================================
+
+
+def local_images_root(workspace: Path | None = None) -> Path:
+    """Return the image store directory for *workspace* (``<ws>/.quicksand/images``).
+
+    Defaults to the global store under the home directory.
+    """
+    base = Path(workspace) if workspace is not None else Path.home()
+    return base / ".quicksand" / FilePatterns.LOCAL_IMAGES_DIR
+
+
+def _stat_identity(path: Path) -> tuple[int, int, int, int]:
+    """Return ``(st_dev, st_ino, st_size, st_mtime_ns)`` for *path*."""
+    st = path.stat()
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _sha256_disk(path: Path) -> str:
+    """Return a portable ``sha256:<hex>`` digest of backing disk *path*.
+
+    For qcow2 overlay files with a backing-file reference, hashes the fixed
+    qcow2 header fields excluding the backing-file pointer (bytes 8..20) plus
+    all clusters from cluster 1 to EOF. This keeps the digest invariant across
+    ``qemu-img rebase -u`` updates that rewrite installation-specific absolute
+    backing paths inside cluster 0, while still detecting any data, size,
+    table, or snapshot change. For base disks without a backing file (and
+    non-qcow2 files), hashes the entire file.
+    """
+    with open(path, "rb") as fh:
+        header = fh.read(104)
+        if len(header) >= 72 and header[:4] == b"QFI\xfb":
+            backing_offset, backing_size, cluster_bits = struct.unpack(">QII", header[8:24])
+            if backing_offset != 0 and backing_size != 0 and 9 <= cluster_bits <= 21:
+                h = hashlib.sha256()
+                h.update(header[:8])
+                h.update(header[20:72])
+                fh.seek(1 << cluster_bits)
+                while chunk := fh.read(1024 * 1024):
+                    h.update(chunk)
+                return f"sha256:{h.hexdigest()}"
+        fh.seek(0)
+        return f"sha256:{hashlib.file_digest(fh, 'sha256').hexdigest()}"
+
+
+def _sha256_file(path: Path) -> str:
+    """Return ``sha256:<hex>`` digest of *path* for backing-disk verification."""
+    return _sha256_disk(path)
+
+
+def _verify_manifest_digests_with_stats(
+    candidate: ResolvedImage, manifest: SaveManifest
+) -> tuple[str | None, dict[Path, tuple[int, int, int, int]], list[str]]:
+    """Verify every external backing layer recorded in *manifest*.
+
+    Returns ``(error_message_or_none, stats_by_layer, digests)``. Also checks
+    that each layer's stat identity did not change while hashing it.
+    """
+    parent_name = manifest.config.image
+    stats: dict[Path, tuple[int, int, int, int]] = {}
+    digests: list[str] = []
+
+    def _hash_checked(layer: Path) -> tuple[str | None, str]:
+        try:
+            before = _stat_identity(layer)
+            digest = _sha256_disk(layer)
+            after = _stat_identity(layer)
+        except OSError as e:
+            return f"Base image disk {layer} could not be read: {e}", ""
+        if before != after:
+            return (
+                f"Base image disk {layer} changed while verifying its digest; "
+                "refusing to attach the save overlay to a modified disk."
+            ), ""
+        stats[layer] = before
+        digests.append(digest)
+        return None, digest
+
+    if manifest.base_layer_sha256s is not None:
+        if len(candidate.chain) != len(manifest.base_layer_sha256s):
+            return (
+                f"Base image '{parent_name}' has {len(candidate.chain)} backing layer(s), "
+                f"but this save expects {len(manifest.base_layer_sha256s)}.\n"
+                f"The base image or packaged overlay changed; refusing to attach the save "
+                f"overlay to a different backing chain.",
+                {},
+                [],
+            )
+        for idx, (layer, expected) in enumerate(
+            zip(candidate.chain, manifest.base_layer_sha256s, strict=True)
+        ):
+            err, actual = _hash_checked(layer)
+            if err is not None:
+                return err, {}, []
+            if actual != expected:
+                return (
+                    f"Base image '{parent_name}' layer {idx} ({layer}) does not match "
+                    f"the backing disk this save was created from.\n"
+                    f"Expected {expected}, found {actual}.\n"
+                    f"The base image or packaged overlay was rebuilt, updated, or shadowed; "
+                    f"refusing to attach the save overlay to a different disk.",
+                    {},
+                    [],
+                )
+        return None, stats, digests
+
+    if manifest.base_sha256 is not None:
+        err, actual_sha256 = _hash_checked(candidate.chain[0])
+        if err is not None:
+            return err, {}, []
+        if actual_sha256 != manifest.base_sha256:
+            return (
+                f"Base image '{parent_name}' ({candidate.chain[0]}) does not match "
+                f"the base disk this save was created from.\n"
+                f"Expected {manifest.base_sha256}, found {actual_sha256}.\n"
+                f"The base image was rebuilt, updated, or shadowed by another image with "
+                f"the same name; refusing to attach the save overlay to a different disk.",
+                {},
+                [],
+            )
+    return None, stats, digests
+
+
+_QCOW2_MAGIC = b"QFI\xfb"
+
+
+def _validate_standalone_qcow2(qcow2: Path) -> None:
+    """Reject qcow2 images that reference an external backing file or data file.
+
+    A local image in a workspace (e.g. a cloned repository's ``.quicksand/images/``)
+    must be a standalone disk. Allowing arbitrary ``backing_file`` or external
+    ``data_file`` headers would let QEMU read arbitrary host files as guest disk
+    blocks.
+    """
+    with qcow2.open("rb") as fh:
+        header = fh.read(80)
+    if len(header) < 72 or header[:4] != _QCOW2_MAGIC:
+        return
+    version = struct.unpack(">I", header[4:8])[0]
+    backing_offset, backing_size = struct.unpack(">QI", header[8:20])
+    if backing_offset != 0 or backing_size != 0:
+        raise ValueError(
+            f"Local image disk {qcow2} must be standalone: qcow2 backing_file "
+            "headers are not permitted in local images."
+        )
+    if version >= 3 and len(header) >= 80:
+        incompat_features = struct.unpack(">Q", header[72:80])[0]
+        # Bit 2 (0x4) in qcow2 v3 incompatible_features is external data_file.
+        if incompat_features & (1 << 2):
+            raise ValueError(
+                f"Local image disk {qcow2} uses an external qcow2 data_file, "
+                "which is not permitted in local images."
+            )
+
+
+def _sorted_save_overlays(overlays_dir: Path) -> list[Path]:
+    """Return save overlays in numeric layer order (``0.qcow2``, ``1.qcow2``, ..., ``10.qcow2``)."""
+    entries: list[tuple[int, Path]] = []
+    seen_indices: set[int] = set()
+    for path in overlays_dir.glob("*.qcow2"):
+        stem = path.stem
+        if not stem.isdigit():
+            raise ValueError(
+                f"Invalid overlay filename {path.name!r} in {overlays_dir}: "
+                "expected numeric layer name such as '0.qcow2'."
+            )
+        idx = int(stem)
+        if idx in seen_indices:
+            raise ValueError(f"Duplicate overlay layer index {idx} in {overlays_dir}")
+        seen_indices.add(idx)
+        entries.append((idx, path))
+    entries.sort(key=lambda item: item[0])
+    return [path for _, path in entries]
+
+
+def _verify_manifest_digests(candidate: ResolvedImage, manifest: SaveManifest) -> str | None:
+    """Verify every external backing layer recorded in *manifest*."""
+    err, _, _ = _verify_manifest_digests_with_stats(candidate, manifest)
+    return err
+
+
+def _is_explicit_path(image: str) -> bool:
+    """True when *image* specifies a filesystem path rather than a bare store name."""
+    return image in (".", "..") or "/" in image or "\\" in image or Path(image).is_absolute()
+
+
+def local_image_search_dirs() -> list[Path]:
+    """Image store directories in lookup order: workspace-local, then global."""
+    cwd_root = local_images_root(Path.cwd())
+    home_root = local_images_root()
+    if cwd_root.resolve() == home_root.resolve():
+        return [home_root]
+    return [cwd_root, home_root]
+
+
+def is_local_image_dir(path: Path) -> bool:
+    """True if *path* holds a local image (manifest plus ``image.qcow2``)."""
+    return (
+        path.is_dir()
+        and (path / FilePatterns.MANIFEST).is_file()
+        and (path / FilePatterns.LOCAL_IMAGE_QCOW2).is_file()
+    )
+
+
+def find_local_image_dir(name: str) -> Path | None:
+    """Find a local image named *name* in the workspace or global store."""
+    for root in local_image_search_dirs():
+        candidate = root / name
+        if is_local_image_dir(candidate):
+            return candidate
+    return None
+
+
+def list_local_images() -> list[tuple[Path, LocalImageManifest]]:
+    """List every local image in the workspace and global stores.
+
+    Returns ``(directory, manifest)`` pairs, workspace entries first.
+    Directories whose manifest cannot be parsed are skipped.
+    """
+    found: list[tuple[Path, LocalImageManifest]] = []
+    for root in local_image_search_dirs():
+        if not root.is_dir():
+            continue
+        for candidate in sorted(root.iterdir()):
+            if candidate.name.startswith(".") or not is_local_image_dir(candidate):
+                continue
+            try:
+                found.append((candidate, load_local_image_manifest(candidate)))
+            except Exception:
+                logger.debug("Skipping unreadable local image: %s", candidate, exc_info=True)
+    return found
+
+
+def load_local_image_manifest(image_dir: Path) -> LocalImageManifest:
+    """Load and parse ``manifest.json`` from a local image directory."""
+    manifest_path = image_dir / FilePatterns.MANIFEST
+    if not manifest_path.exists():
+        raise ValueError(f"Missing {FilePatterns.MANIFEST} in local image: {image_dir}")
+    return LocalImageManifest.model_validate_json(manifest_path.read_text())
 
 
 class ImageResolver:
@@ -39,40 +319,74 @@ class ImageResolver:
         """Resolve an image reference to concrete paths.
 
         Args:
-            image: Image name (``"ubuntu"``), save name, or filesystem path.
+            image: Image name (``"ubuntu"``), local image name, save name,
+                or filesystem path.
             arch: Force a specific image architecture (e.g. ``"amd64"``).
                   When set, the sandbox will use TCG emulation if the host
                   architecture differs.
         """
-        # 1-3. Check filesystem: explicit path, local save, global save
-        save_dir = self._find_save_dir(image)
-        if save_dir is not None:
-            return self._resolve_save(save_dir)
+        # 1. Explicit filesystem path (save or local image) always takes
+        #    priority over named stores, and path-like arguments never fall
+        #    through to named save/image/package lookups.
+        explicit = Path(image)
+        if explicit.is_file() and explicit.name.endswith((".tar.gz", ".tar")):
+            raise RuntimeError(
+                f"Tar save files are no longer supported: {explicit}\n"
+                f"Extract the archive first: tar xzf {explicit}"
+            )
+        if explicit.is_dir():
+            if (explicit / FilePatterns.MANIFEST).exists() and (
+                explicit / FilePatterns.OVERLAYS_DIR
+            ).is_dir():
+                logger.info("Found save directory: %s", explicit)
+                return self._resolve_save(explicit)
+            if is_local_image_dir(explicit):
+                logger.info("Found local image directory: %s", explicit)
+                return self._resolve_local_image(explicit, arch=arch)
 
-        # 4. Entry points (quicksand.images)
-        result = self._resolve_base_by_name(image, arch=arch)
-        if result is None and not image.startswith("quicksand-"):
-            result = self._resolve_base_by_name(f"quicksand-{image}", arch=arch)
-        if result is not None:
-            # Tag with guest_arch when cross-building
-            if arch is not None:
-                host_arch = _detect_architecture()
-                image_arch = Architecture.from_str(arch).image_arch
-                if image_arch != str(host_arch):
-                    result = ResolvedImage(
-                        name=result.name,
-                        chain=result.chain,
-                        kernel=result.kernel,
-                        initrd=result.initrd,
-                        guest_arch=image_arch,
-                    )
-            return result
+        if not _is_explicit_path(image):
+            # 2-3. Named saves: workspace store, global store
+            save_dir = self._find_save_dir(image)
+            if save_dir is not None:
+                return self._resolve_save(save_dir)
 
-        # 5. Fail
+            # 4-5. Named local images: workspace store, global store
+            image_dir = self._find_local_image_dir(image)
+            if image_dir is not None:
+                try:
+                    cwd_root = local_images_root(Path.cwd()).resolve()
+                    if image_dir.parent.resolve() == cwd_root:
+                        pkg_shadowed = self._resolve_package_by_name(image, arch=arch)
+                        if pkg_shadowed is not None:
+                            logger.warning(
+                                "Workspace local image %s shadows installed package image %r.",
+                                image_dir,
+                                image,
+                            )
+                except Exception:
+                    pass
+                return self._resolve_local_image(image_dir, arch=arch)
+
+            # 6. Entry points (quicksand.images)
+            result = self._resolve_package_by_name(image, arch=arch)
+            if result is None and not image.startswith("quicksand-"):
+                result = self._resolve_package_by_name(f"quicksand-{image}", arch=arch)
+            if result is not None:
+                # Tag with guest_arch when cross-building
+                if arch is not None:
+                    host_arch = _detect_architecture()
+                    image_arch = Architecture.from_str(arch).image_arch
+                    if image_arch != host_arch.image_arch:
+                        result = dataclasses.replace(result, guest_arch=image_arch)
+                return result
+
+        # 7. Fail
         raise RuntimeError(
             f"Image not found: '{image}'\n"
-            f"Not a local/global save and no matching entry point.\n"
-            f"Install it with: quicksand install {image}"
+            f"Not a save, a local image, or an installed image package.\n"
+            f"Install a packaged image with:  quicksand install {image}\n"
+            f"Or build one from a Docker image or Dockerfile with:\n"
+            f"  quicksand dev build-image <docker-tag-or-Dockerfile> --name {image}"
         )
 
     # =================================================================
@@ -105,7 +419,7 @@ class ImageResolver:
         if not overlays_dir.is_dir():
             raise ValueError(f"Missing {FilePatterns.OVERLAYS_DIR}/ directory in save: {path}")
 
-        overlays = sorted(overlays_dir.glob("*.qcow2"))
+        overlays = _sorted_save_overlays(overlays_dir)
         if not overlays:
             raise ValueError(f"No overlay files found in {overlays_dir}")
 
@@ -124,11 +438,11 @@ class ImageResolver:
                 f"Save version {manifest.version} is newer than supported version {SAVE_VERSION}"
             )
 
-        # Read overlays from the directory (canonical source)
+        # Read overlays from the directory in numeric layer order.
         overlays_dir = save_dir / FilePatterns.OVERLAYS_DIR
         if not overlays_dir.is_dir():
             raise ValueError(f"Missing {FilePatterns.OVERLAYS_DIR}/ directory in save: {save_dir}")
-        overlays = sorted(overlays_dir.glob("*.qcow2"))
+        overlays = _sorted_save_overlays(overlays_dir)
         if not overlays:
             raise ValueError(f"No overlay files found in {overlays_dir}")
 
@@ -137,7 +451,7 @@ class ImageResolver:
         save_arch = manifest.arch
         image_arch: str | None = None
 
-        if save_arch is not None and save_arch != str(host_arch):
+        if save_arch is not None and Architecture.from_str(save_arch) != host_arch:
             image_arch = Architecture.from_str(save_arch).image_arch
             logger.warning(
                 "Save was created on %s but host is %s. "
@@ -146,9 +460,14 @@ class ImageResolver:
                 host_arch,
             )
 
-        # Recursively resolve the parent image to get its full chain
+        # Resolve the parent image according to its recorded source. Legacy
+        # saves (no base_source and no base_sha256) predate local images and
+        # must resolve only via installed packages so a same-named local image
+        # cannot silently shadow the packaged backing disk.
         parent_name = manifest.config.image
-        parent_resolved = self._resolve_base_by_name(parent_name, arch=image_arch)
+        parent_resolved, verified_stats, verified_digests, mismatch = self._resolve_save_parent(
+            manifest, arch=image_arch
+        )
 
         if parent_resolved is None:
             arch_msg = f" for {image_arch}" if image_arch else ""
@@ -156,7 +475,11 @@ class ImageResolver:
                 f"Base image '{parent_name}'{arch_msg} not installed.\n"
                 f"Install it with: quicksand install {parent_name}"
                 + (f" --arch {image_arch}" if image_arch else "")
+                + f"\nOr rebuild it with: quicksand dev build-image <source> --name {parent_name}"
             )
+
+        if mismatch is not None:
+            raise RuntimeError(mismatch)
 
         # Merge: parent's full chain + this save's overlays
         full_chain = list(parent_resolved.chain) + overlays
@@ -173,37 +496,254 @@ class ImageResolver:
             chain=full_chain,
             kernel=parent_resolved.kernel,
             initrd=parent_resolved.initrd,
-            guest_arch=image_arch,
+            guest_arch=image_arch or parent_resolved.guest_arch,
+            pristine=parent_resolved.pristine,
+            config=parent_resolved.config,
+            source=parent_resolved.source,
+            local_dir=parent_resolved.local_dir,
+            base_chain_len=len(parent_resolved.chain),
+            verified_base_stats=verified_stats or None,
+            verified_base_digests=verified_digests or None,
+        )
+
+    def _resolve_save_parent(
+        self, manifest: SaveManifest, *, arch: str | None
+    ) -> tuple[
+        ResolvedImage | None,
+        dict[Path, tuple[int, int, int, int]],
+        list[str],
+        str | None,
+    ]:
+        """Resolve a save's parent base image honoring ``base_source`` and ``base_path``.
+
+        Evaluates candidates lazily in priority order (workspace local store,
+        global local store, explicit ``base_path``, then package when allowed),
+        hashing each candidate at most once and returning immediately on the
+        first candidate whose digests match.
+        """
+        parent_name = manifest.config.image
+
+        # Legacy saves (no base_source and no base_sha256) and explicit
+        # package saves must only resolve via installed entry points.
+        if manifest.base_source == "package" or (
+            manifest.base_source is None and manifest.base_sha256 is None
+        ):
+            cand = self._resolve_package_by_name(parent_name, arch=arch)
+            if cand is None:
+                return None, {}, [], None
+            err, stats, digests = _verify_manifest_digests_with_stats(cand, manifest)
+            return cand, stats, digests, err
+
+        has_digest = manifest.base_layer_sha256s is not None or manifest.base_sha256 is not None
+        first_mismatch: tuple[ResolvedImage, str] | None = None
+        first_error: Exception | None = None
+
+        def _try_candidate(
+            loader,
+        ) -> tuple[ResolvedImage, dict[Path, tuple[int, int, int, int]], list[str]] | None:
+            nonlocal first_mismatch, first_error
+            try:
+                cand = loader()
+            except (RuntimeError, ValueError, OSError) as e:
+                if first_error is None:
+                    first_error = e
+                return None
+            if cand is None:
+                return None
+            if not has_digest:
+                return cand, {}, []
+            err, stats, digests = _verify_manifest_digests_with_stats(cand, manifest)
+            if err is None:
+                return cand, stats, digests
+            if first_mismatch is None:
+                first_mismatch = (cand, err)
+            return None
+
+        tried_dirs: set[Path] = set()
+        for store_root in local_image_search_dirs():
+            local_dir = store_root / parent_name
+            if not is_local_image_dir(local_dir):
+                continue
+            try:
+                resolved_local = local_dir.resolve()
+            except OSError:
+                resolved_local = local_dir
+            if resolved_local in tried_dirs:
+                continue
+            tried_dirs.add(resolved_local)
+            matched = _try_candidate(lambda d=local_dir: self._resolve_local_image(d, arch=arch))
+            if matched is not None:
+                return matched[0], matched[1], matched[2], None
+
+        if manifest.base_path:
+            explicit_dir = Path(manifest.base_path)
+            try:
+                resolved_explicit = explicit_dir.resolve()
+            except OSError:
+                resolved_explicit = explicit_dir
+            if resolved_explicit not in tried_dirs and is_local_image_dir(explicit_dir):
+                matched = _try_candidate(
+                    lambda d=explicit_dir: self._resolve_local_image(d, arch=arch)
+                )
+                if matched is not None:
+                    return matched[0], matched[1], matched[2], None
+
+        if manifest.base_source is None:
+            matched = _try_candidate(lambda: self._resolve_package_by_name(parent_name, arch=arch))
+            if matched is not None:
+                return matched[0], matched[1], matched[2], None
+
+        if first_mismatch is not None:
+            return first_mismatch[0], {}, [], first_mismatch[1]
+        if first_error is not None:
+            raise first_error
+        return None, {}, [], None
+
+    # =================================================================
+    # Internal: local image resolution
+    # =================================================================
+
+    @staticmethod
+    def _find_local_image_dir(image: str) -> Path | None:
+        """Check the explicit path, then the workspace and global image stores."""
+        explicit = Path(image)
+        if is_local_image_dir(explicit):
+            logger.info("Found local image directory: %s", explicit)
+            return explicit
+        if _is_explicit_path(image):
+            return None
+        found = find_local_image_dir(image)
+        if found is not None:
+            logger.info("Found local image: %s", found)
+        return found
+
+    @staticmethod
+    def _resolve_local_image(image_dir: Path, *, arch: str | None = None) -> ResolvedImage:
+        """Resolve a local image directory to its qcow2, kernel, and initrd."""
+        # Pin the concrete generation directory BEFORE reading its manifest or
+        # artifacts so a concurrent rebuild cannot mix one generation's manifest
+        # with another generation's qcow2. If the pinned generation vanishes
+        # mid-read because a rebuild replaced the symlink, retry against the new
+        # target.
+        public_dir = image_dir.parent.resolve() / image_dir.name
+        manifest: LocalImageManifest | None = None
+        concrete_dir: Path | None = None
+        qcow2: Path | None = None
+        for _ in range(3):
+            is_link = image_dir.is_symlink()
+            concrete_dir = image_dir.resolve() if is_link else image_dir
+            try:
+                manifest = load_local_image_manifest(concrete_dir)
+                qcow2 = concrete_dir / FilePatterns.LOCAL_IMAGE_QCOW2
+                if not qcow2.is_file():
+                    raise FileNotFoundError(f"Local image is missing its disk: {qcow2}")
+                _validate_standalone_qcow2(qcow2)
+                break
+            except (FileNotFoundError, ValueError):
+                if is_link and image_dir.is_symlink() and image_dir.resolve() != concrete_dir:
+                    continue
+                raise
+        else:
+            raise RuntimeError(f"Local image '{image_dir}' kept changing during resolution")
+        assert manifest is not None and concrete_dir is not None and qcow2 is not None
+
+        if manifest.version > LOCAL_IMAGE_VERSION:
+            raise ValueError(
+                f"Local image version {manifest.version} is newer than supported "
+                f"version {LOCAL_IMAGE_VERSION}"
+            )
+
+        # A local image has exactly one architecture, so a requested arch that
+        # differs from it cannot be honored.
+        host_arch = _detect_architecture()
+        image_arch = manifest.arch
+        if arch is not None and image_arch is not None:
+            requested = Architecture.from_str(arch).image_arch
+            if requested != image_arch:
+                raise RuntimeError(
+                    f"Local image '{manifest.name}' is {image_arch}, but {requested} was "
+                    f"requested.\nRebuild it for that architecture with:\n"
+                    f"  quicksand dev build-image {manifest.source} --name {manifest.name} "
+                    f"--platform linux/{requested} --rebuild"
+                )
+
+        guest_arch: str | None = None
+        if image_arch is not None and image_arch != host_arch.image_arch:
+            guest_arch = image_arch
+            logger.warning(
+                "Local image '%s' is %s but host is %s. "
+                "Running in TCG (software emulation) — performance will be degraded.",
+                manifest.name,
+                image_arch,
+                host_arch,
+            )
+
+        pristine = manifest.kernel == QUICKSAND_KERNEL
+        if pristine:
+            kernel, initrd = _quicksand_kernel_artifacts(
+                manifest, image_arch or host_arch.image_arch
+            )
+        elif manifest.kernel is not None:
+            raise ValueError(
+                f"Local image '{manifest.name}' names an unknown kernel provider "
+                f"{manifest.kernel!r}; only {QUICKSAND_KERNEL!r} is supported."
+            )
+        else:
+            kernel = qcow2.with_suffix(FilePatterns.KERNEL_SUFFIX)
+            initrd_path = qcow2.with_suffix(FilePatterns.INITRD_SUFFIX)
+            if not kernel.exists():
+                raise ValueError(f"Local image is missing its kernel: {kernel}")
+            initrd = initrd_path if initrd_path.exists() else None
+
+        logger.info(
+            "Resolved local image: %s (%s%s)",
+            manifest.name,
+            image_dir,
+            ", quicksand-kernel" if pristine else "",
+        )
+        return ResolvedImage(
+            name=manifest.name,
+            chain=[qcow2],
+            kernel=kernel,
+            initrd=initrd,
+            guest_arch=guest_arch,
+            pristine=pristine,
+            config=manifest.config,
+            source="local",
+            local_dir=public_dir,
         )
 
     # =================================================================
     # Internal: base image resolution
     # =================================================================
 
-    @staticmethod
-    def _resolve_base_by_name(name: str, *, arch: str | None = None) -> ResolvedImage | None:
-        """Look up a base image by name via quicksand.images entry points."""
+    @classmethod
+    def _resolve_package_by_name(
+        cls, name: str, *, arch: str | None = None
+    ) -> ResolvedImage | None:
+        """Look up a packaged base image by entry-point name."""
         for ep in entry_points(group="quicksand.images"):
             if ep.name != name:
                 continue
             try:
                 provider = ep.load()
                 result = provider.resolve(arch=arch)
-                if result.name != name:
-                    # Provider may return a generic name; override with the
-                    # entry-point name for consistency.
-                    result = ResolvedImage(
-                        name=name,
-                        chain=result.chain,
-                        kernel=result.kernel,
-                        initrd=result.initrd,
-                    )
+                if result.name != name or result.source != "package":
+                    result = dataclasses.replace(result, name=name, source="package")
                 logger.info("Resolved base image via entry point: %s", name)
                 return result
             except Exception:
                 logger.debug("Failed to load entry point %s", ep.name, exc_info=True)
                 continue
         return None
+
+    @classmethod
+    def _resolve_base_by_name(cls, name: str, *, arch: str | None = None) -> ResolvedImage | None:
+        """Look up a base image by name: local image store first, then entry points."""
+        image_dir = find_local_image_dir(name)
+        if image_dir is not None:
+            return cls._resolve_local_image(image_dir, arch=arch)
+        return cls._resolve_package_by_name(name, arch=arch)
 
     # =================================================================
     # Internal: utilities
@@ -213,13 +753,15 @@ class ImageResolver:
     def _find_save_dir(image: str) -> Path | None:
         """Check filesystem locations for a save matching the image name.
 
-        Checks in order: explicit path, local saves, global saves.
+        Checks in order: explicit path, local saves, global saves. A save
+        directory holds a manifest and an ``overlays/`` subdirectory, which
+        distinguishes it from a local image directory.
         Tar files are not supported — raises an error if encountered.
         """
         candidates = [
             Path(image),  # 1. Explicit path
-            Path.cwd() / ".quicksand" / "sandboxes" / image,  # 2. Local save
-            Path.home() / ".quicksand" / "sandboxes" / image,  # 3. Global save
+            Path.cwd() / ".quicksand" / FilePatterns.SAVES_DIR / image,  # 2. Local save
+            Path.home() / ".quicksand" / FilePatterns.SAVES_DIR / image,  # 3. Global save
         ]
         for candidate in candidates:
             if candidate.is_file():
@@ -230,7 +772,11 @@ class ImageResolver:
                     )
                 # Not a tar — skip (not a save directory)
                 continue
-            if candidate.is_dir() and (candidate / FilePatterns.MANIFEST).exists():
+            if (
+                candidate.is_dir()
+                and (candidate / FilePatterns.MANIFEST).exists()
+                and (candidate / FilePatterns.OVERLAYS_DIR).is_dir()
+            ):
                 logger.info("Found save directory: %s", candidate)
                 return candidate
         return None

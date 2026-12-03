@@ -151,6 +151,31 @@ async with Sandbox(image="ubuntu-desktop", enable_display=True) as sb:
     await sb.mouse_click("left")
 ```
 
+### Bring your own Docker image
+
+Turn any Docker image or Dockerfile into a sandbox image. This needs Docker and the `dev` extra (`pip install 'quick-sandbox[dev]'`). Images are stored under `~/.quicksand/images/<name>/`.
+
+```bash
+quicksand dev build-image python:3.12 --name py312      # from a Docker tag
+quicksand dev build-image ./Dockerfile --name my-tool   # from a Dockerfile with any FROM
+```
+
+Then launch it by name like any other image. Saves, checkpoints, mounts, and port forwards all work.
+
+```python
+async with Sandbox(image="py312", memory="2G") as sb:
+    result = await sb.execute("python --version")
+```
+
+By default, when `quicksand-kernel` is installed (included in the `dev` extra), the container filesystem is stored unmodified and booted with quicksand's own kernel and init, so any image works — including distroless and scratch. Mounts, disk growth, and saves work with no tooling in the guest because the agent performs them directly, and the image's `ENV` and `WORKDIR` apply to `execute()` (the full Docker metadata is also available on `sb.image_config`). Images without a shell run commands through the list form:
+
+```python
+async with Sandbox(image="tiny") as sb:   # built from gcr.io/distroless/python3-debian12
+    result = await sb.execute(["/usr/bin/python3", "-c", "print('hi')"])
+```
+
+Re-running `build-image` is a no-op until the source image changes, and `--rebuild` forces a fresh pull. Pass `--provision` to instead install a kernel, init system, and agent into the image, which works for Alpine and Debian-family images and gives the guest a `quicksand` user with sudo.
+
 ### Configuration
 
 Here are all of the Sandbox configuration options:
