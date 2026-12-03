@@ -136,6 +136,13 @@ requires = [
 ]
 build-backend = "hatchling.build"
 
+[tool.hatch.build.targets.sdist]
+exclude = [
+    "{pkg_under}/images/*.qcow2",
+    "{pkg_under}/images/*.buildhash",
+    "{pkg_under}/images/manifest*.json",
+]
+
 [tool.hatch.build.targets.wheel]
 packages = ["{pkg_under}"]
 exclude = [

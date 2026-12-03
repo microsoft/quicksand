@@ -1972,20 +1972,24 @@ def test_desktop_boot_hooks_avoid_cookie_in_argv_and_signal_ready():
 
 @pytest.mark.asyncio
 async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(monkeypatch):
-    """Desktop sandboxes honor boot_timeout, skip custom images, and cleanup without auto-saving."""
+    """Desktop sandboxes check resolved lineage, effective boot_timeout, and safe cleanup."""
     from types import SimpleNamespace
 
     from quicksand_alpine_desktop import AlpineDesktopSandbox
     from quicksand_core import Sandbox
     from quicksand_ubuntu_desktop import UbuntuDesktopSandbox
 
-    for cls in (UbuntuDesktopSandbox, AlpineDesktopSandbox):
-        sb = cls(save="existing", boot_timeout=90.0)
+    for cls, expected_name in (
+        (UbuntuDesktopSandbox, "ubuntu-desktop"),
+        (AlpineDesktopSandbox, "alpine-desktop"),
+    ):
+        # Restoring a named save whose resolved parent is the shipped desktop package.
+        sb = cls(image="saved-gui", save="existing")
         cleaned_up = False
         saved = False
 
-        async def _fake_start(self):
-            return None
+        async def _fake_start(self, _name=expected_name):
+            self._image = SimpleNamespace(name=_name, source="package")
 
         async def _fake_cleanup():
             nonlocal cleaned_up
@@ -2003,35 +2007,64 @@ async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(mon
             return SimpleNamespace(exit_code=0, stdout="", stderr="")
 
         monkeypatch.setattr(Sandbox, "start", _fake_start)
+        monkeypatch.setattr(cls, "boot_timeout", property(lambda self: 600.0))
         monkeypatch.setattr(sb, "_cleanup", _fake_cleanup)
         monkeypatch.setattr(sb, "save", _fake_save)
         monkeypatch.setattr(sb, "execute", _fake_exec_ok)
         await sb.start()
         assert not cleaned_up
         assert not saved
-        assert seen_timeouts == [95.0]
+        assert seen_timeouts == [605.0]
 
         async def _fake_exec_fail(cmd, **kwargs):
             return SimpleNamespace(exit_code=1, stdout="", stderr="")
 
         monkeypatch.setattr(sb, "execute", _fake_exec_fail)
-        with pytest.raises(TimeoutError, match=r"90\.0s"):
+        with pytest.raises(TimeoutError, match=r"600\.0s"):
             await sb.start()
         assert cleaned_up
         assert not saved
 
-        # Custom image overrides must not require the shipped boot-hook sentinel.
-        custom = cls(image="my-custom-desktop")
+        # Local image shadowing the desktop name must not require the shipped sentinel.
+        shadow = cls()
         exec_called = False
+
+        async def _fake_start_local(self, _name=expected_name):
+            self._image = SimpleNamespace(name=_name, source="local")
 
         async def _unexpected_exec(*a, **kw):
             nonlocal exec_called
             exec_called = True
             return SimpleNamespace(exit_code=0, stdout="", stderr="")
 
-        monkeypatch.setattr(custom, "execute", _unexpected_exec)
-        await custom.start()
+        monkeypatch.setattr(Sandbox, "start", _fake_start_local)
+        monkeypatch.setattr(shadow, "execute", _unexpected_exec)
+        await shadow.start()
         assert not exec_called
+
+
+def test_find_packaged_qcow2_rejects_ambiguous_arch_matches(tmp_path):
+    """Multiple non-exact *-<arch>.qcow2 files raise ValueError instead of picking arbitrarily."""
+    from quicksand_core.qemu.image_resolver import _find_packaged_qcow2
+
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    (images_dir / "demo-1.0-amd64.qcow2").write_bytes(b"old")
+    (images_dir / "demo-2.0-amd64.qcow2").write_bytes(b"new")
+
+    with pytest.raises(ValueError, match="Ambiguous packaged images"):
+        _find_packaged_qcow2(images_dir, "demo", "amd64")
+
+
+def test_scaffold_excludes_generated_disks_from_sdist(tmp_path):
+    """Scaffolded pyproject.toml excludes built qcow2/buildhash/manifest files from sdists."""
+    from quicksand_image_tools.scaffold import scaffold
+
+    dest = scaffold("quicksand-demo", output_dir=tmp_path / "quicksand-demo")
+    pyproject = (dest / "pyproject.toml").read_text()
+    assert "[tool.hatch.build.targets.sdist]" in pyproject
+    assert '"quicksand_demo/images/*.qcow2"' in pyproject
+    assert '"quicksand_demo/images/manifest*.json"' in pyproject
 
 
 def test_dockerignore_char_class_escaping_and_unknown_posix_class():

@@ -108,9 +108,15 @@ def _find_packaged_qcow2(
     exact = images_dir / f"{name}-{arch}.qcow2"
     if exact.is_file():
         return exact
-    arch_matches = sorted(images_dir.glob(f"*-{arch}.qcow2"))
-    if arch_matches:
+    arch_matches = sorted(p for p in images_dir.glob(f"*-{arch}.qcow2") if p.is_file())
+    if len(arch_matches) == 1:
         return arch_matches[0]
+    if len(arch_matches) > 1:
+        names = ", ".join(p.name for p in arch_matches)
+        raise ValueError(
+            f"Ambiguous packaged images for {name!r} ({arch}) in {images_dir}: {names}. "
+            "Pass an explicit filename= to resolve_packaged_image()."
+        )
     fallback = images_dir / FilePatterns.LOCAL_IMAGE_QCOW2
     if fallback.is_file():
         declared_arch = _manifest_declared_arch(images_dir)

@@ -93,7 +93,6 @@ packages/
 │   └── quicksand-cua/              # Agent Sandbox + Playwright, Chromium
 └── dev/                            # Dev/build/release packages
     ├── quicksand-build-tools/      # Shared build utilities for binary bundling
-    ├── quicksand-image-tools/      # Build tools for custom images
     ├── quicksand-image-tools/      # Build & scaffold pristine VM images from Dockerfiles
     └── quicksand-gh-runners/       # GitHub Actions self-hosted runner config
 ```
