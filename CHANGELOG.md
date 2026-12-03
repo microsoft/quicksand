@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [quick-sandbox v0.14.0a1, quicksand-core v0.15.0a1, quicksand-kernel v0.1.0a1, quicksand-image-tools v0.7.0a1, quicksand-alpine v0.11.0a1, quicksand-ubuntu v0.11.0a1, quicksand-alpine-desktop v0.10.0a3, quicksand-ubuntu-desktop v0.10.0a3] - 2026-12-03
+
+Alpha pre-release making `pip install --pre quick-sandbox` work out of the box with `quicksand-kernel` and bundled `quicksand-qemu` included by default, plus updated package documentation.
+
+### Changed
+- **quick-sandbox v0.14.0a1:** Include `quicksand-kernel` unconditionally and `quicksand-qemu` on supported platforms (macOS `arm64`, Linux `x86_64`/`aarch64`, Windows `AMD64`/`ARM64`) as required dependencies so bare `pip install --pre quick-sandbox` boots `docker://` OCI images immediately. Keep `quicksand-core` pure Python for system-QEMU opt-out (`pip install quicksand-core quicksand-kernel`) and retain `[qemu]`/`[kernel]` extras for backwards compatibility.
+- **Documentation & package READMEs:** Updated PyPI package READMEs and docstrings across `quick-sandbox`, `quicksand-core`, `quicksand-kernel`, `quicksand-image-tools`, `quicksand-alpine`, `quicksand-ubuntu`, `quicksand-alpine-desktop`, and `quicksand-ubuntu-desktop` for Dockerless OCI images, shared `quicksand-kernel`, measured wheel sizes, and simplified installation. (#81)
+
 ## [quick-sandbox v0.14.0a0, quicksand-core v0.15.0a0, quicksand-kernel v0.1.0a0, quicksand-image-tools v0.7.0a0, quicksand-alpine v0.11.0a0, quicksand-ubuntu v0.11.0a0, quicksand-alpine-desktop v0.10.0a2, quicksand-ubuntu-desktop v0.10.0a2, quicksand-agent v0.5.0a2, quicksand-cua v0.4.0a2] - 2026-12-03
 
 Alpha pre-release introducing the shared `quicksand-kernel`, unified pristine rootfs images, portable single-file `.qsi` archives, and Dockerless `docker://` OCI image booting.
