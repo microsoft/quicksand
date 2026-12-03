@@ -47,12 +47,17 @@ class Sandbox(
     """
     Manages a single VM sandbox.
 
+    ``image`` accepts a ``docker://...`` OCI reference (pulled without Docker),
+    a portable ``.qsi`` archive path, a packaged image name (``"alpine"``,
+    ``"ubuntu"``, etc.), a local built image name, or a save name/path.
+
     Start modes:
 
     - Ephemeral (default): temporary overlay, discarded on stop.
+        Sandbox(image="docker://python:3.12-slim")
         Sandbox(image="ubuntu")
 
-    - Named: saves to .quicksand/<name>/ on stop.
+    - Named: saves to .quicksand/sandboxes/<name>/ on stop.
         Sandbox(image="ubuntu", save="my-env")
 
     - From save: set ``image`` to a save name or path.
@@ -64,11 +69,11 @@ class Sandbox(
     Manual save (VM keeps running)::
 
         async with Sandbox(image="ubuntu") as sb:
-            await sb.execute("pip install numpy")
+            await sb.execute("apt-get update && apt-get install -y python3")
             await sb.save("my-save")
 
         async with Sandbox(image="my-save") as sb:
-            await sb.execute("python3 -c 'import numpy'")
+            await sb.execute("python3 --version")
     """
 
     def __init__(

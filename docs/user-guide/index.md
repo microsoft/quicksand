@@ -1,25 +1,27 @@
 # Quicksand: User Guide
 
-Quicksand gives you a full Linux virtual machine from Python. Not a container and not a shell. It's a real VM with its own kernel, filesystem, package manager, and optionally a graphical desktop. You can install software, browse the web, run tests, edit files, take screenshots, and drive the mouse and keyboard, all through a Python async API.
+Quicksand lets you boot any OCI or Docker container image in a real hardware-isolated Linux VM on macOS, Windows, or Linux. Install directly from PyPI. **No Docker daemon and no root required.** Each sandbox runs its own Linux kernel (`quicksand-kernel`), isolated filesystem, and optionally a full graphical desktop. You can run container workloads, install software, browse the web, run tests, edit files, take screenshots, and drive the mouse and keyboard, all through an async Python API.
 
 The key capabilities:
 
-- **Run commands.** Execute shell commands and get stdout/stderr/exit code.
+- **Run any container image in a real VM.** Pull and boot unmodified images from Docker Hub, GHCR, MCR, ECR, or any OCI registry, including distroless or `scratch` images. No Docker daemon and no root privileges required.
+- **Run commands.** Execute shell or direct argv commands and get stdout/stderr/exit code.
 - **Share files.** Mount host directories into the VM, at boot or on the fly.
 - **Save and rollback.** Checkpoint before risky operations, revert on failure, save progress to disk.
 - **Control a desktop.** Take screenshots, type text, click buttons, move the mouse.
-- **Network isolation.** The VM is isolated by default, with opt-in internet access.
+- **Network isolation.** The VM is isolated by default, with opt-in internet access and bidirectional port forwarding.
 
 Everything starts from a `Sandbox`:
 
 ```python
 from quicksand import Sandbox
 
-async with Sandbox(image="ubuntu") as sb:
-    result = await sb.execute("echo hello from inside the VM")
-    print(result.stdout)  # "hello from inside the VM"
+# Boot any OCI container image directly (no Docker daemon or root required)
+async with Sandbox(image="docker://python:3.12-slim") as sb:
+    result = await sb.execute("python3 --version")
+    print(result.stdout)
 ```
 
-The VM boots in ~2-3 seconds. When the `async with` block exits, it's gone.
+Or boot an offline pre-built base image (`image="alpine"` or `image="ubuntu"`). With hardware acceleration, warm boots take ~0.4–0.9s. When the `async with` block exits, the VM is gone.
 
-For the QEMU machinery underneath, see [Under the Hood](../under-the-hood/).
+Start with [Installation](01-installation.md) or jump straight into [Docker & OCI Images](docker-images.md). For the QEMU machinery underneath, see [Under the Hood](../under-the-hood/).

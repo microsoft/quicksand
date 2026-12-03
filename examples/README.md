@@ -4,11 +4,13 @@ Each example is a standalone script that can be run directly.
 
 ## Installation
 
-First install quicksand:
+First install quicksand and QEMU:
 
 ```bash
-pip install quick-sandbox
+pip install 'quick-sandbox[qemu,kernel]'
 ```
+
+With `qemu` and `kernel` installed, you can boot any `docker://` OCI registry image directly with zero Docker required (e.g. `Sandbox(image="docker://python:3.12-slim")`).
 
 **For most examples (Ubuntu):**
 ```bash
@@ -20,7 +22,7 @@ quicksand install ubuntu
 quicksand install alpine
 ```
 
-**For custom image examples:**
+**For custom Dockerfile examples:**
 ```bash
 quicksand install dev
 ```
@@ -34,16 +36,16 @@ quicksand install ubuntu-desktop
 
 | File | Description | Requires |
 |------|-------------|----------|
-| `simple_usage.py` | Basic command execution | ubuntu |
-| `custom_config.py` | Memory, CPUs, mounts, ports, network | ubuntu |
-| `accelerator_config.py` | Hardware acceleration options | ubuntu |
-| `mounts.py` | Boot-time and hot mounts | ubuntu |
-| `checkpoint_revert.py` | In-session snapshots with revert | ubuntu |
-| `save.py` | Save and reload sandbox state | ubuntu |
-| `save_load_large.py` | Save/load stress test with large packages | ubuntu or alpine |
-| `error_handling.py` | Exit codes, stderr, timeouts | ubuntu |
-| `custom_image.py` | Use a custom image from Dockerfile | ubuntu + dev |
-| `gui_input.py` | Desktop GUI automation (keyboard, mouse) | ubuntu-desktop |
+| `simple_usage.py` | Basic command execution | qemu + ubuntu |
+| `custom_config.py` | Memory, CPUs, mounts, ports, network | qemu + ubuntu |
+| `accelerator_config.py` | Hardware acceleration options | qemu + ubuntu |
+| `mounts.py` | Boot-time and hot mounts | qemu + ubuntu |
+| `checkpoint_revert.py` | In-session snapshots with revert | qemu + ubuntu |
+| `save.py` | Save and reload sandbox state | qemu + ubuntu |
+| `save_load_large.py` | Save/load stress test with large packages | qemu + ubuntu or alpine |
+| `error_handling.py` | Exit codes, stderr, timeouts | qemu + ubuntu |
+| `custom_image.py` | Use a custom image from Dockerfile | qemu + dev (Docker) |
+| `gui_input.py` | Desktop GUI automation (keyboard, mouse) | qemu + ubuntu-desktop |
 
 ## Running
 

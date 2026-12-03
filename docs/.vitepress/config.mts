@@ -14,6 +14,7 @@ export default withMermaid(
           items: [
             { text: 'Overview', link: '/user-guide/' },
             { text: 'Installation', link: '/user-guide/01-installation' },
+            { text: 'Docker & OCI Images', link: '/user-guide/docker-images' },
             { text: 'Sandbox Lifecycle', link: '/user-guide/02-sandbox-lifecycle' },
             { text: 'Running Commands', link: '/user-guide/03-running-commands' },
             { text: 'File Exchange', link: '/user-guide/04-file-exchange' },
@@ -28,6 +29,7 @@ export default withMermaid(
           items: [
             { text: 'Overview', link: '/under-the-hood/' },
             { text: 'Installation', link: '/under-the-hood/01-installation' },
+            { text: 'Docker & OCI Images', link: '/under-the-hood/docker-images' },
             { text: 'Sandbox Lifecycle', link: '/under-the-hood/02-sandbox-lifecycle' },
             { text: 'Running Commands', link: '/under-the-hood/03-running-commands' },
             { text: 'File Exchange', link: '/under-the-hood/04-file-exchange' },
@@ -77,6 +79,7 @@ export default withMermaid(
             items: [
               { text: 'Overview', link: '/user-guide/' },
               { text: 'Installation', link: '/user-guide/01-installation' },
+              { text: 'Docker & OCI Images', link: '/user-guide/docker-images' },
               { text: 'Sandbox Lifecycle', link: '/user-guide/02-sandbox-lifecycle' },
               { text: 'Running Commands', link: '/user-guide/03-running-commands' },
               { text: 'File Exchange', link: '/user-guide/04-file-exchange' },
@@ -93,6 +96,7 @@ export default withMermaid(
             items: [
               { text: 'Overview', link: '/under-the-hood/' },
               { text: 'Installation', link: '/under-the-hood/01-installation' },
+              { text: 'Docker & OCI Images', link: '/under-the-hood/docker-images' },
               { text: 'Sandbox Lifecycle', link: '/under-the-hood/02-sandbox-lifecycle' },
               { text: 'Running Commands', link: '/under-the-hood/03-running-commands' },
               { text: 'File Exchange', link: '/under-the-hood/04-file-exchange' },

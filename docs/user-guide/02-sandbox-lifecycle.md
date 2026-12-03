@@ -13,7 +13,7 @@ async with Sandbox(image="ubuntu") as sb:
 # VM is automatically stopped and cleaned up here
 ```
 
-The `async with` pattern handles `start()` and `stop()` for you. The VM boots in ~2-3 seconds and is fully isolated from the host.
+The `async with` pattern handles `start()` and `stop()` for you. With hardware acceleration, warm boots typically take ~0.4–0.9s and the VM is fully isolated from the host.
 
 ## Configuration
 
@@ -21,7 +21,8 @@ All configuration is passed as keyword arguments to `Sandbox(...)`:
 
 ```python
 sb = Sandbox(
-    image="ubuntu",              # Which OS image to use
+    image="docker://python:3.12-slim",  # docker:// ref, .qsi file, image name, or save name
+    arch=None,                   # Guest architecture: "amd64" or "arm64" (default: host)
     memory="2G",                 # RAM (default: "512M")
     cpus=4,                      # CPU cores (default: 1)
     enable_display=True,         # Enable GUI for screenshots/input (default: False)
@@ -35,11 +36,22 @@ sb = Sandbox(
     ],
     disk_size="10G",             # Expand disk (default: image size)
     accel="auto",                # Hardware acceleration (default: auto-detect)
+    boot_timeout=None,           # Override boot timeout in seconds (default: auto)
+    host_dns_proxy=False,        # Resolve guest DNS through the host (default: False)
     extra_qemu_args=[],          # Escape hatch for advanced QEMU flags
+    save=None,                   # Auto-save VM state under this name on stop
+    workspace=None,              # Base directory for saves/local images (default: CWD)
 )
 ```
 
-Most fields have sensible defaults. The minimal call is just `Sandbox(image="ubuntu")`.
+Most fields have sensible defaults. The minimal call is `Sandbox(image="docker://alpine:3.23")` or `Sandbox(image="ubuntu")`.
+
+`image` accepts any of:
+- A `docker://...` OCI reference (e.g. `"docker://python:3.12-slim"`, pulled without Docker)
+- A path to a portable `.qsi` archive (e.g. `"./app.qsi"`)
+- A packaged image name (`"alpine"`, `"ubuntu"`, `"alpine-desktop"`, `"ubuntu-desktop"`, `"quicksand-agent"`, `"quicksand-cua"`)
+- A local built image name (`quicksand dev build-image ... --name my-app`)
+- A saved sandbox name or path (e.g. `"my-env"`)
 
 ## Start modes
 
@@ -92,9 +104,12 @@ await sb.stop()  # auto-saves if save= was set
 
 ```python
 sb.is_running       # bool — is the VM running?
+sb.image_config     # ImageConfig | None. Container ENV, WORKDIR, ENTRYPOINT, CMD, USER
 sb.accelerator      # Accelerator enum — KVM, HVF, WHPX, or TCG
 sb.vnc_port         # int | None — VNC port for debugging (if display enabled)
 sb.boot_timeout     # float — effective boot timeout in seconds
+sb.boot_timing      # BootTiming | None. Per-phase boot timing breakdown
+sb.qemu_command     # list[str]. Assembled QEMU command line
 sb.active_mounts    # list[MountHandle] — currently mounted directories
 ```
 

@@ -3,9 +3,10 @@
 ## Running tests
 
 ```bash
-uv run poe test                  # Unit tests (no QEMU needed)
+uv run poe test:unit             # Unit tests only (no QEMU needed)
+uv run poe test                  # All tests (unit + integration)
 uv run poe test:integration      # Integration tests (needs QEMU + images)
-uv run poe ci                    # Full CI: check + test
+uv run poe ci                    # Full CI: check + test:no-docker
 
 # Specific file or test
 uv run pytest tests/unit/test_core_config.py
@@ -59,8 +60,9 @@ QUICKSAND_STDIN_TEST_IMAGE=/path/to/updated-save \
   uv run pytest tests/integration/execution/test_stdin.py -v
 ```
 
-## Pristine kernel and Docker image integration
+## Pristine kernel, OCI, `.qsi`, and Docker image integration
 
-- `tests/integration/kernel/` (`test_kernel_boot.py`, `test_native_ops.py`) boots unmodified container images (such as Alpine and distroless) with `quicksand-kernel` and exercises `quicksand-init`, on-demand `modprobe`, argv execution, and native `mount`/`resize_fs`/`sync`/`fstrim` RPCs. Requires QEMU, Docker, and built `quicksand-kernel` artifacts (`uv build --package quicksand-kernel`).
+- `tests/integration/kernel/` (`test_kernel_boot.py`, `test_native_ops.py`, `test_desktop_boot.py`, `test_qsi_boot.py`, `test_dockerless_oci.py`) exercises booting unmodified container images (Alpine, distroless, desktops, `.qsi` archives, and Dockerless `docker://` OCI pulls) with `quicksand-kernel`, verifying `quicksand-init`, on-demand `modprobe`, argv execution, `quicksand.mkfs=1`, and native `mount`/`resize_fs`/`sync`/`fstrim` RPCs.
 - `tests/integration/dev/test_from_docker.py` tests `quicksand dev build-image` end-to-end against Docker.
+- Unit tests for OCI pulling (`tests/unit/test_oci.py`) and `.qsi` archives (`tests/unit/test_qsi.py`) run under `uv run poe test:unit` with no QEMU or Docker required.
 - Rust unit tests for `quicksand-guest-agent` and `quicksand-init` live in `packages/dev/quicksand-image-tools/quicksand_image_tools/quicksand-guest-agent/` and run via `cargo test --bins` (or inside `rust:alpine` via Docker).

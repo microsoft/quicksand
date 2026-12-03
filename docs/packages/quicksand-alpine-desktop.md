@@ -30,8 +30,8 @@ asyncio.run(main())
 ## What's Included
 
 - Alpine 3.23 with Xorg + Xfce4 desktop (auto-started via `/etc/quicksand/boot`, no login prompt)
-- Chromium browser
-- Python 3, bash, curl
+- Chromium browser (with Mesa software rendering)
+- `bash`, `curl`, `ca-certificates`, `sudo`, `e2fsprogs-extra`, `eudev`
 - Booted via `quicksand-kernel` (`quicksand-init` + guest agent)
 
 ## Default Config
@@ -43,7 +43,7 @@ asyncio.run(main())
 | Display | Enabled (always) |
 | Boot timeout | 60s |
 | Boot | `quicksand-init` + `/etc/quicksand/boot` |
-| Image size | ~300MB |
+| Wheel size | ~330 MB (+ ~15 MB shared `quicksand-kernel`; GitHub Releases + PyPI stub) |
 
 ## License
 

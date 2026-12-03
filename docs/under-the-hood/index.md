@@ -57,7 +57,7 @@ Containers are the natural starting point, but they have trade-offs in this cont
 
 VMs address the above trade-offs well, but most VM tools have their own limitations. Firecracker is fast but Linux-only and needs root. Apple's Virtualization.framework is macOS-only. Cloud VMs need network and API keys. WSL2 requires admin to enable and can't be bundled.
 
-QEMU is heavyweight (~60 MB bundled on macOS ARM64), but it's the only tool that works everywhere, supports checkpointing, runs as a normal user, and can be bundled into a pip package.
+QEMU is larger than minimal single-OS VMMs (~15–44 MB wheel download depending on platform), but it's the only tool that works everywhere, supports checkpointing, runs as a normal user, and can be bundled into a pip package.
 
 | | QEMU | Firecracker | vfkit | Cloud VMs | Containers |
 |---|---|---|---|---|---|
@@ -75,7 +75,7 @@ QEMU is heavyweight (~60 MB bundled on macOS ARM64), but it's the only tool that
 
 ## Package Structure
 
-The project is a monorepo with 16 packages:
+The project is a monorepo with 14 packages:
 
 ```
 packages/
@@ -109,7 +109,7 @@ packages/
 
 **quicksand-ubuntu / quicksand-alpine** — optional packages bundling pre-built headless VM images. Each provides `<Distro>Sandbox` (a `Sandbox` subclass that accepts `**kwargs`).
 
-**quicksand-kernel** — Alpine's `linux-virt` kernel plus an initramfs holding `quicksand-init`, the guest agent, and the virtio (including GPU/input for desktops), ext4, 9p, and cifs modules (with on-demand `modprobe`). Shared boot path for all shipped pristine images and local images built with `quicksand dev build-image`, so any container image can run without an embedded kernel, init system, or agent.
+**quicksand-kernel**: Alpine's `linux-virt` kernel plus an initramfs holding `quicksand-init`, the static guest agent, `/sbin/mke2fs` (for Dockerless `docker://` OCI ext4 creation via `quicksand.mkfs=1`), and the virtio (including GPU/input for desktops), ext4, 9p, and cifs modules (with on-demand `modprobe`). Shared boot path for all `docker://` OCI images, `.qsi` archives, local images built with `quicksand dev build-image`, and shipped pristine image packages, so any container image can run without an embedded kernel, init system, or agent.
 
 **quicksand-ubuntu-desktop / quicksand-alpine-desktop** — optional packages bundling pristine desktop VM images with Xorg + Xfce4 started via `/etc/quicksand/boot` (booted with `quicksand-kernel`), enabling GUI input (keyboard, mouse) and screenshot capture.
 
@@ -137,7 +137,8 @@ Key methods:
 |--------|-------------|
 | `await start()` / `await stop()` | VM lifecycle |
 | `await execute(command)` | Run a shell command (`str`) or direct argv (`list[str]`), return `ExecuteResult` |
-| `image_config` | `ImageConfig \| None` — Docker `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, `CMD` (and `default_command`) for local images |
+| `await create_user(name)` / `await delete_user(name)` | Create or remove a guest OS user account (returns `SandboxUser`) |
+| `image_config` | `ImageConfig \| None`. OCI/Docker `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, `CMD` (and `default_command`) |
 | `await save(name)` | Hot save — save disk state to `.quicksand/sandboxes/<name>/`, VM keeps running |
 | `await checkpoint(tag)` | Ephemeral in-session snapshot (RAM + disk), not persisted |
 | `await revert(tag)` | Restore VM to a named in-session checkpoint |
@@ -155,16 +156,18 @@ All configuration is passed as keyword arguments to `Sandbox(...)`:
 
 | Kwarg | Description |
 |-------|-------------|
-| `image` | Required image name (resolved in order: save, local image in `.quicksand/images/` or `~/.quicksand/images/`, then `quicksand.images` entry points) |
+| `image` | Required image reference (resolved in order: `docker://...` OCI ref, explicit path including `.qsi` archive, save dir, local image in `.quicksand/images/` or `~/.quicksand/images/`, then `quicksand.images` entry points) |
 | `arch` | Target architecture (e.g., `"amd64"`, `"arm64"`). Auto-detected if `None`. Forces TCG emulation when cross-arch. |
 | `memory` | Memory allocation (e.g., `"512M"`, `"2G"`) |
 | `cpus` | Number of virtual CPUs |
 | `mounts` | List of `Mount` for boot-time host directory sharing |
 | `port_forwards` | List of `Forward(src, dst)` objects. `Forward(Host(port), Guest(port))` exposes a guest port on the host; `Forward(Guest(port), Host(port))` exposes a host service inside the guest. `PortForward(host, guest)` is a deprecated alias for the first form. |
 | `save` | Auto-save name on stop (on `Sandbox.__init__`, not `SandboxConfig`) |
+| `workspace` | Workspace root for saves and local images (default: current working directory; on `Sandbox.__init__`, not `SandboxConfig`) |
 | `network_mode` | `NetworkMode` enum: `NONE`, `MOUNTS_ONLY` (default), `FULL` |
+| `host_dns_proxy` | Resolve guest DNS through a host-side DNS proxy (default: `False`) |
 | `extra_qemu_args` | Additional QEMU command line arguments |
-| `boot_timeout` | VM boot timeout in seconds (default: 60) |
+| `boot_timeout` | VM boot timeout in seconds (default: auto; 60s HW-accelerated, 300s TCG) |
 | `accel` | Hardware accelerator (`"auto"`, specific `Accelerator`, or `None`) |
 | `disk_size` | Expand guest disk on start (e.g., `"10G"`) |
 | `enable_display` | Enable VNC display for GUI input / screenshots (default: `False`) |
@@ -190,7 +193,9 @@ quicksand_core/
 ├── host/                   # Host-side, not QEMU-specific
 │   ├── arch.py             # Architecture enum + detection
 │   ├── os_.py              # OS detection, accelerator detection, OS-level config
-│   ├── quicksand_guest_agent_client.py  # HTTP client for host→guest agent communication
+│   ├── dns_proxy.py        # Optional host-side DNS proxy for guest name resolution
+│   ├── quicksand_guest_agent_client.py   # HTTP fallback client for host→guest agent
+│   ├── virtio_serial_agent_client.py     # Primary virtio-serial JSON-RPC agent client
 │   └── smb.py              # SMB server hierarchy (QuicksandSMBServer, QuicksandSMBTCPServer, WindowsSMBServer)
 ├── qemu/                   # QEMU-specific subsystems
 │   ├── arch.py             # QEMU architecture configs (machine types, binary names)
@@ -198,15 +203,18 @@ quicksand_core/
 │   ├── process.py          # VMProcessManager — QEMU subprocess lifecycle
 │   ├── overlay.py          # OverlayManager — qcow2 overlay operations
 │   ├── qmp.py              # QMPClient — TCP JSON-RPC for snapshots, input, display
-│   ├── save.py             # create_save(), SaveManifest
-│   └── image_resolver.py   # Image resolution via entry points and save directories
+│   ├── oci.py              # Dockerless docker:// OCI pull, whiteout merge, quicksand.mkfs=1 ext4 builder
+│   ├── qsi.py              # Portable .qsi archive pack/unpack/inspect
+│   ├── save.py             # SaveWriter, SaveManifest
+│   └── image_resolver.py   # Image resolution (docker://, .qsi, saves, local images, entry points)
 ├── sandbox/                # Sandbox orchestration (mixin architecture)
 │   ├── _sandbox.py         # Sandbox class (composes all mixins)
 │   ├── _lifecycle.py       # _LifecycleMixin — start, stop, boot sequence
-│   ├── _execution.py       # _ExecutionMixin — execute
-│   ├── _checkpoints.py     # _CheckpointMixin — save, load, checkpoint, revert
-│   ├── _input.py           # _InputMixin — screenshot, keyboard, mouse
-│   ├── _mounts.py          # _MountMixin — CIFS mount operations (boot-time + dynamic)
+│   ├── _execution.py       # _ExecutionMixin: execute, create_user, delete_user
+│   ├── _checkpoints.py     # _CheckpointMixin: checkpoint, revert
+│   ├── _saves.py           # _SaveMixin: hot save, validate_save
+│   ├── _input.py           # _InputMixin: screenshot, keyboard, mouse
+│   ├── _mounts.py          # _MountMixin: CIFS/9p mount operations (boot-time + dynamic)
 │   └── _protocol.py        # _SandboxProtocol — shared mixin interface
 └── utils/                  # General host utilities (hashing, paths, network)
 ```
@@ -424,16 +432,16 @@ QEMU is launched with `-qmp tcp:127.0.0.1:{port},server,nowait` and the QMP clie
 
 Saves are the only persistence mechanism. There are no persistent overlay directories. Every sandbox runs from a temp overlay that is discarded on stop (unless `save=` causes an auto-save first).
 
-### Save Format (v6)
+### Save Format (v7)
 
 A directory at `.quicksand/sandboxes/<name>/` containing:
-- `manifest.json` — version (6), config (`SandboxConfig`), arch, overlay chain list
+- `manifest.json`: version (7), `config` (`SandboxConfig`), `arch`, `base_sha256`, `base_layer_sha256s`, `base_source`, `base_path`, overlay chain list
 - `overlays/0.qcow2` — bottom overlay (backed by the base image)
 - `overlays/1.qcow2`, `overlays/2.qcow2`, ... — subsequent overlays in the chain (each backed by the previous)
 
-The overlay chain is stored bottom-to-top. `overlays/0.qcow2` is backed by the base image, and each subsequent overlay is backed by the previous one. Only session-local overlays are stored. On restore, backing file paths are fixed via `qemu-img rebase -u`.
+The overlay chain is stored bottom-to-top. `overlays/0.qcow2` is backed by the base image, and each subsequent overlay is backed by the previous one. Only session-local overlays are stored. On restore, base layer SHA-256 digests are verified and backing file paths are fixed via `qemu-img rebase -u`. Legacy saves created against older pre-pristine images cannot be loaded onto current pristine base images and are rejected on restore.
 
-`save()` returns a `SaveManifest` with fields: `version`, `config` (`SandboxConfig`), `arch`.
+`save()` returns a `SaveManifest` with fields: `version`, `config` (`SandboxConfig`), `arch`, `base_sha256`, `base_layer_sha256s`, `base_source`, `base_path`.
 
 ---
 
@@ -493,15 +501,16 @@ Both start Xfce4 directly as the `quicksand` user (no display manager), use Mesa
 
 ### Installing Images
 
-Images are installed via the `quicksand install` CLI, which downloads platform-specific wheels from GitHub releases:
+Images under PyPI's 100 MB limit (`quicksand-alpine`, `quicksand-ubuntu`, `quicksand-kernel`, `quicksand-qemu`) publish platform wheels directly to PyPI. Larger image packages (>100 MB: desktops, `quicksand-agent`, `quicksand-cua`) publish small stubs to PyPI and host their platform wheels on GitHub Releases (`https://microsoft.github.io/quicksand/simple/`). `quicksand install` installs any component:
 ```bash
 quicksand install qemu            # bundled QEMU binaries
-quicksand install ubuntu          # Ubuntu 24.04 headless
-quicksand install alpine          # Alpine 3.23 headless
+quicksand install kernel          # shared kernel + initramfs (unlocks OCI container images)
+quicksand install ubuntu          # Ubuntu 24.04 headless (~48 MB wheel)
+quicksand install alpine          # Alpine 3.23 headless (~8 MB wheel)
 quicksand install alpine-desktop  # Alpine 3.23 + Xfce4
 quicksand install ubuntu-desktop  # Ubuntu 24.04 + Xfce4
-# QEMU + all images + dev tools
-quicksand install qemu ubuntu alpine ubuntu-desktop alpine-desktop agent cua dev
+# QEMU + kernel + all images + dev tools
+quicksand install qemu kernel ubuntu alpine ubuntu-desktop alpine-desktop agent cua dev
 ```
 
 Each image package provides:
@@ -513,23 +522,14 @@ Each image package provides:
 Image packages register via `quicksand.images` entry points:
 ```toml
 [project.entry-points."quicksand.images"]
-ubuntu = "quicksand_ubuntu:ImageProvider"
+ubuntu = "quicksand_ubuntu:image"
 ```
 
-Image resolution uses these entry points to discover available images dynamically. `ImageProvider` is a `typing.Protocol` that returns a `ResolvedImage` (with fields: `name`, `chain`, `kernel`, `initrd`, `guest_arch`). The `chain` is the full disk chain from base image to topmost overlay, where `chain[0]` is the root base qcow2 and `chain[1:]` are overlay layers in bottom-to-top order.
+Image resolution uses these entry points to discover installed packages dynamically. Each provider implements `ImageProvider` (`typing.Protocol`) and returns a `ResolvedImage` (with `name`, `chain`, `kernel`, `initrd`, `guest_arch`, `pristine`, `config`).
 
-### Image Bundle Format (.quicksand)
+### OCI Registry Images & Exported Archives
 
-Images can also be distributed as `.quicksand` bundles (tar files):
-```
-image.quicksand:
-├── manifest.json    # metadata
-├── image.qcow2      # disk image
-├── image.kernel     # kernel (vmlinuz)
-└── image.initrd     # initrd/initramfs
-```
-
-The lifecycle mixin auto-unpacks `.quicksand` bundles during `start()`.
+Container images can also be pulled directly from OCI registries over HTTPS without Docker (converted to ext4 via a one-shot `quicksand.mkfs=1` VM), or exported into single-file `.qsi` archives (uncompressed `ZIP_STORED` ZIP64 archives containing `manifest.json`, `image.qcow2`, and optional `image.kernel`/`image.initrd`). See [Docker & OCI Images: Under the Hood](docker-images.md) for the full pipeline and cache layout (`~/.quicksand/cache/oci/` and `~/.quicksand/cache/qsi/`).
 
 ---
 
@@ -663,23 +663,28 @@ Starts the QMP server on a random free port alongside QEMU. TCP transport is use
 |------|---------|
 | `quicksand_core/sandbox/_sandbox.py` | `Sandbox` class — composes all mixins, `stop()` auto-save logic |
 | `quicksand_core/sandbox/_lifecycle.py` | VM start/stop, disk setup, agent/QMP connection |
-| `quicksand_core/sandbox/_execution.py` | `execute` |
-| `quicksand_core/sandbox/_checkpoints.py` | `save`, `checkpoint`, `revert` |
+| `quicksand_core/sandbox/_execution.py` | `execute`, `create_user`, `delete_user` |
+| `quicksand_core/sandbox/_checkpoints.py` | `checkpoint`, `revert` |
+| `quicksand_core/sandbox/_saves.py` | `save`, `validate_save` |
 | `quicksand_core/sandbox/_input.py` | `screenshot`, `type_text`, `press_key`, `mouse_move`, `mouse_click` |
-| `quicksand_core/sandbox/_mounts.py` | CIFS mount orchestration (boot-time + dynamic hot-mounts) |
+| `quicksand_core/sandbox/_mounts.py` | CIFS/9p mount orchestration (boot-time + dynamic hot-mounts) |
 | `quicksand_core/sandbox/_protocol.py` | `_SandboxProtocol` — shared mixin interface |
 | `quicksand_core/_types.py` | Type definitions, constants, `SandboxConfig`, `Key`, `NetworkMode` |
 | `quicksand_core/host/arch.py` | `Architecture` enum and host CPU detection |
 | `quicksand_core/host/os_.py` | OS configs, accelerator detection |
-| `quicksand_core/host/quicksand_guest_agent_client.py` | HTTP client for guest agent |
+| `quicksand_core/host/dns_proxy.py` | Optional host-side DNS proxy for guest DNS resolution |
+| `quicksand_core/host/virtio_serial_agent_client.py` | Primary virtio-serial JSON-RPC client for guest agent |
+| `quicksand_core/host/quicksand_guest_agent_client.py` | HTTP fallback client for guest agent |
 | `quicksand_core/host/smb.py` | SMB server hierarchy (SMBServer ABC, QuicksandSMBServer, QuicksandSMBTCPServer, WindowsSMBServer) |
 | `quicksand_core/qemu/arch.py` | QEMU arch configs (`X86_64Config`, `ARM64Config`) |
 | `quicksand_core/qemu/platform.py` | `PlatformConfig`, QEMU command building, runtime detection |
 | `quicksand_core/qemu/process.py` | `VMProcessManager` — QEMU subprocess lifecycle |
 | `quicksand_core/qemu/overlay.py` | `OverlayManager` — qcow2 overlay creation and chain management |
 | `quicksand_core/qemu/qmp.py` | `QMPClient` — TCP QMP for snapshots, input, and display |
-| `quicksand_core/qemu/save.py` | `create_save()`, `SaveManifest` |
-| `quicksand_core/qemu/image_resolver.py` | Image resolution via entry points and save directories |
+| `quicksand_core/qemu/oci.py` | Dockerless `docker://` OCI pull, layer whiteout merger, `quicksand.mkfs=1` ext4 builder |
+| `quicksand_core/qemu/qsi.py` | Portable `.qsi` archive packing, unpacking, and inspection |
+| `quicksand_core/qemu/save.py` | `SaveWriter`, `SaveManifest` |
+| `quicksand_core/qemu/image_resolver.py` | Image resolution (`docker://`, `.qsi`, saves, local images, entry points) |
 | `packages/dev/quicksand-image-tools/quicksand-guest-agent/` | Rust guest agent source |
 
 ---
@@ -691,7 +696,7 @@ Starts the QMP server on a random free port alongside QEMU. TCP transport is use
 | **[QEMU](https://www.qemu.org/docs/master/)** | Quick Emulator — open-source machine emulator and virtualizer used by quicksand to run VMs with hardware acceleration. |
 | **[qcow2](https://www.qemu.org/docs/master/system/images.html#cmdoption-image-formats-arg-qcow2)** | QEMU Copy-On-Write v2 — disk image format supporting snapshots, compression, and backing files. |
 | **[Overlay](https://www.qemu.org/docs/master/system/images.html#disk-image-backing-files)** | A qcow2 that uses another image as its backing file. Writes go to the overlay; reads fall through to the base. Keeps the base image pristine. |
-| **[Direct kernel boot](https://www.qemu.org/docs/master/system/linuxboot.html)** | Loading the Linux kernel directly via QEMU's `-kernel` flag, bypassing BIOS/bootloaders. Cuts boot time from ~10s to ~2-3s. |
+| **[Direct kernel boot](https://www.qemu.org/docs/master/system/linuxboot.html)** | Loading the Linux kernel directly via QEMU's `-kernel` flag, bypassing BIOS/bootloaders. Cuts boot time from ~10s to under 1s with `quicksand-init`. |
 | **initrd** | Initial ramdisk — a temporary root filesystem loaded into memory at boot to mount the real root. |
 | **Kernel cmdline** | Parameters passed to the Linux kernel via QEMU's `-append` flag; readable from `/proc/cmdline` inside the VM. Quicksand passes the agent token and port this way. |
 | **[Hardware acceleration](https://www.qemu.org/docs/master/system/introduction.html#virtualisation-accelerators)** | Using CPU virtualization extensions for near-native VM performance: **KVM** (Linux), **HVF** (macOS), **WHPX** (Windows). |

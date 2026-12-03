@@ -54,14 +54,13 @@ async with Sandbox(image="ubuntu", memory="2G", cpus=4) as sb:
 ## What's Included
 
 The Ubuntu 24.04 image includes:
-- Python 3
-- Bash, curl, ca-certificates
-- Networking tools
+- Bash and `apt` package manager
+- `curl`, `ca-certificates`, `sudo`, `iproute2`, `iputils-ping`, `cifs-utils`, and `e2fsprogs`
 - Booted via `quicksand-kernel` (`quicksand-init` + guest agent)
 
 ## Package Size
 
-The wheel is ~300MB because it includes the full VM image. This is intentional - it eliminates runtime downloads and ensures reproducible environments.
+The wheel is ~48 MB (+ ~15 MB for the shared `quicksand-kernel` dependency). Because it fits well under PyPI's 100 MB limit, platform wheels are published directly to PyPI. No runtime image downloads are required.
 
 ## License
 

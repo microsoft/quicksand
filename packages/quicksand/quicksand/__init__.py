@@ -1,36 +1,31 @@
 """
-Quicksand is a VM harness for AI agents.
+Quicksand lets you boot any OCI or Docker container image in a real
+hardware-isolated Linux VM on macOS, Windows, or Linux. Install directly from
+PyPI. No Docker daemon and no root required. Pre-built Alpine and Ubuntu
+images are also available.
 
-It gives agents a real computer to work with. They can install packages, run
-scripts, browse the web, and manipulate files inside a sandboxed VM.
-
-Quick start (pip install quick-sandbox[ubuntu]):
+Quick start with any container image (pip install 'quick-sandbox[qemu,kernel]'):
     import asyncio
     from quicksand import Sandbox
 
     async def main():
-        async with Sandbox(image="ubuntu") as sb:
-            result = await sb.execute("ls -la /")
+        async with Sandbox(image="docker://python:3.12-slim") as sb:
+            result = await sb.execute("python3 --version")
             print(result.stdout)
 
     asyncio.run(main())
 
-Or with Alpine (pip install quick-sandbox[alpine]):
+Or with pre-built Alpine (pip install 'quick-sandbox[qemu,alpine]'):
     from quicksand import Sandbox
 
     async with Sandbox(image="alpine") as sb:
         result = await sb.execute("cat /etc/os-release")
 
-Or with custom configuration:
-    from quicksand import Sandbox
-
-    async with Sandbox(image="ubuntu", memory="2G", cpus=4) as sb:
-        result = await sb.execute("cat /etc/os-release")
-
 Install extras:
-    pip install quick-sandbox[ubuntu]   # Bundled Ubuntu image (~341MB)
-    pip install quick-sandbox[alpine]   # Bundled Alpine image (~78MB, faster boot)
-    pip install quick-sandbox[dev]      # Build custom images from Dockerfiles
+    pip install 'quick-sandbox[qemu,kernel]'  # Bundled QEMU + shared kernel (~15 MB, OCI images)
+    pip install 'quick-sandbox[qemu,alpine]'  # Bundled Alpine image (~8 MB wheel, fastest boot)
+    pip install 'quick-sandbox[qemu,ubuntu]'  # Bundled Ubuntu image (~48 MB wheel)
+    pip install 'quick-sandbox[qemu,dev]'     # Build custom Dockerfiles and export images
 """
 
 # Re-export everything from quicksand-core

@@ -25,7 +25,7 @@ This avoids shell quoting issues and works on pristine distroless or scratch ima
 
 ## Docker image ENV, WORKDIR, and `image_config`
 
-For local images built with `quicksand dev build-image`, Quicksand records the Docker image's `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, and `CMD` in the manifest and exposes them on the running sandbox as `sb.image_config`:
+For OCI container images, exported `.qsi` archives, packaged pristine images, and local images built with `quicksand dev build-image`, Quicksand records the container image's `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, and `CMD` in the manifest and exposes them on the running sandbox as `sb.image_config`:
 
 ```python
 if sb.image_config and sb.image_config.default_command:
@@ -39,9 +39,11 @@ if sb.image_config and sb.image_config.default_command:
 ```python
 result = await sb.execute(
     "make test",
-    timeout=300,          # Max execution time in seconds (default: 30)
-    cwd="/home/user/project",  # Working directory
-    shell="/bin/bash",    # Shell to use (default: /bin/sh)
+    timeout=300,               # Max execution time in seconds (default: 30)
+    cwd="/home/user/project",  # Working directory (default: image WORKDIR or "/")
+    shell="/bin/bash",         # Shell to use for string commands (default: /bin/sh)
+    env={"CI": "1"},           # Extra environment variables (merged with image ENV)
+    user="quicksand",          # Optional username, UID, or user:group / uid:gid
 )
 ```
 
@@ -113,12 +115,11 @@ Input consumption stops when the command exits. Cancelling the call or reaching
 its timeout terminates the stdin-enabled command's process group. Exceptions
 from the input producer propagate to the caller after the command is cancelled.
 
-Streaming stdin requires quicksand-core 0.13.0 or newer and a guest image whose
-agent advertises the `stdin_streaming` capability. Use quicksand-ubuntu or
-quicksand-alpine 0.10.0 or newer, or rebuild a custom image with the new agent.
-Older images return an explicit error without starting the command or consuming
-input. Upgrading the host Python package alone does not update an older or saved
-guest image.
+Streaming stdin requires quicksand-core 0.13.0 or newer and a guest agent that
+advertises the `stdin_streaming` capability. All images booted with
+`quicksand-kernel` (including OCI container images, exported `.qsi` archives,
+and current packaged images) include this automatically. Older legacy images
+return an explicit error without starting the command or consuming input.
 
 ## Running as separate users
 
@@ -144,8 +145,9 @@ and output-streaming options as `Sandbox.execute()`.
 Usernames must match `[a-z_][a-z0-9_-]*` and contain at most 32 characters.
 Pass `remove_home=False` to `delete_user()` to keep the home directory. These are
 ordinary OS accounts sharing one VM, not separate VM isolation boundaries.
-Creating users requires quicksand-ubuntu or quicksand-alpine 0.10.0 or newer,
-or a custom image containing the updated guest agent.
+Creating users requires a guest agent supporting `create_user`/`delete_user`, which
+is included automatically in `quicksand-kernel` for all OCI container images,
+exported `.qsi` archives, and current packaged images.
 
 ## Multi-step workflows
 
