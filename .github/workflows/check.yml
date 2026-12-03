@@ -54,6 +54,8 @@ jobs:
         with:
           go-version-file: packages/quicksand-net/go.mod
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.13"
       - name: Go vet
         working-directory: packages/quicksand-net
         run: go vet ./...
@@ -69,7 +71,7 @@ jobs:
         run: uv build packages/quicksand-net --wheel --out-dir dist-net
       - name: Verify bundled licenses in wheel
         shell: bash
-        run: uv run python scripts/ci/verify_licenses.py dist-net/quicksand_net-*.whl
+        run: uv run --no-project python scripts/ci/verify_licenses.py dist-net/quicksand_net-*.whl
       - name: Verify macOS wheel tag matches Mach-O minos and arch
         if: runner.os == 'macOS'
         run: |
@@ -158,6 +160,8 @@ jobs:
         with:
           go-version-file: packages/quicksand-net/go.mod
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.13"
       - name: Configure KVM access
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
@@ -175,7 +179,8 @@ jobs:
             ./packages/quicksand-smb \
             ./packages/quicksand \
             pytest pytest-asyncio pytest-timeout
-          uv pip install --python .venv-net-int --no-deps quicksand-qemu quicksand-alpine
+          uv pip install --python .venv-net-int --no-deps --reinstall \
+            quicksand-qemu quicksand-kernel quicksand-alpine
       - name: Run network policy and guest-forward VM integration tests
         run: |
           uv run --no-project --python .venv-net-int pytest \

@@ -112,6 +112,8 @@ def _collect_go_licenses(
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
     ).stdout.strip()
     go_ver_out = subprocess.run(
@@ -120,6 +122,8 @@ def _collect_go_licenses(
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
     ).stdout.strip()
     go_ver = go_ver_out.split()[2] if len(go_ver_out.split()) >= 3 else go_ver_out
@@ -138,6 +142,8 @@ def _collect_go_licenses(
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
     ).stdout
 
