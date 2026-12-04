@@ -9,22 +9,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ### Added
 - **quicksand-net v0.1.0 (new):** Static Go (`CGO_ENABLED=0`) host-side userspace network stack built on gVisor `pkg/tcpip` (`netstack`) and attached to QEMU over `-netdev stream`, enforcing host-side egress/ingress rules, Fake-IP (`198.18.0.0/15`) domain allowlisting, anti-DNS-rebinding private/NAT64 IP blocking, TLS SNI / HTTP Host inspection, and structured network audit logs (`sb.network.events()`). Bundled on macOS `arm64`/`x86_64` (`universal2`, macOS 13.0+), Linux `x86_64`/`aarch64` (`manylinux_2_17` + `musllinux_1_1`), and Windows `AMD64`/`ARM64`.
 - **quicksand-core / quick-sandbox (unified `NetworkPolicy` & `sb.network` API):** Ordered `NetworkPolicy([EgressRule(...), IngressRule(...)])` container with presets `NetworkPolicy.NONE`, `NetworkPolicy.MOUNTS_ONLY` (default), and `NetworkPolicy.FULL`, plus live runtime control via `sb.network.update(...)`, `sb.network.add_ingress(...)`, `sb.network.remove_ingress(...)`, `sb.network.list_ingress()`, and `sb.network.events()`.
-- **quicksand-core / quick-sandbox:** Improved OCI and PyPI image ergonomics:
-  - Schemeless OCI refs (`python:3.12-slim`, `ghcr.io/org/app:v1`) resolve from registries when no local save, image, or package matches. Explicit paths never fall back to OCI.
-  - Added the `oci://` scheme alongside `docker://` to force OCI registry resolution and bypass local stores.
-  - `pypi://<package>[==<version>]` boots image packages on demand, using an installed match or a wheel cached in `~/.quicksand/cache/pypi/` (`pull_pypi_image`, `parse_pypi_ref`, `is_pypi_ref`, `PypiImageRef`).
-- **quicksand-core:** Added `PackagedImageProvider`, eliminating boilerplate `ImageProvider` subclasses across all 6 shipped image packages and `quicksand dev scaffold`.
 
 ### Changed
-- **Breaking (`quicksand-core` v0.16.0 / `quick-sandbox` v0.15.0):** Replaced `NetworkMode` / `SandboxConfig.network_mode` / `Sandbox(network_mode=...)` with `NetworkPolicy` / `SandboxConfig.network` / `Sandbox(network=...)` backed exclusively by `quicksand-net` (removing QEMU SLIRP networking, `quicksand_core.host.dns_proxy`, `quicksand_core._tcp_relay`, `EnvironmentVariables.DNS_PROXY`, and the `dnslib` dependency). Under `NetworkPolicy.FULL`, TCP and UDP egress (including DNS) are forwarded via the host, while external ICMP echo (`ping`) is not proxied and virtual subnet `10.0.2.0/24` destinations (including `10.0.2.2`) always fail closed unless explicitly forwarded via `Forward(Guest(...), Host(...))`.
-- **quicksand-image-tools / image packages:** Added a reusable `quicksand-image` Hatchling build hook plugin (`[tool.hatch.build.hooks.quicksand-image]`), removing per-package `hatch_build.py` files and manual wheel/sdist `exclude` lists across all 6 shipped image packages and `quicksand dev scaffold`.
-- **quicksand-core / image packages:** Standardized packaged wheel image paths strictly on `images/<arch>/image.qcow2` and `images/<arch>/manifest.json` (matching the local/OCI directory format).
-- **image packages:** Removed unused `e2fsprogs`/`e2fsprogs-extra` and `cifs-utils` from all base/desktop Dockerfiles, removed the unused `quicksand` user and `sudo` from non-desktop `quicksand-alpine` and `quicksand-ubuntu` images, and removed stale contrib `CHANGELOG.md` files and `.gitattributes` entries.
+- **Breaking:** Replaced `NetworkMode` / `SandboxConfig.network_mode` / `Sandbox(network_mode=...)` with `NetworkPolicy` / `SandboxConfig.network` / `Sandbox(network=...)` backed exclusively by `quicksand-net` (removing QEMU SLIRP networking, `quicksand_core.host.dns_proxy`, `quicksand_core._tcp_relay`, `EnvironmentVariables.DNS_PROXY`, and the `dnslib` dependency). Under `NetworkPolicy.FULL`, TCP and UDP egress (including DNS) are forwarded via the host, while external ICMP echo (`ping`) is not proxied and virtual subnet `10.0.2.0/24` destinations (including `10.0.2.2`) always fail closed unless explicitly forwarded via `Forward(Guest(...), Host(...))`.
 
 ### Removed
 - **Breaking:** Removed `NetworkMode` (replaced by `NetworkPolicy.NONE`, `NetworkPolicy.MOUNTS_ONLY`, and `NetworkPolicy.FULL`).
-- **Breaking:** Removed portable single-file `.qsi` image archives (`pack_qsi`, `unpack_qsi`, `inspect_qsi`, `is_qsi_path`, `quicksand dev export-image`, `quicksand-image-tools export-image`, and the `.qsi` `-o`/`--force` flags on `build-image`). Use OCI registries (`python:3.12-slim`) or packaged image wheels for sharing images.
-- **Breaking:** Removed pre-`quicksand-kernel` legacy paths and deprecated APIs: `PortForward` (use `Forward(Host(...), Guest(...))`), `BaseImageInfo`, `ImageProvider.type`, `ResolvedImage.pristine` / `base_chain_len` / `verified_base_digests`, `SaveManifest.base_layer_sha256s`, `LocalImageManifest.provision_hash`, non-`quicksand-kernel` local image support, shell fallbacks for mounts/resize/sync/argv/env, flat wheel image filename fallbacks, legacy `.tar`/`.tar.gz` save archives, and multi-layer base-chain overlay verification.
+
+## [quick-sandbox v0.15.0, quicksand-core v0.16.0, quicksand-kernel v0.1.1, quicksand-image-tools v0.8.0, quicksand-alpine v0.11.1, quicksand-ubuntu v0.11.1, quicksand-alpine-desktop v0.10.1, quicksand-ubuntu-desktop v0.10.1, quicksand-agent v0.5.1, quicksand-cua v0.4.1] - 2026-12-04
+
+Ergonomic schemeless OCI image references, `oci://` and `pypi://` image schemes, unified `PackagedImageProvider` and Hatchling `quicksand-image` build hook, and removal of legacy pre-`quicksand-kernel` and `.qsi` code paths.
+
+### Added
+- **quicksand-core / quick-sandbox:** Improved OCI and PyPI image ergonomics (#87):
+  - Schemeless OCI refs (`python:3.12-slim`, `ghcr.io/org/app:v1`) resolve from registries when no local save, image, or package matches. Explicit paths never fall back to OCI.
+  - Added the `oci://` scheme alongside `docker://` to force OCI registry resolution and bypass local stores.
+  - `pypi://<package>[==<version>]` boots image packages on demand, using an installed match or a wheel cached in `~/.quicksand/cache/pypi/` (`pull_pypi_image`, `parse_pypi_ref`, `is_pypi_ref`, `PypiImageRef`).
+  - Bare distribution names (e.g. `"quicksand-alpine"`) resolve installed `quicksand.images` packages before falling back to OCI registries.
+- **quicksand-core:** Added `PackagedImageProvider`, eliminating boilerplate `ImageProvider` subclasses across all 6 shipped image packages and `quicksand dev scaffold` (#86).
+
+### Changed
+- **quicksand-image-tools v0.8.0 / image packages:** Added a reusable `quicksand-image` Hatchling build hook plugin (`[tool.hatch.build.hooks.quicksand-image]`), removing per-package `hatch_build.py` files and manual wheel/sdist `exclude` lists across all 6 shipped image packages and `quicksand dev scaffold` (#85).
+- **quicksand-kernel v0.1.1:** Widened `quicksand-core` dependency range to `>=0.15.0,<0.17.0` and updated documentation (#86, #87).
+- **quicksand-core / image packages:** Standardized packaged wheel image paths strictly on `images/<arch>/image.qcow2` and `images/<arch>/manifest.json` (matching the local/OCI directory format) (#86).
+- **image packages:** Removed unused `e2fsprogs`/`e2fsprogs-extra` and `cifs-utils` from all base/desktop Dockerfiles, removed the unused `quicksand` user and `sudo` from non-desktop `quicksand-alpine` and `quicksand-ubuntu` images, and removed stale contrib `CHANGELOG.md` files and `.gitattributes` entries (#86).
+
+### Removed
+- **Breaking:** Removed portable single-file `.qsi` image archives (`pack_qsi`, `unpack_qsi`, `inspect_qsi`, `is_qsi_path`, `quicksand dev export-image`, `quicksand-image-tools export-image`, and the `.qsi` `-o`/`--force` flags on `build-image`). Use OCI registries (`python:3.12-slim`) or packaged image wheels for sharing images (#84).
+- **Breaking:** Removed pre-`quicksand-kernel` legacy paths and deprecated APIs: `PortForward` (use `Forward(Host(...), Guest(...))`), `BaseImageInfo`, `ImageProvider.type`, `ResolvedImage.pristine` / `base_chain_len` / `verified_base_digests`, `SaveManifest.base_layer_sha256s`, `LocalImageManifest.provision_hash`, non-`quicksand-kernel` local image support, shell fallbacks for mounts/resize/sync/argv/env, flat wheel image filename fallbacks, legacy `.tar`/`.tar.gz` save archives, and multi-layer base-chain overlay verification (#86).
 
 ## [quick-sandbox v0.14.0, quicksand-core v0.15.0, quicksand-kernel v0.1.0, quicksand-image-tools v0.7.0, quicksand-alpine v0.11.0, quicksand-ubuntu v0.11.0, quicksand-alpine-desktop v0.10.0, quicksand-ubuntu-desktop v0.10.0, quicksand-agent v0.5.0, quicksand-cua v0.4.0] - 2026-12-03
 

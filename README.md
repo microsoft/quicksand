@@ -16,6 +16,9 @@
 
 ## 🚀 Recent Releases
 
+- **quick-sandbox v0.15.0 / quicksand-core v0.16.0 / quicksand-image-tools v0.8.0** (2026-12-04)
+  - 🐳 **Schemeless OCI & `pypi://` images:** Boot registry images directly (`Sandbox(image="python:3.12-slim")`), force registries with `oci://`, or boot packaged images on demand with `pypi://quicksand-alpine`.
+  - 🧩 **Zero-boilerplate image packaging:** Added `PackagedImageProvider` and the `quicksand-image` Hatchling build hook; removed `.qsi` archives and pre-`quicksand-kernel` legacy code paths.
 - **quick-sandbox v0.14.0 / quicksand-core v0.15.0 / quicksand-kernel v0.1.0** (2026-12-03)
   - 📦 **Dockerless OCI images:** Pull and boot container images directly from Docker Hub, GHCR, or any OCI registry via `Sandbox(image="docker://...")`, without Docker even installed.
   - 🪶 **Smaller, unified images:** All shipped images now share `quicksand-kernel`, shrinking Alpine to ~8 MB and Ubuntu to ~48 MB (now published directly on PyPI).
