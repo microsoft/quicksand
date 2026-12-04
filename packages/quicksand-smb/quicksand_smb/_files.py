@@ -135,14 +135,9 @@ _READ_ACCESS_MASK = FILE_READ_DATA | GENERIC_READ | GENERIC_ALL
 _EXECUTE_ACCESS_MASK = FILE_EXECUTE | GENERIC_EXECUTE | GENERIC_ALL
 _ARBITRARY_WRITE_ACCESS_MASK = FILE_WRITE_DATA | GENERIC_WRITE | GENERIC_ALL
 _FD_WRITE_ACCESS_MASK = _ARBITRARY_WRITE_ACCESS_MASK | FILE_APPEND_DATA
+_AUX_WRITE_METADATA_MASK = FILE_WRITE_EA | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER
 _WRITE_ACCESS_MASK = (
-    _FD_WRITE_ACCESS_MASK
-    | FILE_WRITE_EA
-    | FILE_DELETE_CHILD
-    | FILE_WRITE_ATTRIBUTES
-    | DELETE
-    | WRITE_DAC
-    | WRITE_OWNER
+    _FD_WRITE_ACCESS_MASK | _AUX_WRITE_METADATA_MASK | FILE_WRITE_ATTRIBUTES | DELETE
 )
 _VALID_DISPOSITIONS = frozenset(
     {
@@ -411,6 +406,7 @@ def _effective_access_mask(
     can_read: bool,
     can_execute: bool,
     can_write: bool,
+    aux_write_mask: int,
     can_append: bool,
     can_delete: bool,
     can_write_attributes: bool,
@@ -433,7 +429,8 @@ def _effective_access_mask(
     if not can_execute:
         mask &= ~FILE_EXECUTE
     if not can_write:
-        mask &= ~(FILE_WRITE_DATA | FILE_WRITE_EA | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER)
+        mask &= ~FILE_WRITE_DATA
+    mask &= ~(_AUX_WRITE_METADATA_MASK & ~aux_write_mask)
     if not can_append:
         mask &= ~FILE_APPEND_DATA
     if not can_delete:
@@ -514,6 +511,7 @@ def handle_create(
     explicit_read = bool(desired_access & _READ_ACCESS_MASK)
     explicit_execute = bool(desired_access & _EXECUTE_ACCESS_MASK)
     explicit_write = bool(desired_access & _ARBITRARY_WRITE_ACCESS_MASK)
+    explicit_aux_write_mask = desired_access & _AUX_WRITE_METADATA_MASK
     explicit_append = bool(desired_access & FILE_APPEND_DATA)
     explicit_delete = bool(desired_access & (DELETE | GENERIC_ALL))
     explicit_write_attributes = bool(
@@ -526,6 +524,15 @@ def handle_create(
     can_read = explicit_read or has_max_allowed
     can_execute = explicit_execute or has_max_allowed
     can_write = (not share_readonly) and (explicit_write or has_max_allowed)
+    aux_write_mask = (
+        0
+        if share_readonly
+        else (
+            _AUX_WRITE_METADATA_MASK
+            if (has_max_allowed or (desired_access & (GENERIC_WRITE | GENERIC_ALL)))
+            else explicit_aux_write_mask
+        )
+    )
     can_append = (not share_readonly) and (explicit_append or can_write)
     can_delete = (not share_readonly) and (explicit_delete or has_max_allowed)
     can_write_attributes = (not share_readonly) and (explicit_write_attributes or has_max_allowed)
@@ -665,6 +672,7 @@ def handle_create(
                             and not delete_on_close
                             and not explicit_delete
                             and not explicit_write_attributes
+                            and not explicit_aux_write_mask
                         )
                     )
                 )
@@ -672,14 +680,15 @@ def handle_create(
                     # MAXIMUM_ALLOWED grants the highest rights the host permits:
                     # try O_RDONLY first (when a readable file on a writable share
                     # is not host-writable), preserving explicitly requested
-                    # DELETE / FILE_WRITE_ATTRIBUTES on EACCES/EPERM, then try
-                    # O_WRONLY when no explicit read right was requested (e.g. a
-                    # mode-0200 write-only host file).
+                    # DELETE / FILE_WRITE_ATTRIBUTES / metadata-write bits on
+                    # EACCES/EPERM, then try O_WRONLY when no explicit read/execute
+                    # right was requested (e.g. a mode-0200 write-only host file).
                     try:
                         fd = os.open(str(target), os.O_RDONLY | _O_BINARY | _O_NONBLOCK)
                         can_read = True
                         can_execute = True
                         can_write = False
+                        aux_write_mask = explicit_aux_write_mask if perm_denied else 0
                         can_append = False
                         can_delete = explicit_delete if perm_denied else False
                         can_write_attributes = explicit_write_attributes if perm_denied else False
@@ -702,6 +711,7 @@ def handle_create(
                                 can_read = False
                                 can_execute = False
                                 can_write = True
+                                aux_write_mask = _AUX_WRITE_METADATA_MASK
                                 can_append = True
                                 can_delete = True
                                 can_write_attributes = True
@@ -822,6 +832,7 @@ def handle_create(
             can_read=can_read,
             can_execute=can_execute,
             can_write=can_write,
+            aux_write_mask=aux_write_mask,
             can_append=can_append,
             can_delete=can_delete,
             can_write_attributes=can_write_attributes,

@@ -1278,9 +1278,8 @@ class MountOptions:
 
         By default (``share_socket=False``), includes ``nosharesock`` to force a
         dedicated TCP connection per mount instead of reusing one keyed by
-        server address. When ``share_socket=True`` (used over QEMU's single-stream
-        socket chardev tunnel on Windows ``MOUNTS_ONLY``), omits ``nosharesock``
-        so multiple concurrent mounts multiplex cleanly over one TCP connection.
+        server address. When ``share_socket=True``, omits ``nosharesock`` so
+        multiple mounts can multiplex over one SMB TCP connection.
         """
         # An empty ``password=`` is rejected by the kernel's own option parser
         # ("Bad value for 'password'"). The mount.cifs helper and busybox strip

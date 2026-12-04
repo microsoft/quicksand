@@ -2908,8 +2908,26 @@ class TestInProcessHardening:
             assert _query_access(fid_ro, FILE_ALL_INFORMATION) == FILE_READ_DATA
             _close(fid_ro)
 
+            # 1b. Metadata-only write requests preserve their requested bit instead of 0x0,
+            # while still denying data writes.
+            from quicksand_smb._files import (
+                FILE_DELETE_CHILD,
+                FILE_WRITE_EA,
+                WRITE_DAC,
+                WRITE_OWNER,
+            )
+
+            for meta_bit in (FILE_WRITE_EA, FILE_DELETE_CHILD, WRITE_DAC, WRITE_OWNER):
+                r_meta = _create("doc.txt", meta_bit)
+                assert struct.unpack_from("<I", r_meta, 8)[0] == STATUS_SUCCESS
+                fid_meta = r_meta[64 + 64 : 64 + 80]
+                assert _query_access(fid_meta, FILE_ACCESS_INFORMATION) == meta_bit
+                assert _query_access(fid_meta, FILE_ALL_INFORMATION) == meta_bit
+                assert _write(fid_meta, b"x") == STATUS_ACCESS_DENIED
+                _close(fid_meta)
+
             with patch("quicksand_smb._files.os.open", side_effect=_deny_write_open):
-                # 2. Plain MAXIMUM_ALLOWED fallback drops write, delete, and write-attributes.
+                # 2. Plain MAXIMUM_ALLOWED fallback drops write, metadata-write, delete, and attr.
                 r_max = _create("doc.txt", MAXIMUM_ALLOWED)
                 assert struct.unpack_from("<I", r_max, 8)[0] == STATUS_SUCCESS
                 fid_max = r_max[64 + 64 : 64 + 80]
@@ -2917,9 +2935,33 @@ class TestInProcessHardening:
                 assert max_mask == _query_access(fid_max, FILE_ALL_INFORMATION)
                 assert max_mask & FILE_READ_DATA
                 assert not (
-                    max_mask & (FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE | FILE_WRITE_ATTRIBUTES)
+                    max_mask
+                    & (
+                        FILE_WRITE_DATA
+                        | FILE_APPEND_DATA
+                        | FILE_WRITE_EA
+                        | FILE_DELETE_CHILD
+                        | WRITE_DAC
+                        | WRITE_OWNER
+                        | DELETE
+                        | FILE_WRITE_ATTRIBUTES
+                    )
                 )
                 _close(fid_max)
+
+                # 2b. FILE_WRITE_EA | MAXIMUM_ALLOWED preserves only the explicit
+                # metadata-write bit on EACCES (dropping unrequested aux write bits).
+                r_ea = _create("doc.txt", FILE_WRITE_EA | MAXIMUM_ALLOWED)
+                assert struct.unpack_from("<I", r_ea, 8)[0] == STATUS_SUCCESS
+                fid_ea = r_ea[64 + 64 : 64 + 80]
+                ea_mask = _query_access(fid_ea, FILE_ACCESS_INFORMATION)
+                assert ea_mask == _query_access(fid_ea, FILE_ALL_INFORMATION)
+                assert ea_mask & FILE_WRITE_EA
+                assert not (
+                    ea_mask & (FILE_WRITE_DATA | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER)
+                )
+                assert _write(fid_ea, b"x") == STATUS_ACCESS_DENIED
+                _close(fid_ea)
 
                 # 3. FILE_WRITE_ATTRIBUTES | MAXIMUM_ALLOWED preserves explicit write-attributes.
                 r_attr = _create("doc.txt", FILE_WRITE_ATTRIBUTES | MAXIMUM_ALLOWED)
@@ -2949,12 +2991,15 @@ class TestInProcessHardening:
                 assert _set_info(fid_del, FILE_RENAME_INFORMATION, rename_buf) == STATUS_SUCCESS
                 _close(fid_del)
 
-            # 5. On EROFS, explicit DELETE or FILE_WRITE_ATTRIBUTES + MAXIMUM_ALLOWED fails closed.
+            # 5. On EROFS, explicit DELETE / FILE_WRITE_ATTRIBUTES / FILE_WRITE_EA + MAXIMUM_ALLOWED
+            # fails closed.
             with patch("quicksand_smb._files.os.open", side_effect=_erofs_write_open):
                 r_erofs_del = _create("renamed-doc.txt", DELETE | MAXIMUM_ALLOWED)
                 assert struct.unpack_from("<I", r_erofs_del, 8)[0] == STATUS_ACCESS_DENIED
                 r_erofs_attr = _create("renamed-doc.txt", FILE_WRITE_ATTRIBUTES | MAXIMUM_ALLOWED)
                 assert struct.unpack_from("<I", r_erofs_attr, 8)[0] == STATUS_ACCESS_DENIED
+                r_erofs_ea = _create("renamed-doc.txt", FILE_WRITE_EA | MAXIMUM_ALLOWED)
+                assert struct.unpack_from("<I", r_erofs_ea, 8)[0] == STATUS_ACCESS_DENIED
 
             # 6. MAXIMUM_ALLOWED O_WRONLY fallback clears FILE_READ_DATA and FILE_EXECUTE,
             # and refuses to downgrade when FILE_EXECUTE was explicitly requested.
