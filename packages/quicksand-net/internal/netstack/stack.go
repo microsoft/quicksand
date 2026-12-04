@@ -113,6 +113,7 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 	// Add gateway IP FIRST so gVisor uses it as the primary source IP when
 	// dialing into the guest (ingress). Add DNS IP and every virtual guest_forward
 	// IP so gVisor's ARP layer responds for all local-subnet endpoints automatically.
+	guestSubnet := netip.PrefixFrom(guestIP, DefaultSubnetBits).Masked()
 	localIPs := []netip.Addr{gwIP, dnsIP}
 	seen := map[netip.Addr]struct{}{gwIP: {}, dnsIP: {}}
 	for i, gf := range cfg.GuestForwards {
@@ -120,6 +121,14 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 		if parseErr != nil || !ip.Is4() {
 			s.Close()
 			return nil, fmt.Errorf("guest_forwards[%d]: invalid IPv4 guest_ip %q", i, gf.GuestIP)
+		}
+		if !guestSubnet.Contains(ip) || ip == guestSubnet.Addr() || ip == ipv4Broadcast(guestSubnet) {
+			s.Close()
+			return nil, fmt.Errorf("guest_forwards[%d]: guest_ip %q must be a host address inside guest subnet %s", i, gf.GuestIP, guestSubnet)
+		}
+		if ip == gwIP || ip == dnsIP || ip == guestIP {
+			s.Close()
+			return nil, fmt.Errorf("guest_forwards[%d]: guest_ip %q is reserved", i, gf.GuestIP)
 		}
 		isUnix := strings.HasPrefix(gf.HostAddr, "unix:")
 		unixPath := strings.TrimPrefix(gf.HostAddr, "unix:")
@@ -175,7 +184,7 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 			MaxTCPFlows:             cfg.MaxTCPEgressFlows,
 			MaxUDPFlows:             cfg.MaxUDPEgressFlows,
 			MaxGuestFwdFlows:        cfg.MaxGuestFwdFlows,
-			GuestSubnet:             netip.PrefixFrom(guestIP, DefaultSubnetBits).Masked(),
+			GuestSubnet:             guestSubnet,
 			DialContext:             opts.DialContext,
 			ExpectContinueTimeout:   opts.ExpectContinueTimeout,
 			RequestBodyIdleTimeout:  opts.RequestBodyIdleTimeout,

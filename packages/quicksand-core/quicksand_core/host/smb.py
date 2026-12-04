@@ -24,6 +24,7 @@ import selectors
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -668,6 +669,7 @@ class QuicksandSMBUnixServer(_ConfigBackedSMBServer):
         self._max_open_fds = max_open_fds
         self._socket_dir: Path | None = None
         self._socket_path: Path | None = None
+        self._socket_identity: tuple[int, int] | None = None
         self._proc: subprocess.Popen[bytes] | None = None
         self._stderr_thread: threading.Thread | None = None
         self._stderr_lines: deque[str] = deque(maxlen=32)
@@ -697,7 +699,8 @@ class QuicksandSMBUnixServer(_ConfigBackedSMBServer):
         try:
             os.chmod(sock_dir, 0o700)
         except Exception:
-            shutil.rmtree(sock_dir, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                sock_dir.rmdir()
             raise
         return sock_dir, sock_path
 
@@ -768,6 +771,7 @@ class QuicksandSMBUnixServer(_ConfigBackedSMBServer):
             sock_dir, sock_path = self._prepare_socket_dir()
             self._socket_dir = sock_dir
             self._socket_path = sock_path
+            self._socket_identity = None
             self._stderr_lines.clear()
             assert self._config_path is not None
             # Use safe-path mode (-P) and the private 0700 socket directory as
@@ -814,13 +818,18 @@ class QuicksandSMBUnixServer(_ConfigBackedSMBServer):
                     with contextlib.suppress(OSError):
                         proc.stderr.close()
 
-            self._stderr_thread = threading.Thread(
+            stderr_thread = threading.Thread(
                 target=_drain_stderr,
                 name="quicksand-smb-stderr",
                 daemon=True,
             )
-            self._stderr_thread.start()
+            stderr_thread.start()
+            self._stderr_thread = stderr_thread
             self._wait_ready(proc, timeout=self._STARTUP_TIMEOUT_S)
+            with contextlib.suppress(OSError):
+                st = os.lstat(sock_path)
+                if stat.S_ISSOCK(st.st_mode):
+                    self._socket_identity = (st.st_dev, st.st_ino)
             if proc.stdout is not None:
                 with contextlib.suppress(OSError):
                     proc.stdout.close()
@@ -861,16 +870,33 @@ class QuicksandSMBUnixServer(_ConfigBackedSMBServer):
 
         stderr_thread = self._stderr_thread
         self._stderr_thread = None
-        if stderr_thread is not None:
+        if stderr_thread is not None and stderr_thread.ident is not None:
             stderr_thread.join(timeout=1.0)
-
-        if self._socket_path is not None:
+        if (
+            proc is not None
+            and proc.stderr is not None
+            and (stderr_thread is None or not stderr_thread.is_alive())
+        ):
             with contextlib.suppress(OSError):
-                self._socket_path.unlink()
-            self._socket_path = None
-        if self._socket_dir is not None:
-            shutil.rmtree(self._socket_dir, ignore_errors=True)
-            self._socket_dir = None
+                proc.stderr.close()
+
+        socket_path = self._socket_path
+        socket_identity = self._socket_identity
+        socket_dir = self._socket_dir
+        self._socket_path = None
+        self._socket_identity = None
+        self._socket_dir = None
+
+        # Only unlink the exact socket inode we observed at readiness so a
+        # replaced path or pre-existing file is never deleted.
+        if socket_path is not None and socket_identity is not None:
+            with contextlib.suppress(OSError):
+                st = os.lstat(socket_path)
+                if stat.S_ISSOCK(st.st_mode) and (st.st_dev, st.st_ino) == socket_identity:
+                    socket_path.unlink()
+        if socket_dir is not None:
+            with contextlib.suppress(OSError):
+                socket_dir.rmdir()
 
         if proc_exited:
             super().stop()

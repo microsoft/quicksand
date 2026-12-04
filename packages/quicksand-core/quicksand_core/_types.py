@@ -869,19 +869,25 @@ class Forward:
             f"{NetworkConstants.QEMU_SLIRP_GATEWAY}/{NetworkConstants.QEMU_SLIRP_NETMASK}",
             strict=False,
         )
-        if addr not in network:
+        if (
+            addr not in network
+            or addr == network.network_address
+            or addr == network.broadcast_address
+        ):
             raise ValueError(
-                f"Guest.address must be inside the slirp network {network} when the guest "
-                f"is the source, got {src.address}"
+                f"Guest.address must be a host address inside the slirp network {network} when the "
+                f"guest is the source, got {src.address}"
             )
 
+        canonical = str(addr)
         reserved = {
             NetworkConstants.QEMU_SLIRP_GATEWAY: "the slirp gateway",
             NetworkConstants.QEMU_SLIRP_DNS: "the slirp DNS forwarder",
             NetworkConstants.QEMU_SLIRP_GUEST_IP: "the guest itself",
         }
-        if src.address in reserved:
-            raise ValueError(f"Guest.address {src.address} is reserved for {reserved[src.address]}")
+        if canonical in reserved:
+            raise ValueError(f"Guest.address {canonical} is reserved for {reserved[canonical]}")
+        src.address = canonical
         del dst  # any host address or hostname is fine as a connect target
 
 

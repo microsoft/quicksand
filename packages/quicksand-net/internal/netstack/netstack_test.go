@@ -10459,4 +10459,26 @@ func TestRound37QemuUnixSocketIdentityAndIngressGuestAddress(t *testing.T) {
 			t.Fatalf("expected guest_address 10.0.2.102, got %q", okSpec.GuestAddr)
 		}
 	})
+
+	t.Run("RejectsInvalidGuestForwardIPs", func(t *testing.T) {
+		for _, badIP := range []string{
+			"10.0.2.0",
+			"10.0.2.255",
+			"192.168.1.50",
+			"10.0.2.2",
+			"10.0.2.3",
+			"10.0.2.15",
+		} {
+			if _, err := StartEngine(Config{
+				ControlListen: "tcp:127.0.0.1:0",
+				ControlToken:  "r39-gf-token",
+				Policy:        PolicyConfig{DefaultEgress: "deny"},
+				GuestForwards: []GuestForward{
+					{GuestIP: badIP, GuestPort: 8081, HostAddr: "127.0.0.1", HostPort: 8082},
+				},
+			}, EngineOptions{SkipQemuLink: true}); err == nil {
+				t.Fatalf("expected StartEngine to reject invalid guest_forward IP %q", badIP)
+			}
+		}
+	})
 }

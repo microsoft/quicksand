@@ -3247,3 +3247,82 @@ class TestInProcessHardening:
         finally:
             hm.close_all()
         assert hm.fd_budget.in_use == 0
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX Unix SMB subprocess test")
+    def test_unix_server_stop_preserves_replaced_socket_and_nonempty_dir(self):
+        """stop() only unlinks the original socket inode and removes the dir only when empty."""
+        srv = QuicksandSMBUnixServer()
+        srv.start()
+        sock_path = srv.socket_path
+        sock_dir = srv._socket_dir
+        assert sock_path is not None and sock_dir is not None
+        assert srv._socket_identity is not None
+
+        marker = sock_dir / "keep-me.txt"
+        marker.write_text("do-not-delete")
+
+        replacement = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock_path.unlink()
+            replacement.bind(str(sock_path))
+            replaced_st = os.lstat(sock_path)
+            assert (replaced_st.st_dev, replaced_st.st_ino) != srv._socket_identity
+
+            srv.stop()
+
+            assert sock_dir.exists()
+            assert sock_path.exists()
+            after_st = os.lstat(sock_path)
+            assert (after_st.st_dev, after_st.st_ino) == (replaced_st.st_dev, replaced_st.st_ino)
+            assert marker.read_text() == "do-not-delete"
+        finally:
+            replacement.close()
+            with contextlib.suppress(OSError):
+                sock_path.unlink()
+            with contextlib.suppress(OSError):
+                marker.unlink()
+            with contextlib.suppress(OSError):
+                sock_dir.rmdir()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX Unix SMB subprocess test")
+    def test_unix_server_start_cleans_up_when_stderr_thread_start_fails(self):
+        """A failed stderr thread start preserves the original error and cleans up all resources."""
+        import subprocess
+        import threading
+        from pathlib import Path
+        from typing import Any
+
+        srv = QuicksandSMBUnixServer()
+        created_procs: list[subprocess.Popen[Any]] = []
+        created_dirs: list[tuple[Path | None, Path | None]] = []
+        real_popen = subprocess.Popen
+
+        def _capture_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
+            proc = real_popen(*args, **kwargs)
+            created_procs.append(proc)
+            created_dirs.append((srv._socket_dir, srv._temp_dir))
+            return proc
+
+        with (
+            patch("quicksand_core.host.smb.subprocess.Popen", side_effect=_capture_popen),
+            patch.object(
+                threading.Thread,
+                "start",
+                side_effect=RuntimeError("can't start new thread"),
+            ),
+            pytest.raises(RuntimeError, match="can't start new thread"),
+        ):
+            srv.start()
+
+        assert len(created_procs) == 1
+        proc = created_procs[0]
+        assert proc.poll() is not None
+        assert proc.stderr is not None and proc.stderr.closed
+        assert proc.stdout is not None and proc.stdout.closed
+        sock_dir, cfg_dir = created_dirs[0]
+        assert sock_dir is not None and not sock_dir.exists()
+        assert cfg_dir is not None and not cfg_dir.exists()
+        assert srv._stderr_thread is None
+        assert srv._socket_dir is None
+        assert srv._socket_path is None
+        assert srv._socket_identity is None

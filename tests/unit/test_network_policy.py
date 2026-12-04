@@ -3629,6 +3629,20 @@ class TestRound6Hardening:
         fwd_ok = Forward(Host(8080), Guest(80, " 10.0.2.20 "))
         assert fwd_ok.guest.address == "10.0.2.20"
 
+        # Forward(Guest, Host) rejects network/broadcast/reserved guest-forward IPs.
+        for bad_gf in (
+            "10.0.2.0",
+            "10.0.2.255",
+            "192.168.1.5",
+            " 10.0.2.2 ",
+            "10.0.2.3",
+            "10.0.2.15",
+        ):
+            with pytest.raises(ValueError, match=r"Guest\.address"):
+                Forward(Guest(bad_gf, 80), Host(9000))
+        gf_ok = Forward(Guest("10.0.2.101", 80), Host(9000))
+        assert gf_ok.guest.address == "10.0.2.101"
+
         # SandboxConfig rejects ingress or host_forwards targeting a configured
         # guest-forward alias (sidecar-owned), while allowing unconfigured aliases.
         with pytest.raises(ValidationError, match=r"10\.0\.2\.101"):
@@ -3709,3 +3723,106 @@ class TestRound6Hardening:
             finally:
                 s2.close()
                 s3.close()
+
+    @pytest.mark.asyncio
+    async def test_add_ingress_reclaiming_boot_hostfwd_id_clears_extra_ingress(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Reclaiming a boot-time hostfwd-* ID after a lost DELETE clears _extra_ingress."""
+        from types import SimpleNamespace
+        from typing import Any, cast
+
+        from quicksand_core.sandbox._network import NetworkController
+
+        boot_fwd = Forward(Host(18080), Guest(8000))
+        extra_rule = IngressRule(id="hostfwd-0", host_port=18080, guest_port=8000)
+        stack = HostNetStack(
+            NetworkPolicy.MOUNTS_ONLY,
+            tmp_path,
+            extra_ingress=[extra_rule],
+        )
+        stack._control_addr = "127.0.0.1:9999"
+        stack._ingress_instance_ids["hostfwd-0"] = "boot-inst-1"
+
+        live_bindings: dict[str, dict[str, Any]] = {
+            "hostfwd-0": {
+                "id": "hostfwd-0",
+                "host_address": "127.0.0.1",
+                "host_port": 18080,
+                "guest_address": "10.0.2.15",
+                "guest_port": 8000,
+                "protocol": "tcp",
+                "allow_from": ["127.0.0.1/32"],
+                "instance_id": "boot-inst-1",
+            }
+        }
+        policy_gen = 1
+
+        async def _fake_request(
+            method: str, path: str, *, json_body: dict[str, Any] | None = None
+        ) -> Any:
+            nonlocal policy_gen
+            if method == "DELETE" and path.startswith("/ingress/hostfwd-0"):
+                # Sidecar removes the original forward, then the HTTP response is lost.
+                live_bindings.pop("hostfwd-0", None)
+                raise OSError("connection reset after commit")
+            if method == "POST" and path == "/ingress":
+                assert json_body is not None
+                rid = str(json_body["id"])
+                assert rid not in live_bindings
+                binding: dict[str, Any] = {
+                    "id": rid,
+                    "host_address": str(json_body.get("host_address", "127.0.0.1")),
+                    "host_port": 29999,
+                    "guest_address": "10.0.2.15",
+                    "guest_port": int(json_body["guest_port"]),
+                    "protocol": str(json_body.get("protocol", "tcp")),
+                    "allow_from": list(json_body.get("allow_from", ["127.0.0.1/32"])),
+                    "instance_id": "dyn-inst-2",
+                }
+                live_bindings[rid] = binding
+                return binding
+            if method == "GET" and path == "/ingress":
+                return {"ingress": list(live_bindings.values())}
+            if method == "PUT" and path == "/policy":
+                policy_gen += 1
+                return {"generation": policy_gen}
+            if method == "GET" and path == "/policy":
+                return {"generation": policy_gen}
+            raise AssertionError(f"Unexpected request: {method} {path}")
+
+        monkeypatch.setattr(stack, "_request", _fake_request)
+
+        sb = SimpleNamespace(
+            config=SandboxConfig(
+                image="alpine",
+                network=NetworkPolicy.MOUNTS_ONLY,
+                port_forwards=[boot_fwd],
+            ),
+            _netstack=stack,
+            _port_forward_ids=[("hostfwd-0", boot_fwd)],
+            is_running=True,
+        )
+        ctrl = NetworkController(cast(Any, sb))
+
+        # 1. Lost DELETE leaves hostfwd-0 uncertain in _extra_ingress.
+        with pytest.raises(OSError, match="connection reset"):
+            await ctrl.remove_ingress("hostfwd-0")
+        assert stack.has_uncertain_extra_ingress is True
+        assert "hostfwd-0" in stack.active_extra_ingress_ids
+        assert sb.config.port_forwards == [boot_fwd]
+
+        # 2. Reclaiming hostfwd-0 dynamically drops the stale boot forward from
+        #    _extra_ingress, _uncertain_extra_removals, and sandbox.config.port_forwards.
+        new_binding = await ctrl.add_ingress(IngressRule(id="hostfwd-0", guest_port=9999))
+        assert new_binding.guest_port == 9999
+        assert stack.has_uncertain_extra_ingress is False
+        assert "hostfwd-0" not in stack.active_extra_ingress_ids
+        assert sb.config.port_forwards == []
+
+        # 3. Subsequent network.update() keeps the dynamic binding and does not
+        #    resurrect the removed boot-time forward in config.port_forwards.
+        await ctrl.update(NetworkPolicy.MOUNTS_ONLY)
+        listed = await ctrl.list_ingress()
+        assert [(b.id, b.guest_port) for b in listed] == [("hostfwd-0", 9999)]
+        assert sb.config.port_forwards == []

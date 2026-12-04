@@ -1451,10 +1451,12 @@ class HostNetStack:
 
             assert binding is not None
             # Dynamic add_ingress() succeeded — guarantee it is treated as
-            # caller-managed even if a previous cancelled update_policy() left
-            # the same ID in _managed_policy_ids.
+            # caller-managed even if a previous cancelled update_policy() or
+            # lost DELETE on a boot-time host_forward left the same ID behind.
             self._managed_policy_ids.discard(binding.id)
             self._uncertain_ingress_ops.pop(binding.id, None)
+            self._extra_ingress = [r for r in self._extra_ingress if r.id != binding.id]
+            self._uncertain_extra_removals.pop(binding.id, None)
             if self._policy_ingress.pop(binding.id, None) is not None:
                 self._policy = _with_ingress(self._policy, tuple(self._policy_ingress.values()))
             return binding
