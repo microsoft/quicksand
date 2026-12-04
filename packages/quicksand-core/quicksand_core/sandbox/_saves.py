@@ -199,11 +199,25 @@ class _SaveMixin(_SandboxProtocol):
         #    deallocate qcow2 clusters.
         await self._guest_sync(timeout=60.0, trim=True)
 
+        # 2. Delete checkpoint snapshots if requested (kept outside
+        #    _control_lock so freeing RAM snapshots does not stall urgent
+        #    sb.network.update() calls).
+        if self._qmp_client is None:
+            raise RuntimeError("QMP disconnected before snapshot pivot")
+        if delete_checkpoints:
+            for tag in self._qmp_checkpoints:
+                logger.debug("Deleting checkpoint snapshot '%s' before save", tag)
+                await self._qmp_client.execute(
+                    "human-monitor-command",
+                    **{"command-line": f"delvm {tag}"},
+                )
+            self._qmp_checkpoints.clear()
+
         # Capture the live network policy and port forwards under the netstack
-        # mutation lock and hold it across checkpoint deletion, block flush, and
-        # the QMP disk pivot so concurrent network updates/removals during sync
-        # are reflected in the manifest and mutations after capture cannot race
-        # ahead of the snapshot pivot.
+        # mutation lock and hold it across block flush and the QMP disk pivot
+        # so concurrent network updates/removals during sync or checkpoint
+        # deletion are reflected in the manifest and mutations after capture
+        # cannot race ahead of the snapshot pivot.
         netstack = getattr(self, "_netstack", None)
         pivot_lock = getattr(netstack, "_control_lock", None) if netstack is not None else None
         pivot_locked = isinstance(pivot_lock, asyncio.Lock)
@@ -218,19 +232,9 @@ class _SaveMixin(_SandboxProtocol):
                 locked=pivot_locked,
             )
 
-            # 2. Delete checkpoint snapshots if requested.
+            # 3. Flush QEMU block layer.
             if self._qmp_client is None:
                 raise RuntimeError("QMP disconnected before snapshot pivot")
-            if delete_checkpoints:
-                for tag in self._qmp_checkpoints:
-                    logger.debug("Deleting checkpoint snapshot '%s' before save", tag)
-                    await self._qmp_client.execute(
-                        "human-monitor-command",
-                        **{"command-line": f"delvm {tag}"},
-                    )
-                self._qmp_checkpoints.clear()
-
-            # 3. Flush QEMU block layer.
             logger.debug("Flushing QEMU block layer for drive0 before snapshot pivot")
             await self._qmp_client.execute(
                 "human-monitor-command",
