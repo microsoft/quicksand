@@ -14,6 +14,8 @@ import argparse
 import subprocess
 import sys
 
+from packaging.utils import canonicalize_name
+
 from .install import ALIASES
 
 # Keep historical aliases for uninstall so users cleaning up pre-GHCR wheels
@@ -31,7 +33,8 @@ def _resolve(names: list[str] | tuple[str, ...]) -> list[str]:
     packages: list[str] = []
     alias_map = {**_LEGACY_UNINSTALL_ALIASES, **ALIASES}
     for raw in names:
-        for pkg in alias_map.get(raw, [raw]):
+        mapped = alias_map.get(canonicalize_name(raw), [raw])
+        for pkg in mapped:
             if pkg not in packages:
                 packages.append(pkg)
     return packages

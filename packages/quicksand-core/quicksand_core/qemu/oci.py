@@ -86,6 +86,8 @@ _MIN_DISK_BYTES = 256 * 1024 * 1024  # 256 MiB virtual sparse ext4
 _DISK_ALIGN_BYTES = 64 * 1024 * 1024  # round up to 64 MiB increments
 _DISK_HEADROOM_FACTOR = 1.45
 _DISK_FIXED_OVERHEAD = 64 * 1024 * 1024
+_MIN_DISK_SIZE_LABEL = "io.quicksand.min-disk-size-mb"
+_MAX_LABEL_MIN_DISK_BYTES = 256 * 1024 * 1024 * 1024  # 256 GiB cap on label-requested size
 _MKFS_TIMEOUT_SECS = 180
 _MAX_REDIRECTS = 10
 _DEFAULT_MAX_OCI_ENTRIES = 500_000
@@ -906,7 +908,33 @@ def _clone_tarinfo(src: tarfile.TarInfo, new_name: str) -> tarfile.TarInfo:
 # =====================================================================
 
 
-def _compute_disk_geometry(total_payload_bytes: int, entry_count: int) -> tuple[int, int]:
+def _parse_min_disk_size_bytes(raw_config: dict[str, Any]) -> int:
+    """Return optional minimum virtual disk size in bytes from OCI image labels."""
+    cfg = raw_config.get("config")
+    if not isinstance(cfg, dict):
+        return 0
+    labels = cfg.get("Labels")
+    if not isinstance(labels, dict):
+        return 0
+    raw = labels.get(_MIN_DISK_SIZE_LABEL)
+    if raw is None:
+        return 0
+    try:
+        mb = int(str(raw).strip())
+    except ValueError:
+        logger.warning("Ignoring invalid %s label value: %r", _MIN_DISK_SIZE_LABEL, raw)
+        return 0
+    if mb <= 0:
+        return 0
+    return min(mb * 1024 * 1024, _MAX_LABEL_MIN_DISK_BYTES)
+
+
+def _compute_disk_geometry(
+    total_payload_bytes: int,
+    entry_count: int,
+    *,
+    min_disk_bytes: int = 0,
+) -> tuple[int, int]:
     """Return ``(virtual_disk_bytes, inode_count)`` for an ext4 rootfs."""
     inodes = max(entry_count * 2 + 8192, 16384)
     # Account for 4 KiB per-file block rounding and 256-byte ext4 inode table overhead.
@@ -917,7 +945,7 @@ def _compute_disk_geometry(total_payload_bytes: int, entry_count: int) -> tuple[
         + inode_table_bytes
         + _DISK_FIXED_OVERHEAD
     )
-    disk_bytes = max(raw_bytes, _MIN_DISK_BYTES)
+    disk_bytes = max(raw_bytes, _MIN_DISK_BYTES, min_disk_bytes)
     rem = disk_bytes % _DISK_ALIGN_BYTES
     if rem:
         disk_bytes += _DISK_ALIGN_BYTES - rem
@@ -1254,6 +1282,7 @@ def pull_oci_image(
                     f"but linux/{target_arch} was requested"
                 )
         image_config = parse_oci_image_config(raw_config)
+        label_min_disk_bytes = _parse_min_disk_size_bytes(raw_config)
 
         # Download layer blobs (content-addressed, shared across images).
         layer_files: list[tuple[Path, str]] = []
@@ -1271,7 +1300,9 @@ def pull_oci_image(
         with tempfile.TemporaryDirectory(prefix="quicksand-oci-tar-") as tar_tmp:
             merged_tar = Path(tar_tmp) / "rootfs.tar"
             total_bytes, entry_count = merge_oci_layers_to_tar(layer_files, merged_tar)
-            disk_bytes, inodes = _compute_disk_geometry(total_bytes, entry_count)
+            disk_bytes, inodes = _compute_disk_geometry(
+                total_bytes, entry_count, min_disk_bytes=label_min_disk_bytes
+            )
             qcow2_path = tmp_dir / FilePatterns.LOCAL_IMAGE_QCOW2
             kernel_version = _build_ext4_qcow2_via_vm(
                 merged_tar,

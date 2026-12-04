@@ -137,7 +137,6 @@ def _oci_images_changed(root: Path) -> bool:
                 "--sort=-creatordate",
                 "--list",
                 "oci-images/sha-*",
-                "quick-sandbox/v*",
             ],
             cwd=root,
             capture_output=True,
@@ -146,15 +145,10 @@ def _oci_images_changed(root: Path) -> bool:
         )
         if tag_proc.returncode != 0:
             return True
-        all_tags = [
-            t.strip()
-            for t in tag_proc.stdout.splitlines()
-            if t.strip() and not t.strip().endswith(("-base", "-dev"))
-        ]
-        oci_tags = [t for t in all_tags if t.startswith("oci-images/sha-")]
-        baseline = oci_tags[0] if oci_tags else (all_tags[0] if all_tags else None)
-        if baseline is None:
+        oci_tags = [t.strip() for t in tag_proc.stdout.splitlines() if t.strip()]
+        if not oci_tags:
             return True
+        baseline = oci_tags[0]
         diff_proc = subprocess.run(
             ["git", "diff", "--name-only", f"{baseline}..HEAD", "--", *_OCI_IMAGE_TRIGGER_PATHS],
             cwd=root,

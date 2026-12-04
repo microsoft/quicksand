@@ -49,7 +49,9 @@ via `scripts/ci/build_oci_image.py`. `uvr_hooks.py` automatically skips
 `images/` (or the OCI build/trust scripts) changed since the last reachable
 `oci-images/sha-*` marker tag. To publish image-only changes without releasing
 any Python package, dispatch `.github/workflows/oci-images.yml` (`gh workflow
-run oci-images.yml`).
+run oci-images.yml`). Both workflows verify anonymous pull access before
+recording the `oci-images/sha-*` marker tag; on first publication of a new GHCR
+package, ensure its visibility is set to Public in GitHub Package Settings.
 
 Build jobs use uv 0.13.4 and install `quick-sandbox`, its extras, and the explicit
 `dev` group containing the release CLI. Azure runner-management dependencies are

@@ -42,3 +42,5 @@ RUN chown -R quicksand:quicksand /home/quicksand/.config \
 ENV LIBGL_ALWAYS_SOFTWARE=1 \
     DISPLAY=:0 \
     XAUTHORITY=/home/quicksand/.Xauthority
+
+LABEL io.quicksand.min-disk-size-mb="5120"

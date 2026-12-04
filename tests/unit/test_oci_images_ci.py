@@ -48,7 +48,8 @@ def test_stage_context_normalizes_boot_crlf_and_executable_mode(tmp_path):
     dest = build_oci_image.stage_context("ubuntu-desktop", tmp_path / "ubuntu-desktop")
     boot = dest / "boot"
     assert b"\r\n" not in boot.read_bytes()
-    assert boot.stat().st_mode & 0o111
+    if sys.platform != "win32":
+        assert boot.stat().st_mode & 0o111
 
     # Simulate a CRLF-checked-out boot file in a fake image dir and verify LF normalization.
     fake_src = tmp_path / "fake-img"
@@ -63,7 +64,8 @@ def test_stage_context_normalizes_boot_crlf_and_executable_mode(tmp_path):
     with patch.dict(build_oci_image.OCI_IMAGES, {"fake": fake_spec}):
         staged = build_oci_image.stage_context("fake", tmp_path / "staged-fake")
     assert (staged / "boot").read_bytes() == b"#!/bin/sh\necho hi\n"
-    assert (staged / "boot").stat().st_mode & 0o111
+    if sys.platform != "win32":
+        assert (staged / "boot").stat().st_mode & 0o111
 
 
 def test_build_image_oci_push_by_digest_forwards_indexes_and_records_digest(tmp_path, monkeypatch):
@@ -269,6 +271,114 @@ def test_resolve_dispatch_tags_validates_tags():
             extra_tags=["bad;tag"],
             push_latest=False,
         )
+
+    for reserved in ("latest", "LATEST", "sha-deadbee", "SHA-1234567"):
+        with pytest.raises(ValueError, match="Reserved tag"):
+            build_oci_image.resolve_dispatch_tags(
+                git_sha="abcdef1234567890",
+                extra_tags=[reserved],
+                push_latest=False,
+            )
+
+
+def test_verify_public_images_checks_anonymous_manifest_access():
+    import email.message
+    import urllib.error
+
+    class _FakeResp:
+        def __init__(self, body: bytes = b"", status: int = 200) -> None:
+            self._body = body
+            self.status = status
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _ok_urlopen(req, *, timeout=30.0):
+        url = req if isinstance(req, str) else req.full_url
+        if "/token?" in url:
+            return _FakeResp(json.dumps({"token": "anon-tok"}).encode())
+        assert req.get_method() == "HEAD"
+        assert req.get_header("Authorization") == "Bearer anon-tok"
+        return _FakeResp(status=200)
+
+    with patch.object(build_oci_image.urllib.request, "urlopen", side_effect=_ok_urlopen):
+        refs = build_oci_image.verify_public_images(names=["agent", "cua"], tag="sha-abcdef1")
+    assert refs == [
+        "ghcr.io/microsoft/quicksand/agent:sha-abcdef1",
+        "ghcr.io/microsoft/quicksand/cua:sha-abcdef1",
+    ]
+
+    def _private_urlopen(req, *, timeout=30.0):
+        url = req if isinstance(req, str) else req.full_url
+        if "/token?" in url:
+            return _FakeResp(json.dumps({"token": "anon-tok"}).encode())
+        raise urllib.error.HTTPError(url, 401, "Unauthorized", email.message.Message(), None)
+
+    with (
+        patch.object(build_oci_image.urllib.request, "urlopen", side_effect=_private_urlopen),
+        pytest.raises(RuntimeError, match="Public visibility"),
+    ):
+        build_oci_image.verify_public_images(names=["agent"], tag="sha-abcdef1")
+
+
+def test_oci_images_changed_requires_publish_when_no_oci_marker_exists():
+    import uvr_hooks
+
+    empty_tags = subprocess.CompletedProcess(["git"], 0, stdout="", stderr="")
+    with patch.object(uvr_hooks.subprocess, "run", return_value=empty_tags) as mock_run:
+        assert uvr_hooks._oci_images_changed(Path(".")) is True
+    assert mock_run.call_count == 1
+    assert "oci-images/sha-*" in mock_run.call_args.args[0]
+    assert "quick-sandbox/v*" not in mock_run.call_args.args[0]
+
+
+def test_shipped_oci_dockerfiles_declare_min_disk_size_label():
+    expected = {
+        "agent": "10240",
+        "cua": "10240",
+        "alpine-desktop": "5120",
+        "ubuntu-desktop": "5120",
+    }
+    for name, mb in expected.items():
+        text = (
+            build_oci_image.REPO_ROOT / build_oci_image.OCI_IMAGES[name].context_dir / "Dockerfile"
+        ).read_text(encoding="utf-8")
+        assert f'LABEL io.quicksand.min-disk-size-mb="{mb}"' in text
+
+
+def test_oci_min_disk_size_label_is_applied_and_capped():
+    from quicksand_core.qemu.oci import _compute_disk_geometry, _parse_min_disk_size_bytes
+
+    assert _parse_min_disk_size_bytes({}) == 0
+    assert _parse_min_disk_size_bytes({"config": {"Labels": {}}}) == 0
+    assert (
+        _parse_min_disk_size_bytes(
+            {"config": {"Labels": {"io.quicksand.min-disk-size-mb": "invalid"}}}
+        )
+        == 0
+    )
+    assert (
+        _parse_min_disk_size_bytes({"config": {"Labels": {"io.quicksand.min-disk-size-mb": "-5"}}})
+        == 0
+    )
+
+    five_gib = _parse_min_disk_size_bytes(
+        {"config": {"Labels": {"io.quicksand.min-disk-size-mb": "5120"}}}
+    )
+    assert five_gib == 5120 * 1024 * 1024
+    disk_bytes, _ = _compute_disk_geometry(100 * 1024 * 1024, 500, min_disk_bytes=five_gib)
+    assert disk_bytes == five_gib
+
+    huge = _parse_min_disk_size_bytes(
+        {"config": {"Labels": {"io.quicksand.min-disk-size-mb": "999999999"}}}
+    )
+    assert huge == 256 * 1024 * 1024 * 1024
 
 
 @pytest.mark.parametrize(

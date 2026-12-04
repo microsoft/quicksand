@@ -51,9 +51,13 @@ class TestExpandRequirement:
         ("retired", "expected_ref"),
         [
             ("agent", "ghcr.io/microsoft/quicksand/agent"),
+            ("Agent", "ghcr.io/microsoft/quicksand/agent"),
             ("cua==0.4.0", "ghcr.io/microsoft/quicksand/cua"),
+            ("CuA", "ghcr.io/microsoft/quicksand/cua"),
             ("alpine-desktop", "ghcr.io/microsoft/quicksand/alpine-desktop"),
+            ("ALPINE_DESKTOP", "ghcr.io/microsoft/quicksand/alpine-desktop"),
             ("ubuntu-desktop", "ghcr.io/microsoft/quicksand/ubuntu-desktop"),
+            ("Ubuntu.Desktop", "ghcr.io/microsoft/quicksand/ubuntu-desktop"),
         ],
     )
     def test_retired_oci_aliases_raise_actionable_error(self, retired, expected_ref):
@@ -64,15 +68,22 @@ class TestExpandRequirement:
         out = _expand_requirement("quicksand-agent==0.4.0")
         assert [str(r) for r in out] == ["quicksand-agent==0.4.0"]
 
+    def test_active_aliases_canonicalize_case(self):
+        assert [str(r) for r in _expand_requirement("QEMU==0.5.9")] == ["quicksand-qemu==0.5.9"]
+
 
 class TestUninstallLegacyAliases:
     @pytest.mark.parametrize(
         ("alias", "expected_pkg"),
         [
             ("agent", "quicksand-agent"),
+            ("Agent", "quicksand-agent"),
             ("cua", "quicksand-cua"),
+            ("CuA", "quicksand-cua"),
             ("alpine-desktop", "quicksand-alpine-desktop"),
+            ("ALPINE_DESKTOP", "quicksand-alpine-desktop"),
             ("ubuntu-desktop", "quicksand-ubuntu-desktop"),
+            ("Ubuntu.Desktop", "quicksand-ubuntu-desktop"),
         ],
     )
     def test_uninstall_resolves_legacy_aliases(self, alias, expected_pkg):

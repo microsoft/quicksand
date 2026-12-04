@@ -80,3 +80,5 @@ ENV VIRTUAL_ENV=/opt/python \
     PLAYWRIGHT_BROWSERS_PATH=/opt/playwright \
     PLAYWRIGHT_NODEJS_PATH=/opt/playwright-node/bin/node \
     DISPLAY=:0
+
+LABEL io.quicksand.min-disk-size-mb="10240"

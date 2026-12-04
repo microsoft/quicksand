@@ -22,6 +22,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -411,6 +414,69 @@ def _cmd_merge(args: argparse.Namespace) -> int:
     return 0
 
 
+_MANIFEST_ACCEPT = ", ".join(
+    (
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+        "application/vnd.oci.image.manifest.v1+json",
+        "application/vnd.docker.distribution.manifest.v2+json",
+    )
+)
+
+
+def verify_public_images(
+    *,
+    names: list[str],
+    tag: str,
+    registry: str = DEFAULT_REGISTRY,
+    timeout: float = 30.0,
+) -> list[str]:
+    """Verify each image/tag is anonymously pullable from GHCR (public visibility)."""
+    _validate_oci_tag(tag)
+    reg_clean = registry.strip().rstrip("/").lower()
+    if "/" not in reg_clean:
+        raise ValueError(f"Expected '<host>/<namespace>' registry, got {registry!r}")
+    host, namespace = reg_clean.split("/", 1)
+    verified: list[str] = []
+    failed: list[str] = []
+    for name in names:
+        if name not in OCI_IMAGES:
+            raise ValueError(f"Unknown OCI image {name!r}; expected one of {sorted(OCI_IMAGES)}")
+        repo = f"{namespace}/{name}"
+        ref = f"{host}/{repo}:{tag}"
+        token_url = f"https://{host}/token?" + urllib.parse.urlencode(
+            {"service": host, "scope": f"repository:{repo}:pull"}
+        )
+        try:
+            with urllib.request.urlopen(token_url, timeout=timeout) as resp:
+                token_data = json.loads(resp.read().decode("utf-8"))
+            token = token_data.get("token") or token_data.get("access_token")
+            if not isinstance(token, str) or not token:
+                raise RuntimeError("empty anonymous bearer token")
+            manifest_url = f"https://{host}/v2/{repo}/manifests/{urllib.parse.quote(tag, safe='')}"
+            req = urllib.request.Request(
+                manifest_url,
+                method="HEAD",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": _MANIFEST_ACCEPT,
+                },
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"HTTP {resp.status}")
+            verified.append(ref)
+        except (urllib.error.HTTPError, urllib.error.URLError, RuntimeError, ValueError) as exc:
+            failed.append(f"{ref} ({exc})")
+    if failed:
+        joined = "; ".join(failed)
+        raise RuntimeError(
+            "Anonymous GHCR pull check failed — ensure every GHCR package is set to Public "
+            f"visibility in GitHub Package Settings: {joined}"
+        )
+    return verified
+
+
 def resolve_dispatch_tags(
     *,
     git_sha: str,
@@ -426,6 +492,12 @@ def resolve_dispatch_tags(
     tags: list[str] = [sha_tag]
     for raw in extra_tags or []:
         tag = _validate_oci_tag(raw.strip())
+        lowered = tag.lower()
+        if lowered == "latest" or lowered.startswith("sha-"):
+            raise ValueError(
+                f"Reserved tag {tag!r} cannot be passed via extra_tags "
+                "(use push_latest for 'latest'; 'sha-*' tags are generated automatically)"
+            )
         if tag not in tags:
             tags.append(tag)
     if push_latest and "latest" not in tags:
@@ -438,6 +510,18 @@ def resolve_dispatch_tags(
         "tags": tags,
         "images": sorted(OCI_IMAGES),
     }
+
+
+def _cmd_verify_public(args: argparse.Namespace) -> int:
+    names = sorted(OCI_IMAGES) if args.all else list(args.name)
+    verified = verify_public_images(
+        names=names,
+        tag=args.tag,
+        registry=args.registry,
+    )
+    for ref in verified:
+        print(f"Verified public pull: {ref}")
+    return 0
 
 
 def _write_github_output(out_path: Path, resolved: ReleasePlanResolution) -> None:
@@ -518,6 +602,16 @@ def main(argv: list[str] | None = None) -> int:
     p_dispatch.add_argument("--push-latest", action="store_true")
     p_dispatch.add_argument("--github-output", default=None)
     p_dispatch.set_defaults(func=_cmd_resolve_dispatch)
+
+    p_verify = subparsers.add_parser(
+        "verify-public", help="Verify published GHCR images are anonymously pullable"
+    )
+    verify_target = p_verify.add_mutually_exclusive_group(required=True)
+    verify_target.add_argument("--name", action="append", choices=sorted(OCI_IMAGES))
+    verify_target.add_argument("--all", action="store_true", help="Verify all published OCI images")
+    p_verify.add_argument("--tag", required=True)
+    p_verify.add_argument("--registry", default=DEFAULT_REGISTRY)
+    p_verify.set_defaults(func=_cmd_verify_public)
 
     args = parser.parse_args(argv)
     return args.func(args)

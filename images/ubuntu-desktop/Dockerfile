@@ -64,3 +64,5 @@ RUN chmod 0644 /usr/lib/firefox-esr/quicksand-ca-distrust.cfg \
 ENV LIBGL_ALWAYS_SOFTWARE=1 \
     DISPLAY=:0 \
     XAUTHORITY=/home/quicksand/.Xauthority
+
+LABEL io.quicksand.min-disk-size-mb="5120"

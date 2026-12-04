@@ -112,6 +112,9 @@ jobs:
   publish-oci:
     needs: [plan-oci, build-oci]
     runs-on: ubuntu-24.04
+    concurrency:
+      group: publish-oci-ghcr
+      cancel-in-progress: false
     permissions:
       contents: write
       packages: write
@@ -148,6 +151,15 @@ jobs:
           --registry "$OCI_REGISTRY" \
           --digest-dir oci-digests \
           "${TAG_ARGS[@]}"
+    - name: Verify GHCR images are publicly pullable
+      env:
+        OCI_REGISTRY: ghcr.io/${{ github.repository }}
+        OCI_SHA_TAG: ${{ needs.plan-oci.outputs.sha_tag }}
+      run: |
+        uv run --no-project --with packaging python scripts/ci/build_oci_image.py verify-public \
+          --all \
+          --registry "$OCI_REGISTRY" \
+          --tag "$OCI_SHA_TAG"
     - name: Record published OCI commit tag
       if: ${{ inputs.push_latest }}
       env:

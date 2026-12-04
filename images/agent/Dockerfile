@@ -43,3 +43,5 @@ RUN find /opt/python/bin -maxdepth 1 \( -type f -o -type l \) -executable \
 
 ENV VIRTUAL_ENV=/opt/python \
     PATH=/opt/python/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+LABEL io.quicksand.min-disk-size-mb="10240"

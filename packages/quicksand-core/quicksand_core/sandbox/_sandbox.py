@@ -217,15 +217,18 @@ class Sandbox(
         """Wait until the guest Xfce desktop session on :0 is ready."""
         budget = float(self.boot_timeout) if timeout is None else float(timeout)
         if check_boot_hook:
-            # Probe first with argv execution so missing /bin/sh (distroless/scratch)
-            # or non-desktop images skip cleanly without masking real agent timeouts
-            # or execution errors during the readiness wait.
+            # Probe first with pure POSIX sh (no external tools like grep) via
+            # argv execution so missing /bin/sh (distroless/scratch) or
+            # non-desktop images skip cleanly without masking real agent
+            # timeouts or execution errors during the readiness wait.
             probe = await self.execute(
                 [
                     "/bin/sh",
                     "-c",
-                    "[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ] "
-                    "&& grep -q /run/quicksand/desktop-ready /etc/quicksand/boot 2>/dev/null",
+                    "[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ] || exit 1; "
+                    'while IFS= read -r line || [ -n "$line" ]; do '
+                    'case "$line" in */run/quicksand/desktop-ready*) exit 0;; esac; '
+                    "done < /etc/quicksand/boot; exit 1",
                 ],
                 timeout=min(30.0, max(10.0, budget)),
             )

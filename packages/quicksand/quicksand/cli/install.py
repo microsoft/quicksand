@@ -26,6 +26,7 @@ import subprocess
 import sys
 
 from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 from quicksand_core._index import PYPI_INDEX_URL, QUICKSAND_INDEX_URL
 
 # Short aliases → actual project names on the simple index / PyPI.
@@ -59,14 +60,15 @@ def _expand_requirement(raw: str) -> list[Requirement]:
     ``dev`` → two Requirements (one per package in the alias).
     """
     req = Requirement(raw)
-    if req.name in RETIRED_OCI_ALIASES:
-        oci_ref = RETIRED_OCI_ALIASES[req.name]
+    canonical = canonicalize_name(req.name)
+    if canonical in RETIRED_OCI_ALIASES:
+        oci_ref = RETIRED_OCI_ALIASES[canonical]
         raise ValueError(
             f"'{req.name}' is no longer distributed as a Python wheel. "
             f'Use it directly as an OCI image without installing: Sandbox(image="{oci_ref}")'
         )
-    mapped = ALIASES.get(req.name, [req.name])
-    if mapped == [req.name]:
+    mapped = ALIASES.get(canonical)
+    if mapped is None:
         return [req]
     out: list[Requirement] = []
     for pkg in mapped:

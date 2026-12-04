@@ -3040,7 +3040,8 @@ async def test_sandbox_start_guards_shipped_desktop_wait_for_restored_save(tmp_p
     assert isinstance(probe_cmd, list) and probe_cmd[:2] == ["/bin/sh", "-c"]
     probe_script = str(probe_cmd[2])
     assert "[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ]" in probe_script
-    assert "grep -q /run/quicksand/desktop-ready /etc/quicksand/boot" in probe_script
+    assert "/run/quicksand/desktop-ready" in probe_script
+    assert "grep" not in probe_script
     assert isinstance(wait_cmd, str)
     assert "while [ ! -f /run/quicksand/desktop-ready ]" in wait_cmd
 
