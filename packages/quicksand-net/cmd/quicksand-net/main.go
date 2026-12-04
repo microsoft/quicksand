@@ -58,7 +58,7 @@ func main() {
 
 	var raw []byte
 	var err error
-	var stdinWatcher io.Reader = os.Stdin
+	var stdinWatcher io.Reader
 	if *configPath == "-" {
 		// Read one newline-terminated JSON object from stdin so secrets such as
 		// control_token never touch disk, while keeping the same buffered reader
@@ -102,15 +102,19 @@ func main() {
 	}
 	fmt.Println(string(line))
 
-	// Exit cleanly on SIGINT/SIGTERM or when stdin closes (parent process exited).
+	// Exit cleanly on SIGINT/SIGTERM, or when stdin closes in -config - mode
+	// (parent process exited). In file-config mode, stdin may be /dev/null.
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
-	stdinEOF := make(chan struct{})
-	go func() {
-		_, _ = io.Copy(io.Discard, stdinWatcher)
-		close(stdinEOF)
-	}()
+	var stdinEOF chan struct{}
+	if stdinWatcher != nil {
+		stdinEOF = make(chan struct{})
+		go func() {
+			_, _ = io.Copy(io.Discard, stdinWatcher)
+			close(stdinEOF)
+		}()
+	}
 
 	select {
 	case <-sigCh:

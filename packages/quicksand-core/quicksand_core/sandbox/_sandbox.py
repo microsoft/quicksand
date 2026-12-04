@@ -198,8 +198,13 @@ class Sandbox(
                 self._stopping = False
                 self._stop_task = None
 
-        task = asyncio.create_task(_run())
-        self._stop_task = task
+        try:
+            task = asyncio.create_task(_run())
+        except BaseException:
+            self._stopping = False
+            raise
+        if not task.done():
+            self._stop_task = task
         return task
 
     @property

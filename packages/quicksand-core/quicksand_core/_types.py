@@ -33,7 +33,7 @@ from typing import (
 )
 
 import idna
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
 from .host import Accelerator
 
@@ -296,7 +296,7 @@ class EgressRule(BaseModel):
     action: RuleAction = RuleAction.ALLOW
     domains: Sequence[str] = ()
     cidrs: Sequence[str] = ()
-    ports: Sequence[int] = ()
+    ports: Sequence[StrictInt] = ()
     protocol: NetworkProtocol = NetworkProtocol.ANY
 
     @field_validator("domains")
@@ -347,8 +347,8 @@ class IngressRule(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    guest_port: int
-    host_port: int = 0
+    guest_port: StrictInt
+    host_port: StrictInt = 0
     host_address: str = "127.0.0.1"
     guest_address: str | None = None
     protocol: Literal["tcp", "udp"] = "tcp"

@@ -23,7 +23,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -111,20 +111,44 @@ def _serialize_ingress(
 def _assign_policy_ingress_ids(
     rules: Sequence[IngressRule],
     reserved: set[str],
+    *,
+    existing: Mapping[str, IngressRule] | None = None,
 ) -> dict[str, IngressRule]:
-    """Map policy ingress rules to stable, collision-free IDs."""
+    """Map policy ingress rules to stable, collision-free IDs.
+
+    Retained anonymous rules (``rule.id == ""``) preserve their existing IDs
+    from *existing* before new anonymous rules are assigned fresh IDs, preventing
+    unnecessary listener teardown and ephemeral ``host_port=0`` churn.
+    """
     for rule in rules:
         if rule.id and rule.id in reserved:
             raise ValueError(
                 f"Ingress rule id {rule.id!r} collides with a reserved host-forward binding"
             )
     used = set(reserved) | {r.id for r in rules if r.id}
+    slots: list[str | None] = [rule.id or None for rule in rules]
+
+    if existing:
+        available_anon = [
+            (old_id, old_rule)
+            for old_id, old_rule in existing.items()
+            if not old_rule.id and old_id not in used
+        ]
+        for idx, rule in enumerate(rules):
+            if slots[idx] is not None:
+                continue
+            for cand_idx, (old_id, old_rule) in enumerate(available_anon):
+                if old_rule == rule:
+                    slots[idx] = old_id
+                    used.add(old_id)
+                    available_anon.pop(cand_idx)
+                    break
+
     assigned: dict[str, IngressRule] = {}
     auto_idx = 1
-    for rule in rules:
-        if rule.id:
-            rule_id = rule.id
-        else:
+    for idx, rule in enumerate(rules):
+        rule_id = slots[idx]
+        if rule_id is None:
             while f"policy-ing-{auto_idx}" in used:
                 auto_idx += 1
             rule_id = f"policy-ing-{auto_idx}"
@@ -1031,7 +1055,26 @@ class HostNetStack:
                             status_code=409,
                         )
 
-            desired = _assign_policy_ingress_ids(policy.ingress, reserved_ids | unmanaged_live_ids)
+            existing_ingress: dict[str, IngressRule] = {}
+            for rid, prev_rule in self._policy_ingress.items():
+                live = live_by_id.get(rid)
+                if not live_fetched or (
+                    live is not None and _binding_matches_rule(live, prev_rule)
+                ):
+                    existing_ingress[rid] = prev_rule
+            if live_fetched:
+                for rid, op in self._uncertain_ingress_ops.items():
+                    if rid in existing_ingress or op.requested_rule is None:
+                        continue
+                    live = live_by_id.get(rid)
+                    if live is not None and _binding_matches_rule(live, op.requested_rule):
+                        existing_ingress[rid] = op.requested_rule
+
+            desired = _assign_policy_ingress_ids(
+                policy.ingress,
+                reserved_ids | unmanaged_live_ids,
+                existing=existing_ingress,
+            )
 
             # Preflight fixed host bind conflicts against all retained unmanaged,
             # host-forward, internal, and unchanged-managed bindings (as well as

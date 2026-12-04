@@ -312,12 +312,11 @@ class _LifecycleMixin(_SandboxProtocol):
         netstack.start()
 
     async def _connect_to_guest_agent(self) -> None:
-        """Wait for the guest agent; clean up and re-raise on failure."""
+        """Wait for the guest agent; wrap failure with console output."""
         try:
             await self._wait_for_guest_agent()
         except Exception as e:
             console_output = self._get_console_output()
-            await self._cleanup()
             error_msg = f"Failed to connect to guest agent: {e}"
             if console_output:
                 error_msg += f"\n\nConsole output (last 2KB):\n{console_output}"
@@ -346,7 +345,6 @@ class _LifecycleMixin(_SandboxProtocol):
             try:
                 await self._mount_shares()
             except Exception as e:
-                await self._cleanup()
                 raise RuntimeError(f"Failed to mount shares: {e}") from e
 
     # ------------------------------------------------------------------
@@ -616,15 +614,14 @@ class _LifecycleMixin(_SandboxProtocol):
 
             if self._netstack is not None:
                 netstack = self._netstack
-                self._netstack = None
-                self._port_forward_ids = None
                 try:
                     await asyncio.to_thread(netstack.stop)
                 except Exception as e:
                     cleanup_errors.append(("network stack", e))
                     logger.warning("Failed to stop network stack: %s", e)
-            else:
-                self._port_forward_ids = None
+                if self._netstack is netstack:
+                    self._netstack = None
+            self._port_forward_ids = None
 
             temp_dir = self._temp_dir
             self._temp_dir = None

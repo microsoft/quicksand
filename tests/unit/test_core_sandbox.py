@@ -859,6 +859,134 @@ class TestPlatformFixes:
         assert not (tmp_path / "watchdog-boot").exists()
 
     @pytest.mark.asyncio
+    async def test_stop_during_boot_failure_runs_smb_and_netstack_stop_on_busy_executor(
+        self, tmp_path: Path
+    ):
+        """Concurrent stop() during boot failure must not drop SMB/netstack teardown."""
+        import asyncio
+        import concurrent.futures
+        import threading
+
+        sb = Sandbox(image="alpine")
+        loop = asyncio.get_running_loop()
+        busy_entered = threading.Event()
+        release_busy = threading.Event()
+        smb_stopped = threading.Event()
+        netstack_stopped = threading.Event()
+
+        work = tmp_path / "busy-exec-cleanup"
+        work.mkdir()
+
+        def _fake_launch() -> None:
+            sb._smb_server = MagicMock(stop=smb_stopped.set)
+            sb._netstack = MagicMock(stop=netstack_stopped.set)
+            sb._temp_dir = work
+
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        prev_executor = getattr(loop, "_default_executor", None)
+        loop.set_default_executor(executor)
+        try:
+            # Occupy the sole default-executor worker so queued to_thread() stops wait.
+            blocker = executor.submit(lambda: (busy_entered.set(), release_busy.wait(timeout=5.0)))
+            assert busy_entered.wait(timeout=5.0)
+
+            agent_failed = asyncio.Event()
+
+            async def _failing_wait_for_agent() -> None:
+                agent_failed.set()
+                raise TimeoutError("agent connect timed out")
+
+            with (
+                patch.object(sb, "_resolve_image"),
+                patch.object(sb, "_detect_accelerator"),
+                patch.object(sb, "_load_runtime"),
+                patch.object(sb, "_setup_disk"),
+                patch.object(sb, "_launch_process", side_effect=_fake_launch),
+                patch.object(sb, "_wait_for_guest_agent", side_effect=_failing_wait_for_agent),
+            ):
+                # Bypass _run_thread_step's executor usage for the early sync steps by
+                # mocking asyncio.to_thread only for non-stop callables while letting
+                # cleanup's to_thread(smb.stop / netstack.stop) queue behind blocker.
+                real_to_thread = asyncio.to_thread
+
+                async def _selective_to_thread(func, /, *args, **kwargs):
+                    if func in (
+                        sb._resolve_image,
+                        sb._load_runtime,
+                        sb._setup_disk,
+                        sb._launch_process,
+                    ):
+                        return func(*args, **kwargs)
+                    return await real_to_thread(func, *args, **kwargs)
+
+                with patch("asyncio.to_thread", side_effect=_selective_to_thread):
+                    t_start = asyncio.create_task(sb.start())
+                    await agent_failed.wait()
+                    await asyncio.sleep(0.02)
+
+                    # Concurrent stop() cancels boot_task while cleanup's to_thread is queued.
+                    t_stop = asyncio.create_task(sb.stop())
+                    await asyncio.sleep(0.02)
+                    assert not t_stop.done()
+
+                    release_busy.set()
+                    await t_stop
+                    with pytest.raises((RuntimeError, asyncio.CancelledError)):
+                        await t_start
+
+            blocker.result(timeout=5.0)
+        finally:
+            from typing import Any, cast
+
+            release_busy.set()
+            if prev_executor is not None:
+                loop.set_default_executor(prev_executor)
+            else:
+                cast(Any, loop)._default_executor = None
+            executor.shutdown(wait=True)
+
+        assert smb_stopped.is_set()
+        assert netstack_stopped.is_set()
+        assert sb._smb_server is None
+        assert sb._netstack is None
+        assert sb._stop_task is None
+        assert sb._stopping is False
+
+    @pytest.mark.asyncio
+    async def test_eager_task_factory_early_boot_failure_allows_restart(self):
+        """With asyncio.eager_task_factory, synchronous early cleanup must not stick _stop_task."""
+        import asyncio
+
+        if not hasattr(asyncio, "eager_task_factory"):
+            pytest.skip("asyncio.eager_task_factory requires Python 3.12+")
+
+        loop = asyncio.get_running_loop()
+        prev_factory = loop.get_task_factory()
+        loop.set_task_factory(asyncio.eager_task_factory)
+        try:
+            sb = Sandbox(image="alpine")
+            attempts = 0
+
+            async def _fail_once(_func, *_args, **_kwargs):
+                nonlocal attempts
+                attempts += 1
+                raise RuntimeError(f"early resolve failure #{attempts}")
+
+            with patch("quicksand_core.sandbox._sandbox._run_thread_step", side_effect=_fail_once):
+                with pytest.raises(RuntimeError, match="early resolve failure #1"):
+                    await sb.start()
+
+                assert sb._stop_task is None
+                assert sb._stopping is False
+                assert sb._starting is False
+
+                # A second start() must execute cleanly instead of failing as "already stopping".
+                with pytest.raises(RuntimeError, match="early resolve failure #2"):
+                    await sb.start()
+        finally:
+            loop.set_task_factory(prev_factory)
+
+    @pytest.mark.asyncio
     async def test_stop_during_start_propagates_stopper_cancellation(self):
         """Cancelling a task awaiting stop() propagates CancelledError instead of returning."""
         import asyncio

@@ -106,10 +106,18 @@ class TestPolicyValidation:
         with pytest.raises(ValidationError):
             EgressRule(domains=[bad_domain])
 
-    @pytest.mark.parametrize("bad_port", [0, -1, 65536])
+    @pytest.mark.parametrize("bad_port", [0, -1, 65536, True, False])
     def test_egress_rule_rejects_invalid_ports(self, bad_port: int):
         with pytest.raises(ValidationError):
             EgressRule(domains=["example.com"], ports=[bad_port])
+
+    def test_ingress_rule_rejects_boolean_ports(self):
+        with pytest.raises(ValidationError):
+            IngressRule(guest_port=True)
+        with pytest.raises(ValidationError):
+            IngressRule(guest_port=80, host_port=True)
+        with pytest.raises(ValidationError):
+            IngressRule(guest_port=80, host_port=False)
 
     def test_egress_rule_rejects_invalid_cidr(self):
         with pytest.raises(ValidationError):
@@ -3489,3 +3497,106 @@ class TestRound6Hardening:
         await stack.update_policy(NetworkPolicy.MOUNTS_ONLY)
         binding = await stack.add_ingress(IngressRule(id="ghost", guest_port=8080, host_port=0))
         assert binding.id == "ghost"
+
+    @pytest.mark.asyncio
+    async def test_update_policy_preserves_unchanged_anonymous_ingress_ids_and_ports(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Removing one anonymous ingress rule keeps unchanged anonymous listeners intact."""
+        r7001 = IngressRule(guest_port=7001, host_port=0)
+        r7002 = IngressRule(guest_port=7002, host_port=0)
+        r7003 = IngressRule(guest_port=7003, host_port=0)
+        initial = NetworkPolicy([r7001, r7002])
+
+        stack = HostNetStack(initial, tmp_path / "anon-preserve")
+        stack._control_addr = "127.0.0.1:1"
+        stack._committed_policy_generation = 1
+        stack._policy_ingress = {"policy-ing-1": r7001, "policy-ing-2": r7002}
+        stack._managed_policy_ids = {"policy-ing-1", "policy-ing-2"}
+
+        next_ephemeral = [41003]
+        gen = [1]
+        live_bindings: dict[str, dict[str, object]] = {
+            "policy-ing-1": {
+                "id": "policy-ing-1",
+                "instance_id": "1",
+                "protocol": "tcp",
+                "host_address": "127.0.0.1",
+                "host_port": 41001,
+                "guest_address": "10.0.2.15",
+                "guest_port": 7001,
+                "allow_from": [],
+            },
+            "policy-ing-2": {
+                "id": "policy-ing-2",
+                "instance_id": "2",
+                "protocol": "tcp",
+                "host_address": "127.0.0.1",
+                "host_port": 41002,
+                "guest_address": "10.0.2.15",
+                "guest_port": 7002,
+                "allow_from": [],
+            },
+        }
+        stack._ingress_instance_ids = {"policy-ing-1": "1", "policy-ing-2": "2"}
+        ops: list[tuple[str, str]] = []
+
+        async def _fake_request(
+            method: str, path: str, *, json_body: dict[str, object] | None = None
+        ):
+            if method == "PUT" and path == "/policy":
+                assert json_body is not None
+                raw_gen = json_body["generation"]
+                assert isinstance(raw_gen, int)
+                gen[0] = raw_gen
+                return {"status": "updated", "generation": gen[0]}
+            if method == "GET" and path == "/ingress":
+                return {"ingress": list(live_bindings.values())}
+            if method == "DELETE" and path.startswith("/ingress/"):
+                rid = path.removeprefix("/ingress/").split("?", 1)[0]
+                ops.append(("DELETE", rid))
+                live_bindings.pop(rid, None)
+                return {"status": "removed"}
+            if method == "POST" and path == "/ingress":
+                assert json_body is not None
+                rid = str(json_body["id"])
+                ops.append(("POST", rid))
+                hp = json_body["host_port"]
+                assert isinstance(hp, int)
+                if hp == 0:
+                    hp = next_ephemeral[0]
+                    next_ephemeral[0] += 1
+                binding = {
+                    "id": rid,
+                    "instance_id": str(hp),
+                    "protocol": json_body["protocol"],
+                    "host_address": json_body["host_address"],
+                    "host_port": hp,
+                    "guest_address": "10.0.2.15",
+                    "guest_port": json_body["guest_port"],
+                    "allow_from": json_body.get("allow_from", []),
+                }
+                live_bindings[rid] = binding
+                return binding
+            raise AssertionError(f"Unexpected request: {method} {path}")
+
+        monkeypatch.setattr(stack, "_request", _fake_request)
+
+        # 1. Drop 7001, keep 7002: only policy-ing-1 is deleted; policy-ing-2 stays live on 41002.
+        await stack.update_policy(NetworkPolicy([r7002]))
+        assert ops == [("DELETE", "policy-ing-1")]
+        assert list(live_bindings) == ["policy-ing-2"]
+        assert live_bindings["policy-ing-2"]["host_port"] == 41002
+        assert stack._policy_ingress == {"policy-ing-2": r7002}
+
+        # 2. Prepend new anonymous rule 7003 ahead of retained 7002:
+        #    7002 still keeps policy-ing-2 untouched on 41002; 7003 takes policy-ing-1.
+        ops.clear()
+        await stack.update_policy(NetworkPolicy([r7003, r7002]))
+        assert ops == [("POST", "policy-ing-1")]
+        assert live_bindings["policy-ing-2"]["host_port"] == 41002
+        assert live_bindings["policy-ing-1"]["guest_port"] == 7003
+        assert list(stack._policy_ingress.items()) == [
+            ("policy-ing-1", r7003),
+            ("policy-ing-2", r7002),
+        ]
