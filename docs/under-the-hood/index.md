@@ -103,7 +103,7 @@ packages/
 
 **quicksand-qemu** — pre-built QEMU binaries via `get_bin_dir()`. Installed via `quicksand install qemu`. Separate from core so the core works with any QEMU installation.
 
-**quicksand-smb** — pure-Python SMB3 server for host-guest directory mounting. On macOS/Linux it runs in-process on a private Unix domain socket (`QuicksandSMBUnixServer`) relayed by `quicksand-net` with no TCP port opened on the host. On Windows it is served in-process by `quicksand-core` on a loopback-only TCP listener (`QuicksandSMBTCPServer`). No external dependencies.
+**quicksand-smb** — pure-Python SMB3 server for host-guest directory mounting. On macOS/Linux it runs in a dedicated per-sandbox child subprocess on a private Unix domain socket (`QuicksandSMBUnixServer`) relayed by `quicksand-net` with no TCP port opened on the host. On Windows it is served in-process by `quicksand-core` on a loopback-only TCP listener (`QuicksandSMBTCPServer`). No external dependencies.
 
 **quicksand-build-tools** — shared build-time utilities for bundling native binaries into platform-specific wheels. Used by quicksand-qemu build hooks. Provides `BinaryBundler` with platform-specific logic for copying shared libraries, rewriting paths (install_name_tool on macOS, patchelf on Linux), and codesigning.
 
@@ -314,7 +314,7 @@ Host→guest client supporting length-prefixed JSON RPC over virtio-serial (prim
 
 ### SMBServer (`host/smb.py`)
 
-Cross-platform SMB file sharing. `SMBServer` is the abstract base class. `QuicksandSMBUnixServer` (macOS/Linux default — in-process pure-Python SMB3 server on a private Unix domain socket relayed by `quicksand-net`) and `QuicksandSMBTCPServer` (Windows default — the same pure-Python SMB3 server on a loopback-only TCP listener, no Administrator required) are the primary implementations. `WindowsSMBServer` (PowerShell `New-SmbShare` on port 445, relayed via `quicksand-net`) remains available as an opt-in via `QUICKSAND_WINDOWS_NATIVE_SMB=1`. Shares are named `QUICKSAND0`, `QUICKSAND1`, etc. Supports dynamic add/remove of shares at runtime for hot-mounting.
+Cross-platform SMB file sharing. `SMBServer` is the abstract base class. `QuicksandSMBUnixServer` (macOS/Linux default — pure-Python SMB3 server running in a dedicated per-sandbox child subprocess on a private Unix domain socket relayed by `quicksand-net`) and `QuicksandSMBTCPServer` (Windows default — the same pure-Python SMB3 server run in-process on a loopback-only TCP listener, no Administrator required) are the primary implementations. `WindowsSMBServer` (PowerShell `New-SmbShare` on port 445, relayed via `quicksand-net`) remains available as an opt-in via `QUICKSAND_WINDOWS_NATIVE_SMB=1`. Shares are named `QUICKSAND0`, `QUICKSAND1`, etc. Supports dynamic add/remove of shares at runtime for hot-mounting.
 
 ---
 
@@ -352,13 +352,13 @@ Host                                                Guest (10.0.2.15)
 ┌───────────────────────────┐   quicksand-net      ┌─────────────────────┐
 │  quicksand-smb            │◄─── Unix socket ────│  mount -t cifs       │
 │  (pure-Python SMB3)       │   (or 127.0.0.1     │  //10.0.2.100:445    │
-│  in-process listener      │    TCP on Windows)  │  /mnt/data           │
+│  child subprocess / TCP   │    TCP on Windows)  │  /mnt/data           │
 └───────────────────────────┘                     └─────────────────────┘
 ```
 
 **SMB server hierarchy** (`host/smb.py`):
 - `SMBServer` — abstract base class with `start()`, `stop()`, `add_share()`, `remove_share()`
-- `QuicksandSMBUnixServer` — macOS/Linux default: in-process pure-Python SMB3 server (`quicksand-smb`) listening on a private Unix domain socket relayed by `quicksand-net`. No TCP port opened on the host, no external dependencies.
+- `QuicksandSMBUnixServer` — macOS/Linux default: pure-Python SMB3 server (`quicksand-smb`) running in a dedicated per-sandbox child subprocess on a private Unix domain socket relayed by `quicksand-net`. No TCP port opened on the host, no external dependencies.
 - `QuicksandSMBTCPServer` — Windows default: the same pure-Python SMB3 server run in-process on a loopback-only (127.0.0.1) TCP listener relayed by `quicksand-net`. Requires no Administrator rights.
 - `WindowsSMBServer` — Windows opt-in (`QUICKSAND_WINDOWS_NATIVE_SMB=1`): uses native `New-SmbShare` / `Remove-SmbShare` via PowerShell (port 445, relayed by `quicksand-net`).
 - `create_smb_server(for_netstack=...)` — factory that returns the appropriate implementation.

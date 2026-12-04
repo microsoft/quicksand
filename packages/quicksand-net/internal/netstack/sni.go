@@ -19,9 +19,20 @@ const (
 	// maxInspectBytes caps buffered TLS ClientHello / HTTP request headers during L7 inspection.
 	// 16 KiB accommodates post-quantum TLS ClientHellos (e.g. X25519MLKEM768) and large HTTP headers.
 	maxInspectBytes = 16 * 1024
+	// maxTLSServerInspectBytes accommodates a full RFC 8446 16 KiB TLSPlaintext record
+	// plus record header and optional middlebox compatibility ChangeCipherSpec.
+	maxTLSServerInspectBytes = maxInspectBytes + 1024
 	// inspectReadTimeout bounds how long we wait for a complete TLS ClientHello or HTTP headers.
 	inspectReadTimeout = 5 * time.Second
 )
+
+// RFC 8446 §4.1.3 SHA-256("HelloRetryRequest") magic ServerHello.random value.
+var tlsHelloRetryRequestRandom = [32]byte{
+	0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11,
+	0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+	0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E,
+	0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+}
 
 // ExtractTLSSNI parses one or more TLS handshake records containing a ClientHello
 // and returns the SNI hostname, if present. Supports ClientHellos fragmented across
@@ -181,6 +192,22 @@ func extractSNIFromHandshakeErr(hsRecord []byte) (string, error) {
 // then extracts its SNI hostname. Fails closed on non-TLS data, fragmentation
 // exceeding limits, timeout, malformed records, or missing SNI.
 func ReadTLSClientHello(conn net.Conn, maxBytes int, timeout time.Duration) ([]byte, string, error) {
+	chRec, tail, sni, err := readTLSClientHelloSplit(conn, maxBytes, timeout, false)
+	if len(tail) == 0 {
+		return chRec, sni, err
+	}
+	full := make([]byte, 0, len(chRec)+len(tail))
+	full = append(full, chRec...)
+	full = append(full, tail...)
+	return full, sni, err
+}
+
+func readTLSClientHelloSplit(
+	conn net.Conn,
+	maxBytes int,
+	timeout time.Duration,
+	allowLeadingCCS bool,
+) (chRec []byte, tail []byte, sni string, err error) {
 	deadline := time.Now().Add(timeout)
 	_ = conn.SetReadDeadline(deadline)
 	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
@@ -188,6 +215,7 @@ func ReadTLSClientHello(conn net.Conn, maxBytes int, timeout time.Duration) ([]b
 	raw := make([]byte, 0, 2048)
 	var hsBuf []byte
 	recOffset := 0
+	consumedCCS := false
 
 	readAtLeast := func(need int) error {
 		if need > maxBytes {
@@ -195,15 +223,15 @@ func ReadTLSClientHello(conn net.Conn, maxBytes int, timeout time.Duration) ([]b
 		}
 		for len(raw) < need {
 			tmp := make([]byte, min(4096, maxBytes-len(raw)))
-			n, err := conn.Read(tmp)
+			n, rerr := conn.Read(tmp)
 			if n > 0 {
 				raw = append(raw, tmp[:n]...)
 			}
-			if err != nil {
+			if rerr != nil {
 				if len(raw) >= need {
 					return nil
 				}
-				return err
+				return rerr
 			}
 		}
 		return nil
@@ -211,17 +239,38 @@ func ReadTLSClientHello(conn net.Conn, maxBytes int, timeout time.Duration) ([]b
 
 	for {
 		if err := readAtLeast(recOffset + 5); err != nil {
-			return raw, "", fmt.Errorf("incomplete TLS record header: %w", err)
+			return raw, nil, "", fmt.Errorf("incomplete TLS record header: %w", err)
+		}
+		// RFC 8446 §D.4: after a HelloRetryRequest a TLS 1.3 client may emit a
+		// single middlebox-compatibility ChangeCipherSpec record (0x14, 0x03 0x01..0x03,
+		// len=1, payload=0x01) immediately before ClientHello2.
+		if allowLeadingCCS && !consumedCCS && len(hsBuf) == 0 && raw[recOffset] == 0x14 {
+			if raw[recOffset+1] != 0x03 || raw[recOffset+2] < 0x01 || raw[recOffset+2] > 0x03 {
+				return raw, nil, "", errors.New("malformed TLS ChangeCipherSpec version before ClientHello2")
+			}
+			ccsLen := int(binary.BigEndian.Uint16(raw[recOffset+3 : recOffset+5]))
+			if ccsLen != 1 {
+				return raw, nil, "", errors.New("malformed TLS ChangeCipherSpec length before ClientHello2")
+			}
+			if err := readAtLeast(recOffset + 6); err != nil {
+				return raw, nil, "", fmt.Errorf("incomplete TLS ChangeCipherSpec record: %w", err)
+			}
+			if raw[recOffset+5] != 0x01 {
+				return raw, nil, "", errors.New("invalid TLS ChangeCipherSpec payload before ClientHello2")
+			}
+			recOffset += 6
+			consumedCCS = true
+			continue
 		}
 		if raw[recOffset] != 0x16 || raw[recOffset+1] != 0x03 {
-			return raw, "", errors.New("expected TLS handshake record on port 443")
+			return raw, nil, "", errors.New("expected TLS handshake record on port 443")
 		}
 		recLen := int(binary.BigEndian.Uint16(raw[recOffset+3 : recOffset+5]))
 		if recLen == 0 {
-			return raw, "", errors.New("empty TLS handshake record")
+			return raw, nil, "", errors.New("empty TLS handshake record")
 		}
 		if err := readAtLeast(recOffset + 5 + recLen); err != nil {
-			return raw, "", fmt.Errorf("incomplete TLS record payload: %w", err)
+			return raw, nil, "", fmt.Errorf("incomplete TLS record payload: %w", err)
 		}
 		hsBuf = append(hsBuf, raw[recOffset+5:recOffset+5+recLen]...)
 		recOffset += 5 + recLen
@@ -230,18 +279,135 @@ func ReadTLSClientHello(conn net.Conn, maxBytes int, timeout time.Duration) ([]b
 			continue
 		}
 		if hsBuf[0] != 0x01 {
-			return raw, "", errors.New("expected TLS ClientHello handshake message")
+			return raw, nil, "", errors.New("expected TLS ClientHello handshake message")
 		}
 		hsLen := int(hsBuf[1])<<16 | int(hsBuf[2])<<8 | int(hsBuf[3])
 		if 4+hsLen > maxBytes {
-			return raw, "", fmt.Errorf("TLS ClientHello message (%d bytes) exceeds inspection limit", 4+hsLen)
+			return raw, nil, "", fmt.Errorf("TLS ClientHello message (%d bytes) exceeds inspection limit", 4+hsLen)
 		}
 		if len(hsBuf) >= 4+hsLen {
-			sni, err := extractSNIFromHandshakeErr(hsBuf[:4+hsLen])
-			if err != nil {
-				return raw, "", err
+			if len(hsBuf) > 4+hsLen {
+				return raw, nil, "", errors.New("unexpected trailing handshake data in TLS ClientHello record")
 			}
-			return raw, sni, nil
+			sni, serr := extractSNIFromHandshakeErr(hsBuf[:4+hsLen])
+			if serr != nil {
+				return raw, nil, "", serr
+			}
+			return raw[:recOffset], raw[recOffset:], sni, nil
+		}
+	}
+}
+
+// readTLSServerFlightForHRR inspects the server's initial TLS response record(s)
+// to detect a TLS 1.3 HelloRetryRequest (ServerHello whose random matches
+// RFC 8446 §4.1.3 SHA-256("HelloRetryRequest")). Normal ServerHellos, alerts,
+// and non-TLS replies return isHRR=false immediately once classified, preserving
+// all already-read bytes in raw so the caller can splice them unchanged.
+func readTLSServerFlightForHRR(
+	conn net.Conn,
+	maxBytes int,
+	timeout time.Duration,
+	allowLeadingCCS bool,
+) (flight []byte, tail []byte, isHRR bool, err error) {
+	if timeout > 0 {
+		_ = conn.SetReadDeadline(time.Now().Add(timeout))
+		defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
+	}
+
+	raw := make([]byte, 0, 2048)
+	var hsBuf []byte
+	recOffset := 0
+	consumedCCS := false
+
+	readAtLeast := func(need int) error {
+		if need > maxBytes {
+			return fmt.Errorf("TLS ServerHello exceeds %d-byte inspection limit", maxBytes)
+		}
+		for len(raw) < need {
+			tmp := make([]byte, min(4096, maxBytes-len(raw)))
+			n, rerr := conn.Read(tmp)
+			if n > 0 {
+				raw = append(raw, tmp[:n]...)
+			}
+			if rerr != nil {
+				if len(raw) >= need {
+					return nil
+				}
+				return rerr
+			}
+		}
+		return nil
+	}
+
+	for {
+		if rerr := readAtLeast(recOffset + 5); rerr != nil {
+			return raw, nil, false, rerr
+		}
+		if allowLeadingCCS && !consumedCCS && len(hsBuf) == 0 && raw[recOffset] == 0x14 {
+			if raw[recOffset+1] == 0x03 && raw[recOffset+2] >= 0x01 && raw[recOffset+2] <= 0x03 &&
+				binary.BigEndian.Uint16(raw[recOffset+3:recOffset+5]) == 1 {
+				if rerr := readAtLeast(recOffset + 6); rerr != nil {
+					return raw, nil, false, rerr
+				}
+				if raw[recOffset+5] == 0x01 {
+					recOffset += 6
+					consumedCCS = true
+					continue
+				}
+			}
+			return raw, nil, false, nil
+		}
+		if raw[recOffset] != 0x16 || raw[recOffset+1] != 0x03 {
+			return raw, nil, false, nil
+		}
+		recLen := int(binary.BigEndian.Uint16(raw[recOffset+3 : recOffset+5]))
+		if recLen == 0 {
+			return raw, nil, false, nil
+		}
+		if rerr := readAtLeast(recOffset + 5 + recLen); rerr != nil {
+			return raw, nil, false, rerr
+		}
+		hsBuf = append(hsBuf, raw[recOffset+5:recOffset+5+recLen]...)
+		recOffset += 5 + recLen
+
+		if len(hsBuf) < 4 {
+			continue
+		}
+		if hsBuf[0] != 0x02 { // not ServerHello
+			return raw, nil, false, nil
+		}
+		hsLen := int(hsBuf[1])<<16 | int(hsBuf[2])<<8 | int(hsBuf[3])
+		if hsLen < 2+32 {
+			return raw, nil, false, nil
+		}
+		if len(hsBuf) < 4+2+32 {
+			continue
+		}
+		if !bytes.Equal(hsBuf[6:38], tlsHelloRetryRequestRandom[:]) {
+			return raw, nil, false, nil
+		}
+		// Matched HRR magic random: finish buffering the full HRR handshake
+		// message before forwarding it to the client.
+		if 4+hsLen > maxBytes {
+			return raw, nil, true, fmt.Errorf("TLS HelloRetryRequest (%d bytes) exceeds inspection limit", 4+hsLen)
+		}
+		if len(hsBuf) >= 4+hsLen {
+			if len(hsBuf) > 4+hsLen {
+				return raw, nil, true, errors.New("unexpected trailing handshake data in TLS HelloRetryRequest record")
+			}
+			// Include an immediately coalesced RFC 8446 §D.4 ChangeCipherSpec
+			// record in the HRR flight, while keeping any further bytes in tail
+			// so the post-CH2 server-flight inspection examines them.
+			flightEnd := recOffset
+			if len(raw) >= flightEnd+6 &&
+				raw[flightEnd] == 0x14 &&
+				raw[flightEnd+1] == 0x03 &&
+				raw[flightEnd+2] >= 0x01 && raw[flightEnd+2] <= 0x03 &&
+				binary.BigEndian.Uint16(raw[flightEnd+3:flightEnd+5]) == 1 &&
+				raw[flightEnd+5] == 0x01 {
+				flightEnd += 6
+			}
+			return raw[:flightEnd], raw[flightEnd:], true, nil
 		}
 	}
 }

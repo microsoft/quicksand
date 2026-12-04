@@ -138,6 +138,7 @@ type IngressManager struct {
 	maxTCPConns    int
 	maxUDPSessions int
 	tcpIdleTimeout time.Duration
+	dialTimeout    time.Duration
 
 	mu               sync.Mutex
 	closed           bool
@@ -159,6 +160,7 @@ func NewIngressManager(s *stack.Stack, nicID tcpip.NICID, guestIP netip.Addr, po
 		maxTCPConns:    DefaultMaxIngressTCPConns,
 		maxUDPSessions: DefaultMaxIngressUDPSessions,
 		tcpIdleTimeout: defaultTCPIdleTimeout,
+		dialTimeout:    defaultUpstreamDialTimeout,
 		rules:          make(map[string]*activeIngress),
 		pending:        make(map[string]pendingIngress),
 		canceledOps:    make(map[string]struct{}),
@@ -653,7 +655,9 @@ func (m *IngressManager) serveTCP(
 				entry.untrackConn(c)
 				_ = c.Close()
 			}()
-			guestConn, err := gonet.DialContextTCP(entry.ctx, m.stack, target, ipv4.ProtocolNumber)
+			dialCtx, dialCancel := context.WithTimeout(entry.ctx, m.dialTimeout)
+			guestConn, err := gonet.DialContextTCP(dialCtx, m.stack, target, ipv4.ProtocolNumber)
+			dialCancel()
 			if err != nil {
 				return
 			}

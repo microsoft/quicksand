@@ -192,15 +192,16 @@ type EgressOptions struct {
 	RequestBodyIdleTimeout time.Duration
 	// HTTPResponseHeaderTimeout bounds how long an origin may stay silent before
 	// sending response headers on inspected plain HTTP (0 = unbounded by default).
-	// When 0, a guest TCP RST watcher aborts abandoned flows; however, if a
-	// client pipelines more than maxInspectBytes (16 KiB) of unread request data
-	// behind an in-flight request (filling the inspection buffer so TCP RST
-	// cannot be observed without consuming pipelined bytes), the proxy falls back
-	// to ResponseBodyIdleTimeout as a bounded header deadline.
+	// When 0, a guest TCP RST watcher aborts abandoned flows; however, if the
+	// client half-closes (FIN) or pipelines more than maxInspectBytes (16 KiB)
+	// of unread request data behind an in-flight request (preventing Peek from
+	// observing a subsequent TCP RST), the proxy falls back to
+	// ResponseBodyIdleTimeout as a bounded header deadline.
 	HTTPResponseHeaderTimeout time.Duration
 	// ResponseBodyIdleTimeout bounds silent stalls while streaming an inspected
 	// HTTP response body (default 60s), and also serves as the degraded-watcher
-	// header deadline when pipelined bytes fill the 16 KiB inspection buffer.
+	// header deadline when a client half-closes (FIN) or pipelined bytes fill
+	// the 16 KiB inspection buffer.
 	ResponseBodyIdleTimeout time.Duration
 }
 
@@ -895,11 +896,13 @@ func (h *EgressHandler) proxyDirectTCP(
 			return
 		}
 
-		var clientReader net.Conn = guestConn
+		var ch1Rec, ch1Tail []byte
 		var l7Host string
 		inspected := false
 		if dstPort == 443 {
-			raw, sni, err := ReadTLSClientHello(guestConn, maxInspectBytes, inspectReadTimeout)
+			var sni string
+			var err error
+			ch1Rec, ch1Tail, sni, err = readTLSClientHelloSplit(guestConn, maxInspectBytes, inspectReadTimeout, false)
 			if err != nil {
 				h.policy.RecordEvent(NetworkEvent{
 					Direction: "egress",
@@ -925,7 +928,6 @@ func (h *EgressHandler) proxyDirectTCP(
 			}
 			l7Host = sni
 			inspected = true
-			clientReader = &prefixedConn{Conn: guestConn, prefix: raw}
 		}
 
 		dialCtx, dialCancel := context.WithCancel(h.baseCtx)
@@ -987,15 +989,45 @@ func (h *EgressHandler) proxyDirectTCP(
 			return
 		}
 
-		h.policy.RecordEvent(NetworkEvent{
-			Direction: "egress",
-			Protocol:  "tcp",
-			Target:    dstIP.String(),
-			Port:      dstPort,
-			Allowed:   true,
-			Reason:    allowReason,
-		})
-		spliceBidirectionalWithIdle(clientReader, upstream, h.tcpIdleTimeout)
+		var guestNext net.Conn = guestConn
+		var upstreamNext net.Conn = upstream
+		if inspected {
+			var denyReason string
+			var splice, allowed bool
+			guestNext, upstreamNext, denyReason, splice, allowed = h.inspectTLSHandshake(guestConn, upstream, ch1Rec, ch1Tail, l7Host)
+			if !allowed {
+				h.policy.RecordEvent(NetworkEvent{
+					Direction: "egress",
+					Protocol:  "tcp",
+					Target:    dstIP.String(),
+					Port:      dstPort,
+					Allowed:   false,
+					Reason:    denyReason,
+				})
+				return
+			}
+			h.policy.RecordEvent(NetworkEvent{
+				Direction: "egress",
+				Protocol:  "tcp",
+				Target:    dstIP.String(),
+				Port:      dstPort,
+				Allowed:   true,
+				Reason:    allowReason,
+			})
+			if !splice {
+				return
+			}
+		} else {
+			h.policy.RecordEvent(NetworkEvent{
+				Direction: "egress",
+				Protocol:  "tcp",
+				Target:    dstIP.String(),
+				Port:      dstPort,
+				Allowed:   true,
+				Reason:    allowReason,
+			})
+		}
+		spliceBidirectionalWithIdle(guestNext, upstreamNext, h.tcpIdleTimeout)
 	}()
 }
 
@@ -1134,7 +1166,7 @@ func (h *EgressHandler) proxyDomainTCP(
 			return
 		}
 
-		var clientReader net.Conn = guestConn
+		var ch1Rec, ch1Tail []byte
 		var l7Host string
 		inspected := false
 
@@ -1142,7 +1174,9 @@ func (h *EgressHandler) proxyDomainTCP(
 		// across TCP segments and TLS handshake records and require exact SNI == domain.
 		// Fail closed on missing SNI, non-TLS bytes, truncation, or timeout.
 		if port == 443 {
-			raw, sni, err := ReadTLSClientHello(guestConn, maxInspectBytes, inspectReadTimeout)
+			var sni string
+			var err error
+			ch1Rec, ch1Tail, sni, err = readTLSClientHelloSplit(guestConn, maxInspectBytes, inspectReadTimeout, false)
 			if err != nil {
 				h.policy.RecordEvent(NetworkEvent{
 					Direction: "egress",
@@ -1167,7 +1201,6 @@ func (h *EgressHandler) proxyDomainTCP(
 			}
 			l7Host = sni
 			inspected = true
-			clientReader = &prefixedConn{Conn: guestConn, prefix: raw}
 		}
 
 		dialCtx, dialCancel := context.WithCancel(h.baseCtx)
@@ -1229,16 +1262,141 @@ func (h *EgressHandler) proxyDomainTCP(
 		if dialReason != "" {
 			dec.Reason = dialReason
 		}
-		h.policy.RecordEvent(NetworkEvent{
-			Direction: "egress",
-			Protocol:  "tcp",
-			Target:    domain,
-			Port:      port,
-			Allowed:   true,
-			Reason:    dec.Reason,
-		})
-		spliceBidirectionalWithIdle(clientReader, upstream, h.tcpIdleTimeout)
+		var guestNext net.Conn = guestConn
+		var upstreamNext net.Conn = upstream
+		if inspected {
+			var denyReason string
+			var splice, allowed bool
+			guestNext, upstreamNext, denyReason, splice, allowed = h.inspectTLSHandshake(guestConn, upstream, ch1Rec, ch1Tail, l7Host)
+			if !allowed {
+				h.policy.RecordEvent(NetworkEvent{
+					Direction: "egress",
+					Protocol:  "tcp",
+					Target:    domain,
+					Port:      port,
+					Allowed:   false,
+					Reason:    denyReason,
+				})
+				return
+			}
+			h.policy.RecordEvent(NetworkEvent{
+				Direction: "egress",
+				Protocol:  "tcp",
+				Target:    domain,
+				Port:      port,
+				Allowed:   true,
+				Reason:    dec.Reason,
+			})
+			if !splice {
+				return
+			}
+		} else {
+			h.policy.RecordEvent(NetworkEvent{
+				Direction: "egress",
+				Protocol:  "tcp",
+				Target:    domain,
+				Port:      port,
+				Allowed:   true,
+				Reason:    dec.Reason,
+			})
+		}
+		spliceBidirectionalWithIdle(guestNext, upstreamNext, h.tcpIdleTimeout)
 	}()
+}
+
+// inspectTLSHandshake forwards the already-validated first ClientHello (ch1Rec)
+// to upstream and inspects the server's first handshake record for a TLS 1.3
+// HelloRetryRequest (RFC 8446 §4.1.3). On HRR, it forwards the HRR flight to
+// the guest, reads and validates ClientHello2 (skipping an optional RFC 8446 §D.4
+// ChangeCipherSpec), requires ClientHello2's SNI to match expectedSNI, and
+// rejects any unexpected second HRR before returning wrapped connections for
+// transparent splicing.
+func (h *EgressHandler) inspectTLSHandshake(
+	guestConn net.Conn,
+	upstream net.Conn,
+	ch1Rec []byte,
+	ch1Tail []byte,
+	expectedSNI string,
+) (guestNext net.Conn, upstreamNext net.Conn, denyReason string, splice bool, allowed bool) {
+	serverTimeout := 15 * time.Second
+	if h.upstreamDialTimeout > 0 && h.upstreamDialTimeout < serverTimeout {
+		serverTimeout = h.upstreamDialTimeout
+	}
+	writeAll := func(c net.Conn, data []byte, timeout time.Duration) error {
+		if len(data) == 0 {
+			return nil
+		}
+		if timeout > 0 {
+			_ = c.SetWriteDeadline(time.Now().Add(timeout))
+			defer func() { _ = c.SetWriteDeadline(time.Time{}) }()
+		}
+		for len(data) > 0 {
+			n, err := c.Write(data)
+			data = data[n:]
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if err := writeAll(upstream, ch1Rec, serverTimeout); err != nil {
+		return nil, nil, "", false, true
+	}
+
+	serverFlight, serverTail, isHRR, rerr := readTLSServerFlightForHRR(upstream, maxTLSServerInspectBytes, serverTimeout, false)
+	if !isHRR {
+		if rerr != nil {
+			if len(serverFlight) > 0 {
+				_ = writeAll(guestConn, serverFlight, inspectReadTimeout)
+			}
+			return nil, nil, "", false, true
+		}
+		return wrapPrefixedConn(guestConn, ch1Tail), wrapPrefixedConn(upstream, serverFlight), "", true, true
+	}
+	if rerr != nil {
+		return nil, nil, fmt.Sprintf("TLS HelloRetryRequest inspection failed closed: %v", rerr), false, false
+	}
+
+	// Forward the HRR flight to the guest, then inspect ClientHello2 before any
+	// byte of ClientHello2 reaches upstream.
+	if err := writeAll(guestConn, serverFlight, inspectReadTimeout); err != nil {
+		return nil, nil, fmt.Sprintf("TLS HelloRetryRequest forwarding failed: %v", err), false, false
+	}
+
+	guestWithTail := wrapPrefixedConn(guestConn, ch1Tail)
+	ch2Rec, ch2Tail, sni2, cerr := readTLSClientHelloSplit(guestWithTail, maxInspectBytes, inspectReadTimeout, true)
+	if cerr != nil {
+		return nil, nil, fmt.Sprintf("TLS HRR ClientHello2 inspection failed closed: %v", cerr), false, false
+	}
+	if sni2 != expectedSNI {
+		return nil, nil, fmt.Sprintf("TLS HRR SNI mismatch: ClientHello2 sent %q, expected %q", sni2, expectedSNI), false, false
+	}
+
+	if err := writeAll(upstream, ch2Rec, serverTimeout); err != nil {
+		return nil, nil, "", false, true
+	}
+
+	// RFC 8446 §4.1.4 forbids a second HelloRetryRequest; fail closed if seen.
+	upstreamWithTail := wrapPrefixedConn(upstream, serverTail)
+	server2Flight, _, isHRR2, rerr2 := readTLSServerFlightForHRR(upstreamWithTail, maxTLSServerInspectBytes, serverTimeout, true)
+	if isHRR2 {
+		return nil, nil, "unexpected second TLS HelloRetryRequest rejected", false, false
+	}
+	if rerr2 != nil {
+		if len(server2Flight) > 0 {
+			_ = writeAll(guestConn, server2Flight, inspectReadTimeout)
+		}
+		return nil, nil, "", false, true
+	}
+	return wrapPrefixedConn(guestWithTail, ch2Tail), wrapPrefixedConn(upstreamWithTail, server2Flight), "", true, true
+}
+
+func wrapPrefixedConn(c net.Conn, prefix []byte) net.Conn {
+	if len(prefix) == 0 {
+		return c
+	}
+	return &prefixedConn{Conn: c, prefix: prefix}
 }
 
 // tryDialExplicitCIDRDomainTCP checks whether domain resolves to a candidate IP
@@ -1917,10 +2075,10 @@ func (h *EgressHandler) proxyInspectedHTTP(
 					if perr == nil {
 						continue
 					}
-					if stopPeek.Load() || isNetTimeout(perr) || errors.Is(perr, io.EOF) {
+					if stopPeek.Load() || isNetTimeout(perr) {
 						return
 					}
-					if errors.Is(perr, bufio.ErrBufferFull) {
+					if errors.Is(perr, io.EOF) || errors.Is(perr, bufio.ErrBufferFull) {
 						select {
 						case watcherDegradedCh <- struct{}{}:
 						default:

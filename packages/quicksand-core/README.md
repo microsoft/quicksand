@@ -98,7 +98,7 @@ asyncio.run(main())
 - **Guest users**: Create/delete OS accounts and run commands with user-specific identity and home directories inside one VM
 - **Platform abstraction**: Automatic detection of accelerators and machine types
 - **Save and load**: Save VM disk state to a directory and load it on any machine
-- **File sharing**: CIFS mounts via `quicksand-smb` (pure-Python SMB3 server: an in-process private Unix domain socket listener on macOS/Linux, or loopback TCP listener on Windows with no admin rights required, relayed through `quicksand-net`) and virtio-9p mounts
+- **File sharing**: CIFS mounts via `quicksand-smb` (pure-Python SMB3 server: a dedicated per-sandbox child subprocess on a private Unix domain socket on macOS/Linux, or an in-process loopback TCP listener on Windows with no admin rights required, relayed through `quicksand-net`) and virtio-9p mounts
 - **Performance optimizations**:
   - io_uring disk AIO (~50% lower latency on Linux)
   - IOThreads for better concurrent disk I/O (all platforms)

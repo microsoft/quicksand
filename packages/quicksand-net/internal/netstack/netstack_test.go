@@ -8001,3 +8001,415 @@ func TestRound22Hardening(t *testing.T) {
 		}
 	})
 }
+
+func TestRound24Hardening(t *testing.T) {
+	// 1. Clean client FIN (EOF) after an HTTP request arms a bounded grace timer
+	//    (ResponseBodyIdleTimeout) so legitimate half-closed clients still receive
+	//    delayed responses while silent origins cannot pin TCP flow slots forever.
+	t.Run("HalfClosedHTTPClientGraceAndSilentOriginReclamation", func(t *testing.T) {
+		upLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen upstream: %v", err)
+		}
+		defer upLn.Close()
+
+		reqReceived := make(chan string, 4)
+		upClosed := make(chan struct{}, 4)
+		go func() {
+			for {
+				c, aerr := upLn.Accept()
+				if aerr != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					br := bufio.NewReader(conn)
+					req, rerr := http.ReadRequest(br)
+					if rerr != nil {
+						return
+					}
+					reqReceived <- req.URL.Path
+					switch req.URL.Path {
+					case "/delayed":
+						time.Sleep(60 * time.Millisecond)
+						_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\ndelayed")
+					case "/silent":
+						var b [1]byte
+						_, _ = conn.Read(b[:])
+						select {
+						case upClosed <- struct{}{}:
+						default:
+						}
+					case "/ok":
+						_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+					}
+				}(c)
+			}
+		}()
+
+		inspectTrue := true
+		pol, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "deny",
+			InspectSNI:    &inspectTrue,
+			Egress:        []EgressRule{{Action: "allow", Domains: []string{"fin.example"}, Ports: []int{80}}},
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		res := &stubResolver{records: map[string][]net.IP{"fin.example": {net.IPv4(93, 184, 216, 34)}}}
+		h := NewEgressHandler(pol, NewFakeIPPool(), res, nil, EgressOptions{
+			HTTPResponseHeaderTimeout: 0,
+			ResponseBodyIdleTimeout:   250 * time.Millisecond,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "tcp", upLn.Addr().String())
+			},
+		})
+		defer h.CloseAll()
+
+		tcpPair := func() (*net.TCPConn, net.Conn) {
+			t.Helper()
+			ln, lerr := net.Listen("tcp", "127.0.0.1:0")
+			if lerr != nil {
+				t.Fatalf("listen pair: %v", lerr)
+			}
+			defer ln.Close()
+			srvCh := make(chan net.Conn, 1)
+			go func() {
+				c, _ := ln.Accept()
+				srvCh <- c
+			}()
+			c, derr := net.Dial("tcp", ln.Addr().String())
+			if derr != nil {
+				t.Fatalf("dial pair: %v", derr)
+			}
+			return c.(*net.TCPConn), <-srvCh
+		}
+
+		// (a) Legitimate half-closed client (FIN) receives delayed response within grace.
+		gc1, gs1 := tcpPair()
+		done1 := make(chan struct{})
+		go func() {
+			defer close(done1)
+			h.proxyInspectedHTTP(gs1, "fin.example", netip.Addr{}, 80, "allow")
+		}()
+		_, _ = io.WriteString(gc1, "GET /delayed HTTP/1.1\r\nHost: fin.example\r\n\r\n")
+		_ = gc1.CloseWrite()
+		_ = gc1.SetReadDeadline(time.Now().Add(2 * time.Second))
+		respBytes, rerr := io.ReadAll(gc1)
+		_ = gc1.Close()
+		if rerr != nil {
+			t.Fatalf("read delayed response after CloseWrite: %v", rerr)
+		}
+		if !strings.Contains(string(respBytes), "\r\n\r\ndelayed") {
+			t.Fatalf("expected delayed body, got %q", string(respBytes))
+		}
+		<-reqReceived
+		select {
+		case <-done1:
+		case <-time.After(2 * time.Second):
+			t.Fatal("proxyInspectedHTTP did not exit after delayed half-closed response")
+		}
+
+		// (b) Cleanly closed client (FIN) against a silent origin aborts within
+		//     ResponseBodyIdleTimeout (250ms) and closes upstream.
+		gc2, gs2 := tcpPair()
+		done2 := make(chan struct{})
+		go func() {
+			defer close(done2)
+			h.proxyInspectedHTTP(gs2, "fin.example", netip.Addr{}, 80, "allow")
+		}()
+		_, _ = io.WriteString(gc2, "GET /silent HTTP/1.1\r\nHost: fin.example\r\n\r\n")
+		select {
+		case p := <-reqReceived:
+			if p != "/silent" {
+				t.Fatalf("got path %q, want /silent", p)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("upstream did not receive /silent")
+		}
+		_ = gc2.Close() // clean FIN (no SO_LINGER RST)
+
+		select {
+		case <-upClosed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("upstream remained pinned indefinitely after clean client FIN on silent origin")
+		}
+		select {
+		case <-done2:
+		case <-time.After(2 * time.Second):
+			t.Fatal("proxyInspectedHTTP did not exit after clean client FIN on silent origin")
+		}
+	})
+
+	// 2. TLS 1.3 HelloRetryRequest (HRR) re-inspects ClientHello2 (with optional
+	//    middlebox ChangeCipherSpec) and rejects SNI substitution, pipelined CH2
+	//    substitution, and unexpected second HRR while allowing valid matching HRR.
+	t.Run("TLS13HelloRetryRequestSNIReinspection", func(t *testing.T) {
+		buildServerHelloRecord := func(isHRR bool) []byte {
+			var body bytes.Buffer
+			body.Write([]byte{0x03, 0x03}) // legacy_version TLS 1.2
+			if isHRR {
+				body.Write(tlsHelloRetryRequestRandom[:])
+			} else {
+				body.Write(bytes.Repeat([]byte{0x42}, 32))
+			}
+			body.WriteByte(0)              // session_id len
+			body.Write([]byte{0x13, 0x01}) // TLS_AES_128_GCM_SHA256
+			body.WriteByte(0)              // compression_method
+			body.Write([]byte{0x00, 0x00}) // extensions len 0
+
+			hs := make([]byte, 4+body.Len())
+			hs[0] = 0x02 // ServerHello
+			hs[1] = byte(body.Len() >> 16)
+			hs[2] = byte(body.Len() >> 8)
+			hs[3] = byte(body.Len())
+			copy(hs[4:], body.Bytes())
+
+			rec := make([]byte, 5+len(hs))
+			rec[0] = 0x16
+			rec[1] = 0x03
+			rec[2] = 0x03
+			rec[3] = byte(len(hs) >> 8)
+			rec[4] = byte(len(hs))
+			copy(rec[5:], hs)
+			return rec
+		}
+
+		ccsRec := []byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}
+		hrrRec := buildServerHelloRecord(true)
+		normalSHRec := buildServerHelloRecord(false)
+		chAllowed := buildRawClientHelloRecord(buildSNIExt("allowed.example"), -1, nil)
+		chAttacker := buildRawClientHelloRecord(buildSNIExt("attacker.example"), -1, nil)
+
+		pol, err := NewPolicyEngine(PolicyConfig{DefaultEgress: "deny"})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		h := NewEgressHandler(pol, NewFakeIPPool(), &stubResolver{}, nil, EgressOptions{
+			UpstreamDialTimeout: 2 * time.Second,
+		})
+
+		// (a) HRR followed by CCS + CH2 with different SNI -> fail closed, CH2 never sent upstream.
+		gClient, gProxy := net.Pipe()
+		uProxy, uServer := net.Pipe()
+		upstreamGotCH2 := make(chan bool, 1)
+		go func() {
+			defer uServer.Close()
+			buf := make([]byte, len(chAllowed))
+			if _, rerr := io.ReadFull(uServer, buf); rerr != nil {
+				upstreamGotCH2 <- false
+				return
+			}
+			_, _ = uServer.Write(append(append([]byte(nil), hrrRec...), ccsRec...))
+			extra := make([]byte, 1)
+			n, _ := uServer.Read(extra)
+			upstreamGotCH2 <- (n > 0)
+		}()
+		go func() {
+			defer gClient.Close()
+			_, _ = gClient.Write(chAllowed)
+			// Read HRR + server CCS, then send client CCS + malicious CH2.
+			hrrBuf := make([]byte, len(hrrRec)+len(ccsRec))
+			_, _ = io.ReadFull(gClient, hrrBuf)
+			_, _ = gClient.Write(append(append([]byte(nil), ccsRec...), chAttacker...))
+		}()
+
+		ch1Rec, ch1Tail, sni1, err := readTLSClientHelloSplit(gProxy, maxInspectBytes, inspectReadTimeout, false)
+		if err != nil || sni1 != "allowed.example" {
+			t.Fatalf("CH1 split = (%q, %v), want allowed.example", sni1, err)
+		}
+		_, _, denyReason, _, allowed := h.inspectTLSHandshake(gProxy, uProxy, ch1Rec, ch1Tail, sni1)
+		_ = gProxy.Close()
+		_ = uProxy.Close()
+		if allowed || !strings.Contains(denyReason, "TLS HRR SNI mismatch") {
+			t.Fatalf("HRR SNI substitution: allowed=%v reason=%q, want denied mismatch", allowed, denyReason)
+		}
+		if <-upstreamGotCH2 {
+			t.Fatal("malicious ClientHello2 bytes were forwarded to upstream!")
+		}
+
+		// (b) Pipelined CH1(allowed) + CH2(attacker) in one write -> CH2 held back & rejected on HRR.
+		gClient2, gProxy2 := net.Pipe()
+		uProxy2, uServer2 := net.Pipe()
+		upstreamGotPipelinedCH2 := make(chan bool, 1)
+		go func() {
+			defer uServer2.Close()
+			buf := make([]byte, len(chAllowed))
+			if _, rerr := io.ReadFull(uServer2, buf); rerr != nil {
+				upstreamGotPipelinedCH2 <- false
+				return
+			}
+			_, _ = uServer2.Write(hrrRec)
+			extra := make([]byte, 1)
+			n, _ := uServer2.Read(extra)
+			upstreamGotPipelinedCH2 <- (n > 0)
+		}()
+		go func() {
+			defer gClient2.Close()
+			pipelined := append(append([]byte(nil), chAllowed...), chAttacker...)
+			_, _ = gClient2.Write(pipelined)
+			_, _ = io.Copy(io.Discard, gClient2)
+		}()
+
+		ch1Rec2, ch1Tail2, sni1_2, err := readTLSClientHelloSplit(gProxy2, maxInspectBytes, inspectReadTimeout, false)
+		if err != nil || sni1_2 != "allowed.example" {
+			t.Fatalf("pipelined CH1 split = (%q, %v), want allowed.example", sni1_2, err)
+		}
+		_, _, denyReason2, _, allowed2 := h.inspectTLSHandshake(gProxy2, uProxy2, ch1Rec2, ch1Tail2, sni1_2)
+		_ = gProxy2.Close()
+		_ = uProxy2.Close()
+		if allowed2 || !strings.Contains(denyReason2, "TLS HRR SNI mismatch") {
+			t.Fatalf("pipelined HRR SNI substitution: allowed=%v reason=%q", allowed2, denyReason2)
+		}
+		if <-upstreamGotPipelinedCH2 {
+			t.Fatal("pipelined malicious ClientHello2 bytes reached upstream!")
+		}
+
+		// (c) Legitimate HRR with matching CH2 SNI succeeds and splices cleanly.
+		gClient3, gProxy3 := net.Pipe()
+		uProxy3, uServer3 := net.Pipe()
+		go func() {
+			defer uServer3.Close()
+			b1 := make([]byte, len(chAllowed))
+			if _, rerr := io.ReadFull(uServer3, b1); rerr != nil {
+				return
+			}
+			_, _ = uServer3.Write(hrrRec)
+			b2 := make([]byte, len(ccsRec)+len(chAllowed))
+			if _, rerr := io.ReadFull(uServer3, b2); rerr != nil {
+				return
+			}
+			// Send delayed server CCS + real ServerHello + app data.
+			_, _ = uServer3.Write(append(append(append([]byte(nil), ccsRec...), normalSHRec...), []byte("DONE")...))
+		}()
+		clientDone := make(chan string, 1)
+		go func() {
+			defer gClient3.Close()
+			_, _ = gClient3.Write(chAllowed)
+			hrrBuf := make([]byte, len(hrrRec))
+			if _, rerr := io.ReadFull(gClient3, hrrBuf); rerr != nil {
+				clientDone <- "err:" + rerr.Error()
+				return
+			}
+			_, _ = gClient3.Write(append(append([]byte(nil), ccsRec...), chAllowed...))
+			rest, _ := io.ReadAll(gClient3)
+			clientDone <- string(rest)
+		}()
+
+		ch1Rec3, ch1Tail3, sni1_3, err := readTLSClientHelloSplit(gProxy3, maxInspectBytes, inspectReadTimeout, false)
+		if err != nil || sni1_3 != "allowed.example" {
+			t.Fatalf("valid HRR CH1 split = (%q, %v)", sni1_3, err)
+		}
+		gNext, uNext, denyReason3, splice3, allowed3 := h.inspectTLSHandshake(gProxy3, uProxy3, ch1Rec3, ch1Tail3, sni1_3)
+		if !allowed3 || !splice3 || denyReason3 != "" {
+			_ = gProxy3.Close()
+			_ = uProxy3.Close()
+			t.Fatalf("valid HRR failed: allowed=%v splice=%v reason=%q", allowed3, splice3, denyReason3)
+		}
+		spliceBidirectionalWithIdle(gNext, uNext, 2*time.Second)
+		_ = gProxy3.Close()
+		_ = uProxy3.Close()
+		gotRest := <-clientDone
+		if !strings.HasSuffix(gotRest, "DONE") {
+			t.Fatalf("valid HRR client did not receive final payload: %q", gotRest)
+		}
+
+		// (d) Unexpected second HRR after valid CH2 fails closed.
+		gClient4, gProxy4 := net.Pipe()
+		uProxy4, uServer4 := net.Pipe()
+		go func() {
+			defer uServer4.Close()
+			b1 := make([]byte, len(chAllowed))
+			if _, rerr := io.ReadFull(uServer4, b1); rerr != nil {
+				return
+			}
+			_, _ = uServer4.Write(hrrRec)
+			b2 := make([]byte, len(chAllowed))
+			if _, rerr := io.ReadFull(uServer4, b2); rerr != nil {
+				return
+			}
+			_, _ = uServer4.Write(hrrRec) // illegal 2nd HRR
+		}()
+		go func() {
+			defer gClient4.Close()
+			_, _ = gClient4.Write(chAllowed)
+			hrrBuf := make([]byte, len(hrrRec))
+			if _, rerr := io.ReadFull(gClient4, hrrBuf); rerr != nil {
+				return
+			}
+			_, _ = gClient4.Write(chAllowed)
+			_, _ = io.Copy(io.Discard, gClient4)
+		}()
+		ch1Rec4, ch1Tail4, sni1_4, err := readTLSClientHelloSplit(gProxy4, maxInspectBytes, inspectReadTimeout, false)
+		if err != nil {
+			t.Fatalf("2nd HRR CH1 split: %v", err)
+		}
+		_, _, denyReason4, _, allowed4 := h.inspectTLSHandshake(gProxy4, uProxy4, ch1Rec4, ch1Tail4, sni1_4)
+		_ = gProxy4.Close()
+		_ = uProxy4.Close()
+		if allowed4 || !strings.Contains(denyReason4, "second TLS HelloRetryRequest") {
+			t.Fatalf("2nd HRR: allowed=%v reason=%q, want rejected", allowed4, denyReason4)
+		}
+	})
+
+	// 3. Ingress guest TCP dial is bounded by IngressManager.dialTimeout so
+	//    silently dropped SYNs do not hold tcpSem slots for ~2 minutes.
+	t.Run("IngressGuestDialBoundedByDialTimeout", func(t *testing.T) {
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r24-dial-token",
+			Policy:        PolicyConfig{DefaultEgress: "deny"},
+		}, EngineOptions{SkipQemuLink: true})
+		if err != nil {
+			t.Fatalf("StartEngine: %v", err)
+		}
+		defer eng.Close()
+
+		eng.Ingress.dialTimeout = 150 * time.Millisecond
+		eng.Ingress.maxTCPConns = 1
+
+		spec, err := eng.Ingress.Add(IngressSpec{
+			ID:        "drop-syn",
+			HostAddr:  "127.0.0.1",
+			HostPort:  0,
+			GuestPort: 9999,
+			Protocol:  "tcp",
+		})
+		if err != nil {
+			t.Fatalf("Ingress.Add: %v", err)
+		}
+
+		// With SkipQemuLink=true, guest SYNs are silently blackholed; dial must
+		// time out near 150ms and release the single tcpSem slot.
+		start := time.Now()
+		c1, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", spec.HostPort), time.Second)
+		if err != nil {
+			t.Fatalf("dial ingress 1: %v", err)
+		}
+		_ = c1.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var buf [1]byte
+		_, _ = c1.Read(buf[:])
+		_ = c1.Close()
+		elapsed := time.Since(start)
+		if elapsed > 1500*time.Millisecond {
+			t.Fatalf("ingress blackholed dial took %v, want bounded near 150ms", elapsed)
+		}
+
+		// Second connect must be accepted (slot released) rather than hitting
+		// the 1-slot tcpSem cap.
+		c2, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", spec.HostPort), time.Second)
+		if err != nil {
+			t.Fatalf("dial ingress 2: %v", err)
+		}
+		_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, _ = c2.Read(buf[:])
+		_ = c2.Close()
+
+		for _, ev := range eng.Policy.Events() {
+			if ev.Direction == "ingress" && !ev.Allowed && strings.Contains(ev.Reason, "connection limit reached") {
+				t.Fatalf("tcpSem slot was not released after dial timeout: %+v", ev)
+			}
+		}
+	})
+}

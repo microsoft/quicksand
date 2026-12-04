@@ -14,7 +14,7 @@ Sandbox(
 CIFS mounts don't add any QEMU flags for the mount itself. Instead, `quicksand-net` intercepts guest TCP connections to `10.0.2.100:445` and relays them to Quicksand's pure-Python SMB3 server (`quicksand-smb`):
 
 - **macOS/Linux**: runs in a dedicated per-sandbox child subprocess (`python -m quicksand_smb --unix-socket ...`) listening on a private mode-0600 Unix domain socket (zero host TCP ports), keeping SMB frame parsing, Python GIL, memory, and open file descriptors isolated from the host orchestrator process.
-- **Windows**: runs in-process on a persistent loopback (`127.0.0.1`) TCP listener (no Administrator rights required), bounded by per-server connection, frame-size, and open-FD caps. On Windows, if a workload mounts host directories into untrusted guests and requires strict out-of-process filesystem serving, prefer `Mount(..., type="9p")` or opt into native Windows SMB (`QUICKSAND_WINDOWS_NATIVE_SMB=1`).
+- **Windows**: runs in-process on a persistent loopback (`127.0.0.1`) TCP listener (no Administrator rights required), bounded by per-server connection, frame-size, and open-FD caps. On Windows, if a workload mounts host directories into untrusted guests and requires strict out-of-process filesystem serving, opt into native Windows SMB (`QUICKSAND_WINDOWS_NATIVE_SMB=1`).
 
 The guest agent then mounts the share directly via Linux's `mount(2)` syscall (when the agent advertises the `mount` capability, which removes any need for `/bin/mount` or `mount.cifs` in pristine images), falling back to a shell command on older packaged images:
 

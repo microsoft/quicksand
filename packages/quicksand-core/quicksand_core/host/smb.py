@@ -28,6 +28,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -328,6 +329,15 @@ class QuicksandSMBServer(_ConfigBackedSMBServer):
         )
 
 
+@dataclass(eq=False)
+class _SMBServerGeneration:
+    """Per-start worker ownership so deferred cleanup survives stop()/start() retries."""
+
+    temp_dir: Path | None = None
+    threads: set[threading.Thread] = field(default_factory=set)
+    stopped: bool = False
+
+
 class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
     """Pure-Python SMB3 server listening on an ephemeral loopback TCP port.
 
@@ -365,9 +375,13 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
         self._conn_lock = threading.Lock()
         self._active_conns: set[socket.socket] = set()
         self._conn_threads: set[threading.Thread] = set()
-        self._deferred_cleanup: bool = False
-        self._deferred_temp_dir: Path | None = None
-        self._deferred_config_path: Path | None = None
+        self._current_gen: _SMBServerGeneration | None = None
+        self._retired_gens: set[_SMBServerGeneration] = set()
+
+    @property
+    def _deferred_cleanup(self) -> bool:
+        with self._conn_lock:
+            return bool(self._retired_gens)
 
     @property
     def port(self) -> int:
@@ -424,18 +438,20 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
         )
 
     def start(self) -> None:
-        with self._conn_lock:
-            self._deferred_cleanup = False
-            self._deferred_temp_dir = None
-            self._deferred_config_path = None
         super().start()
         self._fd_budget = create_server_fd_budget(self._max_open_fds)
         sock = self._bind_server_socket()
         sock.settimeout(0.2)
         self._server_sock = sock
         self._stopping.clear()
+        gen = _SMBServerGeneration(temp_dir=self._temp_dir)
+        with self._conn_lock:
+            self._current_gen = gen
         self._accept_thread = threading.Thread(
-            target=self._accept_loop, args=(sock,), name="quicksand-smb-accept", daemon=True
+            target=self._accept_loop,
+            args=(sock, gen),
+            name="quicksand-smb-accept",
+            daemon=True,
         )
         self._accept_thread.start()
         self._log_started()
@@ -472,19 +488,28 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
             t.join(timeout=remaining)
 
         deferred_cleanup = False
+        surviving_count = 0
         with self._conn_lock:
             self._active_conns.clear()
-            surviving = {t for t in self._conn_threads if t.is_alive()}
-            self._conn_threads = surviving
-            if surviving:
-                # A stalled worker may still hold config_lock(self._config_path).
-                # Skip synchronous _write_config({}) so Sandbox teardown does not
-                # deadlock waiting on host I/O; the last exiting worker removes
-                # the temp directory once it unwinds.
-                deferred_cleanup = True
-                self._deferred_cleanup = True
-                self._deferred_temp_dir = self._temp_dir
-                self._deferred_config_path = self._config_path
+            self._conn_threads = {t for t in self._conn_threads if t.is_alive()}
+            gen = self._current_gen
+            self._current_gen = None
+            if gen is not None:
+                gen.threads = {t for t in gen.threads if t.is_alive()}
+                gen.stopped = True
+                if gen.threads:
+                    # A stalled worker may still hold config_lock(self._config_path).
+                    # Skip synchronous _write_config({}) so Sandbox teardown does not
+                    # deadlock waiting on host I/O; the last exiting worker of this
+                    # generation removes its temp directory once it unwinds.
+                    deferred_cleanup = True
+                    surviving_count = len(gen.threads)
+                    self._retired_gens.add(gen)
+                    # Untrack already-retired workers from _conn_threads so
+                    # subsequent stop() calls don't re-wait 2s on old generations.
+                    self._conn_threads.difference_update(gen.threads)
+                else:
+                    gen.temp_dir = None
 
         self._cleanup_server_socket()
         self._port_value = 0
@@ -492,7 +517,7 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
             logger.warning(
                 "%d SMB worker thread(s) still active after stop deadline; "
                 "deferring config directory cleanup until workers exit",
-                len(surviving),
+                surviving_count,
             )
             with self._lock:
                 self._shares.clear()
@@ -505,9 +530,12 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
         # Reached directly via the slirp gateway or quicksand-net guest_forward.
         return None
 
-    def _accept_loop(self, sock: socket.socket) -> None:
+    def _accept_loop(self, sock: socket.socket, gen: _SMBServerGeneration | None = None) -> None:
         from quicksand_smb import SMBConfig, serve_socket
 
+        active_gen = (
+            gen if gen is not None else (self._current_gen or _SMBServerGeneration(temp_dir=None))
+        )
         last_transient_log = 0.0
         while not self._stopping.is_set():
             try:
@@ -548,6 +576,7 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
             def _serve(
                 conn: socket.socket = conn,
                 cfg_path: str | None = config_path_str,
+                generation: _SMBServerGeneration = active_gen,
             ) -> None:
                 try:
                     if cfg_path is None:
@@ -566,13 +595,15 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
                         conn.close()
                     cleanup_dir: Path | None = None
                     with self._conn_lock:
+                        cur = threading.current_thread()
                         self._active_conns.discard(conn)
-                        self._conn_threads.discard(threading.current_thread())
-                        if self._deferred_cleanup and not self._conn_threads:
-                            cleanup_dir = self._deferred_temp_dir
-                            self._deferred_cleanup = False
-                            self._deferred_temp_dir = None
-                            self._deferred_config_path = None
+                        self._conn_threads.discard(cur)
+                        generation.threads.discard(cur)
+                        if generation.stopped and not generation.threads:
+                            self._retired_gens.discard(generation)
+                            if generation.temp_dir is not None:
+                                cleanup_dir = generation.temp_dir
+                                generation.temp_dir = None
                     if cleanup_dir is not None:
                         shutil.rmtree(cleanup_dir, ignore_errors=True)
 
@@ -584,11 +615,13 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
                         conn.close()
                     break
                 self._conn_threads.add(t)
+                active_gen.threads.add(t)
             try:
                 t.start()
             except RuntimeError as exc:
                 with self._conn_lock:
                     self._conn_threads.discard(t)
+                    active_gen.threads.discard(t)
                     self._active_conns.discard(conn)
                 with contextlib.suppress(OSError):
                     conn.close()

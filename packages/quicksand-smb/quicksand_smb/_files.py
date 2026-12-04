@@ -111,6 +111,7 @@ GENERIC_WRITE = 0x40000000
 GENERIC_ALL = 0x10000000
 MAXIMUM_ALLOWED = 0x02000000
 
+_READ_ACCESS_MASK = FILE_READ_DATA | GENERIC_READ | GENERIC_ALL
 _ARBITRARY_WRITE_ACCESS_MASK = FILE_WRITE_DATA | GENERIC_WRITE | GENERIC_ALL
 _FD_WRITE_ACCESS_MASK = _ARBITRARY_WRITE_ACCESS_MASK | FILE_APPEND_DATA
 _WRITE_ACCESS_MASK = (
@@ -245,6 +246,7 @@ class HandleInfo:
     is_dir: bool
     tree_id: int
     readonly: bool
+    can_read: bool = True
     can_write: bool = False
     can_append: bool = False
     delete_on_close: bool = False
@@ -445,6 +447,7 @@ def handle_create(
     ):
         return build_error_response(req.header, STATUS_ACCESS_DENIED)
 
+    explicit_read = bool(desired_access & _READ_ACCESS_MASK)
     explicit_write = bool(desired_access & _ARBITRARY_WRITE_ACCESS_MASK)
     explicit_append = bool(desired_access & FILE_APPEND_DATA)
     maximum_allowed_only = (
@@ -453,6 +456,7 @@ def handle_create(
         and not explicit_write
         and not explicit_append
     )
+    can_read = True
     can_write = (not share_readonly) and (explicit_write or bool(desired_access & MAXIMUM_ALLOWED))
     can_append = (not share_readonly) and (explicit_append or can_write)
     if create_disposition in (FILE_OVERWRITE, FILE_OVERWRITE_IF) and not can_write:
@@ -580,14 +584,14 @@ def handle_create(
                     )
                 ):
                     # MAXIMUM_ALLOWED grants the highest rights the host permits:
-                    # fall back to O_RDONLY with write/append disabled when a
-                    # readable file on a writable share is not host-writable.
+                    # try O_RDONLY first (when a readable file on a writable share
+                    # is not host-writable), then O_WRONLY when no explicit read
+                    # right was requested (e.g. a mode-0200 write-only host file).
                     try:
                         fd = os.open(str(target), os.O_RDONLY | _O_BINARY | _O_NONBLOCK)
+                        can_read = True
                         can_write = False
                         can_append = False
-                    except PermissionError:
-                        return build_error_response(req.header, STATUS_ACCESS_DENIED)
                     except FileNotFoundError:
                         # Original O_RDWR|O_CREAT failed with permission denied
                         # on a non-existent file (e.g. non-writable directory).
@@ -597,9 +601,39 @@ def handle_create(
                     except OSError as ro_exc:
                         if ro_exc.errno in (errno.EMFILE, errno.ENFILE):
                             return build_error_response(req.header, STATUS_TOO_MANY_OPENED_FILES)
-                        if ro_exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS, errno.ENXIO):
+                        ro_perm_denied = isinstance(ro_exc, PermissionError) or ro_exc.errno in (
+                            errno.EACCES,
+                            errno.EPERM,
+                        )
+                        if ro_perm_denied and not explicit_read:
+                            try:
+                                fd = os.open(str(target), os.O_WRONLY | _O_BINARY | _O_NONBLOCK)
+                                can_read = False
+                                can_write = True
+                                can_append = True
+                            except PermissionError:
+                                return build_error_response(req.header, STATUS_ACCESS_DENIED)
+                            except FileNotFoundError:
+                                return build_error_response(req.header, STATUS_ACCESS_DENIED)
+                            except IsADirectoryError:
+                                return build_error_response(req.header, STATUS_FILE_IS_A_DIRECTORY)
+                            except OSError as wo_exc:
+                                if wo_exc.errno in (errno.EMFILE, errno.ENFILE):
+                                    return build_error_response(
+                                        req.header, STATUS_TOO_MANY_OPENED_FILES
+                                    )
+                                if wo_exc.errno in (
+                                    errno.EACCES,
+                                    errno.EPERM,
+                                    errno.EROFS,
+                                    errno.ENXIO,
+                                ):
+                                    return build_error_response(req.header, STATUS_ACCESS_DENIED)
+                                return build_error_response(req.header, STATUS_NO_SUCH_FILE)
+                        elif ro_perm_denied or ro_exc.errno in (errno.EROFS, errno.ENXIO):
                             return build_error_response(req.header, STATUS_ACCESS_DENIED)
-                        return build_error_response(req.header, STATUS_NO_SUCH_FILE)
+                        else:
+                            return build_error_response(req.header, STATUS_NO_SUCH_FILE)
                 elif isinstance(exc, PermissionError) or exc.errno in (
                     errno.EACCES,
                     errno.EPERM,
@@ -673,6 +707,7 @@ def handle_create(
             is_dir=is_dir,
             tree_id=tree_id,
             readonly=share_readonly,
+            can_read=can_read,
             can_write=can_write,
             can_append=can_append,
             delete_on_close=delete_on_close,
@@ -827,7 +862,7 @@ def handle_read(req: SMBRequest, handles: HandleManager) -> bytes:
     if info.is_dir:
         return build_error_response(req.header, STATUS_FILE_IS_A_DIRECTORY)
 
-    if info.fd < 0:
+    if info.fd < 0 or not info.can_read:
         return build_error_response(req.header, STATUS_ACCESS_DENIED)
 
     if length > MAX_READ_SIZE:

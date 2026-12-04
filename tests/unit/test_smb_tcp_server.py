@@ -6,6 +6,7 @@ pure-Python SMB3 implementation over a socket, independent of any VM.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import socket
 import struct
@@ -1448,6 +1449,23 @@ class TestInProcessHardening:
         assert srv._deferred_cleanup is True
         assert temp_dir.exists()
 
+        # A second stop() while the stalled worker is still alive must not
+        # overwrite the deferred temp directory or leak it.
+        srv.stop()
+        assert srv._deferred_cleanup is True
+        assert temp_dir.exists()
+
+        # Restarting and stopping a new generation while the old worker is
+        # still alive must clean up the new generation independently without
+        # losing track of the original generation's deferred temp directory.
+        srv.start()
+        temp_dir2 = srv._temp_dir
+        assert temp_dir2 is not None and temp_dir2 != temp_dir
+        srv.stop()
+        assert not temp_dir2.exists()
+        assert srv._deferred_cleanup is True
+        assert temp_dir.exists()
+
         # Releasing the worker triggers deferred cleanup inside _serve's finally block.
         release_worker.set()
         deadline = time.monotonic() + 2.0
@@ -1749,6 +1767,131 @@ class TestInProcessHardening:
         finally:
             hm.close_all()
         assert hm.fd_budget.in_use == 0
+
+    def test_maximum_allowed_falls_back_to_write_only_on_write_only_host_file(self, tmp_path):
+        """MAXIMUM_ALLOWED opens a write-only host file via O_WRONLY; writes pass, reads fail."""
+        import errno
+
+        from quicksand_smb._files import (
+            FILE_OPEN,
+            FILE_READ_DATA,
+            MAXIMUM_ALLOWED,
+            HandleManager,
+            OpenFileBudget,
+            handle_create,
+            handle_read,
+            handle_write,
+        )
+        from quicksand_smb._protocol import SMBRequest, parse_header
+        from quicksand_smb._status import STATUS_ACCESS_DENIED, STATUS_SUCCESS
+
+        target = tmp_path / "wo-host.txt"
+        target.write_bytes(b"initial")
+        hm = HandleManager(fd_budget=OpenFileBudget(limit=8))
+        real_open = os.open
+
+        # Use real mode 0o200 on non-root POSIX; simulate EACCES on O_RDWR/O_RDONLY
+        # under root or Windows where chmod(0o200) does not restrict owner reads.
+        use_real_chmod = os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0
+        if use_real_chmod:
+            target.chmod(0o200)
+
+        def _deny_read_open(path: str, flags: int, mode: int = 0o777):
+            accmode = flags & os.O_ACCMODE
+            if accmode in (os.O_RDWR, os.O_RDONLY):
+                raise PermissionError(errno.EACCES, "Permission denied", path)
+            return real_open(path, flags, mode)
+
+        def _create(name: str, access: int, disp: int) -> bytes:
+            nb = name.encode("utf-16-le")
+            hdr = _smb_header(Command.CREATE)
+            body = (
+                struct.pack(
+                    "<HBBIqQIIIIIHHII",
+                    57,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    access,
+                    0,
+                    7,
+                    disp,
+                    0,
+                    64 + 56,
+                    len(nb),
+                    0,
+                    0,
+                )
+                + nb
+            )
+            return handle_create(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                tmp_path,
+                False,
+                hm,
+                1,
+            )
+
+        patch_ctx = (
+            contextlib.nullcontext()
+            if use_real_chmod
+            else patch("quicksand_smb._files.os.open", side_effect=_deny_read_open)
+        )
+        try:
+            with patch_ctx:
+                # 1. MAXIMUM_ALLOWED-only open falls back to O_WRONLY.
+                resp = _create("wo-host.txt", MAXIMUM_ALLOWED, FILE_OPEN)
+                assert struct.unpack_from("<I", resp, 8)[0] == STATUS_SUCCESS
+                fid = resp[64 + 64 : 64 + 80]
+                info = hm.get(fid)
+                assert info is not None
+                assert info.can_read is False
+                assert info.can_write is True
+                assert info.can_append is True
+
+                # WRITE succeeds.
+                write_hdr = _smb_header(Command.WRITE)
+                write_body = (
+                    struct.pack("<HHIQ16sIIHHI", 49, 64 + 48, 4, 0, fid, 0, 0, 0, 0, 0) + b"DONE"
+                )
+                write_resp = handle_write(
+                    SMBRequest(
+                        header=parse_header(write_hdr),
+                        payload=write_body,
+                        raw=write_hdr + write_body,
+                    ),
+                    hm,
+                )
+                assert struct.unpack_from("<I", write_resp, 8)[0] == STATUS_SUCCESS
+
+                # READ is denied because only write access was granted.
+                read_hdr = _smb_header(Command.READ)
+                read_body = (
+                    struct.pack("<HBBIQ", 49, 0, 0, 64, 0)
+                    + fid
+                    + struct.pack("<IIIHH", 0, 0, 0, 0, 0)
+                )
+                read_resp = handle_read(
+                    SMBRequest(
+                        header=parse_header(read_hdr), payload=read_body, raw=read_hdr + read_body
+                    ),
+                    hm,
+                )
+                assert struct.unpack_from("<I", read_resp, 8)[0] == STATUS_ACCESS_DENIED
+
+                # 2. Explicit FILE_READ_DATA | MAXIMUM_ALLOWED does NOT silently drop read right.
+                resp_explicit_read = _create(
+                    "wo-host.txt", FILE_READ_DATA | MAXIMUM_ALLOWED, FILE_OPEN
+                )
+                assert struct.unpack_from("<I", resp_explicit_read, 8)[0] == STATUS_ACCESS_DENIED
+        finally:
+            hm.close_all()
+            if use_real_chmod:
+                target.chmod(0o600)
+        assert hm.fd_budget.in_use == 0
+        assert target.read_bytes().startswith(b"DONE")
 
     def test_tcp_server_recovers_when_worker_thread_start_fails(self, tmp_path):
         """Thread.start() RuntimeError cleans up, keeps accepting, and stops cleanly."""
