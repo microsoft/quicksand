@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -722,9 +724,8 @@ async def test_legacy_desktop_wheel_and_save_readiness_behavior(tmp_path, monkey
     assert isinstance(pkg_cmds[0], str)
     assert "while [ ! -f /run/quicksand/desktop-ready ]" in pkg_cmds[0]
 
-    # 2. Restored save checks executable /etc/quicksand/boot for desktop-ready touch
-    # (never short-circuiting on /etc/quicksand/desktop-readiness alone, so replacing
-    # the boot hook in a saved desktop image will not hang on restore).
+    # 2. Restored save verifies /etc/quicksand/desktop-readiness hash if present,
+    # and falls back to exact stock readiness command for legacy wheel saves.
     save_sb = _make_sb("local", "my-save", [disk, overlay], is_save=True)
     save_cmds: list[object] = []
 
@@ -737,8 +738,9 @@ async def test_legacy_desktop_wheel_and_save_readiness_behavior(tmp_path, monkey
     assert len(save_cmds) == 2
     probe = save_cmds[0]
     assert isinstance(probe, list) and probe[:2] == ["/bin/sh", "-c"]
-    assert "/etc/quicksand/desktop-readiness" not in str(probe[2])
-    assert "touch /run/quicksand/desktop-ready" in str(probe[2])
+    assert "/etc/quicksand/desktop-readiness" in str(probe[2])
+    assert "sha256sum" in str(probe[2])
+    assert "mkdir -p /run/quicksand && touch /run/quicksand/desktop-ready" in str(probe[2])
 
     # 3. Direct call from a legacy wheel wrapper (check_boot_hook=True, default
     # allow_legacy_save_hook) derives allow_legacy_save_hook from self._image.is_save.
@@ -746,12 +748,11 @@ async def test_legacy_desktop_wheel_and_save_readiness_behavior(tmp_path, monkey
     await save_sb._wait_for_shipped_desktop(30.0, check_boot_hook=True)
     assert len(save_cmds) == 2
     save_probe = save_cmds[0]
-    assert isinstance(save_probe, list) and "touch /run/quicksand/desktop-ready" in str(
-        save_probe[2]
-    )
+    assert isinstance(save_probe, list)
+    assert "mkdir -p /run/quicksand && touch /run/quicksand/desktop-ready" in str(save_probe[2])
 
-    # 4. Fresh OCI/custom image requires BOTH /etc/quicksand/desktop-readiness AND
-    # a boot hook touching desktop-ready.
+    # 4. Fresh OCI/custom image requires /etc/quicksand/desktop-readiness matching
+    # the SHA-256 of /etc/quicksand/boot (no legacy fallback).
     fresh_sb = _make_sb("local", "custom-oci", [disk], is_save=False)
     fresh_cmds: list[object] = []
 
@@ -765,46 +766,72 @@ async def test_legacy_desktop_wheel_and_save_readiness_behavior(tmp_path, monkey
     fresh_probe = fresh_cmds[0]
     assert isinstance(fresh_probe, list)
     assert "/etc/quicksand/desktop-readiness" in str(fresh_probe[2])
-    assert "touch /run/quicksand/desktop-ready" in str(fresh_probe[2])
+    assert "mkdir -p /run/quicksand && touch /run/quicksand/desktop-ready" not in str(
+        fresh_probe[2]
+    )
 
-    # 5. Execute the real probe logic in /bin/sh when available: disabled/replaced
-    # hooks (no-op, commented-out touch, or renamed target) must return exit_code=1.
-    if Path("/bin/sh").exists():
+    # 5. Execute the real probe logic in /bin/sh when sha256sum is available.
+    if Path("/bin/sh").exists() and shutil.which("sha256sum"):
         etc_dir = tmp_path / "etc-quicksand"
         etc_dir.mkdir()
         marker = etc_dir / "desktop-readiness"
         hook = etc_dir / "boot"
-        marker.write_text("1\n", encoding="utf-8")
 
+        def _run_probe(script: str) -> int:
+            localized = script.replace("/etc/quicksand/desktop-readiness", str(marker)).replace(
+                "/etc/quicksand/boot", str(hook)
+            )
+            return subprocess.run(["/bin/sh", "-c", localized], check=False).returncode
+
+        # a) Shipped OCI desktop boot hooks with matching SHA-256 marker -> 0.
+        for name in ("alpine-desktop", "ubuntu-desktop"):
+            real_hook = (
+                build_oci_image.REPO_ROOT / build_oci_image.OCI_IMAGES[name].context_dir / "boot"
+            ).read_text(encoding="utf-8")
+            real_sha = hashlib.sha256(real_hook.encode()).hexdigest()
+            hook.write_text(real_hook, encoding="utf-8")
+            hook.chmod(0o755)
+            marker.write_text(f"{real_sha}  {hook}\n", encoding="utf-8")
+            assert _run_probe(str(fresh_probe[2])) == 0
+            assert _run_probe(str(save_probe[2])) == 0
+
+            # Legacy wheel save without marker still matches unmodified stock hook on save,
+            # while fresh images require the marker.
+            marker.unlink()
+            assert _run_probe(str(save_probe[2])) == 0
+            assert _run_probe(str(fresh_probe[2])) == 1
+
+        # Restore marker for stock hook to verify modification detection.
+        stock_hook = (
+            "#!/bin/sh\n    mkdir -p /run/quicksand && touch /run/quicksand/desktop-ready\n"
+        )
+        stock_sha = hashlib.sha256(stock_hook.encode()).hexdigest()
+        marker.write_text(f"{stock_sha}  {hook}\n", encoding="utf-8")
+
+        # b) Any modified/replaced boot hook (even with log text containing the touch
+        # command) fails the digest check for BOTH fresh and saved images -> 1.
         for bad_hook in (
             "#!/bin/sh\nexit 0\n",
             "#!/bin/sh\n# touch /run/quicksand/desktop-ready\n",
             "#!/bin/sh\n  # mkdir -p /run/quicksand && touch /run/quicksand/desktop-ready\n",
             "#!/bin/sh\ntouch /run/quicksand/desktop-ready.old\n",
             "#!/bin/sh\nrm -f /run/quicksand/desktop-ready\n",
-            "#!/bin/sh\necho 'touch /run/quicksand/desktop-ready'\n",
-            '#!/bin/sh\necho "touch /run/quicksand/desktop-ready"\n',
+            "#!/bin/sh\necho 'disabled: touch /run/quicksand/desktop-ready not needed'\n",
+            '#!/bin/sh\necho "disabled: touch /run/quicksand/desktop-ready not needed"\n',
         ):
             hook.write_text(bad_hook, encoding="utf-8")
             hook.chmod(0o755)
-            for script in (str(save_probe[2]), str(fresh_probe[2])):
-                localized = script.replace("/etc/quicksand/desktop-readiness", str(marker)).replace(
-                    "/etc/quicksand/boot", str(hook)
-                )
-                rc = subprocess.run(["/bin/sh", "-c", localized], check=False).returncode
-                assert rc == 1, f"Unexpected match for {bad_hook!r}"
+            assert _run_probe(str(fresh_probe[2])) == 1, f"Fresh matched {bad_hook!r}"
+            assert _run_probe(str(save_probe[2])) == 1, f"Save matched {bad_hook!r}"
 
+        # c) Legacy wheel save (no marker) rejects quoted/commented hooks too.
+        marker.unlink()
         hook.write_text(
-            "#!/bin/sh\nmkdir -p /run/quicksand && touch /run/quicksand/desktop-ready\n",
+            "#!/bin/sh\necho 'disabled: touch /run/quicksand/desktop-ready not needed'\n",
             encoding="utf-8",
         )
         hook.chmod(0o755)
-        for script in (str(save_probe[2]), str(fresh_probe[2])):
-            localized = script.replace("/etc/quicksand/desktop-readiness", str(marker)).replace(
-                "/etc/quicksand/boot", str(hook)
-            )
-            rc = subprocess.run(["/bin/sh", "-c", localized], check=False).returncode
-            assert rc == 0
+        assert _run_probe(str(save_probe[2])) == 1
 
 
 def test_desktop_dockerfiles_opt_in_to_desktop_readiness():
@@ -812,7 +839,7 @@ def test_desktop_dockerfiles_opt_in_to_desktop_readiness():
         text = (
             build_oci_image.REPO_ROOT / build_oci_image.OCI_IMAGES[name].context_dir / "Dockerfile"
         ).read_text(encoding="utf-8")
-        assert "/etc/quicksand/desktop-readiness" in text
+        assert "sha256sum /etc/quicksand/boot > /etc/quicksand/desktop-readiness" in text
     for name in ("agent", "cua"):
         text = (
             build_oci_image.REPO_ROOT / build_oci_image.OCI_IMAGES[name].context_dir / "Dockerfile"

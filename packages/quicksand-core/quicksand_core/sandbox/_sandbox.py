@@ -236,22 +236,31 @@ class Sandbox(
             else allow_legacy_save_hook
         )
         if check_boot_hook:
-            # Shipped OCI desktop images opt in via /etc/quicksand/desktop-readiness
-            # and a boot hook that touches /run/quicksand/desktop-ready. Restored saves
-            # from legacy desktop wheels lack the opt-in file, so allow_legacy checks
-            # only the executable boot hook (also preventing hangs if a user replaced
-            # /etc/quicksand/boot on a saved or derived desktop image).
-            prefix = "[ -f /etc/quicksand/desktop-readiness ] && " if not allow_legacy else ""
+            # Shipped OCI desktop images write `sha256sum /etc/quicksand/boot`
+            # into /etc/quicksand/desktop-readiness, binding readiness opt-in to
+            # the exact unmodified boot hook. Restored saves from legacy desktop
+            # wheels (which predate that file) fall back to matching the stock
+            # readiness line when /etc/quicksand/desktop-readiness is absent.
             probe_script = (
-                f"{prefix}[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ] || exit 1; "
-                'while IFS= read -r line || [ -n "$line" ]; do '
-                'code="${line%%#*}"; '
-                'case " $code " in '
-                '*[\\ \\\t\\;\\&\\|]"touch /run/quicksand/desktop-ready"[\\ \\\t\\;\\&\\|]*) '
-                "exit 0;; "
-                "esac; "
-                "done < /etc/quicksand/boot; exit 1"
+                "if [ -f /etc/quicksand/desktop-readiness ]; then "
+                "[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ] || exit 1; "
+                "read -r expected path < /etc/quicksand/desktop-readiness || exit 1; "
+                '[ "$path" = "/etc/quicksand/boot" ] || exit 1; '
+                "actual=$(sha256sum /etc/quicksand/boot 2>/dev/null) || exit 1; "
+                'actual="${actual%% *}"; '
+                '[ -n "$expected" ] && [ "$actual" = "$expected" ]; exit $?; fi; '
             )
+            if allow_legacy:
+                probe_script += (
+                    "[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ] || exit 1; "
+                    'while IFS= read -r line || [ -n "$line" ]; do '
+                    "set -f; set -- $line; set +f; "
+                    '[ "$*" = "mkdir -p /run/quicksand && touch /run/quicksand/desktop-ready" ] '
+                    "&& exit 0; "
+                    "done < /etc/quicksand/boot; exit 1"
+                )
+            else:
+                probe_script += "exit 1"
             probe = await self.execute(
                 ["/bin/sh", "-c", probe_script],
                 timeout=min(30.0, max(10.0, budget)),
