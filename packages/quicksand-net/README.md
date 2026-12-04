@@ -6,7 +6,7 @@ For every sandbox with networking enabled (the default `NetworkPolicy.MOUNTS_ONL
 
 ## Platform support
 
-Prebuilt wheels are published for Linux (`x86_64`, `aarch64` — `manylinux_2_17` + `musllinux_1_1`), macOS (`arm64` and `x86_64` `universal2`, macOS 13.0+), and Windows (`AMD64`, `ARM64`). Bundled `quicksand-qemu` remains Apple-Silicon-only on macOS, while `quicksand-net` ships as a `universal2` wheel covering both Apple Silicon and Intel Macs. Releases publish wheels only; on supported OSes without a matching prebuilt wheel (for example older macOS releases or Linux/Windows environments building from source), build from a git or local source checkout with Go 1.27.3 on `PATH` (or Go 1.21+ with network access so `GOTOOLCHAIN=auto` downloads Go 1.27.3 automatically):
+Prebuilt wheels are published for Linux (`x86_64`, `aarch64` — `manylinux_2_17` + `musllinux_1_1`), macOS (`arm64` and `x86_64` `universal2`, macOS 13.0+), and Windows (`AMD64`, `ARM64`). Bundled `quicksand-qemu` remains Apple-Silicon-only on macOS, while `quicksand-net` ships as a `universal2` wheel covering both Apple Silicon and Intel Macs. Releases publish wheels only; on supported Linux, macOS 13.0+, or Windows environments without a matching prebuilt wheel, build from a git or local source checkout with Go 1.27.3 on `PATH` (or Go 1.21+ with network access so `GOTOOLCHAIN=auto` downloads Go 1.27.3 automatically; source builds carry the same macOS 13.0+ minimum):
 
 ```bash
 pip install 'git+https://github.com/microsoft/quicksand.git#subdirectory=packages/quicksand-net'

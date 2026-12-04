@@ -66,113 +66,126 @@ func ExtractTLSSNI(data []byte) (string, bool) {
 	return "", false
 }
 
-const tlsExtEncryptedClientHello = 0xfe0d
+const (
+	tlsExtEarlyData            = 0x002a
+	tlsExtEncryptedClientHello = 0xfe0d
+)
 
 var errTLSClientHelloECH = errors.New("TLS Encrypted ClientHello (ECH) rejected while inspect_sni is enabled")
 
 func extractSNIFromHandshake(hsRecord []byte) (string, bool) {
-	sni, err := extractSNIFromHandshakeErr(hsRecord)
+	sni, _, err := extractClientHelloMeta(hsRecord)
 	return sni, err == nil
 }
 
 func extractSNIFromHandshakeErr(hsRecord []byte) (string, error) {
+	sni, _, err := extractClientHelloMeta(hsRecord)
+	return sni, err
+}
+
+func extractClientHelloMeta(hsRecord []byte) (string, bool, error) {
 	if len(hsRecord) < 4 || hsRecord[0] != 0x01 {
-		return "", errors.New("not a TLS ClientHello")
+		return "", false, errors.New("not a TLS ClientHello")
 	}
 	hsLen := int(hsRecord[1])<<16 | int(hsRecord[2])<<8 | int(hsRecord[3])
 	if len(hsRecord) != 4+hsLen {
-		return "", errors.New("malformed TLS ClientHello length")
+		return "", false, errors.New("malformed TLS ClientHello length")
 	}
 	hs := hsRecord[4 : 4+hsLen]
 
 	// ClientHello: legacy_version(2) + random(32)
 	pos := 2 + 32
 	if len(hs) < pos+1 {
-		return "", errors.New("truncated TLS ClientHello header")
+		return "", false, errors.New("truncated TLS ClientHello header")
 	}
 	// session_id
 	sessionIDLen := int(hs[pos])
 	pos += 1 + sessionIDLen
 	if len(hs) < pos+2 {
-		return "", errors.New("truncated TLS ClientHello session_id")
+		return "", false, errors.New("truncated TLS ClientHello session_id")
 	}
 	// cipher_suites
 	cipherLen := int(binary.BigEndian.Uint16(hs[pos : pos+2]))
 	if cipherLen == 0 || cipherLen%2 != 0 {
-		return "", errors.New("invalid TLS ClientHello cipher_suites length")
+		return "", false, errors.New("invalid TLS ClientHello cipher_suites length")
 	}
 	pos += 2 + cipherLen
 	if len(hs) < pos+1 {
-		return "", errors.New("truncated TLS ClientHello cipher_suites")
+		return "", false, errors.New("truncated TLS ClientHello cipher_suites")
 	}
 	// compression_methods
 	compLen := int(hs[pos])
 	if compLen == 0 {
-		return "", errors.New("invalid TLS ClientHello compression_methods length")
+		return "", false, errors.New("invalid TLS ClientHello compression_methods length")
 	}
 	pos += 1 + compLen
 	if len(hs) < pos+2 {
-		return "", errors.New("truncated TLS ClientHello compression_methods")
+		return "", false, errors.New("truncated TLS ClientHello compression_methods")
 	}
 	// extensions: must consume the remainder of the ClientHello message exactly.
 	extTotalLen := int(binary.BigEndian.Uint16(hs[pos : pos+2]))
 	pos += 2
 	if pos+extTotalLen != len(hs) {
-		return "", errors.New("malformed TLS ClientHello extensions length")
+		return "", false, errors.New("malformed TLS ClientHello extensions length")
 	}
 	end := pos + extTotalLen
 
 	var foundSNI string
 	seenSNIExt := false
+	hasEarlyData := false
 	for pos < end {
 		if end-pos < 4 {
-			return "", errors.New("truncated TLS ClientHello extension header")
+			return "", false, errors.New("truncated TLS ClientHello extension header")
 		}
 		extType := binary.BigEndian.Uint16(hs[pos : pos+2])
 		extLen := int(binary.BigEndian.Uint16(hs[pos+2 : pos+4]))
 		pos += 4
 		if pos+extLen > end {
-			return "", errors.New("truncated TLS ClientHello extension")
+			return "", false, errors.New("truncated TLS ClientHello extension")
 		}
 		if extType == tlsExtEncryptedClientHello {
 			// Encrypted ClientHello hides the effective inner server_name behind
 			// an encrypted payload; fail closed when SNI inspection is enforced.
-			return "", errTLSClientHelloECH
+			return "", false, errTLSClientHelloECH
+		}
+		if extType == tlsExtEarlyData {
+			// RFC 8446 §4.2.10 early_data (0-RTT) extension.
+			hasEarlyData = true
 		}
 		if extType == 0x0000 { // server_name extension
 			if seenSNIExt {
-				return "", errors.New("duplicate TLS SNI extension")
+				return "", false, errors.New("duplicate TLS SNI extension")
 			}
 			seenSNIExt = true
 			ext := hs[pos : pos+extLen]
 			if len(ext) < 2 {
-				return "", errors.New("malformed TLS SNI extension")
+				return "", false, errors.New("malformed TLS SNI extension")
 			}
 			listLen := int(binary.BigEndian.Uint16(ext[0:2]))
 			if listLen == 0 || 2+listLen != len(ext) {
-				return "", errors.New("malformed TLS SNI list length")
+				return "", false, errors.New("malformed TLS SNI list length")
 			}
 			p := 2
 			listEnd := 2 + listLen
 			seenHostName := false
 			for p < listEnd {
 				if listEnd-p < 3 {
-					return "", errors.New("truncated TLS SNI entry header")
+					return "", false, errors.New("truncated TLS SNI entry header")
 				}
 				nameType := ext[p]
 				nameLen := int(binary.BigEndian.Uint16(ext[p+1 : p+3]))
 				p += 3
 				if nameLen == 0 || p+nameLen > listEnd {
-					return "", errors.New("truncated TLS SNI entry")
+					return "", false, errors.New("truncated TLS SNI entry")
 				}
 				if nameType == 0x00 { // host_name
 					if seenHostName {
-						return "", errors.New("duplicate TLS SNI host_name entry")
+						return "", false, errors.New("duplicate TLS SNI host_name entry")
 					}
 					seenHostName = true
 					norm, err := parseWireSNIHostname(ext[p : p+nameLen])
 					if err != nil {
-						return "", err
+						return "", false, err
 					}
 					foundSNI = norm
 				}
@@ -182,9 +195,9 @@ func extractSNIFromHandshakeErr(hsRecord []byte) (string, error) {
 		pos += extLen
 	}
 	if foundSNI == "" {
-		return "", errors.New("TLS ClientHello missing valid SNI extension")
+		return "", false, errors.New("TLS ClientHello missing valid SNI extension")
 	}
-	return foundSNI, nil
+	return foundSNI, hasEarlyData, nil
 }
 
 // ReadTLSClientHello reads from conn across TCP segments and TLS handshake records
@@ -192,7 +205,7 @@ func extractSNIFromHandshakeErr(hsRecord []byte) (string, error) {
 // then extracts its SNI hostname. Fails closed on non-TLS data, fragmentation
 // exceeding limits, timeout, malformed records, or missing SNI.
 func ReadTLSClientHello(conn net.Conn, maxBytes int, timeout time.Duration) ([]byte, string, error) {
-	chRec, tail, sni, err := readTLSClientHelloSplit(conn, maxBytes, timeout, false)
+	chRec, tail, sni, _, err := readTLSClientHelloSplit(conn, maxBytes, timeout, false, false)
 	if len(tail) == 0 {
 		return chRec, sni, err
 	}
@@ -207,7 +220,8 @@ func readTLSClientHelloSplit(
 	maxBytes int,
 	timeout time.Duration,
 	allowLeadingCCS bool,
-) (chRec []byte, tail []byte, sni string, err error) {
+	allowEarlyData bool,
+) (chRec []byte, tail []byte, sni string, hasEarlyData bool, err error) {
 	deadline := time.Now().Add(timeout)
 	_ = conn.SetReadDeadline(deadline)
 	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
@@ -216,6 +230,8 @@ func readTLSClientHelloSplit(
 	var hsBuf []byte
 	recOffset := 0
 	consumedCCS := false
+	skippedEarlyData := 0
+	maxEarlyDataSkip := maxTLSServerInspectBytes
 
 	readAtLeast := func(need int) error {
 		if need > maxBytes {
@@ -239,38 +255,66 @@ func readTLSClientHelloSplit(
 
 	for {
 		if err := readAtLeast(recOffset + 5); err != nil {
-			return raw, nil, "", fmt.Errorf("incomplete TLS record header: %w", err)
+			return raw, nil, "", false, fmt.Errorf("incomplete TLS record header: %w", err)
 		}
 		// RFC 8446 §D.4: after a HelloRetryRequest a TLS 1.3 client may emit a
 		// single middlebox-compatibility ChangeCipherSpec record (0x14, 0x03 0x01..0x03,
-		// len=1, payload=0x01) immediately before ClientHello2.
+		// len=1, payload=0x01) immediately before early data or ClientHello2.
 		if allowLeadingCCS && !consumedCCS && len(hsBuf) == 0 && raw[recOffset] == 0x14 {
 			if raw[recOffset+1] != 0x03 || raw[recOffset+2] < 0x01 || raw[recOffset+2] > 0x03 {
-				return raw, nil, "", errors.New("malformed TLS ChangeCipherSpec version before ClientHello2")
+				return raw, nil, "", false, errors.New("malformed TLS ChangeCipherSpec version before ClientHello2")
 			}
 			ccsLen := int(binary.BigEndian.Uint16(raw[recOffset+3 : recOffset+5]))
 			if ccsLen != 1 {
-				return raw, nil, "", errors.New("malformed TLS ChangeCipherSpec length before ClientHello2")
+				return raw, nil, "", false, errors.New("malformed TLS ChangeCipherSpec length before ClientHello2")
 			}
 			if err := readAtLeast(recOffset + 6); err != nil {
-				return raw, nil, "", fmt.Errorf("incomplete TLS ChangeCipherSpec record: %w", err)
+				return raw, nil, "", false, fmt.Errorf("incomplete TLS ChangeCipherSpec record: %w", err)
 			}
 			if raw[recOffset+5] != 0x01 {
-				return raw, nil, "", errors.New("invalid TLS ChangeCipherSpec payload before ClientHello2")
+				return raw, nil, "", false, errors.New("invalid TLS ChangeCipherSpec payload before ClientHello2")
 			}
 			recOffset += 6
 			consumedCCS = true
 			continue
 		}
+		// RFC 8446 §4.2.10: when CH1 offered early_data (ext 42), a client may
+		// send 0-RTT application_data (0x17) records before receiving HRR. The
+		// server discards them after HRR, so skip and drop contiguous well-formed
+		// 0x17 records within maxEarlyDataSkip before reading ClientHello2.
+		if allowEarlyData && len(hsBuf) == 0 && raw[recOffset] == 0x17 {
+			if raw[recOffset+1] != 0x03 || raw[recOffset+2] < 0x01 || raw[recOffset+2] > 0x03 {
+				return raw, nil, "", false, errors.New("malformed TLS early_data record version before ClientHello2")
+			}
+			edLen := int(binary.BigEndian.Uint16(raw[recOffset+3 : recOffset+5]))
+			if edLen == 0 || edLen > 16640 {
+				return raw, nil, "", false, errors.New("invalid TLS early_data record length before ClientHello2")
+			}
+			recTotal := 5 + edLen
+			if skippedEarlyData+recTotal > maxEarlyDataSkip {
+				return raw, nil, "", false, fmt.Errorf("TLS 0-RTT early data before ClientHello2 exceeds %d-byte inspection limit", maxEarlyDataSkip)
+			}
+			avail := len(raw) - recOffset
+			if avail >= recTotal {
+				raw = append(raw[:recOffset], raw[recOffset+recTotal:]...)
+			} else {
+				raw = raw[:recOffset]
+				if _, derr := io.CopyN(io.Discard, conn, int64(recTotal-avail)); derr != nil {
+					return raw, nil, "", false, fmt.Errorf("incomplete TLS 0-RTT early_data record before ClientHello2: %w", derr)
+				}
+			}
+			skippedEarlyData += recTotal
+			continue
+		}
 		if raw[recOffset] != 0x16 || raw[recOffset+1] != 0x03 {
-			return raw, nil, "", errors.New("expected TLS handshake record on port 443")
+			return raw, nil, "", false, errors.New("expected TLS handshake record on port 443")
 		}
 		recLen := int(binary.BigEndian.Uint16(raw[recOffset+3 : recOffset+5]))
 		if recLen == 0 {
-			return raw, nil, "", errors.New("empty TLS handshake record")
+			return raw, nil, "", false, errors.New("empty TLS handshake record")
 		}
 		if err := readAtLeast(recOffset + 5 + recLen); err != nil {
-			return raw, nil, "", fmt.Errorf("incomplete TLS record payload: %w", err)
+			return raw, nil, "", false, fmt.Errorf("incomplete TLS record payload: %w", err)
 		}
 		hsBuf = append(hsBuf, raw[recOffset+5:recOffset+5+recLen]...)
 		recOffset += 5 + recLen
@@ -279,21 +323,21 @@ func readTLSClientHelloSplit(
 			continue
 		}
 		if hsBuf[0] != 0x01 {
-			return raw, nil, "", errors.New("expected TLS ClientHello handshake message")
+			return raw, nil, "", false, errors.New("expected TLS ClientHello handshake message")
 		}
 		hsLen := int(hsBuf[1])<<16 | int(hsBuf[2])<<8 | int(hsBuf[3])
 		if 4+hsLen > maxBytes {
-			return raw, nil, "", fmt.Errorf("TLS ClientHello message (%d bytes) exceeds inspection limit", 4+hsLen)
+			return raw, nil, "", false, fmt.Errorf("TLS ClientHello message (%d bytes) exceeds inspection limit", 4+hsLen)
 		}
 		if len(hsBuf) >= 4+hsLen {
 			if len(hsBuf) > 4+hsLen {
-				return raw, nil, "", errors.New("unexpected trailing handshake data in TLS ClientHello record")
+				return raw, nil, "", false, errors.New("unexpected trailing handshake data in TLS ClientHello record")
 			}
-			sni, serr := extractSNIFromHandshakeErr(hsBuf[:4+hsLen])
+			sni, hasEarlyData, serr := extractClientHelloMeta(hsBuf[:4+hsLen])
 			if serr != nil {
-				return raw, nil, "", serr
+				return raw, nil, "", false, serr
 			}
-			return raw[:recOffset], raw[recOffset:], sni, nil
+			return raw[:recOffset], raw[recOffset:], sni, hasEarlyData, nil
 		}
 	}
 }

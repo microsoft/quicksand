@@ -1797,7 +1797,8 @@ class TestInProcessHardening:
             target.chmod(0o200)
 
         def _deny_read_open(path: str, flags: int, mode: int = 0o777):
-            accmode = flags & os.O_ACCMODE
+            # Avoid os.O_ACCMODE, which is not defined on Windows Python.
+            accmode = flags & (os.O_WRONLY | os.O_RDWR)
             if accmode in (os.O_RDWR, os.O_RDONLY):
                 raise PermissionError(errno.EACCES, "Permission denied", path)
             return real_open(path, flags, mode)
@@ -1834,27 +1835,121 @@ class TestInProcessHardening:
                 1,
             )
 
-        patch_ctx = (
-            contextlib.nullcontext()
-            if use_real_chmod
-            else patch("quicksand_smb._files.os.open", side_effect=_deny_read_open)
-        )
+        modes = [True, False] if use_real_chmod else [False]
         try:
-            with patch_ctx:
-                # 1. MAXIMUM_ALLOWED-only open falls back to O_WRONLY.
+            for use_chmod_mode in modes:
+                if use_chmod_mode:
+                    target.chmod(0o200)
+                else:
+                    target.chmod(0o600)
+                patch_ctx = (
+                    contextlib.nullcontext()
+                    if use_chmod_mode
+                    else patch("quicksand_smb._files.os.open", side_effect=_deny_read_open)
+                )
+                with patch_ctx:
+                    # 1. MAXIMUM_ALLOWED-only open falls back to O_WRONLY.
+                    resp = _create("wo-host.txt", MAXIMUM_ALLOWED, FILE_OPEN)
+                    assert struct.unpack_from("<I", resp, 8)[0] == STATUS_SUCCESS
+                    fid = resp[64 + 64 : 64 + 80]
+                    info = hm.get(fid)
+                    assert info is not None
+                    assert info.can_read is False
+                    assert info.can_write is True
+                    assert info.can_append is True
+
+                    # WRITE succeeds.
+                    write_hdr = _smb_header(Command.WRITE)
+                    write_body = (
+                        struct.pack("<HHIQ16sIIHHI", 49, 64 + 48, 4, 0, fid, 0, 0, 0, 0, 0)
+                        + b"DONE"
+                    )
+                    write_resp = handle_write(
+                        SMBRequest(
+                            header=parse_header(write_hdr),
+                            payload=write_body,
+                            raw=write_hdr + write_body,
+                        ),
+                        hm,
+                    )
+                    assert struct.unpack_from("<I", write_resp, 8)[0] == STATUS_SUCCESS
+
+                    # READ is denied because only write access was granted.
+                    read_hdr = _smb_header(Command.READ)
+                    read_body = (
+                        struct.pack("<HBBIQ", 49, 0, 0, 64, 0)
+                        + fid
+                        + struct.pack("<IIIHH", 0, 0, 0, 0, 0)
+                    )
+                    read_resp = handle_read(
+                        SMBRequest(
+                            header=parse_header(read_hdr),
+                            payload=read_body,
+                            raw=read_hdr + read_body,
+                        ),
+                        hm,
+                    )
+                    assert struct.unpack_from("<I", read_resp, 8)[0] == STATUS_ACCESS_DENIED
+
+                    # 2. Explicit FILE_READ_DATA | MAXIMUM_ALLOWED fails closed.
+                    resp_explicit_read = _create(
+                        "wo-host.txt", FILE_READ_DATA | MAXIMUM_ALLOWED, FILE_OPEN
+                    )
+                    assert (
+                        struct.unpack_from("<I", resp_explicit_read, 8)[0] == STATUS_ACCESS_DENIED
+                    )
+                hm.close_all()
+
+            # 3. On Windows, renaming a write-only handle reopens it with O_WRONLY
+            #    rather than O_RDWR so subsequent writes keep succeeding.
+            target.chmod(0o600)
+            from quicksand_smb._query import FILE_RENAME_INFORMATION, handle_set_info
+
+            shares = {"SHARE": {"host_path": str(tmp_path), "readonly": False}}
+            tree_map = {1: "SHARE"}
+            with (
+                patch("quicksand_smb._files.os.open", side_effect=_deny_read_open),
+                patch("quicksand_smb._query.os.open", side_effect=_deny_read_open),
+                patch("quicksand_smb._query.sys.platform", "win32"),
+            ):
                 resp = _create("wo-host.txt", MAXIMUM_ALLOWED, FILE_OPEN)
                 assert struct.unpack_from("<I", resp, 8)[0] == STATUS_SUCCESS
                 fid = resp[64 + 64 : 64 + 80]
-                info = hm.get(fid)
-                assert info is not None
-                assert info.can_read is False
-                assert info.can_write is True
-                assert info.can_append is True
 
-                # WRITE succeeds.
+                new_name_utf16 = "wo-renamed.txt".encode("utf-16-le")
+                rename_info = struct.pack("<B7xQI", 1, 0, len(new_name_utf16)) + new_name_utf16
+                set_hdr = _smb_header(Command.SET_INFO)
+                set_body = (
+                    struct.pack(
+                        "<HBBIHHI16s",
+                        33,
+                        1,
+                        FILE_RENAME_INFORMATION,
+                        len(rename_info),
+                        64 + 32,
+                        0,
+                        0,
+                        fid,
+                    )
+                    + rename_info
+                )
+                set_resp = handle_set_info(
+                    SMBRequest(
+                        header=parse_header(set_hdr),
+                        payload=set_body,
+                        raw=set_hdr + set_body,
+                    ),
+                    hm,
+                    shares,
+                    tree_map,
+                )
+                assert struct.unpack_from("<I", set_resp, 8)[0] == STATUS_SUCCESS
+                info = hm.get(fid)
+                assert info is not None and info.fd >= 0
+
                 write_hdr = _smb_header(Command.WRITE)
                 write_body = (
-                    struct.pack("<HHIQ16sIIHHI", 49, 64 + 48, 4, 0, fid, 0, 0, 0, 0, 0) + b"DONE"
+                    struct.pack("<HHIQ16sIIHHI", 49, 64 + 48, 4, 0, fid, 0, 0, 0, 0, 0) + b"WIN!"
                 )
                 write_resp = handle_write(
                     SMBRequest(
@@ -1865,33 +1960,14 @@ class TestInProcessHardening:
                     hm,
                 )
                 assert struct.unpack_from("<I", write_resp, 8)[0] == STATUS_SUCCESS
-
-                # READ is denied because only write access was granted.
-                read_hdr = _smb_header(Command.READ)
-                read_body = (
-                    struct.pack("<HBBIQ", 49, 0, 0, 64, 0)
-                    + fid
-                    + struct.pack("<IIIHH", 0, 0, 0, 0, 0)
-                )
-                read_resp = handle_read(
-                    SMBRequest(
-                        header=parse_header(read_hdr), payload=read_body, raw=read_hdr + read_body
-                    ),
-                    hm,
-                )
-                assert struct.unpack_from("<I", read_resp, 8)[0] == STATUS_ACCESS_DENIED
-
-                # 2. Explicit FILE_READ_DATA | MAXIMUM_ALLOWED does NOT silently drop read right.
-                resp_explicit_read = _create(
-                    "wo-host.txt", FILE_READ_DATA | MAXIMUM_ALLOWED, FILE_OPEN
-                )
-                assert struct.unpack_from("<I", resp_explicit_read, 8)[0] == STATUS_ACCESS_DENIED
         finally:
             hm.close_all()
             if use_real_chmod:
-                target.chmod(0o600)
+                for p in (target, tmp_path / "wo-renamed.txt"):
+                    if p.exists():
+                        p.chmod(0o600)
         assert hm.fd_budget.in_use == 0
-        assert target.read_bytes().startswith(b"DONE")
+        assert (tmp_path / "wo-renamed.txt").read_bytes().startswith(b"WIN!")
 
     def test_tcp_server_recovers_when_worker_thread_start_fails(self, tmp_path):
         """Thread.start() RuntimeError cleans up, keeps accepting, and stops cleanly."""

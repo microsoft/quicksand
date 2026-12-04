@@ -8215,11 +8215,11 @@ func TestRound24Hardening(t *testing.T) {
 			_, _ = gClient.Write(append(append([]byte(nil), ccsRec...), chAttacker...))
 		}()
 
-		ch1Rec, ch1Tail, sni1, err := readTLSClientHelloSplit(gProxy, maxInspectBytes, inspectReadTimeout, false)
+		ch1Rec, ch1Tail, sni1, ch1ED, err := readTLSClientHelloSplit(gProxy, maxInspectBytes, inspectReadTimeout, false, false)
 		if err != nil || sni1 != "allowed.example" {
 			t.Fatalf("CH1 split = (%q, %v), want allowed.example", sni1, err)
 		}
-		_, _, denyReason, _, allowed := h.inspectTLSHandshake(gProxy, uProxy, ch1Rec, ch1Tail, sni1)
+		_, _, denyReason, _, allowed := h.inspectTLSHandshake(gProxy, uProxy, ch1Rec, ch1Tail, sni1, ch1ED)
 		_ = gProxy.Close()
 		_ = uProxy.Close()
 		if allowed || !strings.Contains(denyReason, "TLS HRR SNI mismatch") {
@@ -8252,11 +8252,11 @@ func TestRound24Hardening(t *testing.T) {
 			_, _ = io.Copy(io.Discard, gClient2)
 		}()
 
-		ch1Rec2, ch1Tail2, sni1_2, err := readTLSClientHelloSplit(gProxy2, maxInspectBytes, inspectReadTimeout, false)
+		ch1Rec2, ch1Tail2, sni1_2, ch1ED2, err := readTLSClientHelloSplit(gProxy2, maxInspectBytes, inspectReadTimeout, false, false)
 		if err != nil || sni1_2 != "allowed.example" {
 			t.Fatalf("pipelined CH1 split = (%q, %v), want allowed.example", sni1_2, err)
 		}
-		_, _, denyReason2, _, allowed2 := h.inspectTLSHandshake(gProxy2, uProxy2, ch1Rec2, ch1Tail2, sni1_2)
+		_, _, denyReason2, _, allowed2 := h.inspectTLSHandshake(gProxy2, uProxy2, ch1Rec2, ch1Tail2, sni1_2, ch1ED2)
 		_ = gProxy2.Close()
 		_ = uProxy2.Close()
 		if allowed2 || !strings.Contains(denyReason2, "TLS HRR SNI mismatch") {
@@ -8297,11 +8297,11 @@ func TestRound24Hardening(t *testing.T) {
 			clientDone <- string(rest)
 		}()
 
-		ch1Rec3, ch1Tail3, sni1_3, err := readTLSClientHelloSplit(gProxy3, maxInspectBytes, inspectReadTimeout, false)
+		ch1Rec3, ch1Tail3, sni1_3, ch1ED3, err := readTLSClientHelloSplit(gProxy3, maxInspectBytes, inspectReadTimeout, false, false)
 		if err != nil || sni1_3 != "allowed.example" {
 			t.Fatalf("valid HRR CH1 split = (%q, %v)", sni1_3, err)
 		}
-		gNext, uNext, denyReason3, splice3, allowed3 := h.inspectTLSHandshake(gProxy3, uProxy3, ch1Rec3, ch1Tail3, sni1_3)
+		gNext, uNext, denyReason3, splice3, allowed3 := h.inspectTLSHandshake(gProxy3, uProxy3, ch1Rec3, ch1Tail3, sni1_3, ch1ED3)
 		if !allowed3 || !splice3 || denyReason3 != "" {
 			_ = gProxy3.Close()
 			_ = uProxy3.Close()
@@ -8341,11 +8341,11 @@ func TestRound24Hardening(t *testing.T) {
 			_, _ = gClient4.Write(chAllowed)
 			_, _ = io.Copy(io.Discard, gClient4)
 		}()
-		ch1Rec4, ch1Tail4, sni1_4, err := readTLSClientHelloSplit(gProxy4, maxInspectBytes, inspectReadTimeout, false)
+		ch1Rec4, ch1Tail4, sni1_4, ch1ED4, err := readTLSClientHelloSplit(gProxy4, maxInspectBytes, inspectReadTimeout, false, false)
 		if err != nil {
 			t.Fatalf("2nd HRR CH1 split: %v", err)
 		}
-		_, _, denyReason4, _, allowed4 := h.inspectTLSHandshake(gProxy4, uProxy4, ch1Rec4, ch1Tail4, sni1_4)
+		_, _, denyReason4, _, allowed4 := h.inspectTLSHandshake(gProxy4, uProxy4, ch1Rec4, ch1Tail4, sni1_4, ch1ED4)
 		_ = gProxy4.Close()
 		_ = uProxy4.Close()
 		if allowed4 || !strings.Contains(denyReason4, "second TLS HelloRetryRequest") {
@@ -8410,6 +8410,254 @@ func TestRound24Hardening(t *testing.T) {
 			if ev.Direction == "ingress" && !ev.Allowed && strings.Contains(ev.Reason, "connection limit reached") {
 				t.Fatalf("tcpSem slot was not released after dial timeout: %+v", ev)
 			}
+		}
+	})
+}
+
+func TestRound25Hardening(t *testing.T) {
+	buildServerHelloRecord := func(isHRR bool) []byte {
+		var body bytes.Buffer
+		body.Write([]byte{0x03, 0x03})
+		if isHRR {
+			body.Write(tlsHelloRetryRequestRandom[:])
+		} else {
+			body.Write(bytes.Repeat([]byte{0x55}, 32))
+		}
+		body.WriteByte(0)
+		body.Write([]byte{0x13, 0x01})
+		body.WriteByte(0)
+		body.Write([]byte{0x00, 0x00})
+
+		hs := make([]byte, 4+body.Len())
+		hs[0] = 0x02
+		hs[1] = byte(body.Len() >> 16)
+		hs[2] = byte(body.Len() >> 8)
+		hs[3] = byte(body.Len())
+		copy(hs[4:], body.Bytes())
+
+		rec := make([]byte, 5+len(hs))
+		rec[0] = 0x16
+		rec[1] = 0x03
+		rec[2] = 0x03
+		rec[3] = byte(len(hs) >> 8)
+		rec[4] = byte(len(hs))
+		copy(rec[5:], hs)
+		return rec
+	}
+
+	buildAppDataRecord := func(payload []byte) []byte {
+		rec := make([]byte, 5+len(payload))
+		rec[0] = 0x17
+		rec[1] = 0x03
+		rec[2] = 0x03
+		rec[3] = byte(len(payload) >> 8)
+		rec[4] = byte(len(payload))
+		copy(rec[5:], payload)
+		return rec
+	}
+
+	earlyDataExt := []byte{0x00, 0x2a, 0x00, 0x00} // RFC 8446 §4.2.10 early_data (ext 42)
+	ccsRec := []byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}
+	hrrRec := buildServerHelloRecord(true)
+	normalSHRec := buildServerHelloRecord(false)
+	ch1Early := buildRawClientHelloRecord(append(buildSNIExt("allowed.example"), earlyDataExt...), -1, nil)
+	chPlain := buildRawClientHelloRecord(buildSNIExt("allowed.example"), -1, nil)
+	chAttacker := buildRawClientHelloRecord(buildSNIExt("attacker.example"), -1, nil)
+	earlyRec1 := buildAppDataRecord(bytes.Repeat([]byte("E"), 64))
+	earlyRec2 := buildAppDataRecord(bytes.Repeat([]byte("D"), 32))
+
+	pol, err := NewPolicyEngine(PolicyConfig{DefaultEgress: "deny"})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine: %v", err)
+	}
+
+	// 1. TLS 1.3 0-RTT early_data + HRR: valid matching CH2 succeeds and 0x17
+	//    records are dropped before upstream; mismatched CH2 is still denied;
+	//    non-early_data CH1 still rejects 0x17 records before CH2.
+	t.Run("TLS13ZeroRTTEarlyDataWithHRR", func(t *testing.T) {
+		h := NewEgressHandler(pol, NewFakeIPPool(), &stubResolver{}, nil, EgressOptions{
+			TCPIdleTimeout: 2 * time.Second,
+		})
+
+		// (a) CH1(early_data) + CCS + 0x17 + 0x17 -> HRR -> CH2(allowed.example) succeeds.
+		gClient, gProxy := net.Pipe()
+		uProxy, uServer := net.Pipe()
+		upstreamGotCH2 := make(chan []byte, 1)
+		go func() {
+			defer uServer.Close()
+			b1 := make([]byte, len(ch1Early))
+			if _, rerr := io.ReadFull(uServer, b1); rerr != nil {
+				return
+			}
+			_, _ = uServer.Write(hrrRec)
+			// Expect CCS + CH2 ONLY (no 0x17 early_data records).
+			b2 := make([]byte, len(ccsRec)+len(chPlain))
+			if _, rerr := io.ReadFull(uServer, b2); rerr != nil {
+				return
+			}
+			upstreamGotCH2 <- b2
+			_, _ = uServer.Write(append(append([]byte(nil), normalSHRec...), []byte("0RTT-OK")...))
+		}()
+		clientDone := make(chan string, 1)
+		go func() {
+			defer gClient.Close()
+			// Client sends CH1(early_data) + CCS + two 0x17 early-data records before seeing HRR.
+			flight1 := append(append(append(append([]byte(nil), ch1Early...), ccsRec...), earlyRec1...), earlyRec2...)
+			_, _ = gClient.Write(flight1)
+			hrrBuf := make([]byte, len(hrrRec))
+			if _, rerr := io.ReadFull(gClient, hrrBuf); rerr != nil {
+				clientDone <- "err:" + rerr.Error()
+				return
+			}
+			// After HRR, client sends CH2 (no second CCS).
+			_, _ = gClient.Write(chPlain)
+			rest, _ := io.ReadAll(gClient)
+			clientDone <- string(rest)
+		}()
+
+		ch1Rec, ch1Tail, sni1, ch1ED, err := readTLSClientHelloSplit(gProxy, maxInspectBytes, inspectReadTimeout, false, false)
+		if err != nil || sni1 != "allowed.example" || !ch1ED {
+			t.Fatalf("0-RTT CH1 split = (sni=%q earlyData=%v err=%v)", sni1, ch1ED, err)
+		}
+		gNext, uNext, reason, splice, allowed := h.inspectTLSHandshake(gProxy, uProxy, ch1Rec, ch1Tail, sni1, ch1ED)
+		if !allowed || !splice || reason != "" {
+			_ = gProxy.Close()
+			_ = uProxy.Close()
+			t.Fatalf("0-RTT+HRR valid flow failed: allowed=%v splice=%v reason=%q", allowed, splice, reason)
+		}
+		spliceBidirectionalWithIdle(gNext, uNext, 2*time.Second)
+		_ = gProxy.Close()
+		_ = uProxy.Close()
+
+		gotUpstream := <-upstreamGotCH2
+		wantUpstream := append(append([]byte(nil), ccsRec...), chPlain...)
+		if !bytes.Equal(gotUpstream, wantUpstream) {
+			t.Fatalf("upstream received unexpected post-HRR bytes (0x17 should be dropped): got len %d, want len %d", len(gotUpstream), len(wantUpstream))
+		}
+		if gotRest := <-clientDone; !strings.HasSuffix(gotRest, "0RTT-OK") {
+			t.Fatalf("client did not receive post-HRR payload: %q", gotRest)
+		}
+
+		// (b) CH1(early_data) + CCS + 0x17 -> HRR -> CH2(attacker.example) fails closed.
+		gClient2, gProxy2 := net.Pipe()
+		uProxy2, uServer2 := net.Pipe()
+		go func() {
+			defer uServer2.Close()
+			b1 := make([]byte, len(ch1Early))
+			if _, rerr := io.ReadFull(uServer2, b1); rerr != nil {
+				return
+			}
+			_, _ = uServer2.Write(hrrRec)
+			_, _ = io.Copy(io.Discard, uServer2)
+		}()
+		go func() {
+			defer gClient2.Close()
+			flight1 := append(append(append([]byte(nil), ch1Early...), ccsRec...), earlyRec1...)
+			_, _ = gClient2.Write(flight1)
+			hrrBuf := make([]byte, len(hrrRec))
+			_, _ = io.ReadFull(gClient2, hrrBuf)
+			_, _ = gClient2.Write(chAttacker)
+			_, _ = io.Copy(io.Discard, gClient2)
+		}()
+		ch1Rec2, ch1Tail2, sni1_2, ch1ED2, err := readTLSClientHelloSplit(gProxy2, maxInspectBytes, inspectReadTimeout, false, false)
+		if err != nil || !ch1ED2 {
+			t.Fatalf("0-RTT attacker CH1 split: ed=%v err=%v", ch1ED2, err)
+		}
+		_, _, reason2, _, allowed2 := h.inspectTLSHandshake(gProxy2, uProxy2, ch1Rec2, ch1Tail2, sni1_2, ch1ED2)
+		_ = gProxy2.Close()
+		_ = uProxy2.Close()
+		if allowed2 || !strings.Contains(reason2, "TLS HRR SNI mismatch") {
+			t.Fatalf("0-RTT+HRR mismatch: allowed=%v reason=%q", allowed2, reason2)
+		}
+
+		// (c) Non-early_data CH1 + 0x17 before CH2 MUST still be rejected.
+		gClient3, gProxy3 := net.Pipe()
+		uProxy3, uServer3 := net.Pipe()
+		go func() {
+			defer uServer3.Close()
+			b1 := make([]byte, len(chPlain))
+			if _, rerr := io.ReadFull(uServer3, b1); rerr != nil {
+				return
+			}
+			_, _ = uServer3.Write(hrrRec)
+			_, _ = io.Copy(io.Discard, uServer3)
+		}()
+		go func() {
+			defer gClient3.Close()
+			_, _ = gClient3.Write(append(append([]byte(nil), chPlain...), earlyRec1...))
+			_, _ = io.Copy(io.Discard, gClient3)
+		}()
+		ch1Rec3, ch1Tail3, sni1_3, ch1ED3, err := readTLSClientHelloSplit(gProxy3, maxInspectBytes, inspectReadTimeout, false, false)
+		if err != nil || ch1ED3 {
+			t.Fatalf("non-early_data CH1 split: ed=%v err=%v", ch1ED3, err)
+		}
+		_, _, reason3, _, allowed3 := h.inspectTLSHandshake(gProxy3, uProxy3, ch1Rec3, ch1Tail3, sni1_3, ch1ED3)
+		_ = gProxy3.Close()
+		_ = uProxy3.Close()
+		if allowed3 || !strings.Contains(reason3, "expected TLS handshake record") {
+			t.Fatalf("non-early_data 0x17 before CH2: allowed=%v reason=%q, want rejected", allowed3, reason3)
+		}
+	})
+
+	// 2. ServerHello inspection uses tcpIdleTimeout (not upstreamDialTimeout)
+	//    and returns a non-empty diagnostic reason when upstream closes or times out.
+	t.Run("ServerHelloWaitUsesIdleTimeoutAndReportsReason", func(t *testing.T) {
+		h := NewEgressHandler(pol, NewFakeIPPool(), &stubResolver{}, nil, EgressOptions{
+			UpstreamDialTimeout: 50 * time.Millisecond,
+			TCPIdleTimeout:      250 * time.Millisecond,
+		})
+
+		// (a) Slow ServerHello arriving at 120ms (> 50ms dial timeout, < 250ms idle timeout) succeeds.
+		gClient, gProxy := net.Pipe()
+		uProxy, uServer := net.Pipe()
+		go func() {
+			defer uServer.Close()
+			b1 := make([]byte, len(chPlain))
+			if _, rerr := io.ReadFull(uServer, b1); rerr != nil {
+				return
+			}
+			time.Sleep(120 * time.Millisecond)
+			_, _ = uServer.Write(normalSHRec)
+		}()
+		go func() {
+			defer gClient.Close()
+			_, _ = gClient.Write(chPlain)
+			_, _ = io.Copy(io.Discard, gClient)
+		}()
+		ch1Rec, ch1Tail, sni1, ch1ED, err := readTLSClientHelloSplit(gProxy, maxInspectBytes, inspectReadTimeout, false, false)
+		if err != nil {
+			t.Fatalf("slow SH CH1 split: %v", err)
+		}
+		_, _, reason, splice, allowed := h.inspectTLSHandshake(gProxy, uProxy, ch1Rec, ch1Tail, sni1, ch1ED)
+		_ = gProxy.Close()
+		_ = uProxy.Close()
+		if !allowed || !splice || reason != "" {
+			t.Fatalf("slow ServerHello (>dialTimeout, <idleTimeout) failed: allowed=%v splice=%v reason=%q", allowed, splice, reason)
+		}
+
+		// (b) Upstream silent past tcpIdleTimeout returns non-empty diagnostic reason.
+		gClient2, gProxy2 := net.Pipe()
+		uProxy2, uServer2 := net.Pipe()
+		go func() {
+			defer uServer2.Close()
+			b1 := make([]byte, len(chPlain))
+			_, _ = io.ReadFull(uServer2, b1)
+			time.Sleep(500 * time.Millisecond)
+		}()
+		go func() {
+			defer gClient2.Close()
+			_, _ = gClient2.Write(chPlain)
+			_, _ = io.Copy(io.Discard, gClient2)
+		}()
+		ch1Rec2, ch1Tail2, sni1_2, ch1ED2, err := readTLSClientHelloSplit(gProxy2, maxInspectBytes, inspectReadTimeout, false, false)
+		if err != nil {
+			t.Fatalf("timeout SH CH1 split: %v", err)
+		}
+		_, _, reason2, splice2, allowed2 := h.inspectTLSHandshake(gProxy2, uProxy2, ch1Rec2, ch1Tail2, sni1_2, ch1ED2)
+		_ = gProxy2.Close()
+		_ = uProxy2.Close()
+		if !allowed2 || splice2 || !strings.Contains(reason2, "TLS ServerHello inspection ended before splice") {
+			t.Fatalf("silent ServerHello: allowed=%v splice=%v reason=%q, want diagnostic reason", allowed2, splice2, reason2)
 		}
 	})
 }

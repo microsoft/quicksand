@@ -890,9 +890,9 @@ def _handle_set_file_info(
         # only Windows requires closing and reopening the handle around os.rename.
         close_for_rename = had_fd and sys.platform == "win32"
         if info.can_write:
-            reopen_flags = os.O_RDWR
+            reopen_flags = os.O_RDWR if info.can_read else os.O_WRONLY
         elif info.can_append:
-            reopen_flags = os.O_RDWR | os.O_APPEND
+            reopen_flags = (os.O_RDWR if info.can_read else os.O_WRONLY) | os.O_APPEND
         else:
             reopen_flags = os.O_RDONLY
         try:
