@@ -237,21 +237,17 @@ class Sandbox(
         )
         if check_boot_hook:
             # Shipped OCI desktop images opt in via /etc/quicksand/desktop-readiness
-            # alongside /etc/quicksand/boot. Restored saves from previously
-            # installed desktop wheels (which predate the opt-in file) are also
-            # recognized when /etc/quicksand/boot touches desktop-ready.
+            # and a boot hook that touches /run/quicksand/desktop-ready. Restored saves
+            # from legacy desktop wheels lack the opt-in file, so allow_legacy checks
+            # only the executable boot hook (also preventing hangs if a user replaced
+            # /etc/quicksand/boot on a saved or derived desktop image).
+            prefix = "[ -f /etc/quicksand/desktop-readiness ] && " if not allow_legacy else ""
             probe_script = (
-                "[ -f /etc/quicksand/desktop-readiness ] && [ -x /etc/quicksand/boot ] && exit 0; "
-                if allow_legacy
-                else "[ -f /etc/quicksand/desktop-readiness ] && [ -x /etc/quicksand/boot ]"
+                f"{prefix}[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ] || exit 1; "
+                'while IFS= read -r line || [ -n "$line" ]; do '
+                'case "$line" in *touch*/run/quicksand/desktop-ready*) exit 0;; esac; '
+                "done < /etc/quicksand/boot; exit 1"
             )
-            if allow_legacy:
-                probe_script += (
-                    "[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ] || exit 1; "
-                    'while IFS= read -r line || [ -n "$line" ]; do '
-                    'case "$line" in *touch*/run/quicksand/desktop-ready*) exit 0;; esac; '
-                    "done < /etc/quicksand/boot; exit 1"
-                )
             probe = await self.execute(
                 ["/bin/sh", "-c", probe_script],
                 timeout=min(30.0, max(10.0, budget)),

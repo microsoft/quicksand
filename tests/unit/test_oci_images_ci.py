@@ -722,7 +722,9 @@ async def test_legacy_desktop_wheel_and_save_readiness_behavior(tmp_path, monkey
     assert isinstance(pkg_cmds[0], str)
     assert "while [ ! -f /run/quicksand/desktop-ready ]" in pkg_cmds[0]
 
-    # 2. Restored save checks opt-in marker OR `touch .../desktop-ready` (never matches `rm -f`).
+    # 2. Restored save checks executable /etc/quicksand/boot for desktop-ready touch
+    # (never short-circuiting on /etc/quicksand/desktop-readiness alone, so replacing
+    # the boot hook in a saved desktop image will not hang on restore).
     save_sb = _make_sb("local", "my-save", [disk, overlay], is_save=True)
     save_cmds: list[object] = []
 
@@ -735,7 +737,7 @@ async def test_legacy_desktop_wheel_and_save_readiness_behavior(tmp_path, monkey
     assert len(save_cmds) == 2
     probe = save_cmds[0]
     assert isinstance(probe, list) and probe[:2] == ["/bin/sh", "-c"]
-    assert "/etc/quicksand/desktop-readiness" in str(probe[2])
+    assert "/etc/quicksand/desktop-readiness" not in str(probe[2])
     assert "*touch*/run/quicksand/desktop-ready*" in str(probe[2])
 
     # 3. Direct call from a legacy wheel wrapper (check_boot_hook=True, default
@@ -748,6 +750,8 @@ async def test_legacy_desktop_wheel_and_save_readiness_behavior(tmp_path, monkey
         save_probe[2]
     )
 
+    # 4. Fresh OCI/custom image requires BOTH /etc/quicksand/desktop-readiness AND
+    # a boot hook touching desktop-ready.
     fresh_sb = _make_sb("local", "custom-oci", [disk], is_save=False)
     fresh_cmds: list[object] = []
 
@@ -759,9 +763,39 @@ async def test_legacy_desktop_wheel_and_save_readiness_behavior(tmp_path, monkey
     await fresh_sb._wait_for_shipped_desktop(30.0, check_boot_hook=True)
     assert len(fresh_cmds) == 1
     fresh_probe = fresh_cmds[0]
-    assert isinstance(fresh_probe, list) and "*touch*/run/quicksand/desktop-ready*" not in str(
-        fresh_probe[2]
-    )
+    assert isinstance(fresh_probe, list)
+    assert "/etc/quicksand/desktop-readiness" in str(fresh_probe[2])
+    assert "*touch*/run/quicksand/desktop-ready*" in str(fresh_probe[2])
+
+    # 5. Execute the real probe logic in /bin/sh when available: keeping the opt-in
+    # marker while replacing the boot hook with a no-op must return exit_code=1.
+    if Path("/bin/sh").exists():
+        etc_dir = tmp_path / "etc-quicksand"
+        etc_dir.mkdir()
+        marker = etc_dir / "desktop-readiness"
+        hook = etc_dir / "boot"
+        marker.write_text("1\n", encoding="utf-8")
+        hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        hook.chmod(0o755)
+
+        for script in (str(save_probe[2]), str(fresh_probe[2])):
+            localized = script.replace("/etc/quicksand/desktop-readiness", str(marker)).replace(
+                "/etc/quicksand/boot", str(hook)
+            )
+            rc = subprocess.run(["/bin/sh", "-c", localized], check=False).returncode
+            assert rc == 1
+
+        hook.write_text(
+            "#!/bin/sh\nmkdir -p /run/quicksand && touch /run/quicksand/desktop-ready\n",
+            encoding="utf-8",
+        )
+        hook.chmod(0o755)
+        for script in (str(save_probe[2]), str(fresh_probe[2])):
+            localized = script.replace("/etc/quicksand/desktop-readiness", str(marker)).replace(
+                "/etc/quicksand/boot", str(hook)
+            )
+            rc = subprocess.run(["/bin/sh", "-c", localized], check=False).returncode
+            assert rc == 0
 
 
 def test_desktop_dockerfiles_opt_in_to_desktop_readiness():
