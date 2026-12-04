@@ -3600,3 +3600,73 @@ class TestRound6Hardening:
             ("policy-ing-1", r7003),
             ("policy-ing-2", r7002),
         ]
+
+    def test_ingress_guest_address_validation_and_normalization(self):
+        assert IngressRule(guest_port=8000, guest_address=None).guest_address is None
+        rule_ws = IngressRule(guest_port=8000, guest_address=" 10.0.2.20 ")
+        assert rule_ws.guest_address == "10.0.2.20"
+        assert IngressRule(guest_port=8000, guest_address="10.0.2.15").guest_address == "10.0.2.15"
+
+        for bad in (
+            "0.0.0.0",
+            "255.255.255.255",
+            "127.0.0.1",
+            "192.168.1.5",
+            "10.0.2.0",
+            "10.0.2.255",
+            "10.0.2.2",
+            "10.0.2.3",
+            "10.0.2.100",
+            "::1",
+            "::ffff:10.0.2.15",
+        ):
+            with pytest.raises(ValidationError):
+                IngressRule(guest_port=8000, guest_address=bad)
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="AF_UNIX unlink semantics differ on Windows"
+    )
+    def test_host_netstack_stop_only_unlinks_matching_socket_inode(self, tmp_path: Path):
+        import socket as sock_mod
+        import tempfile
+
+        # Keep socket paths short for macOS sun_path length limit.
+        with tempfile.TemporaryDirectory(prefix="qs-ns-") as short_dir:
+            sdir = Path(short_dir)
+
+            # (a) Unreplaced socket with matching (st_dev, st_ino) IS unlinked on stop().
+            owned_sock = sdir / "owned.sock"
+            s1 = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+            try:
+                s1.bind(str(owned_sock))
+                st1 = os.lstat(owned_sock)
+                stack1 = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path)
+                stack1._socket_path = owned_sock
+                stack1._socket_identity = (st1.st_dev, st1.st_ino)
+                stack1.stop()
+                assert not owned_sock.exists()
+            finally:
+                s1.close()
+
+            # (b) Socket path replaced with a new Unix socket (different inode) is preserved.
+            replaced_sock = sdir / "replaced.sock"
+            s2 = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+            s3 = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+            try:
+                s2.bind(str(replaced_sock))
+                st2 = os.lstat(replaced_sock)
+                replaced_sock.unlink()
+                s3.bind(str(replaced_sock))
+                st3 = os.lstat(replaced_sock)
+                assert (st3.st_dev, st3.st_ino) != (st2.st_dev, st2.st_ino)
+
+                stack2 = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path)
+                stack2._socket_path = replaced_sock
+                stack2._socket_identity = (st2.st_dev, st2.st_ino)
+                stack2.stop()
+                assert replaced_sock.exists()
+                st_after = os.lstat(replaced_sock)
+                assert (st_after.st_dev, st_after.st_ino) == (st3.st_dev, st3.st_ino)
+            finally:
+                s2.close()
+                s3.close()

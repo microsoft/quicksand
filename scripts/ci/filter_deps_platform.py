@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import platform
 import re
+import struct
+import subprocess
 import sys
 import sysconfig
 from collections.abc import Iterable
@@ -21,6 +23,7 @@ from pathlib import Path
 _MACOSX_TAG_RE = re.compile(r"^macosx_(\d+)_(\d+)_(arm64|x86_64|universal2)$")
 _MANYLINUX_TAG_RE = re.compile(r"^(?:manylinux_(\d+)_(\d+)|manylinux2014)_(x86_64|aarch64)$")
 _MUSLLINUX_TAG_RE = re.compile(r"^musllinux_(\d+)_(\d+)_(x86_64|aarch64)$")
+_MUSL_VERSION_RE = re.compile(r"Version\s+(\d+)\.(\d+)")
 _PY_TAG_RE = re.compile(r"^(py|cp)(\d)(\d*)$")
 
 
@@ -69,9 +72,84 @@ def _host_darwin_version() -> tuple[int, int] | None:
     return _parse_version_tuple(ver) if ver else None
 
 
+def _read_elf_interp(executable: str | Path) -> str | None:
+    """Return the ELF ``PT_INTERP`` path for *executable*, or None if unreadable/non-ELF."""
+    try:
+        with Path(executable).open("rb") as f:
+            ident = f.read(16)
+            if len(ident) < 16 or ident[:4] != b"\x7fELF":
+                return None
+            ei_class, ei_data = ident[4], ident[5]
+            if ei_class not in (1, 2) or ei_data not in (1, 2):
+                return None
+            endian = "<" if ei_data == 1 else ">"
+            if ei_class == 1:
+                hdr = f.read(36)
+                if len(hdr) < 36:
+                    return None
+                e_phoff = struct.unpack_from(f"{endian}I", hdr, 12)[0]
+                e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", hdr, 26)
+                min_phentsize = 32
+            else:
+                hdr = f.read(48)
+                if len(hdr) < 48:
+                    return None
+                e_phoff = struct.unpack_from(f"{endian}Q", hdr, 16)[0]
+                e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", hdr, 38)
+                min_phentsize = 56
+            if e_phentsize < min_phentsize or e_phnum == 0:
+                return None
+            for idx in range(min(e_phnum, 128)):
+                f.seek(e_phoff + idx * e_phentsize)
+                phdr = f.read(min_phentsize)
+                if len(phdr) < min_phentsize:
+                    break
+                p_type = struct.unpack_from(f"{endian}I", phdr, 0)[0]
+                if p_type != 3:  # PT_INTERP
+                    continue
+                if ei_class == 1:
+                    p_offset = struct.unpack_from(f"{endian}I", phdr, 4)[0]
+                    p_filesz = struct.unpack_from(f"{endian}I", phdr, 16)[0]
+                else:
+                    p_offset = struct.unpack_from(f"{endian}Q", phdr, 8)[0]
+                    p_filesz = struct.unpack_from(f"{endian}Q", phdr, 32)[0]
+                if p_filesz == 0 or p_filesz > 4096:
+                    return None
+                f.seek(p_offset)
+                raw = f.read(p_filesz).split(b"\x00", 1)[0]
+                return raw.decode("utf-8", errors="replace") or None
+    except OSError:
+        return None
+    return None
+
+
+def _detect_musl_libc(
+    executable: str | Path | None = None,
+) -> tuple[str, tuple[int, int] | None] | None:
+    """Detect musl via ``PT_INTERP`` on Linux when ``platform.libc_ver()`` returns empty."""
+    interp = _read_elf_interp(sys.executable if executable is None else executable)
+    if not interp or "musl" not in Path(interp).name.lower():
+        return None
+    version: tuple[int, int] | None = None
+    try:
+        proc = subprocess.run([interp], capture_output=True, text=True, timeout=5, check=False)
+        for stream in (proc.stderr, proc.stdout):
+            if m := _MUSL_VERSION_RE.search(stream or ""):
+                version = (int(m.group(1)), int(m.group(2)))
+                break
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "musl", version
+
+
 def _host_linux_libc() -> tuple[str, tuple[int, int] | None]:
     lib, ver = platform.libc_ver()
-    return lib.lower(), _parse_version_tuple(ver) if ver else None
+    lib_lower = lib.lower()
+    if lib_lower == "glibc" or "musl" in lib_lower:
+        return lib_lower, _parse_version_tuple(ver) if ver else None
+    if musl := _detect_musl_libc():
+        return musl
+    return lib_lower, _parse_version_tuple(ver) if ver else None
 
 
 def _fallback_py_abi_matches(
@@ -155,10 +233,10 @@ def _fallback_platform_matches(
                 return True
             libc_name, libc_ver = linux_libc if linux_libc is not None else ("", None)
             if (m := _MANYLINUX_TAG_RE.match(part)) and m.group(3) == machine:
-                if "musl" in libc_name:
+                if libc_name != "glibc":
                     continue
                 tag_ver = (2, 17) if m.group(1) is None else (int(m.group(1)), int(m.group(2)))
-                if libc_name == "glibc" and libc_ver is not None and tag_ver > libc_ver:
+                if libc_ver is not None and tag_ver > libc_ver:
                     continue
                 return True
             if (m := _MUSLLINUX_TAG_RE.match(part)) and m.group(3) == machine:
@@ -229,17 +307,26 @@ def filter_deps_dir(
     deps_dir: Path,
     *,
     supported_tags: frozenset[tuple[str, str, str]] | None = None,
+    system: str | None = None,
+    machine: str | None = None,
+    linux_libc: tuple[str, tuple[int, int] | None] | None = None,
 ) -> int:
     """Remove incompatible wheels and shadowed pure ``any`` stubs from *deps_dir*."""
     if not deps_dir.exists():
         return 0
 
     tags = _supported_sys_tags() if supported_tags is None else supported_tags
-    system = platform.system()
-    machine = platform.machine()
-    if tags is None and system not in ("Darwin", "Linux", "Windows"):
-        print(f"Unknown platform ({system}, {machine}), skipping filter")
+    sys_name = platform.system() if system is None else system
+    mach_name = platform.machine() if machine is None else machine
+    if tags is None and sys_name not in ("Darwin", "Linux", "Windows"):
+        print(f"Unknown platform ({sys_name}, {mach_name}), skipping filter")
         return 0
+    resolved_libc: tuple[str, tuple[int, int] | None] | None = None
+    if tags is None and sys_name == "Linux":
+        resolved_libc = _host_linux_libc() if linux_libc is None else linux_libc
+        if resolved_libc[0] != "glibc" and "musl" not in resolved_libc[0]:
+            print(f"Unknown Linux libc ({resolved_libc[0]!r}), skipping filter")
+            return 0
 
     removed = 0
     # First pass: drop wheels incompatible with the current interpreter/platform.
@@ -250,7 +337,13 @@ def filter_deps_dir(
             continue
         name, py, abi, plat = info
         if plat != "any" and not _wheel_is_compatible(
-            py, abi, plat, supported_tags=tags, system=system, machine=machine
+            py,
+            abi,
+            plat,
+            supported_tags=tags,
+            system=sys_name,
+            machine=mach_name,
+            linux_libc=resolved_libc,
         ):
             print(f"  Removing incompatible wheel: {whl.name}")
             whl.unlink()

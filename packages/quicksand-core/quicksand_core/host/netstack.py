@@ -298,7 +298,7 @@ class HostNetStack:
         self._token = secrets.token_hex(32)
         self._log_path = work_dir / "netstack.log"
         self._socket_path: Path | None = None
-        self._socket_owned = False
+        self._socket_identity: tuple[int, int] | None = None
         self._socket_temp_dir: Path | None = None
         self._policy_ingress: dict[str, IngressRule] = {}
         self._managed_policy_ids: set[str] = set()
@@ -562,7 +562,10 @@ class HostNetStack:
                 if self._stopped or self._proc is not proc:
                     raise RuntimeError("HostNetStack was stopped during startup")
                 if network == "unix" and self._socket_path is not None:
-                    self._socket_owned = True
+                    with contextlib.suppress(OSError):
+                        st = os.lstat(self._socket_path)
+                        if stat.S_ISSOCK(st.st_mode):
+                            self._socket_identity = (st.st_dev, st.st_ino)
                 raw_ingress = ready.get("ingress")
                 if isinstance(raw_ingress, list):
                     self._record_ingress_instance_ids(raw_ingress, replace=True)
@@ -688,9 +691,9 @@ class HostNetStack:
             ready_thread = self._ready_thread
             self._ready_thread = None
             socket_path = self._socket_path
-            socket_owned = self._socket_owned
+            socket_identity = self._socket_identity
             self._socket_path = None
-            self._socket_owned = False
+            self._socket_identity = None
             socket_temp_dir = self._socket_temp_dir
             self._socket_temp_dir = None
             self._policy_ingress.clear()
@@ -733,12 +736,12 @@ class HostNetStack:
                 with contextlib.suppress(OSError):
                     proc.stdout.close()
 
-        # Only unlink a socket file we actually created (and verify it is still
-        # a Unix socket) so a failed startup never deletes a pre-existing file.
-        if socket_path is not None and socket_owned:
+        # Only unlink the exact socket inode we observed at readiness so a
+        # replaced path or pre-existing file is never deleted.
+        if socket_path is not None and socket_identity is not None:
             with contextlib.suppress(OSError):
                 st = os.lstat(socket_path)
-                if stat.S_ISSOCK(st.st_mode):
+                if stat.S_ISSOCK(st.st_mode) and (st.st_dev, st.st_ino) == socket_identity:
                     socket_path.unlink()
 
         if socket_temp_dir is not None:

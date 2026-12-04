@@ -194,6 +194,7 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 
 	// Ingress manager (initial rules, including internal _quicksand_* channels, + dynamic runtime updates).
 	eng.Ingress = NewIngressManager(s, nicID, guestIP, policy)
+	eng.Ingress.SetReservedGuestAddrs(gwIP, dnsIP, netip.MustParseAddr(DefaultSMBIP))
 	if len(cfg.Ingress) > 0 {
 		// Pre-assign auto-generated IDs in declaration order so fixed-first
 		// binding preserves deterministic IDs, then bind fixed host ports

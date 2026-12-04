@@ -379,8 +379,26 @@ class IngressRule(BaseModel):
     def _validate_guest_address(cls, v: str | None) -> str | None:
         if v is None:
             return None
-        ipaddress.IPv4Address(v)
-        return v
+        addr = ipaddress.IPv4Address(v.strip())
+        network = ipaddress.IPv4Network(
+            f"{NetworkConstants.QEMU_SLIRP_GATEWAY}/{NetworkConstants.QEMU_SLIRP_NETMASK}",
+            strict=False,
+        )
+        if addr not in network or addr in (network.network_address, network.broadcast_address):
+            raise ValueError(
+                f"IngressRule guest_address must be a host address inside {network}, got {addr}"
+            )
+        canonical = str(addr)
+        reserved = {
+            NetworkConstants.QEMU_SLIRP_GATEWAY: "the virtual gateway",
+            NetworkConstants.QEMU_SLIRP_DNS: "the built-in DNS forwarder",
+            NetworkConstants.GUESTFWD_SMB_IP: "the internal SMB mount tunnel",
+        }
+        if canonical in reserved:
+            raise ValueError(
+                f"IngressRule guest_address {canonical} is reserved for {reserved[canonical]}"
+            )
+        return canonical
 
     @field_validator("allow_from")
     @classmethod

@@ -130,10 +130,12 @@ func (a *activeIngress) closeAll() error {
 // IngressManager manages host-side TCP and UDP listeners that forward traffic into
 // the guest via gVisor netstack while enforcing source-CIDR allow_from rules.
 type IngressManager struct {
-	stack   *stack.Stack
-	nicID   tcpip.NICID
-	guestIP netip.Addr
-	policy  *PolicyEngine
+	stack              *stack.Stack
+	nicID              tcpip.NICID
+	guestIP            netip.Addr
+	guestSubnet        netip.Prefix
+	reservedGuestAddrs map[netip.Addr]string
+	policy             *PolicyEngine
 
 	maxTCPConns    int
 	maxUDPSessions int
@@ -150,21 +152,75 @@ type IngressManager struct {
 	nextTok          atomic.Uint64
 }
 
+func defaultReservedGuestAddrs(guestIP netip.Addr) map[netip.Addr]string {
+	reserved := make(map[netip.Addr]string, 3)
+	for _, entry := range []struct {
+		raw    string
+		reason string
+	}{
+		{DefaultGatewayIP, "the virtual gateway"},
+		{DefaultDNSIP, "the built-in DNS forwarder"},
+		{DefaultSMBIP, "the internal SMB mount tunnel"},
+	} {
+		addr := netip.MustParseAddr(entry.raw)
+		if addr != guestIP {
+			reserved[addr] = entry.reason
+		}
+	}
+	return reserved
+}
+
+func ipv4Broadcast(prefix netip.Prefix) netip.Addr {
+	bits := prefix.Bits()
+	a := prefix.Masked().Addr().As4()
+	ip := uint32(a[0])<<24 | uint32(a[1])<<16 | uint32(a[2])<<8 | uint32(a[3])
+	var hostMask uint32
+	if bits < 32 {
+		hostMask = (uint32(1) << (32 - bits)) - 1
+	}
+	b := ip | hostMask
+	return netip.AddrFrom4([4]byte{byte(b >> 24), byte(b >> 16), byte(b >> 8), byte(b)})
+}
+
 // NewIngressManager constructs an IngressManager bound to s and default guestIP.
 func NewIngressManager(s *stack.Stack, nicID tcpip.NICID, guestIP netip.Addr, policy *PolicyEngine) *IngressManager {
+	guestIP = guestIP.Unmap()
 	return &IngressManager{
-		stack:          s,
-		nicID:          nicID,
-		guestIP:        guestIP,
-		policy:         policy,
-		maxTCPConns:    DefaultMaxIngressTCPConns,
-		maxUDPSessions: DefaultMaxIngressUDPSessions,
-		tcpIdleTimeout: defaultTCPIdleTimeout,
-		dialTimeout:    defaultUpstreamDialTimeout,
-		rules:          make(map[string]*activeIngress),
-		pending:        make(map[string]pendingIngress),
-		canceledOps:    make(map[string]struct{}),
+		stack:              s,
+		nicID:              nicID,
+		guestIP:            guestIP,
+		guestSubnet:        netip.PrefixFrom(guestIP, DefaultSubnetBits).Masked(),
+		reservedGuestAddrs: defaultReservedGuestAddrs(guestIP),
+		policy:             policy,
+		maxTCPConns:        DefaultMaxIngressTCPConns,
+		maxUDPSessions:     DefaultMaxIngressUDPSessions,
+		tcpIdleTimeout:     defaultTCPIdleTimeout,
+		dialTimeout:        defaultUpstreamDialTimeout,
+		rules:              make(map[string]*activeIngress),
+		pending:            make(map[string]pendingIngress),
+		canceledOps:        make(map[string]struct{}),
 	}
+}
+
+// SetReservedGuestAddrs overrides the stack-owned addresses inside the guest
+// subnet (gateway, DNS, SMB tunnel) that ingress rules may not target.
+func (m *IngressManager) SetReservedGuestAddrs(gatewayIP, dnsIP, smbIP netip.Addr) {
+	reserved := make(map[netip.Addr]string, 3)
+	for _, entry := range []struct {
+		addr   netip.Addr
+		reason string
+	}{
+		{gatewayIP.Unmap(), "the virtual gateway"},
+		{dnsIP.Unmap(), "the built-in DNS forwarder"},
+		{smbIP.Unmap(), "the internal SMB mount tunnel"},
+	} {
+		if entry.addr.Is4() && entry.addr != m.guestIP {
+			reserved[entry.addr] = entry.reason
+		}
+	}
+	m.mu.Lock()
+	m.reservedGuestAddrs = reserved
+	m.mu.Unlock()
 }
 
 func (m *IngressManager) recordCanceledOpLocked(opID string) {
@@ -244,14 +300,28 @@ func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec,
 
 	guestIP := m.guestIP
 	if spec.GuestAddr != "" {
-		parsed, err := netip.ParseAddr(spec.GuestAddr)
+		parsed, err := netip.ParseAddr(strings.TrimSpace(spec.GuestAddr))
 		if err != nil {
 			return IngressSpec{}, fmt.Errorf("invalid guest_address %q: %w", spec.GuestAddr, err)
 		}
-		guestIP = parsed.Unmap()
+		if !parsed.Is4() {
+			return IngressSpec{}, fmt.Errorf("invalid guest_address %q: guest network is IPv4-only", spec.GuestAddr)
+		}
+		guestIP = parsed
 	}
 	if !guestIP.Is4() {
 		return IngressSpec{}, fmt.Errorf("invalid guest_address %q: guest network is IPv4-only", guestIP)
+	}
+	if m.guestSubnet.IsValid() {
+		if !m.guestSubnet.Contains(guestIP) || guestIP == m.guestSubnet.Addr() || guestIP == ipv4Broadcast(m.guestSubnet) {
+			return IngressSpec{}, fmt.Errorf("invalid guest_address %q: must be a host address inside guest subnet %s", guestIP, m.guestSubnet)
+		}
+	}
+	m.mu.Lock()
+	reservedReason := m.reservedGuestAddrs[guestIP]
+	m.mu.Unlock()
+	if reservedReason != "" {
+		return IngressSpec{}, fmt.Errorf("invalid guest_address %q: reserved for %s", guestIP, reservedReason)
 	}
 
 	allowFrom := make([]netip.Prefix, 0, len(spec.AllowFrom))

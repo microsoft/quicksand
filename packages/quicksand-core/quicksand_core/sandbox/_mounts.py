@@ -183,7 +183,7 @@ class _MountMixin(_SandboxProtocol):
     ) -> MountHandle:
         """Mount a host directory into the running sandbox.
 
-        Can be called any time after start(). Uses CIFS over QEMU slirp networking.
+        Can be called any time after start(). Uses CIFS over the quicksand-net mount tunnel.
 
         Args:
             host: Absolute path to the host directory.

@@ -168,7 +168,7 @@ class TestQuickSandboxPackaging:
         assert "kernel" in extras
         assert "net" in extras
 
-    def test_quicksand_net_linux_static_elf_and_platform_filter(self, tmp_path):
+    def test_quicksand_net_linux_static_elf_and_platform_filter(self, tmp_path, monkeypatch):
         """Static Linux wheels get compound manylinux+musllinux tags and pass release filtering."""
         import importlib.util
         import struct
@@ -373,3 +373,85 @@ class TestQuickSandboxPackaging:
             impl_name="cpython",
             gil_disabled=False,
         )
+
+        # Fallback matcher must NEVER treat unknown Linux libc ("", None) as glibc.
+        assert not fp._fallback_platform_matches(
+            "manylinux_2_17_x86_64",
+            system="Linux",
+            machine="x86_64",
+            linux_libc=("", None),
+        )
+        assert not fp._fallback_platform_matches(
+            "musllinux_1_1_x86_64",
+            system="Linux",
+            machine="x86_64",
+            linux_libc=("", None),
+        )
+        assert fp._fallback_platform_matches(
+            "musllinux_1_1_x86_64",
+            system="Linux",
+            machine="x86_64",
+            linux_libc=("musl", (1, 2)),
+        )
+        assert not fp._fallback_platform_matches(
+            "manylinux_2_17_x86_64",
+            system="Linux",
+            machine="x86_64",
+            linux_libc=("musl", (1, 2)),
+        )
+
+        # ELF PT_INTERP reader detects musl dynamic loader when platform.libc_ver() is empty.
+        def _make_elf_with_interp(path: Path, interp: bytes) -> Path:
+            phoff = 64
+            phentsize = 56
+            interp_off = phoff + phentsize
+            interp_bytes = interp + b"\x00"
+            header = bytearray(64)
+            header[0:4] = b"\x7fELF"
+            header[4] = 2  # ELFCLASS64
+            header[5] = 1  # ELFDATA2LSB
+            struct.pack_into("<Q", header, 32, phoff)
+            struct.pack_into("<HH", header, 54, phentsize, 1)
+            phdr = bytearray(phentsize)
+            struct.pack_into("<I", phdr, 0, 3)  # PT_INTERP
+            struct.pack_into("<Q", phdr, 8, interp_off)
+            struct.pack_into("<Q", phdr, 32, len(interp_bytes))
+            path.write_bytes(bytes(header) + bytes(phdr) + interp_bytes)
+            return path
+
+        musl_elf = _make_elf_with_interp(tmp_path / "py-musl", b"/lib/ld-musl-x86_64.so.1")
+        assert fp._read_elf_interp(musl_elf) == "/lib/ld-musl-x86_64.so.1"
+        detected = fp._detect_musl_libc(musl_elf)
+        assert detected is not None and detected[0] == "musl"
+
+        glibc_elf = _make_elf_with_interp(tmp_path / "py-glibc", b"/lib64/ld-linux-x86-64.so.2")
+        assert fp._read_elf_interp(glibc_elf) == "/lib64/ld-linux-x86-64.so.2"
+        assert fp._detect_musl_libc(glibc_elf) is None
+
+        # Without `packaging`, unknown Linux libc skips destructive filtering completely,
+        # while detected musl keeps musllinux wheels and preserves `any` for manylinux-only pkgs.
+        monkeypatch.setattr(fp, "_supported_sys_tags", lambda: None)
+
+        unknown_deps = tmp_path / "unknown_libc_deps"
+        unknown_deps.mkdir()
+        (unknown_deps / "pkg_a-1.0.0-py3-none-manylinux_2_17_x86_64.whl").write_bytes(b"")
+        (unknown_deps / "pkg_a-1.0.0-py3-none-musllinux_1_1_x86_64.whl").write_bytes(b"")
+        (unknown_deps / "pkg_a-1.0.0-py3-none-any.whl").write_bytes(b"")
+        removed_unknown = fp.filter_deps_dir(
+            unknown_deps, system="Linux", machine="x86_64", linux_libc=("", None)
+        )
+        assert removed_unknown == 0
+        assert len(list(unknown_deps.glob("*.whl"))) == 3
+
+        musl_deps = tmp_path / "musl_deps"
+        musl_deps.mkdir()
+        (musl_deps / "pkg_glibc_only-1.0.0-py3-none-manylinux_2_17_x86_64.whl").write_bytes(b"")
+        (musl_deps / "pkg_glibc_only-1.0.0-py3-none-any.whl").write_bytes(b"")
+        (musl_deps / "pkg_both-1.0.0-py3-none-manylinux_2_17_x86_64.whl").write_bytes(b"")
+        (musl_deps / "pkg_both-1.0.0-py3-none-musllinux_1_1_x86_64.whl").write_bytes(b"")
+        (musl_deps / "pkg_both-1.0.0-py3-none-any.whl").write_bytes(b"")
+        fp.filter_deps_dir(musl_deps, system="Linux", machine="x86_64", linux_libc=("musl", (1, 2)))
+        assert sorted(p.name for p in musl_deps.glob("*.whl")) == [
+            "pkg_both-1.0.0-py3-none-musllinux_1_1_x86_64.whl",
+            "pkg_glibc_only-1.0.0-py3-none-any.whl",
+        ]

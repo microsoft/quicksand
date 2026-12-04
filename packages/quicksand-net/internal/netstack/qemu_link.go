@@ -36,6 +36,7 @@ var ErrQemuPeerAlreadyAuthorized = errors.New("qemu peer PID already authorized"
 type QemuStreamLink struct {
 	listener          net.Listener
 	createdUnixPath   string
+	createdUnixInfo   os.FileInfo
 	expectedParentPID int
 	deferPeerAuth     bool
 	peerMu            sync.Mutex
@@ -48,6 +49,15 @@ type QemuStreamLink struct {
 	// peerVerifier defaults to verifyQemuPeer (injectable in unit tests).
 	peerVerifier func(conn net.Conn, expectedParentPID int) error
 	wg           sync.WaitGroup
+}
+
+func removeUnixSocketIfSame(path string, expected os.FileInfo) {
+	if path == "" || expected == nil {
+		return
+	}
+	if fi, err := os.Lstat(path); err == nil && fi.Mode().Type() == os.ModeSocket && os.SameFile(expected, fi) {
+		_ = os.Remove(path)
+	}
 }
 
 // ListenQemuStream binds a listener for QEMU `-netdev stream` ("unix:/path" or "tcp:127.0.0.1:0").
@@ -71,6 +81,7 @@ func listenQemuStreamWithVerifier(
 ) (*QemuStreamLink, error) {
 	var ln net.Listener
 	var createdUnixPath string
+	var createdUnixInfo os.FileInfo
 	var err error
 
 	switch {
@@ -86,10 +97,22 @@ func listenQemuStreamWithVerifier(
 		}
 		ln, err = net.Listen("unix", unixPath)
 		if err == nil {
+			// Disable net.UnixListener's automatic unlink-on-Close so closing
+			// never deletes a path that was replaced after bind; cleanup checks
+			// recorded FileInfo identity via os.SameFile first.
+			if ul, ok := ln.(*net.UnixListener); ok {
+				ul.SetUnlinkOnClose(false)
+			}
+			fi, lstatErr := os.Lstat(unixPath)
+			if lstatErr != nil {
+				_ = ln.Close()
+				return nil, fmt.Errorf("stat bound qemu socket %q: %w", unixPath, lstatErr)
+			}
 			createdUnixPath = unixPath
+			createdUnixInfo = fi
 			if chmodErr := os.Chmod(unixPath, 0o600); chmodErr != nil {
 				_ = ln.Close()
-				_ = os.Remove(unixPath)
+				removeUnixSocketIfSame(unixPath, createdUnixInfo)
 				return nil, fmt.Errorf("chmod qemu socket %q: %w", unixPath, chmodErr)
 			}
 		}
@@ -110,6 +133,7 @@ func listenQemuStreamWithVerifier(
 	link := &QemuStreamLink{
 		listener:          ln,
 		createdUnixPath:   createdUnixPath,
+		createdUnixInfo:   createdUnixInfo,
 		expectedParentPID: expectedParentPID,
 		deferPeerAuth:     deferPeerAuth,
 		peerReady:         make(chan struct{}),
@@ -154,16 +178,13 @@ func (l *QemuStreamLink) closeListener() error {
 	}
 	l.listenerClosed = true
 	unixPath := l.createdUnixPath
+	unixInfo := l.createdUnixInfo
 	l.createdUnixPath = ""
+	l.createdUnixInfo = nil
 	l.closeMu.Unlock()
 
 	err := l.listener.Close()
-	if unixPath != "" {
-		// Only unlink if it is still a socket (never an arbitrary file).
-		if fi, statErr := os.Lstat(unixPath); statErr == nil && fi.Mode().Type() == os.ModeSocket {
-			_ = os.Remove(unixPath)
-		}
-	}
+	removeUnixSocketIfSame(unixPath, unixInfo)
 	return err
 }
 

@@ -151,9 +151,17 @@ class _LifecycleMixin(_SandboxProtocol):
             for r in self.config.network.ingress
             if r.protocol == "tcp" and r.host_port > 0
         } | {f.host.port for f in self.config.host_forwards if f.host.port > 0}
+        # _agent_port is also passed as quicksand_port inside the guest (where
+        # the HTTP fallback listener binds 0.0.0.0:<port>), so exclude declared
+        # TCP ingress and host-forward guest ports when allocating it.
+        reserved_agent_ports = (
+            reserved_tcp_ports
+            | {r.guest_port for r in self.config.network.ingress if r.protocol == "tcp"}
+            | {f.guest.port for f in self.config.host_forwards}
+        )
 
         self._agent_token = secrets.token_hex(16)
-        self._agent_port = find_free_port(exclude=reserved_tcp_ports)
+        self._agent_port = find_free_port(exclude=reserved_agent_ports)
         reserved_tcp_ports.add(self._agent_port)
 
         # Start the SMB server and host-side userspace network stack before

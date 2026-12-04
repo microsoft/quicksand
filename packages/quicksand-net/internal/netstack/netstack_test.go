@@ -10291,3 +10291,115 @@ func TestRound29Hardening(t *testing.T) {
 		}
 	})
 }
+
+func TestRound37QemuUnixSocketIdentityAndIngressGuestAddress(t *testing.T) {
+	t.Run("QemuUnixSocketClosePreservesReplacedPathAndRemovesOwned", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("AF_UNIX unlink semantics differ on Windows")
+		}
+		// Use a short directory under os.TempDir() so Unix socket paths stay <104 bytes on macOS.
+		dir, err := os.MkdirTemp("", "qs-r37-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp: %v", err)
+		}
+		defer os.RemoveAll(dir)
+
+		// (a) Unmodified owned Unix socket IS removed on Close.
+		ownedPath := filepath.Join(dir, "owned.sock")
+		ch1 := channel.New(4, DefaultMTU+header.EthernetMinimumSize, tcpip.LinkAddress([]byte{0x02, 0, 0, 0, 0, 1}))
+		link1, err := ListenQemuStream("unix:"+ownedPath, ch1, 0)
+		if err != nil {
+			t.Fatalf("ListenQemuStream owned: %v", err)
+		}
+		if _, err := os.Lstat(ownedPath); err != nil {
+			t.Fatalf("expected owned socket to exist before Close: %v", err)
+		}
+		if err := link1.Close(); err != nil {
+			t.Fatalf("Close owned: %v", err)
+		}
+		if _, err := os.Lstat(ownedPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected owned socket to be unlinked on Close, got err=%v", err)
+		}
+
+		// (b) If the socket path is replaced by another socket after bind,
+		//     SetUnlinkOnClose(false) + os.SameFile check must NOT delete the replacement.
+		replacedPath := filepath.Join(dir, "replaced.sock")
+		ch2 := channel.New(4, DefaultMTU+header.EthernetMinimumSize, tcpip.LinkAddress([]byte{0x02, 0, 0, 0, 0, 2}))
+		link2, err := ListenQemuStream("unix:"+replacedPath, ch2, 0)
+		if err != nil {
+			t.Fatalf("ListenQemuStream replaced: %v", err)
+		}
+		if err := os.Remove(replacedPath); err != nil {
+			t.Fatalf("remove original socket: %v", err)
+		}
+		replacementLn, err := net.Listen("unix", replacedPath)
+		if err != nil {
+			t.Fatalf("bind replacement unix socket: %v", err)
+		}
+		defer replacementLn.Close()
+		replBefore, err := os.Lstat(replacedPath)
+		if err != nil {
+			t.Fatalf("lstat replacement before Close: %v", err)
+		}
+
+		if err := link2.Close(); err != nil {
+			t.Fatalf("Close replaced: %v", err)
+		}
+		replAfter, err := os.Lstat(replacedPath)
+		if err != nil {
+			t.Fatalf("replacement socket was unexpectedly deleted on link2.Close(): %v", err)
+		}
+		if !os.SameFile(replBefore, replAfter) {
+			t.Fatal("replacement socket inode changed unexpectedly")
+		}
+	})
+
+	t.Run("IngressRejectsInvalidGuestAddresses", func(t *testing.T) {
+		pe, err := NewPolicyEngine(PolicyConfig{DefaultEgress: "deny"})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		im := NewIngressManager(nil, 1, netip.MustParseAddr(DefaultGuestIP), pe)
+		defer im.CloseAll()
+
+		badAddrs := []string{
+			"0.0.0.0",
+			"255.255.255.255",
+			"127.0.0.1",
+			"192.168.1.10",
+			"10.0.2.0",
+			"10.0.2.255",
+			"10.0.2.2",
+			"10.0.2.3",
+			"10.0.2.100",
+			"::1",
+			"::ffff:10.0.2.15",
+		}
+		for _, bad := range badAddrs {
+			if _, err := im.Add(IngressSpec{
+				HostAddr:  "127.0.0.1",
+				HostPort:  0,
+				GuestAddr: bad,
+				GuestPort: 8000,
+				Protocol:  "tcp",
+			}); err == nil {
+				t.Fatalf("expected IngressManager.Add to reject guest_address %q", bad)
+			}
+		}
+
+		okSpec, err := im.Add(IngressSpec{
+			HostAddr:  "127.0.0.1",
+			HostPort:  0,
+			GuestAddr: " 10.0.2.20 ",
+			GuestPort: 8000,
+			Protocol:  "tcp",
+		})
+		if err != nil {
+			t.Fatalf("expected valid guest_address 10.0.2.20 to succeed, got %v", err)
+		}
+		if okSpec.GuestAddr != "10.0.2.20" {
+			t.Fatalf("expected canonical guest_address 10.0.2.20, got %q", okSpec.GuestAddr)
+		}
+	})
+}
+

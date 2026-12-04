@@ -1275,3 +1275,46 @@ class TestPlatformFixes:
 
         assert sb._starting is False
         assert sb._boot_task is None
+
+    def test_agent_port_allocation_excludes_tcp_ingress_and_host_forward_guest_ports(
+        self, tmp_path: Path
+    ):
+        """_agent_port must not collide with declared TCP ingress or host-forward guest ports."""
+        from quicksand_core._types import Forward, Guest, Host, IngressRule, NetworkPolicy
+
+        sb = Sandbox(
+            image="alpine",
+            network=NetworkPolicy(
+                [
+                    IngressRule(guest_port=8080, host_port=0, protocol="tcp"),
+                    IngressRule(guest_port=9090, host_port=0, protocol="udp"),
+                ]
+            ),
+            port_forwards=[Forward(Host(18081), Guest(8081))],
+        )
+        sb._temp_dir = tmp_path
+
+        seen_excludes: list[set[int]] = []
+
+        class _StopAfterAgentPort(Exception):
+            pass
+
+        def _fake_find_free_port(*, exclude: set[int] | None = None) -> int:
+            seen_excludes.append(set(exclude or ()))
+            return 45678
+
+        with (
+            patch.object(sb, "_check_memory_budget"),
+            patch.object(sb, "_ensure_smb_server", side_effect=_StopAfterAgentPort),
+            patch(
+                "quicksand_core.utils.find_free_port",
+                side_effect=_fake_find_free_port,
+            ),
+            pytest.raises(_StopAfterAgentPort),
+        ):
+            sb._launch_process()
+
+        assert sb._agent_port == 45678
+        assert len(seen_excludes) == 1
+        assert {8080, 8081, 18081}.issubset(seen_excludes[0])
+        assert 9090 not in seen_excludes[0]
