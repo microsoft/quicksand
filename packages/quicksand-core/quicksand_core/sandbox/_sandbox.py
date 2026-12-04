@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger("quicksand.sandbox")
 
 _LEGACY_DESKTOP_PACKAGE_IMAGES = frozenset({"alpine-desktop", "ubuntu-desktop"})
+_LEGACY_DESKTOP_WHEEL_PACKAGES = frozenset({"quicksand-alpine-desktop", "quicksand-ubuntu-desktop"})
 _SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _LEGACY_DESKTOP_BOOT_HOOK_SHA256S: tuple[str, ...] = (
     # quicksand-alpine-desktop v0.10.x stock /etc/quicksand/boot
@@ -53,14 +54,21 @@ def _is_legacy_desktop_base(image: ResolvedImage | None) -> bool:
         return False
     if image.source == "package" and image.name in _LEGACY_DESKTOP_PACKAGE_IMAGES:
         return True
-    return image.name.startswith(
-        (
-            "pypi://quicksand-alpine-desktop",
-            "pypi://quicksand-ubuntu-desktop",
-            "quicksand-alpine-desktop-",
-            "quicksand-ubuntu-desktop-",
-        )
-    )
+    local_dir = getattr(image, "local_dir", None)
+    if image.source == "local" and local_dir is not None:
+        from ..qemu.image_resolver import load_local_image_manifest
+        from ..qemu.pypi import is_pypi_ref, parse_pypi_ref
+
+        try:
+            manifest = load_local_image_manifest(local_dir)
+        except Exception:
+            return False
+        if manifest.source and is_pypi_ref(manifest.source):
+            try:
+                return parse_pypi_ref(manifest.source).package in _LEGACY_DESKTOP_WHEEL_PACKAGES
+            except ValueError:
+                return False
+    return False
 
 
 def _is_missing_shell_error(stderr: str) -> bool:
@@ -235,9 +243,7 @@ class Sandbox(
                 )
                 await self._wait_for_shipped_desktop(
                     check_boot_hook=not is_legacy_pkg_desktop,
-                    allow_legacy_save_hook=(
-                        self._image.is_save and _is_legacy_desktop_base(self._image)
-                    ),
+                    allow_legacy_save_hook=_is_legacy_desktop_base(self._image),
                 )
             timing.post_boot_s = round(time.perf_counter() - t, 4)
 
@@ -256,11 +262,7 @@ class Sandbox(
         """Wait until the guest Xfce desktop session on :0 is ready."""
         budget = float(self.boot_timeout) if timeout is None else float(timeout)
         allow_legacy = (
-            bool(
-                self._image is not None
-                and self._image.is_save
-                and _is_legacy_desktop_base(self._image)
-            )
+            _is_legacy_desktop_base(self._image)
             if allow_legacy_save_hook is None
             else allow_legacy_save_hook
         )

@@ -1143,6 +1143,33 @@ def _tag_pointer_path(cache_root: Path, canonical_ref: str, target_arch: str) ->
     return cache_root / "tags" / f"{key}.json"
 
 
+def _read_tag_pointer(
+    tag_ptr: Path,
+    *,
+    expected_ref: str,
+    expected_arch: str,
+) -> str | None:
+    """Read and validate a cached OCI ref->digest pointer file."""
+    if not tag_ptr.is_file():
+        return None
+    try:
+        saved = json.loads(tag_ptr.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as cache_err:
+        logger.debug("Failed to read cached OCI tag pointer %s: %s", tag_ptr, cache_err)
+        return None
+    if not isinstance(saved, dict):
+        return None
+    cached_digest = saved.get("digest")
+    if (
+        saved.get("ref") != expected_ref
+        or saved.get("arch") != expected_arch
+        or not isinstance(cached_digest, str)
+        or not _DIGEST_RE.match(cached_digest)
+    ):
+        return None
+    return cached_digest
+
+
 def _write_tag_pointer(tag_ptr: Path, canonical_ref: str, target_arch: str, digest: str) -> None:
     _mkdir_private(tag_ptr.parent, parents=True, exist_ok=True)
     tmp = tag_ptr.parent / f".{tag_ptr.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
@@ -1223,6 +1250,12 @@ def pull_oci_image(
         else parsed.canonical
     )
     tag_ptr = _tag_pointer_path(root, pointer_key, target_arch)
+    pointer_candidates: list[tuple[Path, str]] = [(tag_ptr, pointer_key)]
+    if pointer_key != parsed.canonical:
+        # Backwards compatibility: v1 keyed tag@digest pointers by parsed.canonical.
+        pointer_candidates.append(
+            (_tag_pointer_path(root, parsed.canonical, target_arch), parsed.canonical)
+        )
 
     # Fast path: digest-pinned reference already cached -> zero network calls.
     # Handles both direct platform-manifest digests and immutable multi-arch
@@ -1232,26 +1265,23 @@ def pull_oci_image(
         if _is_cached_image_ready(direct_dir, expected_arch=target_arch):
             logger.debug("Using cached digest-pinned OCI image: %s", direct_dir)
             return direct_dir
-        if tag_ptr.is_file():
-            try:
-                saved = json.loads(tag_ptr.read_text(encoding="utf-8"))
-                cached_digest = saved.get("digest")
-                if (
-                    saved.get("ref") == pointer_key
-                    and saved.get("arch") == target_arch
-                    and isinstance(cached_digest, str)
-                    and _DIGEST_RE.match(cached_digest)
-                ):
-                    indexed_dir = _image_cache_dir(root, cached_digest)
-                    if _is_cached_image_ready(indexed_dir, expected_arch=target_arch):
-                        logger.debug(
-                            "Using cached digest-pinned OCI index image: %s -> %s",
-                            parsed.digest,
-                            indexed_dir,
-                        )
-                        return indexed_dir
-            except (OSError, ValueError) as cache_err:
-                logger.debug("Failed to read cached OCI digest pointer %s: %s", tag_ptr, cache_err)
+        for ptr_path, expected_ref in pointer_candidates:
+            cached_digest = _read_tag_pointer(
+                ptr_path, expected_ref=expected_ref, expected_arch=target_arch
+            )
+            if cached_digest is None:
+                continue
+            indexed_dir = _image_cache_dir(root, cached_digest)
+            if _is_cached_image_ready(indexed_dir, expected_arch=target_arch):
+                if ptr_path != tag_ptr:
+                    with contextlib.suppress(OSError):
+                        _write_tag_pointer(tag_ptr, pointer_key, target_arch, cached_digest)
+                logger.debug(
+                    "Using cached digest-pinned OCI index image: %s -> %s",
+                    parsed.digest,
+                    indexed_dir,
+                )
+                return indexed_dir
 
     with _OciRegistryClient(parsed.registry, client=http_client, scheme=scheme) as client:
         try:
@@ -1275,33 +1305,34 @@ def pull_oci_image(
                         parsed.digest,
                     )
                     return legacy_direct
-            if not force and tag_ptr.is_file():
-                try:
-                    saved = json.loads(tag_ptr.read_text(encoding="utf-8"))
-                    cached_digest = saved.get("digest")
-                    if isinstance(cached_digest, str):
-                        for candidate, allow_legacy in (
-                            (_image_cache_dir(root, cached_digest), False),
-                            (_legacy_image_cache_dir(root, cached_digest), True),
-                        ):
-                            if _is_cached_image_ready(
-                                candidate,
-                                expected_arch=target_arch,
-                                allow_legacy=allow_legacy,
-                            ):
-                                logger.warning(
-                                    "Registry unreachable for %s (%s); using cached image %s",
-                                    ref,
-                                    e,
-                                    cached_digest,
-                                )
-                                return candidate
-                except (OSError, ValueError) as cache_err:
-                    logger.debug(
-                        "Failed to read cached OCI tag pointer %s: %s",
-                        tag_ptr,
-                        cache_err,
+            if not force:
+                for ptr_path, expected_ref in pointer_candidates:
+                    cached_digest = _read_tag_pointer(
+                        ptr_path, expected_ref=expected_ref, expected_arch=target_arch
                     )
+                    if cached_digest is None:
+                        continue
+                    for candidate, allow_legacy in (
+                        (_image_cache_dir(root, cached_digest), False),
+                        (_legacy_image_cache_dir(root, cached_digest), True),
+                    ):
+                        if _is_cached_image_ready(
+                            candidate,
+                            expected_arch=target_arch,
+                            allow_legacy=allow_legacy,
+                        ):
+                            if ptr_path != tag_ptr:
+                                with contextlib.suppress(OSError):
+                                    _write_tag_pointer(
+                                        tag_ptr, pointer_key, target_arch, cached_digest
+                                    )
+                            logger.warning(
+                                "Registry unreachable for %s (%s); using cached image %s",
+                                ref,
+                                e,
+                                cached_digest,
+                            )
+                            return candidate
             raise RuntimeError(f"Failed to fetch OCI manifest for {ref}: {e}") from e
         except httpx.HTTPStatusError as e:
             status = e.response.status_code

@@ -867,18 +867,29 @@ async def test_legacy_desktop_wheel_and_save_readiness_behavior(tmp_path, monkey
             assert _run_probe(str(save_probe[2])) == 1, f"Save matched {bad_hook!r}"
 
 
-def test_missing_retired_save_parent_recommends_distribution_name(tmp_path):
-    """Missing retired wheel parent for a save recommends the distribution wheel name."""
+@pytest.mark.parametrize(
+    ("parent_name", "expected_dist"),
+    [
+        ("ubuntu-desktop", "quicksand-ubuntu-desktop"),
+        ("alpine-desktop", "quicksand-alpine-desktop"),
+        ("quicksand-agent", "quicksand-agent"),
+        ("quicksand-cua", "quicksand-cua"),
+    ],
+)
+def test_missing_retired_save_parent_recommends_distribution_name(
+    tmp_path, parent_name, expected_dist
+):
+    """Missing retired wheel parent for a save recommends the pinned distribution wheel name."""
     from quicksand_core._types import FilePatterns, SandboxConfig, SaveManifest
     from quicksand_core.qemu.image_resolver import ImageResolver
 
-    save_dir = tmp_path / "old-desktop-save"
+    save_dir = tmp_path / f"old-{parent_name}-save"
     overlays_dir = save_dir / FilePatterns.OVERLAYS_DIR
     overlays_dir.mkdir(parents=True)
     (overlays_dir / "0.qcow2").write_bytes(b"overlay")
     manifest = SaveManifest(
         version=1,
-        config=SandboxConfig(image="ubuntu-desktop"),
+        config=SandboxConfig(image=parent_name),
         base_source="package",
         base_sha256="a" * 64,
     )
@@ -892,8 +903,69 @@ def test_missing_retired_save_parent_recommends_distribution_name(tmp_path):
         resolver._resolve_save(save_dir)
 
     msg = str(exc_info.value)
-    assert "quicksand install quicksand-ubuntu-desktop==<version>" in msg
-    assert "quicksand install ubuntu-desktop\n" not in msg
+    assert f"quicksand install {expected_dist}==<version>" in msg
+    assert f"quicksand install {parent_name}\n" not in msg
+
+
+def test_is_legacy_desktop_base_ignores_oci_display_name_spoofing(tmp_path):
+    """OCI images named quicksand-ubuntu-desktop-* are NOT treated as legacy desktop wheels."""
+    from quicksand_core._types import FilePatterns, LocalImageManifest, ResolvedImage
+    from quicksand_core.sandbox._sandbox import _is_legacy_desktop_base
+
+    oci_dir = tmp_path / "oci"
+    oci_dir.mkdir()
+    (oci_dir / FilePatterns.MANIFEST).write_text(
+        LocalImageManifest(
+            version=1,
+            name="quicksand-ubuntu-desktop-custom",
+            arch="amd64",
+            kernel="quicksand-kernel",
+            source="example.org/quicksand-ubuntu-desktop:custom",
+            created="2026-01-01T00:00:00Z",
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+    oci_img = ResolvedImage(
+        name="quicksand-ubuntu-desktop-custom",
+        chain=[oci_dir / "image.qcow2"],
+        source="local",
+        local_dir=oci_dir,
+        is_save=True,
+    )
+    assert _is_legacy_desktop_base(oci_img) is False
+
+    pypi_dir = tmp_path / "pypi"
+    pypi_dir.mkdir()
+    (pypi_dir / FilePatterns.MANIFEST).write_text(
+        LocalImageManifest(
+            version=1,
+            name="quicksand-ubuntu-desktop-0.10.1",
+            arch="amd64",
+            kernel="quicksand-kernel",
+            source="pypi://quicksand-ubuntu-desktop==0.10.1",
+            created="2026-01-01T00:00:00Z",
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+    pypi_img = ResolvedImage(
+        name="quicksand-ubuntu-desktop-0.10.1",
+        chain=[pypi_dir / "image.qcow2"],
+        source="local",
+        local_dir=pypi_dir,
+        is_save=True,
+    )
+    assert _is_legacy_desktop_base(pypi_img) is True
+
+
+def test_cua_dockerfile_unlinks_playwright_node_in_install_layer():
+    """Playwright's bundled Node binary is unlinked in the same RUN layer that installs it."""
+    text = (
+        build_oci_image.REPO_ROOT / build_oci_image.OCI_IMAGES["cua"].context_dir / "Dockerfile"
+    ).read_text(encoding="utf-8")
+    run_blocks = text.split("\nRUN ")
+    install_blocks = [b for b in run_blocks if "playwright" in b and "pip install" in b]
+    assert len(install_blocks) == 1
+    assert '"driver" / "node").unlink()' in install_blocks[0]
 
 
 def test_pull_oci_image_multi_arch_index_digest_zero_network_on_warm_cache(tmp_path):
@@ -992,6 +1064,55 @@ def test_pull_oci_image_multi_arch_index_digest_zero_network_on_warm_cache(tmp_p
         )
     assert second == child_dir
     assert third == child_dir
+
+    # Offline backwards compatibility: a v1 cache keyed by parsed.canonical for
+    # tag@index-digest still resolves offline and migrates to the normalized pointer,
+    # while a pointer with a mismatched ref is rejected offline.
+    v1_root = tmp_path / "v1-cache"
+    v1_child_dir = oci._legacy_image_cache_dir(v1_root, child_digest)
+    v1_child_dir.mkdir(parents=True)
+    (v1_child_dir / "image.qcow2").write_bytes(b"qcow2")
+    (v1_child_dir / "manifest.json").write_text(
+        (child_dir / "manifest.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (v1_child_dir / oci._COMPLETE_MARKER).write_text("1\n", encoding="utf-8")
+
+    tagged_ref = f"ghcr.io/microsoft/quicksand/agent:v0.15.0@{index_digest}"
+    tagged_parsed = oci.parse_oci_ref(tagged_ref)
+    v1_ptr = oci._tag_pointer_path(v1_root, tagged_parsed.canonical, "amd64")
+    oci._write_tag_pointer(v1_ptr, tagged_parsed.canonical, "amd64", child_digest)
+
+    def _offline_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(_offline_handler)) as offline_client:
+        recovered = oci.pull_oci_image(
+            tagged_ref, arch="amd64", cache_root=v1_root, http_client=offline_client
+        )
+    assert recovered == v1_child_dir
+
+    # Tampered/mismatched pointer ref must be rejected on offline fallback too.
+    bad_root = tmp_path / "bad-cache"
+    bad_child_dir = oci._image_cache_dir(bad_root, child_digest)
+    bad_child_dir.mkdir(parents=True)
+    (bad_child_dir / "image.qcow2").write_bytes(b"qcow2")
+    (bad_child_dir / "manifest.json").write_text(
+        (child_dir / "manifest.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (bad_child_dir / oci._COMPLETE_MARKER).write_text(
+        f"{oci._OCI_CONVERTER_VERSION}\n", encoding="utf-8"
+    )
+    bad_key = f"docker://ghcr.io/microsoft/quicksand/agent@{index_digest}"
+    bad_ptr = oci._tag_pointer_path(bad_root, bad_key, "amd64")
+    oci._write_tag_pointer(bad_ptr, "docker://evil/other@sha256:" + "9" * 64, "amd64", child_digest)
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(_offline_handler)) as offline_client,
+        pytest.raises(RuntimeError, match="Failed to fetch OCI manifest"),
+    ):
+        oci.pull_oci_image(ref, arch="amd64", cache_root=bad_root, http_client=offline_client)
 
 
 def test_desktop_dockerfiles_opt_in_to_desktop_readiness():

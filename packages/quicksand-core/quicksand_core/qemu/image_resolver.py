@@ -829,8 +829,18 @@ class ImageResolver:
 
         if parent_resolved is None:
             arch_msg = f" for {image_arch}" if image_arch else ""
-            if parent_name in {"alpine-desktop", "ubuntu-desktop", "agent", "cua"}:
-                dist_name = f"quicksand-{parent_name}"
+            retired_dists = {
+                "alpine-desktop": "quicksand-alpine-desktop",
+                "quicksand-alpine-desktop": "quicksand-alpine-desktop",
+                "ubuntu-desktop": "quicksand-ubuntu-desktop",
+                "quicksand-ubuntu-desktop": "quicksand-ubuntu-desktop",
+                "agent": "quicksand-agent",
+                "quicksand-agent": "quicksand-agent",
+                "cua": "quicksand-cua",
+                "quicksand-cua": "quicksand-cua",
+            }
+            dist_name = retired_dists.get(parent_name)
+            if dist_name is not None:
                 install_hint = (
                     f"Install the original {image_arch} wheel for '{dist_name}' "
                     f"(or run on a {image_arch} host)"
