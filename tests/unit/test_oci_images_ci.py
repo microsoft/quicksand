@@ -1867,6 +1867,59 @@ def test_pull_oci_image_traverses_platform_neutral_nested_index(tmp_path):
             == leaf_a_dir
         )
 
+    # A stale unversioned v1 index pointer (pointing to leaf A) must NOT bypass
+    # v2 resolution on the fast path AND must NOT hijack a blob-503 fallback after
+    # v2 resolved the index to leaf B.
+    stale_root = tmp_path / "stale-v1-ptr"
+    stale_leaf_a_v2 = oci._image_cache_dir(stale_root, leaf_a_digest)
+    stale_leaf_a_v2.mkdir(parents=True)
+    (stale_leaf_a_v2 / "image.qcow2").write_bytes(b"qcow2-a-v2")
+    (stale_leaf_a_v2 / "manifest.json").write_text(
+        (leaf_a_dir / "manifest.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (stale_leaf_a_v2 / oci._COMPLETE_MARKER).write_text(
+        f"{oci._OCI_CONVERTER_VERSION}\n", encoding="utf-8"
+    )
+    stale_leaf_a_v1 = oci._legacy_image_cache_dir(stale_root, leaf_a_digest)
+    stale_leaf_a_v1.mkdir(parents=True)
+    (stale_leaf_a_v1 / "image.qcow2").write_bytes(b"qcow2-a-v1")
+    (stale_leaf_a_v1 / "manifest.json").write_text(
+        (leaf_a_dir / "manifest.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (stale_leaf_a_v1 / oci._COMPLETE_MARKER).write_text("1\n", encoding="utf-8")
+
+    stale_key = f"docker://ghcr.io/microsoft/quicksand/agent@{parent_ab_digest}"
+    stale_ptr = oci._tag_pointer_path(stale_root, stale_key, "amd64")
+    stale_ptr.parent.mkdir(parents=True, exist_ok=True)
+    # Write a v1-format pointer (no "version" field) mapping parent_ab -> leaf_a.
+    stale_ptr.write_text(
+        json.dumps({"ref": stale_key, "arch": "amd64", "digest": leaf_a_digest}),
+        encoding="utf-8",
+    )
+
+    def _ab_blob_503(request: httpx.Request) -> httpx.Response:
+        if "/manifests/" in request.url.path:
+            ref_part = request.url.path.rsplit("/manifests/", 1)[-1]
+            if ref_part in ab_refs:
+                body, ctype = ab_refs[ref_part]
+                return httpx.Response(
+                    200, content=body, headers={"Content-Type": ctype}, request=request
+                )
+        return httpx.Response(503, request=request)
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(_ab_blob_503)) as client,
+        pytest.raises(httpx.HTTPStatusError),
+    ):
+        # Fast path ignores unversioned v1 pointer, v2 resolves parent_ab -> leaf B,
+        # leaf B's config blob returns 503, and fallback must NOT return stale leaf A.
+        oci.pull_oci_image(
+            f"ghcr.io/microsoft/quicksand/agent@{parent_ab_digest}",
+            arch="amd64",
+            cache_root=stale_root,
+            http_client=client,
+        )
+
 
 def test_desktop_dockerfiles_opt_in_to_desktop_readiness():
     for name in ("alpine-desktop", "ubuntu-desktop"):

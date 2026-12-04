@@ -1219,6 +1219,7 @@ def _read_tag_pointer(
     *,
     expected_ref: str,
     expected_arch: str,
+    allow_legacy: bool = False,
 ) -> str | None:
     """Read and validate a cached OCI ref->digest pointer file."""
     if not tag_ptr.is_file():
@@ -1229,6 +1230,8 @@ def _read_tag_pointer(
         logger.debug("Failed to read cached OCI tag pointer %s: %s", tag_ptr, cache_err)
         return None
     if not isinstance(saved, dict):
+        return None
+    if not allow_legacy and saved.get("version") != _OCI_CONVERTER_VERSION:
         return None
     cached_digest = saved.get("digest")
     if (
@@ -1244,7 +1247,14 @@ def _read_tag_pointer(
 def _write_tag_pointer(tag_ptr: Path, canonical_ref: str, target_arch: str, digest: str) -> None:
     _mkdir_private(tag_ptr.parent, parents=True, exist_ok=True)
     tmp = tag_ptr.parent / f".{tag_ptr.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-    payload = json.dumps({"ref": canonical_ref, "arch": target_arch, "digest": digest})
+    payload = json.dumps(
+        {
+            "version": _OCI_CONVERTER_VERSION,
+            "ref": canonical_ref,
+            "arch": target_arch,
+            "digest": digest,
+        }
+    )
     try:
         tmp.write_text(payload, encoding="utf-8")
         os.replace(tmp, tag_ptr)
@@ -1379,15 +1389,15 @@ def pull_oci_image(
             return legacy_direct
         for ptr_path, expected_ref in pointer_candidates:
             cached_digest = _read_tag_pointer(
-                ptr_path, expected_ref=expected_ref, expected_arch=target_arch
+                ptr_path,
+                expected_ref=expected_ref,
+                expected_arch=target_arch,
+                allow_legacy=True,
             )
             if cached_digest is None:
                 continue
             legacy_indexed = _legacy_image_cache_dir(root, cached_digest)
             if _is_cached_image_ready(legacy_indexed, expected_arch=target_arch, allow_legacy=True):
-                if ptr_path != tag_ptr:
-                    with contextlib.suppress(OSError):
-                        _write_tag_pointer(tag_ptr, pointer_key, target_arch, cached_digest)
                 return legacy_indexed
         return None
 
@@ -1418,7 +1428,10 @@ def pull_oci_image(
             if not force:
                 for ptr_path, expected_ref in pointer_candidates:
                     cached_digest = _read_tag_pointer(
-                        ptr_path, expected_ref=expected_ref, expected_arch=target_arch
+                        ptr_path,
+                        expected_ref=expected_ref,
+                        expected_arch=target_arch,
+                        allow_legacy=True,
                     )
                     if cached_digest is None:
                         continue
@@ -1431,11 +1444,6 @@ def pull_oci_image(
                             expected_arch=target_arch,
                             allow_legacy=allow_legacy,
                         ):
-                            if ptr_path != tag_ptr:
-                                with contextlib.suppress(OSError):
-                                    _write_tag_pointer(
-                                        tag_ptr, pointer_key, target_arch, cached_digest
-                                    )
                             logger.warning(
                                 "Registry unreachable for %s (%s); using cached image %s",
                                 ref,
@@ -1507,7 +1515,7 @@ def pull_oci_image(
                 with contextlib.suppress(OSError):
                     _persist_pointers(manifest_digest)
                 return legacy_leaf
-            return _find_legacy_digest_cache()
+            return None
 
         try:
             config_desc = manifest["config"]
