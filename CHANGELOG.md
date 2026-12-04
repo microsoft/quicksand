@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Removed
+- **Breaking:** Removed portable single-file `.qsi` image archives (`pack_qsi`, `unpack_qsi`, `inspect_qsi`, `is_qsi_path`, `quicksand dev export-image`, `quicksand-image-tools export-image`, and the `.qsi` `-o`/`--force` flags on `build-image`). Use OCI registries (`docker://...`) or packaged image wheels for sharing images.
+
 ## [quick-sandbox v0.14.0, quicksand-core v0.15.0, quicksand-kernel v0.1.0, quicksand-image-tools v0.7.0, quicksand-alpine v0.11.0, quicksand-ubuntu v0.11.0, quicksand-alpine-desktop v0.10.0, quicksand-ubuntu-desktop v0.10.0, quicksand-agent v0.5.0, quicksand-cua v0.4.0] - 2026-12-03
 
 Stable release introducing the shared `quicksand-kernel`, Dockerless `docker://` OCI image booting, unified pristine rootfs images, portable single-file `.qsi` archives, and zero-extra default installation (`pip install quick-sandbox` includes `quicksand-kernel` and platform-matched `quicksand-qemu`).

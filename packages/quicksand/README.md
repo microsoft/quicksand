@@ -85,7 +85,7 @@ async with Sandbox(image="docker://gcr.io/distroless/python3-debian12") as sb:
     print(result.stdout)
 ```
 
-See the [Docker & OCI Images guide](docs/user-guide/docker-images.md) for custom Dockerfiles, `.qsi` image export, and registry auth.
+See the [Docker & OCI Images guide](docs/user-guide/docker-images.md) for custom Dockerfiles and registry auth.
 
 ### Pre-built images & running commands
 
@@ -192,7 +192,7 @@ Here are the main `Sandbox` configuration options:
 
 ```python
 Sandbox(
-    # docker:// OCI ref, .qsi path, local/packaged image name, or save name
+    # docker:// OCI ref, local/packaged image name, or save name
     image="docker://python:3.12-slim",
     # Guest RAM (default: "512M")
     memory="2G",
@@ -242,7 +242,7 @@ uv run uvr build --all-packages
 | Topic | Guide | Under the Hood |
 |-------|-------|----------------|
 | Installation | [Installing packages](docs/user-guide/01-installation.md) | [QEMU binaries, kernels, qcow2 disks](docs/under-the-hood/01-installation.md) |
-| Docker & OCI Images | [Container images, custom Dockerfiles, export](docs/user-guide/docker-images.md) | [OCI pull, ext4 builder VM, image caching](docs/under-the-hood/docker-images.md) |
+| Docker & OCI Images | [Container images, custom Dockerfiles, registry auth](docs/user-guide/docker-images.md) | [OCI pull, ext4 builder VM, image caching](docs/under-the-hood/docker-images.md) |
 | Sandbox Lifecycle | [Creating and configuring sandboxes](docs/user-guide/02-sandbox-lifecycle.md) | [`-m`, `-smp`, `-accel`, machine types](docs/under-the-hood/02-sandbox-lifecycle.md) |
 | Running Commands | [`execute()`, streaming, exit codes](docs/user-guide/03-running-commands.md) | [Kernel boot, agent tokens, `hostfwd`](docs/under-the-hood/03-running-commands.md) |
 | File Exchange | [Mounts, hot-mounts, getting data in/out](docs/user-guide/04-file-exchange.md) | [CIFS via `guestfwd`, 9p via `-fsdev`](docs/under-the-hood/04-file-exchange.md) |
