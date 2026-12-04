@@ -43,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025, windows-11-arm]
     env:
       GOTOOLCHAIN: auto
     steps:
@@ -183,7 +183,7 @@ jobs:
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             BASE="${{ github.event.pull_request.base.sha }}"
             HEAD="${{ github.event.pull_request.head.sha }}"
-            CHANGED=$(git diff --name-only "$BASE" "$HEAD")
+            CHANGED=$(git diff --name-only "$BASE...$HEAD")
           elif [ "${{ github.event_name }}" = "push" ]; then
             BEFORE="${{ github.event.before }}"
             if [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || [ -z "$BEFORE" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
@@ -200,7 +200,7 @@ jobs:
           echo "$CHANGED"
           # Note: for quicksand-alpine, only the Python shim (__init__.py) is overlaid onto the
           # pinned PyPI rootfs wheel in integration-network-policy.
-          if grep -Eq '^(packages/quicksand-net/|packages/quicksand-smb/|packages/quicksand/|packages/quicksand-core/|packages/contrib/quicksand-alpine/quicksand_alpine/__init__\.py$|scripts/ci/|tests/integration/(conftest\.py|network/|mounts/|execution/(conftest|test_network_default)\.py)|pyproject\.toml$|uv\.lock$|\.github/workflows/check\.yml$)' <<< "$CHANGED"; then
+          if grep -Eq '^(packages/quicksand-net/|packages/quicksand-smb/|packages/quicksand/|packages/quicksand-core/|packages/dev/quicksand-build-tools/|packages/contrib/quicksand-alpine/quicksand_alpine/__init__\.py$|scripts/ci/|tests/integration/(conftest\.py|network/|mounts/|execution/(conftest|test_network_default)\.py)|pyproject\.toml$|uv\.lock$|\.github/workflows/check\.yml$)' <<< "$CHANGED"; then
             echo "net_changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "net_changed=false" >> "$GITHUB_OUTPUT"

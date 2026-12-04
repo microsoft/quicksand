@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+
+logger = logging.getLogger("quicksand.net")
 
 try:
     from importlib.metadata import version as _get_version
@@ -44,7 +48,14 @@ def get_binary_path() -> Path:
 
     on_path = shutil.which(_BINARY_NAME) or shutil.which("quicksand-net")
     if on_path:
-        return Path(on_path)
+        resolved = Path(on_path)
+        logger.warning(
+            "Bundled quicksand-net binary not found at %s; falling back to %s from PATH "
+            "(set QUICKSAND_NET_BIN to override explicitly)",
+            bundled,
+            resolved,
+        )
+        return resolved
 
     raise FileNotFoundError(
         f"quicksand-net binary not found at {bundled} or on PATH. "
@@ -67,12 +78,25 @@ def build_binary() -> Path:
     _BIN_DIR.mkdir(parents=True, exist_ok=True)
     dest = _BIN_DIR / _BINARY_NAME
     env = {**os.environ, "CGO_ENABLED": "0", "GOTOOLCHAIN": "auto"}
-    subprocess.run(
-        [go_bin, "build", "-trimpath", "-ldflags=-s -w", "-o", str(dest), "./cmd/quicksand-net"],
-        cwd=source_root,
-        env=env,
-        check=True,
-    )
+    # Build into a sibling temporary directory then atomically replace dest so Go
+    # never refuses to overwrite an existing macOS universal2 fat binary.
+    with tempfile.TemporaryDirectory(prefix=".quicksand-net-build-", dir=_BIN_DIR) as tmp_dir:
+        tmp_path = Path(tmp_dir) / _BINARY_NAME
+        subprocess.run(
+            [
+                go_bin,
+                "build",
+                "-trimpath",
+                "-ldflags=-s -w",
+                "-o",
+                str(tmp_path),
+                "./cmd/quicksand-net",
+            ],
+            cwd=source_root,
+            env=env,
+            check=True,
+        )
+        os.replace(tmp_path, dest)
     return dest
 
 

@@ -443,9 +443,11 @@ def handle_create(
     ):
         return build_error_response(req.header, STATUS_ACCESS_DENIED)
 
-    can_write = (not share_readonly) and bool(
-        desired_access & (_FD_WRITE_ACCESS_MASK | MAXIMUM_ALLOWED)
+    explicit_fd_write = bool(desired_access & _FD_WRITE_ACCESS_MASK)
+    maximum_allowed_only = (
+        not share_readonly and bool(desired_access & MAXIMUM_ALLOWED) and not explicit_fd_write
     )
+    can_write = (not share_readonly) and (explicit_fd_write or maximum_allowed_only)
     if create_disposition in (FILE_OVERWRITE, FILE_OVERWRITE_IF) and not can_write:
         return build_error_response(req.header, STATUS_ACCESS_DENIED)
     if create_disposition == FILE_SUPERSEDE and not (
@@ -559,24 +561,57 @@ def handle_create(
                 # Open with O_NONBLOCK on POSIX so a concurrent TOCTOU swap to a
                 # FIFO cannot block the host SMB thread holding config_lock.
                 fd = os.open(str(target), flags | _O_BINARY | _O_NONBLOCK, 0o666)
-            except PermissionError:
-                return build_error_response(req.header, STATUS_ACCESS_DENIED)
-            except FileExistsError:
-                return build_error_response(req.header, STATUS_OBJECT_NAME_COLLISION)
-            except FileNotFoundError:
-                if create_disposition == FILE_OPEN_IF and share_readonly:
-                    return build_error_response(req.header, STATUS_ACCESS_DENIED)
-                if create_disposition in (FILE_OPEN, FILE_OVERWRITE):
-                    return build_error_response(req.header, STATUS_OBJECT_NAME_NOT_FOUND)
-                return build_error_response(req.header, STATUS_OBJECT_PATH_NOT_FOUND)
-            except IsADirectoryError:
-                return build_error_response(req.header, STATUS_FILE_IS_A_DIRECTORY)
             except OSError as exc:
-                if exc.errno in (errno.EMFILE, errno.ENFILE):
-                    return build_error_response(req.header, STATUS_TOO_MANY_OPENED_FILES)
-                if exc.errno == errno.ENXIO:
+                if (
+                    maximum_allowed_only
+                    and create_disposition in (FILE_OPEN, FILE_OPEN_IF)
+                    and (
+                        isinstance(exc, PermissionError)
+                        or exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS)
+                    )
+                ):
+                    # MAXIMUM_ALLOWED grants the highest rights the host permits:
+                    # fall back to O_RDONLY with can_write=False when a readable
+                    # file on a writable share is not host-writable.
+                    try:
+                        fd = os.open(str(target), os.O_RDONLY | _O_BINARY | _O_NONBLOCK)
+                        can_write = False
+                    except PermissionError:
+                        return build_error_response(req.header, STATUS_ACCESS_DENIED)
+                    except FileNotFoundError:
+                        # Original O_RDWR|O_CREAT failed with permission denied
+                        # on a non-existent file (e.g. non-writable directory).
+                        return build_error_response(req.header, STATUS_ACCESS_DENIED)
+                    except IsADirectoryError:
+                        return build_error_response(req.header, STATUS_FILE_IS_A_DIRECTORY)
+                    except OSError as ro_exc:
+                        if ro_exc.errno in (errno.EMFILE, errno.ENFILE):
+                            return build_error_response(req.header, STATUS_TOO_MANY_OPENED_FILES)
+                        if ro_exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS, errno.ENXIO):
+                            return build_error_response(req.header, STATUS_ACCESS_DENIED)
+                        return build_error_response(req.header, STATUS_NO_SUCH_FILE)
+                elif isinstance(exc, PermissionError) or exc.errno in (
+                    errno.EACCES,
+                    errno.EPERM,
+                    errno.EROFS,
+                ):
                     return build_error_response(req.header, STATUS_ACCESS_DENIED)
-                return build_error_response(req.header, STATUS_NO_SUCH_FILE)
+                elif isinstance(exc, FileExistsError):
+                    return build_error_response(req.header, STATUS_OBJECT_NAME_COLLISION)
+                elif isinstance(exc, FileNotFoundError):
+                    if create_disposition == FILE_OPEN_IF and share_readonly:
+                        return build_error_response(req.header, STATUS_ACCESS_DENIED)
+                    if create_disposition in (FILE_OPEN, FILE_OVERWRITE):
+                        return build_error_response(req.header, STATUS_OBJECT_NAME_NOT_FOUND)
+                    return build_error_response(req.header, STATUS_OBJECT_PATH_NOT_FOUND)
+                elif isinstance(exc, IsADirectoryError):
+                    return build_error_response(req.header, STATUS_FILE_IS_A_DIRECTORY)
+                elif exc.errno in (errno.EMFILE, errno.ENFILE):
+                    return build_error_response(req.header, STATUS_TOO_MANY_OPENED_FILES)
+                elif exc.errno == errno.ENXIO:
+                    return build_error_response(req.header, STATUS_ACCESS_DENIED)
+                else:
+                    return build_error_response(req.header, STATUS_NO_SUCH_FILE)
 
             try:
                 fd_st = os.fstat(fd)

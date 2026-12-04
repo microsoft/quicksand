@@ -547,7 +547,7 @@ class TestPlatformFixes:
             await asyncio.to_thread(entered.wait, 5.0)
             assert sb._starting is True
 
-            with pytest.raises(RuntimeError, match="already running or starting"):
+            with pytest.raises(RuntimeError, match="already running, starting, or stopping"):
                 await sb.start()
 
             release.set()
@@ -555,3 +555,48 @@ class TestPlatformFixes:
                 await t1
 
         assert sb._starting is False
+
+    @pytest.mark.asyncio
+    async def test_start_rejected_while_stop_in_progress_and_concurrent_stop_waits(
+        self, tmp_path: Path
+    ):
+        """Overlapping start() during stop() is rejected and concurrent stop() awaits cleanup."""
+        import asyncio
+        import threading
+
+        sb = Sandbox(image="alpine")
+        old_temp = tmp_path / "old-sandbox"
+        old_temp.mkdir()
+        (old_temp / "overlay.qcow2").write_bytes(b"old")
+        sb._is_running = True
+        sb._temp_dir = old_temp
+
+        stop_entered = threading.Event()
+        release_stop = threading.Event()
+
+        def _slow_stop() -> None:
+            stop_entered.set()
+            release_stop.wait(timeout=5.0)
+
+        sb._netstack = MagicMock(stop=_slow_stop)
+
+        t_stop1 = asyncio.create_task(sb.stop())
+        await asyncio.to_thread(stop_entered.wait, 5.0)
+        assert sb._stopping is True
+
+        # Overlapping start() must fail fast instead of creating a new temp_dir
+        # that the still-running cleanup would delete.
+        with pytest.raises(RuntimeError, match="already running, starting, or stopping"):
+            await sb.start()
+
+        # Concurrent stop() must wait for cleanup rather than returning prematurely.
+        t_stop2 = asyncio.create_task(sb.stop())
+        await asyncio.sleep(0.02)
+        assert not t_stop2.done()
+
+        release_stop.set()
+        await asyncio.gather(t_stop1, t_stop2)
+
+        assert sb._stopping is False
+        assert sb._temp_dir is None
+        assert not old_temp.exists()

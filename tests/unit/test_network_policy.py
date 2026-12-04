@@ -2542,3 +2542,88 @@ class TestRound6Hardening:
             assert exc_info.value.status_code == 409
         finally:
             stack.stop()
+
+    @pytest.mark.asyncio
+    async def test_cancelled_add_ingress_rolls_back_created_listener_without_deleting_conflict(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from quicksand_core.host.netstack import _NetStackHTTPError
+
+        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path)
+        stack._control_addr = "127.0.0.1:1"
+        deleted_paths: list[str] = []
+        post_started = asyncio.Event()
+        release_post = asyncio.Event()
+        conflict_mode = False
+
+        async def _fake_request(
+            method: str, path: str, *, json_body: dict[str, object] | None = None
+        ):
+            if method == "POST" and path == "/ingress":
+                assert json_body is not None
+                post_started.set()
+                await release_post.wait()
+                if conflict_mode:
+                    raise _NetStackHTTPError("duplicate id", status_code=409)
+                return {
+                    "id": json_body["id"],
+                    "protocol": json_body["protocol"],
+                    "host_address": json_body["host_address"],
+                    "host_port": 50001,
+                    "guest_address": "10.0.2.15",
+                    "guest_port": json_body["guest_port"],
+                    "allow_from": json_body.get("allow_from", []),
+                }
+            if method == "DELETE":
+                deleted_paths.append(path)
+                return {}
+            raise AssertionError(f"Unexpected request: {method} {path}")
+
+        monkeypatch.setattr(stack, "_request", _fake_request)
+
+        # Case 1: Cancelled unnamed add_ingress whose POST completes must roll back via DELETE.
+        task1 = asyncio.create_task(stack.add_ingress(IngressRule(guest_port=8080, host_port=0)))
+        await post_started.wait()
+        task1.cancel()
+        await asyncio.sleep(0)
+        release_post.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task1
+        assert len(deleted_paths) == 1
+        assert deleted_paths[0].startswith("/ingress/ing-")
+
+        # Case 2: Cancelled explicit-ID add_ingress hitting 409 Conflict must
+        # NOT delete the pre-existing binding.
+        deleted_paths.clear()
+        post_started.clear()
+        release_post.clear()
+        conflict_mode = True
+        task2 = asyncio.create_task(
+            stack.add_ingress(IngressRule(id="existing", guest_port=8081, host_port=0))
+        )
+        await post_started.wait()
+        task2.cancel()
+        await asyncio.sleep(0)
+        release_post.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task2
+        assert deleted_paths == []
+
+    def test_get_binary_path_warns_on_path_fallback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ):
+        import logging
+
+        import quicksand_net
+
+        fake_bin = tmp_path / "quicksand-net"
+        fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        monkeypatch.delenv("QUICKSAND_NET_BIN", raising=False)
+        monkeypatch.setattr(quicksand_net, "_BIN_DIR", tmp_path / "missing-bin")
+        monkeypatch.setattr(quicksand_net.shutil, "which", lambda _name: str(fake_bin))
+
+        with caplog.at_level(logging.WARNING, logger="quicksand.net"):
+            resolved = quicksand_net.get_binary_path()
+        assert resolved == fake_bin
+        assert "falling back" in caplog.text
+        assert str(fake_bin) in caplog.text

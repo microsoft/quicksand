@@ -6631,3 +6631,229 @@ func TestRound16Hardening(t *testing.T) {
 		}
 	})
 }
+
+func TestRound17Hardening(t *testing.T) {
+	t.Run("NAT64AndTransitionEmbeddedIPv4MatchesCIDRDenyAndAllow", func(t *testing.T) {
+		pol, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  boolPtr(false),
+			NAT64Prefixes: []string{"fd00:64:ff9b::/96"},
+			Egress: []EgressRule{
+				{Action: "deny", CIDRs: []string{"203.0.113.0/24"}, Protocol: "tcp", Ports: []int{443}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		deniedTargets := []string{
+			"203.0.113.5",                          // direct IPv4
+			"64:ff9b::cb00:7105",                   // well-known NAT64
+			"fd00:64:ff9b::cb00:7105",              // configured RFC 6052 NAT64
+			"2002:cb00:7105::1",                    // 6to4
+			"2001:0:cb00:7105:0:0:0:1",             // Teredo server = 203.0.113.5
+			"2001:0:4136:e378:8000:63bf:34ff:8efa", // Teredo client = ^0x34ff8efa = 203.0.113.5
+			"::cb00:7105",                          // IPv4-compatible IPv6
+		}
+		for _, raw := range deniedTargets {
+			ip := netip.MustParseAddr(raw)
+			if dec := pol.EvaluateIP(ip, "tcp", 443); dec.Allowed {
+				t.Errorf("EvaluateIP(%s): expected deny, got allow (%s)", raw, dec.Reason)
+			}
+			if dec := pol.EvaluateDomainAndIP("example.com", ip, "tcp", 443); dec.Allowed {
+				t.Errorf("EvaluateDomainAndIP(%s): expected deny, got allow (%s)", raw, dec.Reason)
+			}
+			if dec := pol.EvaluateResolvedIP(ip, "tcp", 443, -1); dec.Allowed {
+				t.Errorf("EvaluateResolvedIP(%s): expected deny, got allow (%s)", raw, dec.Reason)
+			}
+		}
+
+		// IPv6 ::1 must not be misclassified as IPv4-compatible 0.0.0.1 under 0.0.0.0/8.
+		polAllowV4, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "deny",
+			BlockPrivate:  boolPtr(true),
+			NAT64Prefixes: []string{"2606:4700:64::/96", "fd00:64:ff9b::/96"},
+			Egress: []EgressRule{
+				{Action: "allow", CIDRs: []string{"93.184.216.0/24"}, Protocol: "tcp", Ports: []int{443}},
+				{Action: "allow", CIDRs: []string{"64:ff9b::/96", "10.0.0.0/8"}, Protocol: "tcp", Ports: []int{8443}},
+				{Action: "allow", CIDRs: []string{"0.0.0.0/0"}, Protocol: "tcp", Ports: []int{80}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine allow: %v", err)
+		}
+		if !polAllowV4.EvaluateIP(netip.MustParseAddr("64:ff9b::93.184.216.34"), "tcp", 443).Allowed {
+			t.Errorf("expected NAT64 well-known IPv4 allow to match 93.184.216.0/24")
+		}
+		if !polAllowV4.EvaluateIP(netip.MustParseAddr("2606:4700:64::93.184.216.34"), "tcp", 443).Allowed {
+			t.Errorf("expected configured public NAT64 IPv4 allow to match 93.184.216.0/24")
+		}
+		if polAllowV4.EvaluateIP(netip.MustParseAddr("fd00:64:ff9b::93.184.216.34"), "tcp", 443).Allowed {
+			t.Errorf("ULA NAT64 prefix must remain blocked under block_private=true for public IPv4 CIDR allow")
+		}
+		if polAllowV4.EvaluateIP(netip.MustParseAddr("2002:5db8:d822::1"), "tcp", 443).Allowed {
+			t.Errorf("6to4 address must not be implicitly allowed by IPv4 CIDR allow rule")
+		}
+		if !polAllowV4.EvaluateIP(netip.MustParseAddr("64:ff9b::10.0.0.5"), "tcp", 8443).Allowed {
+			t.Errorf("expected specific private IPv4 10.0.0.0/8 to outrank broad 64:ff9b::/96")
+		}
+		if polAllowV4.EvaluateIP(netip.MustParseAddr("64:ff9b::169.254.169.254"), "tcp", 80).Allowed {
+			t.Errorf("broad 0.0.0.0/0 must not bypass block_private for NAT64 IMDS")
+		}
+		if polAllowV4.EvaluateIP(netip.MustParseAddr("64:ff9b::127.0.0.1"), "tcp", 80).Allowed {
+			t.Errorf("broad 0.0.0.0/0 must not bypass loopback deny for NAT64 loopback")
+		}
+		if polAllowV4.EvaluateIP(netip.MustParseAddr("::1"), "tcp", 80).Allowed {
+			t.Errorf("::1 must remain denied")
+		}
+	})
+
+	t.Run("HalfClosedBackpressuredTCPWriteIdleTimeout", func(t *testing.T) {
+		// Create two real loopback TCP pairs so CloseWrite() works and a stalled
+		// peer causes Write() to block inside spliceBidirectionalWithIdle after
+		// one copy half has already exited on EOF.
+		mkPair := func() (*net.TCPConn, *net.TCPConn) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("Listen: %v", err)
+			}
+			defer ln.Close()
+			acceptCh := make(chan *net.TCPConn, 1)
+			go func() {
+				c, err := ln.Accept()
+				if err == nil {
+					acceptCh <- c.(*net.TCPConn)
+				}
+			}()
+			c1, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				t.Fatalf("Dial: %v", err)
+			}
+			c2 := <-acceptCh
+			_ = c1.(*net.TCPConn).SetReadBuffer(4096)
+			_ = c2.SetWriteBuffer(4096)
+			return c1.(*net.TCPConn), c2
+		}
+
+		clientPeer, spliceA := mkPair()
+		defer clientPeer.Close()
+		defer spliceA.Close()
+		serverPeer, spliceB := mkPair()
+		defer serverPeer.Close()
+		defer spliceB.Close()
+
+		done := make(chan struct{})
+		go func() {
+			spliceBidirectionalWithIdle(spliceA, spliceB, 150*time.Millisecond)
+			close(done)
+		}()
+
+		// Client half-closes its write side so the A->B pump exits on EOF.
+		if err := clientPeer.CloseWrite(); err != nil {
+			t.Fatalf("CloseWrite: %v", err)
+		}
+		// Drain the forwarded EOF on serverPeer so A->B definitely exited.
+		var tmp [1]byte
+		if _, err := serverPeer.Read(tmp[:]); err != io.EOF {
+			t.Fatalf("expected EOF on serverPeer, got %v", err)
+		}
+
+		// Flood serverPeer->spliceB while clientPeer NEVER reads, forcing B->A's
+		// Write(spliceA) to block on TCP backpressure.
+		writerDone := make(chan struct{})
+		go func() {
+			defer close(writerDone)
+			chunk := bytes.Repeat([]byte("X"), 64*1024)
+			for i := 0; i < 256; i++ {
+				if _, err := serverPeer.Write(chunk); err != nil {
+					return
+				}
+			}
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("spliceBidirectionalWithIdle hung on half-closed backpressured TCP write")
+		}
+		_ = serverPeer.Close()
+		<-writerDone
+	})
+
+	t.Run("WireDNSCNAMECyclesReturnSERVFAIL", func(t *testing.T) {
+		buildCNAMEReply := func(reqRaw []byte, pairs [][2]string) []byte {
+			var p dnsmessage.Parser
+			hdr, _ := p.Start(reqRaw)
+			q, _ := p.Question()
+			b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+				ID:               hdr.ID,
+				Response:         true,
+				RecursionDesired: hdr.RecursionDesired,
+				RCode:            dnsmessage.RCodeSuccess,
+			})
+			_ = b.StartQuestions()
+			_ = b.Question(q)
+			_ = b.StartAnswers()
+			for _, pair := range pairs {
+				owner, _ := dnsmessage.NewName(pair[0])
+				target, _ := dnsmessage.NewName(pair[1])
+				_ = b.CNAMEResource(
+					dnsmessage.ResourceHeader{Name: owner, Type: dnsmessage.TypeCNAME, Class: dnsmessage.ClassINET, TTL: 60},
+					dnsmessage.CNAMEResource{CNAME: target},
+				)
+			}
+			out, _ := b.Finish()
+			return out
+		}
+
+		// 1. Single-answer CNAME loop (a -> b -> a).
+		qSingle, err := buildWireQuery(0x4141, "a.loop.example.", dnsmessage.TypeTXT)
+		if err != nil {
+			t.Fatalf("buildWireQuery: %v", err)
+		}
+		replySingle := buildCNAMEReply(qSingle, [][2]string{
+			{"a.loop.example.", "b.loop.example."},
+			{"b.loop.example.", "a.loop.example."},
+		})
+		if _, _, err := parseWireAnswer(replySingle, 0x4141, "a.loop.example.", dnsmessage.TypeTXT); err == nil {
+			t.Fatalf("expected error on single-answer CNAME cycle")
+		}
+
+		// 2. Cross-hop CNAME loop across two upstream responses (a -> b, then b -> a).
+		udpPC, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("ListenPacket: %v", err)
+		}
+		defer udpPC.Close()
+		go func() {
+			buf := make([]byte, 1024)
+			for {
+				n, addr, err := udpPC.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				var p dnsmessage.Parser
+				if _, err := p.Start(buf[:n]); err != nil {
+					continue
+				}
+				q, err := p.Question()
+				if err != nil {
+					continue
+				}
+				if normalizeDomain(q.Name.String()) == "a.hop.example" {
+					_, _ = udpPC.WriteTo(buildCNAMEReply(buf[:n], [][2]string{{"a.hop.example.", "b.hop.example."}}), addr)
+				} else {
+					_, _ = udpPC.WriteTo(buildCNAMEReply(buf[:n], [][2]string{{"b.hop.example.", "a.hop.example."}}), addr)
+				}
+			}
+		}()
+
+		srvAddr := udpPC.LocalAddr().String()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, err := queryWireDNS(ctx, func(string) ([]string, error) {
+			return []string{srvAddr}, nil
+		}, "a.hop.example.", dnsmessage.TypeTXT); err == nil {
+			t.Fatalf("expected error on cross-hop CNAME cycle (must become SERVFAIL, not NOERROR)")
+		}
+	})
+}

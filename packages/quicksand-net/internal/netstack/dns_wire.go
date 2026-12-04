@@ -465,11 +465,14 @@ func parseWireAnswer(raw []byte, expectedID uint16, fqdn string, qtype dnsmessag
 		}
 		nextNorm := normalizeDomain(nextItem.target)
 		if _, seen := validOwners[nextNorm]; seen {
-			break
+			return nil, false, fmt.Errorf("CNAME loop detected for %s", wantDomain)
 		}
 		validOwners[nextNorm] = struct{}{}
 		ans.TerminalCNAME = nextItem.target
 		cur = nextNorm
+	}
+	if _, hasMore := cnames[cur]; hasMore {
+		return nil, false, fmt.Errorf("CNAME chain too deep for %s", wantDomain)
 	}
 
 	for _, item := range rawTXT {
@@ -674,11 +677,12 @@ func queryWireDNS(
 				hasHopCNAME = true
 			}
 			nextNorm := normalizeDomain(hopAns.TerminalCNAME)
-			if _, seen := visited[nextNorm]; !seen {
-				visited[nextNorm] = struct{}{}
-				curFQDN = toFQDNOrRoot(nextNorm)
-				continue
+			if _, seen := visited[nextNorm]; seen {
+				return nil, fmt.Errorf("CNAME loop detected resolving %s", name)
 			}
+			visited[nextNorm] = struct{}{}
+			curFQDN = toFQDNOrRoot(nextNorm)
+			continue
 		}
 		if hasHopCNAME {
 			for i := range hopAns.TXTTTL {

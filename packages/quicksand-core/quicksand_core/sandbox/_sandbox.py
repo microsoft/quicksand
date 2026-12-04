@@ -126,6 +126,8 @@ class Sandbox(
         self._runtime_info = None
         self._boot_timing: BootTiming | None = None
         self._starting: bool = False
+        self._stopping: bool = False
+        self._stop_done: asyncio.Event | None = None
 
     @property
     def is_running(self) -> bool:
@@ -158,8 +160,8 @@ class Sandbox(
 
     async def start(self) -> None:
         """Start the sandbox VM."""
-        if self.is_running or self._starting:
-            raise RuntimeError("Sandbox is already running or starting")
+        if self.is_running or self._starting or self._stopping:
+            raise RuntimeError("Sandbox is already running, starting, or stopping")
 
         self._starting = True
         timing = BootTiming()
@@ -282,21 +284,33 @@ class Sandbox(
         If ``save`` was provided at construction, saves to
         ``<workspace>/<save>/`` before stopping.
         """
+        if self._stopping:
+            if self._stop_done is not None:
+                await self._stop_done.wait()
+            return
         if not self._is_running:
             return
-        if self._save_name is not None:
-            try:
-                await self.save(
-                    self._save_name,
-                    workspace=self._workspace,
-                )
-            except Exception as e:
-                logger.warning(
-                    "Auto-save for '%s' failed: %s",
-                    self._save_name,
-                    e,
-                )
-        await self._cleanup()
+        self._stopping = True
+        done = asyncio.Event()
+        self._stop_done = done
+        try:
+            if self._save_name is not None:
+                try:
+                    await self.save(
+                        self._save_name,
+                        workspace=self._workspace,
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "Auto-save for '%s' failed: %s",
+                        self._save_name,
+                        e,
+                    )
+            await self._cleanup()
+        finally:
+            self._stopping = False
+            self._stop_done = None
+            done.set()
 
     async def _send_request(
         self,

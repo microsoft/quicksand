@@ -532,7 +532,23 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
                         conn.close()
                     break
                 self._conn_threads.add(t)
-            t.start()
+            try:
+                t.start()
+            except RuntimeError as exc:
+                with self._conn_lock:
+                    self._conn_threads.discard(t)
+                    self._active_conns.discard(conn)
+                with contextlib.suppress(OSError):
+                    conn.close()
+                now = time.monotonic()
+                if now - last_transient_log >= 5.0:
+                    logger.warning(
+                        "SMB server failed to start connection worker thread (%s); retrying",
+                        exc,
+                    )
+                    last_transient_log = now
+                self._stopping.wait(0.05)
+                continue
 
 
 class QuicksandSMBUnixServer(QuicksandSMBTCPServer):

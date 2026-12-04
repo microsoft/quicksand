@@ -29,7 +29,6 @@ import (
 const (
 	udpPollInterval             = 5 * time.Second
 	defaultUDPIdleTimeout       = 30 * time.Second
-	tcpIdlePollInterval         = 15 * time.Second
 	defaultTCPIdleTimeout       = 5 * time.Minute
 	httpKeepAliveTimeout        = 60 * time.Second
 	httpRequestBodyIdleTimeout  = 30 * time.Second
@@ -2828,10 +2827,29 @@ func spliceBidirectionalWithIdle(a, b net.Conn, idleTimeout time.Duration) {
 
 	var lastActivity atomic.Int64
 	lastActivity.Store(time.Now().UnixNano())
-	poll := tcpIdlePollInterval
-	if idleTimeout < poll {
-		poll = idleTimeout
-	}
+
+	done := make(chan struct{})
+	var watchWG sync.WaitGroup
+	watchWG.Add(1)
+	go func() {
+		defer watchWG.Done()
+		timer := time.NewTimer(idleTimeout)
+		defer timer.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-timer.C:
+				elapsed := time.Since(time.Unix(0, lastActivity.Load()))
+				if elapsed >= idleTimeout {
+					_ = a.Close()
+					_ = b.Close()
+					return
+				}
+				timer.Reset(idleTimeout - elapsed)
+			}
+		}
+	}()
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -2839,11 +2857,14 @@ func spliceBidirectionalWithIdle(a, b net.Conn, idleTimeout time.Duration) {
 		defer wg.Done()
 		buf := make([]byte, 32*1024)
 		for {
-			_ = src.SetReadDeadline(time.Now().Add(poll))
 			n, err := src.Read(buf)
 			if n > 0 {
 				lastActivity.Store(time.Now().UnixNano())
-				if _, werr := dst.Write(buf[:n]); werr != nil {
+				nw, werr := dst.Write(buf[:n])
+				if nw > 0 {
+					lastActivity.Store(time.Now().UnixNano())
+				}
+				if werr != nil || nw != n {
 					_ = a.Close()
 					_ = b.Close()
 					return
@@ -2851,19 +2872,12 @@ func spliceBidirectionalWithIdle(a, b net.Conn, idleTimeout time.Duration) {
 			}
 			if err != nil {
 				if errors.Is(err, io.EOF) {
-					_ = src.SetReadDeadline(time.Time{})
 					if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 						_ = cw.CloseWrite()
 					} else {
 						_ = dst.Close()
 					}
 					return
-				}
-				if ne, ok := err.(net.Error); ok && ne.Timeout() {
-					last := time.Unix(0, lastActivity.Load())
-					if time.Since(last) < idleTimeout {
-						continue
-					}
 				}
 				_ = a.Close()
 				_ = b.Close()
@@ -2874,6 +2888,8 @@ func spliceBidirectionalWithIdle(a, b net.Conn, idleTimeout time.Duration) {
 	go copyHalf(a, b)
 	go copyHalf(b, a)
 	wg.Wait()
+	close(done)
+	watchWG.Wait()
 }
 
 // proxyUDPFlow relays datagrams bidirectionally and expires the flow ONLY after

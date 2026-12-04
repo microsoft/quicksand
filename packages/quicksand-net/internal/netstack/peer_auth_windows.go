@@ -152,6 +152,19 @@ func verifySameWindowsUser(peerPID uint32) error {
 	return nil
 }
 
+func windowsProcessCreationTime(pid uint32) (uint64, bool) {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return 0, false
+	}
+	defer windows.CloseHandle(h)
+	var creation, exit, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(h, &creation, &exit, &kernel, &user); err != nil {
+		return 0, false
+	}
+	return (uint64(creation.HighDateTime) << 32) | uint64(creation.LowDateTime), true
+}
+
 func windowsHasAncestor(pid, target uint32) bool {
 	if pid == target {
 		return true
@@ -175,16 +188,39 @@ func windowsHasAncestor(pid, target uint32) bool {
 		}
 	}
 
+	creationTimes := make(map[uint32]uint64, 5)
+	getCreation := func(p uint32) (uint64, bool) {
+		if ts, ok := creationTimes[p]; ok {
+			return ts, true
+		}
+		ts, ok := windowsProcessCreationTime(p)
+		if !ok {
+			return 0, false
+		}
+		creationTimes[p] = ts
+		return ts, true
+	}
+
 	cur := pid
+	curCreated, ok := getCreation(cur)
+	if !ok {
+		return false
+	}
 	for depth := 0; depth < 4 && cur != 0; depth++ {
 		if cur == target {
 			return true
 		}
 		next, ok := parentOf[cur]
-		if !ok || next == cur {
+		if !ok || next == cur || next == 0 {
+			return false
+		}
+		nextCreated, ok := getCreation(next)
+		if !ok || nextCreated > curCreated {
+			// Alleged parent cannot be queried or was created after the child (PID reuse).
 			return false
 		}
 		cur = next
+		curCreated = nextCreated
 	}
 	return false
 }

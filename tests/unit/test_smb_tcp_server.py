@@ -1483,3 +1483,186 @@ class TestInProcessHardening:
         finally:
             hm.close_all()
         assert hm.fd_budget.in_use == 0
+
+    def test_maximum_allowed_falls_back_to_readonly_on_non_writable_host_file(self, tmp_path):
+        """MAXIMUM_ALLOWED on FILE_OPEN falls back to O_RDONLY (can_write=False) on EACCES."""
+        import errno
+
+        from quicksand_smb._files import (
+            FILE_OPEN,
+            FILE_OPEN_IF,
+            FILE_WRITE_DATA,
+            MAXIMUM_ALLOWED,
+            HandleManager,
+            OpenFileBudget,
+            handle_create,
+            handle_read,
+            handle_write,
+        )
+        from quicksand_smb._protocol import SMBRequest, parse_header
+        from quicksand_smb._query import (
+            FILE_END_OF_FILE_INFORMATION,
+            SMB2_0_INFO_FILE,
+            handle_set_info,
+        )
+        from quicksand_smb._status import STATUS_ACCESS_DENIED, STATUS_SUCCESS
+
+        target = tmp_path / "ro-host.txt"
+        target.write_bytes(b"read-only content")
+        hm = HandleManager(fd_budget=OpenFileBudget(limit=8))
+        shares = {"SHARE": {"host_path": str(tmp_path), "readonly": False}}
+        tree_map = {1: "SHARE"}
+        real_open = os.open
+
+        def _deny_rdwr_open(path: str, flags: int, mode: int = 0o777):
+            if (flags & os.O_RDWR) == os.O_RDWR:
+                raise PermissionError(errno.EACCES, "Permission denied", path)
+            return real_open(path, flags, mode)
+
+        def _create(name: str, access: int, disp: int) -> bytes:
+            nb = name.encode("utf-16-le")
+            hdr = _smb_header(Command.CREATE)
+            body = (
+                struct.pack(
+                    "<HBBIqQIIIIIHHII",
+                    57,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    access,
+                    0,
+                    7,
+                    disp,
+                    0,
+                    64 + 56,
+                    len(nb),
+                    0,
+                    0,
+                )
+                + nb
+            )
+            return handle_create(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                tmp_path,
+                False,
+                hm,
+                1,
+            )
+
+        try:
+            with patch("quicksand_smb._files.os.open", side_effect=_deny_rdwr_open):
+                # 1. MAXIMUM_ALLOWED + FILE_OPEN falls back to O_RDONLY with can_write=False.
+                resp = _create("ro-host.txt", MAXIMUM_ALLOWED, FILE_OPEN)
+                assert struct.unpack_from("<I", resp, 8)[0] == STATUS_SUCCESS
+                fid = resp[64 + 64 : 64 + 80]
+
+                # READ succeeds.
+                read_hdr = _smb_header(Command.READ)
+                read_body = (
+                    struct.pack("<HBBIQ", 49, 0, 0, 64, 0)
+                    + fid
+                    + struct.pack("<IIIHH", 0, 0, 0, 0, 0)
+                )
+                read_resp = handle_read(
+                    SMBRequest(
+                        header=parse_header(read_hdr), payload=read_body, raw=read_hdr + read_body
+                    ),
+                    hm,
+                )
+                assert struct.unpack_from("<I", read_resp, 8)[0] == STATUS_SUCCESS
+                assert b"read-only content" in read_resp
+
+                # WRITE and SET_INFO(EOF) remain denied because can_write=False.
+                write_hdr = _smb_header(Command.WRITE)
+                write_body = (
+                    struct.pack("<HHIQ16sIIHHI", 49, 64 + 48, 1, 0, fid, 0, 0, 0, 0, 0) + b"X"
+                )
+                write_resp = handle_write(
+                    SMBRequest(
+                        header=parse_header(write_hdr),
+                        payload=write_body,
+                        raw=write_hdr + write_body,
+                    ),
+                    hm,
+                )
+                assert struct.unpack_from("<I", write_resp, 8)[0] == STATUS_ACCESS_DENIED
+
+                eof_buf = struct.pack("<Q", 0)
+                set_hdr = _smb_header(Command.SET_INFO)
+                set_body = (
+                    struct.pack(
+                        "<HBBIHHII",
+                        33,
+                        SMB2_0_INFO_FILE,
+                        FILE_END_OF_FILE_INFORMATION,
+                        len(eof_buf),
+                        64 + 32,
+                        0,
+                        0,
+                        0,
+                    )[:16]
+                    + fid
+                    + eof_buf
+                )
+                set_resp = handle_set_info(
+                    SMBRequest(
+                        header=parse_header(set_hdr), payload=set_body, raw=set_hdr + set_body
+                    ),
+                    hm,
+                    shares,
+                    tree_map,
+                )
+                assert struct.unpack_from("<I", set_resp, 8)[0] == STATUS_ACCESS_DENIED
+
+                # 2. Explicit FILE_WRITE_DATA | MAXIMUM_ALLOWED does NOT fall back to O_RDONLY.
+                resp_explicit = _create("ro-host.txt", FILE_WRITE_DATA | MAXIMUM_ALLOWED, FILE_OPEN)
+                assert struct.unpack_from("<I", resp_explicit, 8)[0] == STATUS_ACCESS_DENIED
+
+                # 3. FILE_OPEN_IF on missing file when O_RDWR|O_CREAT hits EACCES
+                # returns STATUS_ACCESS_DENIED.
+                resp_missing = _create("cannot-create.txt", MAXIMUM_ALLOWED, FILE_OPEN_IF)
+                assert struct.unpack_from("<I", resp_missing, 8)[0] == STATUS_ACCESS_DENIED
+        finally:
+            hm.close_all()
+        assert hm.fd_budget.in_use == 0
+
+    def test_tcp_server_recovers_when_worker_thread_start_fails(self, tmp_path):
+        """Thread.start() RuntimeError cleans up, keeps accepting, and stops cleanly."""
+        import threading
+
+        srv = QuicksandSMBTCPServer()
+        srv.start()
+        try:
+            srv.add_share(tmp_path, readonly=True)
+            assert srv.port is not None
+
+            real_start = threading.Thread.start
+            failed_once = threading.Event()
+            served_second = threading.Event()
+
+            def _flaky_start(self_thread: threading.Thread) -> None:
+                if self_thread.name == "quicksand-smb-conn" and not failed_once.is_set():
+                    failed_once.set()
+                    raise RuntimeError("can't start new thread")
+                if self_thread.name == "quicksand-smb-conn":
+                    served_second.set()
+                real_start(self_thread)
+
+            with patch.object(threading.Thread, "start", _flaky_start):
+                # First connection triggers Thread.start() RuntimeError and must be closed cleanly.
+                with socket.create_connection(("127.0.0.1", srv.port), timeout=2.0) as s1:
+                    s1.settimeout(2.0)
+                    assert failed_once.wait(timeout=2.0)
+                    assert s1.recv(16) == b""
+
+                # Second connection after transient exhaustion must still be accepted & served.
+                with socket.create_connection(("127.0.0.1", srv.port), timeout=2.0) as s2:
+                    assert served_second.wait(timeout=2.0)
+                    s2.close()
+        finally:
+            # Must not raise RuntimeError("cannot join thread before it is started").
+            srv.stop()
+        assert len(srv._conn_threads) == 0
+        assert len(srv._active_conns) == 0

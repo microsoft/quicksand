@@ -575,65 +575,70 @@ class _LifecycleMixin(_SandboxProtocol):
 
     async def _cleanup(self) -> None:
         """Clean up resources. Logs errors but continues cleanup."""
-        self._is_running = False
-        self._launch_cancelled.set()
-        cleanup_errors: list[tuple[str, Exception]] = []
+        prev_stopping = self._stopping
+        self._stopping = True
+        try:
+            self._is_running = False
+            self._launch_cancelled.set()
+            cleanup_errors: list[tuple[str, Exception]] = []
 
-        cleanup_errors.extend(await self._cleanup_mounts())
+            cleanup_errors.extend(await self._cleanup_mounts())
 
-        if self._agent_client:
-            try:
-                await self._agent_client.close()
-            except Exception as e:
-                cleanup_errors.append(("agent client", e))
-                logger.warning("Failed to close agent client: %s", e)
-            finally:
-                self._agent_client = None
+            if self._agent_client:
+                try:
+                    await self._agent_client.close()
+                except Exception as e:
+                    cleanup_errors.append(("agent client", e))
+                    logger.warning("Failed to close agent client: %s", e)
+                finally:
+                    self._agent_client = None
 
-        if self._qmp_client:
-            with contextlib.suppress(Exception):
-                await self._qmp_client.close()
-            self._qmp_client = None
+            if self._qmp_client:
+                with contextlib.suppress(Exception):
+                    await self._qmp_client.close()
+                self._qmp_client = None
 
-        process_errors = self._process_manager.terminate()
-        cleanup_errors.extend(process_errors)
+            process_errors = self._process_manager.terminate()
+            cleanup_errors.extend(process_errors)
 
-        if self._netstack is not None:
-            netstack = self._netstack
-            self._netstack = None
-            try:
-                await asyncio.to_thread(netstack.stop)
-            except Exception as e:
-                cleanup_errors.append(("network stack", e))
-                logger.warning("Failed to stop network stack: %s", e)
+            if self._netstack is not None:
+                netstack = self._netstack
+                self._netstack = None
+                try:
+                    await asyncio.to_thread(netstack.stop)
+                except Exception as e:
+                    cleanup_errors.append(("network stack", e))
+                    logger.warning("Failed to stop network stack: %s", e)
 
-        if self._temp_dir and self._temp_dir.exists():
-            try:
-                shutil.rmtree(self._temp_dir)
-            except Exception as e:
-                cleanup_errors.append(("temp directory", e))
-                logger.error(
-                    "Failed to remove temp directory %s: %s. "
-                    "You may need to manually clean up /tmp/quicksand-* directories.",
-                    self._temp_dir,
-                    e,
+            temp_dir = self._temp_dir
+            self._temp_dir = None
+            if temp_dir and temp_dir.exists():
+                try:
+                    shutil.rmtree(temp_dir)
+                except Exception as e:
+                    cleanup_errors.append(("temp directory", e))
+                    logger.error(
+                        "Failed to remove temp directory %s: %s. "
+                        "You may need to manually clean up /tmp/quicksand-* directories.",
+                        temp_dir,
+                        e,
+                    )
+
+            self._overlay_path = None
+            self._agent_port = None
+            self._agent_token = None
+            self._agent_socket_path = None
+            self._agent_socket_port = None
+
+            if cleanup_errors:
+                error_summary = "; ".join(f"{resource}: {err}" for resource, err in cleanup_errors)
+                warnings.warn(
+                    f"Sandbox cleanup completed with errors: {error_summary}",
+                    ResourceWarning,
+                    stacklevel=2,
                 )
-            finally:
-                self._temp_dir = None
-
-        self._overlay_path = None
-        self._agent_port = None
-        self._agent_token = None
-        self._agent_socket_path = None
-        self._agent_socket_port = None
-
-        if cleanup_errors:
-            error_summary = "; ".join(f"{resource}: {err}" for resource, err in cleanup_errors)
-            warnings.warn(
-                f"Sandbox cleanup completed with errors: {error_summary}",
-                ResourceWarning,
-                stacklevel=2,
-            )
+        finally:
+            self._stopping = prev_stopping
 
     async def _guest_sync(self, *, timeout: float = 30.0, trim: bool = False) -> None:
         """Flush guest filesystems through the guest agent.

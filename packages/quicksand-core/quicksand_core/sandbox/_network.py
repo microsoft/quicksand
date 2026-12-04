@@ -40,7 +40,14 @@ class NetworkController:
         return await self._require_netstack().refresh_policy()
 
     async def update(self, policy: NetworkPolicy) -> None:
-        """Replace active egress rules (revoking disallowed flows) and reconcile policy ingress."""
+        """Replace active egress rules (revoking disallowed flows) and reconcile policy ingress.
+
+        Egress rules are swapped atomically first; policy-declared ingress
+        changes are reconciled afterward. If an ingress bind or transport step
+        fails mid-update, the new egress rules remain active and removed
+        listeners are not automatically restored — inspect :meth:`list_ingress`
+        or :meth:`refresh_policy` and re-apply :meth:`update` to converge.
+        """
         if not policy.enabled:
             raise ValueError(
                 "Cannot switch a running sandbox to NetworkPolicy.NONE (the VM NIC cannot be "

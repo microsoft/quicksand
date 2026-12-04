@@ -812,7 +812,16 @@ class HostNetStack:
         return [IngressBinding.model_validate(item) for item in items]
 
     async def update_policy(self, policy: NetworkPolicy) -> None:
-        """Atomically replace egress rules and reconcile policy-declared ingress rules."""
+        """Replace egress rules atomically and reconcile policy-declared ingress rules.
+
+        Egress rules are swapped atomically via ``PUT /policy`` first (fencing
+        prior policy generations). Policy-declared ingress changes are then
+        reconciled via ``DELETE``/``POST /ingress``; if an ingress step fails
+        (e.g. ``EADDRINUSE`` or a transport error), the new egress rules remain
+        active and removed listeners are not rolled back. Inspect
+        :meth:`list_ingress` / :meth:`refresh_policy` or re-apply
+        :meth:`update_policy` after a failure.
+        """
         if not policy.enabled:
             raise ValueError(
                 "Cannot switch a running sandbox to NetworkPolicy.NONE (the VM NIC cannot be "
@@ -1085,23 +1094,52 @@ class HostNetStack:
         """Open a new host-to-guest ingress listener dynamically.
 
         Assigns a deterministic client-owned ID before ``POST /ingress`` when
-        ``rule.id`` is empty so a transport timeout or dropped response can be
-        reconciled via ``GET /ingress`` without leaking an orphaned listener.
+        ``rule.id`` is empty so a transport timeout, dropped response, or task
+        cancellation can be reconciled or rolled back without leaking an
+        orphaned listener.
         """
         async with self._control_lock:
             generated_id = not rule.id
             effective_id = rule.id or f"ing-{secrets.token_hex(6)}"
+            encoded = urllib.parse.quote(effective_id, safe="")
             payload = _serialize_ingress(rule, rule_id=effective_id)
             binding: IngressBinding | None = None
+            post_task = asyncio.ensure_future(self._request("POST", "/ingress", json_body=payload))
             try:
-                data = await self._request("POST", "/ingress", json_body=payload)
+                data = await asyncio.shield(post_task)
                 binding = IngressBinding.model_validate(data)
+            except asyncio.CancelledError:
+                # Shield POST to its definitive outcome so we know whether we
+                # created effective_id (roll it back) vs hit a conflict/error
+                # (do not touch a pre-existing binding).
+                while not post_task.done():
+                    with contextlib.suppress(BaseException):
+                        await asyncio.shield(post_task)
+                should_rollback = False
+                try:
+                    post_task.result()
+                    should_rollback = True
+                except _NetStackHTTPError:
+                    # Definite HTTP rejection (e.g. 409 Conflict): never delete.
+                    should_rollback = False
+                except BaseException:
+                    # Ambiguous transport/timeout error: only clean up when the
+                    # ID was freshly minted by this call and cannot collide with
+                    # a pre-existing caller binding.
+                    should_rollback = generated_id
+                if should_rollback:
+                    del_task = asyncio.ensure_future(self._request("DELETE", f"/ingress/{encoded}"))
+                    while not del_task.done():
+                        with contextlib.suppress(BaseException):
+                            await asyncio.shield(del_task)
+                    with contextlib.suppress(BaseException):
+                        del_task.exception()
+                raise
             except _NetStackHTTPError:
                 raise
             except Exception as exc:
                 # Transport/timeout error: probe live bindings to see whether the
                 # sidecar committed our request before the response was lost.
-                encoded = urllib.parse.quote(effective_id, safe="")
                 try:
                     all_live = await self._list_all_ingress()
                 except Exception:

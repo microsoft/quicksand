@@ -152,6 +152,7 @@ var (
 	sixToFour      = netip.MustParsePrefix("2002::/16")
 	teredoPrefix   = netip.MustParsePrefix("2001::/32")
 	ipv4Compat     = netip.MustParsePrefix("::/96")
+	ipv6Loopback   = netip.MustParseAddr("::1")
 
 	// RFC 7050 well-known IPv4 addresses for ipv4only.arpa.
 	rfc7050IPv4A = netip.AddrFrom4([4]byte{192, 0, 0, 170})
@@ -1039,7 +1040,7 @@ func (pe *PolicyEngine) EvaluateIP(addr netip.Addr, proto string, port uint16) D
 		if len(r.prefixes) == 0 {
 			continue
 		}
-		matchedPrefix, ok := pe.matchingPrefixLocked(r.prefixes, addr)
+		matchedPrefix, ok := pe.matchingPrefixLocked(r.prefixes, addr, !r.allow)
 		if !ok {
 			continue
 		}
@@ -1107,14 +1108,14 @@ func (pe *PolicyEngine) EvaluateDirectIPWithHost(
 				}
 			}
 			if len(r.prefixes) > 0 {
-				if _, ok := pe.matchingPrefixLocked(r.prefixes, addr); ok {
+				if _, ok := pe.matchingPrefixLocked(r.prefixes, addr, true); ok {
 					return Decision{Allowed: false, Reason: "matched egress CIDR deny rule", RuleIndex: i}
 				}
 			}
 			continue
 		}
 		if len(r.prefixes) > 0 {
-			if matchedPrefix, ok := pe.matchingPrefixLocked(r.prefixes, addr); ok {
+			if matchedPrefix, ok := pe.matchingPrefixLocked(r.prefixes, addr, false); ok {
 				loopbackOK := !isLoopback || pe.isHostLoopbackPrefixLocked(matchedPrefix)
 				privateOK := !pe.blockPrivate || !isPriv || pe.isPrivatePrefixLocked(matchedPrefix)
 				if loopbackOK && privateOK {
@@ -1183,7 +1184,7 @@ func (pe *PolicyEngine) EvaluateResolvedIP(
 		if !r.matchesProtoPort(proto, port) || len(r.prefixes) == 0 {
 			continue
 		}
-		matchedPrefix, ok := pe.matchingPrefixLocked(r.prefixes, addr)
+		matchedPrefix, ok := pe.matchingPrefixLocked(r.prefixes, addr, !r.allow)
 		if !ok {
 			continue
 		}
@@ -1229,15 +1230,95 @@ func matchesAnyDomain(patterns []string, host string) bool {
 	return false
 }
 
-func (pe *PolicyEngine) matchingPrefixLocked(prefixes []netip.Prefix, addr netip.Addr) (netip.Prefix, bool) {
+func nat64EmbeddedPrefixSpecificity(nat64Bits, v4Bits int) int {
+	if nat64Bits == 96 {
+		return 96 + v4Bits
+	}
+	eff := nat64Bits + v4Bits
+	// Account for the RFC 6052 u-octet (bits 64..71) when v4 bits straddle bit 64.
+	if nat64Bits <= 64 && v4Bits > 64-nat64Bits {
+		eff += 8
+	}
+	if eff > 128 {
+		return 128
+	}
+	return eff
+}
+
+func (pe *PolicyEngine) embeddedIPv4MatchesLocked(p netip.Prefix, addr netip.Addr, includeNonNAT64Transition bool) (int, bool) {
+	if !addr.Is6() || !p.Addr().Is4() {
+		return 0, false
+	}
+	b := addr.As16()
+	bestBits := -1
+
+	if nat64WellKnown.Contains(addr) {
+		v4 := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+		if p.Contains(v4) {
+			bestBits = 96 + p.Bits()
+		}
+	}
+	checkNAT64List := func(list []netip.Prefix) {
+		for _, nat64 := range list {
+			if !nat64.Contains(addr) {
+				continue
+			}
+			if v4, ok := extractRFC6052IPv4(addr, nat64.Bits()); ok && p.Contains(v4) {
+				if eff := nat64EmbeddedPrefixSpecificity(nat64.Bits(), p.Bits()); eff > bestBits {
+					bestBits = eff
+				}
+			}
+		}
+	}
+	checkNAT64List(pe.nat64Prefixes)
+	checkNAT64List(pe.discoveredNAT64)
+
+	if includeNonNAT64Transition {
+		switch {
+		case ipv4Compat.Contains(addr) && addr != netip.IPv6Unspecified() && addr != ipv6Loopback:
+			v4 := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+			if p.Contains(v4) && 96+p.Bits() > bestBits {
+				bestBits = 96 + p.Bits()
+			}
+		case sixToFour.Contains(addr):
+			v4 := netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
+			if p.Contains(v4) && 16+p.Bits() > bestBits {
+				bestBits = 16 + p.Bits()
+			}
+		case teredoPrefix.Contains(addr):
+			clientV4 := netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]})
+			serverV4 := netip.AddrFrom4([4]byte{b[4], b[5], b[6], b[7]})
+			if (p.Contains(clientV4) || p.Contains(serverV4)) && 32+p.Bits() > bestBits {
+				bestBits = 32 + p.Bits()
+			}
+		}
+	}
+
+	if bestBits < 0 {
+		return 0, false
+	}
+	return bestBits, true
+}
+
+func (pe *PolicyEngine) matchingPrefixLocked(prefixes []netip.Prefix, addr netip.Addr, includeNonNAT64Transition bool) (netip.Prefix, bool) {
 	var best netip.Prefix
+	bestBits := -1
 	found := false
 	for _, p := range prefixes {
-		if !p.Contains(addr) {
+		var effBits int
+		if p.Contains(addr) {
+			effBits = p.Bits()
+		} else if embBits, ok := pe.embeddedIPv4MatchesLocked(p, addr, includeNonNAT64Transition); ok {
+			effBits = embBits
+		} else {
 			continue
 		}
-		if !found || p.Bits() > best.Bits() || (p.Bits() == best.Bits() && pe.isPrivatePrefixLocked(p) && !pe.isPrivatePrefixLocked(best)) {
+		if !found ||
+			effBits > bestBits ||
+			(effBits == bestBits && pe.isPrivatePrefixLocked(p) && !pe.isPrivatePrefixLocked(best)) ||
+			(effBits == bestBits && pe.isHostLoopbackPrefixLocked(p) && !pe.isHostLoopbackPrefixLocked(best)) {
 			best = p
+			bestBits = effBits
 			found = true
 		}
 	}

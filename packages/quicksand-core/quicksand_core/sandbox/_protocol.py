@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -40,6 +41,9 @@ class _SandboxProtocol(Protocol):
 
     config: SandboxConfig
     _is_running: bool
+    _starting: bool
+    _stopping: bool
+    _stop_done: asyncio.Event | None
     _image: ResolvedImage | None
     _base_disk_stats: dict[Path, tuple[int, int, int, int]]
     _accel: ResolvedAccelerator | None
