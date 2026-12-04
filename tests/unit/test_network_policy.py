@@ -3078,3 +3078,222 @@ class TestRound6Hardening:
         assert len(captured_manifests) == 1
         assert manifest.config.port_forwards == []
         assert manifest.config.network == reused_policy
+
+    @pytest.mark.asyncio
+    async def test_uncertain_extra_ingress_not_settled_at_same_generation_and_fenced_on_update(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Timed-out hostfwd DELETE stays uncertain at the same gen until absent or fenced."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        from quicksand_core._types import Forward, Guest, Host, ResolvedImage
+        from quicksand_core.sandbox import Sandbox
+
+        fwd0 = Forward(Host("127.0.0.1", 18080), Guest("10.0.2.15", 8000))
+        fwd1 = Forward(Host("127.0.0.1", 18081), Guest("10.0.2.15", 8001))
+        sb = Sandbox(
+            image="alpine",
+            network=NetworkPolicy.MOUNTS_ONLY,
+            port_forwards=[fwd0, fwd1],
+        )
+        stack = HostNetStack(
+            NetworkPolicy.MOUNTS_ONLY,
+            work_dir=tmp_path,
+            extra_ingress=[
+                IngressRule(
+                    id="hostfwd-0", host_address="127.0.0.1", host_port=18080, guest_port=8000
+                ),
+                IngressRule(
+                    id="hostfwd-1", host_address="127.0.0.1", host_port=18081, guest_port=8001
+                ),
+            ],
+        )
+        stack._control_addr = "127.0.0.1:1"
+        live_bindings: dict[str, dict[str, object]] = {
+            "hostfwd-0": {
+                "id": "hostfwd-0",
+                "protocol": "tcp",
+                "host_address": "127.0.0.1",
+                "host_port": 18080,
+                "guest_address": "10.0.2.15",
+                "guest_port": 8000,
+                "allow_from": [],
+            },
+            "hostfwd-1": {
+                "id": "hostfwd-1",
+                "protocol": "tcp",
+                "host_address": "127.0.0.1",
+                "host_port": 18081,
+                "guest_address": "10.0.2.15",
+                "guest_port": 8001,
+                "allow_from": [],
+            },
+        }
+        gen = [1]
+        ingress_gets = 0
+
+        async def _fake_request(
+            method: str, path: str, *, json_body: dict[str, object] | None = None
+        ):
+            nonlocal ingress_gets
+            if method == "GET" and path == "/policy":
+                return {"generation": gen[0]}
+            if method == "PUT" and path == "/policy":
+                assert json_body is not None
+                raw_gen = json_body["generation"]
+                assert isinstance(raw_gen, int)
+                gen[0] = raw_gen
+                return {}
+            if method == "GET" and path == "/ingress":
+                ingress_gets += 1
+                return {"ingress": list(live_bindings.values())}
+            if method == "DELETE" and path.startswith("/ingress/"):
+                # Simulate timed-out DELETE whose request has not committed yet.
+                raise TimeoutError("DELETE timed out in flight")
+            raise AssertionError(f"Unexpected request: {method} {path}")
+
+        monkeypatch.setattr(stack, "_request", _fake_request)
+        sb._netstack = stack
+        sb._port_forward_ids = [("hostfwd-0", fwd0), ("hostfwd-1", fwd1)]
+        sb._is_running = True
+        monkeypatch.setattr(type(sb._process_manager), "is_running", property(lambda _self: True))
+
+        base_disk = tmp_path / "base.qcow2"
+        base_disk.write_bytes(b"fake-base")
+        overlay = tmp_path / "overlay.qcow2"
+        overlay.write_bytes(b"fake-overlay")
+        sb._temp_dir = tmp_path
+        sb._overlay_path = overlay
+        sb._image = ResolvedImage(
+            name="alpine",
+            source="package",
+            chain=[base_disk],
+            guest_arch="x86_64",
+        )
+        sb._qmp_client = MagicMock(execute=AsyncMock(return_value={}))
+        sb._overlay_manager = MagicMock(get_overlay_chain=MagicMock(return_value=[overlay]))
+        monkeypatch.setattr(sb, "_guest_sync", AsyncMock())
+
+        # 1. Timed-out DELETE on hostfwd-0 at gen=1 leaves hostfwd-0 uncertain.
+        with pytest.raises(TimeoutError):
+            await sb.network.remove_ingress("hostfwd-0")
+        assert stack.has_uncertain_extra_ingress is True
+
+        # 2. Observing hostfwd-0 still live at the SAME gen=1 must NOT clear uncertainty.
+        await sb.network.refresh_policy()
+        assert stack.has_uncertain_extra_ingress is True
+        assert "hostfwd-0" in stack.active_extra_ingress_ids
+        with pytest.raises(RuntimeError, match="uncertain"):
+            await sb.save("should-fail", workspace=tmp_path / "saves")
+
+        # 3. Once the delayed DELETE commits, a subsequent refresh_policy() still
+        #    queries /ingress, removes hostfwd-0, and clears uncertainty.
+        live_bindings.pop("hostfwd-0")
+        gets_before = ingress_gets
+        await sb.network.refresh_policy()
+        assert ingress_gets > gets_before
+        assert stack.has_uncertain_extra_ingress is False
+        assert stack.active_extra_ingress_ids == frozenset({"hostfwd-1"})
+        assert sb.config.port_forwards == [fwd1]
+
+        # 4. Timed-out DELETE on hostfwd-1 at gen=1 that NEVER commits is fenced and
+        #    settled once update() advances to gen=2 > 1.
+        with pytest.raises(TimeoutError):
+            await sb.network.remove_ingress("hostfwd-1")
+        assert stack.has_uncertain_extra_ingress is True
+        await sb.network.update(NetworkPolicy.MOUNTS_ONLY)
+        assert gen[0] == 2
+        assert stack.has_uncertain_extra_ingress is False
+        assert stack.active_extra_ingress_ids == frozenset({"hostfwd-1"})
+        assert sb.config.port_forwards == [fwd1]
+
+    def test_start_netstack_skips_hostfwd_ids_claimed_by_policy_ingress(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Restarting with surviving port_forwards + policy rule id='hostfwd-0' must not collide."""
+        from quicksand_core._types import Forward, Guest, Host
+        from quicksand_core.host.netstack import _assign_policy_ingress_ids
+        from quicksand_core.sandbox import Sandbox
+
+        surviving_fwd = Forward(Host("127.0.0.1", 18081), Guest("10.0.2.15", 8001))
+        net_policy = NetworkPolicy([IngressRule(id="hostfwd-0", guest_port=8000, host_port=0)])
+        sb = Sandbox(
+            image="alpine",
+            port_forwards=[surviving_fwd],
+            network=net_policy,
+        )
+        sb._temp_dir = tmp_path
+        sb._agent_port = 40000
+
+        captured_extra: list[IngressRule] = []
+
+        class _FakeHostNetStack:
+            def __init__(self, policy, work_dir, **kwargs):
+                captured_extra.extend(kwargs.get("extra_ingress", []))
+
+            def start(self):
+                return None
+
+            def stop(self):
+                return None
+
+        monkeypatch.setattr("quicksand_core.host.netstack.HostNetStack", _FakeHostNetStack)
+        sb._start_netstack()
+
+        assert [r.id for r in captured_extra] == ["hostfwd-1"]
+        assert sb._port_forward_ids == [("hostfwd-1", surviving_fwd)]
+        # Verify policy ingress ID assignment succeeds with zero collision.
+        assigned = _assign_policy_ingress_ids(
+            net_policy.ingress, {r.id for r in captured_extra if r.id}
+        )
+        assert list(assigned) == ["hostfwd-0"]
+
+    @pytest.mark.asyncio
+    async def test_live_sidecar_timed_out_add_ingress_fenced_by_operation_id_before_reservation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Delayed POST /ingress arriving after compensating DELETE 404 is rejected with 409."""
+        from quicksand_core.host.netstack import _NetStackHTTPError
+        from quicksand_net import get_binary_path
+
+        try:
+            binary = get_binary_path()
+        except FileNotFoundError:
+            if os.environ.get("QUICKSAND_NET_REQUIRE_LIVE") == "1":
+                raise
+            pytest.skip("quicksand-net binary not built in this environment")
+
+        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "op-fence", binary_path=binary)
+        stack.start()
+        try:
+            real_request = stack._request
+            delayed_post_payload: list[dict[str, object]] = []
+
+            async def _drop_first_post(
+                method: str, path: str, *, json_body: dict[str, object] | None = None
+            ):
+                if method == "POST" and path == "/ingress" and not delayed_post_payload:
+                    assert json_body is not None
+                    delayed_post_payload.append(dict(json_body))
+                    # Simulate client timeout BEFORE the POST even reaches Go.
+                    raise TimeoutError("POST /ingress timed out before server reservation")
+                return await real_request(method, path, json_body=json_body)
+
+            monkeypatch.setattr(stack, "_request", _drop_first_post)
+
+            with pytest.raises(TimeoutError, match="timed out before server reservation"):
+                await stack.add_ingress(IngressRule(guest_port=8080, host_port=0))
+
+            # Compensating DELETE (404) recorded operation_id on Go and cleared local pending state.
+            assert stack.pending_ingress_removals == frozenset()
+            assert len(delayed_post_payload) == 1
+            assert delayed_post_payload[0].get("operation_id")
+
+            # Now replay the delayed POST directly against the real sidecar:
+            # Go must reject it with 409 Conflict and leak zero listeners.
+            with pytest.raises(_NetStackHTTPError) as exc_info:
+                await real_request("POST", "/ingress", json_body=delayed_post_payload[0])
+            assert exc_info.value.status_code == 409
+            assert await stack.list_ingress() == []
+        finally:
+            stack.stop()

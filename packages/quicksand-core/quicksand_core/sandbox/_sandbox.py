@@ -418,7 +418,7 @@ class Sandbox(
                 stopper_cancelled = cur is not None and cur.cancelling() > 0
                 if stopper_cancelled or not boot_task.done():
                     raise
-            except BaseException:
+            except Exception:
                 # Boot failed with a non-cancellation error; teardown still runs below.
                 pass
             if self._boot_task is boot_task:

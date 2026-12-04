@@ -122,6 +122,7 @@ type IngressSpec struct {
 	Protocol         string   `json:"protocol,omitempty"` // "tcp" (default) or "udp"
 	AllowFrom        []string `json:"allow_from,omitempty"`
 	PolicyGeneration uint64   `json:"policy_generation,omitempty"` // optional fence for policy-managed mutations
+	OperationID      string   `json:"operation_id,omitempty"`      // optional client token so rollback DELETE fences unreserved POSTs
 }
 
 func (c *Config) applyDefaults() {

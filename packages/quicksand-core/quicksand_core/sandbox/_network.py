@@ -38,7 +38,7 @@ class NetworkController:
         if (
             port_forward_ids is not None
             and active_extra_ids is not None
-            and not getattr(netstack, "has_uncertain_extra_ingress", False)
+            and getattr(netstack, "has_uncertain_extra_ingress", False) is not True
         ):
             updates["port_forwards"] = [
                 fwd for rid, fwd in port_forward_ids if rid is None or rid in active_extra_ids

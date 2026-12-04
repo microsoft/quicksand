@@ -4718,7 +4718,7 @@ func TestRound11Hardening(t *testing.T) {
 
 		// Simulate an in-flight add() that reserved m.pending["web"] before binding.
 		mgr.mu.Lock()
-		mgr.pending["web"] = 42
+		mgr.pending["web"] = pendingIngress{tok: 42}
 		mgr.mu.Unlock()
 
 		// Concurrent DELETE sees no published rule (ErrIngressNotFound) AND fences
@@ -7254,6 +7254,440 @@ options edns0 timeout:2 use-vc
 		})
 		if len(unlinked.PTRTTL) != 1 || unlinked.PTRTTL[0] != 0 {
 			t.Fatalf("unlinked Windows PTR TTL=%v, want [0]", unlinked.PTRTTL)
+		}
+	})
+}
+
+type transientErrPacketConn struct {
+	net.PacketConn
+	injectRemaining atomic.Int32
+}
+
+func (c *transientErrPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	if c.injectRemaining.Add(-1) >= 0 {
+		return 0, nil, errors.New("simulated transient WSAENETRESET")
+	}
+	return c.PacketConn.ReadFrom(p)
+}
+
+func TestRound21Hardening(t *testing.T) {
+	// 1. serveUDP retries transient ReadFrom errors with backoff instead of exiting permanently.
+	t.Run("UDPIngressRetriesTransientReadError", func(t *testing.T) {
+		bpFalse := false
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r21-udp-token",
+			Policy: PolicyConfig{
+				DefaultEgress: "allow",
+				BlockPrivate:  &bpFalse,
+			},
+		}, EngineOptions{SkipQemuLink: true})
+		if err != nil {
+			t.Fatalf("StartEngine: %v", err)
+		}
+		defer eng.Close()
+
+		gs, cleanup := buildMockGuestStack(t, eng.ChEP)
+		defer cleanup()
+
+		// Guest UDP echo server on 10.0.2.15:9099.
+		guestAddr := tcpip.FullAddress{
+			NIC:  1,
+			Addr: tcpip.AddrFrom4(netip.MustParseAddr(DefaultGuestIP).As4()),
+			Port: 9099,
+		}
+		guestEcho, err := gonet.DialUDP(gs, &guestAddr, nil, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("guest DialUDP: %v", err)
+		}
+		defer guestEcho.Close()
+		go func() {
+			buf := make([]byte, 2048)
+			for {
+				n, addr, rerr := guestEcho.ReadFrom(buf)
+				if rerr != nil {
+					return
+				}
+				_, _ = guestEcho.WriteTo(buf[:n], addr)
+			}
+		}()
+
+		rawPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("ListenPacket: %v", err)
+		}
+		wrappedPC := &transientErrPacketConn{PacketConn: rawPC}
+		wrappedPC.injectRemaining.Store(2)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		entry := &activeIngress{
+			ctx:     ctx,
+			cancel:  cancel,
+			closeFn: rawPC.Close,
+		}
+		serveDone := make(chan struct{})
+		go func() {
+			defer close(serveDone)
+			eng.Ingress.serveUDP(wrappedPC, entry, netip.MustParseAddr(DefaultGuestIP), 9099, nil)
+		}()
+
+		// Send a packet after the two injected transient errors; serveUDP must survive and echo it.
+		client, err := net.DialUDP("udp4", nil, rawPC.LocalAddr().(*net.UDPAddr))
+		if err != nil {
+			_ = entry.closeAll()
+			t.Fatalf("DialUDP client: %v", err)
+		}
+		defer client.Close()
+
+		_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := client.Write([]byte("ping-after-transient-err")); err != nil {
+			_ = entry.closeAll()
+			t.Fatalf("client Write: %v", err)
+		}
+		resp := make([]byte, 128)
+		n, err := client.Read(resp)
+		if err != nil {
+			_ = entry.closeAll()
+			t.Fatalf("expected UDP ingress to recover after transient ReadFrom errors: %v", err)
+		}
+		if string(resp[:n]) != "ping-after-transient-err" {
+			_ = entry.closeAll()
+			t.Fatalf("unexpected UDP echo %q", string(resp[:n]))
+		}
+
+		// Closing the entry terminates serveUDP promptly.
+		_ = entry.closeAll()
+		select {
+		case <-serveDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("serveUDP did not exit after entry.closeAll()")
+		}
+	})
+
+	// 2. Truncated HTTP upload (guest FIN before Content-Length) half-closes upstream
+	//    and bounds response wait even when HTTPResponseHeaderTimeout == 0, while still
+	//    delivering early 413 responses and preserving healthy half-closed uploads.
+	t.Run("HTTPTruncatedUploadHalfClosesAndReclaimsWithZeroHeaderTimeout", func(t *testing.T) {
+		pol, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  boolPtr(false),
+			InspectSNI:    boolPtr(true),
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+
+		// 2a. Silent origin that waits for Content-Length bytes: must observe upstream EOF
+		//     and proxy must abort within truncated-upload grace window (not hang).
+		originLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("origin listen: %v", err)
+		}
+		defer originLn.Close()
+
+		originSawEOF := make(chan error, 1)
+		go func() {
+			c, aerr := originLn.Accept()
+			if aerr != nil {
+				return
+			}
+			defer c.Close()
+			br := bufio.NewReader(c)
+			req, rerr := http.ReadRequest(br)
+			if rerr != nil {
+				originSawEOF <- rerr
+				return
+			}
+			_, berr := io.ReadAll(req.Body)
+			// Stay silent (no response written) to verify bounded grace timeout.
+			originSawEOF <- berr
+			<-time.After(5 * time.Second)
+		}()
+
+		res := &stubResolver{records: map[string][]net.IP{"upload.example": {net.IPv4(93, 184, 216, 34)}}}
+		h := NewEgressHandler(pol, NewFakeIPPool(), res, nil, EgressOptions{
+			HTTPResponseHeaderTimeout: 0, // default zero
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "tcp", originLn.Addr().String())
+			},
+		})
+		defer h.CloseAll()
+
+		guestLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("guest listen: %v", err)
+		}
+		defer guestLn.Close()
+		guestSideCh := make(chan net.Conn, 1)
+		go func() {
+			c, _ := guestLn.Accept()
+			guestSideCh <- c
+		}()
+		guestClient, err := net.Dial("tcp", guestLn.Addr().String())
+		if err != nil {
+			t.Fatalf("dial guestLn: %v", err)
+		}
+		defer guestClient.Close()
+		guestProxyConn := <-guestSideCh
+
+		proxyDone := make(chan struct{})
+		go func() {
+			defer close(proxyDone)
+			h.proxyInspectedHTTP(guestProxyConn, "upload.example", netip.Addr{}, 80, "allow")
+		}()
+
+		// Send Content-Length: 100 with only 10 bytes, then half-close (TCP FIN).
+		_, _ = io.WriteString(guestClient, "POST /trunc HTTP/1.1\r\nHost: upload.example\r\nContent-Length: 100\r\n\r\n0123456789")
+		if tc, ok := guestClient.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+
+		select {
+		case berr := <-originSawEOF:
+			if !errors.Is(berr, io.ErrUnexpectedEOF) {
+				t.Fatalf("expected origin to observe io.ErrUnexpectedEOF after upstream CloseWrite, got %v", berr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("origin never observed EOF on truncated upload")
+		}
+		select {
+		case <-proxyDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("proxyInspectedHTTP hung waiting on silent origin after truncated upload")
+		}
+
+		// 2b. Origin that immediately replies 413 on truncated body still delivers 413 to guest.
+		origin413Ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("origin413 listen: %v", err)
+		}
+		defer origin413Ln.Close()
+		go func() {
+			c, aerr := origin413Ln.Accept()
+			if aerr != nil {
+				return
+			}
+			defer c.Close()
+			br := bufio.NewReader(c)
+			req, rerr := http.ReadRequest(br)
+			if rerr != nil {
+				return
+			}
+			_, _ = io.ReadAll(req.Body)
+			_, _ = io.WriteString(c, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 9\r\nConnection: close\r\n\r\ntoo-large")
+		}()
+		h413 := NewEgressHandler(pol, NewFakeIPPool(), res, nil, EgressOptions{
+			HTTPResponseHeaderTimeout: 0,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "tcp", origin413Ln.Addr().String())
+			},
+		})
+		defer h413.CloseAll()
+
+		guestSideCh2 := make(chan net.Conn, 1)
+		go func() {
+			c, _ := guestLn.Accept()
+			guestSideCh2 <- c
+		}()
+		guestClient2, err := net.Dial("tcp", guestLn.Addr().String())
+		if err != nil {
+			t.Fatalf("dial guestLn 2: %v", err)
+		}
+		defer guestClient2.Close()
+		guestProxyConn2 := <-guestSideCh2
+		proxyDone2 := make(chan struct{})
+		go func() {
+			defer close(proxyDone2)
+			h413.proxyInspectedHTTP(guestProxyConn2, "upload.example", netip.Addr{}, 80, "allow")
+		}()
+		_, _ = io.WriteString(guestClient2, "POST /trunc413 HTTP/1.1\r\nHost: upload.example\r\nContent-Length: 100\r\n\r\nshort")
+		if tc, ok := guestClient2.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+		_ = guestClient2.SetReadDeadline(time.Now().Add(2 * time.Second))
+		resp413, rerr := io.ReadAll(guestClient2)
+		if rerr != nil || !strings.Contains(string(resp413), "413 Payload Too Large") {
+			t.Fatalf("expected early 413 response on truncated upload, got %q err=%v", string(resp413), rerr)
+		}
+		<-proxyDone2
+
+		// 2c. Healthy half-closed upload waiting longer than the 500ms truncated grace
+		//     window (700ms) must STILL succeed when HTTPResponseHeaderTimeout == 0.
+		originSlowLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("originSlow listen: %v", err)
+		}
+		defer originSlowLn.Close()
+		go func() {
+			c, aerr := originSlowLn.Accept()
+			if aerr != nil {
+				return
+			}
+			defer c.Close()
+			br := bufio.NewReader(c)
+			req, rerr := http.ReadRequest(br)
+			if rerr != nil {
+				return
+			}
+			body, _ := io.ReadAll(req.Body)
+			time.Sleep(700 * time.Millisecond)
+			_, _ = io.WriteString(c, fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body))
+		}()
+		hSlow := NewEgressHandler(pol, NewFakeIPPool(), res, nil, EgressOptions{
+			HTTPResponseHeaderTimeout: 0,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "tcp", originSlowLn.Addr().String())
+			},
+		})
+		defer hSlow.CloseAll()
+
+		guestSideCh3 := make(chan net.Conn, 1)
+		go func() {
+			c, _ := guestLn.Accept()
+			guestSideCh3 <- c
+		}()
+		guestClient3, err := net.Dial("tcp", guestLn.Addr().String())
+		if err != nil {
+			t.Fatalf("dial guestLn 3: %v", err)
+		}
+		defer guestClient3.Close()
+		guestProxyConn3 := <-guestSideCh3
+		proxyDone3 := make(chan struct{})
+		go func() {
+			defer close(proxyDone3)
+			hSlow.proxyInspectedHTTP(guestProxyConn3, "upload.example", netip.Addr{}, 80, "allow")
+		}()
+		_, _ = io.WriteString(guestClient3, "POST /ok HTTP/1.1\r\nHost: upload.example\r\nContent-Length: 5\r\n\r\nhello")
+		if tc, ok := guestClient3.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+		_ = guestClient3.SetReadDeadline(time.Now().Add(3 * time.Second))
+		respSlow, rerr := io.ReadAll(guestClient3)
+		if rerr != nil || !strings.Contains(string(respSlow), "\r\n\r\nhello") {
+			t.Fatalf("expected healthy half-closed slow upload to succeed, got %q err=%v", string(respSlow), rerr)
+		}
+		<-proxyDone3
+	})
+
+	// 3. operation_id fencing rejects delayed unreserved POSTs with 409 Conflict
+	//    and match_operation=1 scopes rollback DELETE strictly to the matching op.
+	t.Run("IngressOperationIDFencingPreventsLateAddLeak", func(t *testing.T) {
+		bpFalse := false
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r21-opid-token",
+			Policy: PolicyConfig{
+				DefaultEgress: "allow",
+				BlockPrivate:  &bpFalse,
+			},
+		}, EngineOptions{SkipQemuLink: true})
+		if err != nil {
+			t.Fatalf("StartEngine: %v", err)
+		}
+		defer eng.Close()
+
+		baseURL := "http://" + eng.Control.Addr()
+		doReq := func(method, path string, body any) (int, []byte) {
+			t.Helper()
+			var rdr io.Reader
+			if body != nil {
+				raw, err := json.Marshal(body)
+				if err != nil {
+					t.Fatalf("marshal: %v", err)
+				}
+				rdr = bytes.NewReader(raw)
+			}
+			req, err := http.NewRequest(method, baseURL+path, rdr)
+			if err != nil {
+				t.Fatalf("NewRequest: %v", err)
+			}
+			req.Header.Set("Authorization", "Bearer r21-opid-token")
+			if body != nil {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("Do %s %s: %v", method, path, err)
+			}
+			defer resp.Body.Close()
+			b, _ := io.ReadAll(resp.Body)
+			return resp.StatusCode, b
+		}
+
+		// 3a. Compensating DELETE arrives BEFORE the delayed POST reaches reservation.
+		status, _ := doReq(http.MethodDelete, "/ingress/ing-late?operation_id=op-1&match_operation=1", nil)
+		if status != http.StatusNotFound {
+			t.Fatalf("pre-reservation compensating DELETE status=%d, want 404", status)
+		}
+		// Delayed POST carrying op-1 must be rejected with 409 Conflict and leak no listener.
+		status, body := doReq(http.MethodPost, "/ingress", map[string]any{
+			"id":           "ing-late",
+			"host_address": "127.0.0.1",
+			"host_port":    0,
+			"guest_port":   8080,
+			"protocol":     "tcp",
+			"operation_id": "op-1",
+		})
+		if status != http.StatusConflict {
+			t.Fatalf("delayed canceled POST status=%d body=%s, want 409", status, body)
+		}
+		if len(eng.Ingress.List()) != 0 {
+			t.Fatalf("expected 0 active listeners after fenced POST, got %#v", eng.Ingress.List())
+		}
+
+		// 3b. A fresh POST for the same ID with a new operation_id succeeds and omits operation_id in output.
+		status, body = doReq(http.MethodPost, "/ingress", map[string]any{
+			"id":           "ing-late",
+			"host_address": "127.0.0.1",
+			"host_port":    0,
+			"guest_port":   8080,
+			"protocol":     "tcp",
+			"operation_id": "op-2",
+		})
+		if status != http.StatusCreated {
+			t.Fatalf("fresh POST status=%d body=%s, want 201", status, body)
+		}
+		if strings.Contains(string(body), "operation_id") {
+			t.Fatalf("POST response must not expose internal operation_id: %s", body)
+		}
+
+		// 3c. Rollback DELETE with a different operation_id + match_operation=1 leaves op-2's listener intact
+		//     while still fencing future op-3 POSTs.
+		status, _ = doReq(http.MethodDelete, "/ingress/ing-late?operation_id=op-3&match_operation=1", nil)
+		if status != http.StatusNotFound {
+			t.Fatalf("mismatched match_operation DELETE status=%d, want 404", status)
+		}
+		if len(eng.Ingress.List()) != 1 {
+			t.Fatalf("mismatched match_operation DELETE must not remove op-2 listener")
+		}
+		status, _ = doReq(http.MethodPost, "/ingress", map[string]any{
+			"id":           "ing-other",
+			"host_address": "127.0.0.1",
+			"host_port":    0,
+			"guest_port":   8081,
+			"protocol":     "tcp",
+			"operation_id": "op-3",
+		})
+		if status != http.StatusConflict {
+			t.Fatalf("fenced op-3 POST status=%d, want 409", status)
+		}
+
+		// 3d. Matching match_operation=1 DELETE removes op-2's listener cleanly.
+		status, _ = doReq(http.MethodDelete, "/ingress/ing-late?operation_id=op-2&match_operation=1", nil)
+		if status != http.StatusOK {
+			t.Fatalf("matching match_operation DELETE status=%d, want 200", status)
+		}
+		if len(eng.Ingress.List()) != 0 {
+			t.Fatalf("expected 0 active listeners after matching DELETE, got %#v", eng.Ingress.List())
+		}
+
+		// 3e. match_operation=1 without operation_id is rejected with 400 Bad Request.
+		status, _ = doReq(http.MethodDelete, "/ingress/ing-late?match_operation=1", nil)
+		if status != http.StatusBadRequest {
+			t.Fatalf("match_operation without operation_id status=%d, want 400", status)
 		}
 	})
 }

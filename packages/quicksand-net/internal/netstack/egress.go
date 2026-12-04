@@ -33,6 +33,7 @@ const (
 	httpKeepAliveTimeout             = 60 * time.Second
 	httpRequestBodyIdleTimeout       = 30 * time.Second
 	defaultHTTPResponseHeaderTimeout = 0 // Disabled by default so slow/long-poll plain HTTP is not aborted; bounded by MaxTCPFlows + policy revocation.
+	defaultHTTPTruncatedUploadGrace  = 500 * time.Millisecond
 	httpResponseBodyIdleTimeout      = 60 * time.Second
 	httpExpectContinueTimeout        = 1 * time.Second
 	defaultUpstreamDialTimeout       = 15 * time.Second
@@ -1941,11 +1942,24 @@ func (h *EgressHandler) proxyInspectedHTTP(
 				// a silent origin (with default zero header timeout) does not hold
 				// its upstream socket and TCP flow slot indefinitely.
 				startGuestResetWatcher()
-				// Optionally bound how long the origin may remain silent after the upload ends
-				// when HTTPResponseHeaderTimeout is configured. Do not abort immediately on
-				// non-timeout upload errors: the origin may have already written an early
-				// final response (e.g. 413) before closing.
-				if h.httpResponseHeaderTimeout > 0 {
+				if uerr != nil {
+					// Truncated or failed request body (e.g. guest half-closed before
+					// completing Content-Length, or malformed chunked framing). Signal
+					// write-side EOF to the origin so it does not wait indefinitely for
+					// remaining body bytes, and bound the wait for any early final error
+					// response (e.g. 400/413) even when HTTPResponseHeaderTimeout is zero.
+					if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
+						_ = cw.CloseWrite()
+					}
+					grace := defaultHTTPTruncatedUploadGrace
+					if h.httpResponseHeaderTimeout > 0 && h.httpResponseHeaderTimeout < grace {
+						grace = h.httpResponseHeaderTimeout
+					}
+					respTimer = time.NewTimer(grace)
+					respTimeoutCh = respTimer.C
+				} else if h.httpResponseHeaderTimeout > 0 {
+					// Optionally bound how long the origin may remain silent after a
+					// healthy upload completes when HTTPResponseHeaderTimeout is set.
 					respTimer = time.NewTimer(h.httpResponseHeaderTimeout)
 					respTimeoutCh = respTimer.C
 				}

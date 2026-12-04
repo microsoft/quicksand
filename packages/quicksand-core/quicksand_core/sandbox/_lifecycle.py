@@ -272,11 +272,14 @@ class _LifecycleMixin(_SandboxProtocol):
             assert f.guest.address is not None
             guest_forwards.append((f.guest.address, f.guest.port, f.host.address, f.host.port))
 
+        explicit_policy_ids = {r.id for r in self.config.network.ingress if r.id}
         extra_ingress: list[IngressRule] = []
         port_forward_ids: list[tuple[str | None, Forward]] = []
         host_idx = 0
         for f in self.config.port_forwards:
             if f.host_to_guest:
+                while f"hostfwd-{host_idx}" in explicit_policy_ids:
+                    host_idx += 1
                 rid = f"hostfwd-{host_idx}"
                 host_idx += 1
                 port_forward_ids.append((rid, f))

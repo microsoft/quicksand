@@ -135,8 +135,14 @@ class _SaveMixin(_SandboxProtocol):
         # cleanly rather than persisting stale boot-time rules, and removed
         # hostfwd-* listeners cannot collide with reused policy ingress ports.
         netstack = getattr(self, "_netstack", None)
-        if netstack is not None and getattr(netstack, "has_uncertain_extra_ingress", False):
+        if netstack is not None and getattr(netstack, "has_uncertain_extra_ingress", False) is True:
             await netstack.refresh_policy()
+            if getattr(netstack, "has_uncertain_extra_ingress", False) is True:
+                raise RuntimeError(
+                    "Active host port forwards are uncertain after an unacknowledged "
+                    "remove_ingress(); await sb.network.update(...) or retry "
+                    "remove_ingress() to fence before saving."
+                )
         active_network = netstack.policy if netstack is not None else self.config.network
         port_forward_ids = getattr(self, "_port_forward_ids", None)
         active_extra_ids = (

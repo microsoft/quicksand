@@ -235,7 +235,7 @@ func (c *ControlServer) handleIngress(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case errors.Is(err, ErrReservedIngressID):
 				status = http.StatusForbidden
-			case errors.Is(err, ErrStalePolicyGeneration), errors.Is(err, ErrIngressIDExists):
+			case errors.Is(err, ErrStalePolicyGeneration), errors.Is(err, ErrIngressIDExists), errors.Is(err, ErrIngressOperationCanceled):
 				status = http.StatusConflict
 			}
 			writeJSONError(w, status, err.Error())
@@ -265,8 +265,9 @@ func (c *ControlServer) handleIngressByID(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, status, err.Error())
 		return
 	}
+	query := r.URL.Query()
 	var expectedGen uint64
-	if rawGen := r.URL.Query().Get("policy_generation"); rawGen != "" {
+	if rawGen := query.Get("policy_generation"); rawGen != "" {
 		parsed, err := strconv.ParseUint(rawGen, 10, 64)
 		if err != nil || parsed == 0 {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid policy_generation %q", rawGen))
@@ -274,7 +275,28 @@ func (c *ControlServer) handleIngressByID(w http.ResponseWriter, r *http.Request
 		}
 		expectedGen = parsed
 	}
-	if err := c.ingress.RemoveWithGeneration(id, expectedGen); err != nil {
+	opID := query.Get("operation_id")
+	if err := ValidateOperationID(opID); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	matchOpOnly := false
+	if rawMatch := query.Get("match_operation"); rawMatch != "" {
+		switch rawMatch {
+		case "1", "true":
+			matchOpOnly = true
+		case "0", "false":
+			matchOpOnly = false
+		default:
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid match_operation %q", rawMatch))
+			return
+		}
+		if matchOpOnly && opID == "" {
+			writeJSONError(w, http.StatusBadRequest, "match_operation requires operation_id")
+			return
+		}
+	}
+	if err := c.ingress.RemoveWithOptions(id, expectedGen, opID, matchOpOnly); err != nil {
 		status := http.StatusNotFound
 		switch {
 		case errors.Is(err, ErrReservedIngressID):

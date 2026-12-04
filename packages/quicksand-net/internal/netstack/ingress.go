@@ -24,6 +24,10 @@ const (
 	DefaultMaxIngressTCPConns = 256
 	// DefaultMaxIngressUDPSessions caps concurrent UDP peer sessions per ingress listener.
 	DefaultMaxIngressUDPSessions = 256
+	// maxCanceledIngressOps bounds the FIFO tombstone ring of canceled operation IDs.
+	maxCanceledIngressOps = 4096
+	// maxIngressOperationIDLen caps client-supplied operation_id token length.
+	maxIngressOperationIDLen = 128
 )
 
 // ErrReservedIngressID is returned when an external caller tries to create or remove
@@ -36,8 +40,35 @@ var ErrIngressNotFound = errors.New("ingress rule not found")
 // ErrIngressIDExists is returned when adding an ingress rule with an ID already registered or pending.
 var ErrIngressIDExists = errors.New("ingress rule id already exists")
 
+// ErrIngressOperationCanceled is returned when an ingress add carries an operation_id
+// that was already fenced by a compensating removal.
+var ErrIngressOperationCanceled = errors.New("ingress add operation was canceled")
+
+// ValidateOperationID validates an optional client-supplied operation_id fencing token.
+func ValidateOperationID(opID string) error {
+	if opID == "" {
+		return nil
+	}
+	if len(opID) > maxIngressOperationIDLen {
+		return fmt.Errorf("invalid operation_id: length %d exceeds maximum %d", len(opID), maxIngressOperationIDLen)
+	}
+	for i := 0; i < len(opID); i++ {
+		b := opID[i]
+		if b < 0x21 || b > 0x7e {
+			return fmt.Errorf("invalid operation_id %q: must contain printable non-whitespace ASCII", opID)
+		}
+	}
+	return nil
+}
+
+type pendingIngress struct {
+	tok  uint64
+	opID string
+}
+
 type activeIngress struct {
 	spec      IngressSpec
+	opID      string
 	allowFrom []netip.Prefix
 	tcpSem    chan struct{}
 	ctx       context.Context
@@ -99,12 +130,14 @@ type IngressManager struct {
 	maxUDPSessions int
 	tcpIdleTimeout time.Duration
 
-	mu      sync.Mutex
-	closed  bool
-	rules   map[string]*activeIngress
-	pending map[string]uint64
-	nextID  atomic.Uint64
-	nextTok atomic.Uint64
+	mu               sync.Mutex
+	closed           bool
+	rules            map[string]*activeIngress
+	pending          map[string]pendingIngress
+	canceledOps      map[string]struct{}
+	canceledOpsOrder []string
+	nextID           atomic.Uint64
+	nextTok          atomic.Uint64
 }
 
 // NewIngressManager constructs an IngressManager bound to s and default guestIP.
@@ -118,8 +151,25 @@ func NewIngressManager(s *stack.Stack, nicID tcpip.NICID, guestIP netip.Addr, po
 		maxUDPSessions: DefaultMaxIngressUDPSessions,
 		tcpIdleTimeout: defaultTCPIdleTimeout,
 		rules:          make(map[string]*activeIngress),
-		pending:        make(map[string]uint64),
+		pending:        make(map[string]pendingIngress),
+		canceledOps:    make(map[string]struct{}),
 	}
+}
+
+func (m *IngressManager) recordCanceledOpLocked(opID string) {
+	if opID == "" {
+		return
+	}
+	if _, exists := m.canceledOps[opID]; exists {
+		return
+	}
+	if len(m.canceledOpsOrder) >= maxCanceledIngressOps {
+		evict := m.canceledOpsOrder[0]
+		m.canceledOpsOrder = m.canceledOpsOrder[1:]
+		delete(m.canceledOps, evict)
+	}
+	m.canceledOps[opID] = struct{}{}
+	m.canceledOpsOrder = append(m.canceledOpsOrder, opID)
 }
 
 // Add starts a user-facing host listener for spec (rejecting reserved "_quicksand_" IDs).
@@ -204,6 +254,11 @@ func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec,
 
 	expectedGen := spec.PolicyGeneration
 	spec.PolicyGeneration = 0
+	opID := spec.OperationID
+	spec.OperationID = ""
+	if err := ValidateOperationID(opID); err != nil {
+		return IngressSpec{}, err
+	}
 	if expectedGen > 0 && m.policy != nil {
 		if cur := m.policy.Generation(); cur != expectedGen {
 			return IngressSpec{}, fmt.Errorf("%w: got %d, current is %d", ErrStalePolicyGeneration, expectedGen, cur)
@@ -218,6 +273,12 @@ func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec,
 	if m.closed {
 		m.mu.Unlock()
 		return IngressSpec{}, errors.New("ingress manager closed")
+	}
+	if opID != "" {
+		if _, canceled := m.canceledOps[opID]; canceled {
+			m.mu.Unlock()
+			return IngressSpec{}, fmt.Errorf("%w: %q", ErrIngressOperationCanceled, opID)
+		}
 	}
 	if id == "" {
 		for {
@@ -241,12 +302,12 @@ func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec,
 			return IngressSpec{}, fmt.Errorf("%w: %q", ErrIngressIDExists, id)
 		}
 	}
-	m.pending[id] = tok
+	m.pending[id] = pendingIngress{tok: tok, opID: opID}
 	m.mu.Unlock()
 
 	releasePending := func() {
 		m.mu.Lock()
-		if m.pending[id] == tok {
+		if m.pending[id].tok == tok {
 			delete(m.pending, id)
 		}
 		m.mu.Unlock()
@@ -265,6 +326,7 @@ func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec,
 	ctx, cancel := context.WithCancel(context.Background())
 	entry := &activeIngress{
 		spec:      spec,
+		opID:      opID,
 		allowFrom: allowFrom,
 		tcpSem:    make(chan struct{}, maxTCP),
 		ctx:       ctx,
@@ -315,13 +377,19 @@ func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec,
 	var closedErr error
 	publish := func() {
 		m.mu.Lock()
-		stillPending := m.pending[id] == tok
+		stillPending := m.pending[id].tok == tok
 		if stillPending {
 			delete(m.pending, id)
+		}
+		opCanceled := false
+		if opID != "" {
+			_, opCanceled = m.canceledOps[opID]
 		}
 		switch {
 		case m.closed:
 			closedErr = errors.New("ingress manager closed")
+		case opCanceled:
+			closedErr = fmt.Errorf("%w: %q", ErrIngressOperationCanceled, opID)
 		case !stillPending:
 			closedErr = errors.New("ingress add cancelled by concurrent removal")
 		default:
@@ -350,25 +418,47 @@ func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec,
 // Remove stops the ingress listener with the given id and closes all of its active
 // connections/sessions. Rejects reserved "_quicksand_" internal rules.
 func (m *IngressManager) Remove(id string) error {
-	return m.RemoveWithGeneration(id, 0)
+	return m.RemoveWithOptions(id, 0, "", false)
 }
 
 // RemoveWithGeneration stops the ingress listener with the given id, optionally
 // fencing removal on expectedGen (when > 0) so a stale policy-managed DELETE
 // cannot remove a listener owned by a newer policy generation.
 func (m *IngressManager) RemoveWithGeneration(id string, expectedGen uint64) error {
+	return m.RemoveWithOptions(id, expectedGen, "", false)
+}
+
+// RemoveWithOptions stops the ingress listener with the given id, optionally
+// fencing removal on expectedGen (> 0) and recording opID in the canceled-op
+// set so a delayed POST /ingress that has not yet reserved m.pending[id] is
+// rejected without binding a port. When matchOpOnly is true, only a pending or
+// published listener created by opID is removed (leaving any pre-existing rule
+// with the same id untouched).
+func (m *IngressManager) RemoveWithOptions(id string, expectedGen uint64, opID string, matchOpOnly bool) error {
 	if strings.HasPrefix(id, InternalIngressPrefix) {
 		return fmt.Errorf("%w: %s", ErrReservedIngressID, id)
+	}
+	if err := ValidateOperationID(opID); err != nil {
+		return err
+	}
+	if matchOpOnly && opID == "" {
+		return errors.New("match_operation requires operation_id")
 	}
 	var entry *activeIngress
 	var ok bool
 	removeFn := func() {
 		m.mu.Lock()
-		// Fence any in-flight add() for this ID so it cannot publish after this
-		// removal completes (even when the listener was not yet in m.rules).
-		delete(m.pending, id)
-		entry, ok = m.rules[id]
-		if ok {
+		if opID != "" {
+			m.recordCanceledOpLocked(opID)
+		}
+		// Fence any matching in-flight add() for this ID so it cannot publish
+		// after this removal completes (even when not yet in m.rules).
+		if p, inFlight := m.pending[id]; inFlight && (!matchOpOnly || p.opID == opID) {
+			delete(m.pending, id)
+		}
+		if cur, exists := m.rules[id]; exists && (!matchOpOnly || cur.opID == opID) {
+			entry = cur
+			ok = true
 			delete(m.rules, id)
 		}
 		m.mu.Unlock()
@@ -410,7 +500,7 @@ func (m *IngressManager) CloseAll() {
 		entries = append(entries, r)
 	}
 	m.rules = make(map[string]*activeIngress)
-	m.pending = make(map[string]uint64)
+	m.pending = make(map[string]pendingIngress)
 	m.mu.Unlock()
 
 	for _, e := range entries {
@@ -574,16 +664,41 @@ func (m *IngressManager) serveUDP(
 	sessions := make(map[string]*udpSession)
 
 	buf := make([]byte, 65535)
+	var backoff time.Duration
 	for {
 		n, peerAddr, err := pc.ReadFrom(buf)
 		if err != nil {
-			mu.Lock()
-			for _, s := range sessions {
-				_ = s.guestConn.Close()
+			if entry.closed.Load() || errors.Is(err, net.ErrClosed) {
+				mu.Lock()
+				for _, s := range sessions {
+					_ = s.guestConn.Close()
+				}
+				mu.Unlock()
+				return
 			}
-			mu.Unlock()
-			return
+			// Transient error (e.g. Windows WSAENETRESET / ICMP port unreachable
+			// reported back on a UDP socket): retry with bounded exponential backoff
+			// instead of leaving a dead listener registered.
+			if backoff == 0 {
+				backoff = 5 * time.Millisecond
+			} else if backoff < 250*time.Millisecond {
+				backoff *= 2
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-entry.ctx.Done():
+				timer.Stop()
+				mu.Lock()
+				for _, s := range sessions {
+					_ = s.guestConn.Close()
+				}
+				mu.Unlock()
+				return
+			case <-timer.C:
+			}
+			continue
 		}
+		backoff = 0
 		srcIP, allowed := m.isSourceAllowed(peerAddr, allowFrom)
 		if !allowed {
 			m.policy.RecordEvent(NetworkEvent{
