@@ -526,6 +526,7 @@ class _OciRegistryClient:
         *,
         target_arch: str,
         _index_digests: list[str] | None = None,
+        _depth_cutoff: list[bool] | None = None,
         _depth: int = 0,
     ) -> tuple[dict[str, Any], str]:
         """Fetch and resolve an OCI/Docker manifest for *target_arch*.
@@ -585,12 +586,14 @@ class _OciRegistryClient:
                 if not _DIGEST_RE.match(sub_digest):
                     raise RuntimeError(f"Unsupported platform manifest digest: {sub_digest!r}")
                 branch_digests: list[str] = [manifest_digest]
+                branch_cutoff: list[bool] = [False]
                 try:
                     leaf_doc, leaf_digest = self.fetch_manifest(
                         repository,
                         sub_digest,
                         target_arch=target_arch,
                         _index_digests=branch_digests,
+                        _depth_cutoff=branch_cutoff,
                         _depth=_depth + 1,
                     )
                 except _IndexDepthExceededError as exc:
@@ -599,6 +602,8 @@ class _OciRegistryClient:
                     continue
                 except _NoMatchingPlatformError:
                     continue
+                if _depth_cutoff is not None and (depth_error is not None or branch_cutoff[0]):
+                    _depth_cutoff[0] = True
                 if _index_digests is not None:
                     _index_digests.extend(branch_digests)
                 return leaf_doc, leaf_digest
@@ -1350,10 +1355,17 @@ def pull_oci_image(
                 return indexed_dir
 
     resolved_index_digests: list[str] = []
+    depth_cutoff_hit: list[bool] = [False]
 
     def _persist_pointers(digest: str) -> None:
         _write_tag_pointer(tag_ptr, pointer_key, target_arch, digest)
-        for idx_digest in resolved_index_digests:
+        # If a nested branch was skipped due to _MAX_INDEX_DEPTH, only the root
+        # index's resolution is guaranteed to match a standalone pull; do not
+        # cache inner index pointers whose choice depended on parent depth.
+        digests_to_cache = (
+            resolved_index_digests[:1] if depth_cutoff_hit[0] else resolved_index_digests
+        )
+        for idx_digest in digests_to_cache:
             idx_key = f"{OCI_REF_PREFIX}{parsed.registry}/{parsed.repository}@{idx_digest}"
             if idx_key != pointer_key:
                 idx_ptr = _tag_pointer_path(root, idx_key, target_arch)
@@ -1386,6 +1398,7 @@ def pull_oci_image(
                 parsed.reference,
                 target_arch=target_arch,
                 _index_digests=resolved_index_digests,
+                _depth_cutoff=depth_cutoff_hit,
             )
         except httpx.TransportError as e:
             # Offline resilience: only on transport/network errors, reuse a
@@ -1491,6 +1504,8 @@ def pull_oci_image(
                 return None
             legacy_leaf = _legacy_image_cache_dir(root, manifest_digest)
             if _is_cached_image_ready(legacy_leaf, expected_arch=target_arch, allow_legacy=True):
+                with contextlib.suppress(OSError):
+                    _persist_pointers(manifest_digest)
                 return legacy_leaf
             return _find_legacy_digest_cache()
 

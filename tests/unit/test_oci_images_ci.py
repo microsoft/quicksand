@@ -1409,6 +1409,66 @@ def test_pull_oci_image_legacy_v1_digest_survives_registry_404(tmp_path):
             )
             assert recovered == v1_leaf_dir
 
+    # Index-pinned pull that resolves leaf_digest, hits blob 503, and falls back to
+    # v1_leaf_dir persists the verified index->leaf pointer so an offline retry succeeds.
+    idx_for_v1 = json.dumps(
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": leaf_digest,
+                    "size": len(leaf_body),
+                    "platform": {"os": "linux", "architecture": "amd64"},
+                }
+            ],
+        }
+    ).encode()
+    idx_for_v1_digest = "sha256:" + hashlib.sha256(idx_for_v1).hexdigest()
+
+    def _idx_blob_503(request: httpx.Request) -> httpx.Response:
+        if f"/manifests/{idx_for_v1_digest}" in request.url.path:
+            return httpx.Response(
+                200,
+                content=idx_for_v1,
+                headers={"Content-Type": "application/vnd.oci.image.index.v1+json"},
+                request=request,
+            )
+        if f"/manifests/{leaf_digest}" in request.url.path:
+            return httpx.Response(
+                200,
+                content=leaf_body,
+                headers={"Content-Type": "application/vnd.oci.image.manifest.v1+json"},
+                request=request,
+            )
+        return httpx.Response(503, request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(_idx_blob_503)) as client:
+        assert (
+            oci.pull_oci_image(
+                f"ghcr.io/microsoft/quicksand/agent@{idx_for_v1_digest}",
+                arch="amd64",
+                cache_root=tmp_path,
+                http_client=client,
+            )
+            == v1_leaf_dir
+        )
+
+    def _offline_retry(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(_offline_retry)) as offline_client:
+        assert (
+            oci.pull_oci_image(
+                f"ghcr.io/microsoft/quicksand/agent@{idx_for_v1_digest}",
+                arch="amd64",
+                cache_root=tmp_path,
+                http_client=offline_client,
+            )
+            == v1_leaf_dir
+        )
+
     # Mutable tags returning 404 still fail with OciImageNotFoundError.
     with (
         httpx.Client(
@@ -1674,6 +1734,137 @@ def test_pull_oci_image_traverses_platform_neutral_nested_index(tmp_path):
                 http_client=labelled_client,
             )
             == child_dir
+        )
+
+    # Depth-cutoff fallback inside a nested inner index must NOT cache a standalone
+    # pointer for that inner index (a direct pull of inner has an extra depth level
+    # and resolves its preferred deeper leaf A instead of shallow fallback leaf B).
+    leaf_a = json.dumps(
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": "sha256:" + "5" * 64,
+                "size": 2,
+            },
+            "layers": [],
+        }
+    ).encode()
+    leaf_a_digest = "sha256:" + hashlib.sha256(leaf_a).hexdigest()
+    leaf_a_dir = oci._image_cache_dir(tmp_path, leaf_a_digest)
+    leaf_a_dir.mkdir(parents=True)
+    (leaf_a_dir / "image.qcow2").write_bytes(b"qcow2-a")
+    (leaf_a_dir / "manifest.json").write_text(
+        (child_dir / "manifest.json")
+        .read_text(encoding="utf-8")
+        .replace(amd64_leaf_digest, leaf_a_digest),
+        encoding="utf-8",
+    )
+    (leaf_a_dir / oci._COMPLETE_MARKER).write_text(
+        f"{oci._OCI_CONVERTER_VERSION}\n", encoding="utf-8"
+    )
+
+    # Build a chain of depth (_MAX_INDEX_DEPTH - 1) leading to leaf_a so that
+    # pulling inner directly (depth 0 -> _MAX_INDEX_DEPTH) resolves leaf_a, while
+    # pulling parent -> inner (depth 1 -> _MAX_INDEX_DEPTH + 1) hits cutoff and
+    # falls back to amd64_leaf_digest (leaf B).
+    a_chain: dict[str, tuple[bytes, str]] = {
+        leaf_a_digest: (leaf_a, "application/vnd.oci.image.manifest.v1+json")
+    }
+    cur_d = leaf_a_digest
+    cur_sz = len(leaf_a)
+    cur_media = "application/vnd.oci.image.manifest.v1+json"
+    for _ in range(oci._MAX_INDEX_DEPTH - 1):
+        node = json.dumps(
+            {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "manifests": [
+                    {
+                        "mediaType": cur_media,
+                        "digest": cur_d,
+                        "size": cur_sz,
+                        "platform": {"os": "linux", "architecture": "amd64"},
+                    }
+                ],
+            }
+        ).encode()
+        cur_d = "sha256:" + hashlib.sha256(node).hexdigest()
+        cur_sz = len(node)
+        cur_media = "application/vnd.oci.image.index.v1+json"
+        a_chain[cur_d] = (node, cur_media)
+
+    inner_ab = json.dumps(
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "digest": cur_d,
+                    "size": cur_sz,
+                    "platform": {"os": "linux", "architecture": "amd64"},
+                },
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": amd64_leaf_digest,
+                    "size": len(amd64_leaf),
+                    "platform": {"os": "linux", "architecture": "amd64"},
+                },
+            ],
+        }
+    ).encode()
+    inner_ab_digest = "sha256:" + hashlib.sha256(inner_ab).hexdigest()
+    parent_ab = json.dumps(
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "digest": inner_ab_digest,
+                    "size": len(inner_ab),
+                }
+            ],
+        }
+    ).encode()
+    parent_ab_digest = "sha256:" + hashlib.sha256(parent_ab).hexdigest()
+
+    ab_refs = {
+        **by_ref,
+        **a_chain,
+        inner_ab_digest: (inner_ab, "application/vnd.oci.image.index.v1+json"),
+        parent_ab_digest: (parent_ab, "application/vnd.oci.image.index.v1+json"),
+    }
+
+    def _ab_handler(request: httpx.Request) -> httpx.Response:
+        ref_part = request.url.path.rsplit("/manifests/", 1)[-1]
+        if ref_part in ab_refs:
+            body, ctype = ab_refs[ref_part]
+            return httpx.Response(200, content=body, headers={"Content-Type": ctype})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(_ab_handler)) as ab_client:
+        # Pulling parent hits depth cutoff inside inner_ab -> resolves shallow leaf B.
+        assert (
+            oci.pull_oci_image(
+                f"ghcr.io/microsoft/quicksand/agent@{parent_ab_digest}",
+                arch="amd64",
+                cache_root=tmp_path,
+                http_client=ab_client,
+            )
+            == child_dir
+        )
+        # Pulling inner_ab directly must still resolve preferred deeper leaf A.
+        assert (
+            oci.pull_oci_image(
+                f"ghcr.io/microsoft/quicksand/agent@{inner_ab_digest}",
+                arch="amd64",
+                cache_root=tmp_path,
+                http_client=ab_client,
+            )
+            == leaf_a_dir
         )
 
 
