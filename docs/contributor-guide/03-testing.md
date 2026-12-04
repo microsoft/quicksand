@@ -45,7 +45,7 @@ async def test_my_feature(tmp_dir):
 
 | Marker | Use when |
 |--------|----------|
-| `@pytest.mark.integration` | Test needs QEMU — skipped by `poe test` |
+| `@pytest.mark.integration` | Test needs QEMU — excluded from `poe test:unit` |
 | `@pytest.mark.slow` | Test takes significant time |
 | `@pytest.mark.docker` | Test needs Docker daemon |
 

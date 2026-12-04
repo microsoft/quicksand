@@ -294,7 +294,7 @@ def resolve_packaged_image(
     """Resolve a packaged rootfs image at ``images/<arch>/image.qcow2``.
 
     Args:
-        name: Logical image name (e.g. ``"alpine"``, ``"quicksand-agent"``).
+        name: Logical image name (e.g. ``"alpine"``, ``"ubuntu"``).
         package_name: Distribution package name for auto-install fallback.
         images_dir: Path to the package's ``images/`` directory.
         arch: Target image architecture (``"amd64"`` or ``"arm64"``). Defaults to host.
@@ -830,12 +830,41 @@ class ImageResolver:
 
         if parent_resolved is None:
             arch_msg = f" for {image_arch}" if image_arch else ""
-            install_hint = (
-                f"Install the {image_arch} wheel for '{parent_name}' "
-                f"(or run on a {image_arch} host)"
-                if image_arch
-                else f"Install it with: quicksand install {parent_name}"
-            )
+            if manifest.base_source == "local":
+                path_detail = (
+                    f" (recorded path: {manifest.base_path})" if manifest.base_path else ""
+                )
+                raise RuntimeError(
+                    f"Base image '{parent_name}'{arch_msg} not found{path_detail}.\n"
+                    "Restore the matching local backing disk (or rebuild the identical base "
+                    f"image with: quicksand dev build-image <source> --name {parent_name})."
+                )
+            retired_dists = {
+                "alpine-desktop": "quicksand-alpine-desktop",
+                "quicksand-alpine-desktop": "quicksand-alpine-desktop",
+                "ubuntu-desktop": "quicksand-ubuntu-desktop",
+                "quicksand-ubuntu-desktop": "quicksand-ubuntu-desktop",
+                "agent": "quicksand-agent",
+                "quicksand-agent": "quicksand-agent",
+                "cua": "quicksand-cua",
+                "quicksand-cua": "quicksand-cua",
+            }
+            dist_name = retired_dists.get(parent_name)
+            if dist_name is not None:
+                install_hint = (
+                    f"Install the original {image_arch} wheel for '{dist_name}' "
+                    f"(or run on a {image_arch} host)"
+                    if image_arch
+                    else f"Install the original wheel version that created this save: "
+                    f"quicksand install {dist_name}==<version>"
+                )
+            else:
+                install_hint = (
+                    f"Install the {image_arch} wheel for '{parent_name}' "
+                    f"(or run on a {image_arch} host)"
+                    if image_arch
+                    else f"Install it with: quicksand install {parent_name}"
+                )
             raise RuntimeError(
                 f"Base image '{parent_name}'{arch_msg} not installed.\n"
                 f"{install_hint}\n"

@@ -48,12 +48,13 @@ def run_alpine():
 
 
 def run_desktop():
-    from quicksand_ubuntu_desktop import UbuntuDesktopSandbox
-
-    sandbox_cls = UbuntuDesktopSandbox
+    sandbox_cls = Sandbox
     sandbox_kwargs = dict(
+        image="ghcr.io/microsoft/quicksand/ubuntu-desktop",
+        enable_display=True,
         network=NetworkPolicy.FULL,
         memory="4G",
+        cpus=2,
         disk_size="8G",
     )
     # Use imagemagick -- a real deb package with substantial size (~200MB installed)

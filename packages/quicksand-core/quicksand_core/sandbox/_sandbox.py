@@ -40,6 +40,46 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("quicksand.sandbox")
 
+_LEGACY_DESKTOP_PACKAGE_IMAGES = frozenset({"alpine-desktop", "ubuntu-desktop"})
+_LEGACY_DESKTOP_WHEEL_PACKAGES = frozenset({"quicksand-alpine-desktop", "quicksand-ubuntu-desktop"})
+_SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+_LEGACY_DESKTOP_BOOT_HOOK_SHA256S: tuple[str, ...] = (
+    # quicksand-alpine-desktop v0.10.x stock /etc/quicksand/boot
+    "5b9813d842fba65765ca33660886c692050a2f8045dcb2de23741ae817d6aa27",
+    # quicksand-ubuntu-desktop v0.10.x stock /etc/quicksand/boot
+    "06587fac8becaf8d68d5de11f3a40388ec9d2a8d9c15259106062572c35caf8b",
+)
+
+
+def _is_legacy_desktop_base(image: ResolvedImage | None) -> bool:
+    """Return True if *image* originates from a legacy desktop wheel package."""
+    if image is None:
+        return False
+    if image.source == "package" and image.name in _LEGACY_DESKTOP_PACKAGE_IMAGES:
+        return True
+    local_dir = getattr(image, "local_dir", None)
+    if image.source == "local" and local_dir is not None:
+        from ..qemu.image_resolver import load_local_image_manifest
+        from ..qemu.pypi import is_pypi_ref, parse_pypi_ref
+
+        try:
+            manifest = load_local_image_manifest(local_dir)
+        except Exception:
+            return False
+        if manifest.source and is_pypi_ref(manifest.source):
+            try:
+                return parse_pypi_ref(manifest.source).package in _LEGACY_DESKTOP_WHEEL_PACKAGES
+            except ValueError:
+                return False
+    return False
+
+
+def _is_missing_shell_error(stderr: str) -> bool:
+    """Return True when guest-agent stderr indicates `/bin/sh` does not exist."""
+    lower = stderr.lower()
+    return "no such file or directory" in lower or "enoent" in lower or "not found" in lower
+
+
 # Re-exported for backwards compatibility — defined in _types.py
 __all__ = ["ExecuteResult", "Sandbox", "SandboxConfig"]
 
@@ -373,13 +413,16 @@ class Sandbox(
 
             t = time.perf_counter()
             await self._post_boot_setup()
-            if (
-                self.config.enable_display
-                and self._image is not None
-                and self._image.source == "package"
-                and self._image.name in {"ubuntu-desktop", "alpine-desktop"}
-            ):
-                await self._wait_for_shipped_desktop(check_boot_hook=self._image.is_save)
+            if self.config.enable_display and self._image is not None:
+                is_legacy_pkg_desktop = (
+                    not self._image.is_save
+                    and self._image.source == "package"
+                    and self._image.name in _LEGACY_DESKTOP_PACKAGE_IMAGES
+                )
+                await self._wait_for_shipped_desktop(
+                    check_boot_hook=not is_legacy_pkg_desktop,
+                    allow_legacy_save_hook=_is_legacy_desktop_base(self._image),
+                )
             timing.post_boot_s = round(time.perf_counter() - t, 4)
 
             self._boot_timing = timing
@@ -393,37 +436,90 @@ class Sandbox(
             raise
 
     async def _wait_for_shipped_desktop(
-        self, timeout: float | None = None, *, check_boot_hook: bool = False
+        self,
+        timeout: float | None = None,
+        *,
+        check_boot_hook: bool = False,
+        allow_legacy_save_hook: bool | None = None,
     ) -> None:
         """Wait until the guest Xfce desktop session on :0 is ready."""
         budget = float(self.boot_timeout) if timeout is None else float(timeout)
-        ticks = max(1, int(budget * 10))
-        # Restored saves may have disabled (chmod -x) or replaced /etc/quicksand/boot
-        # with a custom session that does not emit the stock Xfce marker; only wait
-        # when the hook is an executable regular file referencing that marker.
-        guard = (
-            "[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ] "
-            "&& grep -q /run/quicksand/desktop-ready /etc/quicksand/boot 2>/dev/null "
-            "|| { echo __QUICKSAND_DESKTOP_WAIT_SKIPPED__; exit 0; }; "
-            if check_boot_hook
-            else ""
+        allow_legacy = (
+            _is_legacy_desktop_base(self._image)
+            if allow_legacy_save_hook is None
+            else allow_legacy_save_hook
         )
+        if check_boot_hook:
+            # Shipped OCI desktop images write `sha256sum /etc/quicksand/boot`
+            # into /etc/quicksand/desktop-readiness, binding readiness opt-in to
+            # the exact unmodified boot hook. Restored saves from legacy desktop
+            # wheels (which predate that file) match only the exact SHA-256 of
+            # the shipped legacy desktop boot hooks. Exit codes:
+            #   0 = verified match, 1 = not opted in / modified hook, 2 = checksum tool error.
+            probe_script = (
+                "if [ -f /etc/quicksand/desktop-readiness ]; then "
+                "[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ] || exit 1; "
+                "read -r expected path < /etc/quicksand/desktop-readiness || exit 1; "
+                '[ "$path" = "/etc/quicksand/boot" ] || exit 1; '
+                'actual=$(sha256sum /etc/quicksand/boot 2>&1) || { echo "$actual" >&2; exit 2; }; '
+                'actual="${actual%% *}"; '
+                '[ -n "$expected" ] && [ "$actual" = "$expected" ]; exit $?; fi; '
+            )
+            if allow_legacy:
+                legacy_pattern = "|".join(_LEGACY_DESKTOP_BOOT_HOOK_SHA256S)
+                probe_script += (
+                    "[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ] || exit 1; "
+                    "actual=$(sha256sum /etc/quicksand/boot 2>&1) "
+                    '|| { echo "$actual" >&2; exit 2; }; '
+                    'actual="${actual%% *}"; '
+                    f'case "$actual" in {legacy_pattern}) exit 0;; esac; exit 1'
+                )
+            else:
+                probe_script += "exit 1"
+            probe = await self.execute(
+                ["/bin/sh", "-c", probe_script],
+                timeout=min(30.0, max(10.0, budget)),
+                cwd="/",
+                env={"PATH": _SYSTEM_PATH},
+            )
+            if probe.exit_code == 1:
+                logger.debug(
+                    "Skipped desktop readiness wait "
+                    "(image does not declare /etc/quicksand/desktop-readiness)"
+                )
+                return
+            if probe.exit_code == -1 and _is_missing_shell_error(probe.stderr):
+                logger.debug("Skipped desktop readiness wait (/bin/sh not present in image)")
+                return
+            if probe.exit_code != 0:
+                detail = f": {probe.stderr.strip()}" if probe.stderr.strip() else ""
+                raise RuntimeError(
+                    f"Failed to probe desktop boot hook (exit_code={probe.exit_code}){detail}"
+                )
+
+        budget_secs = max(1, int(budget))
+        ticks = max(1, int(budget * 10))
+        # Use a wall-clock deadline when `date +%s` is available (avoiding
+        # fork-overhead drift on slow TCG boots) with a tick cap as fallback,
+        # and give the guest-agent RPC generous headroom above the shell budget.
         result = await self.execute(
-            f"{guard}i=0; while [ ! -f /run/quicksand/desktop-ready ] "
+            "now=$(date +%s 2>/dev/null || echo ''); "
+            f"if [ -n \"$now\" ]; then deadline=$((now + {budget_secs})); else deadline=''; fi; "
+            "i=0; while [ ! -f /run/quicksand/desktop-ready ] "
             "|| [ ! -S /tmp/.X11-unix/X0 ] "
             "|| [ ! -s /home/quicksand/.Xauthority ]; do "
-            f"[ $i -ge {ticks} ] && exit 1; sleep 0.1; i=$((i + 1)); done",
-            timeout=max(5.0, budget + 5.0),
+            'if [ -n "$deadline" ]; then '
+            '[ "$(date +%s 2>/dev/null || echo 0)" -ge "$deadline" ] && exit 1; '
+            f"elif [ $i -ge {ticks} ]; then exit 1; fi; "
+            "sleep 0.1; i=$((i + 1)); done",
+            timeout=max(15.0, budget + max(30.0, budget * 0.25)),
+            cwd="/",
+            env={"PATH": _SYSTEM_PATH},
         )
-        if check_boot_hook and "__QUICKSAND_DESKTOP_WAIT_SKIPPED__" in result.stdout:
-            logger.debug(
-                "Skipped shipped desktop readiness wait for restored save "
-                "(custom or non-executable /etc/quicksand/boot)"
-            )
-            return
         if result.exit_code != 0:
+            detail = f" (stderr: {result.stderr.strip()})" if result.stderr.strip() else ""
             raise TimeoutError(
-                f"Guest X11 desktop (:0) did not become ready within {budget:.1f}s "
+                f"Guest X11 desktop (:0) did not become ready within {budget:.1f}s{detail} "
                 "(check /var/log/quicksand-boot.log and ensure enable_display=True)"
             )
 

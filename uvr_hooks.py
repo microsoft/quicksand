@@ -5,9 +5,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
-from collections import defaultdict
 from pathlib import Path
-from typing import Any
 
 from uv_release.dependencies.release.plan import Plan
 from uv_release.dependencies.shared.hooks import Hooks as ReleaseHook
@@ -80,18 +78,11 @@ def _retag_wheels(dist: Path) -> None:
             print(f"  {whl.name} -> {new_name}")
 
 
-# Runner used to build pure (py3-none-any) wheels for PyPI.
-# Only one runner needs to do this since the output is platform-independent.
-_PURE_WHEEL_RUNNER: list[str] = ["ubuntu-24.04"]
-
-# PyPI per-file size limit.
-_PYPI_MAX_SIZE = 100 * 1024 * 1024  # 100 MB
-
-# GitHub Release per-asset size limit (2 GiB).
-_GITHUB_RELEASE_MAX_SIZE = 2 * 1024 * 1024 * 1024
+# PyPI per-file size limit (100 MiB). Larger images belong on ghcr.io, not PyPI.
+_PYPI_MAX_SIZE = 100 * 1024 * 1024
 
 
-def _validate_wheel_sizes(dist: Path, *, max_bytes: int = _GITHUB_RELEASE_MAX_SIZE) -> None:
+def _validate_wheel_sizes(dist: Path, *, max_bytes: int = _PYPI_MAX_SIZE) -> None:
     """Report built wheel sizes and fail before release publication if any exceed *max_bytes*."""
     oversized: list[tuple[str, int]] = []
     for whl in sorted(dist.glob("*.whl")):
@@ -103,91 +94,9 @@ def _validate_wheel_sizes(dist: Path, *, max_bytes: int = _GITHUB_RELEASE_MAX_SI
         details = ", ".join(f"{name} ({sz / (1024 * 1024):.1f} MiB)" for name, sz in oversized)
         limit_mib = max_bytes / (1024 * 1024)
         raise RuntimeError(
-            f"Release wheel(s) exceed GitHub Release asset limit ({limit_mib:.0f} MiB): {details}"
+            f"Release wheel(s) exceed PyPI per-file limit ({limit_mib:.0f} MiB): {details}. "
+            "Publish >100 MB images to ghcr.io under images/ instead of PyPI wheels."
         )
-
-
-def _discover_contrib_packages() -> dict[str, str]:
-    """Return ``{dist_name: package_path}`` for contrib packages with image build hooks."""
-    import tomllib
-
-    contrib: dict[str, str] = {}
-    for toml_path in sorted(Path("packages/contrib").glob("*/pyproject.toml")):
-        with open(toml_path, "rb") as f:
-            data = tomllib.load(f)
-        hatch_build = data.get("tool", {}).get("hatch", {}).get("build", {})
-        global_hooks = hatch_build.get("hooks", {})
-        wheel_hooks = hatch_build.get("targets", {}).get("wheel", {}).get("hooks", {})
-        if any(
-            name in global_hooks or name in wheel_hooks for name in ("quicksand-image", "custom")
-        ):
-            dist_name = data["project"]["name"].replace("-", "_")
-            contrib[dist_name] = str(toml_path.parent)
-    return contrib
-
-
-def _build_pure_wheels(dist: Path) -> None:
-    """Build ``py3-none-any`` wheels for contrib packages that have fat wheels in *dist*."""
-    import os
-
-    contrib = _discover_contrib_packages()
-    if not contrib:
-        return
-
-    env = {**os.environ, "QUICKSAND_PURE_WHEEL": "1"}
-    built: set[str] = set()
-    for whl in sorted(dist.glob("*.whl")):
-        name = whl.name.split("-")[0]
-        if name in contrib and name not in built:
-            built.add(name)
-            pkg_path = contrib[name]
-            print(f"  Building pure wheel: {pkg_path}")
-            subprocess.run(
-                [
-                    "uv",
-                    "build",
-                    pkg_path,
-                    "--wheel",
-                    "--out-dir",
-                    str(dist),
-                    "--find-links",
-                    "deps",
-                    "--find-links",
-                    str(dist),
-                    "--no-sources",
-                ],
-                env=env,
-                check=True,
-            )
-
-
-def _filter_wheels_for_pypi(dist: Path) -> None:
-    """Keep either fat or pure wheels per package based on the PyPI size limit.
-
-    For packages that have both platform-tagged (fat) and ``py3-none-any`` (pure)
-    variants: delete the fat wheels if any exceeds 100 MB, otherwise delete the
-    pure wheel so pip installs the platform-specific one.
-    """
-    packages: dict[str, list[Path]] = defaultdict(list)
-    for whl in dist.glob("*.whl"):
-        packages[whl.name.split("-")[0]].append(whl)
-
-    for _dist_name, wheels in packages.items():
-        pure = [w for w in wheels if "py3-none-any" in w.name]
-        fat = [w for w in wheels if "py3-none-any" not in w.name]
-        if not pure or not fat:
-            continue
-
-        oversized = any(w.stat().st_size > _PYPI_MAX_SIZE for w in fat)
-        if oversized:
-            for w in fat:
-                size_mb = w.stat().st_size / 1024 / 1024
-                print(f"  Removing oversized wheel: {w.name} ({size_mb:.0f} MB)")
-                w.unlink()
-        else:
-            for w in pure:
-                print(f"  Removing pure wheel (fat wheels are under 100 MB): {w.name}")
-                w.unlink()
 
 
 # Packages whose changes require integration tests.
@@ -205,6 +114,55 @@ _TEST_PACKAGES = {
 # Packages that bundle GPL/LGPL or third-party binary artifacts checked by verify_licenses.py.
 _LICENSE_VERIFIED_PACKAGES = {"quicksand-qemu", "quicksand-kernel", "quicksand-net"}
 
+# Repo paths whose changes should trigger GHCR OCI image builds in release.yml.
+_OCI_IMAGE_TRIGGER_PATHS = (
+    "images",
+    "scripts/ci/build_oci_image.py",
+    "packages/dev/quicksand-image-tools/quicksand_image_tools/browser_trust.py",
+    "packages/dev/quicksand-image-tools/quicksand_image_tools/compromised_ca_certificates.json",
+)
+
+
+def _oci_images_changed(root: Path) -> bool:
+    """Return True if any GHCR OCI image inputs changed since the last published marker tag."""
+    try:
+        # Consider only tags reachable from HEAD so maintenance-branch tags are ignored.
+        # Prefer `oci-images/sha-*` markers pushed only after `publish-oci` succeeds,
+        # falling back to reachable `quick-sandbox/v*` release tags.
+        tag_proc = subprocess.run(
+            [
+                "git",
+                "tag",
+                "--merged",
+                "HEAD",
+                "--sort=-creatordate",
+                "--list",
+                "oci-images/sha-*",
+            ],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if tag_proc.returncode != 0:
+            return True
+        oci_tags = [t.strip() for t in tag_proc.stdout.splitlines() if t.strip()]
+        if not oci_tags:
+            return True
+        baseline = oci_tags[0]
+        diff_proc = subprocess.run(
+            ["git", "diff", "--name-only", f"{baseline}..HEAD", "--", *_OCI_IMAGE_TRIGGER_PATHS],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if diff_proc.returncode != 0:
+            return True
+        return bool(diff_proc.stdout.strip())
+    except OSError:
+        return True
+
 
 class Hooks(ReleaseHook):
     def post_plan(self, root: Path, command: str, plan: Plan) -> Plan:
@@ -214,6 +172,14 @@ class Hooks(ReleaseHook):
             plan.skip.append("test")
         if "verify-licenses" not in plan.skip and not (changed & _LICENSE_VERIFIED_PACKAGES):
             plan.skip.append("verify-licenses")
+        if (
+            "publish-oci" not in plan.skip
+            and "quick-sandbox" not in changed
+            and not _oci_images_changed(root)
+        ):
+            for job_name in ("plan-oci", "build-oci", "publish-oci"):
+                if job_name not in plan.skip:
+                    plan.skip.append(job_name)
 
         # Inject a platform-filter command after dep downloads.  uv
         # incorrectly picks linux_aarch64 over macosx_arm64 from find-links
@@ -300,17 +266,6 @@ class Hooks(ReleaseHook):
         """Ensure gh CLI is available before building (needed by some runners)."""
         self.ensure_gh()
 
-    def pre_command(self, job_name: str, command: Any) -> None:
-        """Filter oversized wheels before the first PyPI publish command."""
-        if (
-            job_name == "publish"
-            and getattr(command, "type", None) == "publish_to_index"
-            and not getattr(self, "_pypi_filtered", False)
-        ):
-            self._pypi_filtered = True
-            print("Filtering oversized wheels for PyPI...")
-            _filter_wheels_for_pypi(Path("dist"))
-
     def retag(self) -> None:
         """Validate wheel sizes and retag platform-specific wheels for cross-OS distribution."""
         import json
@@ -318,7 +273,7 @@ class Hooks(ReleaseHook):
 
         dist = Path("dist")
         if dist.is_dir():
-            print("Checking built wheel sizes against GitHub Release asset limit...")
+            print("Checking built wheel sizes against PyPI per-file limit...")
             _validate_wheel_sizes(dist)
 
         runner_json = os.environ.get("UVR_RUNNER")
@@ -330,12 +285,8 @@ class Hooks(ReleaseHook):
         print(f"Retagging wheels for cross-platform (runner: {runner})")
         _retag_wheels(dist)
 
-        if runner == _PURE_WHEEL_RUNNER:
-            print("Building pure wheels for contrib packages...")
-            _build_pure_wheels(dist)
-
         if dist.is_dir():
-            print("Verifying final wheel sizes against GitHub Release asset limit...")
+            print("Verifying final wheel sizes against PyPI per-file limit...")
             _validate_wheel_sizes(dist)
 
     def post_build(self) -> None:

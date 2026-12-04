@@ -18,16 +18,13 @@ default = true
 
 [tool.uvr.config]
 latest = "quick-sandbox"
-exclude = ["quicksand-gh-runners"]
+exclude = []
 skill-version = "0.40.0"
 workflow-version = "0.40.0"
 
 [tool.uvr.runners]
-quicksand-agent = [["ubuntu-24.04"], ["ubuntu-24.04-arm"]]
-quicksand-cua = [["ubuntu-24.04"], ["ubuntu-24.04-arm"]]
 quick-sandbox = [["ubuntu-24.04"]]
 quicksand-alpine = [["ubuntu-24.04"], ["ubuntu-24.04-arm"]]
-quicksand-alpine-desktop = [["ubuntu-24.04"], ["ubuntu-24.04-arm"]]
 quicksand-core = [["ubuntu-24.04"]]
 quicksand-image-tools = [["ubuntu-24.04"]]
 quicksand-kernel = [["ubuntu-24.04"], ["ubuntu-24.04-arm"]]
@@ -35,7 +32,6 @@ quicksand-net = [["windows-2025"], ["ubuntu-24.04"], ["macos-15"], ["ubuntu-24.0
 quicksand-qemu = [["windows-2025"], ["ubuntu-24.04"], ["macos-15"], ["ubuntu-24.04-arm"], ["windows-11-arm"]]
 quicksand-smb = [["ubuntu-24.04"]]
 quicksand-ubuntu = [["ubuntu-24.04"], ["ubuntu-24.04-arm"]]
-quicksand-ubuntu-desktop = [["ubuntu-24.04"], ["ubuntu-24.04-arm"]]
 quicksand-build-tools = [["ubuntu-24.04"]]
 
 [tool.uvr.publish]
@@ -51,9 +47,7 @@ quicksand-net = { workspace = true }
 quicksand-qemu = { workspace = true }
 quicksand-image-tools = { workspace = true }
 quicksand-ubuntu = { workspace = true }
-quicksand-ubuntu-desktop = { workspace = true }
 quicksand-alpine = { workspace = true }
-quicksand-alpine-desktop = { workspace = true }
 quicksand-kernel = { workspace = true }
 quicksand-build-tools = { workspace = true }
 quicksand-smb = { workspace = true }
@@ -115,7 +109,7 @@ asyncio_default_test_loop_scope = "module"
 [tool.ruff]
 target-version = "py311"
 line-length = 100
-extend-exclude = ["gha-runners", "deps", "dist"]
+extend-exclude = ["deps", "dist"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]

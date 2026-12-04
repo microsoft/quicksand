@@ -14,14 +14,12 @@ If the project has existing CI checks (tests, linting, etc.) that aren't yet wir
 
 ## 0. Runners
 
-All checks, pure-Python packages, `quicksand-qemu` wheels, and all x64 and ARM64
-pristine image wheels (`quicksand-ubuntu`, `quicksand-alpine`,
-`quicksand-ubuntu-desktop`, `quicksand-alpine-desktop`, `quicksand-agent`,
-`quicksand-cua`) build on GitHub-hosted runners (`ubuntu-24.04`,
-`ubuntu-24.04-arm`, `macos-15`, `windows-2025`, and `windows-11-arm`).
-The release workflow verifies Docker access and reports available disk space on
-both `ubuntu-24.04` and `ubuntu-24.04-arm` before building. No self-hosted
-runners or KVM access are required.
+All checks, pure-Python packages, `quicksand-qemu` wheels, `quicksand-kernel`,
+PyPI base image wheels (`quicksand-ubuntu`, `quicksand-alpine`), and multi-arch
+GHCR OCI images (`alpine-desktop`, `ubuntu-desktop`, `agent`, `cua`) build on
+GitHub-hosted runners (`ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`,
+`windows-2025`, and `windows-11-arm`). No self-hosted runners or KVM access are
+required.
 
 ## 1. Branch
 

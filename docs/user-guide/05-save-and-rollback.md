@@ -1,6 +1,6 @@
 # Save and Rollback
 
-*See [Under the Hood: Save and Rollback](../under-the-hood/05-save-and-rollback.md) for how checkpoints use QMP `savevm`/`loadvm` and saves use overlay pivoting.*
+*See [Under the Hood: Save and Rollback](../under-the-hood/05-save-and-rollback.md) for how checkpoints and saves work at the QEMU level.*
 
 Quicksand gives agents two kinds of snapshots. **Checkpoints** are for in-session rollback, and **saves** are for persisting to disk.
 
@@ -80,7 +80,7 @@ Saves work with all image sources: OCI container images, local built images, and
 manifest = await sb.save(
     "my-env",
     workspace="/custom/path",    # Save location (default: .quicksand/)
-    compress=True,               # Compress overlays for smaller saves
+    compress=True,               # Compress disk data for smaller saves
     delete_checkpoints=True,     # Delete in-session checkpoints before saving
 )
 ```

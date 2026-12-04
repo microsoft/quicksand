@@ -1,7 +1,7 @@
 """
 Quicksand lets you boot any OCI or Docker container image in a real
 hardware-isolated Linux VM on macOS, Windows, or Linux. Install directly from
-PyPI. No Docker daemon and no root required. Pre-built Alpine and Ubuntu
+PyPI. No Docker daemon and no root privileges required. Pre-built Alpine and Ubuntu
 images are also available.
 
 Quick start with any container image (pip install quick-sandbox):
@@ -110,16 +110,6 @@ try:
 except ImportError:
     AlpineSandbox = _MissingOptionalSandbox("alpine", "AlpineSandbox")  # type: ignore[misc, assignment]  # ty: ignore[invalid-assignment]
 
-try:
-    from quicksand_alpine_desktop import AlpineDesktopSandbox
-except ImportError:
-    AlpineDesktopSandbox = _MissingOptionalSandbox("alpine-desktop", "AlpineDesktopSandbox")  # type: ignore[misc, assignment]  # ty: ignore[invalid-assignment]
-
-try:
-    from quicksand_ubuntu_desktop import UbuntuDesktopSandbox
-except ImportError:
-    UbuntuDesktopSandbox = _MissingOptionalSandbox("ubuntu-desktop", "UbuntuDesktopSandbox")  # type: ignore[misc, assignment]  # ty: ignore[invalid-assignment]
-
 __all__ = [  # noqa: RUF022
     # Core
     "Sandbox",
@@ -183,10 +173,6 @@ __all__ = [  # noqa: RUF022
     "UbuntuSandbox",
     # Alpine extras (available with quicksand[alpine])
     "AlpineSandbox",
-    # Alpine Desktop extras (available with quicksand[alpine-desktop])
-    "AlpineDesktopSandbox",
-    # Ubuntu Desktop extras (available with quicksand[ubuntu-desktop])
-    "UbuntuDesktopSandbox",
 ]
 
 try:

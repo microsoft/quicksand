@@ -5,7 +5,7 @@ Companion to [Desktop Control](../user-guide/06-desktop-control.md).
 ## Display devices
 
 ```python
-Sandbox(image="ubuntu-desktop", enable_display=True)
+Sandbox(image="ghcr.io/microsoft/quicksand/ubuntu-desktop", enable_display=True)
 ```
 
 ```bash

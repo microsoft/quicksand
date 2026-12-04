@@ -14,14 +14,27 @@ import argparse
 import subprocess
 import sys
 
+from packaging.utils import canonicalize_name
+
 from .install import ALIASES
+
+# Keep historical aliases for uninstall so users cleaning up pre-GHCR wheels
+# target ``quicksand-<name>`` rather than unrelated bare PyPI package names.
+_LEGACY_UNINSTALL_ALIASES: dict[str, list[str]] = {
+    "alpine-desktop": ["quicksand-alpine-desktop"],
+    "ubuntu-desktop": ["quicksand-ubuntu-desktop"],
+    "agent": ["quicksand-agent"],
+    "cua": ["quicksand-cua"],
+}
 
 
 def _resolve(names: list[str] | tuple[str, ...]) -> list[str]:
     """Expand aliases and dedupe."""
     packages: list[str] = []
+    alias_map = {**_LEGACY_UNINSTALL_ALIASES, **ALIASES}
     for raw in names:
-        for pkg in ALIASES.get(raw, [raw]):
+        mapped = alias_map.get(canonicalize_name(raw), [raw])
+        for pkg in mapped:
             if pkg not in packages:
                 packages.append(pkg)
     return packages

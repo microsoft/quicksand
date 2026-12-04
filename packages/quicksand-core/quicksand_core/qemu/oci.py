@@ -71,6 +71,18 @@ class OciImageNotFoundError(RuntimeError):
         self.status_code = status_code
 
 
+class _NoMatchingPlatformError(RuntimeError):
+    """Internal error raised when an OCI index branch has no matching platform."""
+
+
+class _IndexDepthExceededError(_NoMatchingPlatformError):
+    """Internal error raised when an OCI index branch exceeds ``_MAX_INDEX_DEPTH``."""
+
+
+class _OciAuthError(RuntimeError):
+    """Internal error raised when an OCI bearer token endpoint rejects credentials."""
+
+
 _MEDIA_OCI_INDEX = "application/vnd.oci.image.index.v1+json"
 _MEDIA_DOCKER_LIST = "application/vnd.docker.distribution.manifest.list.v2+json"
 _MEDIA_OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
@@ -82,12 +94,18 @@ _MANIFEST_ACCEPT = ", ".join(
 _INDEX_MEDIA_TYPES = frozenset({_MEDIA_OCI_INDEX, _MEDIA_DOCKER_LIST})
 
 _COMPLETE_MARKER = ".complete"
+_OCI_CONVERTER_VERSION = "2"
 _MIN_DISK_BYTES = 256 * 1024 * 1024  # 256 MiB virtual sparse ext4
 _DISK_ALIGN_BYTES = 64 * 1024 * 1024  # round up to 64 MiB increments
 _DISK_HEADROOM_FACTOR = 1.45
 _DISK_FIXED_OVERHEAD = 64 * 1024 * 1024
+_MIN_DISK_SIZE_LABEL = "io.quicksand.min-disk-size-mb"
+_MAX_LABEL_MIN_DISK_BYTES = 256 * 1024 * 1024 * 1024  # 256 GiB cap on label-requested size
 _MKFS_TIMEOUT_SECS = 180
 _MAX_REDIRECTS = 10
+_MAX_INDEX_DEPTH = 4
+_MAX_MANIFEST_REQUESTS = 32
+_MAX_MANIFEST_BYTES = 4 * 1024 * 1024  # 4 MiB cap per manifest/index response
 _DEFAULT_MAX_OCI_ENTRIES = 500_000
 _DEFAULT_MAX_OCI_BYTES = 16 * 1024 * 1024 * 1024  # 16 GiB uncompressed cap
 
@@ -414,7 +432,9 @@ class _OciRegistryClient:
             try:
                 resp.raise_for_status()
             except httpx.HTTPStatusError as e:
-                raise RuntimeError(
+                if e.response.status_code == 429 or e.response.status_code >= 500:
+                    raise
+                raise _OciAuthError(
                     f"OCI registry authentication failed at {realm} "
                     f"(HTTP {e.response.status_code}); check credentials in ~/.docker/config.json"
                 ) from e
@@ -511,53 +531,145 @@ class _OciRegistryClient:
         reference: str,
         *,
         target_arch: str,
+        _index_digests: list[str] | None = None,
+        _depth_cutoff: list[bool] | None = None,
+        _depth: int = 0,
+        _request_budget: list[int] | None = None,
+        _manifest_cache: dict[str, tuple[dict[str, Any], str, str]] | None = None,
+        _failed_subindexes: dict[str, tuple[int, _IndexDepthExceededError | None]] | None = None,
     ) -> tuple[dict[str, Any], str]:
         """Fetch and resolve an OCI/Docker manifest for *target_arch*.
 
-        Returns ``(manifest_dict, platform_manifest_digest)``.
+        Returns ``(manifest_dict, platform_manifest_digest)``. Any multi-arch
+        OCI index digests traversed on the winning path are appended to
+        *_index_digests* if given.
         """
-        url = f"{self._base_url()}/v2/{repository}/manifests/{reference}"
-        resp = self._request_with_auth(url, headers={"Accept": _MANIFEST_ACCEPT})
-        try:
-            resp.raise_for_status()
-            raw = resp.content
-            header_digest = resp.headers.get("docker-content-digest", "").strip()
-            media_type = resp.headers.get("content-type", "").split(";", 1)[0].strip()
-        finally:
-            resp.close()
+        if _request_budget is None:
+            _request_budget = [_MAX_MANIFEST_REQUESTS]
+        if _manifest_cache is None:
+            _manifest_cache = {}
+        if _failed_subindexes is None:
+            _failed_subindexes = {}
 
-        computed_digest = f"sha256:{hashlib.sha256(raw).hexdigest()}"
-        if _DIGEST_RE.match(reference) and computed_digest != reference:
-            raise RuntimeError(
-                f"Manifest digest mismatch for {repository}@{reference}: got {computed_digest}"
+        cached_entry = _manifest_cache.get(reference) if _DIGEST_RE.match(reference) else None
+        if cached_entry is not None:
+            doc, doc_media, manifest_digest = cached_entry
+        else:
+            if _request_budget[0] <= 0:
+                raise RuntimeError(
+                    f"OCI manifest resolution exceeded {_MAX_MANIFEST_REQUESTS} requests "
+                    f"for {repository}:{reference}"
+                )
+            _request_budget[0] -= 1
+            url = f"{self._base_url()}/v2/{repository}/manifests/{reference}"
+            resp = self._request_with_auth(url, headers={"Accept": _MANIFEST_ACCEPT}, stream=True)
+            try:
+                resp.raise_for_status()
+                buf = bytearray()
+                for chunk in resp.iter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > _MAX_MANIFEST_BYTES:
+                        raise RuntimeError(
+                            f"OCI manifest for {repository}:{reference} exceeded "
+                            f"{_MAX_MANIFEST_BYTES} bytes"
+                        )
+                raw = bytes(buf)
+                header_digest = resp.headers.get("docker-content-digest", "").strip()
+                media_type = resp.headers.get("content-type", "").split(";", 1)[0].strip()
+            finally:
+                resp.close()
+
+            computed_digest = f"sha256:{hashlib.sha256(raw).hexdigest()}"
+            if _DIGEST_RE.match(reference) and computed_digest != reference:
+                raise RuntimeError(
+                    f"Manifest digest mismatch for {repository}@{reference}: got {computed_digest}"
+                )
+            manifest_digest = (
+                computed_digest
+                if not _DIGEST_RE.match(header_digest) or header_digest != computed_digest
+                else header_digest
             )
-        manifest_digest = (
-            computed_digest
-            if not _DIGEST_RE.match(header_digest) or header_digest != computed_digest
-            else header_digest
-        )
 
-        doc = json.loads(raw)
-        doc_media = doc.get("mediaType") or media_type
+            doc = json.loads(raw)
+            doc_media = doc.get("mediaType") or media_type
+            _manifest_cache[manifest_digest] = (doc, doc_media, manifest_digest)
 
         if doc_media in _INDEX_MEDIA_TYPES or "manifests" in doc:
-            chosen = _select_platform_manifest(doc.get("manifests") or [], target_arch)
-            if chosen is None:
-                available = sorted(
-                    {
-                        f"{(m.get('platform') or {}).get('os', '?')}/"
-                        f"{(m.get('platform') or {}).get('architecture', '?')}"
-                        for m in (doc.get("manifests") or [])
-                    }
+            if _depth >= _MAX_INDEX_DEPTH:
+                raise _IndexDepthExceededError(
+                    f"OCI image index nesting exceeded {_MAX_INDEX_DEPTH} levels "
+                    f"for {repository}:{reference}"
                 )
-                raise RuntimeError(
-                    f"Image {repository}:{reference} has no linux/{target_arch} manifest "
-                    f"(available: {', '.join(available) or 'none'})"
-                )
-            sub_digest = chosen["digest"]
-            if not _DIGEST_RE.match(sub_digest):
-                raise RuntimeError(f"Unsupported platform manifest digest: {sub_digest!r}")
-            return self.fetch_manifest(repository, sub_digest, target_arch=target_arch)
+            manifests = doc.get("manifests") or []
+            # Try explicitly matching platform descriptors in priority order first,
+            # then platform-neutral nested OCI index descriptors (valid per OCI
+            # Image Index spec when outer indexes omit platform metadata).
+            candidates: list[dict[str, Any]] = _select_platform_manifests(manifests, target_arch)
+            for entry in manifests:
+                if entry.get("mediaType") not in _INDEX_MEDIA_TYPES:
+                    continue
+                if entry.get("platform"):
+                    continue
+                annotations = entry.get("annotations") or {}
+                if annotations.get("vnd.docker.reference.type") == "attestation-manifest":
+                    continue
+                candidates.append(entry)
+
+            depth_error: _IndexDepthExceededError | None = None
+            next_depth = _depth + 1
+            for entry in candidates:
+                sub_digest = entry.get("digest", "")
+                if not _DIGEST_RE.match(sub_digest):
+                    raise RuntimeError(f"Unsupported platform manifest digest: {sub_digest!r}")
+                prev_fail = _failed_subindexes.get(sub_digest)
+                if prev_fail is not None and prev_fail[0] <= next_depth:
+                    if prev_fail[1] is not None and depth_error is None:
+                        depth_error = prev_fail[1]
+                    continue
+                branch_digests: list[str] = [manifest_digest]
+                branch_cutoff: list[bool] = [False]
+                try:
+                    leaf_doc, leaf_digest = self.fetch_manifest(
+                        repository,
+                        sub_digest,
+                        target_arch=target_arch,
+                        _index_digests=branch_digests,
+                        _depth_cutoff=branch_cutoff,
+                        _depth=next_depth,
+                        _request_budget=_request_budget,
+                        _manifest_cache=_manifest_cache,
+                        _failed_subindexes=_failed_subindexes,
+                    )
+                except _IndexDepthExceededError as exc:
+                    if prev_fail is None or next_depth < prev_fail[0]:
+                        _failed_subindexes[sub_digest] = (next_depth, exc)
+                    if depth_error is None:
+                        depth_error = exc
+                    continue
+                except _NoMatchingPlatformError:
+                    _failed_subindexes[sub_digest] = (0, None)
+                    _manifest_cache.pop(sub_digest, None)
+                    continue
+                if _depth_cutoff is not None and (depth_error is not None or branch_cutoff[0]):
+                    _depth_cutoff[0] = True
+                if _index_digests is not None:
+                    _index_digests.extend(branch_digests)
+                return leaf_doc, leaf_digest
+
+            if depth_error is not None:
+                raise depth_error
+
+            available = sorted(
+                {
+                    f"{(m.get('platform') or {}).get('os', '?')}/"
+                    f"{(m.get('platform') or {}).get('architecture', '?')}"
+                    for m in manifests
+                }
+            )
+            raise _NoMatchingPlatformError(
+                f"Image {repository}:{reference} has no linux/{target_arch} manifest "
+                f"(available: {', '.join(available) or 'none'})"
+            )
 
         if "config" not in doc or "layers" not in doc:
             raise RuntimeError(
@@ -601,11 +713,11 @@ class _OciRegistryClient:
             raise
 
 
-def _select_platform_manifest(
+def _select_platform_manifests(
     manifests: list[dict[str, Any]],
     target_arch: str,
-) -> dict[str, Any] | None:
-    """Pick the best ``linux/<target_arch>`` entry from an OCI index / manifest list."""
+) -> list[dict[str, Any]]:
+    """Return all ``linux/<target_arch>`` entries in preference order."""
     candidates: list[dict[str, Any]] = []
     for entry in manifests:
         platform = entry.get("platform") or {}
@@ -620,15 +732,25 @@ def _select_platform_manifest(
             continue
         candidates.append(entry)
 
-    if not candidates:
-        return None
     if target_arch == "arm64":
         # Prefer v8 or unspecified variant over exotic variants.
-        for c in candidates:
-            variant = (c.get("platform") or {}).get("variant", "")
-            if variant in ("", "v8"):
-                return c
-    return candidates[0]
+        preferred = [
+            c for c in candidates if (c.get("platform") or {}).get("variant", "") in ("", "v8")
+        ]
+        others = [
+            c for c in candidates if (c.get("platform") or {}).get("variant", "") not in ("", "v8")
+        ]
+        return preferred + others
+    return candidates
+
+
+def _select_platform_manifest(
+    manifests: list[dict[str, Any]],
+    target_arch: str,
+) -> dict[str, Any] | None:
+    """Pick the best ``linux/<target_arch>`` entry from an OCI index / manifest list."""
+    candidates = _select_platform_manifests(manifests, target_arch)
+    return candidates[0] if candidates else None
 
 
 def parse_oci_image_config(raw_config: dict[str, Any]) -> ImageConfig:
@@ -906,7 +1028,33 @@ def _clone_tarinfo(src: tarfile.TarInfo, new_name: str) -> tarfile.TarInfo:
 # =====================================================================
 
 
-def _compute_disk_geometry(total_payload_bytes: int, entry_count: int) -> tuple[int, int]:
+def _parse_min_disk_size_bytes(raw_config: dict[str, Any]) -> int:
+    """Return optional minimum virtual disk size in bytes from OCI image labels."""
+    cfg = raw_config.get("config")
+    if not isinstance(cfg, dict):
+        return 0
+    labels = cfg.get("Labels")
+    if not isinstance(labels, dict):
+        return 0
+    raw = labels.get(_MIN_DISK_SIZE_LABEL)
+    if raw is None:
+        return 0
+    try:
+        mb = int(str(raw).strip())
+    except ValueError:
+        logger.warning("Ignoring invalid %s label value: %r", _MIN_DISK_SIZE_LABEL, raw)
+        return 0
+    if mb <= 0:
+        return 0
+    return min(mb * 1024 * 1024, _MAX_LABEL_MIN_DISK_BYTES)
+
+
+def _compute_disk_geometry(
+    total_payload_bytes: int,
+    entry_count: int,
+    *,
+    min_disk_bytes: int = 0,
+) -> tuple[int, int]:
     """Return ``(virtual_disk_bytes, inode_count)`` for an ext4 rootfs."""
     inodes = max(entry_count * 2 + 8192, 16384)
     # Account for 4 KiB per-file block rounding and 256-byte ext4 inode table overhead.
@@ -917,10 +1065,14 @@ def _compute_disk_geometry(total_payload_bytes: int, entry_count: int) -> tuple[
         + inode_table_bytes
         + _DISK_FIXED_OVERHEAD
     )
-    disk_bytes = max(raw_bytes, _MIN_DISK_BYTES)
+    disk_bytes = max(raw_bytes, _MIN_DISK_BYTES, min_disk_bytes)
     rem = disk_bytes % _DISK_ALIGN_BYTES
     if rem:
         disk_bytes += _DISK_ALIGN_BYTES - rem
+    if min_disk_bytes > 0:
+        # Match ext4's default 16 KiB-per-inode ratio so large label-sized disks
+        # (e.g. 5 GiB / 10 GiB) do not exhaust inodes during package installs.
+        inodes = max(inodes, disk_bytes // 16384)
     return disk_bytes, inodes
 
 
@@ -1096,18 +1248,63 @@ def _build_ext4_qcow2_via_vm(
 
 def _image_cache_dir(cache_root: Path, manifest_digest: str) -> Path:
     safe_digest = manifest_digest.replace(":", "-")
+    return cache_root / "images" / f"v{_OCI_CONVERTER_VERSION}" / safe_digest
+
+
+def _legacy_image_cache_dir(cache_root: Path, manifest_digest: str) -> Path:
+    """Return the pre-v2 OCI cache path kept intact for existing saves."""
+    safe_digest = manifest_digest.replace(":", "-")
     return cache_root / "images" / safe_digest
 
 
 def _tag_pointer_path(cache_root: Path, canonical_ref: str, target_arch: str) -> Path:
     key = hashlib.sha256(f"{canonical_ref}|{target_arch}".encode()).hexdigest()
+    return cache_root / "tags" / f"v{_OCI_CONVERTER_VERSION}" / f"{key}.json"
+
+
+def _legacy_tag_pointer_path(cache_root: Path, canonical_ref: str, target_arch: str) -> Path:
+    """Return the pre-v2 OCI pointer path kept intact for v1 compatibility."""
+    key = hashlib.sha256(f"{canonical_ref}|{target_arch}".encode()).hexdigest()
     return cache_root / "tags" / f"{key}.json"
+
+
+def _read_tag_pointer(
+    tag_ptr: Path,
+    *,
+    expected_ref: str,
+    expected_arch: str,
+) -> str | None:
+    """Read and validate a cached OCI ref->digest pointer file."""
+    if not tag_ptr.is_file():
+        return None
+    try:
+        saved = json.loads(tag_ptr.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as cache_err:
+        logger.debug("Failed to read cached OCI tag pointer %s: %s", tag_ptr, cache_err)
+        return None
+    if not isinstance(saved, dict):
+        return None
+    cached_digest = saved.get("digest")
+    if (
+        saved.get("ref") != expected_ref
+        or saved.get("arch") != expected_arch
+        or not isinstance(cached_digest, str)
+        or not _DIGEST_RE.match(cached_digest)
+    ):
+        return None
+    return cached_digest
 
 
 def _write_tag_pointer(tag_ptr: Path, canonical_ref: str, target_arch: str, digest: str) -> None:
     _mkdir_private(tag_ptr.parent, parents=True, exist_ok=True)
     tmp = tag_ptr.parent / f".{tag_ptr.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-    payload = json.dumps({"ref": canonical_ref, "arch": target_arch, "digest": digest})
+    payload = json.dumps(
+        {
+            "ref": canonical_ref,
+            "arch": target_arch,
+            "digest": digest,
+        }
+    )
     try:
         tmp.write_text(payload, encoding="utf-8")
         os.replace(tmp, tag_ptr)
@@ -1116,14 +1313,27 @@ def _write_tag_pointer(tag_ptr: Path, canonical_ref: str, target_arch: str, dige
         raise
 
 
-def _is_cached_image_ready(image_dir: Path, *, expected_arch: str | None = None) -> bool:
+def _is_cached_image_ready(
+    image_dir: Path,
+    *,
+    expected_arch: str | None = None,
+    allow_legacy: bool = False,
+) -> bool:
+    marker_path = image_dir / _COMPLETE_MARKER
     manifest_path = image_dir / FilePatterns.MANIFEST
     if not (
-        (image_dir / _COMPLETE_MARKER).is_file()
+        marker_path.is_file()
         and manifest_path.is_file()
         and (image_dir / FilePatterns.LOCAL_IMAGE_QCOW2).is_file()
     ):
         return False
+    if not allow_legacy:
+        try:
+            marker_val = marker_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return False
+        if marker_val != _OCI_CONVERTER_VERSION:
+            return False
     if expected_arch is None:
         return True
     try:
@@ -1165,14 +1375,94 @@ def pull_oci_image(
     root = Path(cache_root) if cache_root is not None else default_oci_cache_dir()
     _mkdir_private(root, parents=True, exist_ok=True)
     blobs_dir = root / "blobs"
-    tag_ptr = _tag_pointer_path(root, parsed.canonical, target_arch)
+    pointer_key = (
+        f"{OCI_REF_PREFIX}{parsed.registry}/{parsed.repository}@{parsed.digest}"
+        if parsed.digest is not None
+        else parsed.canonical
+    )
+    tag_ptr = _tag_pointer_path(root, pointer_key, target_arch)
+    legacy_tag_ptr = _legacy_tag_pointer_path(root, pointer_key, target_arch)
+    fallback_pointer_candidates: list[tuple[Path, str, bool]] = [
+        (tag_ptr, pointer_key, False),
+        (legacy_tag_ptr, pointer_key, True),
+    ]
+    if pointer_key != parsed.canonical:
+        # Backwards compatibility: v1 keyed tag@digest pointers by parsed.canonical.
+        fallback_pointer_candidates.append(
+            (_legacy_tag_pointer_path(root, parsed.canonical, target_arch), parsed.canonical, True)
+        )
 
     # Fast path: digest-pinned reference already cached -> zero network calls.
+    # Handles both direct platform-manifest digests and immutable multi-arch
+    # OCI index digests via their version-scoped v2 platform-manifest pointer.
     if not force and parsed.digest is not None:
         direct_dir = _image_cache_dir(root, parsed.digest)
         if _is_cached_image_ready(direct_dir, expected_arch=target_arch):
             logger.debug("Using cached digest-pinned OCI image: %s", direct_dir)
             return direct_dir
+        cached_digest = _read_tag_pointer(
+            tag_ptr, expected_ref=pointer_key, expected_arch=target_arch
+        )
+        if cached_digest is not None:
+            indexed_dir = _image_cache_dir(root, cached_digest)
+            if _is_cached_image_ready(indexed_dir, expected_arch=target_arch):
+                logger.debug(
+                    "Using cached digest-pinned OCI index image: %s -> %s",
+                    parsed.digest,
+                    indexed_dir,
+                )
+                return indexed_dir
+
+    resolved_index_digests: list[str] = []
+    depth_cutoff_hit: list[bool] = [False]
+
+    def _persist_pointers(digest: str) -> None:
+        _write_tag_pointer(tag_ptr, pointer_key, target_arch, digest)
+        # If a nested branch was skipped due to _MAX_INDEX_DEPTH, only the root
+        # index's resolution is guaranteed to match a standalone pull; do not
+        # cache inner index pointers whose choice depended on parent depth.
+        digests_to_cache = (
+            resolved_index_digests[:1] if depth_cutoff_hit[0] else resolved_index_digests
+        )
+        for idx_digest in digests_to_cache:
+            idx_key = f"{OCI_REF_PREFIX}{parsed.registry}/{parsed.repository}@{idx_digest}"
+            if idx_key != pointer_key:
+                idx_ptr = _tag_pointer_path(root, idx_key, target_arch)
+                _write_tag_pointer(idx_ptr, idx_key, target_arch, digest)
+
+    def _find_fallback_cached_image() -> Path | None:
+        if parsed.digest is not None:
+            legacy_direct = _legacy_image_cache_dir(root, parsed.digest)
+            if _is_cached_image_ready(legacy_direct, expected_arch=target_arch, allow_legacy=True):
+                return legacy_direct
+        for ptr_path, expected_ref, is_legacy in fallback_pointer_candidates:
+            cached_digest = _read_tag_pointer(
+                ptr_path, expected_ref=expected_ref, expected_arch=target_arch
+            )
+            if cached_digest is None:
+                continue
+            for candidate, allow_legacy in (
+                (_image_cache_dir(root, cached_digest), False),
+                (_legacy_image_cache_dir(root, cached_digest), True),
+            ):
+                if _is_cached_image_ready(
+                    candidate,
+                    expected_arch=target_arch,
+                    allow_legacy=allow_legacy,
+                ):
+                    if is_legacy and ptr_path != legacy_tag_ptr and not legacy_tag_ptr.exists():
+                        # Normalize legacy tag@digest -> legacy repo@digest without
+                        # promoting an unverified v1 pointer into v2's tags/v2/ dir.
+                        with contextlib.suppress(OSError):
+                            _write_tag_pointer(
+                                legacy_tag_ptr, pointer_key, target_arch, cached_digest
+                            )
+                    return candidate
+            if not is_legacy:
+                # A verified v2 pointer exists for this ref; do not fall through to
+                # a potentially conflicting/older legacy v1 pointer if its disk is missing.
+                return None
+        return None
 
     with _OciRegistryClient(parsed.registry, client=http_client, scheme=scheme) as client:
         try:
@@ -1180,33 +1470,54 @@ def pull_oci_image(
                 parsed.repository,
                 parsed.reference,
                 target_arch=target_arch,
+                _index_digests=resolved_index_digests,
+                _depth_cutoff=depth_cutoff_hit,
             )
         except httpx.TransportError as e:
             # Offline resilience: only on transport/network errors, reuse a
-            # previously resolved cached image if still complete on disk.
-            if not force and tag_ptr.is_file():
-                try:
-                    saved = json.loads(tag_ptr.read_text(encoding="utf-8"))
-                    cached_digest = saved.get("digest")
-                    if isinstance(cached_digest, str):
-                        fallback_dir = _image_cache_dir(root, cached_digest)
-                        if _is_cached_image_ready(fallback_dir, expected_arch=target_arch):
-                            logger.warning(
-                                "Registry unreachable for %s (%s); using cached image %s",
-                                ref,
-                                e,
-                                cached_digest,
-                            )
-                            return fallback_dir
-                except (OSError, ValueError) as cache_err:
-                    logger.debug(
-                        "Failed to read cached OCI tag pointer %s: %s",
-                        tag_ptr,
-                        cache_err,
+            # previously resolved cached image (v2 or legacy v1) if complete.
+            if not force:
+                fallback_cached = _find_fallback_cached_image()
+                if fallback_cached is not None:
+                    logger.warning(
+                        "Registry unreachable for %s (%s); using cached image %s",
+                        ref,
+                        e,
+                        fallback_cached,
                     )
+                    return fallback_cached
             raise RuntimeError(f"Failed to fetch OCI manifest for {ref}: {e}") from e
+        except _OciAuthError as e:
+            if not force and parsed.digest is not None:
+                fallback_cached = _find_fallback_cached_image()
+                if fallback_cached is not None:
+                    logger.warning(
+                        "Registry auth failed for %s (%s); using cached image %s",
+                        ref,
+                        e,
+                        fallback_cached,
+                    )
+                    return fallback_cached
+            raise
         except httpx.HTTPStatusError as e:
             status = e.response.status_code
+            # Preserve exact digest-pinned cached images across upgrades even if
+            # the registry GC'd the manifest (404), rejected expired creds (401/403),
+            # or is transiently unavailable (429/5xx).
+            if (
+                not force
+                and parsed.digest is not None
+                and (status in {401, 403, 404, 429} or status >= 500)
+            ):
+                fallback_cached = _find_fallback_cached_image()
+                if fallback_cached is not None:
+                    logger.warning(
+                        "Registry returned HTTP %d for %s; using cached image %s",
+                        status,
+                        ref,
+                        fallback_cached,
+                    )
+                    return fallback_cached
             if status == 404:
                 raise OciImageNotFoundError(
                     f"OCI image not found for {ref}: HTTP 404",
@@ -1229,39 +1540,80 @@ def pull_oci_image(
         # Check digest-pinned cache dir if the manifest was resolved via an index or tag.
         cached_dir = _image_cache_dir(root, manifest_digest)
         if not force and _is_cached_image_ready(cached_dir, expected_arch=target_arch):
-            _write_tag_pointer(tag_ptr, parsed.canonical, target_arch, manifest_digest)
+            _persist_pointers(manifest_digest)
             logger.info("Using cached OCI image %s (%s)", ref, manifest_digest[:19])
             return cached_dir
 
         logger.info("Pulling OCI image %s (%s)...", ref, target_arch)
 
-        # Download and validate image config blob (including OS/architecture for
-        # single-platform leaf manifests).
-        config_desc = manifest["config"]
-        config_path = client.download_blob(parsed.repository, config_desc["digest"], blobs_dir)
-        raw_config = json.loads(config_path.read_text(encoding="utf-8"))
-        cfg_os = raw_config.get("os")
-        if isinstance(cfg_os, str) and cfg_os and cfg_os.lower() != "linux":
-            raise RuntimeError(
-                f"OCI image {ref} targets OS {cfg_os!r}, but Quicksand requires 'linux'"
-            )
-        cfg_arch = raw_config.get("architecture")
-        if isinstance(cfg_arch, str) and cfg_arch:
-            actual_arch = _normalize_target_arch(cfg_arch)
-            if actual_arch != target_arch:
-                raise RuntimeError(
-                    f"OCI image {ref} is built for linux/{actual_arch}, "
-                    f"but linux/{target_arch} was requested"
-                )
-        image_config = parse_oci_image_config(raw_config)
+        # Download and validate image config blob and layer blobs. If the exact
+        # resolved manifest_digest already has a complete legacy v1 disk on disk,
+        # preserve it on transient/404/auth blob download failures too.
+        def _legacy_fallback_for_blob_error(exc: Exception) -> Path | None:
+            if force:
+                return None
+            if isinstance(exc, httpx.HTTPStatusError):
+                code = exc.response.status_code
+                if code in {401, 403}:
+                    if parsed.digest is None:
+                        return None
+                elif not (code == 404 or code == 429 or code >= 500):
+                    return None
+            elif isinstance(exc, _OciAuthError):
+                if parsed.digest is None:
+                    return None
+            elif not isinstance(exc, httpx.TransportError):
+                return None
+            legacy_leaf = _legacy_image_cache_dir(root, manifest_digest)
+            if _is_cached_image_ready(legacy_leaf, expected_arch=target_arch, allow_legacy=True):
+                with contextlib.suppress(OSError):
+                    _persist_pointers(manifest_digest)
+                return legacy_leaf
+            return None
 
-        # Download layer blobs (content-addressed, shared across images).
-        layer_files: list[tuple[Path, str]] = []
-        for layer_desc in manifest.get("layers") or []:
-            layer_digest = layer_desc["digest"]
-            layer_media = layer_desc.get("mediaType", "")
-            blob_path = client.download_blob(parsed.repository, layer_digest, blobs_dir)
-            layer_files.append((blob_path, layer_media))
+        try:
+            config_desc = manifest["config"]
+            config_path = client.download_blob(parsed.repository, config_desc["digest"], blobs_dir)
+            raw_config = json.loads(config_path.read_text(encoding="utf-8"))
+            cfg_os = raw_config.get("os")
+            if isinstance(cfg_os, str) and cfg_os and cfg_os.lower() != "linux":
+                raise RuntimeError(
+                    f"OCI image {ref} targets OS {cfg_os!r}, but Quicksand requires 'linux'"
+                )
+            cfg_arch = raw_config.get("architecture")
+            if isinstance(cfg_arch, str) and cfg_arch:
+                actual_arch = _normalize_target_arch(cfg_arch)
+                if actual_arch != target_arch:
+                    raise RuntimeError(
+                        f"OCI image {ref} is built for linux/{actual_arch}, "
+                        f"but linux/{target_arch} was requested"
+                    )
+            image_config = parse_oci_image_config(raw_config)
+            label_min_disk_bytes = _parse_min_disk_size_bytes(raw_config)
+
+            # Download layer blobs (content-addressed, shared across images).
+            layer_files: list[tuple[Path, str]] = []
+            for layer_desc in manifest.get("layers") or []:
+                layer_digest = layer_desc["digest"]
+                layer_media = layer_desc.get("mediaType", "")
+                blob_path = client.download_blob(parsed.repository, layer_digest, blobs_dir)
+                layer_files.append((blob_path, layer_media))
+        except (httpx.TransportError, httpx.HTTPStatusError, _OciAuthError) as e:
+            legacy_cached = _legacy_fallback_for_blob_error(e)
+            if legacy_cached is not None:
+                err_summary = (
+                    f"HTTP {e.response.status_code}"
+                    if isinstance(e, httpx.HTTPStatusError)
+                    else type(e).__name__
+                )
+                logger.warning(
+                    "Blob download failed for %s (%s); using legacy cached image %s",
+                    ref,
+                    err_summary,
+                    legacy_cached,
+                )
+                return legacy_cached
+            raise
 
     # Merge layers into a single POSIX tar and build ext4 qcow2 via mkfs VM.
     _mkdir_private(cached_dir.parent, parents=True, exist_ok=True)
@@ -1271,7 +1623,9 @@ def pull_oci_image(
         with tempfile.TemporaryDirectory(prefix="quicksand-oci-tar-") as tar_tmp:
             merged_tar = Path(tar_tmp) / "rootfs.tar"
             total_bytes, entry_count = merge_oci_layers_to_tar(layer_files, merged_tar)
-            disk_bytes, inodes = _compute_disk_geometry(total_bytes, entry_count)
+            disk_bytes, inodes = _compute_disk_geometry(
+                total_bytes, entry_count, min_disk_bytes=label_min_disk_bytes
+            )
             qcow2_path = tmp_dir / FilePatterns.LOCAL_IMAGE_QCOW2
             kernel_version = _build_ext4_qcow2_via_vm(
                 merged_tar,
@@ -1296,9 +1650,11 @@ def pull_oci_image(
             local_manifest.model_dump_json(indent=2),
             encoding="utf-8",
         )
-        (tmp_dir / _COMPLETE_MARKER).write_text("ok\n", encoding="utf-8")
+        (tmp_dir / _COMPLETE_MARKER).write_text(f"{_OCI_CONVERTER_VERSION}\n", encoding="utf-8")
 
-        if force and cached_dir.exists():
+        if cached_dir.exists() and (
+            force or not _is_cached_image_ready(cached_dir, expected_arch=target_arch)
+        ):
             stale = (
                 cached_dir.parent / f".stale-{cached_dir.name}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
             )
@@ -1311,7 +1667,7 @@ def pull_oci_image(
             # Another concurrent process may have published the exact same digest.
             if _is_cached_image_ready(cached_dir, expected_arch=target_arch):
                 shutil.rmtree(tmp_dir, ignore_errors=True)
-                _write_tag_pointer(tag_ptr, parsed.canonical, target_arch, manifest_digest)
+                _persist_pointers(manifest_digest)
                 return cached_dir
             raise
     except Exception:
@@ -1319,6 +1675,6 @@ def pull_oci_image(
         raise
 
     # Advance offline tag pointer only after the target image is complete on disk.
-    _write_tag_pointer(tag_ptr, parsed.canonical, target_arch, manifest_digest)
+    _persist_pointers(manifest_digest)
     logger.info("Cached OCI image %s at %s", ref, cached_dir)
     return cached_dir
