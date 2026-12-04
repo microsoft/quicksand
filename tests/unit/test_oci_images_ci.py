@@ -1494,7 +1494,7 @@ def test_pull_oci_image_legacy_v1_digest_survives_registry_404(tmp_path):
         )
 
 
-def test_pull_oci_image_traverses_platform_neutral_nested_index(tmp_path):
+def test_pull_oci_image_traverses_platform_neutral_nested_index(tmp_path, caplog):
     """Outer OCI indexes with platform-neutral inner indexes resolve and cache the winning chain."""
     import httpx
     from quicksand_core.qemu import oci
@@ -2002,9 +2002,19 @@ def test_pull_oci_image_traverses_platform_neutral_nested_index(tmp_path):
                 headers={"Content-Type": "application/vnd.oci.image.manifest.v1+json"},
                 request=request,
             )
+        if request.url.host == "ghcr.io":
+            return httpx.Response(
+                307,
+                headers={"Location": "https://storage.example.com/blob?sig=TOPSECRET_SAS"},
+                request=request,
+            )
         return httpx.Response(503, request=request)
 
-    with httpx.Client(transport=httpx.MockTransport(_tag_blob_503)) as client:
+    caplog.clear()
+    with (
+        caplog.at_level("WARNING", logger="quicksand.oci"),
+        httpx.Client(transport=httpx.MockTransport(_tag_blob_503)) as client,
+    ):
         assert (
             oci.pull_oci_image(
                 "ghcr.io/microsoft/quicksand/agent:stable",
@@ -2013,6 +2023,52 @@ def test_pull_oci_image_traverses_platform_neutral_nested_index(tmp_path):
                 http_client=client,
             )
             == tag_blob_v1
+        )
+    assert "TOPSECRET_SAS" not in caplog.text
+    assert "HTTP 503" in caplog.text
+
+    # Mutable-tag pulls must NOT swallow blob authorization denials (401/403).
+    for auth_code in (401, 403):
+
+        def _tag_blob_auth_err(request: httpx.Request, code: int = auth_code) -> httpx.Response:
+            if request.url.path.endswith("/manifests/stable"):
+                return httpx.Response(
+                    200,
+                    content=leaf_a,
+                    headers={"Content-Type": "application/vnd.oci.image.manifest.v1+json"},
+                    request=request,
+                )
+            return httpx.Response(code, request=request)
+
+        with (
+            httpx.Client(transport=httpx.MockTransport(_tag_blob_auth_err)) as client,
+            pytest.raises(httpx.HTTPStatusError),
+        ):
+            oci.pull_oci_image(
+                "ghcr.io/microsoft/quicksand/agent:stable",
+                arch="amd64",
+                cache_root=tag_blob_root,
+                http_client=client,
+            )
+
+    # Oversized manifest response (> _MAX_MANIFEST_BYTES) aborts cleanly.
+    def _huge_manifest(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"x" * (oci._MAX_MANIFEST_BYTES + 1),
+            headers={"Content-Type": "application/vnd.oci.image.manifest.v1+json"},
+            request=request,
+        )
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(_huge_manifest)) as client,
+        pytest.raises(RuntimeError, match=r"exceeded .* bytes"),
+    ):
+        oci.pull_oci_image(
+            "ghcr.io/microsoft/quicksand/agent:huge",
+            arch="amd64",
+            cache_root=tmp_path,
+            http_client=client,
         )
 
     # Shared non-matching subindexes are fetched at most once, and wide indexes

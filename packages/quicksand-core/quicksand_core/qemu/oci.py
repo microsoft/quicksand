@@ -105,6 +105,7 @@ _MKFS_TIMEOUT_SECS = 180
 _MAX_REDIRECTS = 10
 _MAX_INDEX_DEPTH = 4
 _MAX_MANIFEST_REQUESTS = 32
+_MAX_MANIFEST_BYTES = 4 * 1024 * 1024  # 4 MiB cap per manifest/index response
 _DEFAULT_MAX_OCI_ENTRIES = 500_000
 _DEFAULT_MAX_OCI_BYTES = 16 * 1024 * 1024 * 1024  # 16 GiB uncompressed cap
 
@@ -561,10 +562,18 @@ class _OciRegistryClient:
                 )
             _request_budget[0] -= 1
             url = f"{self._base_url()}/v2/{repository}/manifests/{reference}"
-            resp = self._request_with_auth(url, headers={"Accept": _MANIFEST_ACCEPT})
+            resp = self._request_with_auth(url, headers={"Accept": _MANIFEST_ACCEPT}, stream=True)
             try:
                 resp.raise_for_status()
-                raw = resp.content
+                buf = bytearray()
+                for chunk in resp.iter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > _MAX_MANIFEST_BYTES:
+                        raise RuntimeError(
+                            f"OCI manifest for {repository}:{reference} exceeded "
+                            f"{_MAX_MANIFEST_BYTES} bytes"
+                        )
+                raw = bytes(buf)
                 header_digest = resp.headers.get("docker-content-digest", "").strip()
                 media_type = resp.headers.get("content-type", "").split(";", 1)[0].strip()
             finally:
@@ -639,6 +648,7 @@ class _OciRegistryClient:
                     continue
                 except _NoMatchingPlatformError:
                     _failed_subindexes[sub_digest] = (0, None)
+                    _manifest_cache.pop(sub_digest, None)
                     continue
                 if _depth_cutoff is not None and (depth_error is not None or branch_cutoff[0]):
                     _depth_cutoff[0] = True
@@ -1544,9 +1554,15 @@ def pull_oci_image(
                 return None
             if isinstance(exc, httpx.HTTPStatusError):
                 code = exc.response.status_code
-                if not (code in {401, 403, 404, 429} or code >= 500):
+                if code in {401, 403}:
+                    if parsed.digest is None:
+                        return None
+                elif not (code == 404 or code == 429 or code >= 500):
                     return None
-            elif not isinstance(exc, (httpx.TransportError, _OciAuthError)):
+            elif isinstance(exc, _OciAuthError):
+                if parsed.digest is None:
+                    return None
+            elif not isinstance(exc, httpx.TransportError):
                 return None
             legacy_leaf = _legacy_image_cache_dir(root, manifest_digest)
             if _is_cached_image_ready(legacy_leaf, expected_arch=target_arch, allow_legacy=True):
@@ -1585,10 +1601,15 @@ def pull_oci_image(
         except (httpx.TransportError, httpx.HTTPStatusError, _OciAuthError) as e:
             legacy_cached = _legacy_fallback_for_blob_error(e)
             if legacy_cached is not None:
+                err_summary = (
+                    f"HTTP {e.response.status_code}"
+                    if isinstance(e, httpx.HTTPStatusError)
+                    else type(e).__name__
+                )
                 logger.warning(
                     "Blob download failed for %s (%s); using legacy cached image %s",
                     ref,
-                    e,
+                    err_summary,
                     legacy_cached,
                 )
                 return legacy_cached
