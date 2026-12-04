@@ -110,15 +110,7 @@ class TestExecuteResult:
 
 
 class TestForwardTypes:
-    """Tests for Forward/Host/Guest and the deprecated PortForward alias."""
-
-    def test_port_forward_is_deprecated_alias(self):
-        """PortForward still builds a host-to-guest Forward but warns."""
-        from quicksand_core import PortForward
-
-        with pytest.warns(DeprecationWarning, match="Forward"):
-            pf = PortForward(host=8080, guest=80)
-        assert pf == Forward(Host(8080), Guest(80))
+    """Tests for Forward/Host/Guest."""
 
     def test_host_to_guest_defaults(self):
         f = Forward(Host(8080), Guest(80))

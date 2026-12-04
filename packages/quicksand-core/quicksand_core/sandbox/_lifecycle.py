@@ -192,17 +192,8 @@ class _LifecycleMixin(_SandboxProtocol):
         if self._image is not None and self._base_disk_stats:
             from ._saves import _verify_live_base_unchanged
 
-            base_len = (
-                self._image.base_chain_len
-                if self._image.base_chain_len is not None
-                else len(self._image.chain)
-            )
             try:
-                _verify_live_base_unchanged(
-                    self._image,
-                    self._base_disk_stats,
-                    layers=self._image.chain[:base_len],
-                )
+                _verify_live_base_unchanged(self._image, self._base_disk_stats)
             except RuntimeError:
                 self._process_manager.terminate()
                 raise
@@ -334,24 +325,15 @@ class _LifecycleMixin(_SandboxProtocol):
         shutil.copy2(src, dst)
 
     def _verify_live_base_after_boot(self) -> None:
-        """Confirm backing disks are still unchanged after QEMU has opened them."""
+        """Confirm the backing disk is still unchanged after QEMU has opened it."""
         if not self._base_disk_stats or self._image is None:
             return
         from ._saves import _verify_live_base_unchanged
 
-        base_len = (
-            self._image.base_chain_len
-            if self._image.base_chain_len is not None
-            else len(self._image.chain)
-        )
-        _verify_live_base_unchanged(
-            self._image,
-            self._base_disk_stats,
-            layers=self._image.chain[:base_len],
-        )
+        _verify_live_base_unchanged(self._image, self._base_disk_stats)
 
     def _create_overlay(self) -> None:
-        from ..qemu.image_resolver import _sha256_disk, _stat_identity
+        from ..qemu.image_resolver import _stat_identity
 
         assert self._overlay_manager is not None
         assert self._image is not None
@@ -359,13 +341,7 @@ class _LifecycleMixin(_SandboxProtocol):
         assert self._temp_dir is not None
 
         base = self._image.chain[0]
-        base_len = (
-            self._image.base_chain_len
-            if self._image.base_chain_len is not None
-            else len(self._image.chain)
-        )
-        base_layers = self._image.chain[:base_len]
-        saved_overlays = self._image.chain[base_len:]
+        saved_overlays = self._image.chain[1:]
 
         # Clone restored save overlays into our private temp dir before rebasing
         # (O(1) CoW reflink on APFS/btrfs/XFS, falling back to copy) so the
@@ -378,10 +354,7 @@ class _LifecycleMixin(_SandboxProtocol):
             self._clone_overlay_file(overlay, dest)
             copied_saved.append(dest)
 
-        restore_chain = list(base_layers[1:]) + copied_saved
-
         verified_stats = self._image.verified_base_stats
-        verified_digests = self._image.verified_base_digests
         if verified_stats is not None and base in verified_stats:
             try:
                 pre_stat = _stat_identity(base)
@@ -398,71 +371,39 @@ class _LifecycleMixin(_SandboxProtocol):
         self._overlay_manager.create_overlay(
             base,
             self._overlay_path,
-            restore_chain=restore_chain or None,
+            restore_chain=copied_saved or None,
             disk_size=self.config.disk_size,
         )
 
-        # Record backing-layer stats AFTER create_overlay so a legitimate
-        # first-boot rebase of a packaged overlay doesn't look like an external
-        # replacement. If save verification captured expected stats/digests,
-        # confirm each layer is still unchanged (or still has the same portable
-        # digest after a packaged-overlay header rebase).
         self._base_disk_stats = {}
-        for idx, layer in enumerate(base_layers):
-            try:
-                current_stat = _stat_identity(layer)
-            except OSError as e:
-                logger.debug("Could not stat base layer %s: %s", layer, e)
-                continue
-            if (
-                verified_stats is not None
-                and layer in verified_stats
-                and current_stat != verified_stats[layer]
-                and not (
-                    idx > 0
-                    and verified_digests is not None
-                    and idx < len(verified_digests)
-                    and _sha256_disk(layer) == verified_digests[idx]
-                )
-            ):
-                raise RuntimeError(
-                    f"Base image disk {layer} was replaced before VM start; "
-                    "refusing to attach the save overlay to a different disk."
-                )
-            self._base_disk_stats[layer] = current_stat
+        try:
+            current_stat = _stat_identity(base)
+        except OSError as e:
+            logger.debug("Could not stat base disk %s: %s", base, e)
+            return
+        if (
+            verified_stats is not None
+            and base in verified_stats
+            and current_stat != verified_stats[base]
+        ):
+            raise RuntimeError(
+                f"Base image disk {base} was replaced before VM start; "
+                "refusing to attach the save overlay to a different disk."
+            )
+        self._base_disk_stats[base] = current_stat
 
     async def _expand_guest_filesystem(self) -> None:
-        from .._types import AgentCapability, GuestCommands, QuicksandGuestAgentMethod
-        from ._capabilities import agent_supports
+        from .._types import QuicksandGuestAgentMethod
 
         logger.debug("Expanding guest filesystem")
-        if agent_supports(self._agent_client, AgentCapability.RESIZE_FS):
-            # Quicksand disks are whole-disk ext4: the agent grows the root
-            # filesystem online with no guest tooling.
-            response = await self._send_request(
-                QuicksandGuestAgentMethod.RESIZE_FS,
-                {"mountpoint": "/", "device": "/dev/vda"},
-                timeout=60.0,
-            )
-            if "error" not in response:
-                logger.debug("Native filesystem resize: %s", response.get("result"))
-                return
-            logger.debug("Native resize failed, trying guest tools: %s", response["error"])
-            if self._image is not None and self._image.pristine:
-                raise RuntimeError(f"Filesystem resize failed: {response['error']}")
-
-        result = await self.execute(GuestCommands.DETECT_DISK_LAYOUT, timeout=30.0)
-        disk_layout = result.stdout.strip()
-        logger.debug(f"Disk layout: {disk_layout}")
-
-        if disk_layout == "partitioned":
-            result = await self.execute(GuestCommands.GROWPART, timeout=30.0)
-            logger.debug(f"growpart output: {result.stdout}")
-            await self.execute(GuestCommands.RESIZE_PARTITION, timeout=30.0)
-        else:
-            result = await self.execute(GuestCommands.RESIZE_WHOLE_DISK, timeout=30.0)
-
-        logger.debug(f"Filesystem resize output: {result.stdout}")
+        response = await self._send_request(
+            QuicksandGuestAgentMethod.RESIZE_FS,
+            {"mountpoint": "/", "device": "/dev/vda"},
+            timeout=60.0,
+        )
+        if "error" in response:
+            raise RuntimeError(f"Filesystem resize failed: {response['error']}")
+        logger.debug("Native filesystem resize: %s", response.get("result"))
 
     def _build_vm_command(self) -> list[str]:
         assert self._runtime_info is not None
@@ -616,38 +557,28 @@ class _LifecycleMixin(_SandboxProtocol):
             )
 
     async def _guest_sync(self, *, timeout: float = 30.0, trim: bool = False) -> None:
-        """Flush guest filesystems, natively when the agent supports it.
+        """Flush guest filesystems through the guest agent.
 
         With *trim*, also discard freed blocks so the host qcow2 can shrink.
         """
-        from .._types import AgentCapability, GuestCommands, QuicksandGuestAgentMethod
-        from ._capabilities import agent_supports
+        from .._types import QuicksandGuestAgentMethod
 
-        if agent_supports(self._agent_client, AgentCapability.SYNC):
-            sync_resp = await self._send_request(
-                QuicksandGuestAgentMethod.SYNC, {}, timeout=timeout
-            )
-            if "error" in sync_resp:
-                raise RuntimeError(f"Guest sync failed: {sync_resp['error']}")
-            if trim:
-                trim_resp = await self._send_request(
-                    QuicksandGuestAgentMethod.FSTRIM, {"mountpoint": "/"}, timeout=timeout
-                )
-                if "error" in trim_resp:
-                    err_text = str(trim_resp["error"])
-                    if any(
-                        tok in err_text.lower()
-                        for tok in ("not supported", "eopnotsupp", "inappropriate ioctl", "enotty")
-                    ):
-                        logger.debug(
-                            "Guest fstrim unsupported; continuing without trim: %s", err_text
-                        )
-                    else:
-                        raise RuntimeError(f"Guest fstrim failed: {trim_resp['error']}")
-            return
-        await self.execute(GuestCommands.SYNC, timeout=timeout, exclusive=True)
+        sync_resp = await self._send_request(QuicksandGuestAgentMethod.SYNC, {}, timeout=timeout)
+        if "error" in sync_resp:
+            raise RuntimeError(f"Guest sync failed: {sync_resp['error']}")
         if trim:
-            await self.execute(GuestCommands.FSTRIM, timeout=timeout, exclusive=True)
+            trim_resp = await self._send_request(
+                QuicksandGuestAgentMethod.FSTRIM, {"mountpoint": "/"}, timeout=timeout
+            )
+            if "error" in trim_resp:
+                err_text = str(trim_resp["error"])
+                if any(
+                    tok in err_text.lower()
+                    for tok in ("not supported", "eopnotsupp", "inappropriate ioctl", "enotty")
+                ):
+                    logger.debug("Guest fstrim unsupported; continuing without trim: %s", err_text)
+                else:
+                    raise RuntimeError(f"Guest fstrim failed: {trim_resp['error']}")
 
     async def _graceful_shutdown(self) -> None:
         if not self._is_running:

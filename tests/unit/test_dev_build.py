@@ -127,13 +127,14 @@ def test_resolve_packaged_image_uses_quicksand_kernel_and_manifest_config(tmp_pa
     import sys
     import types
 
-    from quicksand_core import resolve_packaged_image
+    from quicksand_core import PackagedImageProvider, resolve_packaged_image
 
     images_dir = tmp_path / "images"
-    images_dir.mkdir()
-    qcow2 = images_dir / "demo-arm64.qcow2"
+    arch_dir = images_dir / "arm64"
+    arch_dir.mkdir(parents=True)
+    qcow2 = arch_dir / "image.qcow2"
     qcow2.write_bytes(b"qcow2")
-    (images_dir / "manifest.json").write_text(
+    (arch_dir / "manifest.json").write_text(
         json.dumps({"config": {"env": {"FOO": "bar"}, "workdir": "/work"}})
     )
 
@@ -158,10 +159,13 @@ def test_resolve_packaged_image_uses_quicksand_kernel_and_manifest_config(tmp_pa
     assert resolved.chain == [qcow2]
     assert resolved.kernel == kernel_path
     assert resolved.initrd == initrd_path
-    assert resolved.pristine is True
+    assert resolved.is_save is False
     assert resolved.config is not None
     assert resolved.config.env == {"FOO": "bar"}
     assert resolved.config.workdir == "/work"
+
+    provider = PackagedImageProvider("demo", "quicksand-demo", images_dir, require_manifest=False)
+    assert provider.resolve(arch="arm64").chain == [qcow2]
 
 
 def test_scaffold_creates_pristine_image_package(tmp_path):
@@ -175,7 +179,7 @@ def test_scaffold_creates_pristine_image_package(tmp_path):
     pyproject_text = (pkg_dir / "pyproject.toml").read_text()
     assert "quicksand-kernel" in pyproject_text
     assert "[tool.hatch.build.hooks.quicksand-image]" in pyproject_text
-    assert "resolve_packaged_image" in (pkg_dir / "quicksand_demo" / "__init__.py").read_text()
+    assert "PackagedImageProvider" in (pkg_dir / "quicksand_demo" / "__init__.py").read_text()
 
 
 @pytest.mark.parametrize(
@@ -652,18 +656,17 @@ def test_ext4_sizing_honors_min_fs_size_mb():
     assert sized_mb == 10 * 1024
 
 
-def test_resolve_packaged_image_honors_explicit_filename(tmp_path, monkeypatch):
+def test_resolve_packaged_image_loads_per_arch_manifests(tmp_path, monkeypatch):
     import sys
     import types
 
     from quicksand_core import resolve_packaged_image
 
     images_dir = tmp_path / "images"
-    images_dir.mkdir()
-    old_qcow2 = images_dir / "ubuntu-22.04-arm64.qcow2"
-    new_qcow2 = images_dir / "ubuntu-24.04-arm64.qcow2"
-    old_qcow2.write_bytes(b"old")
-    new_qcow2.write_bytes(b"new")
+    (images_dir / "amd64").mkdir(parents=True)
+    (images_dir / "arm64").mkdir(parents=True)
+    (images_dir / "amd64" / "image.qcow2").write_bytes(b"amd64")
+    (images_dir / "arm64" / "image.qcow2").write_bytes(b"arm64")
 
     kernel_path = tmp_path / "vmlinuz"
     initrd_path = tmp_path / "initrd"
@@ -679,60 +682,26 @@ def test_resolve_packaged_image_honors_explicit_filename(tmp_path, monkeypatch):
         ),
     )
 
-    resolved = resolve_packaged_image(
-        "ubuntu",
-        "quicksand-ubuntu",
-        images_dir,
-        arch="arm64",
-        filename="ubuntu-24.04-{arch}.qcow2",
+    (images_dir / "amd64" / "manifest.json").write_text(
+        json.dumps(
+            {"config": {"env": {"PLAYWRIGHT_NODEJS_PATH": "/usr/bin/node"}, "workdir": "/app"}}
+        )
     )
-    assert resolved.chain == [new_qcow2]
-
-
-def test_resolve_packaged_image_loads_wheel_and_editable_manifests(tmp_path, monkeypatch):
-    import sys
-    import types
-
-    from quicksand_core import resolve_packaged_image
-
-    images_dir = tmp_path / "images"
-    images_dir.mkdir()
-    (images_dir / "cua-amd64.qcow2").write_bytes(b"amd64")
-    (images_dir / "cua-arm64.qcow2").write_bytes(b"arm64")
-
-    kernel_path = tmp_path / "vmlinuz"
-    initrd_path = tmp_path / "initrd"
-    kernel_path.touch()
-    initrd_path.touch()
-    monkeypatch.setitem(
-        sys.modules,
-        "quicksand_kernel",
-        types.SimpleNamespace(
-            get_kernel=lambda arch=None: types.SimpleNamespace(
-                kernel=kernel_path, initrd=initrd_path, version="6.18.55-0-virt"
-            )
-        ),
-    )
-
-    # Wheel layout: manifest.json
-    (images_dir / "manifest.json").write_text(
-        json.dumps({"env": {"PLAYWRIGHT_NODEJS_PATH": "/usr/bin/node"}, "workdir": "/app"})
-    )
-    wheel_resolved = resolve_packaged_image("cua", "quicksand-cua", images_dir, arch="amd64")
-    assert wheel_resolved.chain == [images_dir / "cua-amd64.qcow2"]
-    assert wheel_resolved.config is not None
-    assert wheel_resolved.config.env == {"PLAYWRIGHT_NODEJS_PATH": "/usr/bin/node"}
-    assert wheel_resolved.config.workdir == "/app"
-
-    # Editable layout: manifest-<arch>.json takes precedence for matching arch
-    (images_dir / "manifest-arm64.json").write_text(
+    (images_dir / "arm64" / "manifest.json").write_text(
         json.dumps({"config": {"env": {"ARCH_ENV": "arm64"}, "workdir": "/arm"}})
     )
-    editable_resolved = resolve_packaged_image("cua", "quicksand-cua", images_dir, arch="arm64")
-    assert editable_resolved.chain == [images_dir / "cua-arm64.qcow2"]
-    assert editable_resolved.config is not None
-    assert editable_resolved.config.env == {"ARCH_ENV": "arm64"}
-    assert editable_resolved.config.workdir == "/arm"
+
+    amd64_resolved = resolve_packaged_image("cua", "quicksand-cua", images_dir, arch="amd64")
+    assert amd64_resolved.chain == [images_dir / "amd64" / "image.qcow2"]
+    assert amd64_resolved.config is not None
+    assert amd64_resolved.config.env == {"PLAYWRIGHT_NODEJS_PATH": "/usr/bin/node"}
+    assert amd64_resolved.config.workdir == "/app"
+
+    arm64_resolved = resolve_packaged_image("cua", "quicksand-cua", images_dir, arch="arm64")
+    assert arm64_resolved.chain == [images_dir / "arm64" / "image.qcow2"]
+    assert arm64_resolved.config is not None
+    assert arm64_resolved.config.env == {"ARCH_ENV": "arm64"}
+    assert arm64_resolved.config.workdir == "/arm"
 
 
 def test_resolve_packaged_image_errors_on_missing_image_or_kernel(tmp_path, monkeypatch):
@@ -750,7 +719,8 @@ def test_resolve_packaged_image_errors_on_missing_image_or_kernel(tmp_path, monk
         resolve_packaged_image("demo", "quicksand-demo", images_dir, arch="arm64")
 
     # Missing quicksand-kernel
-    (images_dir / "demo-arm64.qcow2").write_bytes(b"img")
+    (images_dir / "arm64").mkdir()
+    (images_dir / "arm64" / "image.qcow2").write_bytes(b"img")
 
     def _missing_kernel(arch=None):
         raise FileNotFoundError("no kernel")
@@ -991,8 +961,8 @@ def test_resolve_packaged_image_skips_auto_install_for_foreign_arch(tmp_path, mo
     from quicksand_core.host.arch import Architecture
 
     images_dir = tmp_path / "images"
-    images_dir.mkdir()
-    (images_dir / "agent-arm64.qcow2").write_bytes(b"arm64")
+    (images_dir / "arm64").mkdir(parents=True)
+    (images_dir / "arm64" / "image.qcow2").write_bytes(b"arm64")
 
     auto_called = False
 
@@ -1007,7 +977,7 @@ def test_resolve_packaged_image_skips_auto_install_for_foreign_arch(tmp_path, mo
     )
     monkeypatch.setattr("quicksand_core._auto_install.auto_install_images", _fail_if_called)
 
-    with pytest.raises(FileNotFoundError, match=r"for amd64 not found.*agent-arm64\.qcow2"):
+    with pytest.raises(FileNotFoundError, match=r"for amd64 not found.*arm64/image\.qcow2"):
         resolve_packaged_image("agent", "quicksand-agent", images_dir, arch="amd64")
     assert auto_called is False
 
@@ -1490,19 +1460,6 @@ def test_concurrent_context_edit_during_build_skips_buildhash_certification(tmp_
     assert not out.with_name(out.name + ".buildhash").exists()
 
 
-def test_find_packaged_qcow2_rejects_unqualified_fallback_for_foreign_arch(tmp_path):
-    """Generic image.qcow2 does not match a foreign architecture request."""
-    from quicksand_core.qemu.image_resolver import _find_packaged_qcow2
-
-    (tmp_path / "image.qcow2").write_bytes(b"qcow2")
-    assert _find_packaged_qcow2(tmp_path, "custom", "arm64", host_arch="arm64") is not None
-    assert _find_packaged_qcow2(tmp_path, "custom", "amd64", host_arch="arm64") is None
-
-    (tmp_path / "manifest.json").write_text('{"arch": "amd64"}\n')
-    assert _find_packaged_qcow2(tmp_path, "custom", "amd64", host_arch="arm64") is not None
-    assert _find_packaged_qcow2(tmp_path, "custom", "arm64", host_arch="arm64") is None
-
-
 def test_python_index_cache_key_handles_multi_url_lists(monkeypatch):
     """Multi-URL PIP_EXTRA_INDEX_URL lists with ports, queries, and creds fingerprint cleanly."""
     from quicksand_image_tools import build as build_mod
@@ -1899,35 +1856,6 @@ def test_stage_preserves_ignored_intermediate_dockerfile_symlink_chain(tmp_path)
     assert (staged2 / "Dockerfile").read_text() == "FROM scratch\nENV DIR=1\n"
 
 
-def test_find_packaged_qcow2_checks_arch_for_fixed_filename(tmp_path):
-    """Fixed filename='image.qcow2' respects manifest/host architecture guard."""
-    from quicksand_core.qemu.image_resolver import _find_packaged_qcow2
-
-    images_dir = tmp_path / "images"
-    images_dir.mkdir()
-    img = images_dir / "image.qcow2"
-    img.write_bytes(b"qcow2")
-    (images_dir / "manifest.json").write_text(json.dumps({"arch": "amd64"}))
-
-    assert (
-        _find_packaged_qcow2(
-            images_dir, "demo", "amd64", filename="image.qcow2", filename_has_arch=False
-        )
-        == img
-    )
-    assert (
-        _find_packaged_qcow2(
-            images_dir, "demo", "arm64", filename="image.qcow2", filename_has_arch=False
-        )
-        is None
-    )
-
-    # An explicitly unsupported arch (e.g. s390x) must NOT fall back to host_arch.
-    (images_dir / "manifest.json").write_text(json.dumps({"arch": "s390x"}))
-    assert _find_packaged_qcow2(images_dir, "demo", "arm64", host_arch="arm64") is None
-    assert _find_packaged_qcow2(images_dir, "demo", "amd64", host_arch="amd64") is None
-
-
 def test_build_image_writes_arch_to_manifest_on_fresh_and_cached_builds(tmp_path, monkeypatch):
     """build_image records top-level arch in manifest.json on both fresh and cached runs."""
     from quicksand_image_tools import build as build_mod
@@ -2030,35 +1958,6 @@ def test_build_image_bounds_pre_build_context_change_retries(tmp_path, monkeypat
     assert counter == 6
 
 
-def test_load_packaged_image_config_ignores_mismatched_generic_manifest_arch(tmp_path):
-    """Generic manifest.json declaring arm64 is ignored when resolving amd64."""
-    from quicksand_core.qemu.image_resolver import _load_packaged_image_config
-
-    images_dir = tmp_path / "images"
-    images_dir.mkdir()
-    (images_dir / "manifest.json").write_text(
-        json.dumps(
-            {
-                "arch": "arm64",
-                "config": {"env": {"ARCH_PATH": "/opt/arm64"}, "workdir": "/arm64"},
-            }
-        )
-    )
-
-    arm_cfg = _load_packaged_image_config(images_dir, arch="arm64")
-    assert arm_cfg.workdir == "/arm64"
-    assert arm_cfg.env == {"ARCH_PATH": "/opt/arm64"}
-
-    amd_cfg = _load_packaged_image_config(images_dir, arch="amd64")
-    assert amd_cfg.workdir is None
-    assert amd_cfg.env == {}
-
-    (images_dir / "manifest.json").write_text(
-        json.dumps({"arch": "AMD64", "config": {"workdir": "/amd64"}})
-    )
-    assert _load_packaged_image_config(images_dir, arch="amd64").workdir == "/amd64"
-
-
 def test_dockerignore_utf8_bom_first_rule(tmp_path):
     """A UTF-8 BOM at the start of .dockerignore does not break the first ignore rule."""
     from quicksand_image_tools.build import _load_dockerignore_rules
@@ -2138,14 +2037,12 @@ async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(mon
     from quicksand_core import Sandbox
     from quicksand_ubuntu_desktop import UbuntuDesktopSandbox
 
-    def _wire_fake_boot(sb, resolved_name: str, source: str, *, pristine: bool = True):
+    def _wire_fake_boot(sb, resolved_name: str, source: str):
         async def _noop(*a, **kw):
             pass
 
         def _fake_resolve():
-            sb._image = SimpleNamespace(
-                name=resolved_name, source=source, pristine=pristine, base_chain_len=None
-            )
+            sb._image = SimpleNamespace(name=resolved_name, source=source, is_save=False)
 
         monkeypatch.setattr(sb, "_resolve_image", _fake_resolve)
         monkeypatch.setattr(sb, "_detect_accelerator", lambda: None)
@@ -2204,45 +2101,19 @@ async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(mon
         assert cleaned_up
         assert not saved
 
-    # Local shadows and pre-pristine legacy desktop wheels must not require the shipped sentinel.
-    for source, pristine in (("local", True), ("package", False)):
-        skip_sb = UbuntuDesktopSandbox()
-        _wire_fake_boot(skip_sb, "ubuntu-desktop", source, pristine=pristine)
-        exec_called = False
+    # Local shadows must not require the shipped desktop-ready sentinel.
+    skip_sb = UbuntuDesktopSandbox()
+    _wire_fake_boot(skip_sb, "ubuntu-desktop", "local")
+    exec_called = False
 
-        async def _unexpected_exec(*a, **kw):
-            nonlocal exec_called
-            exec_called = True
-            return SimpleNamespace(exit_code=0, stdout="", stderr="")
+    async def _unexpected_exec(*a, **kw):
+        nonlocal exec_called
+        exec_called = True
+        return SimpleNamespace(exit_code=0, stdout="", stderr="")
 
-        monkeypatch.setattr(skip_sb, "execute", _unexpected_exec)
-        await skip_sb.start()
-        assert not exec_called
-
-
-def test_find_packaged_qcow2_rejects_ambiguous_arch_matches(tmp_path, monkeypatch):
-    """Multiple non-exact *-<arch>.qcow2 files raise ValueError through _resolve_package_by_name."""
-    from types import SimpleNamespace
-
-    from quicksand_core.qemu import image_resolver as ir
-
-    images_dir = tmp_path / "images"
-    images_dir.mkdir()
-    (images_dir / "demo-1.0-amd64.qcow2").write_bytes(b"old")
-    (images_dir / "demo-2.0-amd64.qcow2").write_bytes(b"new")
-
-    with pytest.raises(ValueError, match="Ambiguous packaged images"):
-        ir._find_packaged_qcow2(images_dir, "demo", "amd64")
-
-    class _FakeProvider:
-        def resolve(self, arch=None):
-            return ir.resolve_packaged_image("demo", "quicksand-demo", images_dir, arch="amd64")
-
-    fake_ep = SimpleNamespace(name="demo", load=lambda: _FakeProvider())
-    monkeypatch.setattr(ir, "entry_points", lambda group: [fake_ep])
-
-    with pytest.raises(ValueError, match="Ambiguous packaged images"):
-        ir.ImageResolver._resolve_package_by_name("demo", arch="amd64")
+    monkeypatch.setattr(skip_sb, "execute", _unexpected_exec)
+    await skip_sb.start()
+    assert not exec_called
 
 
 def test_build_image_in_context_new_output_dir_hits_cache_on_second_run(tmp_path, monkeypatch):
@@ -2388,26 +2259,6 @@ def test_resolve_packaged_image_supports_arch_subdir_layout(tmp_path, monkeypatc
     assert amd_res.chain == [images_dir / "amd64" / "image.qcow2"]
     assert amd_res.config is not None
     assert amd_res.config.env == {"ARCH": "amd64"}
-
-    # Layout isolation: a flat disk ignores a stale subdir manifest, and a subdir disk
-    # ignores a stale root manifest.
-    flat_disk = images_dir / "demo-arm64.qcow2"
-    flat_disk.write_bytes(qcow2_header + b"flat-arm64")
-    flat_sha = hashlib.sha256(flat_disk.read_bytes()).hexdigest()
-    (images_dir / "manifest-arm64.json").write_text(
-        json.dumps({"arch": "arm64", "image_sha256": flat_sha, "config": {"env": {"L": "flat"}}})
-    )
-    flat_res = resolve_packaged_image(
-        "demo",
-        "quicksand-demo",
-        images_dir,
-        filename="demo-{arch}.qcow2",
-        arch="arm64",
-        require_manifest=True,
-    )
-    assert flat_res.chain == [flat_disk]
-    assert flat_res.config is not None
-    assert flat_res.config.env == {"L": "flat"}
 
     (images_dir / "arm64" / "manifest.json").unlink()
     with pytest.raises(RuntimeError, match=r"missing its manifest\.json"):
@@ -2833,14 +2684,15 @@ def test_resolve_packaged_image_checks_standalone_qcow2_and_manifest_sha256(tmp_
     from quicksand_core.qemu import image_resolver as ir
 
     images_dir = tmp_path / "images"
-    images_dir.mkdir()
-    disk = images_dir / "demo-amd64.qcow2"
+    arch_dir = images_dir / "amd64"
+    arch_dir.mkdir(parents=True)
+    disk = arch_dir / "image.qcow2"
     # Minimal valid standalone qcow2 header (no backing file, no external data file).
     standalone_hdr = bytearray(104)
     standalone_hdr[0:4] = b"QFI\xfb"
     struct.pack_into(">I", standalone_hdr, 4, 3)  # version 3
     disk.write_bytes(bytes(standalone_hdr))
-    (images_dir / "manifest.json").write_text(
+    (arch_dir / "manifest.json").write_text(
         json.dumps({"arch": "amd64", "image_sha256": "0" * 64, "config": {}})
     )
 
@@ -2924,13 +2776,14 @@ def test_resolve_packaged_image_verifies_sha256_even_with_malformed_oci_config(
     from quicksand_core.qemu import image_resolver as ir
 
     images_dir = tmp_path / "images"
-    images_dir.mkdir()
-    disk = images_dir / "demo-amd64.qcow2"
+    arch_dir = images_dir / "amd64"
+    arch_dir.mkdir(parents=True)
+    disk = arch_dir / "image.qcow2"
     hdr = bytearray(104)
     hdr[0:4] = b"QFI\xfb"
     struct.pack_into(">I", hdr, 4, 3)
     disk.write_bytes(bytes(hdr))
-    (images_dir / "manifest.json").write_text(
+    (arch_dir / "manifest.json").write_text(
         json.dumps({"arch": "amd64", "image_sha256": "0" * 64, "config": {"env": 12345}})
     )
 
@@ -3095,14 +2948,15 @@ def test_resolve_packaged_image_caches_verified_sha256_until_file_changes(tmp_pa
 
     ir._VERIFIED_PACKAGED_DIGESTS.clear()
     images_dir = tmp_path / "images"
-    images_dir.mkdir()
-    disk = images_dir / "demo-amd64.qcow2"
+    arch_dir = images_dir / "amd64"
+    arch_dir.mkdir(parents=True)
+    disk = arch_dir / "image.qcow2"
     hdr = bytearray(104)
     hdr[0:4] = b"QFI\xfb"
     struct.pack_into(">I", hdr, 4, 3)
     disk.write_bytes(bytes(hdr))
     sha = hashlib.sha256(bytes(hdr)).hexdigest()
-    (images_dir / "manifest.json").write_text(
+    (arch_dir / "manifest.json").write_text(
         json.dumps({"arch": "amd64", "image_sha256": sha, "config": {}})
     )
     monkeypatch.setattr(
@@ -3144,9 +2998,8 @@ async def test_sandbox_start_guards_shipped_desktop_wait_for_restored_save(tmp_p
         chain=[tmp_path / "base.qcow2", tmp_path / "overlay-001.qcow2"],
         kernel=tmp_path / "vmlinuz",
         initrd=tmp_path / "initrd",
-        pristine=True,
         source="package",
-        base_chain_len=1,
+        is_save=True,
     )
 
     monkeypatch.setattr(sb, "_resolve_image", lambda: setattr(sb, "_image", save_resolved))
@@ -3190,8 +3043,9 @@ def test_resolve_packaged_image_retries_when_disk_replaced_mid_hash(tmp_path, mo
 
     ir._VERIFIED_PACKAGED_DIGESTS.clear()
     images_dir = tmp_path / "images"
-    images_dir.mkdir()
-    disk = images_dir / "demo-amd64.qcow2"
+    arch_dir = images_dir / "amd64"
+    arch_dir.mkdir(parents=True)
+    disk = arch_dir / "image.qcow2"
     hdr1 = bytearray(104)
     hdr1[0:4] = b"QFI\xfb"
     struct.pack_into(">I", hdr1, 4, 3)
@@ -3199,7 +3053,7 @@ def test_resolve_packaged_image_retries_when_disk_replaced_mid_hash(tmp_path, mo
     disk.write_bytes(bytes(hdr1))
     sha1 = hashlib.sha256(bytes(hdr1)).hexdigest()
     sha2 = hashlib.sha256(hdr2).hexdigest()
-    manifest = images_dir / "manifest.json"
+    manifest = arch_dir / "manifest.json"
     manifest.write_text(
         json.dumps({"arch": "amd64", "image_sha256": sha1, "config": {"env": {"GEN": "1"}}})
     )
@@ -3231,14 +3085,15 @@ def test_resolve_packaged_image_retries_when_disk_replaced_mid_hash(tmp_path, mo
 
 
 def test_resolve_packaged_image_require_manifest_rejects_legacy_disk(tmp_path, monkeypatch):
-    """require_manifest=True rejects a disk without manifest.json (legacy pre-pristine artifact)."""
+    """require_manifest=True rejects a disk without manifest.json."""
     import struct
 
     from quicksand_core.qemu import image_resolver as ir
 
     images_dir = tmp_path / "images"
-    images_dir.mkdir()
-    disk = images_dir / "ubuntu-24.04-amd64.qcow2"
+    arch_dir = images_dir / "amd64"
+    arch_dir.mkdir(parents=True)
+    disk = arch_dir / "image.qcow2"
     hdr = bytearray(104)
     hdr[0:4] = b"QFI\xfb"
     struct.pack_into(">I", hdr, 4, 3)
@@ -3253,7 +3108,6 @@ def test_resolve_packaged_image_require_manifest_rejects_legacy_disk(tmp_path, m
             "quicksand-ubuntu",
             images_dir,
             arch="amd64",
-            filename="ubuntu-24.04-{arch}.qcow2",
             require_manifest=True,
         )
 
@@ -3263,7 +3117,6 @@ def test_resolve_packaged_image_require_manifest_rejects_legacy_disk(tmp_path, m
         "quicksand-ubuntu",
         images_dir,
         arch="amd64",
-        filename="ubuntu-24.04-{arch}.qcow2",
     )
     assert resolved.chain == [disk]
 
@@ -3413,19 +3266,21 @@ def test_build_image_rejects_overlapping_snapshot_dir_without_deleting_output(
 
 def test_require_manifest_rejects_corrupt_wrong_arch_and_missing_digest(tmp_path, monkeypatch):
     """require_manifest=True fails on truncated JSON, wrong arch, or missing image_sha256."""
+    import hashlib
     import json
     import struct
 
     from quicksand_core.qemu import image_resolver as ir
 
     images_dir = tmp_path / "images"
-    images_dir.mkdir()
-    disk = images_dir / "demo-amd64.qcow2"
+    amd_dir = images_dir / "amd64"
+    amd_dir.mkdir(parents=True)
+    disk = amd_dir / "image.qcow2"
     hdr = bytearray(104)
     hdr[0:4] = b"QFI\xfb"
     struct.pack_into(">I", hdr, 4, 3)
     disk.write_bytes(bytes(hdr))
-    manifest = images_dir / "manifest.json"
+    manifest = amd_dir / "manifest.json"
     monkeypatch.setattr(
         ir, "_get_quicksand_kernel", lambda name, arch: (tmp_path / "vmlinuz", tmp_path / "initrd")
     )
@@ -3449,8 +3304,6 @@ def test_require_manifest_rejects_corrupt_wrong_arch_and_missing_digest(tmp_path
         )
 
     # Non-dict "config" (e.g. list) with matching digest must fail strict validation.
-    import hashlib
-
     good_sha = hashlib.sha256(bytes(hdr)).hexdigest()
     manifest.write_text(json.dumps({"arch": "amd64", "image_sha256": good_sha, "config": []}))
     with pytest.raises(RuntimeError, match="missing a valid 'config' object"):
@@ -3477,11 +3330,11 @@ def test_require_manifest_rejects_corrupt_wrong_arch_and_missing_digest(tmp_path
         )
     disk.write_bytes(bytes(hdr))
 
-    # Arch-specific manifest-arm64.json declaring wrong arch must also fail.
-    manifest.unlink()
-    arm_disk = images_dir / "demo-arm64.qcow2"
-    arm_disk.write_bytes(bytes(hdr))
-    (images_dir / "manifest-arm64.json").write_text(
+    # Arch-specific arm64/manifest.json declaring wrong arch must also fail.
+    arm_dir = images_dir / "arm64"
+    arm_dir.mkdir(parents=True)
+    (arm_dir / "image.qcow2").write_bytes(bytes(hdr))
+    (arm_dir / "manifest.json").write_text(
         json.dumps({"arch": "amd64", "image_sha256": good_sha, "config": {}})
     )
     with pytest.raises(RuntimeError, match="declared for arch"):
@@ -3491,7 +3344,8 @@ def test_require_manifest_rejects_corrupt_wrong_arch_and_missing_digest(tmp_path
 
 
 def test_scaffold_rejects_windows_reserved_names_and_requires_manifest(tmp_path):
-    """scaffold() rejects Windows device names and enables require_manifest=True."""
+    """scaffold() rejects Windows device names and uses PackagedImageProvider."""
+    from quicksand_core import PackagedImageProvider
     from quicksand_image_tools.scaffold import scaffold
 
     for reserved in ("con", "aux", "prn", "nul", "com1", "lpt9"):
@@ -3500,7 +3354,8 @@ def test_scaffold_rejects_windows_reserved_names_and_requires_manifest(tmp_path)
 
     dest = scaffold("quicksand-demo", output_dir=tmp_path / "quicksand-demo")
     init_text = (dest / "quicksand_demo" / "__init__.py").read_text()
-    assert "require_manifest=True" in init_text
+    assert "PackagedImageProvider(" in init_text
+    assert PackagedImageProvider("demo", "quicksand-demo", tmp_path).require_manifest is True
 
 
 def test_build_image_snapshot_uses_own_manifest_payload_under_shared_manifest_path(

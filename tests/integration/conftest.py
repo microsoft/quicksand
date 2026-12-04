@@ -38,17 +38,17 @@ def _get_image_artifacts():
 
     if vm_type == "ubuntu":
         try:
-            from quicksand_ubuntu import _UbuntuImageProvider
+            from quicksand_ubuntu import image
 
-            resolved = _UbuntuImageProvider().resolve()
+            resolved = image.resolve()
             return str(resolved.chain[0]), str(resolved.kernel) if resolved.kernel else None
         except ImportError:
             pytest.skip("quicksand-ubuntu not installed")
     elif vm_type == "alpine":
         try:
-            from quicksand_alpine import _AlpineImageProvider
+            from quicksand_alpine import image
 
-            resolved = _AlpineImageProvider().resolve()
+            resolved = image.resolve()
             return str(resolved.chain[0]), str(resolved.kernel) if resolved.kernel else None
         except ImportError:
             pytest.skip("quicksand-alpine not installed")

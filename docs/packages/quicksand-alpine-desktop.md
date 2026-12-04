@@ -31,7 +31,7 @@ asyncio.run(main())
 
 - Alpine 3.23 with Xorg + Xfce4 desktop (auto-started via `/etc/quicksand/boot`, no login prompt)
 - Chromium browser (with Mesa software rendering)
-- `bash`, `curl`, `ca-certificates`, `sudo`, `e2fsprogs-extra`, `eudev`
+- `bash`, `curl`, `ca-certificates`, `sudo`, `eudev`
 - Booted via `quicksand-kernel` (`quicksand-init` + guest agent)
 
 ## Default Config

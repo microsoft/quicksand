@@ -154,7 +154,7 @@ def scaffold(
         upper = f"{major}.{minor + 1}.0" if major == 0 else f"{major + 1}.0.0"
         return f"{dist_name}>={floor},<{upper}"
 
-    core_dep = _compatible_range("quicksand-core", "quicksand-core>=0.15.1,<0.16.0")
+    core_dep = _compatible_range("quicksand-core", "quicksand-core>=0.16.0,<0.17.0")
     kernel_dep = _compatible_range("quicksand-kernel", "quicksand-kernel>=0.1.0,<0.2.0")
     tools_dep = _compatible_range("quicksand-image-tools", "quicksand-image-tools>=0.7.1,<0.8.0")
 
@@ -211,7 +211,7 @@ async with {class_name}() as sb:
     )
 
     (pkg_dir / "__init__.py").write_text(
-        f'''"""{name}: pre-built pristine VM image for quicksand."""
+        f'''"""{name}: pre-built VM image for quicksand."""
 
 from __future__ import annotations
 
@@ -219,7 +219,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Unpack
 
-from quicksand_core import ResolvedImage, Sandbox, resolve_packaged_image
+from quicksand_core import PackagedImageProvider, Sandbox
 from quicksand_core._types import SandboxConfigParams
 
 try:
@@ -229,24 +229,9 @@ try:
 except Exception:
     __version__ = "0.0.0"
 
-_PACKAGE_DIR = Path(__file__).parent
-_IMAGES_DIR = _PACKAGE_DIR / "images"
+_IMAGES_DIR = Path(__file__).parent / "images"
 
-
-class _{title}ImageProvider:
-    """ImageProvider for the bundled {image_name} pristine image."""
-
-    name = "{image_name}"
-    type = "pristine"
-    images_dir = _IMAGES_DIR
-
-    def resolve(self, arch: str | None = None) -> ResolvedImage:
-        return resolve_packaged_image(
-            self.name, "{name}", _IMAGES_DIR, arch=arch, require_manifest=True
-        )
-
-
-image = _{title}ImageProvider()
+image = PackagedImageProvider("{image_name}", "{name}", _IMAGES_DIR)
 
 
 class {class_name}(Sandbox):

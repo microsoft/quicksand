@@ -11,7 +11,6 @@ ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update --error-on=any && apt-get install -y --no-install-recommends \
         iproute2 iputils-ping \
         sudo curl ca-certificates \
-        cifs-utils e2fsprogs \
         udev \
         xserver-xorg-core xserver-xorg-video-modesetting xserver-xorg-input-libinput xauth x11-utils \
         xfce4-session xfce4-panel xfce4-terminal xfce4-settings \
