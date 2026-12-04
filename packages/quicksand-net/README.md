@@ -2,7 +2,7 @@
 
 Bundled host-side userspace network stack binary (`quicksand-net`) built on gVisor's `pkg/tcpip` (`netstack`).
 
-When `SandboxConfig.network_policy` is configured, Quicksand attaches QEMU's guest NIC to `quicksand-net` over `-netdev stream` instead of SLIRP, enforcing host-side egress allowlists/denylists, fake-IP domain binding, TLS SNI / HTTP Host fronting checks, SSRF/IMDS private-network blocking, DNS filtering, and source-CIDR-filtered ingress without root privileges on macOS, Linux, and Windows.
+For every sandbox with networking enabled (the default `NetworkPolicy.MOUNTS_ONLY`, `NetworkPolicy.FULL`, or a custom `NetworkPolicy`), Quicksand attaches QEMU's guest NIC to `quicksand-net` over `-netdev stream`, enforcing host-side egress allowlists/denylists, fake-IP domain binding, TLS SNI / HTTP Host fronting checks, SSRF/IMDS private-network blocking, DNS filtering, source-CIDR-filtered ingress, SMB mounts, and guest-to-host forwards without root privileges on macOS, Linux, and Windows.
 
 ## Platform support
 

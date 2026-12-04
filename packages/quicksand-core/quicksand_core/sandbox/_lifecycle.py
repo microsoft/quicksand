@@ -20,7 +20,6 @@ from .._types import (
     FilePatterns,
     IngressRule,
     NetworkConstants,
-    NetworkMode,
     ResolvedAccelerator,
     Timeouts,
 )
@@ -153,24 +152,17 @@ class _LifecycleMixin(_SandboxProtocol):
             self._agent_socket_path = self._temp_dir / "agent.sock"
             self._agent_socket_port = None
 
-        # Start the SMB server early so the guestfwd command can be embedded
-        # in the QEMU command line. QuicksandSMBServer uses guestfwd in all
-        # modes (no TCP port), so we always start it when mounts are possible.
-        if self.config.network_mode in (NetworkMode.MOUNTS_ONLY, NetworkMode.FULL):
+        # Start the SMB server and host-side userspace network stack for all
+        # networked sandboxes (everything except NetworkPolicy.NONE).
+        if self.config.network.enabled:
             self._ensure_smb_server()
-
-        # Start the host-side userspace network stack when a NetworkPolicy is
-        # configured, or fall back to the macOS DNS proxy for stock SLIRP.
-        if self.config.network_policy is not None:
             if self.config.host_dns_proxy is True:
                 logger.warning(
-                    "host_dns_proxy=True is superseded when network_policy is set; "
-                    "quicksand-net resolves DNS on the host (OS resolver on macOS/Windows, "
-                    "pure-Go /etc/hosts + /etc/resolv.conf resolver on Linux)."
+                    "host_dns_proxy=True is superseded by quicksand-net, which resolves DNS "
+                    "on the host (OS resolver on macOS/Windows, pure-Go /etc/hosts + "
+                    "/etc/resolv.conf resolver on Linux)."
                 )
             self._start_netstack()
-        else:
-            self._maybe_start_dns_proxy()
 
         cmd = self._build_vm_command()
         logger.debug(
@@ -187,9 +179,6 @@ class _LifecycleMixin(_SandboxProtocol):
             and self._runtime_info.module_dir.exists()
         ):
             env[EnvironmentVariables.QEMU_MODULE_DIR] = str(self._runtime_info.module_dir)
-
-        if self._dns_proxy is not None:
-            env[EnvironmentVariables.DNS_PROXY] = str(self._dns_proxy.port)
 
         assert self._temp_dir is not None
         console_log_path = self._temp_dir / FilePatterns.CONSOLE_LOG
@@ -234,7 +223,7 @@ class _LifecycleMixin(_SandboxProtocol):
 
     def _start_netstack(self) -> None:
         """Start the ``quicksand-net`` userspace network stack for policy enforcement."""
-        assert self.config.network_policy is not None
+        assert self.config.network.enabled
         assert self._temp_dir is not None
         assert self._agent_port is not None
 
@@ -279,7 +268,7 @@ class _LifecycleMixin(_SandboxProtocol):
             )
 
         netstack = HostNetStack(
-            self.config.network_policy,
+            self.config.network,
             self._temp_dir,
             agent_port=self._agent_port,
             guest_forwards=guest_forwards,
@@ -290,30 +279,6 @@ class _LifecycleMixin(_SandboxProtocol):
             netstack.stop()
             raise RuntimeError("Sandbox launch cancelled")
         netstack.start()
-
-    def _maybe_start_dns_proxy(self) -> None:
-        """Start the host DNS proxy when appropriate.
-
-        Auto-enabled on macOS hosts with ``network_mode=FULL`` (the only mode
-        where the guest reaches the internet). ``config.host_dns_proxy`` forces
-        it on or off. The proxy is the host-side endpoint of the patched
-        libslirp's DNS redirect; see :mod:`quicksand_core.host.dns_proxy`.
-        """
-        override = self.config.host_dns_proxy
-        if override is False:
-            return
-        if sys.platform != "darwin":
-            if override is True:
-                logger.warning("host_dns_proxy is only supported on macOS hosts; ignoring")
-            return
-        if override is None and self.config.network_mode is not NetworkMode.FULL:
-            return
-
-        from ..host.dns_proxy import HostDnsProxy
-
-        proxy = HostDnsProxy()
-        proxy.start()
-        self._dns_proxy = proxy
 
     async def _connect_to_guest_agent(self) -> None:
         """Wait for the guest agent; clean up and re-raise on failure."""
@@ -647,14 +612,6 @@ class _LifecycleMixin(_SandboxProtocol):
         cleanup_errors: list[tuple[str, Exception]] = []
 
         cleanup_errors.extend(await self._cleanup_mounts())
-
-        if self._dns_proxy is not None:
-            try:
-                self._dns_proxy.stop()
-            except Exception as e:
-                cleanup_errors.append(("DNS proxy", e))
-                logger.warning("Failed to stop DNS proxy: %s", e)
-            self._dns_proxy = None
 
         if self._agent_client:
             try:

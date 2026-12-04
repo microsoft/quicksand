@@ -7,9 +7,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from quicksand_core import Forward, Guest, Host, Mount, Sandbox, SandboxConfig
-from quicksand_core._types import NetworkMode
+from quicksand_core import Mount, NetworkPolicy, Sandbox, SandboxConfig
 from quicksand_core.host import Accelerator, LinuxConfig, WindowsConfig
+from quicksand_core.host.netstack import NetStackEndpoint
 from quicksand_core.host.quicksand_guest_agent_client import _retry_on_transient_error
 from quicksand_core.qemu.arch import ARM64Config, X86_64Config
 from quicksand_core.qemu.platform import PlatformConfig, RuntimeInfo
@@ -57,6 +57,7 @@ class TestSandboxVMCommand:
         sandbox._overlay_path = Path("/tmp/overlay.qcow2")
         sandbox._agent_port = 12345
         sandbox._agent_token = "testtoken123"
+        sandbox._netstack = MagicMock(endpoint=NetStackEndpoint("unix", "/tmp/net.sock"))
 
         cmd = sandbox._build_vm_command()
 
@@ -83,6 +84,7 @@ class TestSandboxVMCommand:
         sandbox._overlay_path = Path("/tmp/overlay.qcow2")
         sandbox._agent_port = 12345
         sandbox._agent_token = "testtoken123"
+        sandbox._netstack = MagicMock(endpoint=NetStackEndpoint("unix", "/tmp/net.sock"))
 
         cmd = sandbox._build_vm_command()
 
@@ -99,142 +101,60 @@ def _create_test_platform_config() -> PlatformConfig:
 
 
 class TestSandboxNetworkArgs:
-    """Tests for network argument building."""
+    """Tests for network argument building (quicksand-net stream vs -nic none)."""
 
     def test_network_disabled(self, fake_qcow2):
         """Test network disabled config."""
         config = SandboxConfig(
             image="ubuntu",
-            network_mode=NetworkMode.NONE,
+            network=NetworkPolicy.NONE,
         )
         platform_config = _create_test_platform_config()
 
         args = platform_config._build_network_args(config, 12345)
         assert args == ["-nic", "none"]
 
-    def test_network_restricted(self, fake_qcow2):
-        """Test restricted network (default)."""
-        config = SandboxConfig(
-            image="ubuntu",
-            network_mode=NetworkMode.MOUNTS_ONLY,
-        )
+    def test_network_enabled_requires_netstack_endpoint(self, fake_qcow2):
+        """All enabled network policies fail closed without a netstack endpoint."""
+        platform_config = _create_test_platform_config()
+        for policy in (NetworkPolicy.MOUNTS_ONLY, NetworkPolicy.FULL):
+            config = SandboxConfig(image="ubuntu", network=policy)
+            with pytest.raises(ValueError, match="netstack_endpoint is required"):
+                platform_config._build_network_args(config, 12345)
+
+    def test_network_stream_unix_endpoint(self, fake_qcow2):
+        """Unix socket netstack endpoint emits -netdev stream with comma escaping."""
+        config = SandboxConfig(image="ubuntu", network=NetworkPolicy.MOUNTS_ONLY)
         platform_config = _create_test_platform_config()
 
-        args = platform_config._build_network_args(config, 12345)
-        assert "restrict=on" in args[1]
-
-    def test_network_unrestricted(self, fake_qcow2):
-        """Test unrestricted network."""
-        config = SandboxConfig(
-            image="ubuntu",
-            network_mode=NetworkMode.FULL,
+        args = platform_config._build_network_args(
+            config,
+            12345,
+            netstack_endpoint=NetStackEndpoint("unix", "/tmp/a,b/net.sock"),
         )
-        platform_config = _create_test_platform_config()
+        assert args == [
+            "-netdev",
+            "stream,id=net0,addr.type=unix,addr.path=/tmp/a,,b/net.sock",
+            "-device",
+            "virtio-net-pci,netdev=net0",
+        ]
 
-        args = platform_config._build_network_args(config, 12345)
-        assert "restrict=off" in args[1]
+    def test_network_stream_inet_endpoint(self, fake_qcow2):
+        """TCP netstack endpoint (Windows) emits -netdev stream with inet host/port."""
+        config = SandboxConfig(image="ubuntu", network=NetworkPolicy.FULL)
+        platform_config = PlatformConfig(arch=X86_64Config(), os=WindowsConfig())
 
-    def test_network_mounts_only_without_smb(self, fake_qcow2):
-        """Test MOUNTS_ONLY mode without SMB port (no guestfwd)."""
-        config = SandboxConfig(
-            image="ubuntu",
-            network_mode=NetworkMode.MOUNTS_ONLY,
+        args = platform_config._build_network_args(
+            config,
+            12345,
+            netstack_endpoint=NetStackEndpoint("tcp", "127.0.0.1:41234"),
         )
-        platform_config = _create_test_platform_config()
-
-        args = platform_config._build_network_args(config, 12345)
-        assert "restrict=on" in args[1]
-        assert "guestfwd" not in args[1]
-
-    def test_network_mounts_only_with_smb(self, fake_qcow2):
-        """Test MOUNTS_ONLY mode with SMB port adds guestfwd tunnel."""
-        config = SandboxConfig(
-            image="ubuntu",
-            network_mode=NetworkMode.MOUNTS_ONLY,
-        )
-        platform_config = _create_test_platform_config()
-
-        args = platform_config._build_network_args(config, 12345, smb_port=4450)
-        assert "restrict=on" in args[1]
-        assert "guestfwd=tcp:10.0.2.100:445-cmd:" in args[1]
-        assert "_tcp_relay.py" in args[1]
-        assert "127.0.0.1 4450" in args[1]
-
-    def test_port_forwards(self, fake_qcow2):
-        """Test port forwarding configuration."""
-        config = SandboxConfig(
-            image="ubuntu",
-            port_forwards=[Forward(Host(8080), Guest(80)), Forward(Host(8443), Guest(443))],
-        )
-        platform_config = _create_test_platform_config()
-
-        args = platform_config._build_network_args(config, 12345)
-        assert "hostfwd=tcp:127.0.0.1:8080-:80" in args[1]
-        assert "hostfwd=tcp:127.0.0.1:8443-:443" in args[1]
-
-    def test_host_to_guest_addresses(self, fake_qcow2):
-        """Explicit Host bind address and Guest destination address reach hostfwd."""
-        config = SandboxConfig(
-            image="ubuntu",
-            port_forwards=[Forward(Host(8080, "0.0.0.0"), Guest(80, "10.0.2.15"))],
-        )
-        platform_config = _create_test_platform_config()
-
-        args = platform_config._build_network_args(config, 12345)
-        assert "hostfwd=tcp:0.0.0.0:8080-10.0.2.15:80" in args[1]
-
-    def test_guest_to_host_forwards(self, fake_qcow2):
-        """Guest-to-host Forwards become per-connection guestfwd relay tunnels."""
-        config = SandboxConfig(
-            image="ubuntu",
-            network_mode=NetworkMode.MOUNTS_ONLY,
-            port_forwards=[
-                Forward(Host(8080), Guest(80)),
-                Forward(Guest(3128), Host(9090)),
-                Forward(Guest(5000, "10.0.2.102"), Host(5001, "localhost")),
-            ],
-        )
-        platform_config = _create_test_platform_config()
-
-        args = platform_config._build_network_args(config, 12345)
-        netdev = args[1]
-        assert "restrict=on" in netdev
-        assert "hostfwd=tcp:127.0.0.1:8080-:80" in netdev
-        assert "guestfwd=tcp:10.0.2.101:3128-cmd:" in netdev
-        assert "guestfwd=tcp:10.0.2.102:5000-cmd:" in netdev
-        import shlex
-
-        cmd1 = next(
-            opt.split("-cmd:", 1)[1]
-            for opt in netdev.split(",")
-            if opt.startswith("guestfwd=tcp:10.0.2.101:3128-cmd:")
-        )
-        cmd2 = next(
-            opt.split("-cmd:", 1)[1]
-            for opt in netdev.split(",")
-            if opt.startswith("guestfwd=tcp:10.0.2.102:5000-cmd:")
-        )
-        tokens1 = shlex.split(cmd1)
-        tokens2 = shlex.split(cmd2)
-        assert tokens1[-3].endswith("_tcp_relay.py")
-        assert tokens1[-2:] == ["127.0.0.1", "9090"]
-        assert tokens2[-3].endswith("_tcp_relay.py")
-        assert tokens2[-2:] == ["localhost", "5001"]
-        # Never the single-connection chardev form.
-        assert "-tcp:" not in netdev
-
-    def test_guest_to_host_coexists_with_smb_tunnel(self, fake_qcow2):
-        """A guest-to-host Forward does not displace the SMB mount tunnel."""
-        config = SandboxConfig(
-            image="ubuntu",
-            network_mode=NetworkMode.MOUNTS_ONLY,
-            port_forwards=[Forward(Guest(3128), Host(9090))],
-        )
-        platform_config = _create_test_platform_config()
-
-        args = platform_config._build_network_args(config, 12345, smb_port=4450)
-        assert "guestfwd=tcp:10.0.2.100:445-cmd:" in args[1]
-        assert "guestfwd=tcp:10.0.2.101:3128-cmd:" in args[1]
+        assert args == [
+            "-netdev",
+            "stream,id=net0,addr.type=inet,addr.host=127.0.0.1,addr.port=41234",
+            "-device",
+            "virtio-net-pci,netdev=net0",
+        ]
 
 
 class TestSandboxMountConfig:
@@ -258,6 +178,7 @@ class TestSandboxMountConfig:
             agent_port=12345,
             agent_token="test_token",
             accelerator=None,
+            netstack_endpoint=NetStackEndpoint("unix", "/tmp/net.sock"),
         )
         # No -fsdev or virtio-9p args should be present
         assert "-fsdev" not in cmd
@@ -303,6 +224,7 @@ class TestWhpxAccelerator:
             agent_token="test_token",
             accelerator=accelerator,
             nested_virt=nested_virt,
+            netstack_endpoint=NetStackEndpoint("tcp", "127.0.0.1:41234"),
         )
 
     def test_whpx_kernel_irqchip_off_bare_metal(self, fake_qcow2):
@@ -535,26 +457,17 @@ class TestPlatformFixes:
             agent_token="tok",
             accelerator=Accelerator.TCG,
             vnc_port=5901,
+            netstack_endpoint=NetStackEndpoint("tcp", "127.0.0.1:41234"),
         )
 
         k_idx = cmd.index("-k")
         assert cmd[k_idx + 1] == str(keymap)
 
-    def test_windows_mounts_only_uses_tcp_chardev_guestfwd(self):
-        """Windows MOUNTS_ONLY forwards SMB via QEMU socket chardev, not -cmd: (#33)."""
-        config = SandboxConfig(image="alpine", network_mode=NetworkMode.MOUNTS_ONLY)
-        platform_config = PlatformConfig(arch=X86_64Config(), os=WindowsConfig())
-
-        args = platform_config._build_network_args(config, 12345, smb_port=54321)
-        assert "restrict=on" in args[1]
-        assert "guestfwd=tcp:10.0.2.100:445-tcp:127.0.0.1:54321" in args[1]
-        assert "-cmd:" not in args[1]
-
     def test_windows_rejects_9p_mounts(self, tmp_path):
         """9p mounts fail fast on Windows with guidance to use CIFS (#32)."""
         config = SandboxConfig(
             image="alpine",
-            network_mode=NetworkMode.NONE,
+            network=NetworkPolicy.NONE,
             mounts=[Mount(host=str(tmp_path), guest="/mnt/data", type="9p")],
         )
         platform_config = PlatformConfig(arch=X86_64Config(), os=WindowsConfig())

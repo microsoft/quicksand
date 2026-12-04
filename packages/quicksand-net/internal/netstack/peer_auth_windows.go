@@ -13,10 +13,10 @@ import (
 )
 
 const (
-	afINET                    = 2
-	tcpTableOwnerPIDConns     = 4
-	mibTCPStateEstab          = 5
-	errorInsufficientBuffer   = 122
+	afINET                  = 2
+	tcpTableOwnerPIDConns   = 4
+	mibTCPStateEstab        = 5
+	errorInsufficientBuffer = 122
 )
 
 var (

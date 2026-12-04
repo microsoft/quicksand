@@ -2,64 +2,54 @@
 
 Companion to [Network and Isolation](../user-guide/07-network-and-isolation.md).
 
-## Network modes
+## Unified `quicksand-net` userspace network stack
+
+Whenever networking is enabled (`NetworkPolicy.MOUNTS_ONLY`, `NetworkPolicy.FULL`, or a custom `NetworkPolicy([...])`), Quicksand attaches QEMU's guest NIC to the host-side `quicksand-net` sidecar over `-netdev stream`:
 
 ```python
-Sandbox(image="ubuntu")  # MOUNTS_ONLY by default
+Sandbox(image="ubuntu")  # NetworkPolicy.MOUNTS_ONLY by default
 ```
 
 ```bash
-# NetworkMode.MOUNTS_ONLY (default):
--netdev user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:8080-:8080,guestfwd=tcp:10.0.2.100:445-cmd:... \
+# Enabled NetworkPolicy (MOUNTS_ONLY, FULL, or custom):
+# Unix (macOS/Linux):
+-netdev stream,id=net0,addr.type=unix,addr.path=/tmp/.../net.sock \
 -device virtio-net-device,netdev=net0
+
+# Windows:
+-netdev stream,id=net0,addr.type=inet,addr.host=127.0.0.1,addr.port={port} \
+-device virtio-net-pci,netdev=net0
 ```
 
 ```python
-Sandbox(image="ubuntu", network_mode=NetworkMode.FULL)
+Sandbox(image="ubuntu", network=NetworkPolicy.NONE)
 ```
 
 ```bash
-# NetworkMode.FULL:
--netdev user,id=net0,hostfwd=tcp:127.0.0.1:8080-:8080,guestfwd=tcp:10.0.2.100:445-cmd:... \
--device virtio-net-device,netdev=net0
-```
-
-```python
-Sandbox(image="ubuntu", network_mode=NetworkMode.NONE)
-```
-
-```bash
-# NetworkMode.NONE:
+# NetworkPolicy.NONE:
 -nic none
 ```
 
-The only difference between `MOUNTS_ONLY` and `FULL` is `restrict=on` vs no restrict.
-
-## How `restrict=on` works
-
-QEMU's SLIRP networking gives the guest a virtual NAT. The guest sees:
+`quicksand-net` implements the virtual L2/L3/L4 network (`10.0.2.0/24`) in userspace on top of gVisor's `pkg/tcpip` (`netstack`). The guest sees the same virtual network layout:
 
 - `10.0.2.15` — its own IP
-- `10.0.2.2` — the host (NAT gateway)
-- `10.0.2.3` — DNS server
+- `10.0.2.2` — the virtual gateway
+- `10.0.2.3` — DNS server (with Fake-IP allocation in `198.18.0.0/15` for domain-allowlisted hosts)
+- `10.0.2.100:445` — CIFS mount tunnel (relayed to the host SMB server over a private Unix socket on macOS/Linux, or loopback TCP on Windows)
 
-`restrict=on` blocks all outbound connections from the guest to the real network. But it does **not** block `hostfwd` or `guestfwd`. Those are internal QEMU tunnels, not real network connections. This is how file mounts work even in `MOUNTS_ONLY` mode. The guestfwd tunnel to the SMB server is unaffected by `restrict=on` (on Windows the tunnel relays to the in-process loopback TCP listener rather than a stdin/stdout child).
+`NetworkPolicy.MOUNTS_ONLY` runs with `default_egress=DENY` and empty rules — blocking all outbound traffic while keeping the SMB mount tunnel (`10.0.2.100:445`), guest agent forward, and explicit `Forward(...)` tunnels open. `NetworkPolicy.FULL` runs with `default_egress=ALLOW`, `block_private=False`, and `inspect_sni=False`. Custom policies can be hot-updated at runtime via `sb.network.update(...)` over the sidecar's private authenticated control API.
 
-## Port forwarding
+## Port forwarding and ingress
 
 ```python
 Sandbox(
     image="ubuntu",
-    network_mode=NetworkMode.FULL,
+    network=NetworkPolicy.FULL,
     port_forwards=[Forward(Host(8080), Guest(80)), Forward(Host("0.0.0.0", 8443), Guest(443))],
 )
 ```
 
-```bash
--netdev user,id=net0,hostfwd=tcp:127.0.0.1:{agent_port}-:{agent_port},hostfwd=tcp:127.0.0.1:8080-:80,hostfwd=tcp:0.0.0.0:8443-:443,...
-```
-
-Each `Forward(Host, Guest)` becomes a `hostfwd` rule of the form `hostfwd=tcp:{host.address}:{host.port}-{guest.address}:{guest.port}`. The host address is the interface QEMU listens on and defaults to `127.0.0.1`. The guest address is left empty by default, which QEMU resolves to the guest's own IP (`10.0.2.15`). The agent port's `hostfwd` is always present (it's how `execute()` reaches the guest) and uses a dynamically allocated port.
+Each `Forward(Host, Guest)` and each `IngressRule` inside `NetworkPolicy` becomes an ingress listener managed by `quicksand-net`. The host address defaults to `127.0.0.1`; `IngressRule(allow_from=[...])` additionally filters accepted client connections by source CIDR before dialing the guest inside netstack. Runtime ingress rules can be added, listed, and removed via `sb.network.add_ingress(...)`, `sb.network.list_ingress()`, and `sb.network.remove_ingress(...)`.
 
 ## Guest forwarding
 
@@ -70,15 +60,9 @@ Sandbox(
 )
 ```
 
-```bash
--netdev user,id=net0,restrict=on,...,guestfwd=tcp:10.0.2.101:3128-cmd:/path/to/python /path/to/_tcp_relay.py 127.0.0.1 8080
-```
+Each `Forward(Guest, Host)` becomes a static guest-forward entry in `quicksand-net`. When the guest connects to `10.0.2.101:3128`, `quicksand-net` intercepts the TCP flow in netstack and opens a fresh host-side TCP connection to `127.0.0.1:8080` directly in Go — giving each guest connection its own independent host TCP stream with no per-connection helper subprocess.
 
-Each `Forward(Guest, Host)` becomes a `guestfwd` rule on the same virtual network the SMB mount tunnel uses. When the guest connects to `10.0.2.101:3128`, QEMU spawns one `_tcp_relay.py` process for that connection and pipes the guest's TCP stream through the relay's stdin/stdout to a fresh host-side connection to `127.0.0.1:8080`. When either side closes, the relay exits. This is the same `cmd:` relay that carries CIFS traffic to the in-process SMB server on Windows. Because the relay does an ordinary `connect()`, the host endpoint may be a hostname or an address on another machine.
-
-QEMU also accepts a chardev target (`guestfwd=tcp:10.0.2.101:3128-tcp:127.0.0.1:8080`), which avoids the per-connection process. Quicksand does not use it because a chardev is a single stream: every guest connection to that address is multiplexed onto one host connection. In testing, eight concurrent requests through a chardev target produced a duplicated response and a dropped one, and the stream was left unusable afterwards. The per-connection relay costs one short-lived Python process per guest connection and in exchange gives ordinary TCP semantics.
-
-`restrict=on` does not affect `guestfwd`, so guest-to-host forwards work in `MOUNTS_ONLY` mode. The guest address is validated to sit inside `10.0.2.0/24` and away from the addresses slirp reserves (`10.0.2.2`, `10.0.2.3`, `10.0.2.15`) and the SMB tunnel (`10.0.2.100:445`).
+Guest forwards work under `NetworkPolicy.MOUNTS_ONLY` and custom default-deny policies. The guest address is validated to sit inside `10.0.2.0/24` and away from reserved addresses (`10.0.2.2`, `10.0.2.3`, `10.0.2.15`) and the SMB tunnel (`10.0.2.100:445`).
 
 ## Virtio network device
 

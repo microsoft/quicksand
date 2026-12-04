@@ -203,7 +203,7 @@ async def _cmd_async(args: argparse.Namespace) -> int:
     import logging
 
     from quicksand_core import Mount, Sandbox
-    from quicksand_core._types import NetworkMode
+    from quicksand_core._types import NetworkPolicy
     from quicksand_core.host import Accelerator
 
     # Configure logging
@@ -231,13 +231,13 @@ async def _cmd_async(args: argparse.Namespace) -> int:
                 print(f"Invalid {flag} forward: {e}", file=sys.stderr)
                 return 1
 
-    # Resolve network mode
-    _network_mode_map = {
-        "none": NetworkMode.NONE,
-        "mounts-only": NetworkMode.MOUNTS_ONLY,
-        "full": NetworkMode.FULL,
+    # Resolve network policy preset
+    _network_map = {
+        "none": NetworkPolicy.NONE,
+        "mounts-only": NetworkPolicy.MOUNTS_ONLY,
+        "full": NetworkPolicy.FULL,
     }
-    network_mode = _network_mode_map[args.network] if args.network else NetworkMode.MOUNTS_ONLY
+    network = _network_map[args.network] if args.network else NetworkPolicy.MOUNTS_ONLY
 
     # Resolve accelerator
     _accel_map = {
@@ -260,7 +260,7 @@ async def _cmd_async(args: argparse.Namespace) -> int:
         "memory": args.memory,
         "cpus": args.cpus,
         "mounts": mounts,
-        "network_mode": network_mode,
+        "network": network,
         "port_forwards": port_forwards,
         "extra_qemu_args": args.extra_args or [],
         "accel": accel,

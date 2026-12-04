@@ -8,15 +8,18 @@ class TestQuicksandExports:
 
     def test_core_exports(self):
         """Test core classes are exported."""
+        import quicksand
         from quicksand import (
             EgressRule,
             ExecuteResult,
             IngressBinding,
             IngressRule,
             Mount,
+            NetworkController,
             NetworkEvent,
             NetworkPolicy,
             NetworkProtocol,
+            NetworkRule,
             RuleAction,
             Sandbox,
             SandboxConfig,
@@ -26,13 +29,16 @@ class TestQuicksandExports:
         assert SandboxConfig is not None
         assert Mount is not None
         assert ExecuteResult is not None
+        assert NetworkController is not None
         assert NetworkPolicy is not None
+        assert NetworkRule is not None
         assert EgressRule is not None
         assert IngressRule is not None
         assert IngressBinding is not None
         assert NetworkEvent is not None
         assert RuleAction is not None
         assert NetworkProtocol is not None
+        assert not hasattr(quicksand, "NetworkMode")
 
     def test_runtime_exports(self):
         """Test runtime functions are exported."""
@@ -102,6 +108,10 @@ class TestQuickSandboxPackaging:
         assert "quicksand-kernel" in by_name
         assert by_name["quicksand-kernel"].marker is None
 
+        assert "quicksand-net" in by_name
+        net_marker = by_name["quicksand-net"].marker
+        assert net_marker is not None
+
         assert "quicksand-qemu" in by_name
         qemu_marker = by_name["quicksand-qemu"].marker
         assert qemu_marker is not None
@@ -120,9 +130,12 @@ class TestQuickSandboxPackaging:
         ]
         for plat, mach in supported:
             assert qemu_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
+            assert net_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
         for plat, mach in unsupported:
             assert not qemu_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
+            assert not net_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
 
         extras = data["project"]["optional-dependencies"]
         assert "qemu" in extras
         assert "kernel" in extras
+        assert "net" in extras

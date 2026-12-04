@@ -1,10 +1,11 @@
 """Mount mixin — host-guest filesystem mounting operations for the Sandbox class.
 
 Boot-time mounts support two protocols:
-- ``cifs`` (default): CIFS/SMB3 over QEMU slirp networking. Hot-pluggable via
-  mount()/unmount(). Requires network_mode=FULL or MOUNTS_ONLY.
+- ``cifs`` (default): CIFS/SMB3 over ``quicksand-net``'s SMB guest forward
+  (``10.0.2.100:445``). Hot-pluggable via mount()/unmount(). Requires an
+  enabled ``NetworkPolicy`` (anything other than ``NetworkPolicy.NONE``).
 - ``9p``: virtio-9p device configured at QEMU startup. No network required;
-  works with network_mode=NONE. Init-time only (not hot-pluggable).
+  works with ``NetworkPolicy.NONE``. Init-time only (not hot-pluggable).
 
 The SMB server is lazily started only when CIFS mounts are present.
 """
@@ -16,14 +17,12 @@ import contextlib
 import logging
 import os
 import shlex
-import sys
 
 from .._types import (
     AgentCapability,
     MountHandle,
     MountOptions,
     NetworkConstants,
-    NetworkMode,
     QuicksandGuestAgentMethod,
     Timeouts,
 )
@@ -99,9 +98,7 @@ class _MountMixin(_SandboxProtocol):
     def _ensure_smb_server(self) -> SMBServer:
         """Lazily start the SMB server on first mount."""
         if self._smb_server is None:
-            self._smb_server = create_smb_server(
-                for_netstack=self.config.network_policy is not None
-            )
+            self._smb_server = create_smb_server(for_netstack=True)
             self._smb_server.start()
         return self._smb_server
 
@@ -141,32 +138,15 @@ class _MountMixin(_SandboxProtocol):
 
         ro_opt = ",ro" if readonly else ""
 
-        # Servers that return a guestfwd command (QuicksandSMBServer) are reached
-        # through the guestfwd virtual IP. Servers without one
-        # (QuicksandSMBTCPServer / WindowsSMBServer) are reached directly through
-        # the slirp gateway (10.0.2.2) at the server's own port in FULL mode, or
-        # via the guestfwd relay in MOUNTS_ONLY mode.
-        uses_guestfwd = self._smb_server.get_guestfwd_cmd() is not None
-        uses_netstack = self.config.network_policy is not None
-
-        if uses_netstack or uses_guestfwd or self.config.network_mode is NetworkMode.MOUNTS_ONLY:
-            gateway = NetworkConstants.GUESTFWD_SMB_IP
-            port = NetworkConstants.GUESTFWD_SMB_PORT
-        else:
-            gateway = NetworkConstants.QEMU_SLIRP_GATEWAY
-            port = self._smb_server.port
+        # All networked sandboxes forward guest 10.0.2.100:445 through
+        # quicksand-net to the host SMB server (Unix socket on macOS/Linux,
+        # loopback TCP on Windows), opening an independent host connection per
+        # guest TCP stream on every platform.
+        gateway = NetworkConstants.GUESTFWD_SMB_IP
+        port = NetworkConstants.GUESTFWD_SMB_PORT
 
         username, password = self._smb_server.credentials
-        # Windows MOUNTS_ONLY forwards guestfwd over QEMU's single-stream socket
-        # chardev (-tcp:127.0.0.1:<port>); sharing the CIFS TCP connection lets
-        # concurrent mounts multiplex over that single stream.
-        share_socket = (
-            not uses_netstack
-            and not uses_guestfwd
-            and self.config.network_mode is NetworkMode.MOUNTS_ONLY
-            and sys.platform == "win32"
-        )
-        cifs_opts = MountOptions.cifs_opts(username, password, share_socket=share_socket)
+        cifs_opts = MountOptions.cifs_opts(username, password, share_socket=False)
         if not self._smb_server.supports_byte_range_locks:
             cifs_opts += ",nobrl"
         native = self._native_mounts
@@ -216,13 +196,10 @@ class _MountMixin(_SandboxProtocol):
 
         cifs_mounts = [m for m in self.config.mounts if m.type == "cifs"]
 
-        if cifs_mounts and self.config.network_mode not in (
-            NetworkMode.FULL,
-            NetworkMode.MOUNTS_ONLY,
-        ):
+        if cifs_mounts and not self.config.network.enabled:
             raise ValueError(
-                "CIFS mounts require network_mode=FULL or MOUNTS_ONLY. "
-                "Use type='9p' for mounts with network_mode=NONE."
+                "CIFS mounts require networking (cannot be used with NetworkPolicy.NONE). "
+                "Use type='9p' for mounts with NetworkPolicy.NONE."
             )
 
         await asyncio.sleep(MountOptions.STABILIZATION_DELAY)
@@ -284,10 +261,10 @@ class _MountMixin(_SandboxProtocol):
         if not self.is_running:
             raise RuntimeError("Sandbox is not running")
 
-        if self.config.network_mode not in (NetworkMode.FULL, NetworkMode.MOUNTS_ONLY):
+        if not self.config.network.enabled:
             raise RuntimeError(
-                "Dynamic mounts require network_mode=FULL or MOUNTS_ONLY. "
-                "NONE disables networking entirely."
+                "Dynamic mounts require networking (cannot be used with NetworkPolicy.NONE). "
+                "NetworkPolicy.NONE disables networking entirely."
             )
 
         host_str = os.fspath(host)

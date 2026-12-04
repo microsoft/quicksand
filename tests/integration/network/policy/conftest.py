@@ -88,17 +88,15 @@ def policy_mount_dir(integration_tmp_dir: Path) -> Path:
 
 def initial_policy() -> NetworkPolicy:
     return NetworkPolicy(
-        egress=[
+        [
             EgressRule(domains=["example.com"], ports=[80, 443]),
-        ],
-        ingress=[
             IngressRule(
                 id="boot-web",
                 guest_port=GUEST_INGRESS_PORT,
                 host_port=0,
                 allow_from=["127.0.0.1/32"],
-            )
-        ],
+            ),
+        ]
     )
 
 
@@ -120,7 +118,7 @@ async def policy_sandbox(real_image, real_kernel, host_http_server, policy_mount
         port_forwards=[
             Forward(Guest(GUEST_FWD_PORT), Host(host_http_server.server_port)),
         ],
-        network_policy=initial_policy(),
+        network=initial_policy(),
     )
     await sandbox.start()
     try:

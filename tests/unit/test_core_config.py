@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 from pydantic import ValidationError
-from quicksand_core import Forward, Guest, Host, Mount, SandboxConfig
-from quicksand_core._types import NetworkConstants, NetworkMode
+from quicksand_core import Forward, Guest, Host, Mount, NetworkPolicy, SandboxConfig
+from quicksand_core._types import NetworkConstants
 
 
 class TestMount:
@@ -44,7 +44,7 @@ class TestSandboxConfig:
         assert config.cpus == 1
         assert config.mounts == []
         assert config.port_forwards == []
-        assert config.network_mode is NetworkMode.MOUNTS_ONLY
+        assert config.network == NetworkPolicy.MOUNTS_ONLY
         assert config.extra_qemu_args == []
         assert config.boot_timeout == 60.0
 
@@ -57,7 +57,7 @@ class TestSandboxConfig:
             cpus=4,
             mounts=mounts,
             port_forwards=[Forward(Host(8080), Guest(80))],
-            network_mode=NetworkMode.FULL,
+            network=NetworkPolicy.FULL,
             extra_qemu_args=["-cpu", "host"],
             boot_timeout=120.0,
         )
@@ -67,7 +67,7 @@ class TestSandboxConfig:
         assert config.cpus == 4
         assert len(config.mounts) == 1
         assert config.port_forwards == [Forward(Host(8080), Guest(80))]
-        assert config.network_mode is NetworkMode.FULL
+        assert config.network == NetworkPolicy.FULL
         assert config.extra_qemu_args == ["-cpu", "host"]
         assert config.boot_timeout == 120.0
 
@@ -253,10 +253,10 @@ class TestForwardTypes:
         assert config.guest_forwards == [Forward(Guest(3128), Host(8080))]
 
     def test_guest_to_host_requires_nic(self):
-        with pytest.raises(ValidationError, match=r"NetworkMode\.NONE"):
+        with pytest.raises(ValidationError, match=r"NetworkPolicy\.NONE"):
             SandboxConfig(
                 image="ubuntu",
-                network_mode=NetworkMode.NONE,
+                network=NetworkPolicy.NONE,
                 port_forwards=[Forward(Guest(3128), Host(8080))],
             )
 
@@ -264,7 +264,7 @@ class TestForwardTypes:
         """Only guest-to-host forwards need a NIC at config time."""
         config = SandboxConfig(
             image="ubuntu",
-            network_mode=NetworkMode.NONE,
+            network=NetworkPolicy.NONE,
             port_forwards=[Forward(Host(8080), Guest(80))],
         )
         assert config.host_forwards == [Forward(Host(8080), Guest(80))]
@@ -301,8 +301,8 @@ class TestForwardTypes:
             port_forwards=[
                 Forward(Guest(3128), Host(8080)),
                 Forward(Guest(3128, "10.0.2.102"), Host(9090)),
-                Forward(Host(8080), Guest(80)),
-                Forward(Host(8080, "0.0.0.0"), Guest(81)),
+                Forward(Host(8080, "127.0.0.1"), Guest(80)),
+                Forward(Host(8080, "127.0.0.2"), Guest(81)),
             ],
         )
         assert len(config.guest_forwards) == 2

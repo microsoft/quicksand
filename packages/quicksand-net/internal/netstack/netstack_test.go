@@ -2959,3 +2959,199 @@ func TestRound5EgressPrecedenceHTTPDrainMixedRuleAndControlAPI(t *testing.T) {
 	}
 }
 
+func TestRound6HTTPInvalidStatusStallTimeoutAndIngressGenFencing(t *testing.T) {
+	// 1. Upstream returning invalid HTTP status < 100 (e.g. 099) must fail closed
+	// immediately instead of deadlocking the interim-response loop.
+	// 2. Upstream stalling mid-body after headers triggers ResponseBodyIdleTimeout
+	// even if the guest half-closed (FIN), releasing the single TCP flow slot.
+	// 3. Fast guest TCP reset (RST) while origin stalls mid-body cancels upstream
+	// immediately without waiting for a multi-second ResponseBodyIdleTimeout.
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen round6 upstream: %v", err)
+	}
+	defer upLn.Close()
+
+	stallClosed := make(chan struct{}, 4)
+	go func() {
+		for {
+			c, err := upLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				br := bufio.NewReader(conn)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				switch req.URL.Path {
+				case "/status-099":
+					_, _ = io.WriteString(conn, "HTTP/1.1 099 Bogus\r\nContent-Length: 0\r\n\r\n")
+					time.Sleep(1 * time.Second)
+				case "/stall-body":
+					// Send headers + 4 bytes of a 1000-byte body, then stall forever until peer closes.
+					_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\npart")
+					var sink [1]byte
+					_, _ = conn.Read(sink[:])
+					select {
+					case stallClosed <- struct{}{}:
+					default:
+					}
+				default:
+					_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+				}
+			}(c)
+		}
+	}()
+
+	inspectTrue := true
+	eng, err := StartEngine(Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "r6-token",
+		Policy: PolicyConfig{
+			DefaultEgress: "deny",
+			InspectSNI:    &inspectTrue,
+			Generation:    2,
+			Egress:        []EgressRule{{Action: "allow", Domains: []string{"r6.example"}, Ports: []int{80}}},
+		},
+	}, EngineOptions{
+		SkipQemuLink:            true,
+		ResponseBodyIdleTimeout: 180 * time.Millisecond,
+		Resolver: &stubResolver{records: map[string][]net.IP{
+			"r6.example": {net.ParseIP("93.184.216.34")},
+		}},
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, upLn.Addr().String())
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartEngine round6: %v", err)
+	}
+	defer eng.Close()
+	eng.Egress.tcpSem = make(chan struct{}, 1)
+
+	gs, cleanup := buildMockGuestStack(t, eng.ChEP)
+	defer cleanup()
+
+	rc, ips := queryGuestDNS(t, gs, "r6.example", dnsmessage.TypeA)
+	if rc != dnsmessage.RCodeSuccess || len(ips) != 1 {
+		t.Fatalf("DNS r6.example: %v", rc)
+	}
+	addr80 := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ips[0].As4()), Port: 80}
+
+	// (a) Invalid status 099 closes cleanly without hanging.
+	c099, err := gonet.DialTCP(gs, addr80, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial /status-099: %v", err)
+	}
+	_ = c099.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(c099, "GET /status-099 HTTP/1.1\r\nHost: r6.example\r\n\r\n")
+	start099 := time.Now()
+	out099, _ := io.ReadAll(c099)
+	_ = c099.Close()
+	if len(out099) != 0 {
+		t.Fatalf("expected invalid 099 status to fail closed, got %q", string(out099))
+	}
+	if elapsed := time.Since(start099); elapsed > 800*time.Millisecond {
+		t.Fatalf("invalid 099 status took too long (%v); possible interim loop hang", elapsed)
+	}
+
+	// (b) Stalled origin mid-body triggers ResponseBodyIdleTimeout even when guest
+	// closed cleanly (FIN), closing upstream and freeing the single TCP flow slot.
+	cStall, err := gonet.DialTCP(gs, addr80, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial /stall-body: %v", err)
+	}
+	_ = cStall.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(cStall, "GET /stall-body HTTP/1.1\r\nHost: r6.example\r\n\r\n")
+	buf := make([]byte, 32)
+	if _, err := io.ReadFull(cStall, buf); err != nil {
+		t.Fatalf("read initial /stall-body headers: %v", err)
+	}
+	_ = cStall.Close()
+
+	select {
+	case <-stallClosed:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("stalled origin mid-body was not closed by ResponseBodyIdleTimeout")
+	}
+
+	// Single TCP flow slot must now be free for a follow-up request.
+	var okAfterStall bool
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+		cNext, dialErr := gonet.DialTCP(gs, addr80, ipv4.ProtocolNumber)
+		if dialErr != nil {
+			time.Sleep(25 * time.Millisecond)
+			continue
+		}
+		_ = cNext.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = io.WriteString(cNext, "GET /ok HTTP/1.1\r\nHost: r6.example\r\nConnection: close\r\n\r\n")
+		out, _ := io.ReadAll(cNext)
+		_ = cNext.Close()
+		if strings.Contains(string(out), "\r\n\r\nok") {
+			okAfterStall = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !okAfterStall {
+		t.Fatal("TCP flow slot was not released after ResponseBodyIdleTimeout")
+	}
+
+	// (c) Policy-generation fencing on POST /ingress and DELETE /ingress/{id}:
+	// engine is at generation 2.
+	postIngress := func(spec IngressSpec) int {
+		b, _ := json.Marshal(spec)
+		req, _ := http.NewRequest(http.MethodPost, "http://"+eng.Control.Addr()+"/ingress", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer r6-token")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /ingress: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	deleteIngress := func(id string, gen uint64) int {
+		u := fmt.Sprintf("http://%s/ingress/%s?policy_generation=%d", eng.Control.Addr(), id, gen)
+		req, _ := http.NewRequest(http.MethodDelete, u, nil)
+		req.Header.Set("Authorization", "Bearer r6-token")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("DELETE /ingress: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// Stale generation 1 -> 409 Conflict.
+	if code := postIngress(IngressSpec{
+		ID:               "fenced",
+		GuestPort:        8000,
+		HostPort:         0,
+		HostAddr:         "127.0.0.1",
+		PolicyGeneration: 1,
+	}); code != http.StatusConflict {
+		t.Fatalf("POST /ingress stale gen 1 status = %d, want 409", code)
+	}
+	// Matching generation 2 -> 201 Created.
+	if code := postIngress(IngressSpec{
+		ID:               "fenced",
+		GuestPort:        8000,
+		HostPort:         0,
+		HostAddr:         "127.0.0.1",
+		PolicyGeneration: 2,
+	}); code != http.StatusCreated {
+		t.Fatalf("POST /ingress matching gen 2 status = %d, want 201", code)
+	}
+	// Stale DELETE gen 1 -> 409 Conflict (rule remains present).
+	if code := deleteIngress("fenced", 1); code != http.StatusConflict {
+		t.Fatalf("DELETE /ingress stale gen 1 status = %d, want 409", code)
+	}
+	// Matching DELETE gen 2 -> 200 OK.
+	if code := deleteIngress("fenced", 2); code != http.StatusOK {
+		t.Fatalf("DELETE /ingress matching gen 2 status = %d, want 200", code)
+	}
+}

@@ -1,4 +1,4 @@
-"""Network policy mixin — live policy updates, dynamic ingress, and audit events."""
+"""Network policy controller & mixin — live policy updates, dynamic ingress, and audit events."""
 
 from __future__ import annotations
 
@@ -7,19 +7,36 @@ from ..host.netstack import HostNetStack
 from ._protocol import _SandboxProtocol
 
 
-class _NetworkMixin(_SandboxProtocol):
-    """Mixin providing runtime control over a sandbox's host-enforced network policy."""
+class NetworkController:
+    """Runtime controller for a sandbox's host-enforced network policy (``sb.network``)."""
+
+    def __init__(self, sandbox: _SandboxProtocol) -> None:
+        self._sandbox = sandbox
 
     def _require_netstack(self) -> HostNetStack:
-        if self._netstack is None or not self.is_running:
+        if not self._sandbox.config.network.enabled:
             raise RuntimeError(
-                "Network policy API requires SandboxConfig.network_policy to be set "
-                "and the sandbox to be running."
+                "Network API is unavailable when network=NetworkPolicy.NONE "
+                "(sandbox has no network interface)."
             )
-        return self._netstack
+        if self._sandbox._netstack is None or not self._sandbox.is_running:
+            raise RuntimeError("Network API requires the sandbox to be running.")
+        return self._sandbox._netstack
 
-    async def update_network_policy(self, policy: NetworkPolicy) -> None:
+    @property
+    def policy(self) -> NetworkPolicy:
+        """The currently active :class:`NetworkPolicy`."""
+        if self._sandbox._netstack is not None:
+            return self._sandbox._netstack.policy
+        return self._sandbox.config.network
+
+    async def update(self, policy: NetworkPolicy) -> None:
         """Replace active egress rules (revoking disallowed flows) and reconcile policy ingress."""
+        if not policy.enabled:
+            raise ValueError(
+                "Cannot switch a running sandbox to NetworkPolicy.NONE (the VM NIC cannot be "
+                "unplugged at runtime); use NetworkPolicy.MOUNTS_ONLY to block all egress."
+            )
         await self._require_netstack().update_policy(policy)
 
     async def add_ingress(self, rule: IngressRule) -> IngressBinding:
@@ -34,6 +51,15 @@ class _NetworkMixin(_SandboxProtocol):
         """List active host-to-guest ingress listeners."""
         return await self._require_netstack().list_ingress()
 
-    async def get_network_events(self) -> list[NetworkEvent]:
+    async def events(self) -> list[NetworkEvent]:
         """Return recent policy decision audit events recorded by ``quicksand-net``."""
         return await self._require_netstack().get_events()
+
+
+class _NetworkMixin(_SandboxProtocol):
+    """Mixin exposing :attr:`Sandbox.network` for runtime network policy control."""
+
+    @property
+    def network(self) -> NetworkController:
+        """Runtime controller for the sandbox's host-enforced network policy."""
+        return NetworkController(self)

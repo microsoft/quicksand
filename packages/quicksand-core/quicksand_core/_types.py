@@ -18,11 +18,11 @@ import re
 import subprocess
 import sys
 import warnings
-from collections.abc import AsyncIterable, Sequence
+from collections.abc import AsyncIterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, Literal, Protocol, TypedDict, overload, runtime_checkable
+from typing import Annotated, ClassVar, Literal, Protocol, TypedDict, overload, runtime_checkable
 
 import idna
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -55,42 +55,6 @@ class Mount:
 
     def __post_init__(self) -> None:
         self.host = os.fspath(self.host)
-
-
-# =============================================================================
-# Network Mode
-# =============================================================================
-
-
-class NetworkMode(StrEnum):
-    """Network access mode for the guest VM.
-
-    Three modes, from most to least restrictive:
-
-    - ``NONE``: No NIC at all. Complete network isolation.
-    - ``MOUNTS_ONLY``: Guest can reach host (mounts work) but not the internet.
-      Uses QEMU restrict=on with guestfwd tunnels. Host-enforced. Default.
-    - ``FULL``: Full internet access. Guest can reach anything.
-
-    Examples:
-        network_mode = NetworkMode.NONE        # air-gapped
-        network_mode = NetworkMode.MOUNTS_ONLY # mounts, no internet (default)
-        network_mode = NetworkMode.FULL        # internet access
-    """
-
-    NONE = "none"
-    """No network interface — maximum isolation."""
-
-    MOUNTS_ONLY = "mounts_only"
-    """QEMU restrict=on with guestfwd tunnels for host access. Guest cannot
-    reach the internet (host-enforced) but can mount host directories via CIFS
-    over a host-controlled relay tunnel. Supports both boot-time and dynamic
-    mounts."""
-
-    FULL = "full"
-    """QEMU user-mode networking with restrict=off. Full bidirectional access —
-    guest can reach host gateway (10.0.2.2) and the internet. Mounts work
-    directly via the slirp gateway."""
 
 
 # =============================================================================
@@ -159,6 +123,31 @@ def _to_idna_ascii(hostname: str, raw: str) -> str:
     return encoded
 
 
+_VALID_NAT64_PREFIX_LENGTHS = frozenset({32, 40, 48, 56, 64, 96})
+
+
+def _normalize_nat64_prefix(raw: str) -> str:
+    """Validate and normalize an RFC 6052 IPv6 NAT64 translation prefix."""
+    s = raw.strip()
+    if not s or "/" not in s:
+        raise ValueError(
+            f"Invalid NAT64 prefix {raw!r}: expected an IPv6 CIDR prefix "
+            "with length /32, /40, /48, /56, /64, or /96"
+        )
+    try:
+        net = ipaddress.ip_network(s, strict=False)
+    except ValueError as exc:
+        raise ValueError(f"Invalid NAT64 prefix {raw!r}: {exc}") from exc
+    if not isinstance(net, ipaddress.IPv6Network) or net.network_address.ipv4_mapped is not None:
+        raise ValueError(f"NAT64 prefix {raw!r} must be an IPv6 prefix")
+    if net.prefixlen not in _VALID_NAT64_PREFIX_LENGTHS:
+        raise ValueError(
+            f"NAT64 prefix {raw!r} has unsupported length /{net.prefixlen} "
+            "(RFC 6052 allows /32, /40, /48, /56, /64, or /96)"
+        )
+    return str(net)
+
+
 def canonical_bind_ip(addr: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     """Parse a host bind IP address and unmap IPv4-mapped IPv6 addresses."""
     ip = ipaddress.ip_address(addr.strip())
@@ -168,22 +157,19 @@ def canonical_bind_ip(addr: str) -> ipaddress.IPv4Address | ipaddress.IPv6Addres
 
 
 def bind_addresses_overlap(addr_a: str, addr_b: str) -> bool:
-    """Return True if two host bind addresses conflict on the same port and protocol."""
+    """Return True if two host bind addresses conflict on the same port and protocol.
+
+    ``quicksand-net`` binds IPv4 listeners with ``tcp4``/``udp4`` and IPv6
+    listeners with ``tcp6``/``udp6`` (IPv6-only, ``IPV6_V6ONLY=1``), so
+    ``0.0.0.0`` and ``::`` can coexist on the same port. After unmapping
+    IPv4-mapped IPv6 addresses, wildcard overlap applies only within the
+    same address family.
+    """
     ip_a = canonical_bind_ip(addr_a)
     ip_b = canonical_bind_ip(addr_b)
-    if ip_a == ip_b:
-        return True
-    # IPv6 unspecified (::) binds dual-stack by default in Go net.Listen,
-    # overlapping with both IPv6 and IPv4 listeners on the same port/protocol.
-    if (isinstance(ip_a, ipaddress.IPv6Address) and ip_a.is_unspecified) or (
-        isinstance(ip_b, ipaddress.IPv6Address) and ip_b.is_unspecified
-    ):
-        return True
-    return (
-        isinstance(ip_a, ipaddress.IPv4Address)
-        and isinstance(ip_b, ipaddress.IPv4Address)
-        and (ip_a.is_unspecified or ip_b.is_unspecified)
-    )
+    if type(ip_a) is not type(ip_b):
+        return False
+    return ip_a == ip_b or ip_a.is_unspecified or ip_b.is_unspecified
 
 
 def check_fixed_bind_conflicts(
@@ -330,8 +316,13 @@ class IngressRule(BaseModel):
     """Host-enforced ingress port forward into the guest with source-CIDR filtering.
 
     Set ``host_port=0`` to bind an OS-assigned ephemeral host port (retrieve the
-    allocated port via :meth:`Sandbox.list_ingress` or the :class:`IngressBinding`
-    returned by :meth:`Sandbox.add_ingress`).
+    allocated port via :meth:`NetworkController.list_ingress` or the
+    :class:`IngressBinding` returned by :meth:`NetworkController.add_ingress`).
+
+    IPv4 addresses bind ``tcp4``/``udp4`` and IPv6 addresses bind
+    ``tcp6``/``udp6`` (IPv6-only, ``IPV6_V6ONLY``). Use ``host_address="0.0.0.0"``
+    for all IPv4 interfaces, ``host_address="::"`` for all IPv6 interfaces, or
+    pair both rules on the same port for dual-family access.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -382,42 +373,160 @@ class IngressRule(BaseModel):
         return validate_ingress_id(v, allow_empty=True)
 
 
-class NetworkPolicy(BaseModel):
-    """Host-enforced network policy applied via the ``quicksand-net`` userspace stack.
+NetworkRule = EgressRule | IngressRule
+"""A rule entry inside a :class:`NetworkPolicy` (egress or ingress)."""
 
-    When set on :class:`SandboxConfig`, QEMU's guest NIC is attached to the
-    host-side ``quicksand-net`` stack instead of SLIRP. All egress, DNS, and
-    ingress traffic is filtered outside the VM so even root inside the guest
-    cannot bypass policy rules.
+
+class NetworkPolicy(BaseModel):
+    """Host-enforced network policy — an ordered container of ``EgressRule | IngressRule``.
+
+    All networked sandboxes run on the host-side ``quicksand-net`` userspace
+    network stack, enforcing egress, DNS, and ingress rules outside the VM so
+    even root inside the guest cannot bypass policy.
+
+    Built-in presets replace the former ``NetworkMode`` enum:
+
+    - :attr:`NetworkPolicy.NONE`: No guest NIC at all (air-gapped; 9p mounts only).
+    - :attr:`NetworkPolicy.MOUNTS_ONLY`: Default — mounts and ``Forward(Guest, Host)``
+      work, all internet egress is denied, and ``sb.network.update(...)`` can
+      modify rules at runtime.
+    - :attr:`NetworkPolicy.FULL`: Unrestricted internet access (``default_egress=ALLOW``,
+      ``block_private=False``, ``inspect_sni=False``).
+
+    Custom policies accept an ordered sequence or variadic list of rules::
+
+        policy = NetworkPolicy(
+            [
+                EgressRule(domains=["pypi.org", "*.pythonhosted.org"], ports=[443]),
+                IngressRule(id="web", guest_port=8000, host_port=0, allow_from=["127.0.0.1/32"]),
+            ]
+        )
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    NONE: ClassVar[NetworkPolicy]
+    MOUNTS_ONLY: ClassVar[NetworkPolicy]
+    FULL: ClassVar[NetworkPolicy]
+
+    rules: tuple[NetworkRule, ...] = ()
+    enabled: bool = True
+    """When ``False`` (:attr:`NetworkPolicy.NONE`), the VM boots without a NIC."""
     default_egress: RuleAction = RuleAction.DENY
-    egress: Sequence[EgressRule] = ()
-    ingress: Sequence[IngressRule] = ()
     block_private: bool = True
     """Block loopback, RFC1918, link-local / cloud IMDS (169.254.169.254),
     Azure WireServer (168.63.129.16), CGNAT, NAT64, multicast, and IPv6
     ULA/link-local addresses on resolved DNS targets (anti-DNS-rebinding SSRF)
     and on raw-IP egress unless matched by a specific private CIDR allow rule."""
+    nat64_prefixes: tuple[str, ...] = ()
+    """Optional RFC 6052 IPv6 NAT64 translation prefixes (``/32``, ``/40``,
+    ``/48``, ``/56``, ``/64``, or ``/96``) used by the host's DNS64/NAT64
+    network in addition to ``64:ff9b::/96`` and automatic RFC 7050
+    (``ipv4only.arpa.``) discovery. Embedded private IPv4 destinations under
+    these prefixes are classified as private when ``block_private=True``."""
     inspect_sni: bool = True
     """Verify TLS ClientHello SNI on port 443 and HTTP/1.x Host headers on
     port 80 match the resolved domain to prevent domain fronting, and block
     UDP/QUIC on ports 80 and 443 while enabled."""
 
-    @field_validator("egress")
+    @overload
+    def __init__(
+        self,
+        rules: Sequence[NetworkRule] = (),
+        /,
+        *,
+        enabled: bool = True,
+        default_egress: RuleAction = RuleAction.DENY,
+        block_private: bool = True,
+        nat64_prefixes: Sequence[str] = (),
+        inspect_sni: bool = True,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
+        *rules: NetworkRule,
+        enabled: bool = True,
+        default_egress: RuleAction = RuleAction.DENY,
+        block_private: bool = True,
+        nat64_prefixes: Sequence[str] = (),
+        inspect_sni: bool = True,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
+        *,
+        rules: Sequence[NetworkRule] = (),
+        enabled: bool = True,
+        default_egress: RuleAction = RuleAction.DENY,
+        block_private: bool = True,
+        nat64_prefixes: Sequence[str] = (),
+        inspect_sni: bool = True,
+    ) -> None: ...
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        if args:
+            if "rules" in kwargs:
+                raise TypeError("Cannot specify rules both positionally and by keyword")
+            if (
+                len(args) == 1
+                and isinstance(args[0], Sequence)
+                and not isinstance(args[0], (str, bytes, EgressRule, IngressRule))
+            ):
+                kwargs["rules"] = args[0]
+            else:
+                kwargs["rules"] = args
+        super().__init__(**kwargs)  # type: ignore[arg-type]
+
+    @field_validator("rules")
     @classmethod
-    def _freeze_egress(cls, v: Sequence[EgressRule]) -> tuple[EgressRule, ...]:
+    def _freeze_rules(cls, v: Sequence[NetworkRule]) -> tuple[NetworkRule, ...]:
         return tuple(v)
 
-    @field_validator("ingress")
+    @field_validator("nat64_prefixes")
     @classmethod
-    def _freeze_ingress(cls, v: Sequence[IngressRule]) -> tuple[IngressRule, ...]:
-        return tuple(v)
+    def _validate_nat64_prefixes(cls, v: Sequence[str]) -> tuple[str, ...]:
+        return tuple(_normalize_nat64_prefix(item) for item in v)
+
+    @property
+    def egress(self) -> tuple[EgressRule, ...]:
+        """Ordered :class:`EgressRule` entries in this policy."""
+        return tuple(r for r in self.rules if isinstance(r, EgressRule))
+
+    @property
+    def ingress(self) -> tuple[IngressRule, ...]:
+        """Ordered :class:`IngressRule` entries in this policy."""
+        return tuple(r for r in self.rules if isinstance(r, IngressRule))
+
+    def __len__(self) -> int:
+        return len(self.rules)
+
+    def __iter__(self) -> Iterator[NetworkRule]:  # type: ignore[override]  # ty: ignore[invalid-method-override]
+        return iter(self.rules)
+
+    @overload
+    def __getitem__(self, index: int) -> NetworkRule: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> tuple[NetworkRule, ...]: ...
+
+    def __getitem__(self, index: int | slice) -> NetworkRule | tuple[NetworkRule, ...]:
+        return self.rules[index]
+
+    def __contains__(self, item: object) -> bool:
+        return item in self.rules
 
     @model_validator(mode="after")
-    def _validate_ingress_ids(self) -> NetworkPolicy:
+    def _validate_policy(self) -> NetworkPolicy:
+        if not self.enabled:
+            if self.rules or self.default_egress is not RuleAction.DENY or self.nat64_prefixes:
+                raise ValueError(
+                    "NetworkPolicy with enabled=False (NetworkPolicy.NONE) cannot "
+                    "specify rules, nat64_prefixes, or default_egress=ALLOW."
+                )
+            return self
+
         seen: set[str] = set()
         for rule in self.ingress:
             if rule.id:
@@ -435,6 +544,15 @@ class NetworkPolicy(BaseModel):
                 "each host address/port/protocol may be bound only once."
             )
         return self
+
+
+NetworkPolicy.NONE = NetworkPolicy(enabled=False)
+NetworkPolicy.MOUNTS_ONLY = NetworkPolicy()
+NetworkPolicy.FULL = NetworkPolicy(
+    default_egress=RuleAction.ALLOW,
+    block_private=False,
+    inspect_sni=False,
+)
 
 
 class IngressBinding(BaseModel):
@@ -1320,26 +1438,22 @@ class SandboxConfig(BaseModel):
     """TCP forwards in either direction. ``Forward(Host(...), Guest(...))``
     exposes a guest port on the host; ``Forward(Guest(...), Host(...))`` exposes
     a host service inside the guest."""
-    network_mode: NetworkMode = NetworkMode.MOUNTS_ONLY
-    network_policy: NetworkPolicy | None = None
-    """Optional host-enforced egress/ingress policy powered by ``quicksand-net``.
-    When set, replaces QEMU SLIRP with the userspace network stack, governs all
-    egress regardless of ``network_mode`` (``MOUNTS_ONLY`` vs ``FULL``), and
-    supersedes ``host_dns_proxy`` (DNS resolves on the host via the OS resolver
-    on macOS/Windows, or Go's pure-Go ``/etc/hosts`` + ``/etc/resolv.conf``
-    resolver on Linux because the wheel binary is built with ``CGO_ENABLED=0``).
-    Incompatible with ``network_mode=NetworkMode.NONE``."""
+    network: NetworkPolicy = NetworkPolicy.MOUNTS_ONLY
+    """Host-enforced network policy powered by ``quicksand-net``.
+    Defaults to :attr:`NetworkPolicy.MOUNTS_ONLY` (mounts and
+    ``Forward(Guest, Host)`` work; internet egress denied; rules can be updated
+    at runtime via ``sb.network.update(...)``). Use :attr:`NetworkPolicy.NONE`
+    to omit the NIC entirely, :attr:`NetworkPolicy.FULL` for unrestricted
+    access, or pass a custom :class:`NetworkPolicy`."""
     extra_qemu_args: list[str] = []
     boot_timeout: float = Timeouts.BOOT_DEFAULT
     accel: Accelerator | Literal["auto"] | None = "auto"
     disk_size: str | None = None
     enable_display: bool = False
     host_dns_proxy: bool | None = None
-    """Route guest DNS through a host-side proxy that resolves via the OS
-    resolver. Fixes macOS VPN/split-DNS failures (see host/dns_proxy.py).
-    ``None`` (default) auto-enables on macOS hosts with ``network_mode=FULL``;
-    ``True``/``False`` force it on/off. No effect on Linux/Windows hosts, and
-    superseded when ``network_policy`` is set."""
+    """Deprecated no-op retained for compatibility. ``quicksand-net`` resolves
+    guest DNS natively on the host (OS resolver on macOS/Windows, pure-Go
+    ``/etc/hosts`` + ``/etc/resolv.conf`` resolver on Linux)."""
 
     @field_validator("memory")
     @classmethod
@@ -1361,24 +1475,15 @@ class SandboxConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_port_forwards(self) -> SandboxConfig:
-        if self.network_policy is not None and self.network_mode is NetworkMode.NONE:
-            raise ValueError(
-                "network_policy cannot be combined with network_mode=NetworkMode.NONE; "
-                "omit network_mode or use NetworkMode.MOUNTS_ONLY / NetworkMode.FULL."
-            )
-
         host_binds: list[tuple[str, int, str]] = []
         for f in self.host_forwards:
             candidate = (f.host.address, f.host.port, "tcp")
             for prev_addr, prev_port, prev_proto in host_binds:
-                if prev_port != candidate[1] or prev_proto != candidate[2]:
-                    continue
-                overlaps = (
-                    bind_addresses_overlap(prev_addr, candidate[0])
-                    if self.network_policy is not None
-                    else prev_addr == candidate[0]
-                )
-                if overlaps:
+                if (
+                    prev_port == candidate[1]
+                    and prev_proto == candidate[2]
+                    and bind_addresses_overlap(prev_addr, candidate[0])
+                ):
                     raise ValueError(
                         f"Duplicate host-to-guest Forward listening on {f.host.address}:"
                         f"{f.host.port} (conflicts with {prev_addr}:{prev_port}); "
@@ -1386,32 +1491,31 @@ class SandboxConfig(BaseModel):
                     )
             host_binds.append(candidate)
 
-        if self.network_policy is not None:
-            for rule in self.network_policy.ingress:
-                if rule.host_port == 0:
-                    continue
-                for prev_addr, prev_port, prev_proto in host_binds:
-                    if (
-                        prev_port == rule.host_port
-                        and prev_proto == rule.protocol
-                        and bind_addresses_overlap(prev_addr, rule.host_address)
-                    ):
-                        raise ValueError(
-                            f"Duplicate ingress listener on {rule.protocol}://"
-                            f"{rule.host_address}:{rule.host_port} "
-                            f"(conflicts with {prev_proto}://{prev_addr}:{prev_port}); "
-                            "each host address/port/protocol may be bound only once."
-                        )
-                host_binds.append((rule.host_address, rule.host_port, rule.protocol))
+        for rule in self.network.ingress:
+            if rule.host_port == 0:
+                continue
+            for prev_addr, prev_port, prev_proto in host_binds:
+                if (
+                    prev_port == rule.host_port
+                    and prev_proto == rule.protocol
+                    and bind_addresses_overlap(prev_addr, rule.host_address)
+                ):
+                    raise ValueError(
+                        f"Duplicate ingress listener on {rule.protocol}://"
+                        f"{rule.host_address}:{rule.host_port} "
+                        f"(conflicts with {prev_proto}://{prev_addr}:{prev_port}); "
+                        "each host address/port/protocol may be bound only once."
+                    )
+            host_binds.append((rule.host_address, rule.host_port, rule.protocol))
 
         guest_forwards = self.guest_forwards
         if not guest_forwards:
             return self
 
-        if self.network_mode is NetworkMode.NONE:
+        if not self.network.enabled:
             raise ValueError(
-                "Forward(Guest, Host) requires network_mode=FULL or MOUNTS_ONLY; "
-                "NetworkMode.NONE has no network device to tunnel through."
+                "Forward(Guest, Host) cannot be used with NetworkPolicy.NONE; "
+                "NetworkPolicy.NONE has no network device to tunnel through."
             )
 
         smb_tunnel = (NetworkConstants.GUESTFWD_SMB_IP, NetworkConstants.GUESTFWD_SMB_PORT)
@@ -1453,8 +1557,7 @@ class SandboxConfigParams(TypedDict, total=False):
     cpus: int
     mounts: list[Mount]
     port_forwards: list[Forward]
-    network_mode: NetworkMode
-    network_policy: NetworkPolicy | None
+    network: NetworkPolicy
     extra_qemu_args: list[str]
     boot_timeout: float
     accel: Accelerator | Literal["auto"] | None

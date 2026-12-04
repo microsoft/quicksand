@@ -23,7 +23,7 @@ from quicksand import (
     Guest,
     Host,
     IngressRule,
-    NetworkMode,
+    NetworkController,
     NetworkPolicy,
     NetworkProtocol,
     RuleAction,
@@ -83,13 +83,16 @@ class TestPolicyValidation:
         with pytest.raises(ValidationError):
             IngressRule.model_validate({"guest_port": 80, "guest_addr": "10.0.2.15"})
 
-        policy = NetworkPolicy(egress=[rule], ingress=[ing])
+        policy = NetworkPolicy([rule, ing])
+        assert isinstance(policy.rules, tuple)
         assert isinstance(policy.egress, tuple)
         assert isinstance(policy.ingress, tuple)
         with pytest.raises(ValidationError):
             policy.default_egress = RuleAction.ALLOW  # type: ignore[misc]
         with pytest.raises(ValidationError):
             NetworkPolicy.model_validate({"unknown_field": True})
+        with pytest.raises(ValidationError):
+            NetworkPolicy.model_validate({"egress": [rule]})
 
     def test_egress_rule_requires_selector(self):
         with pytest.raises(ValidationError, match="at least one domain or CIDR"):
@@ -148,55 +151,92 @@ class TestPolicyValidation:
     def test_network_policy_rejects_duplicate_ingress_ids(self):
         with pytest.raises(ValidationError, match="Duplicate ingress rule id"):
             NetworkPolicy(
-                ingress=[
+                [
                     IngressRule(id="dup", guest_port=8000, host_port=0),
                     IngressRule(id="dup", guest_port=8001, host_port=0),
                 ]
             )
 
+    def test_network_policy_container_forms_and_presets(self):
+        e1 = EgressRule(domains=["pypi.org"], ports=[443])
+        i1 = IngressRule(id="web", guest_port=8000, host_port=0)
+        e2 = EgressRule(action=RuleAction.DENY, domains=["bad.example"])
+
+        p_list = NetworkPolicy([e1, i1, e2])
+        p_varargs = NetworkPolicy(e1, i1, e2)
+        p_kw = NetworkPolicy(rules=[e1, i1, e2])
+        assert p_list == p_varargs == p_kw
+        assert len(p_list) == 3
+        assert list(p_list) == [e1, i1, e2]
+        assert p_list[0] == e1
+        assert p_list[1:] == (i1, e2)
+        assert i1 in p_list
+        assert p_list.egress == (e1, e2)
+        assert p_list.ingress == (i1,)
+
+        # Single positional rule works too.
+        p_single = NetworkPolicy(e1)
+        assert list(p_single) == [e1]
+
+        # Reject passing rules both positionally and by keyword.
+        with pytest.raises(TypeError, match="both positionally and by keyword"):
+            NetworkPolicy([e1], rules=[e2])  # ty: ignore[no-matching-overload]
+
+        # model_dump / model_validate roundtrip preserves ordered mixed rules.
+        dumped = p_list.model_dump()
+        restored = NetworkPolicy.model_validate(dumped)
+        assert restored == p_list
+
+        # Presets replace NetworkMode.
+        assert NetworkPolicy.NONE.enabled is False
+        assert NetworkPolicy.MOUNTS_ONLY.enabled is True
+        assert NetworkPolicy.MOUNTS_ONLY.default_egress is RuleAction.DENY
+        assert len(NetworkPolicy.MOUNTS_ONLY) == 0
+        assert NetworkPolicy.FULL.enabled is True
+        assert NetworkPolicy.FULL.default_egress is RuleAction.ALLOW
+        assert NetworkPolicy.FULL.block_private is False
+        assert NetworkPolicy.FULL.inspect_sni is False
+
+        # NetworkPolicy(enabled=False) rejects rules, default_egress=ALLOW, and nat64_prefixes.
+        with pytest.raises(ValidationError, match="enabled=False"):
+            NetworkPolicy([e1], enabled=False)
+        with pytest.raises(ValidationError, match="enabled=False"):
+            NetworkPolicy(enabled=False, default_egress=RuleAction.ALLOW)
+        with pytest.raises(ValidationError, match="enabled=False"):
+            NetworkPolicy(enabled=False, nat64_prefixes=["2606:4700:6464::/96"])
+
 
 class TestSandboxConfigNetworkPolicy:
     """SandboxConfig integration with NetworkPolicy."""
 
-    def test_rejects_network_mode_none(self):
-        with pytest.raises(ValidationError, match=r"NetworkMode\.NONE"):
-            SandboxConfig(
-                image="alpine",
-                network_mode=NetworkMode.NONE,
-                network_policy=NetworkPolicy(),
-            )
+    def test_default_is_mounts_only_and_presets_work(self):
+        cfg_default = SandboxConfig(image="alpine")
+        assert cfg_default.network == NetworkPolicy.MOUNTS_ONLY
 
-    def test_allows_default_and_full_network_mode(self):
-        cfg_default = SandboxConfig(image="alpine", network_policy=NetworkPolicy())
-        assert cfg_default.network_mode is NetworkMode.MOUNTS_ONLY
-        assert cfg_default.network_policy is not None
+        cfg_none = SandboxConfig(image="alpine", network=NetworkPolicy.NONE)
+        assert cfg_none.network == NetworkPolicy.NONE
 
-        cfg_full = SandboxConfig(
-            image="alpine",
-            network_mode=NetworkMode.FULL,
-            network_policy=NetworkPolicy(default_egress=RuleAction.ALLOW),
-        )
-        assert cfg_full.network_mode is NetworkMode.FULL
+        cfg_full = SandboxConfig(image="alpine", network=NetworkPolicy.FULL)
+        assert cfg_full.network == NetworkPolicy.FULL
 
     def test_allows_multiple_ephemeral_ingress_ports(self):
         cfg = SandboxConfig(
             image="alpine",
-            network_policy=NetworkPolicy(
-                ingress=[
+            network=NetworkPolicy(
+                [
                     IngressRule(guest_port=8000, host_port=0),
                     IngressRule(guest_port=8001, host_port=0),
                 ]
             ),
         )
-        assert cfg.network_policy is not None
-        assert len(cfg.network_policy.ingress) == 2
+        assert len(cfg.network.ingress) == 2
 
     def test_rejects_duplicate_ingress_host_ports(self):
         with pytest.raises(ValidationError, match="Duplicate ingress listener"):
             SandboxConfig(
                 image="alpine",
-                network_policy=NetworkPolicy(
-                    ingress=[
+                network=NetworkPolicy(
+                    [
                         IngressRule(guest_port=8000, host_port=18080),
                         IngressRule(guest_port=8001, host_port=18080),
                     ]
@@ -208,23 +248,20 @@ class TestSandboxConfigNetworkPolicy:
             SandboxConfig(
                 image="alpine",
                 port_forwards=[Forward(Host(18080), Guest(80))],
-                network_policy=NetworkPolicy(
-                    ingress=[IngressRule(guest_port=8000, host_port=18080)]
-                ),
+                network=NetworkPolicy([IngressRule(guest_port=8000, host_port=18080)]),
             )
 
     def test_allows_same_port_for_different_protocols(self):
         cfg = SandboxConfig(
             image="alpine",
-            network_policy=NetworkPolicy(
-                ingress=[
+            network=NetworkPolicy(
+                [
                     IngressRule(guest_port=5353, host_port=15353, protocol="tcp"),
                     IngressRule(guest_port=5353, host_port=15353, protocol="udp"),
                 ]
             ),
         )
-        assert cfg.network_policy is not None
-        assert len(cfg.network_policy.ingress) == 2
+        assert len(cfg.network.ingress) == 2
 
 
 class TestQemuNetdevStreamArgs:
@@ -234,7 +271,7 @@ class TestQemuNetdevStreamArgs:
         self,
         endpoint: NetStackEndpoint | None,
         *,
-        policy: NetworkPolicy | None = None,
+        policy: NetworkPolicy = NetworkPolicy.MOUNTS_ONLY,
     ) -> list[str]:
         platform = get_platform_config()
         runtime = RuntimeInfo(
@@ -242,10 +279,9 @@ class TestQemuNetdevStreamArgs:
             qemu_img=Path("/usr/bin/qemu-img"),
             runtime_dir=Path("/usr/bin"),
         )
-        effective_policy = policy if policy is not None else (NetworkPolicy() if endpoint else None)
         config = SandboxConfig(
             image="alpine",
-            network_policy=effective_policy,
+            network=policy,
         )
         return platform.build_qemu_command(
             config=config,
@@ -270,25 +306,24 @@ class TestQemuNetdevStreamArgs:
         idx = cmd.index("-netdev")
         assert cmd[idx + 1] == "stream,id=net0,addr.type=inet,addr.host=127.0.0.1,addr.port=45678"
 
-    def test_none_endpoint_keeps_slirp_unchanged(self):
-        cmd = self._build_cmd(None)
-        idx = cmd.index("-netdev")
-        assert cmd[idx + 1].startswith("user,id=net0,restrict=on,")
+    def test_network_none_emits_nic_none(self):
+        cmd = self._build_cmd(None, policy=NetworkPolicy.NONE)
+        idx = cmd.index("-nic")
+        assert cmd[idx + 1] == "none"
+        assert "-netdev" not in cmd
 
-    def test_policy_without_endpoint_fails_closed(self):
-        with pytest.raises(ValueError, match="netstack_endpoint is required"):
-            self._build_cmd(None, policy=NetworkPolicy())
+    def test_enabled_network_without_endpoint_fails_closed(self):
+        for preset in (NetworkPolicy.MOUNTS_ONLY, NetworkPolicy.FULL):
+            with pytest.raises(ValueError, match="netstack_endpoint is required"):
+                self._build_cmd(None, policy=preset)
 
 
 class TestWireSerializationAndMixinGuards:
-    """Wire serialization, SMB TCP stop behavior, and unstarted Sandbox guard errors."""
+    """Wire serialization, SMB TCP stop behavior, and NetworkController guard errors."""
 
     def test_wire_serialization_matches_go_contract(self):
         policy = NetworkPolicy(
-            default_egress=RuleAction.DENY,
-            block_private=True,
-            inspect_sni=False,
-            egress=[
+            [
                 EgressRule(
                     action=RuleAction.ALLOW,
                     domains=["pypi.org"],
@@ -296,10 +331,15 @@ class TestWireSerializationAndMixinGuards:
                     protocol=NetworkProtocol.TCP,
                 )
             ],
+            default_egress=RuleAction.DENY,
+            block_private=True,
+            nat64_prefixes=["2606:4700:6464::1/96"],
+            inspect_sni=False,
         )
         assert _serialize_policy(policy) == {
             "default_egress": "deny",
             "block_private": True,
+            "nat64_prefixes": ["2606:4700:6464::/96"],
             "inspect_sni": False,
             "egress": [
                 {
@@ -344,18 +384,29 @@ class TestWireSerializationAndMixinGuards:
         assert server._accept_thread is None
 
     @pytest.mark.asyncio
-    async def test_sandbox_network_methods_reject_unstarted_sandbox(self):
-        sb = Sandbox(image="alpine", network_policy=NetworkPolicy())
-        with pytest.raises(RuntimeError, match="network_policy"):
-            await sb.update_network_policy(NetworkPolicy())
-        with pytest.raises(RuntimeError, match="network_policy"):
-            await sb.add_ingress(IngressRule(guest_port=80))
-        with pytest.raises(RuntimeError, match="network_policy"):
-            await sb.remove_ingress("web")
-        with pytest.raises(RuntimeError, match="network_policy"):
-            await sb.list_ingress()
-        with pytest.raises(RuntimeError, match="network_policy"):
-            await sb.get_network_events()
+    async def test_sandbox_network_controller_guards(self):
+        sb = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+        assert isinstance(sb.network, NetworkController)
+        assert sb.network.policy == NetworkPolicy.MOUNTS_ONLY
+        with pytest.raises(RuntimeError, match="running"):
+            await sb.network.update(NetworkPolicy.FULL)
+        with pytest.raises(ValueError, match=r"NetworkPolicy\.NONE"):
+            await sb.network.update(NetworkPolicy.NONE)
+        with pytest.raises(RuntimeError, match="running"):
+            await sb.network.add_ingress(IngressRule(guest_port=80))
+        with pytest.raises(RuntimeError, match="running"):
+            await sb.network.remove_ingress("web")
+        with pytest.raises(RuntimeError, match="running"):
+            await sb.network.list_ingress()
+        with pytest.raises(RuntimeError, match="running"):
+            await sb.network.events()
+
+        sb_none = Sandbox(image="alpine", network=NetworkPolicy.NONE)
+        assert sb_none.network.policy == NetworkPolicy.NONE
+        with pytest.raises(RuntimeError, match=r"NetworkPolicy\.NONE"):
+            await sb_none.network.list_ingress()
+        with pytest.raises(RuntimeError, match=r"NetworkPolicy\.NONE"):
+            await sb_none.network.events()
 
 
 class TestHostNetStackLive:
@@ -384,8 +435,10 @@ class TestHostNetStackLive:
         work_dir.mkdir(parents=True)
 
         policy = NetworkPolicy(
-            egress=[EgressRule(domains=["example.com"], ports=[443])],
-            ingress=[IngressRule(id="init-web", guest_port=8000, host_port=0)],
+            [
+                EgressRule(domains=["example.com"], ports=[443]),
+                IngressRule(id="init-web", guest_port=8000, host_port=0),
+            ]
         )
         stack = HostNetStack(
             policy,
@@ -443,8 +496,10 @@ class TestHostNetStackLive:
 
             # Live policy update reconciles policy.ingress while keeping hostfwd-0 intact.
             updated = NetworkPolicy(
-                egress=[EgressRule(domains=["pypi.org"], ports=[443])],
-                ingress=[IngressRule(id="updated-web", guest_port=8001, host_port=0)],
+                [
+                    EgressRule(domains=["pypi.org"], ports=[443]),
+                    IngressRule(id="updated-web", guest_port=8001, host_port=0),
+                ]
             )
             await stack.update_policy(updated)
             assert stack.policy == updated
@@ -454,18 +509,23 @@ class TestHostNetStackLive:
             # Removing a policy-managed ingress rule then reapplying the same policy
             # must reconcile against live bindings and re-open the removed listener.
             await stack.remove_ingress("updated-web")
+            assert stack.policy.ingress == ()
             assert {b.id for b in await stack.list_ingress()} == {"hostfwd-0"}
             await stack.update_policy(updated)
             assert {b.id for b in await stack.list_ingress()} == {"updated-web", "hostfwd-0"}
 
             # Concurrent update_policy calls serialize cleanly without leaving orphaned listeners.
             p_a = NetworkPolicy(
-                egress=[EgressRule(domains=["a.example"], ports=[443])],
-                ingress=[IngressRule(id="ing-a", guest_port=8010, host_port=0)],
+                [
+                    EgressRule(domains=["a.example"], ports=[443]),
+                    IngressRule(id="ing-a", guest_port=8010, host_port=0),
+                ]
             )
             p_b = NetworkPolicy(
-                egress=[EgressRule(domains=["b.example"], ports=[443])],
-                ingress=[IngressRule(id="ing-b", guest_port=8011, host_port=0)],
+                [
+                    EgressRule(domains=["b.example"], ports=[443]),
+                    IngressRule(id="ing-b", guest_port=8011, host_port=0),
+                ]
             )
             await asyncio.gather(stack.update_policy(p_a), stack.update_policy(p_b))
             final_ids = {b.id for b in await stack.list_ingress()}
@@ -530,7 +590,7 @@ class TestHostNetStackLive:
     async def test_sandbox_start_runs_launch_off_event_loop_and_cancels_cleanly(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
-        sb = Sandbox(image="alpine", network_policy=NetworkPolicy())
+        sb = Sandbox(image="alpine", network=NetworkPolicy())
         monkeypatch.setattr(sb, "_resolve_image", lambda: None)
         monkeypatch.setattr(sb, "_detect_accelerator", lambda: None)
         monkeypatch.setattr(sb, "_load_runtime", lambda: None)
@@ -607,9 +667,7 @@ class TestHostNetStackLive:
         monkeypatch.setattr(stack, "_request", _fake_request)
 
         with pytest.raises(ValueError, match="collides with a reserved"):
-            await stack.update_policy(
-                NetworkPolicy(ingress=[IngressRule(id="hostfwd-0", guest_port=9090)])
-            )
+            await stack.update_policy(NetworkPolicy([IngressRule(id="hostfwd-0", guest_port=9090)]))
         assert calls == []
 
     @pytest.mark.asyncio
@@ -647,7 +705,7 @@ class TestHostNetStackLive:
                     raise TimeoutError("lost POST response after commit")
                 return binding
             if method == "DELETE" and path.startswith("/ingress/"):
-                rule_id = path.removeprefix("/ingress/")
+                rule_id = path.removeprefix("/ingress/").split("?", 1)[0]
                 if rule_id not in sidecar_bindings:
                     raise RuntimeError(f"404 not found {rule_id}")
                 del sidecar_bindings[rule_id]
@@ -662,7 +720,7 @@ class TestHostNetStackLive:
         web_rule = IngressRule(id="web", guest_port=8000, allow_from=["127.0.0.1/32"])
         # 1. Lost POST ack: sidecar committed "web", caller timed out.
         with pytest.raises(TimeoutError, match="lost POST"):
-            await stack.update_policy(NetworkPolicy(ingress=[web_rule]))
+            await stack.update_policy(NetworkPolicy([web_rule]))
         assert "web" in sidecar_bindings
 
         # Subsequent update to empty ingress reconciles against GET /ingress and deletes "web".
@@ -670,7 +728,7 @@ class TestHostNetStackLive:
         assert sidecar_bindings == {}
 
         # 2. Lost DELETE ack: sidecar deleted "web", caller timed out.
-        await stack.update_policy(NetworkPolicy(ingress=[web_rule]))
+        await stack.update_policy(NetworkPolicy([web_rule]))
         assert "web" in sidecar_bindings
         fail_next["op"] = "DELETE"
         with pytest.raises(TimeoutError, match="lost DELETE"):
@@ -685,7 +743,7 @@ class TestHostNetStackLive:
     async def test_sandbox_start_cancellation_joins_worker_before_cleanup(
         self, monkeypatch: pytest.MonkeyPatch
     ):
-        sb = Sandbox(image="alpine", network_policy=NetworkPolicy())
+        sb = Sandbox(image="alpine", network=NetworkPolicy())
         monkeypatch.setattr(sb, "_resolve_image", lambda: None)
         monkeypatch.setattr(sb, "_detect_accelerator", lambda: None)
         monkeypatch.setattr(sb, "_load_runtime", lambda: None)
@@ -849,7 +907,7 @@ class TestRound4PythonHardening:
                 sidecar_bindings[rule_id] = binding
                 return binding
             if method == "DELETE" and path.startswith("/ingress/"):
-                rule_id = path.removeprefix("/ingress/")
+                rule_id = path.removeprefix("/ingress/").split("?", 1)[0]
                 sidecar_bindings.pop(rule_id, None)
                 return {"status": "deleted"}
             raise AssertionError(f"Unexpected request: {method} {path}")
@@ -860,15 +918,17 @@ class TestRound4PythonHardening:
         with pytest.raises(_NetStackHTTPError, match="already exists"):
             await stack.update_policy(
                 NetworkPolicy(
-                    egress=[EgressRule(domains=["new.example"], ports=[443])],
-                    ingress=[IngressRule(id="dyn", guest_port=8080)],
+                    [
+                        EgressRule(domains=["new.example"], ports=[443]),
+                        IngressRule(id="dyn", guest_port=8080),
+                    ]
                 )
             )
         assert put_calls == []
         assert stack.policy.egress == ()
 
         # 2. Anonymous policy ingress rule auto-ID skips occupied dynamic "policy-ing-1".
-        await stack.update_policy(NetworkPolicy(ingress=[IngressRule(guest_port=8080)]))
+        await stack.update_policy(NetworkPolicy([IngressRule(guest_port=8080)]))
         assert "policy-ing-2" in sidecar_bindings
         assert "policy-ing-1" in sidecar_bindings  # dynamic binding untouched
 
@@ -878,24 +938,19 @@ class TestRound4PythonHardening:
         new_egress = [EgressRule(domains=["applied.example"], ports=[443])]
         with pytest.raises(_NetStackHTTPError, match="bind failed"):
             await stack.update_policy(
-                NetworkPolicy(
-                    egress=new_egress,
-                    ingress=[IngressRule(id="web2", guest_port=8081)],
-                )
+                NetworkPolicy([*new_egress, IngressRule(id="web2", guest_port=8081)])
             )
         assert stack.policy.egress == tuple(new_egress)
         await stack.add_ingress(IngressRule(id="web2", guest_port=8081))
         assert "web2" in sidecar_bindings
         # Future update_policy() must NOT delete dynamically added "web2".
-        await stack.update_policy(NetworkPolicy(egress=new_egress))
+        await stack.update_policy(NetworkPolicy(new_egress))
         assert "web2" in sidecar_bindings
 
         # 4. Transport timeout before commit followed by dynamic add_ingress() clears ownership.
         fail_post_mode["mode"] = "timeout_uncommitted"
         with pytest.raises(TimeoutError):
-            await stack.update_policy(
-                NetworkPolicy(ingress=[IngressRule(id="web3", guest_port=8082)])
-            )
+            await stack.update_policy(NetworkPolicy([IngressRule(id="web3", guest_port=8082)]))
         await stack.add_ingress(IngressRule(id="web3", guest_port=8082))
         await stack.update_policy(NetworkPolicy())
         assert "web3" in sidecar_bindings
@@ -974,7 +1029,7 @@ class TestRound4PythonHardening:
     ):
         sb = Sandbox(
             image="alpine",
-            network_policy=NetworkPolicy(),
+            network=NetworkPolicy(),
             host_dns_proxy=True,
         )
         sb._temp_dir = tmp_path
@@ -1020,7 +1075,7 @@ class TestRound5Hardening:
                 EgressRule(domains=[bad])
 
     def test_canonical_and_wildcard_ingress_bind_conflict_detection(self):
-        # Overlapping canonical and wildcard fixed binds must fail validation.
+        # Overlapping same-family canonical and wildcard fixed binds must fail validation.
         conflict_pairs = [
             ("0.0.0.0", "127.0.0.1"),
             ("127.0.0.1", "0.0.0.0"),
@@ -1028,13 +1083,11 @@ class TestRound5Hardening:
             ("::ffff:127.0.0.1", "127.0.0.1"),
             ("::ffff:127.0.0.1", "0.0.0.0"),
             ("::", "::1"),
-            ("::", "127.0.0.1"),
-            ("::", "0.0.0.0"),
         ]
         for addr_a, addr_b in conflict_pairs:
             with pytest.raises(ValidationError, match="Duplicate ingress listener"):
                 NetworkPolicy(
-                    ingress=[
+                    [
                         IngressRule(id="a", host_address=addr_a, host_port=8080, guest_port=80),
                         IngressRule(id="b", host_address=addr_b, host_port=8080, guest_port=81),
                     ]
@@ -1045,18 +1098,18 @@ class TestRound5Hardening:
             SandboxConfig(
                 image="alpine",
                 port_forwards=[Forward(Host("0.0.0.0:8080"), Guest(80))],
-                network_policy=NetworkPolicy(
-                    ingress=[
-                        IngressRule(id="a", host_address="127.0.0.1", host_port=8080, guest_port=81)
-                    ]
+                network=NetworkPolicy(
+                    [IngressRule(id="a", host_address="127.0.0.1", host_port=8080, guest_port=81)]
                 ),
             )
 
-        # Non-overlapping pairs and multiple ephemeral host_port=0 rules remain valid.
+        # Non-overlapping pairs (including IPv4 wildcard + IPv6-only :: on same port,
+        # because quicksand-net binds :: with tcp6/udp6 IPV6_V6ONLY) and multiple
+        # ephemeral host_port=0 rules remain valid.
         ok = NetworkPolicy(
-            ingress=[
-                IngressRule(id="v4", host_address="127.0.0.1", host_port=8080, guest_port=80),
-                IngressRule(id="v6", host_address="::1", host_port=8080, guest_port=81),
+            [
+                IngressRule(id="v4", host_address="0.0.0.0", host_port=8080, guest_port=80),
+                IngressRule(id="v6", host_address="::", host_port=8080, guest_port=81),
                 IngressRule(
                     id="udp",
                     host_address="0.0.0.0",
@@ -1069,6 +1122,14 @@ class TestRound5Hardening:
             ]
         )
         assert len(ok.ingress) == 5
+
+        ok_v4_loopback_and_v6_any = NetworkPolicy(
+            [
+                IngressRule(id="v4", host_address="127.0.0.1", host_port=8080, guest_port=80),
+                IngressRule(id="v6", host_address="::", host_port=8080, guest_port=81),
+            ]
+        )
+        assert len(ok_v4_loopback_and_v6_any.ingress) == 2
 
     @pytest.mark.asyncio
     async def test_update_policy_preflight_fixed_bind_conflict_before_put_policy(
@@ -1089,8 +1150,10 @@ class TestRound5Hardening:
             fixed_port = probe.getsockname()[1]
 
         init_policy = NetworkPolicy(
-            egress=[EgressRule(domains=["initial.example"], ports=[443])],
-            ingress=[IngressRule(id="init-web", guest_port=8000, host_port=0)],
+            [
+                EgressRule(domains=["initial.example"], ports=[443]),
+                IngressRule(id="init-web", guest_port=8000, host_port=0),
+            ]
         )
         stack = HostNetStack(init_policy, tmp_path / "work", binary_path=binary)
         stack.start()
@@ -1110,15 +1173,15 @@ class TestRound5Hardening:
             with pytest.raises(ValueError, match="conflicts with existing listener"):
                 await stack.update_policy(
                     NetworkPolicy(
-                        egress=[EgressRule(domains=["should-not-apply.example"], ports=[443])],
-                        ingress=[
+                        [
+                            EgressRule(domains=["should-not-apply.example"], ports=[443]),
                             IngressRule(
                                 id="clash",
                                 host_address="0.0.0.0",
                                 host_port=fixed_port,
                                 guest_port=8001,
-                            )
-                        ],
+                            ),
+                        ]
                     )
                 )
 
@@ -1129,11 +1192,11 @@ class TestRound5Hardening:
 
             # Multiple ephemeral host_port=0 rules still succeed cleanly.
             ephemeral_policy = NetworkPolicy(
-                egress=[EgressRule(domains=["ok.example"], ports=[443])],
-                ingress=[
+                [
+                    EgressRule(domains=["ok.example"], ports=[443]),
                     IngressRule(id="e1", guest_port=8001, host_port=0),
                     IngressRule(id="e2", guest_port=8002, host_port=0),
-                ],
+                ]
             )
             await stack.update_policy(ephemeral_policy)
             assert {b.id for b in await stack.list_ingress()} == {"e1", "e2", dyn.id}
@@ -1171,13 +1234,13 @@ class TestRound5Hardening:
 
         monkeypatch.setattr(stack, "_request", _fake_request)
 
-        p1 = NetworkPolicy(egress=[EgressRule(domains=["first.example"], ports=[443])])
+        p1 = NetworkPolicy([EgressRule(domains=["first.example"], ports=[443])])
         with pytest.raises(TimeoutError, match="lost PUT"):
             await stack.update_policy(p1)
 
         # Next update_policy reconciles against GET /policy, adopts p1's egress before
         # running preflight, and sends generation 3.
-        p2 = NetworkPolicy(egress=[EgressRule(domains=["second.example"], ports=[443])])
+        p2 = NetworkPolicy([EgressRule(domains=["second.example"], ports=[443])])
         await stack.update_policy(p2)
         assert sent_generations == [2, 3]
         assert stack.policy == p2
@@ -1270,3 +1333,215 @@ class TestRound5Hardening:
                 reaper_a.wait(timeout=5)
             stack_a.stop()
             stack_b.stop()
+
+
+class TestRound6Hardening:
+    """Regression tests for Round 6: NAT64 prefixes, fencing, startup timeout, policy sync."""
+
+    def test_nat64_prefixes_validation_and_normalization(self):
+        p = NetworkPolicy(
+            nat64_prefixes=[
+                "64:ff9b::1/96",
+                "2606:4700:6464::/96",
+                "2606:4700:6464:1::/64",
+                "2606:4700:6400::/56",
+                "2606:4700:6400::/48",
+                "2606:4700::/40",
+                "2606:4700::/32",
+            ]
+        )
+        assert p.nat64_prefixes == (
+            "64:ff9b::/96",
+            "2606:4700:6464::/96",
+            "2606:4700:6464:1::/64",
+            "2606:4700:6400::/56",
+            "2606:4700:6400::/48",
+            "2606:4700::/40",
+            "2606:4700::/32",
+        )
+
+        for bad in ("192.0.2.0/24", "2606:4700:6464::/80", "2606:4700:6464::1/128", "not-a-cidr"):
+            with pytest.raises(ValidationError):
+                NetworkPolicy(nat64_prefixes=[bad])
+
+    @pytest.mark.asyncio
+    async def test_host_netstack_rejects_network_policy_none(self, tmp_path: Path):
+        with pytest.raises(ValueError, match=r"NetworkPolicy\.NONE"):
+            HostNetStack(NetworkPolicy.NONE, tmp_path)
+
+        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path)
+        with pytest.raises(ValueError, match=r"NetworkPolicy\.NONE"):
+            await stack.update_policy(NetworkPolicy.NONE)
+
+    @pytest.mark.asyncio
+    async def test_update_policy_fences_ingress_mutations_and_rereads_after_put(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        stack = HostNetStack(
+            NetworkPolicy([IngressRule(id="old", guest_port=8000)]),
+            tmp_path,
+        )
+        stack._managed_policy_ids.add("old")
+        stack._policy_ingress["old"] = IngressRule(id="old", guest_port=8000)
+        stack._policy_generation = 1
+
+        trace: list[tuple[str, str, object]] = []
+        sidecar: dict[str, dict[str, object]] = {
+            "old": {
+                "id": "old",
+                "protocol": "tcp",
+                "host_address": "127.0.0.1",
+                "host_port": 41000,
+                "guest_address": "10.0.2.15",
+                "guest_port": 8000,
+                "allow_from": [],
+            }
+        }
+
+        async def _fake_request(
+            method: str, path: str, *, json_body: dict[str, object] | None = None
+        ) -> object:
+            trace.append((method, path, json_body.get("policy_generation") if json_body else None))
+            if method == "GET" and path == "/ingress":
+                return {"ingress": list(sidecar.values())}
+            if method == "PUT" and path == "/policy":
+                return {"status": "ok"}
+            if method == "DELETE" and path.startswith("/ingress/"):
+                rule_id = path.removeprefix("/ingress/").split("?", 1)[0]
+                sidecar.pop(rule_id, None)
+                return {"status": "deleted"}
+            if method == "POST" and path == "/ingress":
+                assert json_body is not None
+                rule_id = str(json_body["id"])
+                binding = {
+                    "id": rule_id,
+                    "protocol": json_body["protocol"],
+                    "host_address": json_body["host_address"],
+                    "host_port": 41001,
+                    "guest_address": "10.0.2.15",
+                    "guest_port": json_body["guest_port"],
+                    "allow_from": [],
+                }
+                sidecar[rule_id] = binding
+                return binding
+            raise AssertionError(f"Unexpected request: {method} {path}")
+
+        monkeypatch.setattr(stack, "_request", _fake_request)
+
+        new_policy = NetworkPolicy(
+            [
+                EgressRule(domains=["pypi.org"], ports=[443]),
+                IngressRule(id="new", guest_port=8001),
+            ]
+        )
+        await stack.update_policy(new_policy)
+
+        # Must preflight GET /ingress, commit PUT /policy, then re-read GET /ingress
+        # AFTER PUT /policy, and fence both DELETE and POST with policy_generation=2.
+        assert trace == [
+            ("GET", "/ingress", None),
+            ("PUT", "/policy", None),
+            ("GET", "/ingress", None),
+            ("DELETE", "/ingress/old?policy_generation=2", None),
+            ("POST", "/ingress", 2),
+        ]
+
+        # remove_ingress must also update stack.policy.ingress while keeping egress.
+        await stack.remove_ingress("new")
+        assert stack.policy.ingress == ()
+        assert stack.policy.egress == new_policy.egress
+
+    @pytest.mark.asyncio
+    async def test_live_sidecar_rejects_stale_policy_generation_on_ingress(self, tmp_path: Path):
+        from quicksand_core.host.netstack import _NetStackHTTPError
+        from quicksand_net import get_binary_path
+
+        try:
+            binary = get_binary_path()
+        except FileNotFoundError:
+            if os.environ.get("QUICKSAND_NET_REQUIRE_LIVE") == "1":
+                raise
+            pytest.skip("quicksand-net binary not built in this environment")
+
+        stack = HostNetStack(
+            NetworkPolicy([IngressRule(id="live-ing", guest_port=8000, host_port=0)]),
+            tmp_path / "work",
+            binary_path=binary,
+        )
+        stack.start()
+        try:
+            await stack.update_policy(
+                NetworkPolicy(
+                    [
+                        EgressRule(domains=["example.com"], ports=[443]),
+                        IngressRule(id="live-ing", guest_port=8000, host_port=0),
+                    ]
+                )
+            )
+            current_gen = await stack.get_policy_generation()
+            assert current_gen >= 2
+
+            # Stale policy_generation on POST /ingress must be rejected with 409 Conflict.
+            with pytest.raises(_NetStackHTTPError) as post_exc:
+                await stack._request(
+                    "POST",
+                    "/ingress",
+                    json_body=_serialize_ingress(
+                        IngressRule(id="stale-ing", guest_port=8001, host_port=0),
+                        rule_id="stale-ing",
+                        policy_generation=current_gen - 1,
+                    ),
+                )
+            assert post_exc.value.status_code == 409
+
+            # Stale policy_generation on DELETE /ingress/<id> must be rejected with 409 Conflict.
+            with pytest.raises(_NetStackHTTPError) as del_exc:
+                await stack._request(
+                    "DELETE",
+                    f"/ingress/live-ing?policy_generation={current_gen - 1}",
+                )
+            assert del_exc.value.status_code == 409
+            assert {b.id for b in await stack.list_ingress()} == {"live-ing"}
+        finally:
+            stack.stop()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable stub script")
+    def test_start_enforces_shared_deadline_and_stop_unblocks_stalled_stdin(self, tmp_path: Path):
+        # Create a fake executable that sleeps forever without reading stdin or writing stdout.
+        # Use `exec` so SIGTERM terminates the process directly rather than leaving a grandchild.
+        stub = tmp_path / "stalled-net"
+        stub.write_text("#!/bin/sh\nexec sleep 30\n", encoding="utf-8")
+        stub.chmod(0o755)
+
+        # Large policy (>1MB) so stdin write would block in a full OS pipe buffer if unbounded.
+        big_rules = [EgressRule(domains=[f"h{i}.example.com"]) for i in range(4000)]
+        policy = NetworkPolicy(big_rules)
+
+        # 1. Timeout enforces shared deadline even when stdin never drains.
+        stack1 = HostNetStack(policy, tmp_path / "w1", binary_path=stub)
+        (tmp_path / "w1").mkdir()
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError, match="did not report readiness"):
+            stack1.start(timeout=0.4)
+        assert time.monotonic() - t0 < 2.5
+
+        # 2. Concurrent stop() unblocks start() promptly without deadlocking on _lifecycle_lock.
+        stack2 = HostNetStack(policy, tmp_path / "w2", binary_path=stub)
+        (tmp_path / "w2").mkdir()
+        errors: list[BaseException] = []
+
+        def _run_start() -> None:
+            try:
+                stack2.start(timeout=10.0)
+            except BaseException as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=_run_start)
+        t.start()
+        time.sleep(0.15)
+        t_stop = time.monotonic()
+        stack2.stop()
+        t.join(timeout=3.0)
+        assert not t.is_alive()
+        assert time.monotonic() - t_stop < 2.5
+        assert errors

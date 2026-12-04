@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -335,76 +336,122 @@ func asciiLower(s string) string {
 	return string(b)
 }
 
-func normalizeAuthorityHost(raw string) (string, error) {
-	val := strings.TrimSpace(raw)
-	if val == "" {
-		return "", errors.New("empty HTTP host")
+// trimHTTPOWS trims only RFC 9110 optional whitespace (SP 0x20 and HTAB 0x09),
+// matching Go's net/http header parser without silently stripping vertical tab,
+// form feed, or Unicode whitespace characters (e.g. U+00A0, U+2003).
+func trimHTTPOWS(s string) string {
+	start := 0
+	for start < len(s) && (s[start] == ' ' || s[start] == '\t') {
+		start++
 	}
-	// Reject non-ASCII bytes and control/whitespace characters on the wire so
-	// policy checks and Go's net/http serializer always see the exact same
-	// ASCII authority (preventing PunycodeHostPort rewrites after authorization).
+	end := len(s)
+	for end > start && (s[end-1] == ' ' || s[end-1] == '\t') {
+		end--
+	}
+	return s[start:end]
+}
+
+// parseAuthorityHost validates an HTTP Host/authority value using strict RFC 9110
+// OWS trimming and pure-ASCII byte validation (preventing Go's net/http from
+// rewriting non-ASCII/whitespace bytes via PunycodeHostPort after inspection).
+// Returns (normalizedHost, canonicalASCIIAuthority, error).
+func parseAuthorityHost(raw string) (string, string, error) {
+	val := trimHTTPOWS(raw)
+	if val == "" {
+		return "", "", errors.New("empty HTTP host")
+	}
+	// Reject non-ASCII bytes and any control/whitespace characters on the wire
+	// (including \v, \f, U+00A0, U+2003, etc.) before parsing.
 	for i := 0; i < len(val); i++ {
 		if val[i] <= 0x20 || val[i] >= 0x7f {
-			return "", fmt.Errorf("non-ASCII or invalid character in HTTP host %q", raw)
+			return "", "", fmt.Errorf("non-ASCII or invalid character in HTTP host %q", raw)
 		}
 	}
 	if strings.ContainsAny(val, "/@\\") {
-		return "", fmt.Errorf("invalid HTTP host %q", raw)
+		return "", "", fmt.Errorf("invalid HTTP host %q", raw)
 	}
-	if h, portStr, err := net.SplitHostPort(val); err == nil {
-		if portStr == "" {
-			return "", fmt.Errorf("empty port in HTTP host %q", raw)
+	portStr := ""
+	if h, p, err := net.SplitHostPort(val); err == nil {
+		if p == "" {
+			return "", "", fmt.Errorf("empty port in HTTP host %q", raw)
 		}
-		for i := 0; i < len(portStr); i++ {
-			if portStr[i] < '0' || portStr[i] > '9' {
-				return "", fmt.Errorf("invalid port in HTTP host %q", raw)
+		for i := 0; i < len(p); i++ {
+			if p[i] < '0' || p[i] > '9' {
+				return "", "", fmt.Errorf("invalid port in HTTP host %q", raw)
 			}
 		}
+		pNum, perr := strconv.ParseUint(p, 10, 16)
+		if perr != nil || pNum == 0 {
+			return "", "", fmt.Errorf("invalid port in HTTP host %q", raw)
+		}
 		val = h
+		portStr = strconv.FormatUint(pNum, 10)
 	} else if strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]") {
 		val = strings.Trim(val, "[]")
 	} else if strings.Contains(val, ":") {
-		return "", fmt.Errorf("malformed HTTP host %q", raw)
+		return "", "", fmt.Errorf("malformed HTTP host %q", raw)
 	}
 	if addr, err := netip.ParseAddr(val); err == nil {
-		return addr.Unmap().String(), nil
+		unmapped := addr.Unmap()
+		host := unmapped.String()
+		auth := host
+		if portStr != "" {
+			auth = net.JoinHostPort(host, portStr)
+		} else if unmapped.Is6() {
+			auth = "[" + host + "]"
+		}
+		return host, auth, nil
 	}
 	norm := strings.TrimSuffix(asciiLower(val), ".")
 	if !isValidASCIIHostname(norm) {
-		return "", fmt.Errorf("invalid HTTP hostname %q", raw)
+		return "", "", fmt.Errorf("invalid HTTP hostname %q", raw)
 	}
-	return norm, nil
+	auth := norm
+	if portStr != "" {
+		auth = norm + ":" + portStr
+	}
+	return norm, auth, nil
+}
+
+func normalizeAuthorityHost(raw string) (string, error) {
+	host, _, err := parseAuthorityHost(raw)
+	return host, err
 }
 
 func parseHTTPHeaderBlockHost(data []byte) (string, error) {
+	host, _, err := parseHTTPHeaderBlockAuthority(data)
+	return host, err
+}
+
+func parseHTTPHeaderBlockAuthority(data []byte) (string, string, error) {
 	headerEnd := bytes.Index(data, []byte("\r\n\r\n"))
 	if headerEnd < 0 {
-		return "", errors.New("incomplete HTTP header block")
+		return "", "", errors.New("incomplete HTTP header block")
 	}
 	block := string(data[:headerEnd])
 	lines := strings.Split(block, "\r\n")
 	if len(lines) < 2 {
-		return "", errors.New("HTTP request missing headers")
+		return "", "", errors.New("HTTP request missing headers")
 	}
 
 	// Validate request line: METHOD SP request-target SP HTTP/1.x
 	reqLine := lines[0]
 	parts := strings.Split(reqLine, " ")
 	if len(parts) != 3 {
-		return "", errors.New("malformed HTTP request line")
+		return "", "", errors.New("malformed HTTP request line")
 	}
 	method, target, version := parts[0], parts[1], parts[2]
 	// Reject HTTP/2 prior-knowledge ("PRI") and CONNECT tunneling in inspected
 	// HTTP mode — CONNECT transitions to an unframed bidirectional tunnel that
 	// cannot be inspected per-request.
 	if method == "PRI" || method == "CONNECT" || !isHTTPToken(method) {
-		return "", fmt.Errorf("unsupported HTTP method %q", method)
+		return "", "", fmt.Errorf("unsupported HTTP method %q", method)
 	}
 	if version != "HTTP/1.1" && version != "HTTP/1.0" {
-		return "", fmt.Errorf("unsupported HTTP version %q", version)
+		return "", "", fmt.Errorf("unsupported HTTP version %q", version)
 	}
 	if target == "" {
-		return "", errors.New("empty HTTP request-target")
+		return "", "", errors.New("empty HTTP request-target")
 	}
 
 	// Scan header lines for Host (must appear exactly once; no bare LF smuggling)
@@ -417,17 +464,19 @@ func parseHTTPHeaderBlockHost(data []byte) (string, error) {
 	clCount := 0
 	for _, line := range lines[1:] {
 		if strings.ContainsRune(line, '\n') || strings.ContainsRune(line, '\r') {
-			return "", errors.New("invalid CR/LF inside HTTP header line")
+			return "", "", errors.New("invalid CR/LF inside HTTP header line")
 		}
 		colon := strings.IndexByte(line, ':')
 		if colon <= 0 {
-			return "", errors.New("malformed HTTP header line")
+			return "", "", errors.New("malformed HTTP header line")
 		}
 		name := line[:colon]
 		if !isHTTPToken(name) {
-			return "", fmt.Errorf("invalid HTTP header name %q", name)
+			return "", "", fmt.Errorf("invalid HTTP header name %q", name)
 		}
-		val := strings.TrimSpace(line[colon+1:])
+		// Trim only HTTP OWS (SP / HTAB) so non-ASCII whitespace or control
+		// characters preserved by net/http.ReadRequest are never hidden.
+		val := trimHTTPOWS(line[colon+1:])
 		switch {
 		case strings.EqualFold(name, "host"):
 			hostCount++
@@ -435,42 +484,42 @@ func parseHTTPHeaderBlockHost(data []byte) (string, error) {
 		case strings.EqualFold(name, "transfer-encoding"):
 			teCount++
 			if version == "HTTP/1.0" {
-				return "", errors.New("Transfer-Encoding not allowed in HTTP/1.0")
+				return "", "", errors.New("Transfer-Encoding not allowed in HTTP/1.0")
 			}
 			if !strings.EqualFold(val, "chunked") {
-				return "", fmt.Errorf("unsupported Transfer-Encoding %q", val)
+				return "", "", fmt.Errorf("unsupported Transfer-Encoding %q", val)
 			}
 		case strings.EqualFold(name, "content-length"):
 			clCount++
 			if val == "" {
-				return "", errors.New("empty Content-Length header")
+				return "", "", errors.New("empty Content-Length header")
 			}
 			for i := 0; i < len(val); i++ {
 				if val[i] < '0' || val[i] > '9' {
-					return "", fmt.Errorf("invalid Content-Length %q", val)
+					return "", "", fmt.Errorf("invalid Content-Length %q", val)
 				}
 			}
 		}
 	}
 	if teCount > 1 {
-		return "", errors.New("duplicate Transfer-Encoding headers not allowed")
+		return "", "", errors.New("duplicate Transfer-Encoding headers not allowed")
 	}
 	if clCount > 1 {
-		return "", errors.New("duplicate Content-Length headers not allowed")
+		return "", "", errors.New("duplicate Content-Length headers not allowed")
 	}
 	if teCount > 0 && clCount > 0 {
-		return "", errors.New("ambiguous HTTP framing: both Transfer-Encoding and Content-Length present")
+		return "", "", errors.New("ambiguous HTTP framing: both Transfer-Encoding and Content-Length present")
 	}
 	if hostCount == 0 {
-		return "", errors.New("HTTP request missing Host header")
+		return "", "", errors.New("HTTP request missing Host header")
 	}
 	if hostCount > 1 {
-		return "", errors.New("HTTP request contains duplicate Host headers")
+		return "", "", errors.New("HTTP request contains duplicate Host headers")
 	}
 
-	normHost, err := normalizeAuthorityHost(hostHeader)
+	normHost, canonAuth, err := parseAuthorityHost(hostHeader)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	// Per RFC 9110 §7.2 / RFC 9112 §3.2, if request-target carries a host component
@@ -480,28 +529,28 @@ func parseHTTPHeaderBlockHost(data []byte) (string, error) {
 	if target != "*" {
 		u, err := url.ParseRequestURI(target)
 		if err != nil {
-			return "", fmt.Errorf("invalid HTTP request target %q: %w", target, err)
+			return "", "", fmt.Errorf("invalid HTTP request target %q: %w", target, err)
 		}
 		if !strings.HasPrefix(target, "/") {
 			if u.Scheme == "" || u.Host == "" {
-				return "", fmt.Errorf("invalid absolute-form HTTP target %q", target)
+				return "", "", fmt.Errorf("invalid absolute-form HTTP target %q", target)
 			}
 		}
 		if u.Host != "" {
 			if u.User != nil {
-				return "", errors.New("userinfo not allowed in HTTP target")
+				return "", "", errors.New("userinfo not allowed in HTTP target")
 			}
-			targetHost, err := normalizeAuthorityHost(u.Host)
+			targetHost, _, err := parseAuthorityHost(u.Host)
 			if err != nil {
-				return "", err
+				return "", "", err
 			}
 			if targetHost != normHost {
-				return "", fmt.Errorf("request target host %q conflicts with Host %q", targetHost, normHost)
+				return "", "", fmt.Errorf("request target host %q conflicts with Host %q", targetHost, normHost)
 			}
 		}
 	}
 
-	return normHost, nil
+	return normHost, canonAuth, nil
 }
 
 func readBoundedHTTPHeaderBlock(
@@ -556,15 +605,25 @@ func ReadHTTPRequestHeaderBlock(
 	maxBytes int,
 	timeout time.Duration,
 ) ([]byte, string, error) {
+	rawBytes, host, _, err := readHTTPRequestHeaderBlockWithAuthority(conn, br, maxBytes, timeout)
+	return rawBytes, host, err
+}
+
+func readHTTPRequestHeaderBlockWithAuthority(
+	conn net.Conn,
+	br *bufio.Reader,
+	maxBytes int,
+	timeout time.Duration,
+) ([]byte, string, string, error) {
 	rawBytes, err := readBoundedHTTPHeaderBlock(conn, br, maxBytes, timeout, true, "HTTP request")
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
-	host, err := parseHTTPHeaderBlockHost(rawBytes)
+	host, authority, err := parseHTTPHeaderBlockAuthority(rawBytes)
 	if err != nil {
-		return rawBytes, "", err
+		return rawBytes, "", "", err
 	}
-	return rawBytes, host, nil
+	return rawBytes, host, authority, nil
 }
 
 // ReadHTTPResponseHeaderBlock reads a complete HTTP/1.x response status line and

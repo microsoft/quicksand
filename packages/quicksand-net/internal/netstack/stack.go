@@ -37,11 +37,12 @@ type Engine struct {
 
 // EngineOptions allows tests to inject a custom resolver/dialer or skip binding sockets.
 type EngineOptions struct {
-	Resolver              HostResolver
-	DialContext           DialContextFunc
-	ExpectContinueTimeout time.Duration
-	SkipQemuLink          bool
-	SkipControl           bool
+	Resolver                HostResolver
+	DialContext             DialContextFunc
+	ExpectContinueTimeout   time.Duration
+	ResponseBodyIdleTimeout time.Duration
+	SkipQemuLink            bool
+	SkipControl             bool
 }
 
 // StartEngine builds and starts all components from cfg.
@@ -161,10 +162,11 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 		opts.Resolver,
 		cfg.GuestForwards,
 		EgressOptions{
-			MaxTCPFlows:           cfg.MaxTCPEgressFlows,
-			MaxUDPFlows:           cfg.MaxUDPEgressFlows,
-			DialContext:           opts.DialContext,
-			ExpectContinueTimeout: opts.ExpectContinueTimeout,
+			MaxTCPFlows:             cfg.MaxTCPEgressFlows,
+			MaxUDPFlows:             cfg.MaxUDPEgressFlows,
+			DialContext:             opts.DialContext,
+			ExpectContinueTimeout:   opts.ExpectContinueTimeout,
+			ResponseBodyIdleTimeout: opts.ResponseBodyIdleTimeout,
 		},
 	)
 	eng.Egress.RegisterForwarders(s)

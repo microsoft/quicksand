@@ -92,7 +92,7 @@ See the [Docker & OCI Images guide](docs/user-guide/docker-images.md) for custom
 Pre-built images (`alpine`, `ubuntu`, [and more](docs/user-guide/01-installation.md#pre-built-images)) work completely offline once installed:
 
 ```python
-async with Sandbox(image="ubuntu", network_mode=NetworkMode.FULL) as sb:
+async with Sandbox(image="ubuntu", network=NetworkPolicy.FULL) as sb:
     result = await sb.execute("apt-get update && apt-get install -y python3")
     print(result.stdout, result.exit_code)
 ```
@@ -117,12 +117,12 @@ await sb.unmount(handle)
 
 ### Configure networking
 
-Sandboxes are network-isolated by default. Opt in to internet access with `NetworkMode.FULL`. Port forwards work in either direction: `Forward(Host(...), Guest(...))` exposes a guest port on the host, and `Forward(Guest(...), Host(...))` exposes a host service inside the guest, even when the sandbox is otherwise offline.
+Sandboxes are network-isolated by default (`NetworkPolicy.MOUNTS_ONLY`). Opt in to unrestricted internet access with `NetworkPolicy.FULL`, disable networking completely with `NetworkPolicy.NONE`, or pass a custom `NetworkPolicy([...])` with ordered `EgressRule` and `IngressRule` entries. Port forwards work in either direction: `Forward(Host(...), Guest(...))` exposes a guest port on the host, and `Forward(Guest(...), Host(...))` exposes a host service inside the guest, even when the sandbox is otherwise offline.
 
 ```python
 async with Sandbox(
     image="ubuntu",
-    network_mode=NetworkMode.FULL,
+    network=NetworkPolicy.FULL,
     port_forwards=[
         Forward(Host(8080), Guest(80)),    # host:8080 -> guest:80
         Forward(Guest(3128), Host(8080)),  # guest 10.0.2.101:3128 -> host:8080
@@ -200,8 +200,8 @@ Sandbox(
     cpus=4,
     # Host directories shared into the VM at boot
     mounts=[Mount("/host", "/guest")],
-    # NONE, MOUNTS_ONLY (default), or FULL internet access
-    network_mode=NetworkMode.FULL,
+    # NetworkPolicy.NONE, MOUNTS_ONLY (default), FULL, or custom NetworkPolicy([...])
+    network=NetworkPolicy.FULL,
     # Forward TCP ports in either direction (host -> guest, guest -> host)
     port_forwards=[Forward(Host(8080), Guest(80)), Forward(Guest(3128), Host(8080))],
     # Expand the guest filesystem on boot

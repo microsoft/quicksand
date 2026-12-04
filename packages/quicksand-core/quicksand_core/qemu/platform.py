@@ -10,13 +10,12 @@ Performance optimizations applied automatically:
 
 from __future__ import annotations
 
-import shlex
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .._types import KernelParams, NetworkConstants, NetworkMode
+from .._types import KernelParams
 from ..host.os_ import (
     OS,
     Accelerator,
@@ -292,7 +291,7 @@ class PlatformConfig:
             f"{KernelParams.TOKEN}={agent_token} "
             f"{KernelParams.PORT}={agent_port}"
         )
-        if config.network_mode is NetworkMode.NONE:
+        if not config.network.enabled:
             kernel_args += " quicksand.net=none"
 
         for param in self.os.extra_kernel_params:
@@ -385,97 +384,28 @@ class PlatformConfig:
         smb_server: SMBServer | None = None,
         netstack_endpoint: NetStackEndpoint | None = None,
     ) -> list[str]:
-        if config.network_mode is NetworkMode.NONE:
+        if not config.network.enabled:
             return ["-nic", "none"]
 
-        if config.network_policy is not None and netstack_endpoint is None:
+        if netstack_endpoint is None:
             raise ValueError(
-                "netstack_endpoint is required when config.network_policy is set; "
+                "netstack_endpoint is required when config.network.enabled is True; "
                 "refusing to fall back to unfiltered SLIRP networking."
             )
 
-        if netstack_endpoint is not None:
-            virtio_net = self._get_virtio_net_device()
-            if netstack_endpoint.network == "unix":
-                escaped = netstack_endpoint.address.replace(",", ",,")
-                netdev_opts = f"stream,id=net0,addr.type=unix,addr.path={escaped}"
-            else:
-                host, port_str = netstack_endpoint.address.rsplit(":", 1)
-                netdev_opts = f"stream,id=net0,addr.type=inet,addr.host={host},addr.port={port_str}"
-            return [
-                "-netdev",
-                netdev_opts,
-                "-device",
-                f"{virtio_net},netdev=net0",
-            ]
-
-        hostfwd = f"hostfwd=tcp:127.0.0.1:{agent_port}-:{agent_port}"
-
-        for f in config.host_forwards:
-            guest_addr = f.guest.address or ""  # empty = the guest's own IP
-            hostfwd += f",hostfwd=tcp:{f.host.address}:{f.host.port}-{guest_addr}:{f.guest.port}"
-
-        restrict = "off" if config.network_mode is NetworkMode.FULL else "on"
-
-        # Add guestfwd tunnel for SMB access. QEMU spawns a new process per
-        # guest TCP connection (inetd-style). QuicksandSMBServer is the SMB
-        # server itself; SambaSMBServer uses a TCP relay to an external smbd.
-        guestfwd = ""
-        guestfwd_ip = NetworkConstants.GUESTFWD_SMB_IP
-        guestfwd_port = NetworkConstants.GUESTFWD_SMB_PORT
-
-        guestfwd_cmd = smb_server.get_guestfwd_cmd() if smb_server is not None else None
-        if guestfwd_cmd is not None:
-            guestfwd = f",guestfwd=tcp:{guestfwd_ip}:{guestfwd_port}-cmd:{guestfwd_cmd}"
-        elif config.network_mode is NetworkMode.MOUNTS_ONLY and smb_port is not None:
-            if self.os.os_type is OS.WINDOWS:
-                # libslirp's cmd: spawning does not work on Windows (passes a
-                # Winsock SOCKET to GLib's spawn helper). Use QEMU's native
-                # socket chardev to forward directly to the loopback SMB port.
-                guestfwd = (
-                    f",guestfwd=tcp:{guestfwd_ip}:{guestfwd_port}-"
-                    f"tcp:{NetworkConstants.LOCALHOST}:{smb_port}"
-                )
-            else:
-                guestfwd = self._relay_guestfwd(
-                    guestfwd_ip, guestfwd_port, NetworkConstants.LOCALHOST, smb_port
-                )
-
-        # User-requested guest forwards: host services exposed inside the guest.
-        # Each uses the same per-connection TCP relay as the SMB tunnel above
-        # rather than a ``-tcp:host:port`` chardev target, because a chardev
-        # target multiplexes every guest connection onto one host connection.
-        for f in config.guest_forwards:
-            assert f.guest.address is not None  # filled in by Forward.__post_init__
-            guestfwd += self._relay_guestfwd(
-                f.guest.address, f.guest.port, f.host.address, f.host.port
-            )
-
-        netdev_opts = f"user,id=net0,restrict={restrict},{hostfwd}{guestfwd}"
         virtio_net = self._get_virtio_net_device()
-
+        if netstack_endpoint.network == "unix":
+            escaped = netstack_endpoint.address.replace(",", ",,")
+            netdev_opts = f"stream,id=net0,addr.type=unix,addr.path={escaped}"
+        else:
+            host, port_str = netstack_endpoint.address.rsplit(":", 1)
+            netdev_opts = f"stream,id=net0,addr.type=inet,addr.host={host},addr.port={port_str}"
         return [
             "-netdev",
             netdev_opts,
             "-device",
             f"{virtio_net},netdev=net0",
         ]
-
-    @staticmethod
-    def _relay_guestfwd(guest_ip: str, guest_port: int, host: str, host_port: int) -> str:
-        """Build a ``,guestfwd=...`` netdev option that relays to a host TCP port.
-
-        QEMU spawns one ``_tcp_relay.py`` process per guest connection
-        (inetd-style), so concurrent guest connections each get their own
-        host-side TCP connection and close independently.
-        """
-        import sys
-
-        relay_script = str(Path(__file__).resolve().parent.parent / "_tcp_relay.py")
-        return (
-            f",guestfwd=tcp:{guest_ip}:{guest_port}-"
-            f"cmd:{shlex.quote(sys.executable)} {shlex.quote(relay_script)} {host} {host_port}"
-        )
 
 
 @lru_cache(maxsize=1)

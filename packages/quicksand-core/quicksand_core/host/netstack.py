@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -73,12 +74,19 @@ def _serialize_policy(policy: NetworkPolicy, *, generation: int = 0) -> dict[str
             for r in policy.egress
         ],
     }
+    if policy.nat64_prefixes:
+        payload["nat64_prefixes"] = list(policy.nat64_prefixes)
     if generation > 0:
         payload["generation"] = generation
     return payload
 
 
-def _serialize_ingress(rule: IngressRule, *, rule_id: str | None = None) -> dict[str, Any]:
+def _serialize_ingress(
+    rule: IngressRule,
+    *,
+    rule_id: str | None = None,
+    policy_generation: int = 0,
+) -> dict[str, Any]:
     """Serialize an :class:`IngressRule` to ``quicksand-net`` wire JSON."""
     spec: dict[str, Any] = {
         "id": rule_id if rule_id is not None else rule.id,
@@ -90,6 +98,8 @@ def _serialize_ingress(rule: IngressRule, *, rule_id: str | None = None) -> dict
     }
     if rule.guest_address is not None:
         spec["guest_address"] = rule.guest_address
+    if policy_generation > 0:
+        spec["policy_generation"] = policy_generation
     return spec
 
 
@@ -155,11 +165,16 @@ def _resolve_netstack_binary() -> Path:
         from quicksand_net import get_binary_path
     except ImportError as exc:
         raise RuntimeError(
-            "NetworkPolicy requires the 'quicksand-net' package. "
-            "Install with: pip install 'quick-sandbox[net]' (or 'quicksand-net')."
+            "Enabled networking requires the 'quicksand-net' package "
+            "(bundled with 'quick-sandbox', or install 'quicksand-net' directly)."
         ) from exc
 
     return get_binary_path()
+
+
+def _with_ingress(policy: NetworkPolicy, ingress_rules: tuple[IngressRule, ...]) -> NetworkPolicy:
+    """Return a copy of *policy* preserving its egress rules and replacing its ingress rules."""
+    return policy.model_copy(update={"rules": (*policy.egress, *ingress_rules)})
 
 
 class HostNetStack:
@@ -175,6 +190,10 @@ class HostNetStack:
         extra_ingress: list[IngressRule] | None = None,
         binary_path: Path | None = None,
     ) -> None:
+        if not policy.enabled:
+            raise ValueError(
+                "HostNetStack requires an enabled NetworkPolicy (not NetworkPolicy.NONE)"
+            )
         self._policy = policy
         self._work_dir = work_dir
         self._agent_port = agent_port
@@ -197,6 +216,7 @@ class HostNetStack:
         self._control_lock = asyncio.Lock()
 
         self._proc: subprocess.Popen[bytes] | None = None
+        self._config_thread: threading.Thread | None = None
         self._ready_thread: threading.Thread | None = None
         self._endpoint: NetStackEndpoint | None = None
         self._control_addr: str | None = None
@@ -294,6 +314,7 @@ class HostNetStack:
     def start(self, *, timeout: float = _STARTUP_TIMEOUT_S) -> NetStackEndpoint:
         """Start ``quicksand-net`` and wait for its readiness handshake."""
         binary = self._binary_path or _resolve_netstack_binary()
+        deadline = time.monotonic() + timeout
 
         needs_cleanup = False
         try:
@@ -315,14 +336,12 @@ class HostNetStack:
                         creationflags=NO_WINDOW_CREATIONFLAGS,
                     )
                 self._proc = proc
-                # Stream the config (including the bearer token) over stdin so no
-                # secret ever touches disk, while keeping stdin open for EOF exit.
-                assert proc.stdin is not None
-                with contextlib.suppress(BrokenPipeError, OSError):
-                    proc.stdin.write(payload)
-                    proc.stdin.flush()
 
-            ready = self._read_ready_line(proc, timeout)
+            # Deliver the config JSON over stdin (keeping stdin open for EOF exit)
+            # and wait for the readiness line under a single shared deadline while
+            # _lifecycle_lock is released, so stop() can always terminate a stalled
+            # child even if payload exceeds the OS pipe buffer.
+            ready = self._deliver_config_and_read_ready(proc, payload, deadline, timeout)
 
             network = ready.get("qemu_network")
             addr = ready.get("qemu_addr")
@@ -354,36 +373,60 @@ class HostNetStack:
         )
         return self._endpoint
 
-    def _read_ready_line(self, proc: subprocess.Popen[bytes], timeout: float) -> dict[str, Any]:
+    def _deliver_config_and_read_ready(
+        self,
+        proc: subprocess.Popen[bytes],
+        payload: bytes,
+        deadline: float,
+        timeout: float,
+    ) -> dict[str, Any]:
+        assert proc.stdin is not None
         assert proc.stdout is not None
+        stdin = proc.stdin
         stdout = proc.stdout
+
         result: list[bytes] = []
-        error: list[Exception] = []
+        read_error: list[Exception] = []
+
+        def _writer() -> None:
+            with contextlib.suppress(BrokenPipeError, OSError, ValueError):
+                stdin.write(payload)
+                stdin.flush()
 
         def _reader() -> None:
             try:
                 result.append(stdout.readline())
             except Exception as exc:
-                error.append(exc)
+                read_error.append(exc)
 
-        thread = threading.Thread(target=_reader, name="quicksand-net-ready", daemon=True)
+        config_thread = threading.Thread(target=_writer, name="quicksand-net-config", daemon=True)
+        ready_thread = threading.Thread(target=_reader, name="quicksand-net-ready", daemon=True)
         with self._lifecycle_lock:
             if self._stopped or self._proc is not proc:
                 raise RuntimeError("HostNetStack was stopped during startup")
-            self._ready_thread = thread
-        thread.start()
-        thread.join(timeout=timeout)
+            self._config_thread = config_thread
+            self._ready_thread = ready_thread
 
-        if thread.is_alive():
+        config_thread.start()
+        ready_thread.start()
+
+        ready_thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        if ready_thread.is_alive():
             raise TimeoutError(
                 f"quicksand-net did not report readiness within {timeout:.1f}s. "
                 f"Log:\n{self._read_log()}"
             )
+
         with self._lifecycle_lock:
-            if self._ready_thread is thread:
+            if self._ready_thread is ready_thread:
                 self._ready_thread = None
-        if error:
-            raise RuntimeError(f"Failed reading quicksand-net readiness: {error[0]}") from error[0]
+            stopped = self._stopped or self._proc is not proc
+        if stopped:
+            raise RuntimeError("HostNetStack was stopped during startup")
+        if read_error:
+            raise RuntimeError(
+                f"Failed reading quicksand-net readiness: {read_error[0]}"
+            ) from read_error[0]
 
         line = result[0].decode("utf-8", errors="replace").strip() if result else ""
         if not line:
@@ -391,6 +434,18 @@ class HostNetStack:
             raise RuntimeError(
                 f"quicksand-net exited before ready (code={code}). Log:\n{self._read_log()}"
             )
+
+        # Ensure the stdin config writer has also finished within the same deadline.
+        config_thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        if config_thread.is_alive():
+            raise TimeoutError(
+                f"quicksand-net config delivery did not complete within {timeout:.1f}s. "
+                f"Log:\n{self._read_log()}"
+            )
+        with self._lifecycle_lock:
+            if self._config_thread is config_thread:
+                self._config_thread = None
+
         try:
             parsed = json.loads(line)
         except json.JSONDecodeError as exc:
@@ -417,6 +472,8 @@ class HostNetStack:
             self._stopped = True
             proc = self._proc
             self._proc = None
+            config_thread = self._config_thread
+            self._config_thread = None
             ready_thread = self._ready_thread
             self._ready_thread = None
             socket_path = self._socket_path
@@ -430,12 +487,15 @@ class HostNetStack:
             self._control_addr = None
 
         if proc is not None:
-            # Close stdin and terminate/reap the child BEFORE closing stdout so any
-            # still-running startup reader thread unblocks via pipe EOF rather than
-            # blocking on BufferedReader's internal lock.
-            if proc.stdin is not None:
+            # Close stdin before terminate() ONLY when the startup config writer is
+            # not actively writing (closing a BufferedWriter while another thread is
+            # blocked in write() would deadlock on its internal lock). Otherwise
+            # terminate/kill the child first so broken pipes wake both startup threads.
+            stdin_closed = False
+            if proc.stdin is not None and (config_thread is None or not config_thread.is_alive()):
                 with contextlib.suppress(OSError):
                     proc.stdin.close()
+                stdin_closed = True
             if proc.poll() is None:
                 with contextlib.suppress(OSError):
                     proc.terminate()
@@ -446,9 +506,18 @@ class HostNetStack:
                         proc.kill()
                     with contextlib.suppress(subprocess.TimeoutExpired, OSError):
                         proc.wait(timeout=2.0)
+            if config_thread is not None and config_thread.is_alive():
+                config_thread.join(timeout=2.0)
             if ready_thread is not None and ready_thread.is_alive():
                 ready_thread.join(timeout=2.0)
-            if proc.stdout is not None:
+            if (
+                proc.stdin is not None
+                and not stdin_closed
+                and (config_thread is None or not config_thread.is_alive())
+            ):
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+            if proc.stdout is not None and (ready_thread is None or not ready_thread.is_alive()):
                 with contextlib.suppress(OSError):
                     proc.stdout.close()
 
@@ -538,9 +607,7 @@ class HostNetStack:
         committed = await self.get_policy_generation()
         self._policy_generation = max(self._policy_generation, committed)
         if committed >= pending_gen:
-            self._policy = pending_policy.model_copy(
-                update={"ingress": tuple(self._policy_ingress.values())}
-            )
+            self._policy = _with_ingress(pending_policy, tuple(self._policy_ingress.values()))
         self._pending_policy = None
 
     async def _list_all_ingress(self) -> list[IngressBinding]:
@@ -551,6 +618,11 @@ class HostNetStack:
 
     async def update_policy(self, policy: NetworkPolicy) -> None:
         """Atomically replace egress rules and reconcile policy-declared ingress rules."""
+        if not policy.enabled:
+            raise ValueError(
+                "Cannot switch a running sandbox to NetworkPolicy.NONE (the VM NIC cannot be "
+                "unplugged at runtime); use NetworkPolicy.MOUNTS_ONLY to block all egress."
+            )
         async with self._control_lock:
             if self._pending_policy is not None:
                 await self._reconcile_pending_policy()
@@ -665,15 +737,25 @@ class HostNetStack:
             # immediately so any subsequent ingress failure or cancellation never
             # leaves stack.policy.egress stale.
             self._pending_policy = None
-            self._policy = policy.model_copy(
-                update={"ingress": tuple(self._policy_ingress.values())}
-            )
+            self._policy = _with_ingress(policy, tuple(self._policy_ingress.values()))
 
             if self._managed_policy_ids or desired:
                 try:
+                    # Re-read live bindings AFTER PUT /policy committed next_gen:
+                    # because Go fences policy-managed POST/DELETE mutations under
+                    # PolicyEngine's read lock, any in-flight mutation from an older
+                    # generation either already published before PUT /policy (and is
+                    # present here) or will fail with 409 Conflict without publishing.
+                    post_fence_live = await self._list_all_ingress()
+                    live_by_id = {
+                        b.id: b
+                        for b in post_fence_live
+                        if not b.id.startswith(_INTERNAL_INGRESS_PREFIX)
+                    }
+
                     # Reconcile every managed policy ingress ID against the sidecar's
-                    # actual live bindings so lost POST/DELETE acknowledgements or prior
-                    # cancellations never leak or drift out of sync.
+                    # post-fence live bindings so lost POST/DELETE acknowledgements or
+                    # prior cancellations never leak or drift out of sync.
                     for old_id in list(self._managed_policy_ids):
                         live = live_by_id.get(old_id)
                         if live is None:
@@ -693,7 +775,10 @@ class HostNetStack:
                             self._policy_ingress[old_id] = target_rule
                             continue
                         encoded = urllib.parse.quote(old_id, safe="")
-                        await self._request("DELETE", f"/ingress/{encoded}")
+                        await self._request(
+                            "DELETE",
+                            f"/ingress/{encoded}?policy_generation={next_gen}",
+                        )
                         live_by_id.pop(old_id, None)
                         self._policy_ingress.pop(old_id, None)
                         if old_id not in desired:
@@ -719,16 +804,18 @@ class HostNetStack:
                             await self._request(
                                 "POST",
                                 "/ingress",
-                                json_body=_serialize_ingress(new_rule, rule_id=new_id),
+                                json_body=_serialize_ingress(
+                                    new_rule,
+                                    rule_id=new_id,
+                                    policy_generation=next_gen,
+                                ),
                             )
                         except _NetStackHTTPError:
                             self._managed_policy_ids.discard(new_id)
                             raise
                         self._policy_ingress[new_id] = new_rule
                 except BaseException:
-                    self._policy = policy.model_copy(
-                        update={"ingress": tuple(self._policy_ingress.values())}
-                    )
+                    self._policy = _with_ingress(policy, tuple(self._policy_ingress.values()))
                     raise
 
             self._policy = policy
@@ -742,7 +829,8 @@ class HostNetStack:
             # caller-managed even if a previous cancelled update_policy() left
             # the same ID in _managed_policy_ids.
             self._managed_policy_ids.discard(binding.id)
-            self._policy_ingress.pop(binding.id, None)
+            if self._policy_ingress.pop(binding.id, None) is not None:
+                self._policy = _with_ingress(self._policy, tuple(self._policy_ingress.values()))
             return binding
 
     async def remove_ingress(self, rule_id: str) -> None:
@@ -751,8 +839,10 @@ class HostNetStack:
         encoded = urllib.parse.quote(rule_id, safe="")
         async with self._control_lock:
             await self._request("DELETE", f"/ingress/{encoded}")
-            self._policy_ingress.pop(rule_id, None)
+            removed = self._policy_ingress.pop(rule_id, None)
             self._managed_policy_ids.discard(rule_id)
+            if removed is not None:
+                self._policy = _with_ingress(self._policy, tuple(self._policy_ingress.values()))
 
     async def list_ingress(self) -> list[IngressBinding]:
         """Return active user-facing ingress listeners."""

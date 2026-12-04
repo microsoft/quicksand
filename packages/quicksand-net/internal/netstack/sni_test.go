@@ -205,11 +205,11 @@ func TestReadTLSClientHelloRejectsECH(t *testing.T) {
 	exts.Write(echPayload)
 
 	var body bytes.Buffer
-	body.Write([]byte{0x03, 0x03})                // legacy_version TLS 1.2
-	body.Write(make([]byte, 32))                  // random
-	body.WriteByte(0)                             // session_id len
-	body.Write([]byte{0x00, 0x02, 0x13, 0x01})    // cipher_suites (TLS_AES_128_GCM_SHA256)
-	body.Write([]byte{0x01, 0x00})                // compression_methods
+	body.Write([]byte{0x03, 0x03})             // legacy_version TLS 1.2
+	body.Write(make([]byte, 32))               // random
+	body.WriteByte(0)                          // session_id len
+	body.Write([]byte{0x00, 0x02, 0x13, 0x01}) // cipher_suites (TLS_AES_128_GCM_SHA256)
+	body.Write([]byte{0x01, 0x00})             // compression_methods
 	_ = binary.Write(&body, binary.BigEndian, uint16(exts.Len()))
 	body.Write(exts.Bytes())
 
@@ -407,3 +407,51 @@ func TestRound5StrictWireSNIAndUnderscoreHostnames(t *testing.T) {
 	}
 }
 
+func TestRound6StrictHTTPAuthorityAndOWS(t *testing.T) {
+	// RFC 9110 OWS (SP and HTAB) around Host value is accepted and canonicalized.
+	for _, tc := range []struct {
+		name     string
+		req      string
+		wantHost string
+		wantAuth string
+	}{
+		{
+			name:     "spaces and tabs around host and port",
+			req:      "GET / HTTP/1.1\r\nHost: \t Api.Example.COM:8080 \t \r\n\r\n",
+			wantHost: "api.example.com",
+			wantAuth: "api.example.com:8080",
+		},
+		{
+			name:     "leading tab only",
+			req:      "GET / HTTP/1.1\r\nHost:\tGood.Example\r\n\r\n",
+			wantHost: "good.example",
+			wantAuth: "good.example",
+		},
+	} {
+		host, auth, err := parseHTTPHeaderBlockAuthority([]byte(tc.req))
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
+		if host != tc.wantHost || auth != tc.wantAuth {
+			t.Fatalf("%s: got (%q, %q), want (%q, %q)", tc.name, host, auth, tc.wantHost, tc.wantAuth)
+		}
+	}
+
+	// Non-OWS whitespace (\v, \f, NBSP) and Unicode case-fold traps (Kelvin sign)
+	// in Host or absolute-form request-target MUST fail closed.
+	rejected := []struct {
+		name string
+		req  string
+	}{
+		{"vertical tab in Host", "GET / HTTP/1.1\r\nHost: \vgood.example\r\n\r\n"},
+		{"form feed in Host", "GET / HTTP/1.1\r\nHost: good.example\f\r\n\r\n"},
+		{"NBSP in Host", "GET / HTTP/1.1\r\nHost: \u00a0good.example\r\n\r\n"},
+		{"Kelvin sign in Host", "GET / HTTP/1.1\r\nHost: \u212a.example\r\n\r\n"},
+		{"Kelvin sign in absolute-form target", "GET http://\u212a.example/ HTTP/1.1\r\nHost: k.example\r\n\r\n"},
+	}
+	for _, tc := range rejected {
+		if host, auth, err := parseHTTPHeaderBlockAuthority([]byte(tc.req)); err == nil {
+			t.Errorf("%s: expected rejection, got (%q, %q)", tc.name, host, auth)
+		}
+	}
+}

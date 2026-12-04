@@ -96,9 +96,11 @@ type IngressManager struct {
 	maxUDPSessions int
 
 	mu      sync.Mutex
+	closed  bool
 	rules   map[string]*activeIngress
-	pending map[string]struct{}
+	pending map[string]uint64
 	nextID  atomic.Uint64
+	nextTok atomic.Uint64
 }
 
 // NewIngressManager constructs an IngressManager bound to s and default guestIP.
@@ -111,7 +113,7 @@ func NewIngressManager(s *stack.Stack, nicID tcpip.NICID, guestIP netip.Addr, po
 		maxTCPConns:    DefaultMaxIngressTCPConns,
 		maxUDPSessions: DefaultMaxIngressUDPSessions,
 		rules:          make(map[string]*activeIngress),
-		pending:        make(map[string]struct{}),
+		pending:        make(map[string]uint64),
 	}
 }
 
@@ -175,10 +177,23 @@ func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec,
 		allowFrom = append(allowFrom, p)
 	}
 
+	expectedGen := spec.PolicyGeneration
+	spec.PolicyGeneration = 0
+	if expectedGen > 0 && m.policy != nil {
+		if cur := m.policy.Generation(); cur != expectedGen {
+			return IngressSpec{}, fmt.Errorf("%w: got %d, current is %d", ErrStalePolicyGeneration, expectedGen, cur)
+		}
+	}
+
 	// Reserve the ID atomically before binding so concurrent adds cannot race and leak listeners.
 	// Auto-generated IDs skip any ID already occupied by a user-supplied rule.
 	id := spec.ID
+	tok := m.nextTok.Add(1)
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return IngressSpec{}, errors.New("ingress manager closed")
+	}
 	if id == "" {
 		for {
 			candidate := fmt.Sprintf("ing-%d", m.nextID.Add(1))
@@ -201,12 +216,14 @@ func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec,
 			return IngressSpec{}, fmt.Errorf("ingress rule id %q already exists", id)
 		}
 	}
-	m.pending[id] = struct{}{}
+	m.pending[id] = tok
 	m.mu.Unlock()
 
 	releasePending := func() {
 		m.mu.Lock()
-		delete(m.pending, id)
+		if m.pending[id] == tok {
+			delete(m.pending, id)
+		}
 		m.mu.Unlock()
 	}
 
@@ -229,6 +246,7 @@ func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec,
 		cancel:    cancel,
 	}
 
+	var startServe func()
 	if proto == "tcp" {
 		tcpNet := "tcp4"
 		if parsedHost.Is6() {
@@ -245,7 +263,7 @@ func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec,
 			entry.spec.HostPort = spec.HostPort
 		}
 		entry.closeFn = ln.Close
-		go m.serveTCP(ln, entry, guestIP, spec.GuestPort, allowFrom)
+		startServe = func() { go m.serveTCP(ln, entry, guestIP, spec.GuestPort, allowFrom) }
 	} else {
 		udpNet := "udp4"
 		if parsedHost.Is6() {
@@ -262,28 +280,73 @@ func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec,
 			entry.spec.HostPort = spec.HostPort
 		}
 		entry.closeFn = pc.Close
-		go m.serveUDP(pc, entry, guestIP, spec.GuestPort, allowFrom)
+		startServe = func() { go m.serveUDP(pc, entry, guestIP, spec.GuestPort, allowFrom) }
 	}
 
-	m.mu.Lock()
-	delete(m.pending, id)
-	m.rules[id] = entry
-	m.mu.Unlock()
+	// Atomically publish the listener. Policy-managed adds are fenced under the
+	// PolicyEngine read lock so a cancelled or delayed POST from an older policy
+	// generation can never publish after a newer PUT /policy has committed.
+	var closedErr error
+	publish := func() {
+		m.mu.Lock()
+		if m.pending[id] == tok {
+			delete(m.pending, id)
+		}
+		if m.closed {
+			closedErr = errors.New("ingress manager closed")
+		} else {
+			m.rules[id] = entry
+		}
+		m.mu.Unlock()
+	}
+	if expectedGen > 0 && m.policy != nil {
+		if err := m.policy.RunAtGeneration(expectedGen, publish); err != nil {
+			releasePending()
+			_ = entry.closeAll()
+			return IngressSpec{}, err
+		}
+	} else {
+		publish()
+	}
+	if closedErr != nil {
+		_ = entry.closeAll()
+		return IngressSpec{}, closedErr
+	}
+
+	startServe()
 	return spec, nil
 }
 
 // Remove stops the ingress listener with the given id and closes all of its active
 // connections/sessions. Rejects reserved "_quicksand_" internal rules.
 func (m *IngressManager) Remove(id string) error {
+	return m.RemoveWithGeneration(id, 0)
+}
+
+// RemoveWithGeneration stops the ingress listener with the given id, optionally
+// fencing removal on expectedGen (when > 0) so a stale policy-managed DELETE
+// cannot remove a listener owned by a newer policy generation.
+func (m *IngressManager) RemoveWithGeneration(id string, expectedGen uint64) error {
 	if strings.HasPrefix(id, InternalIngressPrefix) {
 		return fmt.Errorf("%w: %s", ErrReservedIngressID, id)
 	}
-	m.mu.Lock()
-	entry, ok := m.rules[id]
-	if ok {
-		delete(m.rules, id)
+	var entry *activeIngress
+	var ok bool
+	removeFn := func() {
+		m.mu.Lock()
+		entry, ok = m.rules[id]
+		if ok {
+			delete(m.rules, id)
+		}
+		m.mu.Unlock()
 	}
-	m.mu.Unlock()
+	if expectedGen > 0 && m.policy != nil {
+		if err := m.policy.RunAtGeneration(expectedGen, removeFn); err != nil {
+			return err
+		}
+	} else {
+		removeFn()
+	}
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrIngressNotFound, id)
 	}
@@ -308,12 +371,13 @@ func (m *IngressManager) List() []IngressSpec {
 // CloseAll tears down all active ingress listeners and their active connections.
 func (m *IngressManager) CloseAll() {
 	m.mu.Lock()
+	m.closed = true
 	entries := make([]*activeIngress, 0, len(m.rules))
 	for _, r := range m.rules {
 		entries = append(entries, r)
 	}
 	m.rules = make(map[string]*activeIngress)
-	m.pending = make(map[string]struct{})
+	m.pending = make(map[string]uint64)
 	m.mu.Unlock()
 
 	for _, e := range entries {

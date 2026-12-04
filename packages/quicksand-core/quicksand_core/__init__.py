@@ -25,9 +25,9 @@ from ._types import (
     MountHandle,
     MountType,
     NetworkEvent,
-    NetworkMode,
     NetworkPolicy,
     NetworkProtocol,
+    NetworkRule,
     PortForward,
     QuicksandGuestAgentMethod,
     ResolvedImage,
@@ -66,7 +66,14 @@ from .qemu.platform import (
     is_runtime_available,
 )
 from .qemu.qsi import inspect_qsi, is_qsi_path, pack_qsi, unpack_qsi
-from .sandbox import ExecuteResult, Sandbox, SandboxConfig, SandboxConfigParams, SandboxUser
+from .sandbox import (
+    ExecuteResult,
+    NetworkController,
+    Sandbox,
+    SandboxConfig,
+    SandboxConfigParams,
+    SandboxUser,
+)
 
 __all__ = [  # noqa: RUF022
     # Types module alias
@@ -134,8 +141,9 @@ __all__ = [  # noqa: RUF022
     "resolve_packaged_image",
     "MachineType",
     "Key",
-    "NetworkMode",
+    "NetworkController",
     "NetworkPolicy",
+    "NetworkRule",
     "EgressRule",
     "IngressRule",
     "IngressBinding",

@@ -110,7 +110,6 @@ class Sandbox(
         self._temp_dir: Path | None = None
         self._process_manager = VMProcessManager()
         self._smb_server: Any = None
-        self._dns_proxy: Any = None
         self._netstack: Any = None
         self._launch_cancelled = threading.Event()
         self._dynamic_mounts: list = []

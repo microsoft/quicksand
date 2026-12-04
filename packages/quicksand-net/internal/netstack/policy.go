@@ -3,6 +3,7 @@ package netstack
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"strings"
 	"sync"
@@ -84,14 +85,16 @@ type compiledRule struct {
 // PolicyEngine evaluates egress rules and records recent audit events.
 // Safe for concurrent reads and hot policy swaps via Update.
 type PolicyEngine struct {
-	mu            sync.RWMutex
-	defaultAllow  bool
-	blockPrivate  bool
-	inspectSNI    bool
-	hasDomainDeny bool
-	rules         []compiledRule
-	generation    uint64
-	version       atomic.Uint64
+	mu              sync.RWMutex
+	defaultAllow    bool
+	blockPrivate    bool
+	inspectSNI      bool
+	hasDomainDeny   bool
+	rules           []compiledRule
+	nat64Prefixes   []netip.Prefix // explicitly configured RFC 6052 NAT64 prefixes
+	discoveredNAT64 []netip.Prefix // RFC 7050 ipv4only.arpa. discovered NAT64 prefixes
+	generation      uint64
+	version         atomic.Uint64
 
 	eventsMu    sync.Mutex
 	eventSeq    uint64
@@ -117,24 +120,24 @@ var privatePrefixes = mustParsePrefixes([]string{
 	"168.63.129.16/32", // Azure WireServer
 	"169.254.0.0/16",   // Link-local / cloud IMDS
 	"172.16.0.0/12",
-	"192.0.0.0/24",     // IETF Protocol Assignments
-	"192.0.2.0/24",     // TEST-NET-1
-	"192.88.99.0/24",   // 6to4 Relay Anycast
+	"192.0.0.0/24",   // IETF Protocol Assignments
+	"192.0.2.0/24",   // TEST-NET-1
+	"192.88.99.0/24", // 6to4 Relay Anycast
 	"192.168.0.0/16",
-	"198.18.0.0/15",    // Benchmarking / synthetic FakeIP range
-	"198.51.100.0/24",  // TEST-NET-2
-	"203.0.113.0/24",   // TEST-NET-3
-	"224.0.0.0/4",      // Multicast
-	"240.0.0.0/4",      // Reserved / Broadcast
-	"::/128",           // Unspecified
-	"::1/128",          // IPv6 Loopback
-	"64:ff9b:1::/48",   // Local-Use NAT64 (RFC 8215)
-	"100::/64",         // Discard-Only (RFC 6666)
-	"2001:db8::/32",    // Documentation
-	"fc00::/7",         // IPv6 ULA
-	"fe80::/10",        // IPv6 Link-Local
-	"fec0::/10",        // Deprecated IPv6 Site-Local
-	"ff00::/8",         // IPv6 Multicast
+	"198.18.0.0/15",   // Benchmarking / synthetic FakeIP range
+	"198.51.100.0/24", // TEST-NET-2
+	"203.0.113.0/24",  // TEST-NET-3
+	"224.0.0.0/4",     // Multicast
+	"240.0.0.0/4",     // Reserved / Broadcast
+	"::/128",          // Unspecified
+	"::1/128",         // IPv6 Loopback
+	"64:ff9b:1::/48",  // Local-Use NAT64 (RFC 8215)
+	"100::/64",        // Discard-Only (RFC 6666)
+	"2001:db8::/32",   // Documentation
+	"fc00::/7",        // IPv6 ULA
+	"fe80::/10",       // IPv6 Link-Local
+	"fec0::/10",       // Deprecated IPv6 Site-Local
+	"ff00::/8",        // IPv6 Multicast
 })
 
 var (
@@ -142,6 +145,10 @@ var (
 	sixToFour      = netip.MustParsePrefix("2002::/16")
 	teredoPrefix   = netip.MustParsePrefix("2001::/32")
 	ipv4Compat     = netip.MustParsePrefix("::/96")
+
+	// RFC 7050 well-known IPv4 addresses for ipv4only.arpa.
+	rfc7050IPv4A = netip.AddrFrom4([4]byte{192, 0, 0, 170})
+	rfc7050IPv4B = netip.AddrFrom4([4]byte{192, 0, 0, 171})
 )
 
 func mustParsePrefixes(raw []string) []netip.Prefix {
@@ -152,11 +159,155 @@ func mustParsePrefixes(raw []string) []netip.Prefix {
 	return out
 }
 
+func isValidNAT64PrefixLen(bits int) bool {
+	switch bits {
+	case 32, 40, 48, 56, 64, 96:
+		return true
+	default:
+		return false
+	}
+}
+
+// parseNAT64Prefix validates an RFC 6052 IPv6 NAT64 prefix (/32, /40, /48, /56, /64, or /96).
+func parseNAT64Prefix(raw string) (netip.Prefix, error) {
+	p, err := netip.ParsePrefix(strings.TrimSpace(raw))
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("invalid NAT64 prefix %q: %w", raw, err)
+	}
+	if !p.Addr().Is6() || p.Addr().Is4In6() {
+		return netip.Prefix{}, fmt.Errorf("NAT64 prefix %q must be an IPv6 prefix", raw)
+	}
+	if !isValidNAT64PrefixLen(p.Bits()) {
+		return netip.Prefix{}, fmt.Errorf("NAT64 prefix %q has unsupported length /%d (RFC 6052 allows /32, /40, /48, /56, /64, or /96)", raw, p.Bits())
+	}
+	return p.Masked(), nil
+}
+
+// extractRFC6052IPv4 extracts the embedded IPv4 address from an IPv6 address
+// formatted under an RFC 6052 prefix of length pl (32, 40, 48, 56, 64, or 96).
+func extractRFC6052IPv4(addr netip.Addr, pl int) (netip.Addr, bool) {
+	if !addr.Is6() {
+		return netip.Addr{}, false
+	}
+	b := addr.As16()
+	switch pl {
+	case 32:
+		return netip.AddrFrom4([4]byte{b[4], b[5], b[6], b[7]}), true
+	case 40:
+		return netip.AddrFrom4([4]byte{b[5], b[6], b[7], b[9]}), true
+	case 48:
+		return netip.AddrFrom4([4]byte{b[6], b[7], b[9], b[10]}), true
+	case 56:
+		return netip.AddrFrom4([4]byte{b[7], b[9], b[10], b[11]}), true
+	case 64:
+		return netip.AddrFrom4([4]byte{b[9], b[10], b[11], b[12]}), true
+	case 96:
+		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
+	default:
+		return netip.Addr{}, false
+	}
+}
+
+// extractRFC6052IPv4Strict additionally checks RFC 6052 §2.2 invariants (u-octet
+// == 0 and zero suffix bits for prefix lengths <= 64) used by RFC 7050 discovery.
+func extractRFC6052IPv4Strict(addr netip.Addr, pl int) (netip.Addr, bool) {
+	if !addr.Is6() {
+		return netip.Addr{}, false
+	}
+	b := addr.As16()
+	if pl <= 64 && b[8] != 0 {
+		return netip.Addr{}, false
+	}
+	var suffixStart int
+	switch pl {
+	case 32:
+		suffixStart = 9
+	case 40:
+		suffixStart = 10
+	case 48:
+		suffixStart = 11
+	case 56:
+		suffixStart = 12
+	case 64:
+		suffixStart = 13
+	case 96:
+		suffixStart = 16
+	default:
+		return netip.Addr{}, false
+	}
+	for i := suffixStart; i < 16; i++ {
+		if b[i] != 0 {
+			return netip.Addr{}, false
+		}
+	}
+	return extractRFC6052IPv4(addr, pl)
+}
+
+// rfc6052EmbeddedV4Bits computes how many leading bits of the embedded IPv4
+// address are fixed by a prefix of length pBits contained inside a NAT64 prefix
+// of length pl.
+func rfc6052EmbeddedV4Bits(pl, pBits int) int {
+	if pBits <= pl {
+		return 0
+	}
+	if pl == 96 {
+		return min(32, pBits-96)
+	}
+	firstPart := 64 - pl // IPv4 bits before the RFC 6052 u-octet (bits 64..71)
+	if pBits <= 64 {
+		return pBits - pl
+	}
+	if pBits <= 72 {
+		return firstPart
+	}
+	return min(32, firstPart+(pBits-72))
+}
+
+// DiscoverRFC7050Prefixes extracts RFC 6052 NAT64 translation prefixes from
+// synthesized AAAA records returned for "ipv4only.arpa." (RFC 7050 §3.1).
+func DiscoverRFC7050Prefixes(addrs []net.IPAddr) []netip.Prefix {
+	lengths := []int{96, 64, 56, 48, 40, 32}
+	seen := make(map[netip.Prefix]struct{})
+	var out []netip.Prefix
+	for _, a := range addrs {
+		ip, ok := netip.AddrFromSlice(a.IP)
+		if !ok {
+			continue
+		}
+		ip = ip.Unmap()
+		if !ip.Is6() {
+			continue
+		}
+		for _, pl := range lengths {
+			v4, ok := extractRFC6052IPv4Strict(ip, pl)
+			if !ok {
+				continue
+			}
+			if v4 == rfc7050IPv4A || v4 == rfc7050IPv4B {
+				pfx := netip.PrefixFrom(ip, pl).Masked()
+				if pfx == nat64WellKnown {
+					break
+				}
+				if _, dup := seen[pfx]; !dup {
+					seen[pfx] = struct{}{}
+					out = append(out, pfx)
+				}
+				break
+			}
+		}
+	}
+	return out
+}
+
 // IsPrivateAddr returns true if addr falls in any loopback, private, link-local,
 // cloud metadata (IMDS / Azure WireServer), multicast, non-global-unicast, or
 // reserved range, or embeds a private/reserved IPv4 address via NAT64, 6to4,
 // Teredo, or IPv4-compatible IPv6. Unmaps IPv4-mapped IPv6 first.
 func IsPrivateAddr(addr netip.Addr) bool {
+	return isPrivateAddrWithNAT64(addr, nil, nil)
+}
+
+func isPrivateAddrWithNAT64(addr netip.Addr, configured, discovered []netip.Prefix) bool {
 	if !addr.IsValid() {
 		return true
 	}
@@ -184,6 +335,20 @@ func IsPrivateAddr(addr netip.Addr) bool {
 			serverV4 := netip.AddrFrom4([4]byte{b[4], b[5], b[6], b[7]})
 			return IsPrivateAddr(clientV4) || IsPrivateAddr(serverV4)
 		}
+		for _, nat64 := range configured {
+			if nat64.Contains(addr) {
+				if v4, ok := extractRFC6052IPv4(addr, nat64.Bits()); ok && IsPrivateAddr(v4) {
+					return true
+				}
+			}
+		}
+		for _, nat64 := range discovered {
+			if nat64.Contains(addr) {
+				if v4, ok := extractRFC6052IPv4(addr, nat64.Bits()); ok && IsPrivateAddr(v4) {
+					return true
+				}
+			}
+		}
 	}
 	return false
 }
@@ -193,6 +358,10 @@ func IsPrivateAddr(addr netip.Addr) bool {
 // 64:ff9b::10.0.0.0/104, but NOT 0.0.0.0/0 or broad transition prefixes like
 // 64:ff9b::/96, 2002::/16, or 2001::/32).
 func isPrivatePrefix(p netip.Prefix) bool {
+	return isPrivatePrefixWithNAT64(p, nil, nil)
+}
+
+func isPrivatePrefixWithNAT64(p netip.Prefix, configured, discovered []netip.Prefix) bool {
 	if !p.IsValid() {
 		return false
 	}
@@ -214,6 +383,25 @@ func isPrivatePrefix(p netip.Prefix) bool {
 			return isPrivatePrefix(netip.PrefixFrom(v4, v4Bits).Masked())
 		case teredoPrefix.Contains(p.Addr()) && p.Bits() == 128:
 			return IsPrivateAddr(p.Addr())
+		}
+		checkNAT64 := func(list []netip.Prefix) bool {
+			for _, nat64 := range list {
+				if nat64.Contains(p.Addr()) && p.Bits() > nat64.Bits() {
+					v4Bits := rfc6052EmbeddedV4Bits(nat64.Bits(), p.Bits())
+					if v4Bits <= 0 {
+						continue
+					}
+					if v4, ok := extractRFC6052IPv4(p.Addr(), nat64.Bits()); ok {
+						if isPrivatePrefix(netip.PrefixFrom(v4, v4Bits).Masked()) {
+							return true
+						}
+					}
+				}
+			}
+			return false
+		}
+		if checkNAT64(configured) || checkNAT64(discovered) {
+			return true
 		}
 	}
 	return false
@@ -254,6 +442,15 @@ func (pe *PolicyEngine) Update(cfg PolicyConfig) error {
 		compiled = append(compiled, cr)
 	}
 
+	nat64 := make([]netip.Prefix, 0, len(cfg.NAT64Prefixes))
+	for i, raw := range cfg.NAT64Prefixes {
+		pfx, err := parseNAT64Prefix(raw)
+		if err != nil {
+			return fmt.Errorf("nat64_prefixes[%d]: %w", i, err)
+		}
+		nat64 = append(nat64, pfx)
+	}
+
 	pe.mu.Lock()
 	if (cfg.Generation > 0 || pe.generation > 0) && cfg.Generation <= pe.generation {
 		curGen := pe.generation
@@ -265,11 +462,39 @@ func (pe *PolicyEngine) Update(cfg PolicyConfig) error {
 	pe.inspectSNI = cfg.inspectSNI()
 	pe.hasDomainDeny = hasDomainDeny
 	pe.rules = compiled
+	pe.nat64Prefixes = nat64
 	if cfg.Generation > 0 {
 		pe.generation = cfg.Generation
 	}
 	pe.version.Add(1)
 	pe.mu.Unlock()
+	return nil
+}
+
+// SetDiscoveredNAT64Prefixes replaces the dynamically discovered RFC 7050 NAT64
+// translation prefixes used alongside configured nat64_prefixes when block_private is enabled.
+func (pe *PolicyEngine) SetDiscoveredNAT64Prefixes(prefixes []netip.Prefix) {
+	copied := make([]netip.Prefix, 0, len(prefixes))
+	for _, p := range prefixes {
+		if p.IsValid() && p.Addr().Is6() && isValidNAT64PrefixLen(p.Bits()) {
+			copied = append(copied, p.Masked())
+		}
+	}
+	pe.mu.Lock()
+	pe.discoveredNAT64 = copied
+	pe.mu.Unlock()
+}
+
+// RunAtGeneration invokes fn while holding the policy read lock iff the committed
+// generation equals expectedGen. Because Update holds the write lock, no policy
+// generation transition can interleave with fn.
+func (pe *PolicyEngine) RunAtGeneration(expectedGen uint64, fn func()) error {
+	pe.mu.RLock()
+	defer pe.mu.RUnlock()
+	if pe.generation != expectedGen {
+		return fmt.Errorf("%w: got %d, current is %d", ErrStalePolicyGeneration, expectedGen, pe.generation)
+	}
+	fn()
 	return nil
 }
 
@@ -586,6 +811,14 @@ func (pe *PolicyEngine) EvaluateDomain(domain, proto string, port uint16) Decisi
 	}
 }
 
+func (pe *PolicyEngine) isPrivateAddrLocked(addr netip.Addr) bool {
+	return isPrivateAddrWithNAT64(addr, pe.nat64Prefixes, pe.discoveredNAT64)
+}
+
+func (pe *PolicyEngine) isPrivatePrefixLocked(p netip.Prefix) bool {
+	return isPrivatePrefixWithNAT64(p, pe.nat64Prefixes, pe.discoveredNAT64)
+}
+
 // EvaluateIP checks whether a direct-IP outbound connection to (addr, proto, port) is permitted.
 // When block_private is enabled, broad CIDR allow rules such as 0.0.0.0/0 never permit
 // private/IMDS addresses — only an allow rule whose matching prefix is itself strictly
@@ -593,10 +826,10 @@ func (pe *PolicyEngine) EvaluateDomain(domain, proto string, port uint16) Decisi
 func (pe *PolicyEngine) EvaluateIP(addr netip.Addr, proto string, port uint16) Decision {
 	addr = addr.Unmap()
 	proto = strings.ToLower(proto)
-	isPriv := IsPrivateAddr(addr)
 
 	pe.mu.RLock()
 	defer pe.mu.RUnlock()
+	isPriv := pe.isPrivateAddrLocked(addr)
 
 	seenDomainDeny := false
 	for i, r := range pe.rules {
@@ -609,14 +842,14 @@ func (pe *PolicyEngine) EvaluateIP(addr netip.Addr, proto string, port uint16) D
 		if len(r.prefixes) == 0 {
 			continue
 		}
-		matchedPrefix, ok := matchingPrefix(r.prefixes, addr)
+		matchedPrefix, ok := pe.matchingPrefixLocked(r.prefixes, addr)
 		if !ok {
 			continue
 		}
 		if !r.allow {
 			return Decision{Allowed: false, Reason: "matched egress CIDR deny rule", RuleIndex: i}
 		}
-		if pe.blockPrivate && isPriv && !isPrivatePrefix(matchedPrefix) {
+		if pe.blockPrivate && isPriv && !pe.isPrivatePrefixLocked(matchedPrefix) {
 			// Broad prefix (e.g. 0.0.0.0/0) must not silently bypass block_private.
 			continue
 		}
@@ -650,10 +883,10 @@ func (pe *PolicyEngine) EvaluateDirectIPWithHost(
 	addr = addr.Unmap()
 	host := normalizeDomain(l7Host)
 	proto = strings.ToLower(proto)
-	isPriv := IsPrivateAddr(addr)
 
 	pe.mu.RLock()
 	defer pe.mu.RUnlock()
+	isPriv := pe.isPrivateAddrLocked(addr)
 
 	seenDomainDeny := false
 	for i, r := range pe.rules {
@@ -668,15 +901,15 @@ func (pe *PolicyEngine) EvaluateDirectIPWithHost(
 				}
 			}
 			if len(r.prefixes) > 0 {
-				if _, ok := matchingPrefix(r.prefixes, addr); ok {
+				if _, ok := pe.matchingPrefixLocked(r.prefixes, addr); ok {
 					return Decision{Allowed: false, Reason: "matched egress CIDR deny rule", RuleIndex: i}
 				}
 			}
 			continue
 		}
 		if len(r.prefixes) > 0 {
-			if matchedPrefix, ok := matchingPrefix(r.prefixes, addr); ok {
-				if !pe.blockPrivate || !isPriv || isPrivatePrefix(matchedPrefix) {
+			if matchedPrefix, ok := pe.matchingPrefixLocked(r.prefixes, addr); ok {
+				if !pe.blockPrivate || !isPriv || pe.isPrivatePrefixLocked(matchedPrefix) {
 					return Decision{
 						Allowed:              true,
 						Reason:               "matched egress CIDR allow rule",
@@ -718,10 +951,10 @@ func (pe *PolicyEngine) EvaluateResolvedIP(
 ) Decision {
 	addr = addr.Unmap()
 	proto = strings.ToLower(proto)
-	isPriv := IsPrivateAddr(addr)
 
 	pe.mu.RLock()
 	defer pe.mu.RUnlock()
+	isPriv := pe.isPrivateAddrLocked(addr)
 
 	limit := len(pe.rules)
 	if domainRuleIdx >= 0 && domainRuleIdx < limit {
@@ -733,14 +966,14 @@ func (pe *PolicyEngine) EvaluateResolvedIP(
 		if !r.matchesProtoPort(proto, port) || len(r.prefixes) == 0 {
 			continue
 		}
-		matchedPrefix, ok := matchingPrefix(r.prefixes, addr)
+		matchedPrefix, ok := pe.matchingPrefixLocked(r.prefixes, addr)
 		if !ok {
 			continue
 		}
 		if !r.allow {
 			return Decision{Allowed: false, Reason: "resolved IP matched CIDR deny rule", RuleIndex: i}
 		}
-		if pe.blockPrivate && isPriv && !isPrivatePrefix(matchedPrefix) {
+		if pe.blockPrivate && isPriv && !pe.isPrivatePrefixLocked(matchedPrefix) {
 			continue
 		}
 		return Decision{Allowed: true, Reason: "resolved IP matched CIDR allow rule", RuleIndex: i}
@@ -773,14 +1006,14 @@ func matchesAnyDomain(patterns []string, host string) bool {
 	return false
 }
 
-func matchingPrefix(prefixes []netip.Prefix, addr netip.Addr) (netip.Prefix, bool) {
+func (pe *PolicyEngine) matchingPrefixLocked(prefixes []netip.Prefix, addr netip.Addr) (netip.Prefix, bool) {
 	var best netip.Prefix
 	found := false
 	for _, p := range prefixes {
 		if !p.Contains(addr) {
 			continue
 		}
-		if !found || p.Bits() > best.Bits() || (p.Bits() == best.Bits() && isPrivatePrefix(p) && !isPrivatePrefix(best)) {
+		if !found || p.Bits() > best.Bits() || (p.Bits() == best.Bits() && pe.isPrivatePrefixLocked(p) && !pe.isPrivatePrefixLocked(best)) {
 			best = p
 			found = true
 		}

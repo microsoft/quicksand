@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -208,8 +209,11 @@ func (c *ControlServer) handleIngress(w http.ResponseWriter, r *http.Request) {
 		created, err := c.ingress.Add(spec)
 		if err != nil {
 			status := http.StatusBadRequest
-			if errors.Is(err, ErrReservedIngressID) {
+			switch {
+			case errors.Is(err, ErrReservedIngressID):
 				status = http.StatusForbidden
+			case errors.Is(err, ErrStalePolicyGeneration):
+				status = http.StatusConflict
 			}
 			writeJSONError(w, status, err.Error())
 			return
@@ -238,10 +242,22 @@ func (c *ControlServer) handleIngressByID(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, status, err.Error())
 		return
 	}
-	if err := c.ingress.Remove(id); err != nil {
+	var expectedGen uint64
+	if rawGen := r.URL.Query().Get("policy_generation"); rawGen != "" {
+		parsed, err := strconv.ParseUint(rawGen, 10, 64)
+		if err != nil || parsed == 0 {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid policy_generation %q", rawGen))
+			return
+		}
+		expectedGen = parsed
+	}
+	if err := c.ingress.RemoveWithGeneration(id, expectedGen); err != nil {
 		status := http.StatusNotFound
-		if errors.Is(err, ErrReservedIngressID) {
+		switch {
+		case errors.Is(err, ErrReservedIngressID):
 			status = http.StatusForbidden
+		case errors.Is(err, ErrStalePolicyGeneration):
+			status = http.StatusConflict
 		}
 		writeJSONError(w, status, err.Error())
 		return

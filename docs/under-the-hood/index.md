@@ -164,8 +164,7 @@ All configuration is passed as keyword arguments to `Sandbox(...)`:
 | `port_forwards` | List of `Forward(src, dst)` objects. `Forward(Host(port), Guest(port))` exposes a guest port on the host; `Forward(Guest(port), Host(port))` exposes a host service inside the guest. `PortForward(host, guest)` is a deprecated alias for the first form. |
 | `save` | Auto-save name on stop (on `Sandbox.__init__`, not `SandboxConfig`) |
 | `workspace` | Workspace root for saves and local images (default: current working directory; on `Sandbox.__init__`, not `SandboxConfig`) |
-| `network_mode` | `NetworkMode` enum: `NONE`, `MOUNTS_ONLY` (default), `FULL` |
-| `host_dns_proxy` | Resolve guest DNS through a host-side DNS proxy (default: `False`) |
+| `network` | `NetworkPolicy`: `NetworkPolicy.NONE`, `NetworkPolicy.MOUNTS_ONLY` (default), `NetworkPolicy.FULL`, or a custom `NetworkPolicy([EgressRule(...), IngressRule(...)])` |
 | `extra_qemu_args` | Additional QEMU command line arguments |
 | `boot_timeout` | VM boot timeout in seconds (default: auto; 60s HW-accelerated, 300s TCG) |
 | `accel` | Hardware accelerator (`"auto"`, specific `Accelerator`, or `None`) |
@@ -343,7 +342,7 @@ Operations (exposed as virtio-serial RPC methods and HTTP endpoints):
 
 ## File Sharing
 
-Default mounts (boot-time and dynamic) use CIFS over QEMU's slirp gateway (9p is also supported at boot, including with `NetworkMode.NONE`). The host runs an SMB server, and the guest mounts shares via the agent's native `mount` RPC (calling Linux `mount(2)` directly, with a `mount -t cifs` shell fallback on older agents).
+Default mounts (boot-time and dynamic) use CIFS relayed through `quicksand-net` (9p is also supported at boot, including with `NetworkPolicy.NONE`). The host runs an SMB server, and the guest mounts shares via the agent's native `mount` RPC (calling Linux `mount(2)` directly, with a `mount -t cifs` shell fallback on older agents).
 
 ### Architecture
 
@@ -391,7 +390,7 @@ Reuses the same SMB server instance (lazily started on first mount). No QEMU res
 
 ### Network requirement
 
-Mounts work with `MOUNTS_ONLY` (default) or `FULL` network modes. In `MOUNTS_ONLY` mode, QEMU uses `restrict=on` but sets up guestfwd tunnels so the guest can reach the SMB server without internet access. In `FULL` mode, the guest reaches the SMB server directly via the slirp gateway (10.0.2.2). `NONE` disables networking entirely and does not support CIFS mounts (use 9p mounts instead).
+Mounts work with any enabled `NetworkPolicy` (`MOUNTS_ONLY` default, `FULL`, or custom rules). `quicksand-net` intercepts guest traffic to `10.0.2.100:445` and forwards it to the host SMB server over a private Unix socket (macOS/Linux) or loopback TCP (Windows), even when all outbound internet traffic is denied. `NetworkPolicy.NONE` disables networking entirely and does not support CIFS mounts (use 9p mounts instead).
 
 ### Guest-side mount command
 
@@ -612,7 +611,7 @@ Direct kernel boot skips BIOS, UEFI, and the bootloader (GRUB etc.), cutting boo
 -global virtio-net-pci.romfile=   # disable PXE boot ROM (saves ~100-200ms)
 ```
 
-User-mode networking (SLIRP) requires no root or admin privileges. The guest gets a private IP (`10.0.2.15`), and QEMU acts as a NAT router. `restrict=on` (`NetworkMode.MOUNTS_ONLY`, default) blocks guest-initiated outbound connections, but guestfwd tunnels allow the guest to reach the host SMB server for mounts. `restrict=off` (`NetworkMode.FULL`) enables full bidirectional access including internet. `NetworkMode.NONE` omits the NIC entirely.
+User-mode networking (`quicksand-net`, attached over QEMU `-netdev stream`) requires no root or admin privileges. The guest gets a private IP (`10.0.2.15`), and `quicksand-net` acts as the virtual router and policy engine. `NetworkPolicy.MOUNTS_ONLY` (default) blocks guest-initiated outbound connections while keeping the host SMB mount tunnel and configured `Forward` tunnels open. `NetworkPolicy.FULL` enables unrestricted outbound access, custom `NetworkPolicy([...])` enforces ordered egress/ingress rules, and `NetworkPolicy.NONE` omits the NIC entirely.
 
 Port forwarding (`hostfwd`) enables host→guest communication for the agent API.
 
@@ -669,7 +668,9 @@ Starts the QMP server on a random free port alongside QEMU. TCP transport is use
 | `quicksand_core/sandbox/_input.py` | `screenshot`, `type_text`, `press_key`, `mouse_move`, `mouse_click` |
 | `quicksand_core/sandbox/_mounts.py` | CIFS/9p mount orchestration (boot-time + dynamic hot-mounts) |
 | `quicksand_core/sandbox/_protocol.py` | `_SandboxProtocol` — shared mixin interface |
-| `quicksand_core/_types.py` | Type definitions, constants, `SandboxConfig`, `Key`, `NetworkMode` |
+| `quicksand_core/_types.py` | Type definitions, constants, `SandboxConfig`, `Key`, `NetworkPolicy`, `EgressRule`, `IngressRule` |
+| `quicksand_core/sandbox/_network.py` | `NetworkController` (`sb.network`) for live policy updates, dynamic ingress, and audit events |
+| `quicksand_core/host/netstack.py` | `HostNetStack` supervisor and control client for the `quicksand-net` sidecar |
 | `quicksand_core/host/arch.py` | `Architecture` enum and host CPU detection |
 | `quicksand_core/host/os_.py` | OS configs, accelerator detection |
 | `quicksand_core/host/dns_proxy.py` | Optional host-side DNS proxy for guest DNS resolution |

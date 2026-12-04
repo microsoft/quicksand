@@ -72,22 +72,20 @@ class TestNetworkPolicyVM:
             # Under default_egress=ALLOW with block_private=True, both IMDS and a
             # domain resolving to host loopback 127.0.0.1 must be rejected specifically
             # by block_private (not default-deny).
-            await policy_sandbox.update_network_policy(
+            await policy_sandbox.network.update(
                 NetworkPolicy(
+                    initial_policy().ingress,
                     default_egress=RuleAction.ALLOW,
                     block_private=True,
-                    ingress=initial_policy().ingress,
                 )
             )
-            after_imds = max((e.seq for e in await policy_sandbox.get_network_events()), default=0)
+            after_imds = max((e.seq for e in await policy_sandbox.network.events()), default=0)
             imds_res = await policy_sandbox.execute(
                 f"{_FETCH} fetch http://169.254.169.254/latest/meta-data/ >/dev/null",
                 timeout=15.0,
             )
             assert imds_res.exit_code != 0
-            imds_events = [
-                e for e in await policy_sandbox.get_network_events() if e.seq > after_imds
-            ]
+            imds_events = [e for e in await policy_sandbox.network.events() if e.seq > after_imds]
             assert any(
                 not e.allowed
                 and e.direction == "egress"
@@ -96,7 +94,7 @@ class TestNetworkPolicyVM:
                 for e in imds_events
             ), f"expected block_private denial for IMDS, got {imds_events}"
 
-            after_priv = max((e.seq for e in await policy_sandbox.get_network_events()), default=0)
+            after_priv = max((e.seq for e in await policy_sandbox.network.events()), default=0)
             priv_res = await policy_sandbox.execute(
                 f"{_RESOLVE_FAKE_IP}{_FETCH}"
                 'IP=$(resolve_fake_ip localhost); test -n "$IP" && '
@@ -104,9 +102,7 @@ class TestNetworkPolicyVM:
                 timeout=15.0,
             )
             assert priv_res.exit_code != 0
-            priv_events = [
-                e for e in await policy_sandbox.get_network_events() if e.seq > after_priv
-            ]
+            priv_events = [e for e in await policy_sandbox.network.events() if e.seq > after_priv]
             assert any(
                 not e.allowed and e.direction == "egress" and "private" in e.reason.lower()
                 for e in priv_events
@@ -114,15 +110,15 @@ class TestNetworkPolicyVM:
 
             # An explicit private-CIDR allow rule overrides block_private=True for that
             # specific target while keeping other private ranges blocked.
-            await policy_sandbox.update_network_policy(
+            await policy_sandbox.network.update(
                 NetworkPolicy(
-                    default_egress=RuleAction.DENY,
-                    block_private=True,
-                    egress=[
+                    [
                         EgressRule(cidrs=["127.0.0.1/32"], ports=[target_port]),
                         EgressRule(domains=["localhost"], ports=[target_port]),
+                        *initial_policy().ingress,
                     ],
-                    ingress=initial_policy().ingress,
+                    default_egress=RuleAction.DENY,
+                    block_private=True,
                 )
             )
             override_res = await policy_sandbox.execute(
@@ -134,7 +130,7 @@ class TestNetworkPolicyVM:
             assert override_res.exit_code == 0, override_res.stderr
             assert override_res.stdout.strip() == "host-ok:/private-override"
         finally:
-            await policy_sandbox.update_network_policy(initial_policy())
+            await policy_sandbox.network.update(initial_policy())
 
     @pytest.mark.asyncio
     async def test_allowlisted_domain_succeeds_and_unlisted_port_blocked(
@@ -145,11 +141,13 @@ class TestNetworkPolicyVM:
         try:
             # Controlled host-side HTTP server resolved via FakeIP DNS ("localhost"
             # -> 198.18.x.y -> host 127.0.0.1) keeps CI deterministic and offline-safe.
-            await policy_sandbox.update_network_policy(
+            await policy_sandbox.network.update(
                 NetworkPolicy(
+                    [
+                        EgressRule(domains=["localhost"], ports=[allowed_port]),
+                        *initial_policy().ingress,
+                    ],
                     block_private=False,
-                    egress=[EgressRule(domains=["localhost"], ports=[allowed_port])],
-                    ingress=initial_policy().ingress,
                 )
             )
             dns_res = await policy_sandbox.execute(
@@ -174,16 +172,18 @@ class TestNetworkPolicyVM:
             )
             assert port_res.exit_code != 0
         finally:
-            await policy_sandbox.update_network_policy(initial_policy())
+            await policy_sandbox.network.update(initial_policy())
 
     @pytest.mark.asyncio
     async def test_http_host_domain_fronting_blocked(self, policy_sandbox, host_port80_server):
         try:
-            await policy_sandbox.update_network_policy(
+            await policy_sandbox.network.update(
                 NetworkPolicy(
+                    [
+                        EgressRule(domains=["localhost"], ports=[80]),
+                        *initial_policy().ingress,
+                    ],
                     block_private=False,
-                    egress=[EgressRule(domains=["localhost"], ports=[80])],
-                    ingress=initial_policy().ingress,
                 )
             )
             dns_res = await policy_sandbox.execute(
@@ -194,7 +194,7 @@ class TestNetworkPolicyVM:
             assert fake_ip, "failed to resolve localhost via 10.0.2.3"
 
             # Positive path: matching Host header passes L7 HTTP inspection.
-            after_ok = max((e.seq for e in await policy_sandbox.get_network_events()), default=0)
+            after_ok = max((e.seq for e in await policy_sandbox.network.events()), default=0)
             ok_script = (
                 "printf 'GET /front-ok HTTP/1.1\\r\\nHost: localhost\\r\\n"
                 "Connection: close\\r\\n\\r\\n' "
@@ -206,14 +206,12 @@ class TestNetworkPolicyVM:
                     f"expected matching Host to reach controlled port-80 server: {ok_res}"
                 )
             else:
-                ok_events = [
-                    e for e in await policy_sandbox.get_network_events() if e.seq > after_ok
-                ]
+                ok_events = [e for e in await policy_sandbox.network.events() if e.seq > after_ok]
                 assert not any(not e.allowed and "host" in e.reason.lower() for e in ok_events), (
                     f"matching Host should not fail L7 Host check: {ok_events}"
                 )
 
-            after_spoof = max((e.seq for e in await policy_sandbox.get_network_events()), default=0)
+            after_spoof = max((e.seq for e in await policy_sandbox.network.events()), default=0)
 
             # Spoofed Host header to the same FakeIP port 80 must be rejected before dialing.
             spoof_script = (
@@ -226,9 +224,7 @@ class TestNetworkPolicyVM:
                 f"spoofed Host reached upstream: {spoof_res.stdout}"
             )
 
-            new_events = [
-                e for e in await policy_sandbox.get_network_events() if e.seq > after_spoof
-            ]
+            new_events = [e for e in await policy_sandbox.network.events() if e.seq > after_spoof]
             assert any(
                 not e.allowed
                 and e.direction == "egress"
@@ -237,7 +233,7 @@ class TestNetworkPolicyVM:
                 for e in new_events
             ), f"expected host-mismatch denial event, got {new_events}"
         finally:
-            await policy_sandbox.update_network_policy(initial_policy())
+            await policy_sandbox.network.update(initial_policy())
 
     @pytest.mark.skipif(
         os.environ.get("QUICKSAND_NET_LIVE_INTERNET") != "1",
@@ -251,7 +247,7 @@ class TestNetworkPolicyVM:
 
     @pytest.mark.asyncio
     async def test_ingress_allow_from_and_dynamic_lifecycle(self, policy_sandbox):
-        bindings = await policy_sandbox.list_ingress()
+        bindings = await policy_sandbox.network.list_ingress()
         boot_web = next(b for b in bindings if b.id == "boot-web")
         assert boot_web.host_port > 0
 
@@ -261,7 +257,7 @@ class TestNetworkPolicyVM:
         assert data.strip() == b"guest-ingress-ok"
 
         # Dynamically add an ingress rule whose allow_from excludes 127.0.0.1.
-        denied_binding = await policy_sandbox.add_ingress(
+        denied_binding = await policy_sandbox.network.add_ingress(
             IngressRule(
                 id="denied-src",
                 guest_port=GUEST_INGRESS_PORT,
@@ -280,7 +276,7 @@ class TestNetworkPolicyVM:
                     data = b""
             assert data == b"", f"expected denied source CIDR to receive nothing, got {data!r}"
         finally:
-            await policy_sandbox.remove_ingress(denied_binding.id)
+            await policy_sandbox.network.remove_ingress(denied_binding.id)
 
         # Listener must be closed after remove_ingress().
         with pytest.raises(OSError):
@@ -290,17 +286,17 @@ class TestNetworkPolicyVM:
     async def test_live_policy_hot_update_and_audit_events(self, policy_sandbox):
         try:
             # Swap policy to deny example.com and replace ingress boot-web -> hot-web.
-            await policy_sandbox.update_network_policy(
+            await policy_sandbox.network.update(
                 NetworkPolicy(
-                    egress=[EgressRule(domains=["iana.org"], ports=[80])],
-                    ingress=[
+                    [
+                        EgressRule(domains=["iana.org"], ports=[80]),
                         IngressRule(
                             id="hot-web",
                             guest_port=GUEST_INGRESS_PORT,
                             host_port=0,
                             allow_from=["127.0.0.1/32"],
-                        )
-                    ],
+                        ),
+                    ]
                 )
             )
             blocked = await policy_sandbox.execute(
@@ -308,7 +304,7 @@ class TestNetworkPolicyVM:
             )
             assert blocked.exit_code != 0
 
-            bindings = await policy_sandbox.list_ingress()
+            bindings = await policy_sandbox.network.list_ingress()
             ids = {b.id for b in bindings}
             assert "hot-web" in ids and "boot-web" not in ids
             hot_web = next(b for b in bindings if b.id == "hot-web")
@@ -316,9 +312,9 @@ class TestNetworkPolicyVM:
                 assert sock.recv(1024).strip() == b"guest-ingress-ok"
 
             # And audit events captured both allow and deny decisions.
-            events = await policy_sandbox.get_network_events()
+            events = await policy_sandbox.network.events()
             assert len(events) > 0
             assert any(e.allowed for e in events)
             assert any(not e.allowed for e in events)
         finally:
-            await policy_sandbox.update_network_policy(initial_policy())
+            await policy_sandbox.network.update(initial_policy())

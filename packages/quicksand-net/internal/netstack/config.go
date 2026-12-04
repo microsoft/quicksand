@@ -44,8 +44,9 @@ type PolicyConfig struct {
 	Generation    uint64       `json:"generation,omitempty"` // monotonically increasing update generation (optional)
 	DefaultEgress string       `json:"default_egress"`       // "deny" (default) or "allow"
 	Egress        []EgressRule `json:"egress,omitempty"`
-	BlockPrivate  *bool        `json:"block_private,omitempty"` // defaults to true
-	InspectSNI    *bool        `json:"inspect_sni,omitempty"`   // defaults to true
+	BlockPrivate  *bool        `json:"block_private,omitempty"`  // defaults to true
+	InspectSNI    *bool        `json:"inspect_sni,omitempty"`    // defaults to true
+	NAT64Prefixes []string     `json:"nat64_prefixes,omitempty"` // optional RFC 6052 NAT64 translation prefixes
 }
 
 // EgressRule matches outbound connections from the guest.
@@ -68,13 +69,14 @@ type GuestForward struct {
 
 // IngressSpec exposes a guest port on a host bind address with optional source CIDR filtering.
 type IngressSpec struct {
-	ID        string   `json:"id,omitempty"`
-	HostAddr  string   `json:"host_address"`
-	HostPort  uint16   `json:"host_port"`
-	GuestAddr string   `json:"guest_address,omitempty"` // defaults to GuestIP
-	GuestPort uint16   `json:"guest_port"`
-	Protocol  string   `json:"protocol,omitempty"` // "tcp" (default) or "udp"
-	AllowFrom []string `json:"allow_from,omitempty"`
+	ID               string   `json:"id,omitempty"`
+	HostAddr         string   `json:"host_address"`
+	HostPort         uint16   `json:"host_port"`
+	GuestAddr        string   `json:"guest_address,omitempty"` // defaults to GuestIP
+	GuestPort        uint16   `json:"guest_port"`
+	Protocol         string   `json:"protocol,omitempty"` // "tcp" (default) or "udp"
+	AllowFrom        []string `json:"allow_from,omitempty"`
+	PolicyGeneration uint64   `json:"policy_generation,omitempty"` // optional fence for policy-managed mutations
 }
 
 func (c *Config) applyDefaults() {

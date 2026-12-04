@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from quicksand import Forward, Guest, Host, NetworkMode, Sandbox
+from quicksand import Forward, Guest, Host, NetworkPolicy, Sandbox
 
 from tests.conftest import has_qemu
 from tests.integration.conftest import get_vm_type
@@ -51,7 +51,7 @@ async def shared_sandbox(real_image, real_kernel, host_http_server):
 
     sandbox = Sandbox(
         image=get_vm_type(),
-        network_mode=NetworkMode.MOUNTS_ONLY,
+        network=NetworkPolicy.MOUNTS_ONLY,
         port_forwards=[
             Forward(Guest(GUEST_PORT), Host(host_http_server.server_port)),
         ],

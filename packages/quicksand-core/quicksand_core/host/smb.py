@@ -461,10 +461,9 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
 class QuicksandSMBUnixServer(QuicksandSMBTCPServer):
     """Pure-Python SMB3 server listening on a private mode-0600 Unix domain socket.
 
-    Used on macOS and Linux when ``network_policy`` replaces QEMU SLIRP with
-    ``quicksand-net``, preserving the zero-host-TCP-ports invariant while
-    supporting concurrent guest CIFS connections via ``quicksand-net``'s
-    ``unix:<path>`` guest forward.
+    Used on macOS and Linux with ``quicksand-net``, preserving the
+    zero-host-TCP-ports invariant while supporting concurrent guest CIFS
+    connections via ``quicksand-net``'s ``unix:<path>`` guest forward.
     """
 
     def __init__(self, *, max_connections: int = QuicksandSMBTCPServer.MAX_CONNECTIONS) -> None:

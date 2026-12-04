@@ -59,6 +59,16 @@ jobs:
       - name: Check go.mod / go.sum tidiness
         working-directory: packages/quicksand-net
         run: go mod tidy -diff
+      - name: Check gofmt
+        shell: bash
+        working-directory: packages/quicksand-net
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
       - name: Go vet
         working-directory: packages/quicksand-net
         run: go vet ./...
@@ -110,7 +120,7 @@ jobs:
         run: |
           uv venv .venv-net-smoke
           uv pip install --python .venv-net-smoke dist-net/quicksand_net-*.whl ./packages/quicksand-core ./packages/quicksand-smb ./packages/quicksand pytest pytest-asyncio
-          uv run --no-project --python .venv-net-smoke pytest tests/unit/test_network_policy.py -k TestHostNetStackLive -v
+          uv run --no-project --python .venv-net-smoke pytest tests/unit/test_network_policy.py -v
 
   detect-net-changes:
     runs-on: ubuntu-24.04
@@ -191,4 +201,5 @@ jobs:
           uv run --no-project --python .venv-net-int pytest \
             tests/integration/network/policy \
             tests/integration/network/guest_forward \
+            tests/integration/execution/test_network_default.py \
             -v --timeout=300

@@ -37,7 +37,12 @@ from quicksand_core import (
     Forward,
     Host,
     Guest,
-    NetworkMode,
+    NetworkPolicy,
+    NetworkController,
+    NetworkRule,
+    EgressRule,
+    IngressRule,
+    RuleAction,
     ExecuteResult,
     BootTiming,
     # Save and image config support

@@ -1,10 +1,10 @@
-"""Fixtures for full network tests - shared sandbox with NetworkMode.FULL."""
+"""Fixtures for full network tests - shared sandbox with NetworkPolicy.FULL."""
 
 from __future__ import annotations
 
 import pytest
 import pytest_asyncio
-from quicksand import NetworkMode, Sandbox
+from quicksand import NetworkPolicy, Sandbox
 
 from tests.conftest import has_qemu
 
@@ -13,14 +13,14 @@ from tests.conftest import has_qemu
 async def shared_sandbox(real_image, real_kernel):
     """Module-scoped sandbox with full network.
 
-    All tests in this group share one sandbox with NetworkMode.FULL.
+    All tests in this group share one sandbox with NetworkPolicy.FULL.
     """
     if not has_qemu():
         pytest.skip("QEMU not installed")
 
     sandbox = Sandbox(
         image="ubuntu",
-        network_mode=NetworkMode.FULL,
+        network=NetworkPolicy.FULL,
     )
     await sandbox.start()
 

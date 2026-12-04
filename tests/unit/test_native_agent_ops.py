@@ -15,7 +15,7 @@ from quicksand_core import Sandbox
 from quicksand_core._types import (
     AgentCapability,
     Mount,
-    NetworkMode,
+    NetworkPolicy,
     QuicksandGuestAgentMethod,
     ResolvedImage,
 )
@@ -31,7 +31,7 @@ def _client(capabilities: set[str], send: AsyncMock) -> MagicMock:
 
 
 def _running_sandbox(send: AsyncMock, capabilities: set[str], *, pristine=False) -> Sandbox:
-    sb = Sandbox(image="alpine", network_mode=NetworkMode.FULL)
+    sb = Sandbox(image="alpine", network=NetworkPolicy.FULL)
     sb._is_running = True
     sb._process_manager = MagicMock(is_running=True)
     sb._agent_client = _client(capabilities, send)

@@ -11,15 +11,7 @@ Sandbox(
 )
 ```
 
-CIFS mounts don't add any QEMU flags for the mount itself. Instead, on macOS and Linux they work through QEMU's `guestfwd` mechanism, which tunnels a TCP connection from the guest to a host process:
-
-```bash
--netdev user,id=net0,...,guestfwd=tcp:10.0.2.100:445-cmd:/path/to/python -m quicksand_smb --config /path/to/shares.json
-```
-
-`guestfwd` tells QEMU: "when the guest connects to `10.0.2.100:445`, spawn this command and pipe the TCP stream to its stdin/stdout." The command is Quicksand's pure-Python SMB3 server running in inetd mode. It runs one instance per connection with no listening port on the host.
-
-On Windows, the same SMB3 server runs in-process inside quicksand-core on a loopback-only (127.0.0.1) TCP listener, which avoids requiring Administrator rights. Guest connections reach it through a guestfwd TCP relay in `MOUNTS_ONLY` network mode, or directly via the slirp gateway (`10.0.2.2`) in `FULL` mode.
+CIFS mounts don't add any QEMU flags for the mount itself. Instead, `quicksand-net` intercepts guest TCP connections to `10.0.2.100:445` and relays them to Quicksand's pure-Python SMB3 server (`quicksand-smb`) over a private Unix domain socket on macOS/Linux (zero host TCP ports) or an in-process loopback (127.0.0.1) TCP listener on Windows (no Administrator rights required).
 
 The guest agent then mounts the share directly via Linux's `mount(2)` syscall (when the agent advertises the `mount` capability, which removes any need for `/bin/mount` or `mount.cifs` in pristine images), falling back to a shell command on older packaged images:
 
@@ -56,7 +48,7 @@ No QEMU restart or new flags needed.
 ```python
 Sandbox(
     image="ubuntu",
-    network_mode=NetworkMode.NONE,
+    network=NetworkPolicy.NONE,
     mounts=[Mount("/host/data", "/mnt/data", type="9p")],
 )
 ```
@@ -84,7 +76,7 @@ Read-only 9p mounts add `,readonly=on` to the `-fsdev` flags.
 | | CIFS | 9p |
 |---|---|---|
 | Hot-mountable at runtime | Yes (share added to running SMB server) | No (requires QEMU flags at launch) |
-| Works with `NetworkMode.NONE` | No (needs guestfwd, which needs a netdev) | Yes (uses virtio device, no network) |
+| Works with `NetworkPolicy.NONE` | No (needs a network device) | Yes (uses virtio device, no network) |
 | Host dependency | Pure-Python SMB server (bundled) | QEMU built-in |
 
-CIFS is default because hot-mounting is the common case. 9p exists for the `NetworkMode.NONE` scenario where no network stack is configured at all.
+CIFS is default because hot-mounting is the common case. 9p exists for the `NetworkPolicy.NONE` scenario where no network stack is configured at all.

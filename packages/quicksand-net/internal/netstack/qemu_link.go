@@ -19,11 +19,11 @@ import (
 )
 
 const (
-	maxEthernetFrameSize        = 65536
-	qemuAuthLogBurst            = 5
-	qemuAuthLogInterval         = 100
-	qemuAuthBackoffAfter        = 32
-	qemuAuthBackoffDelay        = 10 * time.Millisecond
+	maxEthernetFrameSize = 65536
+	qemuAuthLogBurst     = 5
+	qemuAuthLogInterval  = 100
+	qemuAuthBackoffAfter = 32
+	qemuAuthBackoffDelay = 10 * time.Millisecond
 )
 
 // ErrQemuPeerAlreadyAuthorized is returned if AuthorizePeerPID is called more than once.

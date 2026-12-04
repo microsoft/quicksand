@@ -26,14 +26,18 @@ import (
 )
 
 const (
-	defaultMaxGuestFwdFlows    = 128
-	udpPollInterval            = 5 * time.Second
-	defaultUDPIdleTimeout      = 30 * time.Second
-	httpKeepAliveTimeout       = 60 * time.Second
-	httpResponseHeaderTimeout  = 30 * time.Second
-	httpExpectContinueTimeout  = 1 * time.Second
-	maxHTTPResponseHeaderBytes = 64 * 1024
-	maxHTTPInterimResponses    = 8
+	defaultMaxGuestFwdFlows     = 128
+	udpPollInterval             = 5 * time.Second
+	defaultUDPIdleTimeout       = 30 * time.Second
+	httpKeepAliveTimeout        = 60 * time.Second
+	httpResponseHeaderTimeout   = 30 * time.Second
+	httpResponseBodyIdleTimeout = 60 * time.Second
+	httpExpectContinueTimeout   = 1 * time.Second
+	maxHTTPResponseHeaderBytes  = 64 * 1024
+	maxHTTPInterimResponses     = 8
+	nat64ProbeTimeout           = 2 * time.Second
+	nat64ProbeSuccessTTL        = 5 * time.Minute
+	nat64ProbeErrTTL            = 30 * time.Second
 )
 
 // DialContextFunc dials an upstream network address (injectable in tests).
@@ -115,12 +119,13 @@ func (f *activeFlow) closeFlow() {
 // EgressHandler enforces egress policy on all guest-originated TCP and UDP flows
 // and routes internal guest_forwards (SMB mount tunnel + Forward(Guest, Host)).
 type EgressHandler struct {
-	policy                *PolicyEngine
-	fakeIPs               *FakeIPPool
-	resolver              HostResolver
-	guestForwards         map[guestFwdKey]GuestForward
-	dialCtx               DialContextFunc
-	expectContinueTimeout time.Duration
+	policy                  *PolicyEngine
+	fakeIPs                 *FakeIPPool
+	resolver                HostResolver
+	guestForwards           map[guestFwdKey]GuestForward
+	dialCtx                 DialContextFunc
+	expectContinueTimeout   time.Duration
+	responseBodyIdleTimeout time.Duration
 
 	tcpSem      chan struct{}
 	udpSem      chan struct{}
@@ -129,14 +134,19 @@ type EgressHandler struct {
 	flowsMu     sync.Mutex
 	nextFlowID  uint64
 	activeFlows map[uint64]*activeFlow
+
+	nat64Mu        sync.Mutex
+	nat64LastProbe time.Time
+	nat64CacheTTL  time.Duration
 }
 
 // EgressOptions configures resource limits and dial overrides for EgressHandler.
 type EgressOptions struct {
-	MaxTCPFlows           int
-	MaxUDPFlows           int
-	DialContext           DialContextFunc
-	ExpectContinueTimeout time.Duration
+	MaxTCPFlows             int
+	MaxUDPFlows             int
+	DialContext             DialContextFunc
+	ExpectContinueTimeout   time.Duration
+	ResponseBodyIdleTimeout time.Duration
 }
 
 // NewEgressHandler constructs an EgressHandler with compiled guest-forward lookup
@@ -165,6 +175,10 @@ func NewEgressHandler(
 	if expectTimeout <= 0 {
 		expectTimeout = httpExpectContinueTimeout
 	}
+	bodyIdleTimeout := opt.ResponseBodyIdleTimeout
+	if bodyIdleTimeout <= 0 {
+		bodyIdleTimeout = httpResponseBodyIdleTimeout
+	}
 	dialFn := opt.DialContext
 	if dialFn == nil {
 		d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
@@ -178,17 +192,67 @@ func NewEgressHandler(
 		}
 	}
 	return &EgressHandler{
-		policy:                policy,
-		fakeIPs:               fakeIPs,
-		resolver:              resolver,
-		guestForwards:         fwdMap,
-		dialCtx:               dialFn,
-		expectContinueTimeout: expectTimeout,
-		tcpSem:                make(chan struct{}, opt.MaxTCPFlows),
-		udpSem:                make(chan struct{}, opt.MaxUDPFlows),
-		guestFwdSem:           make(chan struct{}, defaultMaxGuestFwdFlows),
-		activeFlows:           make(map[uint64]*activeFlow),
+		policy:                  policy,
+		fakeIPs:                 fakeIPs,
+		resolver:                resolver,
+		guestForwards:           fwdMap,
+		dialCtx:                 dialFn,
+		expectContinueTimeout:   expectTimeout,
+		responseBodyIdleTimeout: bodyIdleTimeout,
+		tcpSem:                  make(chan struct{}, opt.MaxTCPFlows),
+		udpSem:                  make(chan struct{}, opt.MaxUDPFlows),
+		guestFwdSem:             make(chan struct{}, defaultMaxGuestFwdFlows),
+		activeFlows:             make(map[uint64]*activeFlow),
 	}
+}
+
+// ensureNAT64Discovery probes RFC 7050 (ipv4only.arpa.) when block_private is
+// enabled and DNS returned at least one global IPv6 address that is not already
+// classified as private by built-in prefixes, so DNS64/NAT64 deployments using
+// a network-specific prefix (RFC 6052) cannot bypass block_private.
+func (h *EgressHandler) ensureNAT64Discovery(ctx context.Context, candidates []netip.Addr) {
+	if !h.policy.BlockPrivate() {
+		return
+	}
+	needsProbe := false
+	for _, ip := range candidates {
+		if ip.Is6() && !IsPrivateAddr(ip) {
+			needsProbe = true
+			break
+		}
+	}
+	if !needsProbe {
+		return
+	}
+
+	h.nat64Mu.Lock()
+	defer h.nat64Mu.Unlock()
+	if !h.nat64LastProbe.IsZero() && time.Since(h.nat64LastProbe) < h.nat64CacheTTL {
+		return
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, nat64ProbeTimeout)
+	defer cancel()
+	probeAddrs, err := h.resolver.LookupIPAddr(probeCtx, "ipv4only.arpa.")
+	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+			h.policy.SetDiscoveredNAT64Prefixes(nil)
+			h.nat64LastProbe = time.Now()
+			h.nat64CacheTTL = nat64ProbeSuccessTTL
+			return
+		}
+		h.nat64LastProbe = time.Now()
+		h.nat64CacheTTL = nat64ProbeErrTTL
+		return
+	}
+
+	h.policy.SetDiscoveredNAT64Prefixes(DiscoverRFC7050Prefixes(probeAddrs))
+	h.nat64LastProbe = time.Now()
+	h.nat64CacheTTL = nat64ProbeSuccessTTL
 }
 
 func (h *EgressHandler) registerFlow(f *activeFlow) func() {
@@ -786,15 +850,20 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 		return true
 	}
 
-	var cidrCandidates []netip.Addr
-	hasDomainCandidate := false
-	var blockedReason string
+	var resolvedAddrs []netip.Addr
 	for _, a := range addrs {
 		ip, ok := netip.AddrFromSlice(a.IP)
 		if !ok {
 			continue
 		}
-		ip = ip.Unmap()
+		resolvedAddrs = append(resolvedAddrs, ip.Unmap())
+	}
+	h.ensureNAT64Discovery(dialCtx, resolvedAddrs)
+
+	var cidrCandidates []netip.Addr
+	hasDomainCandidate := false
+	var blockedReason string
+	for _, ip := range resolvedAddrs {
 		candDec := h.policy.EvaluateDomainAndIP(domain, ip, "tcp", port)
 		if !candDec.Allowed {
 			blockedReason = candDec.Reason
@@ -984,7 +1053,7 @@ func (h *EgressHandler) proxyInspectedHTTP(
 	}
 
 	// Read and validate Request #1 BEFORE dialing upstream.
-	rawHdr, firstHost, err := ReadHTTPRequestHeaderBlock(guestConn, guestBR, maxInspectBytes, inspectReadTimeout)
+	rawHdr, firstHost, firstAuthority, err := readHTTPRequestHeaderBlockWithAuthority(guestConn, guestBR, maxInspectBytes, inspectReadTimeout)
 	if err != nil {
 		if !errors.Is(err, io.EOF) {
 			h.policy.RecordEvent(NetworkEvent{
@@ -1104,10 +1173,20 @@ func (h *EgressHandler) proxyInspectedHTTP(
 		if err != nil {
 			return nil, nil, err
 		}
+		// Reject invalid status codes (< 100 or > 999) before dispatch so the
+		// reader and consumer goroutines never disagree on interim vs final
+		// classification (Go's http.ReadResponse accepts e.g. "099").
+		if resp.StatusCode < 100 || resp.StatusCode > 999 {
+			_ = upstream.Close()
+			_ = resp.Body.Close()
+			return nil, nil, fmt.Errorf("invalid upstream HTTP status code %d", resp.StatusCode)
+		}
 		return rawRespHdr, resp, nil
 	}
 
 	curHdr := rawHdr
+	curHost := firstHost
+	curAuthority := firstAuthority
 
 	for {
 		// Push the validated header block back onto the persistent guestStream so
@@ -1117,6 +1196,39 @@ func (h *EgressHandler) proxyInspectedHTTP(
 		req, err := http.ReadRequest(guestBR)
 		if err != nil {
 			return
+		}
+
+		// Defense-in-depth: confirm net/http.ReadRequest agrees with our strict
+		// ASCII authority check, then pin req.Host (and req.URL.Host if present)
+		// to the exact validated ASCII authority so both req.Write and
+		// writeCanonicalHTTPRequestHeaders serialize the authorized host verbatim.
+		parsedReqHost, _, hostErr := parseAuthorityHost(req.Host)
+		if hostErr != nil || parsedReqHost != curHost {
+			h.policy.RecordEvent(NetworkEvent{
+				Direction: "egress",
+				Protocol:  "tcp",
+				Target:    target,
+				Port:      dstPort,
+				Allowed:   false,
+				Reason:    "HTTP Host canonicalization mismatch",
+			})
+			return
+		}
+		req.Host = curAuthority
+		if req.URL != nil && req.URL.Host != "" {
+			parsedURLHost, canonURLAuth, urlHostErr := parseAuthorityHost(req.URL.Host)
+			if urlHostErr != nil || parsedURLHost != curHost {
+				h.policy.RecordEvent(NetworkEvent{
+					Direction: "egress",
+					Protocol:  "tcp",
+					Target:    target,
+					Port:      dstPort,
+					Allowed:   false,
+					Reason:    "HTTP target host canonicalization mismatch",
+				})
+				return
+			}
+			req.URL.Host = canonURLAuth
 		}
 
 		// Reject HTTP protocol upgrades (such as h2c) under inspect_sni so
@@ -1191,11 +1303,12 @@ func (h *EgressHandler) proxyInspectedHTTP(
 				case respCh <- respMsg{rawHdr: rawHdr, resp: r, err: rerr}:
 				case <-nextRespCh:
 					if r != nil {
+						_ = upstream.Close()
 						_ = r.Body.Close()
 					}
 					return
 				}
-				if rerr != nil || r.StatusCode == http.StatusSwitchingProtocols || r.StatusCode >= 200 {
+				if rerr != nil || !isInterimHTTPStatus(r.StatusCode) {
 					return
 				}
 				if _, ok := <-nextRespCh; !ok {
@@ -1286,7 +1399,7 @@ func (h *EgressHandler) proxyInspectedHTTP(
 					_ = r.Body.Close()
 					return
 				}
-				if r.StatusCode >= 100 && r.StatusCode < 200 {
+				if isInterimHTTPStatus(r.StatusCode) {
 					interimCount++
 					if interimCount > maxHTTPInterimResponses {
 						abortConn()
@@ -1334,10 +1447,43 @@ func (h *EgressHandler) proxyInspectedHTTP(
 		}
 
 		<-readerDone
-		// Wrap guestConn so any downstream write failure immediately closes
-		// upstream BEFORE Response.Write's internal Body.Close() or our explicit
-		// Body.Close() attempts to drain an unread persistent/streaming response
-		// body from a stalled origin (preventing leaked sockets and flow slots).
+		if bodyStarted && !uploadFinished {
+			select {
+			case uploadErr = <-uploadDone:
+				uploadFinished = true
+			default:
+			}
+		}
+		// Protect against both abandoned streaming clients and origins that stall
+		// mid-body after headers:
+		//  1. abortOnWriteErrWriter closes upstream immediately on downstream write failure.
+		//  2. idleDeadlineBody enforces a rolling read idle timeout on upstream body reads
+		//     so a stalled origin cannot hold the socket and TCP flow slot indefinitely
+		//     (including when the guest closed cleanly with TCP FIN).
+		//  3. When no request upload is reading guestBR, a Peek(1) watcher detects immediate
+		//     guest TCP resets (RST) while preserving half-closed (FIN/EOF) and pipelined clients.
+		if finalResp.Body != nil && finalResp.Body != http.NoBody && h.responseBodyIdleTimeout > 0 {
+			finalResp.Body = &idleDeadlineBody{
+				ReadCloser: finalResp.Body,
+				conn:       upstream,
+				timeout:    h.responseBodyIdleTimeout,
+			}
+		}
+		var guestAborted atomic.Bool
+		var doneWriting atomic.Bool
+		var peekDone chan struct{}
+		if uploadFinished {
+			peekDone = make(chan struct{})
+			go func() {
+				defer close(peekDone)
+				_, perr := guestBR.Peek(1)
+				if perr != nil && !doneWriting.Load() && !errors.Is(perr, io.EOF) && !isNetTimeout(perr) {
+					guestAborted.Store(true)
+					_ = upstream.Close()
+				}
+			}()
+		}
+
 		downstreamErr := false
 		dstWriter := &abortOnWriteErrWriter{
 			w: guestConn,
@@ -1347,12 +1493,21 @@ func (h *EgressHandler) proxyInspectedHTTP(
 			},
 		}
 		writeErr := finalResp.Write(dstWriter)
-		if writeErr != nil || downstreamErr {
+		doneWriting.Store(true)
+		_ = upstream.SetReadDeadline(time.Time{})
+		if peekDone != nil {
+			_ = guestConn.SetReadDeadline(time.Now())
+			<-peekDone
+			_ = guestConn.SetReadDeadline(time.Time{})
+		}
+		if writeErr != nil || downstreamErr || guestAborted.Load() {
 			_ = upstream.Close()
 		}
 		_ = finalResp.Body.Close()
 
 		wantClose := writeErr != nil ||
+			downstreamErr ||
+			guestAborted.Load() ||
 			req.Close ||
 			finalResp.Close ||
 			strings.EqualFold(req.Header.Get("Connection"), "close") ||
@@ -1378,7 +1533,7 @@ func (h *EgressHandler) proxyInspectedHTTP(
 		}
 
 		if wantClose {
-			if writeErr == nil {
+			if writeErr == nil && !guestAborted.Load() {
 				_ = guestConn.CloseWrite()
 			}
 			if bodyStarted && !uploadFinished {
@@ -1396,7 +1551,7 @@ func (h *EgressHandler) proxyInspectedHTTP(
 
 		// Keep-alive / pipelining: read and validate the next request on this
 		// connection before forwarding a single byte to upstream.
-		nextHdr, nextHost, err := ReadHTTPRequestHeaderBlock(guestConn, guestBR, maxInspectBytes, httpKeepAliveTimeout)
+		nextHdr, nextHost, nextAuthority, err := readHTTPRequestHeaderBlockWithAuthority(guestConn, guestBR, maxInspectBytes, httpKeepAliveTimeout)
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
 				h.policy.RecordEvent(NetworkEvent{
@@ -1418,7 +1573,31 @@ func (h *EgressHandler) proxyInspectedHTTP(
 			return
 		}
 		curHdr = nextHdr
+		curHost = nextHost
+		curAuthority = nextAuthority
 	}
+}
+
+func isInterimHTTPStatus(code int) bool {
+	return code >= 100 && code < 200 && code != http.StatusSwitchingProtocols
+}
+
+func isNetTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+type idleDeadlineBody struct {
+	io.ReadCloser
+	conn    net.Conn
+	timeout time.Duration
+}
+
+func (b *idleDeadlineBody) Read(p []byte) (int, error) {
+	if b.timeout > 0 {
+		_ = b.conn.SetReadDeadline(time.Now().Add(b.timeout))
+	}
+	return b.ReadCloser.Read(p)
 }
 
 type abortOnWriteErrWriter struct {
@@ -1446,9 +1625,14 @@ func hasExpect100Continue(h http.Header) bool {
 
 func writeCanonicalHTTPRequestHeaders(w io.Writer, req *http.Request) error {
 	var buf bytes.Buffer
-	reqURI := req.RequestURI
-	if reqURI == "" {
+	reqURI := ""
+	if req.RequestURI == "*" {
+		reqURI = "*"
+	} else if req.URL != nil {
 		reqURI = req.URL.RequestURI()
+	}
+	if reqURI == "" {
+		reqURI = "/"
 	}
 	fmt.Fprintf(&buf, "%s %s HTTP/%d.%d\r\n", req.Method, reqURI, req.ProtoMajor, req.ProtoMinor)
 	host := req.Host
@@ -1731,6 +1915,7 @@ func (h *EgressHandler) dialDomainSafe(
 	if len(candidates) == 0 {
 		return nil, netip.Addr{}, "no allowed upstream IPs", fmt.Errorf("no usable addresses for %s", domain)
 	}
+	h.ensureNAT64Discovery(ctx, candidates)
 
 	var lastErr error
 	var blockedReason string

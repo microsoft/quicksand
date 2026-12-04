@@ -2,6 +2,7 @@ package netstack
 
 import (
 	"errors"
+	"net"
 	"net/netip"
 	"testing"
 )
@@ -527,5 +528,129 @@ func TestRound5PolicyPrecedenceGenerationSeqAndUnderscore(t *testing.T) {
 	}
 	if prev != 301 {
 		t.Fatalf("last event seq = %d, want 301", prev)
+	}
+}
+
+func TestRound6NAT64PrefixClassification(t *testing.T) {
+	// Non-documentation global IPv6 prefix (2606:4700:: is globally routable,
+	// unlike 2001:db8::/32 which is already blocked by privatePrefixes).
+	cases := []struct {
+		name        string
+		prefix      string
+		privIPv6    string // embeds 169.254.169.254 (a9 fe a9 fe)
+		pubIPv6     string // embeds 93.184.216.34 (5d b8 d8 22)
+		rfc7050IPv6 string // embeds 192.0.0.170 (c0 00 00 aa)
+	}{
+		{
+			name:        "/96 NSP",
+			prefix:      "2606:4700:6464::/96",
+			privIPv6:    "2606:4700:6464::169.254.169.254",
+			pubIPv6:     "2606:4700:6464::93.184.216.34",
+			rfc7050IPv6: "2606:4700:6464::192.0.0.170",
+		},
+		{
+			name:        "/64 NSP",
+			prefix:      "2606:4700:6464:1::/64",
+			privIPv6:    "2606:4700:6464:1:00a9:fea9:fe00:0",
+			pubIPv6:     "2606:4700:6464:1:005d:b8d8:2200:0",
+			rfc7050IPv6: "2606:4700:6464:1:00c0:0000:aa00:0",
+		},
+		{
+			name:        "/56 NSP",
+			prefix:      "2606:4700:6464:100::/56",
+			privIPv6:    "2606:4700:6464:1a9:00fe:a9fe::",
+			pubIPv6:     "2606:4700:6464:15d:00b8:d822::",
+			rfc7050IPv6: "2606:4700:6464:1c0:0000:00aa::",
+		},
+		{
+			name:        "/48 NSP",
+			prefix:      "2606:4700:6464::/48",
+			privIPv6:    "2606:4700:6464:a9fe:00a9:fe00::",
+			pubIPv6:     "2606:4700:6464:5db8:00d8:2200::",
+			rfc7050IPv6: "2606:4700:6464:c000:0000:aa00::",
+		},
+		{
+			name:        "/40 NSP",
+			prefix:      "2606:4700:6400::/40",
+			privIPv6:    "2606:4700:64a9:fea9:00fe::",
+			pubIPv6:     "2606:4700:645d:b8d8:0022::",
+			rfc7050IPv6: "2606:4700:64c0:0000:00aa::",
+		},
+		{
+			name:        "/32 NSP",
+			prefix:      "2606:4700::/32",
+			privIPv6:    "2606:4700:a9fe:a9fe::",
+			pubIPv6:     "2606:4700:5db8:d822::",
+			rfc7050IPv6: "2606:4700:c000:00aa::",
+		},
+	}
+
+	blockPriv := true
+	for _, tc := range cases {
+		// 1. Explicitly configured nat64_prefixes blocks embedded IMDS but allows embedded public IPv4.
+		pe, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  &blockPriv,
+			NAT64Prefixes: []string{tc.prefix},
+		})
+		if err != nil {
+			t.Fatalf("%s: NewPolicyEngine: %v", tc.name, err)
+		}
+		privAddr := netip.MustParseAddr(tc.privIPv6)
+		pubAddr := netip.MustParseAddr(tc.pubIPv6)
+		pfx := netip.MustParsePrefix(tc.prefix).Masked()
+		if !isPrivateAddrWithNAT64(privAddr, []netip.Prefix{pfx}, nil) {
+			t.Errorf("%s: expected %s (embedded IMDS) to be private under nat64_prefixes=[%s]", tc.name, tc.privIPv6, tc.prefix)
+		}
+		if pe.EvaluateIP(privAddr, "tcp", 80).Allowed {
+			t.Errorf("%s: expected %s to be blocked by block_private", tc.name, tc.privIPv6)
+		}
+		if isPrivateAddrWithNAT64(pubAddr, []netip.Prefix{pfx}, nil) {
+			t.Errorf("%s: expected %s (embedded public IPv4) NOT to be private", tc.name, tc.pubIPv6)
+		}
+		if !pe.EvaluateIP(pubAddr, "tcp", 80).Allowed {
+			t.Errorf("%s: expected %s to be allowed", tc.name, tc.pubIPv6)
+		}
+
+		// Allowing the whole NAT64 prefix via CIDR rule must STILL block embedded private IPv4!
+		peAllowBroad, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "deny",
+			BlockPrivate:  &blockPriv,
+			NAT64Prefixes: []string{tc.prefix},
+			Egress:        []EgressRule{{Action: "allow", CIDRs: []string{tc.prefix}, Ports: []int{80}}},
+		})
+		if err != nil {
+			t.Fatalf("%s: NewPolicyEngine broad: %v", tc.name, err)
+		}
+		if peAllowBroad.EvaluateIP(privAddr, "tcp", 80).Allowed {
+			t.Errorf("%s: broad NAT64 prefix allow rule must not override block_private for embedded IMDS %s", tc.name, tc.privIPv6)
+		}
+
+		// 2. RFC 7050 discovery extracts the exact prefix from ipv4only.arpa. AAAA synthesis.
+		discovered := DiscoverRFC7050Prefixes([]net.IPAddr{{IP: net.ParseIP(tc.rfc7050IPv6)}})
+		found := false
+		for _, p := range discovered {
+			if p == pfx {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s: DiscoverRFC7050Prefixes(%s) = %v, want %s", tc.name, tc.rfc7050IPv6, discovered, pfx)
+		}
+		peDisc, err := NewPolicyEngine(PolicyConfig{DefaultEgress: "allow", BlockPrivate: &blockPriv})
+		if err != nil {
+			t.Fatalf("%s: NewPolicyEngine disc: %v", tc.name, err)
+		}
+		peDisc.SetDiscoveredNAT64Prefixes(discovered)
+		if peDisc.EvaluateIP(privAddr, "tcp", 80).Allowed {
+			t.Errorf("%s: expected RFC 7050 discovered prefix %s to block %s under block_private", tc.name, pfx, tc.privIPv6)
+		}
+	}
+
+	// Invalid NAT64 prefix lengths and IPv4 CIDRs must be rejected.
+	for _, bad := range []string{"192.0.2.0/24", "2606:4700::/80", "2606:4700::/128", "not-a-cidr"} {
+		if _, err := NewPolicyEngine(PolicyConfig{NAT64Prefixes: []string{bad}}); err == nil {
+			t.Errorf("expected invalid NAT64 prefix %q to fail validation", bad)
+		}
 	}
 }
