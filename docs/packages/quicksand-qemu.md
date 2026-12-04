@@ -32,7 +32,7 @@ If you prefer to use your system's QEMU installation, install `quicksand-core` a
 pip install quicksand-core quicksand-kernel
 ```
 
-Quicksand will automatically detect QEMU in your PATH. Networked sandboxes (including the default `NetworkPolicy.MOUNTS_ONLY`) require **system QEMU 7.2 or newer** (`-netdev stream`); older system QEMU builds only support `network=NetworkPolicy.NONE`. On supported platforms (`darwin/arm64`, `linux/x86_64`, `linux/aarch64`, `win32/AMD64`, `win32/ARM64`), `quicksand-core` automatically installs `quicksand-net` for host-enforced networking; on unsupported platforms (such as Intel macOS), build `quicksand-net` from source (Go 1.24+) or use `network=NetworkPolicy.NONE`.
+Quicksand will automatically detect QEMU in your PATH. Networked sandboxes (including the default `NetworkPolicy.MOUNTS_ONLY`) require **system QEMU 7.2 or newer** (`-netdev stream`); older system QEMU builds only support `network=NetworkPolicy.NONE`. On supported platforms (`darwin/arm64` and `darwin/x86_64` on macOS 13.0+, `linux/x86_64`, `linux/aarch64`, `win32/AMD64`, `win32/ARM64`), `quicksand-core` automatically installs the prebuilt `quicksand-net` wheel (including a `universal2` wheel for Intel and Rosetta macOS 13.0+); on unsupported platforms (such as macOS 12 and earlier or other CPU architectures), `quicksand-net` is omitted so `network=NetworkPolicy.NONE` installs still work (or build `quicksand-net` from source on supported OSes with Go 1.27.3 / Go 1.21+ `GOTOOLCHAIN=auto`).
 
 ## Package Size
 

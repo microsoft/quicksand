@@ -3,9 +3,11 @@
 ## Running tests
 
 ```bash
+uv run poe build:net             # Build the local quicksand-net Go sidecar binary
 uv run poe test:unit             # Unit tests only (no QEMU needed)
 uv run poe test                  # All tests (unit + integration)
 uv run poe test:integration      # Integration tests (needs QEMU + images)
+uv run poe test:integration-network-policy  # Builds/checks quicksand-net, then runs policy VM tests
 uv run poe ci                    # Full CI: check + test:no-docker
 
 # Specific file or test

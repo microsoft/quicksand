@@ -99,7 +99,7 @@ operating systems. Retag runs only on `RETAG_RUNNERS`; these are the two image b
 | Windows | arm64 | arm64 (native) | `win_arm64` | qemu-system-aarch64 | WHPX ✅ |
 
 **Notes:**
-- **No macOS x86_64 runner** — macOS Intel users fall back to system QEMU via Homebrew. `quicksand-net` follows the same platform wheel matrix (no prebuilt macOS `x86_64` wheel); on Intel macOS or Rosetta Python, either build `quicksand-net` from source (requires Go 1.24+) or run sandboxes with `network=NetworkPolicy.NONE`.
+- **No macOS x86_64 QEMU wheel** — only `quicksand-qemu` lacks an Intel macOS wheel; macOS Intel users fall back to system QEMU 7.2+ via Homebrew. On macOS 13.0+ (Darwin 22+), `quicksand-net` publishes a `macosx_13_0_universal2` wheel containing both `arm64` and `x86_64`, so `pip` automatically selects it for Apple Silicon, Intel macOS, and Rosetta Python. On macOS 12 and earlier (Darwin < 22), the dependency marker omits `quicksand-net` so installs still succeed for offline `network=NetworkPolicy.NONE` sandboxes.
 - **Rosetta Python** — rare; gets no bundled wheel, falls back to system QEMU with software emulation (TCG).
 - **Acceleration** — requires support in both the host and QEMU build. The table lists the preferred accelerator, not a guarantee that it is available on every host.
 - **Single-architecture wheels** — all current QEMU wheels contain one architecture. Large image wheels also use the term "fat", but that means they carry VM image data rather than being a small PyPI stub.

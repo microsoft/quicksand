@@ -123,28 +123,49 @@ class TestQuickSandboxPackaging:
         assert core_net_marker is not None
 
         supported_both = [
-            ("darwin", "arm64"),
-            ("linux", "x86_64"),
-            ("linux", "aarch64"),
-            ("win32", "AMD64"),
-            ("win32", "ARM64"),
+            ("darwin", "arm64", "22.0.0"),
+            ("darwin", "arm64", "24.6.0"),
+            ("linux", "x86_64", "6.8.0-45-generic"),
+            ("linux", "aarch64", "6.8.0"),
+            ("win32", "AMD64", "10"),
+            ("win32", "ARM64", "11"),
         ]
         unsupported_both = [
-            ("linux", "riscv64"),
-            ("win32", "x86"),
+            ("linux", "riscv64", "6.8.0"),
+            ("win32", "x86", "10"),
         ]
-        for plat, mach in supported_both:
-            assert qemu_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
-            assert net_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
-            assert core_net_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
-        # Intel macOS is supported by quicksand-net's universal2 wheel (QEMU remains arm64-only).
-        assert not qemu_marker.evaluate({"sys_platform": "darwin", "platform_machine": "x86_64"})
-        assert net_marker.evaluate({"sys_platform": "darwin", "platform_machine": "x86_64"})
-        assert core_net_marker.evaluate({"sys_platform": "darwin", "platform_machine": "x86_64"})
-        for plat, mach in unsupported_both:
-            assert not qemu_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
-            assert not net_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
-            assert not core_net_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
+        for plat, mach, rel in supported_both:
+            env = {"sys_platform": plat, "platform_machine": mach, "platform_release": rel}
+            assert qemu_marker.evaluate(env)
+            assert net_marker.evaluate(env)
+            assert core_net_marker.evaluate(env)
+        # Intel macOS 13+ (Darwin 22+) is supported by quicksand-net's universal2 wheel
+        # (quicksand-qemu remains arm64-only).
+        for rel in ("22.0.0", "24.6.0"):
+            env_intel = {
+                "sys_platform": "darwin",
+                "platform_machine": "x86_64",
+                "platform_release": rel,
+            }
+            assert not qemu_marker.evaluate(env_intel)
+            assert net_marker.evaluate(env_intel)
+            assert core_net_marker.evaluate(env_intel)
+        # macOS 12 and earlier (Darwin < 22) cannot install the macosx_13_0_universal2 wheel,
+        # so both manifests omit quicksand-net to keep NetworkPolicy.NONE installs working.
+        for mach in ("arm64", "x86_64"):
+            for rel in ("20.6.0", "21.6.0"):
+                env_old_mac = {
+                    "sys_platform": "darwin",
+                    "platform_machine": mach,
+                    "platform_release": rel,
+                }
+                assert not net_marker.evaluate(env_old_mac)
+                assert not core_net_marker.evaluate(env_old_mac)
+        for plat, mach, rel in unsupported_both:
+            env = {"sys_platform": plat, "platform_machine": mach, "platform_release": rel}
+            assert not qemu_marker.evaluate(env)
+            assert not net_marker.evaluate(env)
+            assert not core_net_marker.evaluate(env)
 
         extras = data["project"]["optional-dependencies"]
         assert "qemu" in extras
