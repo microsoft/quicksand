@@ -434,7 +434,6 @@ class TestInProcessHardening:
         import quicksand_smb._files as smb_files
         from quicksand_smb import _serve_loop
         from quicksand_smb._config import ShareConfig, SMBConfig
-        from quicksand_smb._files import FILE_OPEN
         from quicksand_smb._protocol import split_compound
         from quicksand_smb._status import STATUS_INSUFFICIENT_RESOURCES, STATUS_SUCCESS
 
@@ -481,7 +480,7 @@ class TestInProcessHardening:
                 0x80000000,
                 0,
                 7,
-                FILE_OPEN,
+                smb_files.FILE_OPEN,
                 0,
                 64 + 56,
                 len(name_bytes),
