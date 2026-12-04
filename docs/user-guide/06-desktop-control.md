@@ -1,6 +1,6 @@
 # Desktop Control
 
-*See [Under the Hood: Desktop Control](../under-the-hood/06-desktop-control.md) for how display, keyboard, and mouse map to QEMU devices and QMP commands.*
+*See [Under the Hood: Desktop Control](../under-the-hood/06-desktop-control.md) for how display, keyboard, and mouse are implemented at the QEMU level.*
 
 Desktop sandboxes give agents a full graphical Linux environment. This includes a real desktop with a window manager, browser, and file manager. Agents interact with it through screenshots and programmatic keyboard/mouse input.
 
@@ -86,10 +86,10 @@ print(f"VNC port: {sb.vnc_port}")
 
 ## Desktop images
 
-| Image | Desktop | Browser | Boot |
-|-------|---------|---------|------|
-| `ghcr.io/microsoft/quicksand/alpine-desktop` | Xorg + Xfce4 | Chromium | `quicksand-init` |
-| `ghcr.io/microsoft/quicksand/ubuntu-desktop` | Xorg + Xfce4 | Firefox ESR | `quicksand-init` |
+| Image | Desktop | Browser |
+|-------|---------|---------|
+| `ghcr.io/microsoft/quicksand/alpine-desktop` | Xfce4 | Chromium |
+| `ghcr.io/microsoft/quicksand/ubuntu-desktop` | Xfce4 | Firefox ESR |
 
 Both auto-login (no password prompt) and use software rendering.
 

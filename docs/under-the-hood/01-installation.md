@@ -22,7 +22,18 @@ qemu-system-aarch64 ... -L /path/to/share/qemu
 
 The `-L` flag tells QEMU where to find firmware and keymap files. Without it, QEMU falls back to compile-time defaults which may not exist.
 
-If the bundled package isn't installed, Quicksand falls back to system QEMU found on `PATH`.
+If the bundled package isn't installed, Quicksand falls back to system QEMU found on `PATH`. `quick-sandbox` declares `quicksand-qemu` with PEP 508 environment markers so platforms without a bundled wheel (such as Intel macOS) skip it automatically and fall back to system QEMU.
+
+## Shared kernel (`quicksand-kernel`)
+
+`quicksand-kernel` (~15 MB platform wheel, installed automatically with `quick-sandbox` or via `quicksand install kernel`) bundles Alpine's `linux-virt` kernel (~10 MB) and an initramfs (~4 MB) containing:
+
+- `quicksand-init` (PID 1 init and on-demand `modprobe` multi-call binary)
+- The static musl guest agent (`quicksand-guest-agent`)
+- `/sbin/mke2fs` (used by the one-shot `quicksand.mkfs=1` VM for Dockerless OCI ext4 builds)
+- Virtio, `ext4`, `9p`, `cifs`, and desktop display/input kernel modules
+
+Every image — OCI container images, local builds, and shipped rootfs packages — boots with `quicksand-kernel`.
 
 ### Windows ARM64 and interpreter architecture
 

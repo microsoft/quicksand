@@ -1,6 +1,6 @@
 # Packages
 
-Quicksand is a monorepo with 10 Python packages plus 4 multi-arch GHCR OCI images.
+Quicksand is a monorepo with 9 Python packages plus 4 multi-arch GHCR OCI images.
 
 ## Runtime
 
@@ -26,4 +26,3 @@ Quicksand is a monorepo with 10 Python packages plus 4 multi-arch GHCR OCI image
 |---------|-----------|
 | [quicksand-image-tools](quicksand-image-tools.md) | CLI and API for building and scaffolding custom VM images |
 | [quicksand-build-tools](quicksand-build-tools.md) | Shared build utilities for native binary bundling |
-| [quicksand-gh-runners](quicksand-gh-runners.md) | GitHub Actions self-hosted runner management |

@@ -29,7 +29,7 @@ See the [changelog](CHANGELOG.md) for details.
 
 ## Installation
 
-Install directly from PyPI to boot any OCI or Docker container image in a real VM. Bundled QEMU and `quicksand-kernel` are included by default (no Docker daemon and no root privileges required):
+Install directly from PyPI to boot any OCI or Docker container image in a real VM. Bundled QEMU and the shared guest kernel are included by default (no Docker daemon and no root privileges required):
 
 ```bash
 pip install quick-sandbox
@@ -168,7 +168,6 @@ await sb.save("my-env")  # VM keeps running
 async with Sandbox(image="my-env") as sb:
     await sb.execute("python3 -c 'import numpy; print(numpy.__version__)'")
 ```
-
 
 ### Checkpoint and revert
 

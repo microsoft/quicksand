@@ -1,5 +1,7 @@
 # Docker & OCI Images: Under the Hood
 
+Companion to [Docker & OCI Images](../user-guide/docker-images.md).
+
 How Quicksand pulls OCI container images without Docker, converts layers into ext4 disk images via a one-shot VM, and resolves image references.
 
 ## Why Container Images Boot Unmodified
@@ -34,7 +36,7 @@ flowchart LR
     B --> C["Verify SHA-256 blobs\nin cache/oci/blobs/"]
     C --> D["Pure-Python layer\nmerger + whiteouts"]
     D --> E["One-shot VM\n(quicksand.mkfs=1)"]
-    E --> F["cache/oci/images/<digest>/\nimage.qcow2 + manifest.json"]
+    E --> F["cache/oci/images/v2/<digest>/\nimage.qcow2 + manifest.json"]
 ```
 
 ### 1. Registry fetch and authentication
@@ -58,7 +60,7 @@ Instead of unpacking container layers onto the host filesystem (which breaks on 
 
 To produce a real ext4 filesystem on macOS, Linux, and Windows without Docker or root privileges:
 
-1. Quicksand creates a sparse blank `image.qcow2` sized to the merged tar payload plus headroom (minimum 256 MiB, aligned to 64 MiB).
+1. Quicksand creates a sparse blank `image.qcow2` sized to the merged tar payload plus headroom (minimum 256 MiB, aligned to 64 MiB, or larger when the image declares `LABEL io.quicksand.min-disk-size-mb=<MiB>`).
 2. It launches a one-shot QEMU VM using `quicksand-kernel` with:
    - `drive0`: the blank `image.qcow2`
    - `drive1`: the merged PAX tar stream attached as a read-only raw virtio-blk device
@@ -71,16 +73,16 @@ Because this runs under native hardware acceleration (`HVF`/`KVM`/`WHPX`), forma
 
 ```
 ~/.quicksand/cache/oci/
-├── blobs/sha256/<hex>           # Shared compressed layer & config blobs
-├── images/<manifest-digest>/    # Built pristine image directory
+├── blobs/sha256/<hex>              # Shared compressed layer & config blobs
+├── images/v2/<manifest-digest>/    # Built pristine image directory (converter v2)
 │   ├── image.qcow2
-│   ├── manifest.json            # LocalImageManifest + OCI ImageConfig
-│   └── .complete                # Atomic completion marker
-└── tags/<registry>/<repo>/<tag> # Last resolved digest for offline fallback
+│   ├── manifest.json               # LocalImageManifest + OCI ImageConfig
+│   └── .complete                   # Atomic completion marker
+└── tags/<registry>/<repo>/<tag>    # Last resolved digest for offline fallback
 ```
 
-- Digest-pinned refs (`@sha256:...`) hit `images/<digest>/` directly with zero network calls.
-- Tag refs check the manifest digest with the registry and fall back to the recorded digest in `tags/` on network errors.
+- Digest-pinned refs (`@sha256:...`) hit `images/v2/<digest>/` directly with zero network calls.
+- Tag refs check the manifest digest with the registry and fall back to the recorded digest in `tags/` on network errors (also checking legacy `images/<digest>/` from older converter versions while leaving legacy disks untouched for existing saves).
 
 ## PyPI Image Cache (`pypi://`)
 

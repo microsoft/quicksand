@@ -393,7 +393,9 @@ def test_get_published_latest_revisions_skips_attestations_and_flags_unlabeled()
 
     att_digest = "sha256:" + "1" * 64
     amd_digest = "sha256:" + "2" * 64
+    arm_digest = "sha256:" + "4" * 64
     cfg_digest = "sha256:" + "3" * 64
+    cfg_arm_digest = "sha256:" + "5" * 64
     valid_rev = "a" * 40
 
     def _index_with_attestation_first(req, *, timeout=30.0):
@@ -412,25 +414,66 @@ def test_get_published_latest_revisions_skips_attestations_and_flags_unlabeled()
                             "digest": amd_digest,
                             "platform": {"os": "linux", "architecture": "amd64"},
                         },
+                        {
+                            "digest": arm_digest,
+                            "platform": {"os": "linux", "architecture": "arm64"},
+                        },
                     ]
                 }
             )
         if amd_digest in url:
             return _FakeResp({"config": {"digest": cfg_digest}})
+        if arm_digest in url:
+            return _FakeResp({"config": {"digest": cfg_arm_digest}})
         if cfg_digest in url:
+            return _FakeResp(
+                {"config": {"Labels": {"org.opencontainers.image.revision": valid_rev}}}
+            )
+        if cfg_arm_digest in url:
             if "/agent/" in url:
-                return _FakeResp({"config": {"Labels": {}}})  # missing revision!
+                return _FakeResp({"config": {"Labels": {}}})  # one arch missing revision!
             return _FakeResp(
                 {"config": {"Labels": {"org.opencontainers.image.revision": valid_rev}}}
             )
         raise AssertionError(f"Unexpected URL: {url}")
 
-    with patch.object(
-        build_oci_image.urllib.request, "urlopen", side_effect=_index_with_attestation_first
-    ):
+    with patch.object(build_oci_image, "_urlopen", side_effect=_index_with_attestation_first):
         revs, unverified = build_oci_image._get_published_latest_revisions()
     assert revs == {valid_rev}
     assert unverified == ["ghcr.io/microsoft/quicksand/agent:latest"]
+
+
+def test_same_origin_auth_redirect_handler_protects_credentials():
+    import email.message
+    import urllib.error
+    import urllib.request
+
+    handler = build_oci_image._SameOriginAuthRedirectHandler()
+    req = urllib.request.Request(
+        "https://ghcr.io/v2/microsoft/quicksand/agent/blobs/sha256:abc",
+        headers={"Authorization": "Bearer secret-tok"},
+    )
+    headers = email.message.Message()
+
+    # Cross-origin HTTPS redirect strips Authorization.
+    cross = handler.redirect_request(
+        req, None, 307, "Temporary Redirect", headers, "https://storage.example.test/blob?sig=1"
+    )
+    assert cross is not None
+    assert not any(k.lower() == "authorization" for k, _ in cross.header_items())
+
+    # Same-origin HTTPS redirect keeps Authorization.
+    same = handler.redirect_request(
+        req, None, 307, "Temporary Redirect", headers, "https://ghcr.io/v2/other"
+    )
+    assert same is not None
+    assert same.get_header("Authorization") == "Bearer secret-tok"
+
+    # HTTPS -> HTTP downgrade on authenticated request is rejected.
+    with pytest.raises(urllib.error.HTTPError, match="HTTPS-to-HTTP"):
+        handler.redirect_request(
+            req, None, 307, "Temporary Redirect", headers, "http://storage.example.test/blob"
+        )
 
 
 def test_build_image_oci_error_redacts_secret_path(monkeypatch):
@@ -493,7 +536,7 @@ def test_verify_public_images_checks_anonymous_manifest_access():
         assert req.get_header("Authorization") == "Bearer anon-tok"
         return _FakeResp(status=200)
 
-    with patch.object(build_oci_image.urllib.request, "urlopen", side_effect=_ok_urlopen):
+    with patch.object(build_oci_image, "_urlopen", side_effect=_ok_urlopen):
         refs = build_oci_image.verify_public_images(names=["agent", "cua"], tag="sha-abcdef1")
     assert refs == [
         "ghcr.io/microsoft/quicksand/agent:sha-abcdef1",
@@ -507,7 +550,7 @@ def test_verify_public_images_checks_anonymous_manifest_access():
         raise urllib.error.HTTPError(url, 401, "Unauthorized", email.message.Message(), None)
 
     with (
-        patch.object(build_oci_image.urllib.request, "urlopen", side_effect=_private_urlopen),
+        patch.object(build_oci_image, "_urlopen", side_effect=_private_urlopen),
         pytest.raises(RuntimeError, match="Public visibility"),
     ):
         build_oci_image.verify_public_images(names=["agent"], tag="sha-abcdef1")
@@ -690,6 +733,31 @@ async def test_legacy_desktop_wheel_and_save_readiness_behavior(tmp_path, monkey
     assert isinstance(probe, list) and probe[:2] == ["/bin/sh", "-c"]
     assert "/etc/quicksand/desktop-readiness" in str(probe[2])
     assert "*touch*/run/quicksand/desktop-ready*" in str(probe[2])
+
+    # 3. Direct call from a legacy wheel wrapper (check_boot_hook=True, default
+    # allow_legacy_save_hook) derives allow_legacy_save_hook from self._image.is_save.
+    save_cmds.clear()
+    await save_sb._wait_for_shipped_desktop(30.0, check_boot_hook=True)
+    assert len(save_cmds) == 2
+    save_probe = save_cmds[0]
+    assert isinstance(save_probe, list) and "*touch*/run/quicksand/desktop-ready*" in str(
+        save_probe[2]
+    )
+
+    fresh_sb = _make_sb("local", "custom-oci", [disk], is_save=False)
+    fresh_cmds: list[object] = []
+
+    async def _fresh_exec(cmd, *a, **kw):
+        fresh_cmds.append(cmd)
+        return SimpleNamespace(exit_code=1, stdout="", stderr="")
+
+    monkeypatch.setattr(fresh_sb, "execute", _fresh_exec)
+    await fresh_sb._wait_for_shipped_desktop(30.0, check_boot_hook=True)
+    assert len(fresh_cmds) == 1
+    fresh_probe = fresh_cmds[0]
+    assert isinstance(fresh_probe, list) and "*touch*/run/quicksand/desktop-ready*" not in str(
+        fresh_probe[2]
+    )
 
 
 def test_desktop_dockerfiles_opt_in_to_desktop_readiness():

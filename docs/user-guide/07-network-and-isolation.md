@@ -1,6 +1,6 @@
 # Network and Isolation
 
-*See [Under the Hood: Network and Isolation](../under-the-hood/07-network-and-isolation.md) for how these modes translate to QEMU's SLIRP networking and `restrict=on`.*
+*See [Under the Hood: Network and Isolation](../under-the-hood/07-network-and-isolation.md) for how network isolation and port forwarding work at the QEMU level.*
 
 All examples below assume:
 ```python

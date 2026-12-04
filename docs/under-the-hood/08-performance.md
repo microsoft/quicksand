@@ -65,3 +65,12 @@ Passing the kernel directly to QEMU skips BIOS/UEFI firmware entirely. Combined 
 - `compress=True` runs `qemu-img convert` which recompresses. This takes 10-30 seconds depending on data
 
 The `fstrim` + `qemu-io flush` before a save ensures the overlay is as small as possible (freed blocks are reclaimed) and fully consistent on disk.
+
+## Platform comparison
+
+| | Linux + KVM | macOS + HVF | Windows + WHPX | Any + TCG |
+|---|---|---|---|---|
+| Machine type | `q35` / `virt` | `q35` / `virt` | `q35` / `virt` | `q35` / `virt` |
+| CPU flag | `-cpu host` | `-cpu host` | `-cpu host` | `-cpu max` |
+| Disk AIO | `io_uring` | `threads` | `threads` | `threads` |
+| IOThreads | Yes | Yes | Yes | Yes |

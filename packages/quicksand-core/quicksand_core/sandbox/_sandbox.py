@@ -226,10 +226,15 @@ class Sandbox(
         timeout: float | None = None,
         *,
         check_boot_hook: bool = False,
-        allow_legacy_save_hook: bool = False,
+        allow_legacy_save_hook: bool | None = None,
     ) -> None:
         """Wait until the guest Xfce desktop session on :0 is ready."""
         budget = float(self.boot_timeout) if timeout is None else float(timeout)
+        allow_legacy = (
+            bool(self._image is not None and self._image.is_save)
+            if allow_legacy_save_hook is None
+            else allow_legacy_save_hook
+        )
         if check_boot_hook:
             # Shipped OCI desktop images opt in via /etc/quicksand/desktop-readiness
             # alongside /etc/quicksand/boot. Restored saves from previously
@@ -237,10 +242,10 @@ class Sandbox(
             # recognized when /etc/quicksand/boot touches desktop-ready.
             probe_script = (
                 "[ -f /etc/quicksand/desktop-readiness ] && [ -x /etc/quicksand/boot ] && exit 0; "
-                if allow_legacy_save_hook
+                if allow_legacy
                 else "[ -f /etc/quicksand/desktop-readiness ] && [ -x /etc/quicksand/boot ]"
             )
-            if allow_legacy_save_hook:
+            if allow_legacy:
                 probe_script += (
                     "[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ] || exit 1; "
                     'while IFS= read -r line || [ -n "$line" ]; do '

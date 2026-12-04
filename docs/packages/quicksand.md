@@ -24,7 +24,7 @@ async def main():
 asyncio.run(main())
 ```
 
-That's it. Docker? Don't need it. WSL2? Nope. Batteries? Included.
+No Docker daemon, WSL2, or host setup required.
 
 Or install an offline pre-built base image (`quick-sandbox[alpine]` ~8 MB, or `quick-sandbox[ubuntu]` ~48 MB):
 
@@ -45,7 +45,7 @@ async def main():
 asyncio.run(main())
 ```
 
-For implementation details, see [Under the Hood](/under-the-hood/).
+For implementation details, see [Under the Hood](../under-the-hood/).
 
 ## How It Works
 
@@ -84,7 +84,7 @@ Each sandbox runs in a real virtual machine with hypervisor-level isolation:
 | Linux x86_64 | KVM | q35 | SMB/CIFS or 9p | io_uring + IOThreads |
 | Linux ARM64 | KVM | virt | SMB/CIFS or 9p | io_uring + IOThreads |
 | macOS | HVF | q35/virt | SMB/CIFS or 9p | IOThreads |
-| Windows | WHPX | q35 | SMB/CIFS | IOThreads |
+| Windows | WHPX | q35/virt | SMB/CIFS | IOThreads |
 
 Key components:
 - **Bundled QEMU**: No system installation required

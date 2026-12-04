@@ -75,7 +75,7 @@ QEMU is larger than minimal single-OS VMMs (~15–44 MB wheel download depending
 
 ## Package Structure
 
-The project is a monorepo with 10 Python packages plus 4 GHCR OCI images under `images/`:
+The project is a monorepo with 9 Python packages plus 4 GHCR OCI images under `images/`:
 
 ```
 packages/
@@ -89,8 +89,7 @@ packages/
 │   └── quicksand-alpine/           # Bundled Alpine 3.23 image
 └── dev/                            # Dev/build/release packages
     ├── quicksand-build-tools/      # Shared build utilities for binary bundling
-    ├── quicksand-image-tools/      # Build & scaffold pristine VM images from Dockerfiles
-    └── quicksand-gh-runners/       # GitHub Actions self-hosted runner config
+    └── quicksand-image-tools/      # Build & scaffold pristine VM images from Dockerfiles
 images/                             # Multi-arch (>100 MB) OCI images published to GHCR
 ├── alpine-desktop/                 # Alpine 3.23 + Xfce4 desktop image
 ├── ubuntu-desktop/                 # Ubuntu 24.04 + Xfce4 desktop image
@@ -294,7 +293,7 @@ QMP is used for both VM control and input injection:
 
 | QMP Command | Method | Purpose |
 |-------------|--------|---------|
-| `blockdev-snapshot-sync` | `_CheckpointMixin.save()` | Hot checkpointing — pivot to new overlay |
+| `blockdev-snapshot-sync` | `_SaveMixin.save()` | Hot save — pivot to new overlay |
 | `savevm` / `loadvm` | `checkpoint()` / `revert()` | In-session RAM+disk snapshots |
 | `send-key` | `type_text()`, `press_key()` | Keyboard input injection |
 | `input-send-event` | `mouse_move()`, `mouse_click()` | Mouse input injection (absolute coordinates) |
@@ -319,7 +318,7 @@ Cross-platform SMB file sharing. `SMBServer` is the abstract base class. `Quicks
 
 ---
 
-## Guest Agent (`packages/dev/quicksand-image-tools/quicksand-guest-agent/`)
+## Guest Agent (`packages/dev/quicksand-image-tools/quicksand_image_tools/quicksand-guest-agent/`)
 
 Minimal Rust binary running inside the VM (alongside `src/bin/quicksand-init.rs` for pristine container images):
 - Virtio-serial JSON-RPC listener (primary) and Axum HTTP server fallback (~1MB static binary)
@@ -478,11 +477,11 @@ Headless mode (`enable_display=False`):
 
 Desktop mode (`enable_display=True`):
 ```
--device virtio-gpu              # paravirtualized GPU
+-device virtio-gpu-pci          # paravirtualized GPU (virtio-vga on x86_64)
 -device virtio-keyboard-pci     # paravirtualized keyboard
 -device usb-ehci                # USB controller
 -device usb-tablet              # USB tablet for absolute mouse positioning
--vnc 127.0.0.1:{port}          # VNC server on localhost
+-display vnc=127.0.0.1:{display} # VNC server on localhost (port = 5900 + display)
 ```
 
 ### Desktop Image Variants
@@ -584,11 +583,11 @@ Quicksand runs headless by default. `-nographic` alone still emulates VGA hardwa
 
 Desktop mode (`enable_display=True`):
 ```
--device virtio-gpu                   # paravirtualized GPU
--device virtio-keyboard-pci         # paravirtualized keyboard
--device usb-ehci                    # USB 2.0 controller
--device usb-tablet                  # absolute-position mouse
--vnc 127.0.0.1:{vnc_port}          # VNC server on localhost
+-device virtio-gpu-pci               # paravirtualized GPU (virtio-vga on x86_64)
+-device virtio-keyboard-pci          # paravirtualized keyboard
+-device usb-ehci                     # USB 2.0 controller
+-device usb-tablet                   # absolute-position mouse
+-display vnc=127.0.0.1:{display}     # VNC server on localhost (port = 5900 + display)
 ```
 
 virtio-gpu provides a paravirtualized display. The usb-tablet provides absolute mouse positioning (0-32767 range), which avoids the complexity of relative mouse acceleration. VNC is bound to localhost only for security.
@@ -606,11 +605,12 @@ Direct kernel boot skips BIOS, UEFI, and the bootloader (GRUB etc.), cutting boo
 ### Networking
 
 ```
--nic user,model=virtio,restrict={on|off},hostfwd=tcp:127.0.0.1:{port}-:{port}
--global virtio-net-pci.romfile=   # disable PXE boot ROM (saves ~100-200ms)
+-netdev user,id=net0,restrict={on|off},hostfwd=tcp:127.0.0.1:{port}-:{port}
+-device virtio-net-{pci|device},netdev=net0
+-global virtio-net-pci.romfile=   # disable PXE boot ROM on x86_64 (saves ~100-200ms)
 ```
 
-User-mode networking (SLIRP) requires no root or admin privileges. The guest gets a private IP (`10.0.2.15`), and QEMU acts as a NAT router. `restrict=on` (`NetworkMode.MOUNTS_ONLY`, default) blocks guest-initiated outbound connections, but guestfwd tunnels allow the guest to reach the host SMB server for mounts. `restrict=off` (`NetworkMode.FULL`) enables full bidirectional access including internet. `NetworkMode.NONE` omits the NIC entirely.
+User-mode networking (SLIRP) requires no root privileges. The guest gets a private IP (`10.0.2.15`), and QEMU acts as a NAT router. `restrict=on` (`NetworkMode.MOUNTS_ONLY`, default) blocks guest-initiated outbound connections, but guestfwd tunnels allow the guest to reach the host SMB server for mounts. `restrict=off` (`NetworkMode.FULL`) enables full bidirectional access including internet. `NetworkMode.NONE` passes `-nic none` and omits the NIC entirely.
 
 Port forwarding (`hostfwd`) enables host→guest communication for the agent API.
 
@@ -629,7 +629,7 @@ Starts the QMP server on a random free port alongside QEMU. TCP transport is use
 | Linux x86_64 + KVM | q35 | io_uring | Yes |
 | Linux ARM64 + KVM | virt | io_uring | Yes |
 | macOS (HVF) | q35/virt | threads | Yes |
-| Windows (WHPX) | q35 | threads | Yes |
+| Windows (WHPX) | q35/virt | threads | Yes |
 | Any + TCG | q35/virt | varies | Yes |
 
 ---
@@ -683,7 +683,7 @@ Starts the QMP server on a random free port alongside QEMU. TCP transport is use
 | `quicksand_core/qemu/pypi.py` | On-demand `pypi://` wheel fetching, SHA-256 verification, and cache |
 | `quicksand_core/qemu/save.py` | `SaveWriter`, `SaveManifest` |
 | `quicksand_core/qemu/image_resolver.py` | Image resolution (OCI, `pypi://`, saves, local images, entry points) |
-| `packages/dev/quicksand-image-tools/quicksand-guest-agent/` | Rust guest agent source |
+| `packages/dev/quicksand-image-tools/quicksand_image_tools/quicksand-guest-agent/` | Rust guest agent source |
 
 ---
 

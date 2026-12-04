@@ -54,9 +54,7 @@ recording the `oci-images/sha-*` marker tag; on first publication of a new GHCR
 package, ensure its visibility is set to Public in GitHub Package Settings.
 
 Build jobs use uv 0.13.4 and install `quick-sandbox`, its extras, and the explicit
-`dev` group containing the release CLI. Azure runner-management dependencies are
-not needed to build wheels and are intentionally excluded from this bootstrap
-environment.
+`dev` group containing the release CLI.
 
 Each build job uses an isolated `UV_CACHE_DIR` for that run and attempt.
 uv treats filenames in `--find-links` directories as immutable, so a persistent

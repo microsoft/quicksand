@@ -39,7 +39,7 @@ features:
 
 ## Example: Boot Any Container Image in a Real VM
 
-Install directly from PyPI. Bundled QEMU and the shared Linux kernel (`quicksand-kernel`) are included by default. No Docker daemon and no root privileges required:
+Install directly from PyPI. Everything needed to boot Linux VMs is bundled — no Docker daemon and no root privileges required:
 
 ```bash
 pip install quick-sandbox
@@ -52,7 +52,7 @@ import asyncio
 from quicksand import Sandbox, Mount
 
 async def main():
-    # Pulls python:3.12-slim over HTTPS and boots it as an isolated Linux VM
+    # Pulls python:3.12-slim and boots it as an isolated Linux VM
     async with Sandbox(
         image="python:3.12-slim",
         mounts=[Mount(".", "/mnt/workspace")],  # Share your project into the VM
@@ -66,4 +66,4 @@ asyncio.run(main())
 
 Prefer an offline pre-built base image instead? Install `quick-sandbox[alpine]` (~8 MB) or `quick-sandbox[ubuntu]` (~48 MB) and pass `image="alpine"` or `image="ubuntu"`.
 
-That's it. No Docker daemon, no root privileges, no cloud account. Just a normal user process with hypervisor-level isolation.
+No cloud account or host setup — just a normal user process with hypervisor-level isolation.

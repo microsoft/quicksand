@@ -18,7 +18,7 @@ default = true
 
 [tool.uvr.config]
 latest = "quick-sandbox"
-exclude = ["quicksand-gh-runners"]
+exclude = []
 skill-version = "0.40.0"
 workflow-version = "0.40.0"
 
@@ -105,7 +105,7 @@ asyncio_default_test_loop_scope = "module"
 [tool.ruff]
 target-version = "py311"
 line-length = 100
-extend-exclude = ["gha-runners", "deps", "dist"]
+extend-exclude = ["deps", "dist"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]

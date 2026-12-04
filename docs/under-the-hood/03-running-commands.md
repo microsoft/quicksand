@@ -60,6 +60,10 @@ sb.execute("ls /")
       → Returns {"stdout": "bin\nboot\n...", "exit_code": 0}
 ```
 
+## Direct argv execution
+
+When `execute()` receives a `list[str]`, the host sends `argv` instead of a shell command string (gated on the agent's `argv` capability). The static musl guest agent invokes the executable directly via `execvp` semantics without spawning `/bin/sh`, allowing distroless and `scratch` images without a shell to run commands.
+
 ## Streaming
 
 ```python

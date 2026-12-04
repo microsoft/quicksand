@@ -430,6 +430,46 @@ _MANIFEST_ACCEPT = ", ".join(
 )
 
 
+def _url_origin(url: str) -> tuple[str, str, int]:
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port
+    if port is None:
+        port = 443 if scheme == "https" else 80 if scheme == "http" else 0
+    return scheme, host, port
+
+
+class _SameOriginAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip ``Authorization`` across origins and reject HTTPS downgrades."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        has_auth = any(k.lower() == "authorization" for k, _ in req.header_items())
+        old_origin = _url_origin(req.full_url)
+        new_origin = _url_origin(newurl)
+        if has_auth and old_origin[0] == "https" and new_origin[0] != "https":
+            raise urllib.error.HTTPError(
+                newurl,
+                code,
+                "Refusing HTTPS-to-HTTP redirect on authenticated request",
+                headers,
+                fp,
+            )
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and new_origin != old_origin:
+            for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                for key in [k for k in hdr_map if k.lower() == "authorization"]:
+                    del hdr_map[key]
+        return new_req
+
+
+_HTTP_OPENER = urllib.request.build_opener(_SameOriginAuthRedirectHandler())
+
+
+def _urlopen(req: str | urllib.request.Request, *, timeout: float = 30.0) -> Any:
+    return _HTTP_OPENER.open(req, timeout=timeout)
+
+
 def verify_public_images(
     *,
     names: list[str],
@@ -454,7 +494,7 @@ def verify_public_images(
             {"service": host, "scope": f"repository:{repo}:pull"}
         )
         try:
-            with urllib.request.urlopen(token_url, timeout=timeout) as resp:
+            with _urlopen(token_url, timeout=timeout) as resp:
                 token_data = json.loads(resp.read().decode("utf-8"))
             token = token_data.get("token") or token_data.get("access_token")
             if not isinstance(token, str) or not token:
@@ -468,7 +508,7 @@ def verify_public_images(
                     "Accept": _MANIFEST_ACCEPT,
                 },
             )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _urlopen(req, timeout=timeout) as resp:
                 if resp.status != 200:
                     raise RuntimeError(f"HTTP {resp.status}")
             verified.append(ref)
@@ -561,7 +601,7 @@ def _get_published_latest_revisions(
             f"&scope={urllib.parse.quote(f'repository:{repo}:pull', safe='')}"
         )
         token_req = urllib.request.Request(token_url, headers=token_headers)
-        with urllib.request.urlopen(token_req, timeout=timeout) as resp:
+        with _urlopen(token_req, timeout=timeout) as resp:
             token_data = json.loads(resp.read().decode("utf-8"))
         bearer = token_data.get("token") or token_data.get("access_token")
         if not isinstance(bearer, str) or not bearer:
@@ -573,7 +613,7 @@ def _get_published_latest_revisions(
         }
         manifest_url = f"https://{host}/v2/{repo}/manifests/latest"
         try:
-            with urllib.request.urlopen(
+            with _urlopen(
                 urllib.request.Request(manifest_url, headers=auth_headers), timeout=timeout
             ) as resp:
                 manifest = json.loads(resp.read().decode("utf-8"))
@@ -583,6 +623,7 @@ def _get_published_latest_revisions(
             raise RuntimeError(f"Failed to inspect {host}/{repo}:latest (HTTP {exc.code})") from exc
 
         leaf_manifests: list[dict[str, Any]] = []
+        image_verified = True
         if isinstance(manifest.get("manifests"), list):
             runnable = [
                 entry
@@ -591,15 +632,16 @@ def _get_published_latest_revisions(
                 and (entry.get("platform") or {}).get("os") == "linux"
                 and (entry.get("platform") or {}).get("architecture") in REQUIRED_ARCHES
             ]
+            if not runnable:
+                image_verified = False
             for entry in runnable:
                 sub_digest = entry.get("digest", "")
                 if not _DIGEST_RE.match(sub_digest):
-                    unverified.append(f"{host}/{repo}:latest")
-                    leaf_manifests = []
+                    image_verified = False
                     break
                 quoted_sub = urllib.parse.quote(sub_digest, safe=":")
                 sub_url = f"https://{host}/v2/{repo}/manifests/{quoted_sub}"
-                with urllib.request.urlopen(
+                with _urlopen(
                     urllib.request.Request(sub_url, headers=auth_headers), timeout=timeout
                 ) as resp:
                     leaf_manifests.append(json.loads(resp.read().decode("utf-8")))
@@ -607,25 +649,28 @@ def _get_published_latest_revisions(
             leaf_manifests.append(manifest)
 
         image_revs: set[str] = set()
-        for leaf in leaf_manifests:
-            config_digest = (leaf.get("config") or {}).get("digest", "")
-            if not _DIGEST_RE.match(config_digest):
-                continue
-            quoted_cfg = urllib.parse.quote(config_digest, safe=":")
-            blob_url = f"https://{host}/v2/{repo}/blobs/{quoted_cfg}"
-            with urllib.request.urlopen(
-                urllib.request.Request(blob_url, headers={"Authorization": f"Bearer {bearer}"}),
-                timeout=timeout,
-            ) as resp:
-                config = json.loads(resp.read().decode("utf-8"))
-            labels = (config.get("config") or {}).get("Labels") or {}
-            rev = str(labels.get("org.opencontainers.image.revision") or "").strip().lower()
-            if _GIT_SHA_RE.match(rev):
+        if image_verified:
+            for leaf in leaf_manifests:
+                config_digest = (leaf.get("config") or {}).get("digest", "")
+                if not _DIGEST_RE.match(config_digest):
+                    image_verified = False
+                    break
+                quoted_cfg = urllib.parse.quote(config_digest, safe=":")
+                blob_url = f"https://{host}/v2/{repo}/blobs/{quoted_cfg}"
+                with _urlopen(
+                    urllib.request.Request(blob_url, headers={"Authorization": f"Bearer {bearer}"}),
+                    timeout=timeout,
+                ) as resp:
+                    config = json.loads(resp.read().decode("utf-8"))
+                labels = (config.get("config") or {}).get("Labels") or {}
+                rev = str(labels.get("org.opencontainers.image.revision") or "").strip().lower()
+                if not _GIT_SHA_RE.match(rev):
+                    image_verified = False
+                    break
                 image_revs.add(rev)
 
-        if not image_revs:
-            if f"{host}/{repo}:latest" not in unverified:
-                unverified.append(f"{host}/{repo}:latest")
+        if not image_verified or not image_revs:
+            unverified.append(f"{host}/{repo}:latest")
         else:
             revisions.update(image_revs)
 

@@ -1,6 +1,6 @@
 # Running Commands
 
-*See [Under the Hood: Running Commands](../under-the-hood/03-running-commands.md) for how commands reach the VM through the guest agent and QEMU's port forwarding.*
+*See [Under the Hood: Running Commands](../under-the-hood/03-running-commands.md) for how commands reach the VM through the guest agent.*
 
 ## Basic execution
 
@@ -15,17 +15,17 @@ print(result.exit_code)   # 0
 
 ## Running without a shell (argv form)
 
-Pass a list of strings to execute a program directly via `execvp`, bypassing `/bin/sh`:
+Pass a list of strings to run a program directly, bypassing `/bin/sh`:
 
 ```python
 result = await sb.execute(["/usr/bin/python3", "-c", "print('hi')"])
 ```
 
-This avoids shell quoting issues and works on pristine distroless or scratch images that do not ship `/bin/sh`. The `shell=` parameter applies only to string commands and is ignored when a list is passed.
+This avoids shell quoting issues and works on distroless or scratch images that do not include `/bin/sh`. The `shell=` parameter applies only to string commands and is ignored when a list is passed.
 
 ## Docker image ENV, WORKDIR, and `image_config`
 
-For OCI container images, packaged pristine images, and local images built with `quicksand dev build-image`, Quicksand records the container image's `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, and `CMD` in the manifest and exposes them on the running sandbox as `sb.image_config`:
+For OCI container images, pre-built images, and local images built with `quicksand dev build-image`, Quicksand exposes the image's `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, and `CMD` on the running sandbox as `sb.image_config`:
 
 ```python
 if sb.image_config and sb.image_config.default_command:
@@ -75,9 +75,8 @@ result = await sb.execute(
 )
 ```
 
-The callbacks receive chunks of output in real time over virtio-serial, or via
-Server-Sent Events when using the HTTP fallback. The final `ExecuteResult` still
-contains the complete stdout/stderr.
+The callbacks receive chunks of output as the command runs. The final
+`ExecuteResult` still contains the complete stdout and stderr.
 
 ## Streaming stdin
 
@@ -115,10 +114,6 @@ Input consumption stops when the command exits. Cancelling the call or reaching
 its timeout terminates the stdin-enabled command's process group. Exceptions
 from the input producer propagate to the caller after the command is cancelled.
 
-Streaming stdin requires quicksand-core 0.13.0 or newer and a guest agent that
-advertises the `stdin_streaming` capability. All images include this
-automatically.
-
 ## Running as separate users
 
 Create guest OS accounts when multiple workloads should have separate home
@@ -143,8 +138,6 @@ and output-streaming options as `Sandbox.execute()`.
 Usernames must match `[a-z_][a-z0-9_-]*` and contain at most 32 characters.
 Pass `remove_home=False` to `delete_user()` to keep the home directory. These are
 ordinary OS accounts sharing one VM, not separate VM isolation boundaries.
-Creating users requires a guest agent supporting `create_user`/`delete_user`, which
-every image includes via `quicksand-kernel`.
 
 ## Multi-step workflows
 

@@ -63,7 +63,6 @@ export default withMermaid(
             { text: 'OCI Images (GHCR)', link: '/packages/oci-images' },
             { text: 'quicksand-image-tools', link: '/packages/quicksand-image-tools' },
             { text: 'quicksand-build-tools', link: '/packages/quicksand-build-tools' },
-            { text: 'quicksand-gh-runners', link: '/packages/quicksand-gh-runners' },
           ],
         },
         { text: 'Changelog', link: '/reference/changelog' },
@@ -140,7 +139,6 @@ export default withMermaid(
             items: [
               { text: 'quicksand-image-tools', link: '/packages/quicksand-image-tools' },
               { text: 'quicksand-build-tools', link: '/packages/quicksand-build-tools' },
-              { text: 'quicksand-gh-runners', link: '/packages/quicksand-gh-runners' },
             ],
           },
         ],
