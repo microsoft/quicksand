@@ -1528,12 +1528,12 @@ class TestRound6Hardening:
         # 2. Concurrent stop() unblocks start() promptly without deadlocking on _lifecycle_lock.
         stack2 = HostNetStack(policy, tmp_path / "w2", binary_path=stub)
         (tmp_path / "w2").mkdir()
-        errors: list[BaseException] = []
+        errors: list[Exception] = []
 
         def _run_start() -> None:
             try:
                 stack2.start(timeout=10.0)
-            except BaseException as exc:
+            except Exception as exc:
                 errors.append(exc)
 
         t = threading.Thread(target=_run_start)
@@ -1545,3 +1545,98 @@ class TestRound6Hardening:
         assert not t.is_alive()
         assert time.monotonic() - t_stop < 2.5
         assert errors
+
+    def test_sandbox_config_rejects_removed_network_kwargs(self):
+        """Removed network_mode/network_policy kwargs raise ValidationError."""
+        with pytest.raises(ValidationError, match="network_mode"):
+            SandboxConfig(image="alpine", network_mode="full")  # ty: ignore[unknown-argument]
+        with pytest.raises(ValidationError, match="network_policy"):
+            SandboxConfig(image="alpine", network_policy=NetworkPolicy.FULL)  # ty: ignore[unknown-argument]
+        with pytest.raises(ValidationError, match="network_mode"):
+            SandboxConfig.model_validate({"image": "alpine", "network_mode": "full"})
+
+    @pytest.mark.asyncio
+    async def test_remove_ingress_clears_extra_ingress_and_fences_generation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """remove_ingress clears removed hostfwd entries and fences DELETE with generation."""
+        from quicksand_core.host.netstack import _NetStackHTTPError
+        from quicksand_net import get_binary_path
+
+        try:
+            binary = get_binary_path()
+        except FileNotFoundError:
+            if os.environ.get("QUICKSAND_NET_REQUIRE_LIVE") == "1":
+                raise
+            pytest.skip("quicksand-net binary not built in this environment")
+
+        # Reserve a free fixed loopback port for hostfwd-0.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            fixed_port = probe.getsockname()[1]
+
+        initial = NetworkPolicy([IngressRule(id="web", guest_port=8000, host_port=0)])
+        stack = HostNetStack(
+            initial,
+            tmp_path,
+            binary_path=binary,
+            extra_ingress=[
+                IngressRule(
+                    id="hostfwd-0",
+                    host_address="127.0.0.1",
+                    host_port=fixed_port,
+                    guest_port=8080,
+                )
+            ],
+        )
+        stack.start()
+        try:
+            # 1. Remove hostfwd-0, then reuse BOTH its host_port and its ID in update_policy().
+            await stack.remove_ingress("hostfwd-0")
+            await stack.update_policy(
+                NetworkPolicy(
+                    [
+                        IngressRule(id="web", guest_port=8000, host_port=0),
+                        IngressRule(
+                            id="hostfwd-0",
+                            host_address="127.0.0.1",
+                            host_port=fixed_port,
+                            guest_port=8081,
+                        ),
+                    ]
+                )
+            )
+            bindings = {b.id: b for b in await stack.list_ingress()}
+            assert "hostfwd-0" in bindings
+            assert bindings["hostfwd-0"].host_port == fixed_port
+            assert bindings["hostfwd-0"].guest_port == 8081
+
+            # 2. Verify remove_ingress sends policy_generation so a stale DELETE captured
+            # before a newer update_policy() is rejected with 409 Conflict instead of
+            # deleting a listener kept by the newer policy.
+            stale_gen = await stack.get_policy_generation()
+            await stack.update_policy(
+                NetworkPolicy([IngressRule(id="web", guest_port=8000, host_port=0)])
+            )
+            with pytest.raises(_NetStackHTTPError) as exc_info:
+                await stack._request("DELETE", f"/ingress/web?policy_generation={stale_gen}")
+            assert exc_info.value.status_code == 409
+            assert {b.id for b in await stack.list_ingress()} == {"web"}
+
+            # 3. Verify normal remove_ingress passes the current policy_generation query param.
+            seen_paths: list[str] = []
+            orig_request = stack._request
+
+            async def _spy_request(
+                method: str, path: str, *, json_body: dict[str, object] | None = None
+            ) -> object:
+                seen_paths.append(f"{method} {path}")
+                return await orig_request(method, path, json_body=json_body)
+
+            monkeypatch.setattr(stack, "_request", _spy_request)
+            current_gen = await stack.get_policy_generation()
+            await stack.remove_ingress("web")
+            assert f"DELETE /ingress/web?policy_generation={current_gen}" in seen_paths
+            assert await stack.list_ingress() == []
+        finally:
+            stack.stop()

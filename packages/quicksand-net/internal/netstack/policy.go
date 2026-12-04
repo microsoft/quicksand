@@ -517,6 +517,17 @@ func (pe *PolicyEngine) HasDomainDeny() bool {
 	return pe.hasDomainDeny
 }
 
+// AllowNonAddressDNS reports whether non-address DNS record types (SRV, TXT,
+// MX, NS, CNAME, PTR) may be forwarded to the host resolver. Enabled only for
+// unrestricted policies (default_egress=allow, block_private=false,
+// inspect_sni=false) to preserve DNS-tunneling protection under restricted
+// policies.
+func (pe *PolicyEngine) AllowNonAddressDNS() bool {
+	pe.mu.RLock()
+	defer pe.mu.RUnlock()
+	return pe.defaultAllow && !pe.blockPrivate && !pe.inspectSNI
+}
+
 // HasPrecedingDomainDeny reports whether any domain-based deny rule applicable
 // to (proto, port) precedes beforeRuleIdx (pass -1 to inspect all rules, e.g.
 // when no explicit CIDR rule matched and default_egress applied).

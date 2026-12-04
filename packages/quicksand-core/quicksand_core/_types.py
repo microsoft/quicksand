@@ -22,7 +22,16 @@ from collections.abc import AsyncIterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, ClassVar, Literal, Protocol, TypedDict, overload, runtime_checkable
+from typing import (
+    Annotated,
+    Any,
+    ClassVar,
+    Literal,
+    Protocol,
+    TypedDict,
+    overload,
+    runtime_checkable,
+)
 
 import idna
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -391,7 +400,12 @@ class NetworkPolicy(BaseModel):
       work, all internet egress is denied, and ``sb.network.update(...)`` can
       modify rules at runtime.
     - :attr:`NetworkPolicy.FULL`: Unrestricted internet access (``default_egress=ALLOW``,
-      ``block_private=False``, ``inspect_sni=False``).
+      ``block_private=False``, ``inspect_sni=False``), including non-address DNS
+      record types (SRV, TXT, MX, NS, CNAME, PTR). Destinations inside the
+      virtual guest subnet ``10.0.2.0/24`` (including gateway ``10.0.2.2``)
+      always fail closed unless registered via :class:`Forward`
+      (``Forward(Guest(...), Host(...))``) or the SMB mount pinhole
+      (``10.0.2.100:445``).
 
     Custom policies accept an ordered sequence or variadic list of rules::
 
@@ -440,7 +454,8 @@ class NetworkPolicy(BaseModel):
         block_private: bool = True,
         nat64_prefixes: Sequence[str] = (),
         inspect_sni: bool = True,
-    ) -> None: ...
+    ) -> None:
+        pass
 
     @overload
     def __init__(
@@ -451,7 +466,8 @@ class NetworkPolicy(BaseModel):
         block_private: bool = True,
         nat64_prefixes: Sequence[str] = (),
         inspect_sni: bool = True,
-    ) -> None: ...
+    ) -> None:
+        pass
 
     @overload
     def __init__(
@@ -463,7 +479,8 @@ class NetworkPolicy(BaseModel):
         block_private: bool = True,
         nat64_prefixes: Sequence[str] = (),
         inspect_sni: bool = True,
-    ) -> None: ...
+    ) -> None:
+        pass
 
     def __init__(self, *args: object, **kwargs: object) -> None:
         if args:
@@ -506,10 +523,12 @@ class NetworkPolicy(BaseModel):
         return iter(self.rules)
 
     @overload
-    def __getitem__(self, index: int) -> NetworkRule: ...
+    def __getitem__(self, index: int) -> NetworkRule:
+        pass
 
     @overload
-    def __getitem__(self, index: slice) -> tuple[NetworkRule, ...]: ...
+    def __getitem__(self, index: slice) -> tuple[NetworkRule, ...]:
+        pass
 
     def __getitem__(self, index: int | slice) -> NetworkRule | tuple[NetworkRule, ...]:
         return self.rules[index]
@@ -1453,6 +1472,20 @@ class SandboxConfig(BaseModel):
     """Deprecated no-op retained for compatibility. ``quicksand-net`` resolves
     guest DNS natively on the host (OS resolver on macOS/Windows, pure-Go
     ``/etc/hosts`` + ``/etc/resolv.conf`` resolver on Linux)."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_removed_network_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            removed = [k for k in ("network_mode", "network_policy") if k in data]
+            if removed:
+                names = ", ".join(repr(k) for k in removed)
+                raise ValueError(
+                    f"SandboxConfig no longer accepts {names}; pass "
+                    "`network=NetworkPolicy(...)` (or `NetworkPolicy.NONE`, "
+                    "`NetworkPolicy.MOUNTS_ONLY`, `NetworkPolicy.FULL`) instead."
+                )
+        return data
 
     @field_validator("memory")
     @classmethod

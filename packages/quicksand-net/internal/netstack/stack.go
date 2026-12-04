@@ -40,6 +40,7 @@ type EngineOptions struct {
 	Resolver                HostResolver
 	DialContext             DialContextFunc
 	ExpectContinueTimeout   time.Duration
+	RequestBodyIdleTimeout  time.Duration
 	ResponseBodyIdleTimeout time.Duration
 	SkipQemuLink            bool
 	SkipControl             bool
@@ -164,8 +165,10 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 		EgressOptions{
 			MaxTCPFlows:             cfg.MaxTCPEgressFlows,
 			MaxUDPFlows:             cfg.MaxUDPEgressFlows,
+			GuestSubnet:             netip.PrefixFrom(guestIP, DefaultSubnetBits).Masked(),
 			DialContext:             opts.DialContext,
 			ExpectContinueTimeout:   opts.ExpectContinueTimeout,
+			RequestBodyIdleTimeout:  opts.RequestBodyIdleTimeout,
 			ResponseBodyIdleTimeout: opts.ResponseBodyIdleTimeout,
 		},
 	)

@@ -519,23 +519,18 @@ class QuicksandSMBUnixServer(QuicksandSMBTCPServer):
 def create_smb_server(*, for_netstack: bool = False) -> SMBServer:
     """Factory: returns the appropriate SMBServer for the current platform.
 
-    - ``for_netstack=True``: returns ``QuicksandSMBUnixServer`` (private Unix
-      domain socket, zero host TCP ports) on macOS/Linux, or
-      ``QuicksandSMBTCPServer`` (loopback TCP listener) on Windows, relayed by
+    - Windows: returns the pure-Python ``QuicksandSMBTCPServer`` (loopback TCP
+      listener) by default, requiring no Administrator rights. The native
+      ``WindowsSMBServer`` (PowerShell ``New-SmbShare`` on port 445) is
+      available as an opt-in via ``QUICKSAND_WINDOWS_NATIVE_SMB=1`` in both
+      ``for_netstack=True`` (relayed via ``10.0.2.100:445 -> 127.0.0.1:445``)
+      and legacy modes.
+    - macOS/Linux with ``for_netstack=True``: returns ``QuicksandSMBUnixServer``
+      (private Unix domain socket, zero host TCP ports), relayed by
       ``quicksand-net``'s SMB guest forward.
-    - Windows: the pure-Python ``QuicksandSMBTCPServer`` (loopback TCP listener),
-      which needs no Administrator rights. The native ``WindowsSMBServer``
-      (PowerShell ``New-SmbShare``) is available as an opt-in via
-      ``QUICKSAND_WINDOWS_NATIVE_SMB=1`` for callers who want OS-native shares
-      and have the privileges to create them.
-    - macOS/Linux: the pure-Python ``QuicksandSMBServer`` spawned per connection
-      by QEMU guestfwd (no TCP port).
+    - macOS/Linux with ``for_netstack=False``: returns ``QuicksandSMBServer``
+      spawned per connection by QEMU guestfwd (no TCP port).
     """
-    if for_netstack:
-        if sys.platform == "win32":
-            return QuicksandSMBTCPServer()
-        return QuicksandSMBUnixServer()
-
     if sys.platform == "win32":
         if os.environ.get("QUICKSAND_WINDOWS_NATIVE_SMB") == "1":
             username = os.environ.get("QUICKSAND_SMB_USERNAME", "")
@@ -549,5 +544,8 @@ def create_smb_server(*, for_netstack: bool = False) -> SMBServer:
                     username = _getpass.getuser()
             return WindowsSMBServer(username, password)
         return QuicksandSMBTCPServer()
+
+    if for_netstack:
+        return QuicksandSMBUnixServer()
 
     return QuicksandSMBServer()

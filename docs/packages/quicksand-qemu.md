@@ -32,7 +32,7 @@ If you prefer to use your system's QEMU installation, install `quicksand-core` a
 pip install quicksand-core quicksand-kernel
 ```
 
-Quicksand will automatically detect QEMU in your PATH.
+Quicksand will automatically detect QEMU in your PATH. On supported platforms (`darwin/arm64`, `linux/x86_64`, `linux/aarch64`, `win32/AMD64`, `win32/ARM64`), `quicksand-core` automatically installs `quicksand-net` for host-enforced networking; on unsupported platforms (such as Intel macOS), build `quicksand-net` from source (Go 1.24+) or use `network=NetworkPolicy.NONE`.
 
 ## Package Size
 

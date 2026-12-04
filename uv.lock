@@ -1104,6 +1104,7 @@ dependencies = [
     { name = "httpx" },
     { name = "idna" },
     { name = "pydantic" },
+    { name = "quicksand-net", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32'" },
     { name = "quicksand-smb" },
 ]
 
@@ -1114,6 +1115,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.27,<1.0" },
     { name = "idna", specifier = ">=3.0" },
     { name = "pydantic", specifier = ">=2.0" },
+    { name = "quicksand-net", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32'", editable = "packages/quicksand-net" },
     { name = "quicksand-smb", editable = "packages/quicksand-smb" },
 ]
 

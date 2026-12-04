@@ -15,6 +15,7 @@ import pytest
 from quicksand_core.host.smb import (
     QuicksandSMBServer,
     QuicksandSMBTCPServer,
+    QuicksandSMBUnixServer,
     WindowsSMBServer,
     create_smb_server,
 )
@@ -202,4 +203,26 @@ class TestFactory:
             patch.dict(os.environ, {"QUICKSAND_WINDOWS_NATIVE_SMB": "1"}, clear=False),
         ):
             srv = create_smb_server()
+        assert isinstance(srv, WindowsSMBServer)
+
+    def test_for_netstack_non_windows_returns_unix_server(self):
+        with patch("quicksand_core.host.smb.sys.platform", "linux"):
+            srv = create_smb_server(for_netstack=True)
+        assert isinstance(srv, QuicksandSMBUnixServer)
+
+    def test_for_netstack_windows_default_returns_tcp_server(self):
+        with (
+            patch("quicksand_core.host.smb.sys.platform", "win32"),
+            patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop("QUICKSAND_WINDOWS_NATIVE_SMB", None)
+            srv = create_smb_server(for_netstack=True)
+        assert isinstance(srv, QuicksandSMBTCPServer)
+
+    def test_for_netstack_windows_native_opt_in(self):
+        with (
+            patch("quicksand_core.host.smb.sys.platform", "win32"),
+            patch.dict(os.environ, {"QUICKSAND_WINDOWS_NATIVE_SMB": "1"}, clear=False),
+        ):
+            srv = create_smb_server(for_netstack=True)
         assert isinstance(srv, WindowsSMBServer)

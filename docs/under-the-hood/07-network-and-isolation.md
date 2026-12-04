@@ -37,7 +37,7 @@ Sandbox(image="ubuntu", network=NetworkPolicy.NONE)
 - `10.0.2.3` — DNS server (with Fake-IP allocation in `198.18.0.0/15` for domain-allowlisted hosts)
 - `10.0.2.100:445` — CIFS mount tunnel (relayed to the host SMB server over a private Unix socket on macOS/Linux, or loopback TCP on Windows)
 
-`NetworkPolicy.MOUNTS_ONLY` runs with `default_egress=DENY` and empty rules — blocking all outbound traffic while keeping the SMB mount tunnel (`10.0.2.100:445`), guest agent forward, and explicit `Forward(...)` tunnels open. `NetworkPolicy.FULL` runs with `default_egress=ALLOW`, `block_private=False`, and `inspect_sni=False`. Custom policies can be hot-updated at runtime via `sb.network.update(...)` over the sidecar's private authenticated control API.
+`NetworkPolicy.MOUNTS_ONLY` runs with `default_egress=DENY` and empty rules — blocking all outbound traffic while keeping the SMB mount tunnel (`10.0.2.100:445`), guest agent forward, and explicit `Forward(...)` tunnels open. `NetworkPolicy.FULL` runs with `default_egress=ALLOW`, `block_private=False`, and `inspect_sni=False`, and forwards non-address DNS record types (`SRV`, `TXT`, `MX`, `NS`, `CNAME`, `PTR`) via the host resolver (with UDP TC truncation fallback to TCP DNS on `10.0.2.3:53`). Even under `NetworkPolicy.FULL`, any unregistered destination in the virtual guest subnet `10.0.2.0/24` (including virtual gateway `10.0.2.2`) always fails closed rather than leaking to the host network — use `Forward(Guest(...), Host(...))` to expose host services to the guest. Custom policies can be hot-updated at runtime via `sb.network.update(...)` over the sidecar's private authenticated control API.
 
 ## Port forwarding and ingress
 

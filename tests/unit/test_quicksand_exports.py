@@ -9,35 +9,20 @@ class TestQuicksandExports:
     def test_core_exports(self):
         """Test core classes are exported."""
         import quicksand
-        from quicksand import (
-            EgressRule,
-            ExecuteResult,
-            IngressBinding,
-            IngressRule,
-            Mount,
-            NetworkController,
-            NetworkEvent,
-            NetworkPolicy,
-            NetworkProtocol,
-            NetworkRule,
-            RuleAction,
-            Sandbox,
-            SandboxConfig,
-        )
 
-        assert Sandbox is not None
-        assert SandboxConfig is not None
-        assert Mount is not None
-        assert ExecuteResult is not None
-        assert NetworkController is not None
-        assert NetworkPolicy is not None
-        assert NetworkRule is not None
-        assert EgressRule is not None
-        assert IngressRule is not None
-        assert IngressBinding is not None
-        assert NetworkEvent is not None
-        assert RuleAction is not None
-        assert NetworkProtocol is not None
+        assert quicksand.Sandbox is not None
+        assert quicksand.SandboxConfig is not None
+        assert quicksand.Mount is not None
+        assert quicksand.ExecuteResult is not None
+        assert quicksand.NetworkController is not None
+        assert quicksand.NetworkPolicy is not None
+        assert quicksand.NetworkRule is not None
+        assert quicksand.EgressRule is not None
+        assert quicksand.IngressRule is not None
+        assert quicksand.IngressBinding is not None
+        assert quicksand.NetworkEvent is not None
+        assert quicksand.RuleAction is not None
+        assert quicksand.NetworkProtocol is not None
         assert not hasattr(quicksand, "NetworkMode")
 
     def test_runtime_exports(self):
@@ -105,6 +90,8 @@ class TestQuickSandboxPackaging:
         by_name = {r.name: r for r in deps}
 
         assert "quicksand-core" in by_name
+        assert "0.15.0" not in by_name["quicksand-core"].specifier
+        assert "0.15.1" in by_name["quicksand-core"].specifier
         assert "quicksand-kernel" in by_name
         assert by_name["quicksand-kernel"].marker is None
 
@@ -115,6 +102,17 @@ class TestQuickSandboxPackaging:
         assert "quicksand-qemu" in by_name
         qemu_marker = by_name["quicksand-qemu"].marker
         assert qemu_marker is not None
+
+        core_pyproject = (
+            Path(__file__).parents[2] / "packages" / "quicksand-core" / "pyproject.toml"
+        )
+        core_data = tomllib.loads(core_pyproject.read_text())
+        core_by_name = {
+            r.name: r for r in (Requirement(d) for d in core_data["project"]["dependencies"])
+        }
+        assert "quicksand-net" in core_by_name
+        core_net_marker = core_by_name["quicksand-net"].marker
+        assert core_net_marker is not None
 
         supported = [
             ("darwin", "arm64"),
@@ -131,9 +129,11 @@ class TestQuickSandboxPackaging:
         for plat, mach in supported:
             assert qemu_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
             assert net_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
+            assert core_net_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
         for plat, mach in unsupported:
             assert not qemu_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
             assert not net_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
+            assert not core_net_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
 
         extras = data["project"]["optional-dependencies"]
         assert "qemu" in extras

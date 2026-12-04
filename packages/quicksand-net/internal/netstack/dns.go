@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,7 +24,23 @@ type HostResolver interface {
 	LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error)
 }
 
-const dnsTCPTimeout = 10 * time.Second
+// ExtendedHostResolver is optionally implemented by HostResolver (including
+// *net.Resolver) to serve non-address records (SRV, TXT, MX, NS, CNAME, PTR)
+// under unrestricted policies such as NetworkPolicy.FULL.
+type ExtendedHostResolver interface {
+	HostResolver
+	LookupTXT(ctx context.Context, name string) ([]string, error)
+	LookupMX(ctx context.Context, name string) ([]*net.MX, error)
+	LookupSRV(ctx context.Context, service, proto, name string) (string, []*net.SRV, error)
+	LookupNS(ctx context.Context, name string) ([]*net.NS, error)
+	LookupCNAME(ctx context.Context, host string) (string, error)
+	LookupAddr(ctx context.Context, addr string) ([]string, error)
+}
+
+const (
+	dnsTCPTimeout    = 10 * time.Second
+	dnsUDPMaxPayload = 512
+)
 
 // DNSServer answers guest DNS queries on 10.0.2.3:53 (UDP + TCP), enforcing
 // egress domain policy and returning synthetic 198.18.x.y A records.
@@ -127,7 +144,7 @@ func (d *DNSServer) serveUDP(ctx context.Context) {
 		case d.sem <- struct{}{}:
 			go func(q []byte, peer net.Addr) {
 				defer func() { <-d.sem }()
-				resp, err := d.HandleQuery(ctx, q)
+				resp, err := d.handleQuery(ctx, q, dnsUDPMaxPayload)
 				if err != nil || len(resp) == 0 {
 					return
 				}
@@ -209,6 +226,10 @@ func (d *DNSServer) handleTCPConn(ctx context.Context, conn net.Conn) {
 
 // HandleQuery processes a single raw DNS wire query and returns the raw wire response.
 func (d *DNSServer) HandleQuery(ctx context.Context, raw []byte) ([]byte, error) {
+	return d.handleQuery(ctx, raw, 0)
+}
+
+func (d *DNSServer) handleQuery(ctx context.Context, raw []byte, maxUDPBytes int) ([]byte, error) {
 	var p dnsmessage.Parser
 	hdr, err := p.Start(raw)
 	if err != nil {
@@ -234,10 +255,31 @@ func (d *DNSServer) HandleQuery(ctx context.Context, raw []byte) ([]byte, error)
 		return buildDNSResponse(hdr, q, dnsmessage.RCodeRefused, netip.Addr{})
 	}
 
-	// Guest network is IPv4-only; return empty NOERROR for non-A queries (AAAA, HTTPS, etc.)
-	// after verifying domain policy (preventing DNS tunneling via TXT/AAAA/etc.).
-	if q.Type != dnsmessage.TypeA {
+	// Guest network is IPv4-only: AAAA always returns empty NOERROR so guests
+	// immediately use IPv4 instead of attempting unreachable IPv6 routes.
+	if q.Type == dnsmessage.TypeAAAA {
 		return buildDNSResponse(hdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
+	}
+
+	// Non-A records (SRV, TXT, MX, NS, CNAME, PTR): suppressed on restricted
+	// policies to prevent DNS tunneling/exfiltration, and forwarded via the
+	// host resolver under unrestricted policies such as NetworkPolicy.FULL.
+	if q.Type != dnsmessage.TypeA {
+		if !d.policy.AllowNonAddressDNS() {
+			return buildDNSResponse(hdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
+		}
+		ext, ok := d.resolver.(ExtendedHostResolver)
+		if !ok {
+			return buildDNSResponse(hdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
+		}
+		resp, err := resolveNonAddressDNS(ctx, ext, hdr, q, domain)
+		if err != nil {
+			return nil, err
+		}
+		if maxUDPBytes > 0 && len(resp) > maxUDPBytes {
+			return buildTruncatedDNSResponse(hdr, q)
+		}
+		return resp, nil
 	}
 
 	// Verify the domain resolves on the host (honoring OS/VPN/split-DNS) using an
@@ -261,6 +303,294 @@ func (d *DNSServer) HandleQuery(ctx context.Context, raw []byte) ([]byte, error)
 		return buildDNSResponse(hdr, q, dnsmessage.RCodeServerFailure, netip.Addr{})
 	}
 	return buildDNSResponse(hdr, q, dnsmessage.RCodeSuccess, fakeIP)
+}
+
+func resolveNonAddressDNS(
+	ctx context.Context,
+	ext ExtendedHostResolver,
+	reqHdr dnsmessage.Header,
+	q dnsmessage.Question,
+	domain string,
+) ([]byte, error) {
+	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	fqdn := toFQDN(domain)
+	mapLookupErr := func(err error) ([]byte, error) {
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+			// Return empty NOERROR (NODATA) rather than NXDOMAIN so a missing
+			// optional record type (e.g. TXT alongside SRV/A) never poisons
+			// negative caches for an existing domain.
+			return buildDNSResponse(reqHdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
+		}
+		return buildDNSResponse(reqHdr, q, dnsmessage.RCodeServerFailure, netip.Addr{})
+	}
+
+	startBuilder := func() (*dnsmessage.Builder, error) {
+		respHdr := dnsmessage.Header{
+			ID:                 reqHdr.ID,
+			Response:           true,
+			RecursionDesired:   reqHdr.RecursionDesired,
+			RecursionAvailable: true,
+			RCode:              dnsmessage.RCodeSuccess,
+		}
+		b := dnsmessage.NewBuilder(nil, respHdr)
+		b.EnableCompression()
+		if err := b.StartQuestions(); err != nil {
+			return nil, err
+		}
+		if err := b.Question(q); err != nil {
+			return nil, err
+		}
+		if err := b.StartAnswers(); err != nil {
+			return nil, err
+		}
+		return &b, nil
+	}
+
+	rrHdr := func(t dnsmessage.Type) dnsmessage.ResourceHeader {
+		return dnsmessage.ResourceHeader{
+			Name:  q.Name,
+			Type:  t,
+			Class: dnsmessage.ClassINET,
+			TTL:   FakeIPDNSTTLSeconds,
+		}
+	}
+
+	switch q.Type {
+	case dnsmessage.TypeTXT:
+		records, err := ext.LookupTXT(lookupCtx, fqdn)
+		if err != nil {
+			return mapLookupErr(err)
+		}
+		b, err := startBuilder()
+		if err != nil {
+			return nil, err
+		}
+		for _, rec := range records {
+			if err := b.TXTResource(rrHdr(dnsmessage.TypeTXT), dnsmessage.TXTResource{
+				TXT: splitTXTStrings(rec),
+			}); err != nil {
+				return nil, err
+			}
+		}
+		return b.Finish()
+
+	case dnsmessage.TypeMX:
+		records, err := ext.LookupMX(lookupCtx, fqdn)
+		if err != nil {
+			return mapLookupErr(err)
+		}
+		b, err := startBuilder()
+		if err != nil {
+			return nil, err
+		}
+		for _, rec := range records {
+			if rec == nil {
+				continue
+			}
+			mxName, err := toDNSName(rec.Host)
+			if err != nil {
+				continue
+			}
+			if err := b.MXResource(rrHdr(dnsmessage.TypeMX), dnsmessage.MXResource{
+				Pref: rec.Pref,
+				MX:   mxName,
+			}); err != nil {
+				return nil, err
+			}
+		}
+		return b.Finish()
+
+	case dnsmessage.TypeSRV:
+		_, records, err := ext.LookupSRV(lookupCtx, "", "", fqdn)
+		if err != nil {
+			return mapLookupErr(err)
+		}
+		b, err := startBuilder()
+		if err != nil {
+			return nil, err
+		}
+		for _, rec := range records {
+			if rec == nil {
+				continue
+			}
+			targetName, err := toDNSName(rec.Target)
+			if err != nil {
+				continue
+			}
+			if err := b.SRVResource(rrHdr(dnsmessage.TypeSRV), dnsmessage.SRVResource{
+				Priority: rec.Priority,
+				Weight:   rec.Weight,
+				Port:     rec.Port,
+				Target:   targetName,
+			}); err != nil {
+				return nil, err
+			}
+		}
+		return b.Finish()
+
+	case dnsmessage.TypeNS:
+		records, err := ext.LookupNS(lookupCtx, fqdn)
+		if err != nil {
+			return mapLookupErr(err)
+		}
+		b, err := startBuilder()
+		if err != nil {
+			return nil, err
+		}
+		for _, rec := range records {
+			if rec == nil {
+				continue
+			}
+			nsName, err := toDNSName(rec.Host)
+			if err != nil {
+				continue
+			}
+			if err := b.NSResource(rrHdr(dnsmessage.TypeNS), dnsmessage.NSResource{
+				NS: nsName,
+			}); err != nil {
+				return nil, err
+			}
+		}
+		return b.Finish()
+
+	case dnsmessage.TypeCNAME:
+		cname, err := ext.LookupCNAME(lookupCtx, fqdn)
+		if err != nil {
+			return mapLookupErr(err)
+		}
+		b, err := startBuilder()
+		if err != nil {
+			return nil, err
+		}
+		if normalizeDomain(cname) != domain {
+			if cn, err := toDNSName(cname); err == nil {
+				if err := b.CNAMEResource(rrHdr(dnsmessage.TypeCNAME), dnsmessage.CNAMEResource{
+					CNAME: cn,
+				}); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return b.Finish()
+
+	case dnsmessage.TypePTR:
+		ipStr, ok := parseReverseDNSName(domain)
+		if !ok {
+			return buildDNSResponse(reqHdr, q, dnsmessage.RCodeNameError, netip.Addr{})
+		}
+		names, err := ext.LookupAddr(lookupCtx, ipStr)
+		if err != nil {
+			return mapLookupErr(err)
+		}
+		b, err := startBuilder()
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range names {
+			ptrName, err := toDNSName(name)
+			if err != nil {
+				continue
+			}
+			if err := b.PTRResource(rrHdr(dnsmessage.TypePTR), dnsmessage.PTRResource{
+				PTR: ptrName,
+			}); err != nil {
+				return nil, err
+			}
+		}
+		return b.Finish()
+
+	default:
+		return buildDNSResponse(reqHdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
+	}
+}
+
+func toDNSName(host string) (dnsmessage.Name, error) {
+	host = strings.TrimSpace(host)
+	if host == "" || host == "." {
+		return dnsmessage.NewName(".")
+	}
+	if !strings.HasSuffix(host, ".") {
+		host += "."
+	}
+	return dnsmessage.NewName(host)
+}
+
+func splitTXTStrings(s string) []string {
+	if len(s) <= 255 {
+		return []string{s}
+	}
+	chunks := make([]string, 0, (len(s)+254)/255)
+	for len(s) > 255 {
+		chunks = append(chunks, s[:255])
+		s = s[255:]
+	}
+	if len(s) > 0 {
+		chunks = append(chunks, s)
+	}
+	return chunks
+}
+
+func parseReverseDNSName(domain string) (string, bool) {
+	if strings.HasSuffix(domain, ".in-addr.arpa") {
+		prefix := strings.TrimSuffix(domain, ".in-addr.arpa")
+		parts := strings.Split(prefix, ".")
+		if len(parts) != 4 {
+			return "", false
+		}
+		ipStr := parts[3] + "." + parts[2] + "." + parts[1] + "." + parts[0]
+		addr, err := netip.ParseAddr(ipStr)
+		if err != nil || !addr.Is4() {
+			return "", false
+		}
+		return addr.String(), true
+	}
+	if strings.HasSuffix(domain, ".ip6.arpa") {
+		prefix := strings.TrimSuffix(domain, ".ip6.arpa")
+		parts := strings.Split(prefix, ".")
+		if len(parts) != 32 {
+			return "", false
+		}
+		var sb strings.Builder
+		sb.Grow(39)
+		for i := 31; i >= 0; i-- {
+			if len(parts[i]) != 1 {
+				return "", false
+			}
+			sb.WriteString(parts[i])
+			if i > 0 && i%4 == 0 {
+				sb.WriteByte(':')
+			}
+		}
+		addr, err := netip.ParseAddr(sb.String())
+		if err != nil || !addr.Is6() {
+			return "", false
+		}
+		return addr.String(), true
+	}
+	return "", false
+}
+
+func buildTruncatedDNSResponse(reqHdr dnsmessage.Header, q dnsmessage.Question) ([]byte, error) {
+	respHdr := dnsmessage.Header{
+		ID:                 reqHdr.ID,
+		Response:           true,
+		Truncated:          true,
+		RecursionDesired:   reqHdr.RecursionDesired,
+		RecursionAvailable: true,
+		RCode:              dnsmessage.RCodeSuccess,
+	}
+	b := dnsmessage.NewBuilder(nil, respHdr)
+	b.EnableCompression()
+	if err := b.StartQuestions(); err != nil {
+		return nil, err
+	}
+	if err := b.Question(q); err != nil {
+		return nil, err
+	}
+	return b.Finish()
 }
 
 func buildDNSServFail(raw []byte) ([]byte, error) {

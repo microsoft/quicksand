@@ -30,6 +30,7 @@ const (
 	udpPollInterval             = 5 * time.Second
 	defaultUDPIdleTimeout       = 30 * time.Second
 	httpKeepAliveTimeout        = 60 * time.Second
+	httpRequestBodyIdleTimeout  = 30 * time.Second
 	httpResponseHeaderTimeout   = 30 * time.Second
 	httpResponseBodyIdleTimeout = 60 * time.Second
 	httpExpectContinueTimeout   = 1 * time.Second
@@ -122,9 +123,11 @@ type EgressHandler struct {
 	policy                  *PolicyEngine
 	fakeIPs                 *FakeIPPool
 	resolver                HostResolver
+	guestSubnet             netip.Prefix
 	guestForwards           map[guestFwdKey]GuestForward
 	dialCtx                 DialContextFunc
 	expectContinueTimeout   time.Duration
+	requestBodyIdleTimeout  time.Duration
 	responseBodyIdleTimeout time.Duration
 
 	tcpSem      chan struct{}
@@ -144,8 +147,10 @@ type EgressHandler struct {
 type EgressOptions struct {
 	MaxTCPFlows             int
 	MaxUDPFlows             int
+	GuestSubnet             netip.Prefix
 	DialContext             DialContextFunc
 	ExpectContinueTimeout   time.Duration
+	RequestBodyIdleTimeout  time.Duration
 	ResponseBodyIdleTimeout time.Duration
 }
 
@@ -175,9 +180,21 @@ func NewEgressHandler(
 	if expectTimeout <= 0 {
 		expectTimeout = httpExpectContinueTimeout
 	}
+	reqBodyIdleTimeout := opt.RequestBodyIdleTimeout
+	if reqBodyIdleTimeout <= 0 {
+		reqBodyIdleTimeout = httpRequestBodyIdleTimeout
+	}
 	bodyIdleTimeout := opt.ResponseBodyIdleTimeout
 	if bodyIdleTimeout <= 0 {
 		bodyIdleTimeout = httpResponseBodyIdleTimeout
+	}
+	guestSubnet := opt.GuestSubnet
+	if !guestSubnet.IsValid() {
+		if defaultIP, err := netip.ParseAddr(DefaultGuestIP); err == nil {
+			guestSubnet = netip.PrefixFrom(defaultIP, DefaultSubnetBits).Masked()
+		}
+	} else {
+		guestSubnet = guestSubnet.Masked()
 	}
 	dialFn := opt.DialContext
 	if dialFn == nil {
@@ -195,9 +212,11 @@ func NewEgressHandler(
 		policy:                  policy,
 		fakeIPs:                 fakeIPs,
 		resolver:                resolver,
+		guestSubnet:             guestSubnet,
 		guestForwards:           fwdMap,
 		dialCtx:                 dialFn,
 		expectContinueTimeout:   expectTimeout,
+		requestBodyIdleTimeout:  reqBodyIdleTimeout,
 		responseBodyIdleTimeout: bodyIdleTimeout,
 		tcpSem:                  make(chan struct{}, opt.MaxTCPFlows),
 		udpSem:                  make(chan struct{}, opt.MaxUDPFlows),
@@ -380,6 +399,22 @@ func (h *EgressHandler) HandleTCP(r *tcp.ForwarderRequest) {
 		default:
 			r.Complete(true)
 		}
+		return
+	}
+
+	// 1b. Fail closed for any other destination in the guest virtual subnet
+	// (including gateway 10.0.2.2) so traffic never leaks onto the host's real
+	// network even under NetworkPolicy.FULL.
+	if h.guestSubnet.IsValid() && h.guestSubnet.Contains(dstIP) {
+		h.policy.RecordEvent(NetworkEvent{
+			Direction: "egress",
+			Protocol:  "tcp",
+			Target:    dstIP.String(),
+			Port:      dstPort,
+			Allowed:   false,
+			Reason:    "guest virtual subnet destination is not a registered forward (use Forward(Guest, Host))",
+		})
+		r.Complete(true)
 		return
 	}
 
@@ -1261,22 +1296,49 @@ func (h *EgressHandler) proxyInspectedHTTP(
 		bodyStarted := false
 		uploadFinished := false
 		var uploadErr error
+		var uploadCanceled atomic.Bool
+		var uploadTimedOut atomic.Bool
 		var expectTimer *time.Timer
 		var expectCh <-chan time.Time
 		sentContinue := false
 
+		// Enforce rolling idle deadlines on both request-body reads from the
+		// guest and upstream writes so a stalled upload cannot pin the TCP flow
+		// slot indefinitely without capping healthy streaming uploads.
+		if req.Body != nil && req.Body != http.NoBody && h.requestBodyIdleTimeout > 0 {
+			req.Body = &idleDeadlineBody{
+				ReadCloser: req.Body,
+				conn:       guestConn,
+				timeout:    h.requestBodyIdleTimeout,
+				canceled:   &uploadCanceled,
+				timedOut:   &uploadTimedOut,
+			}
+		}
+		upWriter := io.Writer(upstream)
+		if h.requestBodyIdleTimeout > 0 {
+			upWriter = &idleDeadlineWriter{
+				conn:     upstream,
+				timeout:  h.requestBodyIdleTimeout,
+				timedOut: &uploadTimedOut,
+			}
+		}
+
 		if expectContinue {
 			// Serialize canonical Go-parsed request headers (never replaying raw
 			// client bytes) so upstream framing always matches writeHTTPRequestBody.
-			if err := writeCanonicalHTTPRequestHeaders(upstream, req); err != nil {
+			if err := writeCanonicalHTTPRequestHeaders(upWriter, req); err != nil {
 				return
 			}
+			_ = upstream.SetWriteDeadline(time.Time{})
 			expectTimer = time.NewTimer(h.expectContinueTimeout)
 			expectCh = expectTimer.C
 		} else {
 			bodyStarted = true
 			go func() {
-				uploadDone <- req.Write(upstream)
+				err := req.Write(upWriter)
+				_ = guestConn.SetReadDeadline(time.Time{})
+				_ = upstream.SetWriteDeadline(time.Time{})
+				uploadDone <- err
 			}()
 		}
 
@@ -1327,6 +1389,7 @@ func (h *EgressHandler) proxyInspectedHTTP(
 			if respTimer != nil {
 				respTimer.Stop()
 			}
+			uploadCanceled.Store(true)
 			_ = upstream.Close()
 			_ = guestConn.Close()
 			if !nextRespClosed {
@@ -1353,9 +1416,15 @@ func (h *EgressHandler) proxyInspectedHTTP(
 				uploadFinished = true
 				uploadErr = uerr
 				uploadCh = nil
+				if uploadTimedOut.Load() || (uerr != nil && isNetTimeout(uerr)) {
+					// Stalled guest upload or stalled upstream write: abort
+					// immediately to reclaim both sockets and the TCP flow slot.
+					abortConn()
+					return
+				}
 				// Bound how long the origin may remain silent after the upload ends.
-				// Do not abort immediately on upload error: the origin may have
-				// already written an early final response (e.g. 413) before closing.
+				// Do not abort immediately on non-timeout upload errors: the origin may
+				// have already written an early final response (e.g. 413) before closing.
 				respTimer = time.NewTimer(httpResponseHeaderTimeout)
 				respTimeoutCh = respTimer.C
 			case <-respTimeoutCh:
@@ -1377,7 +1446,10 @@ func (h *EgressHandler) proxyInspectedHTTP(
 					bodyStarted = true
 					uploadCh = uploadDone
 					go func() {
-						uploadDone <- writeHTTPRequestBody(upstream, req)
+						err := writeHTTPRequestBody(upWriter, req)
+						_ = guestConn.SetReadDeadline(time.Time{})
+						_ = upstream.SetWriteDeadline(time.Time{})
+						uploadDone <- err
 					}()
 				}
 			case msg := <-respCh:
@@ -1427,7 +1499,10 @@ func (h *EgressHandler) proxyInspectedHTTP(
 							bodyStarted = true
 							uploadCh = uploadDone
 							go func() {
-								uploadDone <- writeHTTPRequestBody(upstream, req)
+								err := writeHTTPRequestBody(upWriter, req)
+								_ = guestConn.SetReadDeadline(time.Time{})
+								_ = upstream.SetWriteDeadline(time.Time{})
+								uploadDone <- err
 							}()
 						}
 					}
@@ -1538,6 +1613,7 @@ func (h *EgressHandler) proxyInspectedHTTP(
 			}
 			if bodyStarted && !uploadFinished {
 				// Cancel any stalled upload without draining unread guest bytes.
+				uploadCanceled.Store(true)
 				_ = guestConn.SetReadDeadline(time.Now())
 				_ = upstream.Close()
 				<-uploadDone
@@ -1589,15 +1665,54 @@ func isNetTimeout(err error) bool {
 
 type idleDeadlineBody struct {
 	io.ReadCloser
-	conn    net.Conn
-	timeout time.Duration
+	conn     net.Conn
+	timeout  time.Duration
+	canceled *atomic.Bool
+	timedOut *atomic.Bool
 }
 
 func (b *idleDeadlineBody) Read(p []byte) (int, error) {
+	if b.canceled != nil && b.canceled.Load() {
+		return 0, net.ErrClosed
+	}
 	if b.timeout > 0 {
 		_ = b.conn.SetReadDeadline(time.Now().Add(b.timeout))
 	}
-	return b.ReadCloser.Read(p)
+	if b.canceled != nil && b.canceled.Load() {
+		_ = b.conn.SetReadDeadline(time.Now())
+		return 0, net.ErrClosed
+	}
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && isNetTimeout(err) && b.timedOut != nil {
+		b.timedOut.Store(true)
+	}
+	return n, err
+}
+
+func (b *idleDeadlineBody) Close() error {
+	// Skip draining unread request-body bytes inside net/http's (*body).Close()
+	// when the upload already timed out or was canceled.
+	if (b.canceled != nil && b.canceled.Load()) || (b.timedOut != nil && b.timedOut.Load()) {
+		return nil
+	}
+	return b.ReadCloser.Close()
+}
+
+type idleDeadlineWriter struct {
+	conn     net.Conn
+	timeout  time.Duration
+	timedOut *atomic.Bool
+}
+
+func (w *idleDeadlineWriter) Write(p []byte) (int, error) {
+	if w.timeout > 0 {
+		_ = w.conn.SetWriteDeadline(time.Now().Add(w.timeout))
+	}
+	n, err := w.conn.Write(p)
+	if err != nil && isNetTimeout(err) && w.timedOut != nil {
+		w.timedOut.Store(true)
+	}
+	return n, err
 }
 
 type abortOnWriteErrWriter struct {
@@ -1690,6 +1805,22 @@ func (h *EgressHandler) HandleUDP(r *udp.ForwarderRequest) bool {
 		return false
 	}
 	dstPort := id.LocalPort
+
+	// Fail closed for destinations in the guest virtual subnet (including
+	// gateway 10.0.2.2) so traffic never leaks onto the host's real network
+	// even under NetworkPolicy.FULL. (DNS on 10.0.2.3:53 is handled by the
+	// dedicated DNS listener before this forwarder runs.)
+	if h.guestSubnet.IsValid() && h.guestSubnet.Contains(dstIP) {
+		h.policy.RecordEvent(NetworkEvent{
+			Direction: "egress",
+			Protocol:  "udp",
+			Target:    dstIP.String(),
+			Port:      dstPort,
+			Allowed:   false,
+			Reason:    "guest virtual subnet destination is not a registered forward",
+		})
+		return false
+	}
 
 	select {
 	case h.udpSem <- struct{}{}:

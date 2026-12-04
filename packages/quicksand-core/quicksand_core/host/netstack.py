@@ -208,6 +208,7 @@ class HostNetStack:
         self._socket_temp_dir: Path | None = None
         self._policy_ingress: dict[str, IngressRule] = {}
         self._managed_policy_ids: set[str] = set()
+        self._extra_ingress_dirty = False
         self._policy_generation: int = 0
         self._pending_policy: tuple[int, NetworkPolicy] | None = None
 
@@ -627,6 +628,27 @@ class HostNetStack:
             if self._pending_policy is not None:
                 await self._reconcile_pending_policy()
 
+            live_by_id: dict[str, IngressBinding] = {}
+            all_live_by_id: dict[str, IngressBinding] = {}
+            unmanaged_live_ids: set[str] = set()
+            live_fetched = False
+
+            if self._extra_ingress_dirty:
+                # A prior remove_ingress() on an extra/host-forward binding did
+                # not receive a definitive response; refresh live bindings first
+                # so deleted host forwards no longer block ID or port reuse.
+                all_live = await self._list_all_ingress()
+                live_fetched = True
+                all_live_by_id = {b.id: b for b in all_live}
+                live_by_id = {
+                    b.id: b for b in all_live if not b.id.startswith(_INTERNAL_INGRESS_PREFIX)
+                }
+                unmanaged_live_ids = set(live_by_id) - self._managed_policy_ids
+                self._extra_ingress = [
+                    r for r in self._extra_ingress if not r.id or r.id in all_live_by_id
+                ]
+                self._extra_ingress_dirty = False
+
             reserved_ids = {r.id for r in self._extra_ingress if r.id}
             for rule in policy.ingress:
                 if rule.id and rule.id in reserved_ids:
@@ -634,22 +656,24 @@ class HostNetStack:
                         f"Ingress rule id {rule.id!r} collides with a reserved host-forward binding"
                     )
 
-            live_by_id: dict[str, IngressBinding] = {}
-            all_live_by_id: dict[str, IngressBinding] = {}
-            unmanaged_live_ids: set[str] = set()
-
-            if self._managed_policy_ids or policy.ingress:
+            if not live_fetched and (self._managed_policy_ids or policy.ingress):
                 # Inspect live sidecar bindings BEFORE PUT /policy so explicit ID
                 # collisions and fixed-bind conflicts with retained/unmanaged
                 # bindings fail fast without partially mutating egress or tearing
                 # down existing listeners.
                 all_live = await self._list_all_ingress()
+                live_fetched = True
                 all_live_by_id = {b.id: b for b in all_live}
                 live_by_id = {
                     b.id: b for b in all_live if not b.id.startswith(_INTERNAL_INGRESS_PREFIX)
                 }
                 unmanaged_live_ids = set(live_by_id) - self._managed_policy_ids
+                self._extra_ingress = [
+                    r for r in self._extra_ingress if not r.id or r.id in all_live_by_id
+                ]
+                reserved_ids = {r.id for r in self._extra_ingress if r.id}
 
+            if live_fetched:
                 for rule in policy.ingress:
                     if rule.id and rule.id in unmanaged_live_ids:
                         raise _NetStackHTTPError(
@@ -681,18 +705,19 @@ class HostNetStack:
                     if unchanged:
                         retained_binds.append((b.id, b.host_address, b.host_port, b.protocol))
                         retained_ids.add(b.id)
-            for extra in self._extra_ingress:
-                if extra.id and extra.id in retained_ids:
-                    continue
-                if extra.host_port != 0:
+            if not live_fetched:
+                for extra in self._extra_ingress:
+                    if extra.id and extra.id in retained_ids:
+                        continue
+                    if extra.host_port != 0:
+                        retained_binds.append(
+                            (extra.id, extra.host_address, extra.host_port, extra.protocol)
+                        )
+                agent_id = f"{_INTERNAL_INGRESS_PREFIX}agent"
+                if self._agent_port is not None and agent_id not in retained_ids:
                     retained_binds.append(
-                        (extra.id, extra.host_address, extra.host_port, extra.protocol)
+                        (agent_id, NetworkConstants.LOCALHOST, self._agent_port, "tcp")
                     )
-            agent_id = f"{_INTERNAL_INGRESS_PREFIX}agent"
-            if self._agent_port is not None and agent_id not in retained_ids:
-                retained_binds.append(
-                    (agent_id, NetworkConstants.LOCALHOST, self._agent_port, "tcp")
-                )
 
             policy_fixed_conflict = check_fixed_bind_conflicts(
                 [(r.host_address, r.host_port, r.protocol) for r in policy.ingress]
@@ -838,9 +863,30 @@ class HostNetStack:
         validate_ingress_id(rule_id, allow_empty=False)
         encoded = urllib.parse.quote(rule_id, safe="")
         async with self._control_lock:
-            await self._request("DELETE", f"/ingress/{encoded}")
+            if self._pending_policy is not None:
+                await self._reconcile_pending_policy()
+            gen = self._policy_generation
+            if gen <= 0 and self._control_addr is not None:
+                gen = await self.get_policy_generation()
+                self._policy_generation = max(self._policy_generation, gen)
+            path = (
+                f"/ingress/{encoded}?policy_generation={gen}" if gen > 0 else f"/ingress/{encoded}"
+            )
+            is_extra = any(r.id == rule_id for r in self._extra_ingress)
+            try:
+                await self._request("DELETE", path)
+            except _NetStackHTTPError as exc:
+                if exc.status_code == 404 and is_extra:
+                    self._extra_ingress = [r for r in self._extra_ingress if r.id != rule_id]
+                raise
+            except BaseException:
+                if is_extra:
+                    self._extra_ingress_dirty = True
+                raise
             removed = self._policy_ingress.pop(rule_id, None)
             self._managed_policy_ids.discard(rule_id)
+            if is_extra:
+                self._extra_ingress = [r for r in self._extra_ingress if r.id != rule_id]
             if removed is not None:
                 self._policy = _with_ingress(self._policy, tuple(self._policy_ingress.values()))
 

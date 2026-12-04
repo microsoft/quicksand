@@ -3164,3 +3164,435 @@ func TestRound6HTTPInvalidStatusStallTimeoutAndIngressGenFencing(t *testing.T) {
 		t.Fatalf("DELETE /ingress matching gen 2 status = %d, want 200", code)
 	}
 }
+
+type stubExtendedResolver struct {
+	stubResolver
+	txt   map[string][]string
+	mx    map[string][]*net.MX
+	srv   map[string][]*net.SRV
+	ns    map[string][]*net.NS
+	cname map[string]string
+	ptr   map[string][]string
+}
+
+func (r *stubExtendedResolver) LookupTXT(_ context.Context, name string) ([]string, error) {
+	if vals, ok := r.txt[normalizeDomain(name)]; ok {
+		return vals, nil
+	}
+	return nil, &net.DNSError{Name: name, IsNotFound: true}
+}
+
+func (r *stubExtendedResolver) LookupMX(_ context.Context, name string) ([]*net.MX, error) {
+	if vals, ok := r.mx[normalizeDomain(name)]; ok {
+		return vals, nil
+	}
+	return nil, &net.DNSError{Name: name, IsNotFound: true}
+}
+
+func (r *stubExtendedResolver) LookupSRV(_ context.Context, _, _, name string) (string, []*net.SRV, error) {
+	if vals, ok := r.srv[normalizeDomain(name)]; ok {
+		return name, vals, nil
+	}
+	return "", nil, &net.DNSError{Name: name, IsNotFound: true}
+}
+
+func (r *stubExtendedResolver) LookupNS(_ context.Context, name string) ([]*net.NS, error) {
+	if vals, ok := r.ns[normalizeDomain(name)]; ok {
+		return vals, nil
+	}
+	return nil, &net.DNSError{Name: name, IsNotFound: true}
+}
+
+func (r *stubExtendedResolver) LookupCNAME(_ context.Context, host string) (string, error) {
+	if val, ok := r.cname[normalizeDomain(host)]; ok {
+		return val, nil
+	}
+	return "", &net.DNSError{Name: host, IsNotFound: true}
+}
+
+func (r *stubExtendedResolver) LookupAddr(_ context.Context, addr string) ([]string, error) {
+	if vals, ok := r.ptr[addr]; ok {
+		return vals, nil
+	}
+	return nil, &net.DNSError{Name: addr, IsNotFound: true}
+}
+
+func queryGuestDNSRaw(t *testing.T, gs *stack.Stack, domain string, qtype dnsmessage.Type, useTCP bool) dnsmessage.Message {
+	t.Helper()
+	name, err := dnsmessage.NewName(toFQDN(domain))
+	if err != nil {
+		t.Fatalf("NewName(%q): %v", domain, err)
+	}
+	qBytes, err := (&dnsmessage.Message{
+		Header:    dnsmessage.Header{ID: 0x4242, RecursionDesired: true},
+		Questions: []dnsmessage.Question{{Name: name, Type: qtype, Class: dnsmessage.ClassINET}},
+	}).Pack()
+	if err != nil {
+		t.Fatalf("Pack DNS query: %v", err)
+	}
+	dnsAddr := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{10, 0, 2, 3}), Port: 53}
+	var respBytes []byte
+	if useTCP {
+		c, err := gonet.DialTCP(gs, dnsAddr, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("dial TCP DNS: %v", err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		lenBuf := []byte{byte(len(qBytes) >> 8), byte(len(qBytes))}
+		if _, err := c.Write(append(lenBuf, qBytes...)); err != nil {
+			t.Fatalf("write TCP DNS query: %v", err)
+		}
+		var rLen [2]byte
+		if _, err := io.ReadFull(c, rLen[:]); err != nil {
+			t.Fatalf("read TCP DNS len: %v", err)
+		}
+		respBytes = make([]byte, int(rLen[0])<<8|int(rLen[1]))
+		if _, err := io.ReadFull(c, respBytes); err != nil {
+			t.Fatalf("read TCP DNS body: %v", err)
+		}
+	} else {
+		u, err := gonet.DialUDP(gs, nil, &dnsAddr, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("dial UDP DNS: %v", err)
+		}
+		defer u.Close()
+		_ = u.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := u.Write(qBytes); err != nil {
+			t.Fatalf("write UDP DNS query: %v", err)
+		}
+		buf := make([]byte, 2048)
+		n, err := u.Read(buf)
+		if err != nil {
+			t.Fatalf("read UDP DNS resp: %v", err)
+		}
+		respBytes = buf[:n]
+	}
+	var msg dnsmessage.Message
+	if err := msg.Unpack(respBytes); err != nil {
+		t.Fatalf("Unpack DNS resp: %v", err)
+	}
+	return msg
+}
+
+func TestRound7GuestSubnetUploadIdleAndExtendedDNS(t *testing.T) {
+	// 1. Virtual guest subnet (10.0.2.0/24) fails closed for TCP and UDP even under
+	// NetworkPolicy.FULL (default_egress=allow, block_private=false, inspect_sni=false),
+	// while registered guest_forwards (10.0.2.100:445) still succeed.
+	fwdLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen guest fwd: %v", err)
+	}
+	defer fwdLn.Close()
+	go func() {
+		for {
+			c, err := fwdLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.WriteString(conn, "fwd-ok")
+			}(c)
+		}
+	}()
+	fwdPort := fwdLn.Addr().(*net.TCPAddr).Port
+
+	var leakedDialCount atomic.Int32
+	falseBool := false
+	extRes := &stubExtendedResolver{
+		stubResolver: stubResolver{records: map[string][]net.IP{
+			"service.example": {net.ParseIP("93.184.216.34")},
+		}},
+		srv: map[string][]*net.SRV{
+			"_mongodb._tcp.cluster.example": {{Target: "shard0.cluster.example.", Port: 27017, Priority: 0, Weight: 1}},
+		},
+		txt: map[string][]string{
+			"cluster.example": {"authSource=admin&replicaSet=rs0"},
+			"big.example":     {strings.Repeat("x", 600)},
+		},
+		mx: map[string][]*net.MX{
+			"mail.example": {{Host: "mx1.mail.example.", Pref: 10}},
+		},
+		ns: map[string][]*net.NS{
+			"zone.example": {{Host: "ns1.zone.example."}},
+		},
+		cname: map[string]string{
+			"alias.example": "canonical.example.",
+		},
+		ptr: map[string][]string{
+			"93.184.216.34": {"example.com."},
+		},
+	}
+
+	engFull, err := StartEngine(Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "r7-full-token",
+		Policy: PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  &falseBool,
+			InspectSNI:    &falseBool,
+			Egress: []EgressRule{
+				{Action: "deny", Domains: []string{"blocked.example"}},
+			},
+		},
+		GuestForwards: []GuestForward{{
+			GuestIP:   "10.0.2.100",
+			GuestPort: 445,
+			HostAddr:  "127.0.0.1",
+			HostPort:  uint16(fwdPort),
+		}},
+	}, EngineOptions{
+		SkipQemuLink: true,
+		Resolver:     extRes,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr == fwdLn.Addr().String() {
+				var d net.Dialer
+				return d.DialContext(ctx, network, addr)
+			}
+			leakedDialCount.Add(1)
+			return nil, fmt.Errorf("unexpected dial to %s", addr)
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartEngine full: %v", err)
+	}
+	defer engFull.Close()
+
+	gsFull, cleanupFull := buildMockGuestStack(t, engFull.ChEP)
+	defer cleanupFull()
+
+	// TCP to 10.0.2.2:80 must fail closed (RST) without dialing host.
+	cGW, dialErr := gonet.DialTCP(gsFull, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{10, 0, 2, 2}), Port: 80}, ipv4.ProtocolNumber)
+	if dialErr == nil {
+		_ = cGW.SetDeadline(time.Now().Add(500 * time.Millisecond))
+		out, _ := io.ReadAll(cGW)
+		_ = cGW.Close()
+		if len(out) > 0 {
+			t.Fatalf("expected 10.0.2.2:80 to fail closed, got %q", string(out))
+		}
+	}
+	// UDP to 10.0.2.2:5353 must also fail closed without dialing host.
+	uGW, err := gonet.DialUDP(gsFull, nil, &tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{10, 0, 2, 2}), Port: 5353}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial udp 10.0.2.2: %v", err)
+	}
+	_, _ = uGW.Write([]byte("probe"))
+	time.Sleep(80 * time.Millisecond)
+	_ = uGW.Close()
+
+	if leaked := leakedDialCount.Load(); leaked != 0 {
+		t.Fatalf("guest subnet traffic leaked %d dial(s) to host network", leaked)
+	}
+
+	// Registered guest_forward 10.0.2.100:445 still succeeds.
+	cFwd, err := gonet.DialTCP(gsFull, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{10, 0, 2, 100}), Port: 445}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial registered guest_forward 10.0.2.100:445: %v", err)
+	}
+	_ = cFwd.SetDeadline(time.Now().Add(2 * time.Second))
+	fwdOut, _ := io.ReadAll(cFwd)
+	_ = cFwd.Close()
+	if string(fwdOut) != "fwd-ok" {
+		t.Fatalf("expected guest_forward 'fwd-ok', got %q", string(fwdOut))
+	}
+
+	// Audit log must record deny events for 10.0.2.2 (TCP and UDP).
+	var sawTCPDeny, sawUDPDeny bool
+	for _, ev := range engFull.Policy.Events() {
+		if ev.Target == "10.0.2.2" && !ev.Allowed {
+			if ev.Protocol == "tcp" {
+				sawTCPDeny = true
+			}
+			if ev.Protocol == "udp" {
+				sawUDPDeny = true
+			}
+		}
+	}
+	if !sawTCPDeny || !sawUDPDeny {
+		t.Fatalf("expected deny audit events for 10.0.2.2 TCP (%v) and UDP (%v)", sawTCPDeny, sawUDPDeny)
+	}
+
+	// 2. Non-A DNS records under NetworkPolicy.FULL (unrestricted).
+	srvMsg := queryGuestDNSRaw(t, gsFull, "_mongodb._tcp.cluster.example", dnsmessage.TypeSRV, false)
+	if srvMsg.RCode != dnsmessage.RCodeSuccess || len(srvMsg.Answers) != 1 {
+		t.Fatalf("SRV answer: rcode=%v answers=%d", srvMsg.RCode, len(srvMsg.Answers))
+	}
+	srvBody, ok := srvMsg.Answers[0].Body.(*dnsmessage.SRVResource)
+	if !ok || srvBody.Port != 27017 || srvBody.Target.String() != "shard0.cluster.example." {
+		t.Fatalf("unexpected SRV body: %#v", srvMsg.Answers[0].Body)
+	}
+
+	txtMsg := queryGuestDNSRaw(t, gsFull, "cluster.example", dnsmessage.TypeTXT, false)
+	if txtMsg.RCode != dnsmessage.RCodeSuccess || len(txtMsg.Answers) != 1 {
+		t.Fatalf("TXT answer: rcode=%v answers=%d", txtMsg.RCode, len(txtMsg.Answers))
+	}
+	mxMsg := queryGuestDNSRaw(t, gsFull, "mail.example", dnsmessage.TypeMX, false)
+	if mxMsg.RCode != dnsmessage.RCodeSuccess || len(mxMsg.Answers) != 1 {
+		t.Fatalf("MX answer: rcode=%v answers=%d", mxMsg.RCode, len(mxMsg.Answers))
+	}
+	nsMsg := queryGuestDNSRaw(t, gsFull, "zone.example", dnsmessage.TypeNS, false)
+	if nsMsg.RCode != dnsmessage.RCodeSuccess || len(nsMsg.Answers) != 1 {
+		t.Fatalf("NS answer: rcode=%v answers=%d", nsMsg.RCode, len(nsMsg.Answers))
+	}
+	cnameMsg := queryGuestDNSRaw(t, gsFull, "alias.example", dnsmessage.TypeCNAME, false)
+	if cnameMsg.RCode != dnsmessage.RCodeSuccess || len(cnameMsg.Answers) != 1 {
+		t.Fatalf("CNAME answer: rcode=%v answers=%d", cnameMsg.RCode, len(cnameMsg.Answers))
+	}
+	ptrMsg := queryGuestDNSRaw(t, gsFull, "34.216.184.93.in-addr.arpa", dnsmessage.TypePTR, false)
+	if ptrMsg.RCode != dnsmessage.RCodeSuccess || len(ptrMsg.Answers) != 1 {
+		t.Fatalf("PTR answer: rcode=%v answers=%d", ptrMsg.RCode, len(ptrMsg.Answers))
+	}
+
+	// Oversized TXT over UDP sets TC=1; TCP retry returns the complete split TXT record.
+	udpBig := queryGuestDNSRaw(t, gsFull, "big.example", dnsmessage.TypeTXT, false)
+	if !udpBig.Truncated {
+		t.Fatalf("expected Truncated=true on >512B UDP TXT response")
+	}
+	tcpBig := queryGuestDNSRaw(t, gsFull, "big.example", dnsmessage.TypeTXT, true)
+	if tcpBig.Truncated || len(tcpBig.Answers) != 1 {
+		t.Fatalf("expected full TXT answer over TCP, truncated=%v answers=%d", tcpBig.Truncated, len(tcpBig.Answers))
+	}
+	bigTXT := tcpBig.Answers[0].Body.(*dnsmessage.TXTResource)
+	if joined := strings.Join(bigTXT.TXT, ""); len(joined) != 600 {
+		t.Fatalf("expected 600B reassembled TXT over TCP, got %dB", len(joined))
+	}
+
+	// AAAA still returns empty NOERROR (IPv4-only guest NIC) and explicit deny returns REFUSED.
+	aaaaMsg := queryGuestDNSRaw(t, gsFull, "service.example", dnsmessage.TypeAAAA, false)
+	if aaaaMsg.RCode != dnsmessage.RCodeSuccess || len(aaaaMsg.Answers) != 0 {
+		t.Fatalf("expected empty NOERROR for AAAA, got rcode=%v answers=%d", aaaaMsg.RCode, len(aaaaMsg.Answers))
+	}
+	deniedSRV := queryGuestDNSRaw(t, gsFull, "blocked.example", dnsmessage.TypeTXT, false)
+	if deniedSRV.RCode != dnsmessage.RCodeRefused {
+		t.Fatalf("expected REFUSED for denied domain TXT, got %v", deniedSRV.RCode)
+	}
+
+	// Switch to restricted policy -> SRV/TXT must again return empty NOERROR (anti-tunneling).
+	inspectTrue := true
+	if err := engFull.Policy.Update(PolicyConfig{
+		DefaultEgress: "deny",
+		InspectSNI:    &inspectTrue,
+		Egress:        []EgressRule{{Action: "allow", Domains: []string{"*.example"}}},
+	}); err != nil {
+		t.Fatalf("Policy.Update restricted: %v", err)
+	}
+	restrictedSRV := queryGuestDNSRaw(t, gsFull, "_mongodb._tcp.cluster.example", dnsmessage.TypeSRV, false)
+	if restrictedSRV.RCode != dnsmessage.RCodeSuccess || len(restrictedSRV.Answers) != 0 {
+		t.Fatalf("expected empty NOERROR for SRV under restricted policy, got rcode=%v answers=%d", restrictedSRV.RCode, len(restrictedSRV.Answers))
+	}
+
+	// 3. Rolling idle timeout on inspected HTTP uploads: stalled upload frees MaxTCPFlows=1
+	// promptly while a steady chunked upload spanning > RequestBodyIdleTimeout succeeds.
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upload upstream: %v", err)
+	}
+	defer upLn.Close()
+	go func() {
+		for {
+			c, err := upLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				br := bufio.NewReader(conn)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				body, err := io.ReadAll(req.Body)
+				_ = req.Body.Close()
+				if err != nil {
+					return
+				}
+				resp := fmt.Sprintf("len=%d", len(body))
+				_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(resp), resp)
+			}(c)
+		}
+	}()
+
+	engUp, err := StartEngine(Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "r7-up-token",
+		Policy: PolicyConfig{
+			DefaultEgress: "deny",
+			InspectSNI:    &inspectTrue,
+			Egress:        []EgressRule{{Action: "allow", Domains: []string{"upload.example"}, Ports: []int{80}}},
+		},
+	}, EngineOptions{
+		SkipQemuLink:           true,
+		RequestBodyIdleTimeout: 180 * time.Millisecond,
+		Resolver: &stubResolver{records: map[string][]net.IP{
+			"upload.example": {net.ParseIP("93.184.216.34")},
+		}},
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, upLn.Addr().String())
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartEngine upload: %v", err)
+	}
+	defer engUp.Close()
+	engUp.Egress.tcpSem = make(chan struct{}, 1)
+
+	gsUp, cleanupUp := buildMockGuestStack(t, engUp.ChEP)
+	defer cleanupUp()
+
+	rcUp, ipsUp := queryGuestDNS(t, gsUp, "upload.example", dnsmessage.TypeA)
+	if rcUp != dnsmessage.RCodeSuccess || len(ipsUp) != 1 {
+		t.Fatalf("DNS upload.example: %v", rcUp)
+	}
+	upFake := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ipsUp[0].As4()), Port: 80}
+
+	// (a) Stalled upload (sends headers declaring 10000 bytes, sends 4 bytes, then stalls)
+	// must be aborted by RequestBodyIdleTimeout and free the single TCP flow slot.
+	cStallUp, err := gonet.DialTCP(gsUp, upFake, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial stalled upload: %v", err)
+	}
+	_, _ = io.WriteString(cStallUp, "POST /stall HTTP/1.1\r\nHost: upload.example\r\nContent-Length: 10000\r\n\r\nabcd")
+	// Keep cStallUp open without writing any more bytes; proxy must close it on idle timeout.
+	_ = cStallUp.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
+	var drainBuf [16]byte
+	_, stallReadErr := cStallUp.Read(drainBuf[:])
+	_ = cStallUp.Close()
+	if stallReadErr == nil {
+		t.Fatal("expected stalled upload connection to be closed by RequestBodyIdleTimeout")
+	}
+	if ne, ok := stallReadErr.(net.Error); ok && ne.Timeout() {
+		t.Fatalf("stalled upload was not aborted within timeout: %v", stallReadErr)
+	}
+
+	// (b) Healthy slow streaming upload (total 300ms > 180ms idle timeout, but active every 50ms)
+	// must succeed and confirm the single TCP flow slot was reclaimed.
+	var cStream net.Conn
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+		c, derr := gonet.DialTCP(gsUp, upFake, ipv4.ProtocolNumber)
+		if derr == nil {
+			cStream = c
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if cStream == nil {
+		t.Fatal("TCP flow slot was not freed after stalled upload timeout")
+	}
+	defer cStream.Close()
+	_ = cStream.SetDeadline(time.Now().Add(3 * time.Second))
+	_, _ = io.WriteString(cStream, "POST /stream HTTP/1.1\r\nHost: upload.example\r\nContent-Length: 60\r\nConnection: close\r\n\r\n")
+	for i := 0; i < 6; i++ {
+		if _, err := io.WriteString(cStream, "0123456789"); err != nil {
+			t.Fatalf("write streaming chunk %d: %v", i, err)
+		}
+		if i < 5 {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	streamResp, _ := io.ReadAll(cStream)
+	if !strings.Contains(string(streamResp), "len=60") {
+		t.Fatalf("expected healthy streaming upload to complete with len=60, got %q", string(streamResp))
+	}
+}
