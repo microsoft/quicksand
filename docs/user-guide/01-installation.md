@@ -4,7 +4,7 @@
 
 ## Install quicksand
 
-Install directly from PyPI to boot any OCI or Docker container image in a real hardware-isolated Linux VM. Bundled QEMU and `quicksand-kernel` are included by default. No Docker daemon and no root required:
+Install directly from PyPI to boot any OCI or Docker container image in a real hardware-isolated Linux VM. Bundled QEMU and `quicksand-kernel` are included by default. No Docker daemon and no root privileges required:
 
 ```bash
 pip install quick-sandbox
@@ -102,7 +102,7 @@ If this prints a Linux kernel version, everything is working.
 
 - **Python 3.11+**
 - **macOS, Linux, or Windows.** Hardware acceleration is auto-detected (HVF on macOS, KVM on Linux, WHPX on Windows). Software emulation (TCG) is used as a fallback but is much slower.
-- **No root/admin.** QEMU runs as a normal user process.
+- **No root or admin privileges.** QEMU runs as a normal user process.
 - **No Docker required for running images.** OCI registry images are pulled over HTTPS and converted to ext4 inside a one-shot `quicksand-kernel` VM with zero Docker dependency. Docker is only needed if you want to *build* custom Dockerfiles locally with `quicksand dev build-image`.
 
 Use native ARM64 Python on Windows ARM64. The current Windows QEMU wheels each
@@ -112,7 +112,7 @@ glibc 2.38 or newer; use a compatible system QEMU on older Linux distributions.
 
 ## Building from a local Dockerfile
 
-To run existing registry images, you only need `quick-sandbox`. No Docker daemon and no root required.
+To run existing registry images, you only need `quick-sandbox`. No Docker daemon and no root privileges required.
 
 To build from a local `Dockerfile`, install the `dev` extra (which requires Docker on the host):
 

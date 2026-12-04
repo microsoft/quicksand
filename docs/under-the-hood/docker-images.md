@@ -56,7 +56,7 @@ Instead of unpacking container layers onto the host filesystem (which breaks on 
 
 ### 3. Ephemeral `quicksand.mkfs=1` ext4 builder VM
 
-To produce a real ext4 filesystem on macOS, Linux, and Windows without Docker or `root`:
+To produce a real ext4 filesystem on macOS, Linux, and Windows without Docker or root privileges:
 
 1. Quicksand creates a sparse blank `image.qcow2` sized to the merged tar payload plus headroom (minimum 256 MiB, aligned to 64 MiB).
 2. It launches a one-shot QEMU VM using `quicksand-kernel` with:

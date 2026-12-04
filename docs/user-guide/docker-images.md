@@ -1,10 +1,10 @@
 # Docker & OCI Images
 
-Quicksand lets you boot any OCI or Docker container image in a real hardware-isolated Linux VM on macOS, Windows, or Linux. Install directly from PyPI. **No Docker daemon and no root required.**
+Quicksand lets you boot any OCI or Docker container image in a real hardware-isolated Linux VM on macOS, Windows, or Linux. Install directly from PyPI. **No Docker daemon and no root privileges required.**
 
 Quicksand runs unmodified container filesystems from Docker Hub, GHCR, MCR, ECR, or any OCI registry on top of a shared Linux kernel (`quicksand-kernel`) and minimal initramfs (`quicksand-init` + static guest agent). Because the kernel, init, and guest agent live outside the root disk, you don't need Docker installed, you don't need root privileges, you don't need to modify your images, and even minimal, distroless, or `scratch` containers boot cleanly.
 
-## Boot Any Registry Image Without Docker or Root
+## Boot Any Registry Image Without Docker or Root Privileges
 
 Install Quicksand directly from PyPI (bundled QEMU and `quicksand-kernel` are included by default):
 

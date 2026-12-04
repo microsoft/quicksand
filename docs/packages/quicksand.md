@@ -1,6 +1,6 @@
 # Quicksand
 
-Quicksand lets you boot any OCI or Docker container image in a real hardware-isolated Linux VM on macOS, Windows, or Linux. Install directly from PyPI. No Docker daemon and no root required. Lightweight pre-built Alpine and Ubuntu images are also available.
+Quicksand lets you boot any OCI or Docker container image in a real hardware-isolated Linux VM on macOS, Windows, or Linux. Install directly from PyPI. No Docker daemon and no root privileges required. Lightweight pre-built Alpine and Ubuntu images are also available.
 
 ## Quick Start
 
@@ -10,7 +10,7 @@ Quicksand lets you boot any OCI or Docker container image in a real hardware-iso
 pip install quick-sandbox
 ```
 
-**2. Boot any container image in Python (no Docker daemon or root needed)**
+**2. Boot any container image in Python (no Docker daemon or root privileges needed)**
 
 ```python
 import asyncio
@@ -98,4 +98,4 @@ Key components:
 
 - Python 3.11+
 - No system dependencies (QEMU and `quicksand-kernel` are bundled)
-- No Docker daemon and no root required for running container images (Docker is only needed for building custom Dockerfiles locally via `quicksand dev build-image`)
+- No Docker daemon and no root privileges required for running container images (Docker is only needed for building custom Dockerfiles locally via `quicksand dev build-image`)

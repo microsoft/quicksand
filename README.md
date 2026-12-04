@@ -7,7 +7,7 @@
 
 ![Quicksand](docs/banner-light.png)
 
-**Quicksand gives AI agents hardware-isolated Linux VMs with zero system dependencies.** Install from PyPI on macOS, Windows, or Linux and boot any Docker or OCI container image with no Docker daemon or root required. Control execution, network isolation, host file mounts, and snapshot/restore through a clean async Python API.
+**Quicksand gives AI agents hardware-isolated Linux VMs with zero system dependencies.** Install from PyPI on macOS, Windows, or Linux and boot any Docker or OCI container image with no Docker daemon or root privileges required. Control execution, network isolation, host file mounts, and snapshot/restore through a clean async Python API.
 
 ## 🤝 Notable Projects
 
@@ -29,7 +29,7 @@ See the [changelog](CHANGELOG.md) for details.
 
 ## Installation
 
-Install directly from PyPI to boot any OCI or Docker container image in a real VM. Bundled QEMU and `quicksand-kernel` are included by default (no Docker daemon and no root required):
+Install directly from PyPI to boot any OCI or Docker container image in a real VM. Bundled QEMU and `quicksand-kernel` are included by default (no Docker daemon and no root privileges required):
 
 ```bash
 pip install quick-sandbox
@@ -55,7 +55,7 @@ pip install quicksand-core quicksand-kernel
 
 ## Usage
 
-### Boot any container image without Docker or root
+### Boot any container image without Docker or root privileges
 
 Boot any container image from Docker Hub, GHCR, or any OCI registry:
 

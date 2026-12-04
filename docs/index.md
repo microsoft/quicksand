@@ -4,7 +4,7 @@ layout: home
 hero:
   name: Quicksand
   # text: Full Linux VMs from Python
-  tagline: <span>Quicksand gives AI agents hardware-isolated Linux VMs with zero system dependencies. Install from PyPI on macOS, Windows, or Linux and boot any Docker or OCI container image with no Docker daemon or root required.</span>
+  tagline: <span>Quicksand gives AI agents hardware-isolated Linux VMs with zero system dependencies. Install from PyPI on macOS, Windows, or Linux and boot any Docker or OCI container image with no Docker daemon or root privileges required.</span>
   actions:
     - theme: brand
       text: Get Started
@@ -18,7 +18,7 @@ hero:
 
 features:
   - title: 📦 Run Any Container
-    details: Boot any Docker or OCI image, even distroless, in a real VM. No Docker daemon, no root.
+    details: Boot any Docker or OCI image, even distroless, in a real VM. No Docker daemon, no root privileges.
     link: /user-guide/docker-images
   - title: ⚡ Run Commands
     details: Execute shell or direct argv commands inside a VM and get stdout, stderr, and exit code back.
@@ -66,4 +66,4 @@ asyncio.run(main())
 
 Prefer an offline pre-built base image instead? Install `quick-sandbox[alpine]` (~8 MB) or `quick-sandbox[ubuntu]` (~48 MB) and pass `image="alpine"` or `image="ubuntu"`.
 
-That's it. No Docker daemon, no root, no cloud account. Just a normal user process with hypervisor-level isolation.
+That's it. No Docker daemon, no root privileges, no cloud account. Just a normal user process with hypervisor-level isolation.

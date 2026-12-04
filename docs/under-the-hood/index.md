@@ -44,7 +44,7 @@ LLMs are trained on data from real computers, including shell sessions, package 
 | Requirement | Why |
 |-------------|-----|
 | **Strong isolation** | Agents execute arbitrary code. Containers provide some isolation via namespaces, but they share the host kernel. A VM runs its own kernel behind a hypervisor — a stronger boundary. |
-| **Save and restore** | Agents checkpoint before risky operations and roll back on failure. Ideally fast, reliable, and without root. |
+| **Save and restore** | Agents checkpoint before risky operations and roll back on failure. Ideally fast, reliable, and without root privileges. |
 | **Cross-platform** | Agents run on developer machines — macOS, Linux, Windows. A Linux-only solution limits adoption. |
 | **No system dependencies** | Fewer moving parts means easier setup. Ideally no Docker daemon, no cloud API keys, no admin privileges. |
 | **Full OS** | A complete Linux environment — `apt install`, browsers, GUIs — so agents can use the tools they're familiar with. |
@@ -55,15 +55,15 @@ Containers are the natural starting point, but they have trade-offs in this cont
 
 ### Why QEMU?
 
-VMs address the above trade-offs well, but most VM tools have their own limitations. Firecracker is fast but Linux-only and needs root. Apple's Virtualization.framework is macOS-only. Cloud VMs need network and API keys. WSL2 requires admin to enable and can't be bundled.
+VMs address the above trade-offs well, but most VM tools have their own limitations. Firecracker is fast but Linux-only and needs root privileges. Apple's Virtualization.framework is macOS-only. Cloud VMs need network and API keys. WSL2 requires admin to enable and can't be bundled.
 
 QEMU is larger than minimal single-OS VMMs (~15–44 MB wheel download depending on platform), but it's the only tool that works everywhere, supports checkpointing, runs as a normal user, and can be bundled into a pip package.
 
 | | QEMU | Firecracker | vfkit | Cloud VMs | Containers |
 |---|---|---|---|---|---|
 | macOS + Linux + Windows | Yes | Linux-only | macOS-only | Yes | Linux-native* |
-| Checkpointing | Yes | No | macOS 14+ | Varies | Fragile, needs root |
-| No root required | Yes | No | Yes | N/A | Needs daemon or rootless setup |
+| Checkpointing | Yes | No | macOS 14+ | Varies | Fragile, needs root privileges |
+| No root privileges required | Yes | No | Yes | N/A | Needs daemon or rootless setup |
 | Bundleable (`pip install`) | Yes | No | No | No | No |
 | Offline / local | Yes | Yes | Yes | No | Yes |
 
