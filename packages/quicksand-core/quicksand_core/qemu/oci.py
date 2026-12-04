@@ -79,6 +79,10 @@ class _IndexDepthExceededError(_NoMatchingPlatformError):
     """Internal error raised when an OCI index branch exceeds ``_MAX_INDEX_DEPTH``."""
 
 
+class _OciAuthError(RuntimeError):
+    """Internal error raised when an OCI bearer token endpoint rejects credentials."""
+
+
 _MEDIA_OCI_INDEX = "application/vnd.oci.image.index.v1+json"
 _MEDIA_DOCKER_LIST = "application/vnd.docker.distribution.manifest.list.v2+json"
 _MEDIA_OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
@@ -100,6 +104,7 @@ _MAX_LABEL_MIN_DISK_BYTES = 256 * 1024 * 1024 * 1024  # 256 GiB cap on label-req
 _MKFS_TIMEOUT_SECS = 180
 _MAX_REDIRECTS = 10
 _MAX_INDEX_DEPTH = 4
+_MAX_MANIFEST_REQUESTS = 32
 _DEFAULT_MAX_OCI_ENTRIES = 500_000
 _DEFAULT_MAX_OCI_BYTES = 16 * 1024 * 1024 * 1024  # 16 GiB uncompressed cap
 
@@ -428,7 +433,7 @@ class _OciRegistryClient:
             except httpx.HTTPStatusError as e:
                 if e.response.status_code == 429 or e.response.status_code >= 500:
                     raise
-                raise RuntimeError(
+                raise _OciAuthError(
                     f"OCI registry authentication failed at {realm} "
                     f"(HTTP {e.response.status_code}); check credentials in ~/.docker/config.json"
                 ) from e
@@ -528,6 +533,9 @@ class _OciRegistryClient:
         _index_digests: list[str] | None = None,
         _depth_cutoff: list[bool] | None = None,
         _depth: int = 0,
+        _request_budget: list[int] | None = None,
+        _manifest_cache: dict[str, tuple[dict[str, Any], str, str]] | None = None,
+        _failed_subindexes: dict[str, tuple[int, _IndexDepthExceededError | None]] | None = None,
     ) -> tuple[dict[str, Any], str]:
         """Fetch and resolve an OCI/Docker manifest for *target_arch*.
 
@@ -535,29 +543,47 @@ class _OciRegistryClient:
         OCI index digests traversed on the winning path are appended to
         *_index_digests* if given.
         """
-        url = f"{self._base_url()}/v2/{repository}/manifests/{reference}"
-        resp = self._request_with_auth(url, headers={"Accept": _MANIFEST_ACCEPT})
-        try:
-            resp.raise_for_status()
-            raw = resp.content
-            header_digest = resp.headers.get("docker-content-digest", "").strip()
-            media_type = resp.headers.get("content-type", "").split(";", 1)[0].strip()
-        finally:
-            resp.close()
+        if _request_budget is None:
+            _request_budget = [_MAX_MANIFEST_REQUESTS]
+        if _manifest_cache is None:
+            _manifest_cache = {}
+        if _failed_subindexes is None:
+            _failed_subindexes = {}
 
-        computed_digest = f"sha256:{hashlib.sha256(raw).hexdigest()}"
-        if _DIGEST_RE.match(reference) and computed_digest != reference:
-            raise RuntimeError(
-                f"Manifest digest mismatch for {repository}@{reference}: got {computed_digest}"
+        cached_entry = _manifest_cache.get(reference) if _DIGEST_RE.match(reference) else None
+        if cached_entry is not None:
+            doc, doc_media, manifest_digest = cached_entry
+        else:
+            if _request_budget[0] <= 0:
+                raise RuntimeError(
+                    f"OCI manifest resolution exceeded {_MAX_MANIFEST_REQUESTS} requests "
+                    f"for {repository}:{reference}"
+                )
+            _request_budget[0] -= 1
+            url = f"{self._base_url()}/v2/{repository}/manifests/{reference}"
+            resp = self._request_with_auth(url, headers={"Accept": _MANIFEST_ACCEPT})
+            try:
+                resp.raise_for_status()
+                raw = resp.content
+                header_digest = resp.headers.get("docker-content-digest", "").strip()
+                media_type = resp.headers.get("content-type", "").split(";", 1)[0].strip()
+            finally:
+                resp.close()
+
+            computed_digest = f"sha256:{hashlib.sha256(raw).hexdigest()}"
+            if _DIGEST_RE.match(reference) and computed_digest != reference:
+                raise RuntimeError(
+                    f"Manifest digest mismatch for {repository}@{reference}: got {computed_digest}"
+                )
+            manifest_digest = (
+                computed_digest
+                if not _DIGEST_RE.match(header_digest) or header_digest != computed_digest
+                else header_digest
             )
-        manifest_digest = (
-            computed_digest
-            if not _DIGEST_RE.match(header_digest) or header_digest != computed_digest
-            else header_digest
-        )
 
-        doc = json.loads(raw)
-        doc_media = doc.get("mediaType") or media_type
+            doc = json.loads(raw)
+            doc_media = doc.get("mediaType") or media_type
+            _manifest_cache[manifest_digest] = (doc, doc_media, manifest_digest)
 
         if doc_media in _INDEX_MEDIA_TYPES or "manifests" in doc:
             if _depth >= _MAX_INDEX_DEPTH:
@@ -581,10 +607,16 @@ class _OciRegistryClient:
                 candidates.append(entry)
 
             depth_error: _IndexDepthExceededError | None = None
+            next_depth = _depth + 1
             for entry in candidates:
                 sub_digest = entry.get("digest", "")
                 if not _DIGEST_RE.match(sub_digest):
                     raise RuntimeError(f"Unsupported platform manifest digest: {sub_digest!r}")
+                prev_fail = _failed_subindexes.get(sub_digest)
+                if prev_fail is not None and prev_fail[0] <= next_depth:
+                    if prev_fail[1] is not None and depth_error is None:
+                        depth_error = prev_fail[1]
+                    continue
                 branch_digests: list[str] = [manifest_digest]
                 branch_cutoff: list[bool] = [False]
                 try:
@@ -594,13 +626,19 @@ class _OciRegistryClient:
                         target_arch=target_arch,
                         _index_digests=branch_digests,
                         _depth_cutoff=branch_cutoff,
-                        _depth=_depth + 1,
+                        _depth=next_depth,
+                        _request_budget=_request_budget,
+                        _manifest_cache=_manifest_cache,
+                        _failed_subindexes=_failed_subindexes,
                     )
                 except _IndexDepthExceededError as exc:
+                    if prev_fail is None or next_depth < prev_fail[0]:
+                        _failed_subindexes[sub_digest] = (next_depth, exc)
                     if depth_error is None:
                         depth_error = exc
                     continue
                 except _NoMatchingPlatformError:
+                    _failed_subindexes[sub_digest] = (0, None)
                     continue
                 if _depth_cutoff is not None and (depth_error is not None or branch_cutoff[0]):
                     _depth_cutoff[0] = True
@@ -1410,9 +1448,9 @@ def pull_oci_image(
                                 legacy_tag_ptr, pointer_key, target_arch, cached_digest
                             )
                     return candidate
-            if not is_legacy and parsed.digest is not None:
-                # A verified v2 pointer exists for this pinned index; do not fall
-                # through to a potentially conflicting legacy v1 pointer if its disk is missing.
+            if not is_legacy:
+                # A verified v2 pointer exists for this ref; do not fall through to
+                # a potentially conflicting/older legacy v1 pointer if its disk is missing.
                 return None
         return None
 
@@ -1439,14 +1477,27 @@ def pull_oci_image(
                     )
                     return fallback_cached
             raise RuntimeError(f"Failed to fetch OCI manifest for {ref}: {e}") from e
+        except _OciAuthError as e:
+            if not force and parsed.digest is not None:
+                fallback_cached = _find_fallback_cached_image()
+                if fallback_cached is not None:
+                    logger.warning(
+                        "Registry auth failed for %s (%s); using cached image %s",
+                        ref,
+                        e,
+                        fallback_cached,
+                    )
+                    return fallback_cached
+            raise
         except httpx.HTTPStatusError as e:
             status = e.response.status_code
             # Preserve exact digest-pinned cached images across upgrades even if
-            # the registry GC'd the manifest (404) or is transiently unavailable (429/5xx).
+            # the registry GC'd the manifest (404), rejected expired creds (401/403),
+            # or is transiently unavailable (429/5xx).
             if (
                 not force
                 and parsed.digest is not None
-                and (status == 404 or status == 429 or status >= 500)
+                and (status in {401, 403, 404, 429} or status >= 500)
             ):
                 fallback_cached = _find_fallback_cached_image()
                 if fallback_cached is not None:
@@ -1487,15 +1538,15 @@ def pull_oci_image(
 
         # Download and validate image config blob and layer blobs. If the exact
         # resolved manifest_digest already has a complete legacy v1 disk on disk,
-        # preserve it on transient/404 blob download failures too.
+        # preserve it on transient/404/auth blob download failures too.
         def _legacy_fallback_for_blob_error(exc: Exception) -> Path | None:
             if force:
                 return None
             if isinstance(exc, httpx.HTTPStatusError):
                 code = exc.response.status_code
-                if not (code == 404 or code == 429 or code >= 500):
+                if not (code in {401, 403, 404, 429} or code >= 500):
                     return None
-            elif not isinstance(exc, httpx.TransportError):
+            elif not isinstance(exc, (httpx.TransportError, _OciAuthError)):
                 return None
             legacy_leaf = _legacy_image_cache_dir(root, manifest_digest)
             if _is_cached_image_ready(legacy_leaf, expected_arch=target_arch, allow_legacy=True):
@@ -1531,7 +1582,7 @@ def pull_oci_image(
                 layer_media = layer_desc.get("mediaType", "")
                 blob_path = client.download_blob(parsed.repository, layer_digest, blobs_dir)
                 layer_files.append((blob_path, layer_media))
-        except (httpx.TransportError, httpx.HTTPStatusError) as e:
+        except (httpx.TransportError, httpx.HTTPStatusError, _OciAuthError) as e:
             legacy_cached = _legacy_fallback_for_blob_error(e)
             if legacy_cached is not None:
                 logger.warning(

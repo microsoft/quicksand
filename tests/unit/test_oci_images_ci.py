@@ -1332,7 +1332,7 @@ def test_pull_oci_image_legacy_v1_digest_survives_registry_404(tmp_path):
     )
     (v1_dir / oci._COMPLETE_MARKER).write_text("1\n", encoding="utf-8")
 
-    for status_code in (404, 429, 503):
+    for status_code in (401, 403, 404, 429, 503):
 
         def _err_handler(request: httpx.Request, code: int = status_code) -> httpx.Response:
             return httpx.Response(code, request=request)
@@ -1346,8 +1346,9 @@ def test_pull_oci_image_legacy_v1_digest_survives_registry_404(tmp_path):
             )
             assert recovered == v1_dir
 
-    # Bearer token endpoint returning transient 429/503 also falls back to legacy v1 cache.
-    for token_code in (429, 503):
+    # Bearer token endpoint returning auth failure (401/403) or transient 429/503
+    # also falls back to exact digest-pinned legacy v1 cache (while mutable tags still fail).
+    for token_code in (401, 403, 429, 503):
 
         def _bearer_outage(request: httpx.Request, code: int = token_code) -> httpx.Response:
             if request.url.path == "/token":
@@ -1958,6 +1959,30 @@ def test_pull_oci_image_traverses_platform_neutral_nested_index(tmp_path):
             http_client=client,
         )
 
+    # Same rule for mutable tags offline: if v2 recorded :stable -> missing B,
+    # offline fallback must NOT roll back to legacy v1's older :stable -> A.
+    tag_key = "docker://ghcr.io/microsoft/quicksand/agent:stable"
+    oci._write_tag_pointer(
+        oci._legacy_tag_pointer_path(stale_root, tag_key, "amd64"), tag_key, "amd64", leaf_a_digest
+    )
+    oci._write_tag_pointer(
+        oci._tag_pointer_path(stale_root, tag_key, "amd64"), tag_key, "amd64", amd64_leaf_digest
+    )
+
+    def _offline_err(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline", request=request)
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(_offline_err)) as client,
+        pytest.raises(RuntimeError, match="Failed to fetch OCI manifest"),
+    ):
+        oci.pull_oci_image(
+            "ghcr.io/microsoft/quicksand/agent:stable",
+            arch="amd64",
+            cache_root=stale_root,
+            http_client=client,
+        )
+
     # A tag pull that resolves to a leaf digest with an exact legacy v1 disk
     # recovers that exact disk on a blob HTTP 503.
     tag_blob_root = tmp_path / "tag-blob-503"
@@ -1989,6 +2014,150 @@ def test_pull_oci_image_traverses_platform_neutral_nested_index(tmp_path):
             )
             == tag_blob_v1
         )
+
+    # Shared non-matching subindexes are fetched at most once, and wide indexes
+    # exceeding _MAX_MANIFEST_REQUESTS abort cleanly.
+    arm_only = json.dumps(
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": "sha256:" + "d" * 64,
+                    "size": 10,
+                    "platform": {"os": "linux", "architecture": "arm64"},
+                }
+            ],
+        }
+    ).encode()
+    arm_only_digest = "sha256:" + hashlib.sha256(arm_only).hexdigest()
+    dup_root = json.dumps(
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "digest": arm_only_digest,
+                    "size": len(arm_only),
+                },
+                {
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "digest": arm_only_digest,
+                    "size": len(arm_only),
+                },
+                {
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "digest": amd64_inner_digest,
+                    "size": len(amd64_inner),
+                },
+            ],
+        }
+    ).encode()
+    fetched_arm_only = 0
+
+    def _dup_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal fetched_arm_only
+        ref_part = request.url.path.rsplit("/manifests/", 1)[-1]
+        if ref_part == "dup":
+            return httpx.Response(
+                200,
+                content=dup_root,
+                headers={"Content-Type": "application/vnd.oci.image.index.v1+json"},
+            )
+        if ref_part == arm_only_digest:
+            fetched_arm_only += 1
+            return httpx.Response(
+                200,
+                content=arm_only,
+                headers={"Content-Type": "application/vnd.oci.image.index.v1+json"},
+            )
+        if ref_part == amd64_inner_digest:
+            return httpx.Response(
+                200,
+                content=amd64_inner,
+                headers={"Content-Type": "application/vnd.oci.image.index.v1+json"},
+            )
+        if ref_part == amd64_leaf_digest:
+            return httpx.Response(
+                200,
+                content=amd64_leaf,
+                headers={"Content-Type": "application/vnd.oci.image.manifest.v1+json"},
+            )
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(_dup_handler)) as client:
+        assert (
+            oci.pull_oci_image(
+                "ghcr.io/microsoft/quicksand/agent:dup",
+                arch="amd64",
+                cache_root=tmp_path,
+                http_client=client,
+            )
+            == child_dir
+        )
+    assert fetched_arm_only == 1
+
+    # Exceeding _MAX_MANIFEST_REQUESTS with distinct non-matching subindexes aborts.
+    wide_entries = []
+    wide_map: dict[str, bytes] = {}
+    for i in range(oci._MAX_MANIFEST_REQUESTS + 5):
+        sub = json.dumps(
+            {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "annotations": {"id": str(i)},
+                "manifests": [],
+            }
+        ).encode()
+        d = "sha256:" + hashlib.sha256(sub).hexdigest()
+        wide_map[d] = sub
+        wide_entries.append(
+            {
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "digest": d,
+                "size": len(sub),
+            }
+        )
+    wide_root = json.dumps(
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": wide_entries,
+        }
+    ).encode()
+    wide_requests = 0
+
+    def _wide_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal wide_requests
+        wide_requests += 1
+        ref_part = request.url.path.rsplit("/manifests/", 1)[-1]
+        if ref_part == "wide":
+            return httpx.Response(
+                200,
+                content=wide_root,
+                headers={"Content-Type": "application/vnd.oci.image.index.v1+json"},
+            )
+        if ref_part in wide_map:
+            return httpx.Response(
+                200,
+                content=wide_map[ref_part],
+                headers={"Content-Type": "application/vnd.oci.image.index.v1+json"},
+            )
+        return httpx.Response(404)
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(_wide_handler)) as client,
+        pytest.raises(RuntimeError, match=r"exceeded .* requests"),
+    ):
+        oci.pull_oci_image(
+            "ghcr.io/microsoft/quicksand/agent:wide",
+            arch="amd64",
+            cache_root=tmp_path,
+            http_client=client,
+        )
+    assert wide_requests == oci._MAX_MANIFEST_REQUESTS
 
 
 def test_desktop_dockerfiles_opt_in_to_desktop_readiness():
