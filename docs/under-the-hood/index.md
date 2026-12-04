@@ -343,7 +343,7 @@ Operations (exposed as virtio-serial RPC methods and HTTP endpoints):
 
 ## File Sharing
 
-Default mounts (boot-time and dynamic) use CIFS over QEMU's slirp gateway (9p is also supported at boot, including with `NetworkMode.NONE`). The host runs an SMB server, and the guest mounts shares via the agent's native `mount` RPC (calling Linux `mount(2)` directly, with a `mount -t cifs` shell fallback on older agents).
+Default mounts (boot-time and dynamic) use CIFS over QEMU's slirp gateway (9p is also supported at boot, including with `NetworkMode.NONE`). The host runs an SMB server, and the guest mounts shares via the agent's native `mount` RPC (calling Linux `mount(2)` directly).
 
 ### Architecture
 
@@ -376,7 +376,7 @@ Sandbox(
 )
 ```
 
-After the guest agent connects, `_mount_shares()` creates shares via `add_share()` and mounts them in the guest via the agent's native `mount` RPC (or `mount -t cifs` on older agents).
+After the guest agent connects, `_mount_shares()` creates shares via `add_share()` and mounts them in the guest via the agent's native `mount` RPC.
 
 ### Dynamic hot-mounts
 

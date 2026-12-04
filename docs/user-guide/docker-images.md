@@ -57,7 +57,7 @@ Subsequent launches reuse the cached disk with copy-on-write overlays. For `pyth
 | `pypi://quicksand-alpine==0.11.1` | Version-pinned PyPI image package |
 
 ::: tip Offline and deterministic runs
-Pinning a manifest digest (`alpine@sha256:...`) skips registry checks completely once the image is in `~/.quicksand/cache/oci/`. For tag references, if the registry cannot be reached, Quicksand falls back to the last cached digest for that tag. Version-pinned `pypi://...==x.y.z` refs also boot offline once cached.
+Pinning a platform manifest digest (`alpine@sha256:...`) skips registry checks completely once the image is in `~/.quicksand/cache/oci/`. For tag or multi-arch index references, if the registry cannot be reached, Quicksand falls back to the last cached digest. Version-pinned `pypi://...==x.y.z` refs also boot offline once cached.
 :::
 
 ### Private registries
@@ -124,7 +124,7 @@ Local images are stored in `~/.quicksand/images/<name>/` (or `<workspace>/.quick
 
 ## OCI Image or PyPI Package?
 
-Use OCI images directly by default. They need no packaging, work with any registry, and have no size limit.
+Use OCI images directly by default. They need no packaging, work with any registry, and avoid PyPI's 100 MB wheel limit (up to 16 GiB uncompressed).
 
 Package a Dockerfile as a PyPI wheel when you want:
 

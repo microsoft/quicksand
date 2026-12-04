@@ -669,11 +669,15 @@ class ImageResolver:
                 try:
                     cwd_root = local_images_root(Path.cwd()).resolve()
                     if image_dir.parent.resolve() == cwd_root:
-                        shadows_pkg = bool(self._matching_package_entry_points(image)) or (
+                        shadows_pkg = bool(
+                            self._matching_package_entry_points(image, raise_on_ambiguous=False)
+                        ) or (
                             not image.startswith("quicksand-")
                             and bool(
                                 self._matching_package_entry_points(
-                                    f"quicksand-{image}", match_dist=False
+                                    f"quicksand-{image}",
+                                    match_dist=False,
+                                    raise_on_ambiguous=False,
                                 )
                             )
                         )
@@ -1069,7 +1073,9 @@ class ImageResolver:
     # =================================================================
 
     @staticmethod
-    def _matching_package_entry_points(name: str, *, match_dist: bool = True) -> list[EntryPoint]:
+    def _matching_package_entry_points(
+        name: str, *, match_dist: bool = True, raise_on_ambiguous: bool = True
+    ) -> list[EntryPoint]:
         """Return matching ``quicksand.images`` entry points by entry-point or dist name."""
         from .pypi import _normalize_package_name
 
@@ -1085,6 +1091,14 @@ class ImageResolver:
             ]
             if len(dist_matches) == 1:
                 candidates = dist_matches
+            elif len(dist_matches) > 1:
+                if raise_on_ambiguous:
+                    ep_names = ", ".join(sorted(ep.name for ep in dist_matches))
+                    raise RuntimeError(
+                        f"Ambiguous installed package '{name}': multiple quicksand.images "
+                        f"entry points found ({ep_names}). Pass the entry-point name directly."
+                    )
+                candidates = dist_matches
         return candidates
 
     @classmethod
@@ -1094,7 +1108,7 @@ class ImageResolver:
         """Look up a packaged base image by entry-point name or distribution name."""
         candidates = cls._matching_package_entry_points(name, match_dist=match_dist)
 
-        last_error: RuntimeError | FileNotFoundError | ValueError | None = None
+        last_error: Exception | None = None
         for ep in candidates:
             try:
                 provider = ep.load()
@@ -1103,15 +1117,11 @@ class ImageResolver:
                     result = dataclasses.replace(result, name=ep.name, source="package")
                 logger.info("Resolved base image via entry point: %s", ep.name)
                 return result
-            except (RuntimeError, FileNotFoundError, ValueError) as exc:
-                # Preserve actionable resolution errors (e.g. missing quicksand-kernel,
-                # cross-arch wheel mismatch, or ambiguous packaged disks) rather than
-                # hiding them behind a generic "Image not found" error.
+            except Exception as exc:
+                # Preserve any error from a matching installed entry point rather than
+                # falling through silently to an unrelated OCI registry image in Step 7.
                 last_error = exc
                 logger.debug("Entry point %s raised %s: %s", ep.name, type(exc).__name__, exc)
-                continue
-            except Exception:
-                logger.debug("Failed to load entry point %s", ep.name, exc_info=True)
                 continue
         if last_error is not None:
             raise last_error

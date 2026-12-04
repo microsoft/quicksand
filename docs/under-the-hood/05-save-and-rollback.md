@@ -66,12 +66,7 @@ Saves use a different mechanism. QMP `blockdev-snapshot-sync` pivots the overlay
 
 **Step 1: Flush guest and host buffers**
 
-When the guest agent advertises the `sync` capability (all pristine images and current agents), Quicksand invokes its native `sync` and `fstrim` RPCs (`sync(2)` and `FITRIM` ioctl directly, requiring no guest binaries). On older packaged agents, it falls back to shell commands:
-
-```python
-await sb.execute("sync")                              # Guest fallback: flush filesystem
-await sb.execute("fstrim -a")                          # Guest fallback: TRIM freed blocks
-```
+Quicksand invokes the guest agent's native `sync` and `fstrim` RPCs (`sync(2)` and `FITRIM` ioctl directly, requiring no guest binaries), then flushes QEMU's drive cache:
 
 ```json
 {"execute": "human-monitor-command", "arguments": {"command-line": "qemu-io drive0 \"flush\""}}

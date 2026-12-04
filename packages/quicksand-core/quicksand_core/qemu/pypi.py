@@ -47,7 +47,17 @@ _WHEEL_RE = re.compile(
     r"^(?P<dist>[^-]+)-(?P<ver>[^-]+)(?:-(?P<build>[0-9][^-]*))?"
     r"-(?P<py>[^-]+)-(?P<abi>[^-]+)-(?P<plat>[^-]+)\.whl$"
 )
-_PRE_RE = re.compile(r"(?:^|[._-])(?:a|alpha|b|beta|c|rc|pre|preview|dev)\d*", re.IGNORECASE)
+_PEP440_FALLBACK_RE = re.compile(
+    r"^\s*v?(?:(?P<epoch>\d+)!)?"
+    r"(?P<release>\d+(?:\.\d+)*)"
+    r"(?:[._-]?(?P<pre_l>a|alpha|b|beta|c|rc|pre|preview)[._-]?(?P<pre_n>\d*))?"
+    r"(?:(?:-(?P<post_n1>\d+))|(?:[._-]?(?P<post_l>post|rev|r)[._-]?(?P<post_n2>\d*)))?"
+    r"(?:[._-]?dev[._-]?(?P<dev_n>\d*))?"
+    r"(?:\+(?P<local>[A-Za-z0-9._-]+))?\s*$",
+    re.IGNORECASE,
+)
+_PRE_LABEL_ORDER = {"a": 0, "alpha": 0, "b": 1, "beta": 1, "c": 2, "rc": 2, "pre": 2, "preview": 2}
+_PRE_RE = re.compile(r"(?:a|alpha|b|beta|c|rc|pre|preview|dev)\d*", re.IGNORECASE)
 _DEFAULT_MAX_WHEEL_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB compressed wheel cap
 _DEFAULT_MAX_UNCOMPRESSED_BYTES = 16 * 1024 * 1024 * 1024  # 16 GiB extracted qcow2 cap
 _MAX_MANIFEST_BYTES = 1 * 1024 * 1024  # 1 MiB manifest.json cap
@@ -150,11 +160,21 @@ class _WheelLink:
 
 
 class _SimpleIndexParser(HTMLParser):
-    def __init__(self, base_url: str) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        source_origin: tuple[str, str, int] | None = None,
+        from_https_index: bool | None = None,
+    ) -> None:
         super().__init__()
         self._base_url = base_url
-        self._source_origin = _url_origin(base_url)
-        self._from_https_index = self._source_origin[0] == "https"
+        self._source_origin = source_origin if source_origin is not None else _url_origin(base_url)
+        self._from_https_index = (
+            from_https_index
+            if from_https_index is not None
+            else (self._source_origin[0] == "https")
+        )
         self.links: list[_WheelLink] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -200,15 +220,55 @@ class _SimpleIndexParser(HTMLParser):
         )
 
 
+def _fallback_pep440_key(ver: str) -> tuple[Any, ...]:
+    """PEP 440 ordering key used when ``packaging`` is not installed."""
+    m = _PEP440_FALLBACK_RE.match(ver)
+    if m:
+        epoch = int(m.group("epoch") or 0)
+        release = tuple(int(p) for p in m.group("release").split("."))
+        # Strip trailing zeros so 1.0 == 1.0.0 per PEP 440
+        while len(release) > 1 and release[-1] == 0:
+            release = release[:-1]
+        pre_l = m.group("pre_l")
+        post_n = m.group("post_n1") or m.group("post_n2")
+        has_post = post_n is not None or m.group("post_l") is not None
+        dev_n = m.group("dev_n")
+        has_dev = dev_n is not None
+
+        # PEP 440 order within a release:
+        # dev < pre-dev < pre < pre-post < final-dev < final < post-dev < post
+        if pre_l is None and not has_post and has_dev:
+            stage = (0, 0, 0, int(dev_n or 0))
+        elif pre_l is not None:
+            pre_rank = _PRE_LABEL_ORDER[pre_l.lower()]
+            pre_num = int(m.group("pre_n") or 0)
+            if has_dev:
+                stage = (1, pre_rank, pre_num, -1, int(dev_n or 0))
+            elif has_post:
+                stage = (1, pre_rank, pre_num, 1, int(post_n or 0))
+            else:
+                stage = (1, pre_rank, pre_num, 0, 0)
+        elif has_post:
+            if has_dev:
+                stage = (3, int(post_n or 0), 0, int(dev_n or 0))
+            else:
+                stage = (3, int(post_n or 0), 1, 0)
+        else:
+            stage = (2, 0, 0, 0)
+        local = m.group("local") or ""
+        return (1, epoch, release, stage, local)
+
+    parts = re.split(r"(\d+)", ver)
+    return (0, tuple((0, int(p)) if p.isdigit() else (1, p.lower()) for p in parts))
+
+
 def _version_sort_key(ver: str) -> tuple[int, Any]:
     try:
         from packaging.version import Version
 
         return (1, Version(ver))
     except Exception:
-        # Fallback numeric-then-string segment ordering when packaging isn't installed.
-        parts = re.split(r"(\d+)", ver)
-        return (0, tuple((0, int(p)) if p.isdigit() else (1, p.lower()) for p in parts))
+        return (0, _fallback_pep440_key(ver))
 
 
 def _is_prerelease(ver: str) -> bool:
@@ -217,6 +277,9 @@ def _is_prerelease(ver: str) -> bool:
 
         return Version(ver).is_prerelease or Version(ver).is_devrelease
     except Exception:
+        m = _PEP440_FALLBACK_RE.match(ver)
+        if m:
+            return m.group("pre_l") is not None or m.group("dev_n") is not None
         return bool(_PRE_RE.search(ver))
 
 
@@ -498,6 +561,24 @@ def _extract_wheel_image(
         if not isinstance(raw_manifest_data, dict):
             raise RuntimeError(f"Invalid manifest.json in {wheel_path.name}")
 
+        declared_arch = raw_manifest_data.get("arch")
+        if declared_arch is not None:
+            if not isinstance(declared_arch, str):
+                raise RuntimeError(
+                    f"Invalid arch {declared_arch!r} in {wheel_path.name} manifest.json"
+                )
+            try:
+                normalized_declared = Architecture.from_str(declared_arch).image_arch
+            except ValueError as e:
+                raise RuntimeError(
+                    f"Unsupported arch {declared_arch!r} in {wheel_path.name} manifest.json"
+                ) from e
+            if normalized_declared != target_arch:
+                raise RuntimeError(
+                    f"Architecture mismatch in {wheel_path.name}: manifest declares "
+                    f"{normalized_declared!r}, expected {target_arch!r}."
+                )
+
         if qcow2_info.file_size > max_uncompressed_bytes:
             raise RuntimeError(
                 f"{qcow2_info.filename} in {wheel_path.name} exceeds maximum allowed "
@@ -602,6 +683,7 @@ def pull_pypi_image(
         transport_errors: list[Exception] = []
         for idx_url in indexes:
             base = idx_url.rstrip("/") + "/" + parsed.package + "/"
+            configured_origin = _url_origin(base)
             try:
                 resp = _send_following_redirects(client, base, stream=False)
             except httpx.TransportError as e:
@@ -615,14 +697,19 @@ def pull_pypi_image(
                 except httpx.HTTPError as e:
                     transport_errors.append(e)
                     continue
-                parser = _SimpleIndexParser(str(resp.url))
+                parser = _SimpleIndexParser(
+                    str(resp.url),
+                    source_origin=configured_origin,
+                    from_https_index=(
+                        configured_origin[0] == "https" or str(resp.url).startswith("https://")
+                    ),
+                )
                 parser.feed(resp.text)
                 all_links.extend(parser.links)
             finally:
                 resp.close()
 
-        if not all_links and transport_errors:
-            # Offline resilience: reuse previously cached version on transport failure.
+        def _fallback_or_raise_transport_error() -> Path:
             if not force and parsed.version is None and latest_ptr.is_file():
                 try:
                     saved_ver = json.loads(latest_ptr.read_text(encoding="utf-8")).get("version")
@@ -648,6 +735,9 @@ def pull_pypi_image(
                 f"Failed to query package index for {ref}: {transport_errors[0]}"
             ) from transport_errors[0]
 
+        if not all_links and transport_errors:
+            return _fallback_or_raise_transport_error()
+
         candidates = _select_candidate_wheels(
             all_links,
             package=parsed.package,
@@ -655,6 +745,8 @@ def pull_pypi_image(
             target_arch=target_arch,
         )
         if not candidates:
+            if transport_errors:
+                return _fallback_or_raise_transport_error()
             ver_hint = f"=={parsed.version}" if parsed.version else ""
             raise RuntimeError(
                 f"No compatible wheel found for {parsed.package}{ver_hint} ({target_arch})."
@@ -719,6 +811,9 @@ def pull_pypi_image(
             except Exception:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
                 raise
+
+        if transport_errors:
+            return _fallback_or_raise_transport_error()
 
         ver_hint = f"=={parsed.version}" if parsed.version else ""
         raise RuntimeError(
