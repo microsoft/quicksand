@@ -1942,6 +1942,22 @@ def test_pull_oci_image_traverses_platform_neutral_nested_index(tmp_path):
         )
     assert not oci._tag_pointer_path(stale_root, stale_key, "amd64").exists()
 
+    # Once a verified v2 pointer exists for a pinned index (pointing to leaf B),
+    # a missing disk for leaf B must NOT fall through to a conflicting legacy v1
+    # pointer (leaf A) during an outage.
+    v2_ptr = oci._tag_pointer_path(stale_root, stale_key, "amd64")
+    oci._write_tag_pointer(v2_ptr, stale_key, "amd64", amd64_leaf_digest)
+    with (
+        httpx.Client(transport=httpx.MockTransport(_manifest_503)) as client,
+        pytest.raises(RuntimeError, match="Failed to fetch OCI manifest"),
+    ):
+        oci.pull_oci_image(
+            f"ghcr.io/microsoft/quicksand/agent@{parent_ab_digest}",
+            arch="amd64",
+            cache_root=stale_root,
+            http_client=client,
+        )
+
     # A tag pull that resolves to a leaf digest with an exact legacy v1 disk
     # recovers that exact disk on a blob HTTP 503.
     tag_blob_root = tmp_path / "tag-blob-503"

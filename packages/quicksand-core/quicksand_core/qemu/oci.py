@@ -1410,6 +1410,10 @@ def pull_oci_image(
                                 legacy_tag_ptr, pointer_key, target_arch, cached_digest
                             )
                     return candidate
+            if not is_legacy and parsed.digest is not None:
+                # A verified v2 pointer exists for this pinned index; do not fall
+                # through to a potentially conflicting legacy v1 pointer if its disk is missing.
+                return None
         return None
 
     with _OciRegistryClient(parsed.registry, client=http_client, scheme=scheme) as client:
