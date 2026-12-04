@@ -837,7 +837,7 @@ class ImageResolver:
         # cannot silently shadow the packaged backing disk.
         parent_name = manifest.config.image
         parent_resolved, verified_stats, verified_digests, mismatch = self._resolve_save_parent(
-            manifest, arch=image_arch, save_dir=save_dir
+            manifest, arch=image_arch
         )
 
         if parent_resolved is None:
@@ -896,7 +896,7 @@ class ImageResolver:
         )
 
     def _resolve_save_parent(
-        self, manifest: SaveManifest, *, arch: str | None, save_dir: Path | None = None
+        self, manifest: SaveManifest, *, arch: str | None
     ) -> tuple[
         ResolvedImage | None,
         dict[Path, tuple[int, int, int, int]],

@@ -25,7 +25,7 @@ Install extras:
     pip install quick-sandbox            # Bundled QEMU + shared kernel (boots any OCI image)
     pip install 'quick-sandbox[alpine]'  # Add bundled Alpine image (~8 MB wheel, fastest boot)
     pip install 'quick-sandbox[ubuntu]'  # Add bundled Ubuntu image (~48 MB wheel)
-    pip install 'quick-sandbox[dev]'     # Build custom Dockerfiles and export images
+    pip install 'quick-sandbox[dev]'     # Build custom Dockerfiles and scaffold image packages
 """
 
 # Re-export everything from quicksand-core

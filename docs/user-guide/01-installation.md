@@ -74,7 +74,7 @@ async with Sandbox(image="ubuntu") as sb:
 
 ### Shared Kernel (`quicksand install kernel`)
 
-`quicksand-kernel` (~15 MB wheel) bundles Alpine's `linux-virt` kernel (~10 MB) and an initramfs (~4 MB) containing `quicksand-init`, the static guest agent, `/sbin/mke2fs`, and virtio/ext4/9p/cifs/desktop kernel modules. Every OCI container image, local build, exported archive, and shipped image package boots with `quicksand-kernel`.
+`quicksand-kernel` (~15 MB wheel) bundles Alpine's `linux-virt` kernel (~10 MB) and an initramfs (~4 MB) containing `quicksand-init`, the static guest agent, `/sbin/mke2fs`, and virtio/ext4/9p/cifs/desktop kernel modules. Every OCI container image, local build, and shipped image package boots with `quicksand-kernel`.
 
 ### Pre-built Images
 
