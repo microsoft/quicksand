@@ -169,10 +169,12 @@ def test_scaffold_creates_pristine_image_package(tmp_path):
 
     pkg_dir = scaffold("quicksand-demo", base_image="alpine:3.23", output_dir=tmp_path / "demo")
     assert (pkg_dir / "pyproject.toml").exists()
-    assert (pkg_dir / "hatch_build.py").exists()
+    assert not (pkg_dir / "hatch_build.py").exists()
     assert (pkg_dir / "quicksand_demo" / "__init__.py").exists()
     assert "FROM alpine:3.23" in (pkg_dir / "quicksand_demo" / "docker" / "Dockerfile").read_text()
-    assert "quicksand-kernel" in (pkg_dir / "pyproject.toml").read_text()
+    pyproject_text = (pkg_dir / "pyproject.toml").read_text()
+    assert "quicksand-kernel" in pyproject_text
+    assert "[tool.hatch.build.hooks.quicksand-image]" in pyproject_text
     assert "resolve_packaged_image" in (pkg_dir / "quicksand_demo" / "__init__.py").read_text()
 
 
@@ -237,35 +239,58 @@ def test_post_plan_skips_test_and_license_jobs_by_released_packages(
 
 
 @pytest.mark.parametrize(
-    ("distro", "hook_name"),
-    [("alpine", "AlpineImageBuildHook"), ("ubuntu", "UbuntuImageBuildHook")],
+    ("pkg_name", "config", "expected_min_fs", "expected_forward", "expected_ca_file"),
+    [
+        ("quicksand-alpine", {}, None, False, None),
+        ("quicksand-ubuntu", {}, None, False, None),
+        (
+            "quicksand-alpine-desktop",
+            {"min-fs-size-mb": 5120, "browser-ca-distrust": "chromium"},
+            5120,
+            False,
+            "quicksand-ca-distrust.json",
+        ),
+        (
+            "quicksand-ubuntu-desktop",
+            {"min-fs-size-mb": 5120, "browser-ca-distrust": "firefox"},
+            5120,
+            False,
+            "quicksand-ca-distrust.cfg",
+        ),
+        (
+            "quicksand-cua",
+            {
+                "min-fs-size-mb": 10240,
+                "forward-python-indexes": True,
+                "browser-ca-distrust": "chromium",
+            },
+            10240,
+            True,
+            "quicksand-ca-distrust.json",
+        ),
+    ],
 )
-def test_base_image_hook_checks_existing_image_inputs(tmp_path, distro, hook_name):
-    hook_path = (
-        Path(__file__).parents[2]
-        / "packages"
-        / "contrib"
-        / f"quicksand-{distro}"
-        / "hatch_build.py"
-    )
-    spec = importlib.util.spec_from_file_location(f"{distro}_build_hook", hook_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    hook_class = getattr(module, hook_name)
+def test_quicksand_image_hatch_hook_stages_arch_layout_and_options(
+    tmp_path, pkg_name, config, expected_min_fs, expected_forward, expected_ca_file
+):
+    from quicksand_image_tools.hatch_plugin import QuicksandImageBuildHook
 
-    package_dir = tmp_path / f"quicksand_{distro}"
-    images_dir = package_dir / "images"
-    images_dir.mkdir(parents=True)
-    (package_dir / "__init__.py").write_text('DISTRO_VERSION = "1.0"\n')
-    image_path = images_dir / f"{distro}-1.0-arm64.qcow2"
-    manifest_path = images_dir / "manifest-arm64.json"
-    image_path.touch()
-    hook = hook_class(
+    pkg_under = pkg_name.replace("-", "_")
+    package_dir = tmp_path / pkg_under
+    (package_dir / "docker").mkdir(parents=True)
+    (package_dir / "docker" / "Dockerfile").write_text("FROM scratch\n")
+
+    build_config = MagicMock()
+    build_config.target_config = {}
+    build_config.default_exclude.return_value = []
+    metadata = MagicMock()
+    metadata.name = pkg_name
+
+    hook = QuicksandImageBuildHook(
         root=str(tmp_path),
-        config={},
-        build_config=MagicMock(),
-        metadata=MagicMock(),
+        config=config,
+        build_config=build_config,
+        metadata=metadata,
         directory=str(tmp_path),
         target_name="wheel",
         app=MagicMock(),
@@ -286,22 +311,145 @@ def test_base_image_hook_checks_existing_image_inputs(tmp_path, distro, hook_nam
     stage.assert_called_once()
     kwargs = stage.call_args.kwargs
     assert kwargs["dockerfile"] == package_dir / "docker" / "Dockerfile"
-    assert kwargs["image_path"] == image_path
-    assert kwargs["manifest_path"] == manifest_path
+    assert kwargs["image_path"] == package_dir / "images" / "arm64" / "image.qcow2"
+    assert kwargs["manifest_path"] == package_dir / "images" / "arm64" / "manifest.json"
     assert kwargs["platform"] == "linux/arm64"
-    assert kwargs["pkg_under"] == f"quicksand_{distro}"
+    assert kwargs["arch"] == "arm64"
+    assert kwargs["pkg_under"] == pkg_under
+    assert kwargs["min_fs_size_mb"] == expected_min_fs
+    assert kwargs["forward_python_indexes"] is expected_forward
+    if expected_ca_file is None:
+        assert kwargs["extra_context_files"] is None
+    else:
+        assert expected_ca_file in kwargs["extra_context_files"]
+    assert f"{pkg_under}/docker" in build_config.target_config["exclude"]
+    assert f"{pkg_under}/images" in build_config.target_config["exclude"]
+
     hook.finalize("standard", build_data, "dummy.whl")
     assert not snap_dir.exists()
 
+    pure_build_config = MagicMock()
+    pure_build_config.target_config = {}
+    pure_build_config.default_exclude.return_value = []
+    pure_hook = QuicksandImageBuildHook(
+        root=str(tmp_path),
+        config=config,
+        build_config=pure_build_config,
+        metadata=metadata,
+        directory=str(tmp_path),
+        target_name="wheel",
+        app=MagicMock(),
+    )
     pure_build_data: dict[str, object] = {}
     with (
         patch("quicksand_image_tools.build_utils.set_platform_wheel_tag", return_value=False),
         patch("quicksand_image_tools.build_utils.stage_wheel_image") as pure_stage,
     ):
-        hook.initialize("standard", pure_build_data)
+        pure_hook.initialize("standard", pure_build_data)
 
     pure_stage.assert_not_called()
     assert "force_include" not in pure_build_data
+    assert f"{pkg_under}/docker" in pure_build_config.target_config["exclude"]
+    assert f"{pkg_under}/images" in pure_build_config.target_config["exclude"]
+
+
+def test_quicksand_image_hatch_hook_rejects_invalid_config(tmp_path):
+    from quicksand_image_tools.hatch_plugin import QuicksandImageBuildHook
+
+    def _make(cfg: dict) -> QuicksandImageBuildHook:
+        build_config = MagicMock()
+        build_config.target_config = {}
+        build_config.default_exclude.return_value = []
+        metadata = MagicMock()
+        metadata.name = "quicksand-demo"
+        return QuicksandImageBuildHook(
+            root=str(tmp_path),
+            config=cfg,
+            build_config=build_config,
+            metadata=metadata,
+            directory=str(tmp_path),
+            target_name="wheel",
+            app=MagicMock(),
+        )
+
+    with (
+        patch("quicksand_image_tools.build_utils.set_platform_wheel_tag", return_value=True),
+        patch("quicksand_image_tools.build_utils.get_image_arch", return_value="amd64"),
+    ):
+        with pytest.raises(ValueError, match="browser-ca-distrust"):
+            _make({"browser-ca-distrust": "safari"}).initialize("standard", {})
+        with pytest.raises(ValueError, match="min-fs-size-mb"):
+            _make({"min-fs-size-mb": 0}).initialize("standard", {})
+        with pytest.raises(ValueError, match="forward-python-indexes"):
+            _make({"forward-python-indexes": "yes"}).initialize("standard", {})
+
+
+def test_quicksand_image_hatch_hook_warns_on_large_wheel(tmp_path):
+    from quicksand_image_tools.hatch_plugin import (
+        _PYPI_WHEEL_SIZE_LIMIT_BYTES,
+        QuicksandImageBuildHook,
+    )
+
+    def _make(target_name: str = "wheel") -> tuple[QuicksandImageBuildHook, MagicMock]:
+        app = MagicMock()
+        build_config = MagicMock()
+        build_config.target_config = {}
+        build_config.default_exclude.return_value = []
+        metadata = MagicMock()
+        metadata.name = "quicksand-demo"
+        hook = QuicksandImageBuildHook(
+            root=str(tmp_path),
+            config={},
+            build_config=build_config,
+            metadata=metadata,
+            directory=str(tmp_path),
+            target_name=target_name,
+            app=app,
+        )
+        return hook, app
+
+    # Just under 100 MiB -> no warning
+    small_whl = tmp_path / "small.whl"
+    small_whl.touch()
+    os.truncate(small_whl, _PYPI_WHEEL_SIZE_LIMIT_BYTES - 1)
+    hook, app = _make("wheel")
+    hook.finalize("standard", {}, str(small_whl))
+    app.display_warning.assert_not_called()
+
+    # Exactly 100 MiB -> warns about PyPI and container registry
+    large_whl = tmp_path / "large.whl"
+    large_whl.touch()
+    os.truncate(large_whl, _PYPI_WHEEL_SIZE_LIMIT_BYTES)
+    hook, app = _make("wheel")
+    hook.finalize("standard", {}, str(large_whl))
+    app.display_warning.assert_called_once()
+    msg = app.display_warning.call_args.args[0]
+    assert "PyPI" in msg
+    assert "container registry" in msg
+
+    # Editable wheel and sdist -> no warning
+    hook, app = _make("wheel")
+    hook.finalize("editable", {}, str(large_whl))
+    app.display_warning.assert_not_called()
+
+    hook, app = _make("sdist")
+    hook.finalize("standard", {}, str(large_whl))
+    app.display_warning.assert_not_called()
+
+
+def test_discover_contrib_packages_finds_all_six_image_packages():
+    import uvr_hooks
+
+    found = uvr_hooks._discover_contrib_packages()
+    expected = {
+        "quicksand_alpine",
+        "quicksand_ubuntu",
+        "quicksand_alpine_desktop",
+        "quicksand_ubuntu_desktop",
+        "quicksand_agent",
+        "quicksand_cua",
+    }
+    assert expected.issubset(found.keys())
 
 
 def test_context_hash_tracks_dockerfile_and_file_mode(tmp_path):
@@ -2131,15 +2279,141 @@ def test_build_image_in_context_new_output_dir_hits_cache_on_second_run(tmp_path
     assert build_calls == 1
 
 
-def test_scaffold_excludes_generated_disks_from_sdist(tmp_path):
-    """Scaffolded pyproject.toml excludes built qcow2/buildhash/manifest files from sdists."""
+def test_scaffold_excludes_generated_disks_from_sdist_and_wheels(tmp_path, monkeypatch):
+    """Plugin excludes built disks from sdists and docker/images from wheels."""
+    import shutil
+    import tarfile
+    import zipfile
+
+    from hatchling.builders.sdist import SdistBuilder
+    from hatchling.builders.wheel import WheelBuilder
+    from quicksand_image_tools import build as build_mod
     from quicksand_image_tools.scaffold import scaffold
 
     dest = scaffold("quicksand-demo", output_dir=tmp_path / "quicksand-demo")
-    pyproject = (dest / "pyproject.toml").read_text()
-    assert "[tool.hatch.build.targets.sdist]" in pyproject
-    assert '"quicksand_demo/images/*.qcow2"' in pyproject
-    assert '"quicksand_demo/images/manifest*.json"' in pyproject
+    # Also verify global [tool.hatch.build] exclude is preserved when the hook appends excludes.
+    pyproject = dest / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text() + '\n[tool.hatch.build]\nexclude = ["secret.txt"]\n',
+        encoding="utf-8",
+    )
+    (dest / "secret.txt").write_text("do-not-ship")
+    # Remove .gitignore so exclusions must come from the hatch plugin itself.
+    (dest / "quicksand_demo" / "images" / ".gitignore").unlink()
+    stale_arch = dest / "quicksand_demo" / "images" / "amd64"
+    stale_arch.mkdir(parents=True, exist_ok=True)
+    (stale_arch / "image.qcow2").write_bytes(b"stale-amd64")
+    (stale_arch / "manifest.json").write_text("{}")
+    (stale_arch / ".image.qcow2.abc.tmp").write_bytes(b"partial-build")
+    (dest / "quicksand_demo" / "images" / "old.qcow2").write_bytes(b"stale-flat")
+    (dest / "quicksand_demo" / "images" / ".old.qcow2.abc.tmp").write_bytes(b"partial-flat")
+    snap_dir = dest / ".quicksand-wheel-snapshots" / "quicksand_demo-1234"
+    snap_dir.mkdir(parents=True)
+    (snap_dir / "image.qcow2").write_bytes(b"cross-device-snap")
+
+    sdist_path = next(SdistBuilder(str(dest)).build(directory=str(tmp_path / "sdist")))
+    with tarfile.open(sdist_path) as tf:
+        sdist_names = tf.getnames()
+    assert any(n.endswith("quicksand_demo/docker/Dockerfile") for n in sdist_names)
+    assert not any(
+        n.endswith((".qcow2", ".tmp", "manifest.json", "secret.txt"))
+        or ".quicksand-wheel-snapshots" in n
+        for n in sdist_names
+    )
+
+    monkeypatch.setenv("QUICKSAND_PURE_WHEEL", "1")
+    pure_whl = next(WheelBuilder(str(dest)).build(directory=str(tmp_path / "pure")))
+    assert "py3-none-any.whl" in pure_whl
+    with zipfile.ZipFile(pure_whl) as zf:
+        pure_names = zf.namelist()
+    assert not any("/docker/" in n or "/images/" in n for n in pure_names)
+
+    monkeypatch.delenv("QUICKSAND_PURE_WHEEL")
+
+    def _fake_build(dockerfile, *, output_path, manifest_path, snapshot_dir, **kwargs):
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"fresh-disk")
+        manifest_path.write_text('{"config": {}}')
+        shutil.copy2(output_path, snapshot_dir / output_path.name)
+        shutil.copy2(manifest_path, snapshot_dir / manifest_path.name)
+
+    monkeypatch.setattr(build_mod, "build_image", _fake_build)
+    fat_whl = next(WheelBuilder(str(dest)).build(directory=str(tmp_path / "fat")))
+    with zipfile.ZipFile(fat_whl) as zf:
+        fat_names = zf.namelist()
+    assert not any("/docker/" in n for n in fat_names)
+    assert not any("old.qcow2" in n for n in fat_names)
+    assert any(n.endswith("/image.qcow2") for n in fat_names)
+    assert any(n.endswith("/manifest.json") for n in fat_names)
+
+
+def test_resolve_packaged_image_supports_arch_subdir_layout(tmp_path, monkeypatch):
+    """resolve_packaged_image prefers images/{arch}/image.qcow2 + manifest.json per arch."""
+    import hashlib
+    import struct
+
+    from quicksand_core.qemu.image_resolver import resolve_packaged_image
+
+    images_dir = tmp_path / "images"
+    qcow2_header = struct.pack(">4sIIQ", b"QFI\xfb", 3, 0, 0) + b"\x00" * 64
+    for arch, marker in (("arm64", b"arm64-disk"), ("amd64", b"amd64-disk")):
+        arch_dir = images_dir / arch
+        arch_dir.mkdir(parents=True)
+        disk = arch_dir / "image.qcow2"
+        disk.write_bytes(qcow2_header + marker)
+        sha = hashlib.sha256(disk.read_bytes()).hexdigest()
+        (arch_dir / "manifest.json").write_text(
+            json.dumps({"arch": arch, "image_sha256": sha, "config": {"env": {"ARCH": arch}}})
+        )
+
+    fake_kernel = tmp_path / "vmlinuz"
+    fake_initrd = tmp_path / "initrd"
+    fake_kernel.touch()
+    fake_initrd.touch()
+    monkeypatch.setattr(
+        "quicksand_core.qemu.image_resolver._get_quicksand_kernel",
+        lambda name, arch, expected_version=None: (fake_kernel, fake_initrd),
+    )
+
+    arm_res = resolve_packaged_image(
+        "demo", "quicksand-demo", images_dir, arch="arm64", require_manifest=True
+    )
+    assert arm_res.chain == [images_dir / "arm64" / "image.qcow2"]
+    assert arm_res.config is not None
+    assert arm_res.config.env == {"ARCH": "arm64"}
+
+    amd_res = resolve_packaged_image(
+        "demo", "quicksand-demo", images_dir, arch="amd64", require_manifest=True
+    )
+    assert amd_res.chain == [images_dir / "amd64" / "image.qcow2"]
+    assert amd_res.config is not None
+    assert amd_res.config.env == {"ARCH": "amd64"}
+
+    # Layout isolation: a flat disk ignores a stale subdir manifest, and a subdir disk
+    # ignores a stale root manifest.
+    flat_disk = images_dir / "demo-arm64.qcow2"
+    flat_disk.write_bytes(qcow2_header + b"flat-arm64")
+    flat_sha = hashlib.sha256(flat_disk.read_bytes()).hexdigest()
+    (images_dir / "manifest-arm64.json").write_text(
+        json.dumps({"arch": "arm64", "image_sha256": flat_sha, "config": {"env": {"L": "flat"}}})
+    )
+    flat_res = resolve_packaged_image(
+        "demo",
+        "quicksand-demo",
+        images_dir,
+        filename="demo-{arch}.qcow2",
+        arch="arm64",
+        require_manifest=True,
+    )
+    assert flat_res.chain == [flat_disk]
+    assert flat_res.config is not None
+    assert flat_res.config.env == {"L": "flat"}
+
+    (images_dir / "arm64" / "manifest.json").unlink()
+    with pytest.raises(RuntimeError, match=r"missing its manifest\.json"):
+        resolve_packaged_image(
+            "demo", "quicksand-demo", images_dir, arch="arm64", require_manifest=True
+        )
 
 
 def test_dockerignore_char_class_escaping_and_unknown_posix_class():

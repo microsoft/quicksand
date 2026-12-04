@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed
+- **quicksand-image-tools / image packages:** Added a reusable `quicksand-image` Hatchling build hook plugin (`[tool.hatch.build.hooks.quicksand-image]`), removing per-package `hatch_build.py` files and manual wheel/sdist `exclude` lists across all 6 shipped image packages and `quicksand dev scaffold`.
+- **quicksand-core / image packages:** Standardized packaged wheel image paths onto `images/<arch>/image.qcow2` and `images/<arch>/manifest.json` (matching the local/OCI directory format, with backwards-compatible fallback in `resolve_packaged_image()` for legacy wheel filenames).
+
 ### Removed
 - **Breaking:** Removed portable single-file `.qsi` image archives (`pack_qsi`, `unpack_qsi`, `inspect_qsi`, `is_qsi_path`, `quicksand dev export-image`, `quicksand-image-tools export-image`, and the `.qsi` `-o`/`--force` flags on `build-image`). Use OCI registries (`docker://...`) or packaged image wheels for sharing images.
 

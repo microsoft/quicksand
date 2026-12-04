@@ -59,7 +59,6 @@ class _UbuntuImageProvider:
             "quicksand-ubuntu",
             _IMAGES_DIR,
             arch=arch,
-            filename=f"ubuntu-{DISTRO_VERSION}-{{arch}}.qcow2",
             require_manifest=True,
         )
 

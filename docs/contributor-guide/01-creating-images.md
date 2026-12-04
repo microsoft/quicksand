@@ -22,7 +22,7 @@ This gives you the `quicksand dev` CLI with `scaffold` and `build-image` command
 quicksand dev scaffold quicksand-mylinux --from ubuntu:24.04
 ```
 
-This creates `quicksand-mylinux/` with a starter `Dockerfile`, `hatch_build.py`, `__init__.py`, and `pyproject.toml`. Use `--output-dir` to control where the package is created (defaults to `./<name>`).
+This creates `quicksand-mylinux/` with a starter `Dockerfile`, `__init__.py`, and `pyproject.toml`. Use `--output-dir` to control where the package is created (defaults to `./<name>`).
 
 ## Customize the Dockerfile
 
@@ -67,8 +67,7 @@ asyncio.run(main())
 
 - `docker/Dockerfile` is the VM rootfs definition
 - `__init__.py` exports `image` (an `ImageProvider` with `type = "pristine"` calling `resolve_packaged_image(...)`) and `QuicksandMylinuxSandbox` (a thin `Sandbox` subclass accepting `**kwargs`)
-- `pyproject.toml` declares `quicksand-core` and `quicksand-kernel` dependencies and registers the `quicksand.images` entry point
-- `hatch_build.py` builds the qcow2 + `manifest.json` during `uv build`
+- `pyproject.toml` declares `quicksand-core` and `quicksand-kernel` dependencies, registers the `quicksand.images` entry point, and enables `[tool.hatch.build.hooks.quicksand-image]` (provided by `quicksand-image-tools`) to build `images/<arch>/image.qcow2` + `manifest.json` during `uv build`
 
 Reference: `packages/contrib/quicksand-ubuntu/` and `packages/contrib/quicksand-agent/` for complete examples.
 

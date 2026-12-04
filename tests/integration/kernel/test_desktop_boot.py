@@ -77,11 +77,11 @@ async def test_shipped_desktop_boots_authenticated_xfce_session(
 ) -> None:
     """Checkout desktop images emit desktop-ready and serve authenticated X11/WM as quicksand."""
     pkg_dir, min_fs_size_mb, trust_fn = _DESKTOP_SPECS[image_name]
-    images_dir = pkg_dir / "images"
+    images_dir = pkg_dir / "images" / fresh_kernel
     build_image(
         pkg_dir / "docker" / "Dockerfile",
-        output_path=images_dir / f"{image_name}-{fresh_kernel}.qcow2",
-        manifest_path=images_dir / f"manifest-{fresh_kernel}.json",
+        output_path=images_dir / "image.qcow2",
+        manifest_path=images_dir / "manifest.json",
         min_fs_size_mb=min_fs_size_mb,
         platform=f"linux/{fresh_kernel}",
         extra_context_files=trust_fn(),

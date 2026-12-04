@@ -120,6 +120,9 @@ def _find_packaged_qcow2(
             if host_arch is not None and arch != host_arch:
                 return None
         return explicit
+    canonical = images_dir / arch / FilePatterns.LOCAL_IMAGE_QCOW2
+    if canonical.is_file():
+        return canonical
     exact = images_dir / f"{name}-{arch}.qcow2"
     if exact.is_file():
         return exact
@@ -197,9 +200,20 @@ def _load_packaged_image_config(
     import time
 
     candidates: list[Path] = []
-    if arch:
-        candidates.append(images_dir / f"manifest-{arch}.json")
-    candidates.append(images_dir / FilePatterns.MANIFEST)
+    if image_path is not None and image_path.parent != images_dir:
+        # Arch-subdir layout: only read the sibling manifest next to image.qcow2
+        # so a stale root manifest cannot be mixed with a subdirectory disk.
+        candidates.append(image_path.parent / FilePatterns.MANIFEST)
+    elif image_path is not None:
+        # Legacy flat layout: only check root-level manifests next to the disk.
+        if arch:
+            candidates.append(images_dir / f"manifest-{arch}.json")
+        candidates.append(images_dir / FilePatterns.MANIFEST)
+    else:
+        if arch:
+            candidates.append(images_dir / arch / FilePatterns.MANIFEST)
+            candidates.append(images_dir / f"manifest-{arch}.json")
+        candidates.append(images_dir / FilePatterns.MANIFEST)
 
     for attempt in range(2):
         manifest_path = next((p for p in candidates if p.is_file()), None)
@@ -342,11 +356,19 @@ def resolve_packaged_image(
         filename_has_arch=filename_has_arch,
         host_arch=host_arch,
     )
-    available = (
-        [p for p in images_dir.glob("*.qcow2") if not p.name.startswith(".")]
-        if images_dir.exists()
-        else []
-    )
+
+    def _list_available() -> list[Path]:
+        if not images_dir.exists():
+            return []
+        found = [
+            p
+            for pattern in ("*/*.qcow2", "*.qcow2")
+            for p in images_dir.glob(pattern)
+            if not p.name.startswith(".") and not p.parent.name.startswith(".")
+        ]
+        return sorted(found)
+
+    available = _list_available()
     if image_path is None and not available and resolved_arch == host_arch:
         from .._auto_install import auto_install_images
 
@@ -359,15 +381,11 @@ def resolve_packaged_image(
                 filename_has_arch=filename_has_arch,
                 host_arch=host_arch,
             )
-            available = (
-                [p for p in images_dir.glob("*.qcow2") if not p.name.startswith(".")]
-                if images_dir.exists()
-                else []
-            )
+            available = _list_available()
 
     if image_path is None:
         if available:
-            available_str = ", ".join(p.name for p in available)
+            available_str = ", ".join(p.relative_to(images_dir).as_posix() for p in available)
             from ..host.arch import _is_emulated
 
             if _is_emulated():
