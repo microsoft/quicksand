@@ -1,13 +1,13 @@
 [project]
 name = "quick-sandbox"
-version = "0.14.1.dev0"
+version = "0.15.0.dev0"
 description = "A VM harness for AI agents that works on macOS, Linux, and Windows."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 dependencies = [
-    "quicksand-core>=0.15.0,<0.16.0",
-    "quicksand-kernel>=0.1.0,<0.2.0",
+    "quicksand-core>=0.16.0,<0.17.0",
+    "quicksand-kernel>=0.1.1,<0.2.0",
     "quicksand-qemu>=0.4.3; (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'ARM64'))",
     "packaging>=23",
 ]
@@ -15,24 +15,24 @@ dependencies = [
 [project.optional-dependencies]
 # Backwards-compatibility extras (qemu and kernel are included by default)
 qemu = ["quicksand-qemu>=0.4.3"]
-kernel = ["quicksand-kernel>=0.1.0,<0.2.0"]
-ubuntu = ["quicksand-ubuntu>=0.11.0"]
-alpine = ["quicksand-alpine>=0.11.0"]
-alpine-desktop = ["quicksand-alpine-desktop>=0.10.0"]
-ubuntu-desktop = ["quicksand-ubuntu-desktop>=0.10.0"]
-agent = ["quicksand-agent>=0.5.0"]
-cua = ["quicksand-cua>=0.4.0"]
-dev = ["quicksand-image-tools>=0.7.0"]
+kernel = ["quicksand-kernel>=0.1.1,<0.2.0"]
+ubuntu = ["quicksand-ubuntu>=0.11.1"]
+alpine = ["quicksand-alpine>=0.11.1"]
+alpine-desktop = ["quicksand-alpine-desktop>=0.10.1"]
+ubuntu-desktop = ["quicksand-ubuntu-desktop>=0.10.1"]
+agent = ["quicksand-agent>=0.5.1"]
+cua = ["quicksand-cua>=0.4.1"]
+dev = ["quicksand-image-tools>=0.7.1"]
 all = [
     "quicksand-qemu>=0.4.3",
-    "quicksand-ubuntu>=0.11.0",
-    "quicksand-alpine>=0.11.0",
-    "quicksand-alpine-desktop>=0.10.0",
-    "quicksand-ubuntu-desktop>=0.10.0",
-    "quicksand-image-tools>=0.7.0",
-    "quicksand-agent>=0.5.0",
-    "quicksand-cua>=0.4.0",
-    "quicksand-kernel>=0.1.0,<0.2.0",
+    "quicksand-ubuntu>=0.11.1",
+    "quicksand-alpine>=0.11.1",
+    "quicksand-alpine-desktop>=0.10.1",
+    "quicksand-ubuntu-desktop>=0.10.1",
+    "quicksand-image-tools>=0.7.1",
+    "quicksand-agent>=0.5.1",
+    "quicksand-cua>=0.4.1",
+    "quicksand-kernel>=0.1.1,<0.2.0",
 ]
 
 [project.scripts]

@@ -86,4 +86,5 @@ class UbuntuDesktopSandbox(Sandbox):
 __all__ = [
     "UbuntuDesktopSandbox",
     "__version__",
+    "image",
 ]

@@ -84,4 +84,5 @@ __all__ = [
     "DISTRO_VERSION",
     "UbuntuSandbox",
     "__version__",
+    "image",
 ]

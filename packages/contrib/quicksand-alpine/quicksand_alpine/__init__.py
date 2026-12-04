@@ -88,4 +88,5 @@ __all__ = [
     "DISTRO_VERSION",
     "AlpineSandbox",
     "__version__",
+    "image",
 ]

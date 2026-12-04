@@ -87,4 +87,5 @@ class AlpineDesktopSandbox(Sandbox):
 __all__ = [
     "AlpineDesktopSandbox",
     "__version__",
+    "image",
 ]
