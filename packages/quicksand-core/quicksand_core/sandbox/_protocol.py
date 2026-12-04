@@ -43,7 +43,7 @@ class _SandboxProtocol(Protocol):
     _is_running: bool
     _starting: bool
     _stopping: bool
-    _stop_done: asyncio.Event | None
+    _stop_task: asyncio.Task[None] | None
     _image: ResolvedImage | None
     _base_disk_stats: dict[Path, tuple[int, int, int, int]]
     _accel: ResolvedAccelerator | None

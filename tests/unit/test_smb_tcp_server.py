@@ -1277,6 +1277,34 @@ class TestInProcessHardening:
             assert _default_max_open_fds() == 128
             assert _default_server_max_open_fds() == 64
 
+    def test_stop_shares_overall_worker_join_deadline(self):
+        """QuicksandSMBTCPServer.stop() bounds total worker joins to one shared 2s deadline."""
+        import threading
+        from typing import cast
+
+        srv = QuicksandSMBTCPServer()
+        recorded_timeouts: list[float | None] = []
+        clock = [100.0]
+
+        class _SlowWorker:
+            def join(self, timeout: float | None = None) -> None:
+                recorded_timeouts.append(timeout)
+                # Simulate each join consuming 0.9s up to the requested timeout.
+                if timeout is not None:
+                    clock[0] += min(timeout, 0.9)
+
+        srv._conn_threads = {cast(threading.Thread, _SlowWorker()) for _ in range(5)}
+
+        with patch("quicksand_core.host.smb.time.monotonic", side_effect=lambda: clock[0]):
+            srv.stop()
+
+        # Total elapsed budget across all 5 workers must not exceed 2.0s (instead of 5 x 2.0s).
+        assert len(recorded_timeouts) == 3
+        assert recorded_timeouts[0] == pytest.approx(2.0, abs=1e-6)
+        assert recorded_timeouts[1] == pytest.approx(1.1, abs=1e-6)
+        assert recorded_timeouts[2] == pytest.approx(0.2, abs=1e-6)
+        assert clock[0] - 100.0 == pytest.approx(2.0, abs=1e-6)
+
     def test_tcp_server_honors_exclude_ports(self):
         """QuicksandSMBTCPServer skips excluded ephemeral ports during bind."""
         # Bind a dummy probe just to grab a concrete port number, then close and exclude it,

@@ -600,3 +600,162 @@ class TestPlatformFixes:
         assert sb._stopping is False
         assert sb._temp_dir is None
         assert not old_temp.exists()
+
+    @pytest.mark.asyncio
+    async def test_cancelled_stop_keeps_teardown_running_and_concurrent_stop_waits(
+        self, tmp_path: Path
+    ):
+        """Cancelling one stop() caller must not abort teardown or unblock another caller."""
+        import asyncio
+        import threading
+
+        sb = Sandbox(image="alpine")
+        old_temp = tmp_path / "cancel-stop"
+        old_temp.mkdir()
+        (old_temp / "overlay.qcow2").write_bytes(b"old")
+        sb._is_running = True
+        sb._temp_dir = old_temp
+
+        stop_entered = threading.Event()
+        release_stop = threading.Event()
+        stop_finished = threading.Event()
+
+        def _slow_stop() -> None:
+            stop_entered.set()
+            release_stop.wait(timeout=5.0)
+            stop_finished.set()
+
+        sb._netstack = MagicMock(stop=_slow_stop)
+
+        t_stop1 = asyncio.create_task(sb.stop())
+        await asyncio.to_thread(stop_entered.wait, 5.0)
+
+        t_stop2 = asyncio.create_task(sb.stop())
+        await asyncio.sleep(0.02)
+        assert not t_stop2.done()
+
+        # Cancel caller 1: teardown must keep running and caller 2 must stay blocked.
+        t_stop1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_stop1
+
+        await asyncio.sleep(0.02)
+        assert not t_stop2.done()
+        assert sb._stopping is True
+        with pytest.raises(RuntimeError, match="already running, starting, or stopping"):
+            await sb.start()
+
+        release_stop.set()
+        await t_stop2
+
+        assert stop_finished.is_set()
+        assert sb._stopping is False
+        assert sb._stop_task is None
+        assert sb._temp_dir is None
+        assert not old_temp.exists()
+
+    @pytest.mark.asyncio
+    async def test_cancelled_start_joins_thread_worker_before_cleanup(self, tmp_path: Path):
+        """Cancelling start() during a threaded setup step joins the worker before cleanup."""
+        import asyncio
+        import threading
+
+        sb = Sandbox(image="alpine")
+        step_entered = threading.Event()
+        release_step = threading.Event()
+        events: list[str] = []
+
+        def _slow_setup_disk() -> None:
+            events.append("setup_disk_enter")
+            step_entered.set()
+            release_step.wait(timeout=5.0)
+            work = tmp_path / "created-by-worker"
+            work.mkdir(exist_ok=True)
+            sb._temp_dir = work
+            events.append("setup_disk_exit")
+
+        orig_cleanup = sb._cleanup
+
+        async def _tracking_cleanup() -> None:
+            events.append("cleanup_enter")
+            await orig_cleanup()
+            events.append("cleanup_exit")
+
+        with (
+            patch.object(sb, "_resolve_image"),
+            patch.object(sb, "_detect_accelerator"),
+            patch.object(sb, "_load_runtime"),
+            patch.object(sb, "_setup_disk", side_effect=_slow_setup_disk),
+            patch.object(sb, "_cleanup", side_effect=_tracking_cleanup),
+        ):
+            t_start = asyncio.create_task(sb.start())
+            await asyncio.to_thread(step_entered.wait, 5.0)
+
+            t_start.cancel()
+            await asyncio.sleep(0.02)
+            # Cleanup must not have begun while the setup_disk worker is still executing.
+            assert "cleanup_enter" not in events
+
+            release_step.set()
+            with pytest.raises(asyncio.CancelledError):
+                await t_start
+
+        assert events == [
+            "setup_disk_enter",
+            "setup_disk_exit",
+            "cleanup_enter",
+            "cleanup_exit",
+        ]
+        assert sb._starting is False
+        assert sb._temp_dir is None
+        assert not (tmp_path / "created-by-worker").exists()
+
+    @pytest.mark.asyncio
+    async def test_restart_after_qemu_crash_cleans_stale_resources(self, tmp_path: Path):
+        """Starting a Sandbox after a QEMU crash cleans stale resources off the event loop."""
+        import threading
+
+        sb = Sandbox(image="alpine")
+        stale_dir = tmp_path / "stale-crash"
+        stale_dir.mkdir()
+        (stale_dir / "overlay.qcow2").write_bytes(b"stale")
+
+        # Simulate QEMU having exited unexpectedly while host resources remain attached.
+        sb._is_running = True
+        assert sb.is_running is False
+        sb._temp_dir = stale_dir
+        sb._launch_cancelled.set()
+
+        netstack_stopped = False
+        smb_stop_thread_ident: list[int] = []
+        main_thread_ident = threading.get_ident()
+
+        def _stop_netstack() -> None:
+            nonlocal netstack_stopped
+            netstack_stopped = True
+
+        def _stop_smb() -> None:
+            smb_stop_thread_ident.append(threading.get_ident())
+
+        sb._netstack = MagicMock(stop=_stop_netstack)
+        sb._smb_server = MagicMock(stop=_stop_smb)
+
+        launch_cancelled_at_resolve: list[bool] = []
+
+        def _abort_after_cleanup() -> None:
+            launch_cancelled_at_resolve.append(sb._launch_cancelled.is_set())
+            raise RuntimeError("stop after stale cleanup check")
+
+        with (
+            patch.object(sb, "_resolve_image", side_effect=_abort_after_cleanup),
+            pytest.raises(RuntimeError, match="stop after stale cleanup check"),
+        ):
+            await sb.start()
+
+        assert netstack_stopped is True
+        assert smb_stop_thread_ident and smb_stop_thread_ident[0] != main_thread_ident
+        assert not stale_dir.exists()
+        assert launch_cancelled_at_resolve == [False]
+        assert sb._netstack is None
+        assert sb._smb_server is None
+        assert sb._starting is False

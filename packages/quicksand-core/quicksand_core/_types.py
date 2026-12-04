@@ -327,6 +327,13 @@ class IngressRule(BaseModel):
     allocated port via :meth:`NetworkController.list_ingress` or the
     :class:`IngressBinding` returned by :meth:`NetworkController.add_ingress`).
 
+    ``allow_from`` restricts which remote client CIDRs are accepted. An empty
+    ``allow_from`` (the default) permits any source address reachable by
+    ``host_address`` — safe for the default ``127.0.0.1`` loopback bind, but
+    open to all remote peers if ``host_address`` is a non-loopback address such
+    as ``0.0.0.0`` or ``::``. Always set explicit ``allow_from`` CIDRs when
+    binding non-loopback interfaces unless open network access is intentional.
+
     IPv4 addresses bind ``tcp4``/``udp4`` and IPv6 addresses bind
     ``tcp6``/``udp6`` (IPv6-only, ``IPV6_V6ONLY``). Use ``host_address="0.0.0.0"``
     for all IPv4 interfaces, ``host_address="::"`` for all IPv6 interfaces, or
@@ -694,10 +701,11 @@ class Host:
         Host("0.0.0.0:8080")
         Host(port=8080, address="0.0.0.0")
 
-    As the source of a :class:`Forward`, ``address`` is the interface QEMU
-    listens on. The default ``127.0.0.1`` keeps the port reachable only from
-    the host itself; ``0.0.0.0`` exposes it to the network. As the destination,
-    ``address`` is where the tunnel connects and may be a hostname.
+    As the source of a :class:`Forward`, ``address`` is the interface
+    ``quicksand-net`` listens on. The default ``127.0.0.1`` keeps the port
+    reachable only from the host itself; ``0.0.0.0`` exposes it to the network.
+    As the destination, ``address`` is where the tunnel connects and may be a
+    hostname.
     """
 
     port: int
@@ -740,9 +748,10 @@ class Guest:
         Guest(port=80, address="10.0.2.102")
 
     As the destination of a :class:`Forward`, ``address`` defaults to the
-    guest's own IP (left to QEMU) and rarely needs setting. As the source, it
-    is a virtual address on the slirp network (``10.0.2.0/24``) that the guest
-    dials to reach the host; the default ``10.0.2.101`` is filled in by
+    guest's own IP (filled in by ``quicksand-net``) and rarely needs setting.
+    As the source, it is a virtual address on the private VM network
+    (``10.0.2.0/24``) that the guest dials to reach the host; the default
+    ``10.0.2.101`` is filled in by
     :class:`Forward`. Pick a different address only to run several forwards on
     the same guest port.
     """
@@ -785,16 +794,17 @@ class Forward:
     ``src`` is where connections are accepted and ``dst`` is where they are
     delivered. One end must be a :class:`Host` and the other a :class:`Guest`.
 
-    Host to guest (QEMU ``hostfwd``) exposes a service running in the VM on a
-    host port::
+    Host to guest (ingress via ``quicksand-net``) exposes a service running in
+    the VM on a host port::
 
         Forward(Host(8080), Guest(80))             # host:8080 -> guest:80
         Forward(Host("0.0.0.0:8080"), Guest(80))   # also reachable from the LAN
 
-    Guest to host (QEMU ``guestfwd``) exposes a host service inside the VM. It
-    works in every network mode that has a NIC, including ``MOUNTS_ONLY`` where
-    all other outbound traffic is blocked, so a host-side HTTP proxy or API can
-    be offered to an otherwise offline sandbox::
+    Guest to host (pinhole via ``quicksand-net``) exposes a host service inside
+    the VM. It works under every enabled :class:`NetworkPolicy`, including
+    ``NetworkPolicy.MOUNTS_ONLY`` where all other outbound traffic is blocked,
+    so a host-side HTTP proxy or API can be offered to an otherwise offline
+    sandbox::
 
         Forward(Guest(3128), Host(8080))                 # guest 10.0.2.101:3128 -> host:8080
         Forward(Guest("10.0.2.102:80"), Host(5001))      # a second service on guest port 80
@@ -1086,15 +1096,15 @@ class NetworkConstants:
 
     LOCALHOST = "127.0.0.1"
 
-    # QEMU user-mode (slirp) network — deterministic, never changes.
+    # Virtual VM subnet used by quicksand-net (matching historical QEMU user-net defaults).
     QEMU_SLIRP_GATEWAY = "10.0.2.2"  # Gateway IP
     QEMU_SLIRP_GUEST_IP = "10.0.2.15"  # Guest static IP
     QEMU_SLIRP_DNS = "10.0.2.3"  # Built-in DNS forwarder
     QEMU_SLIRP_NETMASK = "255.255.255.0"
 
     GUEST_SMB_PORT = 445  # Standard SMB port for CIFS mounts
-    GUESTFWD_SMB_IP = "10.0.2.100"  # Virtual IP for guestfwd SMB tunnel (MOUNTS_ONLY mode)
-    GUESTFWD_SMB_PORT = 445  # SMB port on the guestfwd virtual IP
+    GUESTFWD_SMB_IP = "10.0.2.100"  # Virtual IP relayed by quicksand-net to the host SMB server
+    GUESTFWD_SMB_PORT = 445  # SMB port on the virtual SMB IP
     GUESTFWD_DEFAULT_IP = _GUESTFWD_DEFAULT_IP  # Default Guest source address in Forward
 
 
@@ -1459,12 +1469,12 @@ class SandboxConfig(BaseModel):
 
     @property
     def host_forwards(self) -> list[Forward]:
-        """The host-to-guest entries of :attr:`port_forwards` (QEMU ``hostfwd``)."""
+        """The host-to-guest entries of :attr:`port_forwards` (``quicksand-net`` ingress)."""
         return [f for f in self.port_forwards if f.host_to_guest]
 
     @property
     def guest_forwards(self) -> list[Forward]:
-        """The guest-to-host entries of :attr:`port_forwards` (QEMU ``guestfwd``)."""
+        """The guest-to-host entries of :attr:`port_forwards` (``quicksand-net`` pinholes)."""
         return [f for f in self.port_forwards if not f.host_to_guest]
 
     @model_validator(mode="after")

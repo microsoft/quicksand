@@ -881,7 +881,12 @@ def _handle_set_file_info(
 
         old_path = info.path
         had_fd = info.fd >= 0
-        reopen_flags = os.O_RDWR if info.can_write else os.O_RDONLY
+        if info.can_write:
+            reopen_flags = os.O_RDWR
+        elif info.can_append:
+            reopen_flags = os.O_RDWR | os.O_APPEND
+        else:
+            reopen_flags = os.O_RDONLY
         try:
             if new_path.exists() and not replace_if_exists:
                 from ._status import STATUS_OBJECT_NAME_COLLISION
@@ -893,10 +898,6 @@ def _handle_set_file_info(
                 info.fd = -1
 
             os.rename(str(old_path), str(new_path))
-            info.path = new_path
-
-            if had_fd and not info.is_dir:
-                info.fd = _reopen_regular_fd(str(new_path), reopen_flags)
         except OSError:
             if had_fd and info.fd == -1 and not info.is_dir and old_path.exists():
                 try:
@@ -909,6 +910,17 @@ def _handle_set_file_info(
             if had_fd and info.fd == -1:
                 handles.fd_budget.release()
             return STATUS_ACCESS_DENIED
+
+        # Rename has committed on disk; update handle path and report success
+        # even if reopening the fd fails so client dentries stay consistent
+        # with host disk state (subsequent READ/WRITE fail cleanly on fd=-1).
+        info.path = new_path
+        if had_fd and not info.is_dir:
+            try:
+                info.fd = _reopen_regular_fd(str(new_path), reopen_flags)
+            except OSError:
+                info.fd = -1
+                handles.fd_budget.release()
         return STATUS_SUCCESS
 
     return STATUS_NOT_SUPPORTED

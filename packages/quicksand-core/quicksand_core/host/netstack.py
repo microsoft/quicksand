@@ -279,6 +279,9 @@ class HostNetStack:
         # Tracks unacknowledged policy-managed ingress mutations as
         # rule_id -> _UncertainIngressOp(expected, policy_generation, requested_rule).
         self._uncertain_ingress_ops: dict[str, _UncertainIngressOp] = {}
+        # Tracks listener IDs whose compensating DELETE after a cancelled
+        # add_ingress() has not yet been confirmed absent by the sidecar.
+        self._pending_ingress_removals: set[str] = set()
         self._committed_policy_generation: int = 0
         self._attempted_policy_generation: int = 0
         self._pending_policies: dict[int, NetworkPolicy] = {}
@@ -327,6 +330,44 @@ class HostNetStack:
     def is_running(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
 
+    @property
+    def pending_ingress_removals(self) -> frozenset[str]:
+        """Listener IDs awaiting confirmed rollback deletion after cancellation."""
+        return frozenset(self._pending_ingress_removals)
+
+    @staticmethod
+    def _warn_open_ingress(rule: IngressRule, effective_id: str) -> None:
+        if not rule.allow_from and not ipaddress.ip_address(rule.host_address).is_loopback:
+            logger.warning(
+                "Ingress rule %r binds non-loopback address %s:%d with empty allow_from "
+                "(accepts connections from any reachable source); pass allow_from=[...] "
+                "to restrict source CIDRs",
+                effective_id or "<unnamed>",
+                rule.host_address,
+                rule.host_port,
+            )
+
+    async def _reconcile_pending_removals(self, *, exclude_id: str | None = None) -> None:
+        """Retry compensating DELETEs for cancelled ingress adds until absence is confirmed."""
+        for rid in sorted(self._pending_ingress_removals):
+            if rid == exclude_id:
+                continue
+            encoded = urllib.parse.quote(rid, safe="")
+            try:
+                await self._request("DELETE", f"/ingress/{encoded}")
+                self._pending_ingress_removals.discard(rid)
+            except _NetStackHTTPError as exc:
+                if exc.status_code == 404:
+                    self._pending_ingress_removals.discard(rid)
+                    continue
+                raise RuntimeError(
+                    f"Unresolved ingress rollback for listener {rid!r}: DELETE failed ({exc})"
+                ) from exc
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Unresolved ingress rollback for listener {rid!r}: DELETE failed ({exc})"
+                ) from exc
+
     def _choose_qemu_listen(self) -> str:
         """Choose a private Unix socket on POSIX, or loopback TCP on Windows.
 
@@ -367,11 +408,14 @@ class HostNetStack:
                 }
             )
         reserved_ids = {r.id for r in self._extra_ingress if r.id}
+        for extra_rule in self._extra_ingress:
+            self._warn_open_ingress(extra_rule, extra_rule.id)
         ingress_specs.extend(_serialize_ingress(r) for r in self._extra_ingress)
 
         self._policy_ingress = _assign_policy_ingress_ids(self._policy.ingress, reserved_ids)
         self._managed_policy_ids = set(self._policy_ingress.keys())
         for rule_id, rule in self._policy_ingress.items():
+            self._warn_open_ingress(rule, rule_id)
             ingress_specs.append(_serialize_ingress(rule, rule_id=rule_id))
 
         self._committed_policy_generation = 1
@@ -796,13 +840,28 @@ class HostNetStack:
         async with self._control_lock:
             observed = await self.get_policy_generation()
             self._apply_observed_generation(observed)
-            if self._managed_policy_ids or self._policy_ingress or self._uncertain_ingress_ops:
+            if (
+                self._managed_policy_ids
+                or self._policy_ingress
+                or self._uncertain_ingress_ops
+                or self._pending_ingress_removals
+            ):
                 all_live = await self._list_all_ingress()
                 live_by_id = {
                     b.id: b for b in all_live if not b.id.startswith(_INTERNAL_INGRESS_PREFIX)
                 }
+                for rid in list(self._pending_ingress_removals):
+                    if rid not in live_by_id:
+                        self._pending_ingress_removals.discard(rid)
                 self._sync_policy_ingress_from_live(live_by_id, observed_gen=observed)
                 self._policy = _with_ingress(self._policy, tuple(self._policy_ingress.values()))
+                if self._pending_ingress_removals:
+                    unresolved = ", ".join(sorted(self._pending_ingress_removals))
+                    raise RuntimeError(
+                        f"Unresolved ingress rollback: listener(s) [{unresolved}] remain active "
+                        "on quicksand-net; call remove_ingress(), list_ingress(), or update() "
+                        "to reconcile removal."
+                    )
             return self._policy
 
     async def _list_all_ingress(self) -> list[IngressBinding]:
@@ -828,6 +887,8 @@ class HostNetStack:
                 "unplugged at runtime); use NetworkPolicy.MOUNTS_ONLY to block all egress."
             )
         async with self._control_lock:
+            if self._pending_ingress_removals:
+                await self._reconcile_pending_removals()
             if self._pending_policies:
                 await self._reconcile_pending_policy()
 
@@ -1050,6 +1111,7 @@ class HostNetStack:
                         self._uncertain_ingress_ops[new_id] = _UncertainIngressOp(
                             "present", next_gen, requested_rule=new_rule
                         )
+                        self._warn_open_ingress(new_rule, new_id)
                         try:
                             await self._request(
                                 "POST",
@@ -1099,8 +1161,11 @@ class HostNetStack:
         orphaned listener.
         """
         async with self._control_lock:
+            if self._pending_ingress_removals:
+                await self._reconcile_pending_removals()
             generated_id = not rule.id
             effective_id = rule.id or f"ing-{secrets.token_hex(6)}"
+            self._warn_open_ingress(rule, effective_id)
             encoded = urllib.parse.quote(effective_id, safe="")
             payload = _serialize_ingress(rule, rule_id=effective_id)
             binding: IngressBinding | None = None
@@ -1132,8 +1197,26 @@ class HostNetStack:
                     while not del_task.done():
                         with contextlib.suppress(BaseException):
                             await asyncio.shield(del_task)
-                    with contextlib.suppress(BaseException):
-                        del_task.exception()
+                    del_exc: BaseException | None = None
+                    try:
+                        del_task.result()
+                    except _NetStackHTTPError as exc:
+                        if exc.status_code != 404:
+                            del_exc = exc
+                    except BaseException as exc:
+                        del_exc = exc
+                    if del_exc is not None:
+                        self._pending_ingress_removals.add(effective_id)
+                        logger.error(
+                            "Cancelled add_ingress(%r) failed compensating DELETE (%s); "
+                            "retained pending removal for reconciliation",
+                            effective_id,
+                            del_exc,
+                        )
+                        raise RuntimeError(
+                            f"Cancelled add_ingress({effective_id!r}) could not confirm rollback "
+                            f"removal: {del_exc}"
+                        ) from del_exc
                 raise
             except _NetStackHTTPError:
                 raise
@@ -1202,12 +1285,15 @@ class HostNetStack:
             self._extra_ingress = [r for r in self._extra_ingress if r.id != rule_id]
         if removed is not None:
             self._policy = _with_ingress(self._policy, tuple(self._policy_ingress.values()))
+        self._pending_ingress_removals.discard(rule_id)
 
     async def remove_ingress(self, rule_id: str) -> None:
         """Close and remove an active ingress listener by ID."""
         validate_ingress_id(rule_id, allow_empty=False)
         encoded = urllib.parse.quote(rule_id, safe="")
         async with self._control_lock:
+            if self._pending_ingress_removals:
+                await self._reconcile_pending_removals(exclude_id=rule_id)
             if self._pending_policies:
                 await self._reconcile_pending_policy()
             gen = self._committed_policy_generation
@@ -1269,11 +1355,14 @@ class HostNetStack:
 
     async def list_ingress(self) -> list[IngressBinding]:
         """Return active user-facing ingress listeners."""
-        return [
-            b
-            for b in await self._list_all_ingress()
-            if not b.id.startswith(_INTERNAL_INGRESS_PREFIX)
-        ]
+        async with self._control_lock:
+            if self._pending_ingress_removals:
+                await self._reconcile_pending_removals()
+            return [
+                b
+                for b in await self._list_all_ingress()
+                if not b.id.startswith(_INTERNAL_INGRESS_PREFIX)
+            ]
 
     async def get_events(self) -> list[NetworkEvent]:
         """Return recent policy audit events recorded by ``quicksand-net``."""

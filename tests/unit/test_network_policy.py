@@ -2609,11 +2609,86 @@ class TestRound6Hardening:
             await task2
         assert deleted_paths == []
 
-    def test_get_binary_path_warns_on_path_fallback(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    @pytest.mark.asyncio
+    async def test_add_ingress_cancelled_failed_rollback_tracks_pending_removal_and_reconciles(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
-        import logging
+        """Failed compensating DELETE retains the generated ID, surfaces it, and reconciles."""
+        import asyncio
 
+        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path)
+        stack._control_addr = "127.0.0.1:1"
+        post_started = asyncio.Event()
+        release_post = asyncio.Event()
+        sidecar_bindings: dict[str, dict[str, object]] = {}
+        delete_should_fail = True
+        delete_attempts: list[str] = []
+
+        async def _fake_request(
+            method: str, path: str, *, json_body: dict[str, object] | None = None
+        ):
+            if method == "POST" and path == "/ingress":
+                assert json_body is not None
+                post_started.set()
+                await release_post.wait()
+                binding = {
+                    "id": json_body["id"],
+                    "protocol": json_body["protocol"],
+                    "host_address": json_body["host_address"],
+                    "host_port": 50002,
+                    "guest_address": "10.0.2.15",
+                    "guest_port": json_body["guest_port"],
+                    "allow_from": json_body.get("allow_from", []),
+                }
+                sidecar_bindings[str(json_body["id"])] = binding
+                return binding
+            if method == "DELETE" and path.startswith("/ingress/"):
+                rid = path.removeprefix("/ingress/").split("?", 1)[0]
+                delete_attempts.append(rid)
+                if delete_should_fail:
+                    raise ConnectionError("control socket reset")
+                sidecar_bindings.pop(rid, None)
+                return {}
+            if method == "GET" and path == "/ingress":
+                return {"ingress": list(sidecar_bindings.values())}
+            if method == "GET" and path == "/policy":
+                return {"generation": 1}
+            raise AssertionError(f"Unexpected request: {method} {path}")
+
+        monkeypatch.setattr(stack, "_request", _fake_request)
+
+        task = asyncio.create_task(stack.add_ingress(IngressRule(guest_port=8080, host_port=0)))
+        await post_started.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        release_post.set()
+
+        with pytest.raises(RuntimeError, match=r"ing-"):
+            await task
+
+        assert len(stack.pending_ingress_removals) == 1
+        leaked_id = next(iter(stack.pending_ingress_removals))
+        assert leaked_id in sidecar_bindings
+        assert delete_attempts == [leaked_id]
+
+        # Read-only refresh_policy() surfaces the still-active listener ID.
+        with pytest.raises(RuntimeError, match=leaked_id):
+            await stack.refresh_policy()
+
+        # Subsequent mutating/listing operation fails with the ID while DELETE still fails.
+        with pytest.raises(RuntimeError, match=leaked_id):
+            await stack.list_ingress()
+
+        # Once the control path recovers, list_ingress() reconciles removal and clears state.
+        delete_should_fail = False
+        remaining = await stack.list_ingress()
+        assert remaining == []
+        assert leaked_id not in sidecar_bindings
+        assert stack.pending_ingress_removals == frozenset()
+
+    def test_get_binary_path_refuses_implicit_path_fallback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
         import quicksand_net
 
         fake_bin = tmp_path / "quicksand-net"
@@ -2622,8 +2697,36 @@ class TestRound6Hardening:
         monkeypatch.setattr(quicksand_net, "_BIN_DIR", tmp_path / "missing-bin")
         monkeypatch.setattr(quicksand_net.shutil, "which", lambda _name: str(fake_bin))
 
-        with caplog.at_level(logging.WARNING, logger="quicksand.net"):
-            resolved = quicksand_net.get_binary_path()
-        assert resolved == fake_bin
-        assert "falling back" in caplog.text
-        assert str(fake_bin) in caplog.text
+        with pytest.raises(FileNotFoundError, match="QUICKSAND_NET_BIN"):
+            quicksand_net.get_binary_path()
+
+        # Explicit QUICKSAND_NET_BIN override continues to work.
+        monkeypatch.setenv("QUICKSAND_NET_BIN", str(fake_bin))
+        assert quicksand_net.get_binary_path() == fake_bin
+
+    def test_open_ingress_non_loopback_empty_allow_from_logs_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="quicksand.netstack"):
+            HostNetStack._warn_open_ingress(
+                IngressRule(id="loop", host_address="127.0.0.1", guest_port=8000), "loop"
+            )
+            HostNetStack._warn_open_ingress(
+                IngressRule(
+                    id="scoped",
+                    host_address="0.0.0.0",
+                    guest_port=8000,
+                    allow_from=["10.0.0.0/8"],
+                ),
+                "scoped",
+            )
+            assert caplog.text == ""
+
+            HostNetStack._warn_open_ingress(
+                IngressRule(id="open-lan", host_address="0.0.0.0", guest_port=8000),
+                "open-lan",
+            )
+        assert "open-lan" in caplog.text
+        assert "empty allow_from" in caplog.text

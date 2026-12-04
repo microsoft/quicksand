@@ -452,8 +452,14 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
                 conn.shutdown(socket.SHUT_RDWR)
             with contextlib.suppress(OSError):
                 conn.close()
+        # Share a single overall deadline across all worker joins so shutdown
+        # stays bounded even if multiple workers are blocked on slow host I/O.
+        join_deadline = time.monotonic() + 2.0
         for t in conn_threads:
-            t.join(timeout=2)
+            remaining = join_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            t.join(timeout=remaining)
         with self._conn_lock:
             self._active_conns.clear()
             self._conn_threads.clear()

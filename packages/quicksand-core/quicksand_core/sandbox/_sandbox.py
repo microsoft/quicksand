@@ -44,6 +44,20 @@ logger = logging.getLogger("quicksand.sandbox")
 __all__ = ["ExecuteResult", "Sandbox", "SandboxConfig"]
 
 
+async def _run_thread_step(fn: Callable[[], Any]) -> Any:
+    """Run *fn* in a worker thread, joining it on cancellation before returning."""
+    fut = asyncio.ensure_future(asyncio.to_thread(fn))
+    try:
+        return await asyncio.shield(fut)
+    except BaseException:
+        while not fut.done():
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(fut)
+        with contextlib.suppress(BaseException):
+            fut.exception()
+        raise
+
+
 class Sandbox(
     _ExecutionMixin,
     _CheckpointMixin,
@@ -127,11 +141,53 @@ class Sandbox(
         self._boot_timing: BootTiming | None = None
         self._starting: bool = False
         self._stopping: bool = False
-        self._stop_done: asyncio.Event | None = None
+        self._stop_task: asyncio.Task[None] | None = None
 
     @property
     def is_running(self) -> bool:
         return self._is_running and self._process_manager.is_running
+
+    def _has_active_resources(self) -> bool:
+        """Return True if any VM/host resources from a run remain allocated."""
+        return bool(
+            self._is_running
+            or self._process_manager.is_running
+            or self._netstack is not None
+            or self._smb_server is not None
+            or self._agent_client is not None
+            or self._qmp_client is not None
+            or self._temp_dir is not None
+            or self._dynamic_mounts
+        )
+
+    def _start_stop_task(self, *, auto_save: bool) -> asyncio.Task[None]:
+        """Ensure a single shielded teardown task owns cleanup until completion."""
+        if self._stop_task is not None:
+            return self._stop_task
+        self._stopping = True
+
+        async def _run() -> None:
+            try:
+                if auto_save and self._save_name is not None and self.is_running:
+                    try:
+                        await self.save(
+                            self._save_name,
+                            workspace=self._workspace,
+                        )
+                    except Exception as e:
+                        logger.warning(
+                            "Auto-save for '%s' failed: %s",
+                            self._save_name,
+                            e,
+                        )
+                await self._cleanup()
+            finally:
+                self._stopping = False
+                self._stop_task = None
+
+        task = asyncio.create_task(_run())
+        self._stop_task = task
+        return task
 
     @property
     def image_config(self) -> ImageConfig | None:
@@ -160,16 +216,22 @@ class Sandbox(
 
     async def start(self) -> None:
         """Start the sandbox VM."""
-        if self.is_running or self._starting or self._stopping:
+        if self.is_running or self._starting or self._stopping or self._stop_task is not None:
             raise RuntimeError("Sandbox is already running, starting, or stopping")
 
         self._starting = True
         timing = BootTiming()
-        self._launch_cancelled.clear()
 
         try:
+            # Clean up stale host resources left behind if a previous QEMU
+            # process crashed before stop() was called (e.g. sidecar, SMB
+            # server, working directory, or bound ingress ports).
+            if self._has_active_resources():
+                await asyncio.shield(self._start_stop_task(auto_save=False))
+            self._launch_cancelled.clear()
+
             t = time.perf_counter()
-            await asyncio.to_thread(self._resolve_image)
+            await _run_thread_step(self._resolve_image)
             timing.resolve_image_s = round(time.perf_counter() - t, 4)
 
             t = time.perf_counter()
@@ -177,11 +239,11 @@ class Sandbox(
             timing.detect_accelerator_s = round(time.perf_counter() - t, 4)
 
             t = time.perf_counter()
-            await asyncio.to_thread(self._load_runtime)
+            await _run_thread_step(self._load_runtime)
             timing.load_runtime_s = round(time.perf_counter() - t, 4)
 
             t = time.perf_counter()
-            await asyncio.to_thread(self._setup_disk)
+            await _run_thread_step(self._setup_disk)
             timing.setup_disk_s = round(time.perf_counter() - t, 4)
 
             t = time.perf_counter()
@@ -238,7 +300,7 @@ class Sandbox(
 
             self._boot_timing = timing
         except BaseException:
-            await self._cleanup()
+            await asyncio.shield(self._start_stop_task(auto_save=False))
             raise
         finally:
             self._starting = False
@@ -284,33 +346,15 @@ class Sandbox(
         If ``save`` was provided at construction, saves to
         ``<workspace>/<save>/`` before stopping.
         """
-        if self._stopping:
-            if self._stop_done is not None:
-                await self._stop_done.wait()
+        if self._stop_task is not None:
+            await asyncio.shield(self._stop_task)
             return
-        if not self._is_running:
+        if self._starting:
+            raise RuntimeError("Cannot stop Sandbox while start() is in progress")
+        if not self._has_active_resources():
             return
-        self._stopping = True
-        done = asyncio.Event()
-        self._stop_done = done
-        try:
-            if self._save_name is not None:
-                try:
-                    await self.save(
-                        self._save_name,
-                        workspace=self._workspace,
-                    )
-                except Exception as e:
-                    logger.warning(
-                        "Auto-save for '%s' failed: %s",
-                        self._save_name,
-                        e,
-                    )
-            await self._cleanup()
-        finally:
-            self._stopping = False
-            self._stop_done = None
-            done.set()
+        task = self._start_stop_task(auto_save=True)
+        await asyncio.shield(task)
 
     async def _send_request(
         self,

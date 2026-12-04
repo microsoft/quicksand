@@ -1406,3 +1406,118 @@ class TestReadonlyEnforcement:
         )
         assert status == STATUS_INVALID_PARAMETER
         assert fid == b""
+
+    def test_append_only_handle_denies_overwrite_truncate_and_appends_at_eof(self, tmp_path):
+        from quicksand_smb._files import (
+            DELETE,
+            FILE_APPEND_DATA,
+            FILE_OPEN,
+            FILE_OVERWRITE,
+            FILE_OVERWRITE_IF,
+            FILE_SUPERSEDE,
+        )
+        from quicksand_smb._query import (
+            FILE_ALLOCATION_INFORMATION,
+            FILE_END_OF_FILE_INFORMATION,
+        )
+
+        target = tmp_path / "log.txt"
+        target.write_bytes(b"hello")
+        session = self._setup_session(tmp_path, readonly=False)
+
+        # FILE_APPEND_DATA alone cannot overwrite or supersede an existing file.
+        for disp in (FILE_OVERWRITE, FILE_OVERWRITE_IF, FILE_SUPERSEDE):
+            status, fid = self._create(
+                session, target.name, disposition=disp, access=FILE_APPEND_DATA
+            )
+            assert status == STATUS_ACCESS_DENIED
+            assert fid == b""
+        assert target.read_bytes() == b"hello"
+
+        # FILE_OPEN with FILE_APPEND_DATA opens append-only: offset=0 appends at EOF
+        # and SET_INFO EOF/allocation truncation are rejected.
+        status, fid = self._create(
+            session, target.name, disposition=FILE_OPEN, access=FILE_APPEND_DATA
+        )
+        assert status == STATUS_SUCCESS
+        assert self._write(session, fid, b"WORLD") == STATUS_SUCCESS
+        assert target.read_bytes() == b"helloWORLD"
+
+        def _set_info(file_id: bytes, info_class: int, buf: bytes) -> int:
+            body = struct.pack("<HBBIHHI16s", 33, 1, info_class, len(buf), 64 + 32, 0, 0, file_id)
+            resp = _dispatch(
+                session,
+                parse_request(_smb_header(Command.SET_INFO, tree_id=1, session_id=1) + body + buf),
+            )
+            return _get_status(resp)
+
+        assert _set_info(fid, FILE_END_OF_FILE_INFORMATION, struct.pack("<Q", 0)) == (
+            STATUS_ACCESS_DENIED
+        )
+        assert _set_info(fid, FILE_ALLOCATION_INFORMATION, struct.pack("<Q", 0)) == (
+            STATUS_ACCESS_DENIED
+        )
+        assert self._close(session, fid) == STATUS_SUCCESS
+        assert target.read_bytes() == b"helloWORLD"
+
+        # FILE_SUPERSEDE with DELETE | FILE_APPEND_DATA truncates via DELETE and
+        # downgrades the resulting handle to append-only.
+        status, fid2 = self._create(
+            session,
+            target.name,
+            disposition=FILE_SUPERSEDE,
+            access=DELETE | FILE_APPEND_DATA,
+        )
+        assert status == STATUS_SUCCESS
+        assert target.read_bytes() == b""
+        assert self._write(session, fid2, b"one") == STATUS_SUCCESS
+        assert self._write(session, fid2, b"two") == STATUS_SUCCESS
+        assert target.read_bytes() == b"onetwo"
+        assert _set_info(fid2, FILE_END_OF_FILE_INFORMATION, struct.pack("<Q", 0)) == (
+            STATUS_ACCESS_DENIED
+        )
+        assert self._close(session, fid2) == STATUS_SUCCESS
+
+    def test_rename_returns_success_when_post_rename_reopen_fails(self, tmp_path):
+        from unittest.mock import patch
+
+        from quicksand_smb._files import DELETE, FILE_OPEN, FILE_WRITE_DATA
+        from quicksand_smb._query import FILE_RENAME_INFORMATION
+
+        src = tmp_path / "before.txt"
+        src.write_bytes(b"payload")
+        session = self._setup_session(tmp_path, readonly=False)
+        baseline_in_use = session.handles.fd_budget.in_use
+
+        status, fid = self._create(
+            session, src.name, disposition=FILE_OPEN, access=DELETE | FILE_WRITE_DATA
+        )
+        assert status == STATUS_SUCCESS
+        assert session.handles.fd_budget.in_use == baseline_in_use + 1
+
+        new_name_utf16 = "after.txt".encode("utf-16-le")
+        rename_buf = struct.pack("<B7xQI", 1, 0, len(new_name_utf16)) + new_name_utf16
+        body = struct.pack(
+            "<HBBIHHI16s", 33, 1, FILE_RENAME_INFORMATION, len(rename_buf), 64 + 32, 0, 0, fid
+        )
+        req = parse_request(
+            _smb_header(Command.SET_INFO, tree_id=1, session_id=1) + body + rename_buf
+        )
+
+        with patch(
+            "quicksand_smb._query._reopen_regular_fd",
+            side_effect=PermissionError("reopen denied"),
+        ):
+            resp = _dispatch(session, req)
+
+        assert _get_status(resp) == STATUS_SUCCESS
+        assert not src.exists()
+        assert (tmp_path / "after.txt").read_bytes() == b"payload"
+        info = session.handles.get(fid)
+        assert info is not None
+        assert info.path == tmp_path / "after.txt"
+        assert info.fd == -1
+        assert session.handles.fd_budget.in_use == baseline_in_use
+        # Subsequent write on the fd-less handle fails cleanly instead of using fd -1.
+        assert self._write(session, fid, b"more") == STATUS_ACCESS_DENIED
+        assert self._close(session, fid) == STATUS_SUCCESS

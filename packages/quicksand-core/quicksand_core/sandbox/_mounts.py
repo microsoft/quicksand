@@ -260,13 +260,15 @@ class _MountMixin(_SandboxProtocol):
                 await self._guest_unmount(handle.guest)
         self._dynamic_mounts.clear()
 
-        # Stop SMB server
+        # Stop SMB server off-loop so worker thread joins cannot stall the
+        # asyncio event loop for other sandboxes or timers.
         if self._smb_server is not None:
+            smb_server = self._smb_server
+            self._smb_server = None
             try:
-                self._smb_server.stop()
+                await asyncio.to_thread(smb_server.stop)
             except Exception as e:
                 errors.append(("SMB server", e))
                 logger.warning("Failed to stop SMB server: %s", e)
-            self._smb_server = None
 
         return errors

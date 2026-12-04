@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
-
-logger = logging.getLogger("quicksand.net")
 
 try:
     from importlib.metadata import version as _get_version
@@ -30,7 +27,10 @@ def get_binary_path() -> Path:
     Resolution order:
     1. ``QUICKSAND_NET_BIN`` environment variable override
     2. Bundled binary inside ``quicksand_net/bin/``
-    3. ``quicksand-net`` on ``PATH``
+
+    Implicit ``PATH`` lookup is intentionally avoided so a stale or untrusted
+    binary on ``PATH`` cannot silently replace the bundled policy-enforcement
+    sidecar. Set ``QUICKSAND_NET_BIN`` explicitly to use a custom build.
 
     Raises:
         FileNotFoundError: If no executable can be located.
@@ -46,20 +46,10 @@ def get_binary_path() -> Path:
     if bundled.is_file():
         return bundled
 
-    on_path = shutil.which(_BINARY_NAME) or shutil.which("quicksand-net")
-    if on_path:
-        resolved = Path(on_path)
-        logger.warning(
-            "Bundled quicksand-net binary not found at %s; falling back to %s from PATH "
-            "(set QUICKSAND_NET_BIN to override explicitly)",
-            bundled,
-            resolved,
-        )
-        return resolved
-
     raise FileNotFoundError(
-        f"quicksand-net binary not found at {bundled} or on PATH. "
-        "Install with `pip install quick-sandbox[net]` (or `quicksand-net`), "
+        f"quicksand-net binary not found at {bundled}. "
+        "Install with `pip install quick-sandbox` (or `quicksand-net`), "
+        "set QUICKSAND_NET_BIN to an explicit executable path, "
         "or build locally from packages/quicksand-net with "
         "`CGO_ENABLED=0 go build -o quicksand_net/bin/quicksand-net ./cmd/quicksand-net`."
     )

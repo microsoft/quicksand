@@ -111,7 +111,8 @@ GENERIC_WRITE = 0x40000000
 GENERIC_ALL = 0x10000000
 MAXIMUM_ALLOWED = 0x02000000
 
-_FD_WRITE_ACCESS_MASK = FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL
+_ARBITRARY_WRITE_ACCESS_MASK = FILE_WRITE_DATA | GENERIC_WRITE | GENERIC_ALL
+_FD_WRITE_ACCESS_MASK = _ARBITRARY_WRITE_ACCESS_MASK | FILE_APPEND_DATA
 _WRITE_ACCESS_MASK = (
     _FD_WRITE_ACCESS_MASK
     | FILE_WRITE_EA
@@ -245,6 +246,7 @@ class HandleInfo:
     tree_id: int
     readonly: bool
     can_write: bool = False
+    can_append: bool = False
     delete_on_close: bool = False
     dir_scan_started: bool = False
     dir_dot_idx: int = 0
@@ -443,11 +445,16 @@ def handle_create(
     ):
         return build_error_response(req.header, STATUS_ACCESS_DENIED)
 
-    explicit_fd_write = bool(desired_access & _FD_WRITE_ACCESS_MASK)
+    explicit_write = bool(desired_access & _ARBITRARY_WRITE_ACCESS_MASK)
+    explicit_append = bool(desired_access & FILE_APPEND_DATA)
     maximum_allowed_only = (
-        not share_readonly and bool(desired_access & MAXIMUM_ALLOWED) and not explicit_fd_write
+        not share_readonly
+        and bool(desired_access & MAXIMUM_ALLOWED)
+        and not explicit_write
+        and not explicit_append
     )
-    can_write = (not share_readonly) and (explicit_fd_write or maximum_allowed_only)
+    can_write = (not share_readonly) and (explicit_write or bool(desired_access & MAXIMUM_ALLOWED))
+    can_append = (not share_readonly) and (explicit_append or can_write)
     if create_disposition in (FILE_OVERWRITE, FILE_OVERWRITE_IF) and not can_write:
         return build_error_response(req.header, STATUS_ACCESS_DENIED)
     if create_disposition == FILE_SUPERSEDE and not (
@@ -544,6 +551,8 @@ def handle_create(
             flags = os.O_RDONLY
             if can_write or (not share_readonly and needs_truncate):
                 flags = os.O_RDWR
+            elif can_append:
+                flags = os.O_RDWR | os.O_APPEND
             if create_disposition == FILE_CREATE:
                 flags |= os.O_CREAT | os.O_EXCL
                 action = FILE_CREATED
@@ -571,11 +580,12 @@ def handle_create(
                     )
                 ):
                     # MAXIMUM_ALLOWED grants the highest rights the host permits:
-                    # fall back to O_RDONLY with can_write=False when a readable
-                    # file on a writable share is not host-writable.
+                    # fall back to O_RDONLY with write/append disabled when a
+                    # readable file on a writable share is not host-writable.
                     try:
                         fd = os.open(str(target), os.O_RDONLY | _O_BINARY | _O_NONBLOCK)
                         can_write = False
+                        can_append = False
                     except PermissionError:
                         return build_error_response(req.header, STATUS_ACCESS_DENIED)
                     except FileNotFoundError:
@@ -637,17 +647,18 @@ def handle_create(
                 except OSError:
                     return build_error_response(req.header, STATUS_NO_SUCH_FILE)
                 if not can_write:
-                    # FILE_SUPERSEDE with DELETE-only access truncated the file;
-                    # drop write access on the stored OS descriptor.
+                    # FILE_SUPERSEDE without arbitrary write access truncated the
+                    # file via DELETE; reopen with only the handle's granted mode.
+                    reopen_flags = (os.O_RDWR | os.O_APPEND) if can_append else os.O_RDONLY
                     try:
-                        ro_fd = _reopen_regular_fd(str(target), os.O_RDONLY)
+                        downgraded_fd = _reopen_regular_fd(str(target), reopen_flags)
                     except PermissionError:
                         return build_error_response(req.header, STATUS_ACCESS_DENIED)
                     except OSError:
                         return build_error_response(req.header, STATUS_NO_SUCH_FILE)
                     with contextlib.suppress(OSError):
                         os.close(fd)
-                    fd = ro_fd
+                    fd = downgraded_fd
                     try:
                         fd_st = os.fstat(fd)
                     except OSError:
@@ -663,6 +674,7 @@ def handle_create(
             tree_id=tree_id,
             readonly=share_readonly,
             can_write=can_write,
+            can_append=can_append,
             delete_on_close=delete_on_close,
         )
         file_id = handles.allocate(handle_info)
@@ -868,7 +880,7 @@ def handle_write(req: SMBRequest, handles: HandleManager) -> bytes:
     if info.is_dir:
         return build_error_response(req.header, STATUS_FILE_IS_A_DIRECTORY)
 
-    if info.readonly or not info.can_write:
+    if info.readonly or (not info.can_write and not info.can_append):
         return build_error_response(req.header, STATUS_ACCESS_DENIED)
 
     if length > MAX_WRITE_SIZE:
@@ -883,7 +895,13 @@ def handle_write(req: SMBRequest, handles: HandleManager) -> bytes:
     write_data = payload[data_start : data_start + length]
 
     try:
-        written = _pwrite(info.fd, write_data, offset)
+        if info.can_write:
+            written = _pwrite(info.fd, write_data, offset)
+        else:
+            # Append-only handle (FILE_APPEND_DATA without FILE_WRITE_DATA):
+            # ignore client-supplied random offset and always append at EOF.
+            os.lseek(info.fd, 0, os.SEEK_END)
+            written = os.write(info.fd, write_data)
     except OSError:
         return build_error_response(req.header, STATUS_ACCESS_DENIED)
 
