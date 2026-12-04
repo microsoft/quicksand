@@ -222,5 +222,5 @@ func windowsHasAncestor(pid, target uint32) bool {
 		cur = next
 		curCreated = nextCreated
 	}
-	return false
+	return cur == target
 }

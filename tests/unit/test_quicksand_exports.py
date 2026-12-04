@@ -91,9 +91,10 @@ class TestQuickSandboxPackaging:
 
         assert "quicksand-core" in by_name
         assert "0.15.0" not in by_name["quicksand-core"].specifier
-        assert "0.15.1" not in by_name["quicksand-core"].specifier
-        assert "0.16.0" in by_name["quicksand-core"].specifier
-        assert "0.17.0" not in by_name["quicksand-core"].specifier
+        assert "0.16.0" not in by_name["quicksand-core"].specifier
+        assert "0.16.1" not in by_name["quicksand-core"].specifier
+        assert "0.17.0" in by_name["quicksand-core"].specifier
+        assert "0.18.0" not in by_name["quicksand-core"].specifier
         assert "quicksand-kernel" in by_name
         assert by_name["quicksand-kernel"].marker is None
 

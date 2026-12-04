@@ -1614,12 +1614,18 @@ func TestRound2PolicyPrecedenceAndRevocation(t *testing.T) {
 }
 
 func TestRound2IngressCapsAndPeerAuth(t *testing.T) {
-	// 1. hasAncestorPID must authenticate children/grandchildren of a PID-1 container launcher.
+	// 1. hasAncestorPID must authenticate children/grandchildren of a PID-1 container launcher
+	//    and honor the full 4-hop ancestor bound (rejecting 5 hops).
 	parents := map[int]int{
-		42: 1,  // direct child of PID 1
-		99: 42, // grandchild of PID 1
-		77: 50, // child of PID 50
-		50: 1,
+		42:  1,  // direct child of PID 1
+		99:  42, // grandchild of PID 1
+		77:  50, // child of PID 50
+		50:  1,
+		101: 100, // 1 hop to 100
+		102: 101, // 2 hops to 100
+		103: 102, // 3 hops to 100
+		104: 103, // 4 hops to 100
+		105: 104, // 5 hops to 100
 	}
 	parentOf := func(p int) (int, bool) {
 		pp, ok := parents[p]
@@ -1636,6 +1642,12 @@ func TestRound2IngressCapsAndPeerAuth(t *testing.T) {
 	}
 	if !hasAncestorPID(77, 50, parentOf) {
 		t.Fatal("expected child of PID 50 to authenticate against target PID 50")
+	}
+	if !hasAncestorPID(104, 100, parentOf) {
+		t.Fatal("expected 4th ancestor hop to authenticate against target PID 100")
+	}
+	if hasAncestorPID(105, 100, parentOf) {
+		t.Fatal("5th ancestor hop must NOT authenticate beyond 4-hop bound")
 	}
 
 	// 2. Ingress TCP and UDP session caps drop excess peers before allocating unbounded state.

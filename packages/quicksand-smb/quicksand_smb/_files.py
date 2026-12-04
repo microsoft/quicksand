@@ -450,14 +450,12 @@ def handle_create(
     explicit_read = bool(desired_access & _READ_ACCESS_MASK)
     explicit_write = bool(desired_access & _ARBITRARY_WRITE_ACCESS_MASK)
     explicit_append = bool(desired_access & FILE_APPEND_DATA)
+    has_max_allowed = bool(desired_access & MAXIMUM_ALLOWED)
     maximum_allowed_only = (
-        not share_readonly
-        and bool(desired_access & MAXIMUM_ALLOWED)
-        and not explicit_write
-        and not explicit_append
+        not share_readonly and has_max_allowed and not explicit_write and not explicit_append
     )
-    can_read = True
-    can_write = (not share_readonly) and (explicit_write or bool(desired_access & MAXIMUM_ALLOWED))
+    can_read = explicit_read or has_max_allowed
+    can_write = (not share_readonly) and (explicit_write or has_max_allowed)
     can_append = (not share_readonly) and (explicit_append or can_write)
     if create_disposition in (FILE_OVERWRITE, FILE_OVERWRITE_IF) and not can_write:
         return build_error_response(req.header, STATUS_ACCESS_DENIED)
@@ -552,36 +550,42 @@ def handle_create(
                 FILE_OVERWRITE_IF,
                 FILE_SUPERSEDE,
             )
-            flags = os.O_RDONLY
-            if can_write or (not share_readonly and needs_truncate):
-                flags = os.O_RDWR
-            elif can_append:
-                flags = os.O_RDWR | os.O_APPEND
+            needs_write_fd = can_write or can_append or (not share_readonly and needs_truncate)
+            if needs_write_fd:
+                access_flags = os.O_RDWR if can_read else os.O_WRONLY
+                if can_append and not can_write:
+                    access_flags |= os.O_APPEND
+            else:
+                access_flags = os.O_RDONLY
+
+            create_flags = 0
             if create_disposition == FILE_CREATE:
-                flags |= os.O_CREAT | os.O_EXCL
+                create_flags = os.O_CREAT | os.O_EXCL
                 action = FILE_CREATED
             elif create_disposition in (FILE_OPEN_IF, FILE_OVERWRITE_IF, FILE_SUPERSEDE):
                 if not share_readonly:
-                    flags |= os.O_CREAT
+                    create_flags = os.O_CREAT
                 if not target_exists:
                     action = FILE_CREATED
                 elif needs_truncate:
                     action = FILE_OVERWRITTEN
             elif create_disposition == FILE_OVERWRITE:
                 action = FILE_OVERWRITTEN
+            flags = access_flags | create_flags
 
             try:
                 # Open with O_NONBLOCK on POSIX so a concurrent TOCTOU swap to a
                 # FIFO cannot block the host SMB thread holding config_lock.
                 fd = os.open(str(target), flags | _O_BINARY | _O_NONBLOCK, 0o666)
             except OSError as exc:
+                perm_denied = isinstance(exc, PermissionError) or exc.errno in (
+                    errno.EACCES,
+                    errno.EPERM,
+                )
                 if (
                     maximum_allowed_only
                     and create_disposition in (FILE_OPEN, FILE_OPEN_IF)
-                    and (
-                        isinstance(exc, PermissionError)
-                        or exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS)
-                    )
+                    and (perm_denied or exc.errno == errno.EROFS)
                 ):
                     # MAXIMUM_ALLOWED grants the highest rights the host permits:
                     # try O_RDONLY first (when a readable file on a writable share
@@ -634,11 +638,39 @@ def handle_create(
                             return build_error_response(req.header, STATUS_ACCESS_DENIED)
                         else:
                             return build_error_response(req.header, STATUS_NO_SUCH_FILE)
-                elif isinstance(exc, PermissionError) or exc.errno in (
-                    errno.EACCES,
-                    errno.EPERM,
-                    errno.EROFS,
-                ):
+                elif not share_readonly and has_max_allowed and not explicit_read and perm_denied:
+                    # MAXIMUM_ALLOWED (including with explicit write/append or a
+                    # mutating disposition) tried O_RDWR first; fall back to
+                    # O_WRONLY on write-only host files (e.g. mode 0200).
+                    try:
+                        fd = os.open(
+                            str(target),
+                            os.O_WRONLY | create_flags | _O_BINARY | _O_NONBLOCK,
+                            0o666,
+                        )
+                        can_read = False
+                    except PermissionError:
+                        return build_error_response(req.header, STATUS_ACCESS_DENIED)
+                    except FileExistsError:
+                        return build_error_response(req.header, STATUS_OBJECT_NAME_COLLISION)
+                    except FileNotFoundError:
+                        if create_disposition in (FILE_OPEN, FILE_OVERWRITE):
+                            return build_error_response(req.header, STATUS_OBJECT_NAME_NOT_FOUND)
+                        return build_error_response(req.header, STATUS_ACCESS_DENIED)
+                    except IsADirectoryError:
+                        return build_error_response(req.header, STATUS_FILE_IS_A_DIRECTORY)
+                    except OSError as wo_exc:
+                        if wo_exc.errno in (errno.EMFILE, errno.ENFILE):
+                            return build_error_response(req.header, STATUS_TOO_MANY_OPENED_FILES)
+                        if wo_exc.errno in (
+                            errno.EACCES,
+                            errno.EPERM,
+                            errno.EROFS,
+                            errno.ENXIO,
+                        ):
+                            return build_error_response(req.header, STATUS_ACCESS_DENIED)
+                        return build_error_response(req.header, STATUS_NO_SUCH_FILE)
+                elif perm_denied or exc.errno == errno.EROFS:
                     return build_error_response(req.header, STATUS_ACCESS_DENIED)
                 elif isinstance(exc, FileExistsError):
                     return build_error_response(req.header, STATUS_OBJECT_NAME_COLLISION)
@@ -673,6 +705,9 @@ def handle_create(
                     _fcntl.fcntl(fd, _fcntl.F_SETFL, cur_flags & ~_O_NONBLOCK)
 
             if needs_truncate:
+                # Retain the already-open fd rather than reopening after
+                # ftruncate so CREATE never truncates before a fallible second
+                # open; READ/WRITE/SET_INFO enforce can_read/can_write/can_append.
                 try:
                     os.ftruncate(fd, 0)
                     fd_st = os.fstat(fd)
@@ -680,23 +715,6 @@ def handle_create(
                     return build_error_response(req.header, STATUS_ACCESS_DENIED)
                 except OSError:
                     return build_error_response(req.header, STATUS_NO_SUCH_FILE)
-                if not can_write:
-                    # FILE_SUPERSEDE without arbitrary write access truncated the
-                    # file via DELETE; reopen with only the handle's granted mode.
-                    reopen_flags = (os.O_RDWR | os.O_APPEND) if can_append else os.O_RDONLY
-                    try:
-                        downgraded_fd = _reopen_regular_fd(str(target), reopen_flags)
-                    except PermissionError:
-                        return build_error_response(req.header, STATUS_ACCESS_DENIED)
-                    except OSError:
-                        return build_error_response(req.header, STATUS_NO_SUCH_FILE)
-                    with contextlib.suppress(OSError):
-                        os.close(fd)
-                    fd = downgraded_fd
-                    try:
-                        fd_st = os.fstat(fd)
-                    except OSError:
-                        return build_error_response(req.header, STATUS_ACCESS_DENIED)
 
             is_dir = False
             st = fd_st

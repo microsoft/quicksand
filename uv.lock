@@ -939,7 +939,7 @@ wheels = [
 
 [[package]]
 name = "quick-sandbox"
-version = "0.15.1.dev0"
+version = "0.16.0.dev0"
 source = { editable = "packages/quicksand" }
 dependencies = [
     { name = "packaging" },
@@ -1083,7 +1083,7 @@ source = { editable = "packages/dev/quicksand-build-tools" }
 
 [[package]]
 name = "quicksand-core"
-version = "0.16.1.dev0"
+version = "0.17.0.dev0"
 source = { editable = "packages/quicksand-core" }
 dependencies = [
     { name = "certifi" },

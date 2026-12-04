@@ -1654,8 +1654,9 @@ class TestInProcessHardening:
         tree_map = {1: "SHARE"}
         real_open = os.open
 
-        def _deny_rdwr_open(path: str, flags: int, mode: int = 0o777):
-            if (flags & os.O_RDWR) == os.O_RDWR:
+        def _deny_write_open(path: str, flags: int, mode: int = 0o777):
+            # Simulate a read-only host file: both O_RDWR and O_WRONLY fail with EACCES.
+            if flags & (os.O_RDWR | os.O_WRONLY):
                 raise PermissionError(errno.EACCES, "Permission denied", path)
             return real_open(path, flags, mode)
 
@@ -1692,7 +1693,7 @@ class TestInProcessHardening:
             )
 
         try:
-            with patch("quicksand_smb._files.os.open", side_effect=_deny_rdwr_open):
+            with patch("quicksand_smb._files.os.open", side_effect=_deny_write_open):
                 # 1. MAXIMUM_ALLOWED + FILE_OPEN falls back to O_RDONLY with can_write=False.
                 resp = _create("ro-host.txt", MAXIMUM_ALLOWED, FILE_OPEN)
                 assert struct.unpack_from("<I", resp, 8)[0] == STATUS_SUCCESS
@@ -1968,6 +1969,333 @@ class TestInProcessHardening:
                         p.chmod(0o600)
         assert hm.fd_budget.in_use == 0
         assert (tmp_path / "wo-renamed.txt").read_bytes().startswith(b"WIN!")
+
+    def test_file_supersede_delete_only_uses_single_open_and_enforces_rights(self, tmp_path):
+        """DELETE-only FILE_SUPERSEDE never reopens after truncate and enforces handle rights."""
+        import errno
+
+        from quicksand_smb._files import (
+            DELETE,
+            FILE_APPEND_DATA,
+            FILE_READ_DATA,
+            FILE_SUPERSEDE,
+            HandleManager,
+            OpenFileBudget,
+            handle_create,
+            handle_read,
+            handle_write,
+        )
+        from quicksand_smb._protocol import SMBRequest, parse_header
+        from quicksand_smb._query import (
+            FILE_END_OF_FILE_INFORMATION,
+            SMB2_0_INFO_FILE,
+            handle_set_info,
+        )
+        from quicksand_smb._status import (
+            STATUS_ACCESS_DENIED,
+            STATUS_SUCCESS,
+            STATUS_TOO_MANY_OPENED_FILES,
+        )
+
+        target = tmp_path / "keep.txt"
+        target.write_bytes(b"original-content")
+        hm = HandleManager(fd_budget=OpenFileBudget(limit=8))
+        shares = {"SHARE": {"host_path": str(tmp_path), "readonly": False}}
+        tree_map = {1: "SHARE"}
+        real_open = os.open
+
+        def _create(name: str, access: int, disp: int) -> bytes:
+            nb = name.encode("utf-16-le")
+            hdr = _smb_header(Command.CREATE)
+            body = (
+                struct.pack(
+                    "<HBBIqQIIIIIHHII",
+                    57,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    access,
+                    0,
+                    7,
+                    disp,
+                    0,
+                    64 + 56,
+                    len(nb),
+                    0,
+                    0,
+                )
+                + nb
+            )
+            return handle_create(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                tmp_path,
+                False,
+                hm,
+                1,
+            )
+
+        def _read(fid: bytes) -> int:
+            hdr = _smb_header(Command.READ)
+            body = (
+                struct.pack("<HBBIQ", 49, 0, 0, 64, 0) + fid + struct.pack("<IIIHH", 0, 0, 0, 0, 0)
+            )
+            resp = handle_read(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                hm,
+            )
+            return struct.unpack_from("<I", resp, 8)[0]
+
+        def _write(fid: bytes, data: bytes) -> int:
+            hdr = _smb_header(Command.WRITE)
+            body = (
+                struct.pack("<HHIQ16sIIHHI", 49, 64 + 48, len(data), 0, fid, 0, 0, 0, 0, 0) + data
+            )
+            resp = handle_write(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                hm,
+            )
+            return struct.unpack_from("<I", resp, 8)[0]
+
+        def _set_eof(fid: bytes, size: int) -> int:
+            eof_buf = struct.pack("<Q", size)
+            hdr = _smb_header(Command.SET_INFO)
+            body = (
+                struct.pack(
+                    "<HBBIHHII",
+                    33,
+                    SMB2_0_INFO_FILE,
+                    FILE_END_OF_FILE_INFORMATION,
+                    len(eof_buf),
+                    64 + 32,
+                    0,
+                    0,
+                    0,
+                )[:16]
+                + fid
+                + eof_buf
+            )
+            resp = handle_set_info(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                hm,
+                shares,
+                tree_map,
+            )
+            return struct.unpack_from("<I", resp, 8)[0]
+
+        try:
+            # 1. If the single open hits EMFILE, original content is completely untouched.
+            with patch(
+                "quicksand_smb._files.os.open",
+                side_effect=OSError(errno.EMFILE, "Too many open files"),
+            ):
+                r_emfile = _create("keep.txt", DELETE, FILE_SUPERSEDE)
+                assert struct.unpack_from("<I", r_emfile, 8)[0] == STATUS_TOO_MANY_OPENED_FILES
+            assert target.read_bytes() == b"original-content"
+
+            # 2. DELETE-only FILE_SUPERSEDE opens once (never calls _reopen_regular_fd),
+            #    truncates the file, and denies READ/WRITE/EOF on the handle.
+            open_calls = 0
+
+            def _counting_open(path: str, flags: int, mode: int = 0o777):
+                nonlocal open_calls
+                open_calls += 1
+                return real_open(path, flags, mode)
+
+            with (
+                patch("quicksand_smb._files.os.open", side_effect=_counting_open),
+                patch(
+                    "quicksand_smb._files._reopen_regular_fd",
+                    side_effect=AssertionError("FILE_SUPERSEDE must not reopen after truncate"),
+                ),
+            ):
+                r_del = _create("keep.txt", DELETE, FILE_SUPERSEDE)
+                assert struct.unpack_from("<I", r_del, 8)[0] == STATUS_SUCCESS
+                assert open_calls == 1
+                fid_del = r_del[64 + 64 : 64 + 80]
+                info = hm.get(fid_del)
+                assert info is not None
+                assert info.can_read is False
+                assert info.can_write is False
+                assert info.can_append is False
+                assert target.read_bytes() == b""
+                assert _read(fid_del) == STATUS_ACCESS_DENIED
+                assert _write(fid_del, b"x") == STATUS_ACCESS_DENIED
+                assert _set_eof(fid_del, 10) == STATUS_ACCESS_DENIED
+
+                # 3. DELETE | FILE_READ_DATA FILE_SUPERSEDE allows READ (EOF), denies WRITE/EOF.
+                target.write_bytes(b"again")
+                open_calls = 0
+                r_dr = _create("keep.txt", DELETE | FILE_READ_DATA, FILE_SUPERSEDE)
+                assert struct.unpack_from("<I", r_dr, 8)[0] == STATUS_SUCCESS
+                assert open_calls == 1
+                fid_dr = r_dr[64 + 64 : 64 + 80]
+                assert target.read_bytes() == b""
+                assert _write(fid_dr, b"x") == STATUS_ACCESS_DENIED
+                assert _set_eof(fid_dr, 10) == STATUS_ACCESS_DENIED
+
+                # 4. DELETE | FILE_APPEND_DATA FILE_SUPERSEDE opens once, appends, denies READ/EOF.
+                target.write_bytes(b"before")
+                open_calls = 0
+                r_da = _create("keep.txt", DELETE | FILE_APPEND_DATA, FILE_SUPERSEDE)
+                assert struct.unpack_from("<I", r_da, 8)[0] == STATUS_SUCCESS
+                assert open_calls == 1
+                fid_da = r_da[64 + 64 : 64 + 80]
+                assert target.read_bytes() == b""
+                assert _read(fid_da) == STATUS_ACCESS_DENIED
+                assert _write(fid_da, b"app") == STATUS_SUCCESS
+                assert _set_eof(fid_da, 0) == STATUS_ACCESS_DENIED
+                assert target.read_bytes() == b"app"
+        finally:
+            hm.close_all()
+        assert hm.fd_budget.in_use == 0
+
+    def test_explicit_write_only_and_append_only_use_o_wronly_and_deny_read(self, tmp_path):
+        """Explicit write-only/append-only opens work on mode-0200 files and reject READ."""
+        import errno
+
+        from quicksand_smb._files import (
+            FILE_APPEND_DATA,
+            FILE_OPEN,
+            FILE_OVERWRITE,
+            FILE_WRITE_DATA,
+            GENERIC_WRITE,
+            MAXIMUM_ALLOWED,
+            HandleManager,
+            OpenFileBudget,
+            handle_create,
+            handle_read,
+            handle_write,
+        )
+        from quicksand_smb._protocol import SMBRequest, parse_header
+        from quicksand_smb._status import STATUS_ACCESS_DENIED, STATUS_SUCCESS
+
+        target = tmp_path / "writeonly.txt"
+        target.write_bytes(b"seed")
+        hm = HandleManager(fd_budget=OpenFileBudget(limit=8))
+        real_open = os.open
+        use_real_chmod = os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0
+
+        def _deny_read_open(path: str, flags: int, mode: int = 0o777):
+            accmode = flags & (os.O_WRONLY | os.O_RDWR)
+            if accmode in (os.O_RDWR, os.O_RDONLY):
+                raise PermissionError(errno.EACCES, "Permission denied", path)
+            return real_open(path, flags, mode)
+
+        def _create(name: str, access: int, disp: int) -> bytes:
+            nb = name.encode("utf-16-le")
+            hdr = _smb_header(Command.CREATE)
+            body = (
+                struct.pack(
+                    "<HBBIqQIIIIIHHII",
+                    57,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    access,
+                    0,
+                    7,
+                    disp,
+                    0,
+                    64 + 56,
+                    len(nb),
+                    0,
+                    0,
+                )
+                + nb
+            )
+            return handle_create(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                tmp_path,
+                False,
+                hm,
+                1,
+            )
+
+        def _read(fid: bytes) -> int:
+            hdr = _smb_header(Command.READ)
+            body = (
+                struct.pack("<HBBIQ", 49, 0, 0, 64, 0) + fid + struct.pack("<IIIHH", 0, 0, 0, 0, 0)
+            )
+            resp = handle_read(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                hm,
+            )
+            return struct.unpack_from("<I", resp, 8)[0]
+
+        def _write(fid: bytes, data: bytes) -> int:
+            hdr = _smb_header(Command.WRITE)
+            body = (
+                struct.pack("<HHIQ16sIIHHI", 49, 64 + 48, len(data), 0, fid, 0, 0, 0, 0, 0) + data
+            )
+            resp = handle_write(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                hm,
+            )
+            return struct.unpack_from("<I", resp, 8)[0]
+
+        modes = [True, False] if use_real_chmod else [False]
+        try:
+            for use_chmod_mode in modes:
+                target.chmod(0o600)
+                target.write_bytes(b"seed")
+                if use_chmod_mode:
+                    target.chmod(0o200)
+                patch_ctx = (
+                    contextlib.nullcontext()
+                    if use_chmod_mode
+                    else patch("quicksand_smb._files.os.open", side_effect=_deny_read_open)
+                )
+                with patch_ctx:
+                    # 1. Explicit FILE_WRITE_DATA / GENERIC_WRITE open O_WRONLY (can_read=False).
+                    for access in (FILE_WRITE_DATA, GENERIC_WRITE):
+                        r_wo = _create("writeonly.txt", access, FILE_OPEN)
+                        assert struct.unpack_from("<I", r_wo, 8)[0] == STATUS_SUCCESS
+                        fid = r_wo[64 + 64 : 64 + 80]
+                        info = hm.get(fid)
+                        assert info is not None
+                        assert info.can_read is False
+                        assert info.can_write is True
+                        assert _write(fid, b"ABCD") == STATUS_SUCCESS
+                        assert _read(fid) == STATUS_ACCESS_DENIED
+
+                    # 2. Explicit FILE_APPEND_DATA opens O_WRONLY|O_APPEND with can_read=False.
+                    r_app = _create("writeonly.txt", FILE_APPEND_DATA, FILE_OPEN)
+                    assert struct.unpack_from("<I", r_app, 8)[0] == STATUS_SUCCESS
+                    fid_app = r_app[64 + 64 : 64 + 80]
+                    info_app = hm.get(fid_app)
+                    assert info_app is not None
+                    assert info_app.can_read is False
+                    assert info_app.can_write is False
+                    assert info_app.can_append is True
+                    assert _write(fid_app, b"!END") == STATUS_SUCCESS
+                    assert _read(fid_app) == STATUS_ACCESS_DENIED
+
+                    # 3. FILE_WRITE_DATA | MAXIMUM_ALLOWED and MAXIMUM_ALLOWED + FILE_OVERWRITE
+                    #    fall back from O_RDWR to O_WRONLY on write-only host files.
+                    r_wm = _create("writeonly.txt", FILE_WRITE_DATA | MAXIMUM_ALLOWED, FILE_OPEN)
+                    assert struct.unpack_from("<I", r_wm, 8)[0] == STATUS_SUCCESS
+                    fid_wm = r_wm[64 + 64 : 64 + 80]
+                    info_wm = hm.get(fid_wm)
+                    assert info_wm is not None and info_wm.can_read is False
+                    assert _read(fid_wm) == STATUS_ACCESS_DENIED
+
+                    r_ov = _create("writeonly.txt", MAXIMUM_ALLOWED, FILE_OVERWRITE)
+                    assert struct.unpack_from("<I", r_ov, 8)[0] == STATUS_SUCCESS
+                    fid_ov = r_ov[64 + 64 : 64 + 80]
+                    assert _write(fid_ov, b"NEW") == STATUS_SUCCESS
+                    assert _read(fid_ov) == STATUS_ACCESS_DENIED
+                hm.close_all()
+                target.chmod(0o600)
+                assert target.read_bytes() == b"NEW"
+        finally:
+            hm.close_all()
+            if target.exists():
+                target.chmod(0o600)
+        assert hm.fd_budget.in_use == 0
 
     def test_tcp_server_recovers_when_worker_thread_start_fails(self, tmp_path):
         """Thread.start() RuntimeError cleans up, keeps accepting, and stops cleanly."""

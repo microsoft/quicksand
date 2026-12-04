@@ -22,5 +22,5 @@ func hasAncestorPID(pid, target int, parentOf func(int) (int, bool)) bool {
 		}
 		cur = ppid
 	}
-	return false
+	return cur == target
 }
