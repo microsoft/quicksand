@@ -37,6 +37,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("quicksand.sandbox")
 
+_LEGACY_DESKTOP_PACKAGE_IMAGES = frozenset({"alpine-desktop", "ubuntu-desktop"})
+
 
 def _is_missing_shell_error(stderr: str) -> bool:
     """Return True when guest-agent stderr indicates `/bin/sh` does not exist."""
@@ -203,7 +205,15 @@ class Sandbox(
             t = time.perf_counter()
             await self._post_boot_setup()
             if self.config.enable_display and self._image is not None:
-                await self._wait_for_shipped_desktop(check_boot_hook=True)
+                is_legacy_pkg_desktop = (
+                    not self._image.is_save
+                    and self._image.source == "package"
+                    and self._image.name in _LEGACY_DESKTOP_PACKAGE_IMAGES
+                )
+                await self._wait_for_shipped_desktop(
+                    check_boot_hook=not is_legacy_pkg_desktop,
+                    allow_legacy_save_hook=self._image.is_save,
+                )
             timing.post_boot_s = round(time.perf_counter() - t, 4)
 
             self._boot_timing = timing
@@ -212,21 +222,33 @@ class Sandbox(
             raise
 
     async def _wait_for_shipped_desktop(
-        self, timeout: float | None = None, *, check_boot_hook: bool = False
+        self,
+        timeout: float | None = None,
+        *,
+        check_boot_hook: bool = False,
+        allow_legacy_save_hook: bool = False,
     ) -> None:
         """Wait until the guest Xfce desktop session on :0 is ready."""
         budget = float(self.boot_timeout) if timeout is None else float(timeout)
         if check_boot_hook:
-            # Shipped desktop images opt in via /etc/quicksand/desktop-readiness
-            # alongside /etc/quicksand/boot so custom display-enabled images
-            # (or hooks that merely clean up /run/quicksand/desktop-ready) are
-            # never forced into an unrelated readiness wait.
+            # Shipped OCI desktop images opt in via /etc/quicksand/desktop-readiness
+            # alongside /etc/quicksand/boot. Restored saves from previously
+            # installed desktop wheels (which predate the opt-in file) are also
+            # recognized when /etc/quicksand/boot touches desktop-ready.
+            probe_script = (
+                "[ -f /etc/quicksand/desktop-readiness ] && [ -x /etc/quicksand/boot ] && exit 0; "
+                if allow_legacy_save_hook
+                else "[ -f /etc/quicksand/desktop-readiness ] && [ -x /etc/quicksand/boot ]"
+            )
+            if allow_legacy_save_hook:
+                probe_script += (
+                    "[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ] || exit 1; "
+                    'while IFS= read -r line || [ -n "$line" ]; do '
+                    'case "$line" in *touch*/run/quicksand/desktop-ready*) exit 0;; esac; '
+                    "done < /etc/quicksand/boot; exit 1"
+                )
             probe = await self.execute(
-                [
-                    "/bin/sh",
-                    "-c",
-                    "[ -f /etc/quicksand/desktop-readiness ] && [ -x /etc/quicksand/boot ]",
-                ],
+                ["/bin/sh", "-c", probe_script],
                 timeout=min(30.0, max(10.0, budget)),
             )
             if probe.exit_code == 1:

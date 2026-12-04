@@ -2068,11 +2068,15 @@ async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(mon
         await sb.start()
         assert not cleaned_up
         assert not saved
-        assert len(seen_calls) == 2
-        probe_cmd, probe_timeout = seen_calls[0]
-        wait_cmd, wait_timeout = seen_calls[1]
-        assert isinstance(probe_cmd, list) and probe_cmd[:2] == ["/bin/sh", "-c"]
-        assert probe_timeout == 30.0
+        if source == "package":
+            assert len(seen_calls) == 1
+            wait_cmd, wait_timeout = seen_calls[0]
+        else:
+            assert len(seen_calls) == 2
+            probe_cmd, probe_timeout = seen_calls[0]
+            wait_cmd, wait_timeout = seen_calls[1]
+            assert isinstance(probe_cmd, list) and probe_cmd[:2] == ["/bin/sh", "-c"]
+            assert probe_timeout == 30.0
         assert isinstance(wait_cmd, str) and "/run/quicksand/desktop-ready" in wait_cmd
         assert wait_timeout == 750.0
 
@@ -2083,10 +2087,10 @@ async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(mon
             cleaned_up = False
             call_idx = 0
 
-            async def _fake_exec_fail(cmd, _exit=wait_exit, **kwargs):
+            async def _fake_exec_fail(cmd, _exit=wait_exit, _src=source, **kwargs):
                 nonlocal call_idx
                 call_idx += 1
-                if call_idx == 1:
+                if _src != "package" and call_idx == 1:
                     return SimpleNamespace(exit_code=0, stdout="", stderr="")
                 return SimpleNamespace(exit_code=_exit, stdout="", stderr="timed out")
 

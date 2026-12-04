@@ -219,7 +219,12 @@ def build_image_oci(
 
         cmd.append(str(ctx_dir))
         print(f"Building {image_repo} ({platform})...", flush=True)
-        subprocess.run(cmd, check=True)
+        proc = subprocess.run(cmd, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Docker buildx build failed for {image_repo} ({platform}) "
+                f"with exit code {proc.returncode}"
+            )
 
         if not push_by_digest:
             return None
@@ -528,13 +533,15 @@ def _get_published_latest_revisions(
     auth_user: str | None = None,
     auth_credential: str | None = None,
     timeout: float = 30.0,
-) -> set[str]:
+) -> tuple[set[str], list[str]]:
     """Query GHCR for the ``org.opencontainers.image.revision`` currently serving ``:latest``.
 
-    Returns the set of Git commit SHAs currently pointed to by ``:latest`` across
-    all published Quicksand OCI images. Images whose ``:latest`` tag does not yet
-    exist (HTTP 404) are skipped; unexpected registry or auth errors raise so we
-    fail closed rather than silently overwriting ``:latest``.
+    Returns ``(revisions, unverified_images)`` across all published Quicksand
+    OCI images. Images whose ``:latest`` tag does not yet exist (HTTP 404) are
+    skipped (bootstrap). If an image's ``:latest`` tag exists (HTTP 200) but its
+    runnable platform manifests have no valid ``org.opencontainers.image.revision``
+    label, that image is reported in ``unverified_images`` so callers refuse to
+    overwrite ``:latest`` without proving ancestry.
     """
     host, _, namespace = registry.strip().rstrip("/").partition("/")
     if not host or not namespace:
@@ -546,6 +553,7 @@ def _get_published_latest_revisions(
         token_headers["Authorization"] = f"Basic {encoded}"
 
     revisions: set[str] = set()
+    unverified: list[str] = []
     for name in sorted(OCI_IMAGES):
         repo = f"{namespace}/{name}".lower()
         token_url = (
@@ -574,32 +582,54 @@ def _get_published_latest_revisions(
                 continue
             raise RuntimeError(f"Failed to inspect {host}/{repo}:latest (HTTP {exc.code})") from exc
 
-        if isinstance(manifest.get("manifests"), list) and manifest["manifests"]:
-            sub_digest = manifest["manifests"][0].get("digest", "")
-            if not _DIGEST_RE.match(sub_digest):
-                raise RuntimeError(f"Unexpected child manifest digest for {host}/{repo}:latest")
-            quoted_sub = urllib.parse.quote(sub_digest, safe="")
-            sub_url = f"https://{host}/v2/{repo}/manifests/{quoted_sub}"
+        leaf_manifests: list[dict[str, Any]] = []
+        if isinstance(manifest.get("manifests"), list):
+            runnable = [
+                entry
+                for entry in manifest["manifests"]
+                if isinstance(entry, dict)
+                and (entry.get("platform") or {}).get("os") == "linux"
+                and (entry.get("platform") or {}).get("architecture") in REQUIRED_ARCHES
+            ]
+            for entry in runnable:
+                sub_digest = entry.get("digest", "")
+                if not _DIGEST_RE.match(sub_digest):
+                    unverified.append(f"{host}/{repo}:latest")
+                    leaf_manifests = []
+                    break
+                quoted_sub = urllib.parse.quote(sub_digest, safe=":")
+                sub_url = f"https://{host}/v2/{repo}/manifests/{quoted_sub}"
+                with urllib.request.urlopen(
+                    urllib.request.Request(sub_url, headers=auth_headers), timeout=timeout
+                ) as resp:
+                    leaf_manifests.append(json.loads(resp.read().decode("utf-8")))
+        else:
+            leaf_manifests.append(manifest)
+
+        image_revs: set[str] = set()
+        for leaf in leaf_manifests:
+            config_digest = (leaf.get("config") or {}).get("digest", "")
+            if not _DIGEST_RE.match(config_digest):
+                continue
+            quoted_cfg = urllib.parse.quote(config_digest, safe=":")
+            blob_url = f"https://{host}/v2/{repo}/blobs/{quoted_cfg}"
             with urllib.request.urlopen(
-                urllib.request.Request(sub_url, headers=auth_headers), timeout=timeout
+                urllib.request.Request(blob_url, headers={"Authorization": f"Bearer {bearer}"}),
+                timeout=timeout,
             ) as resp:
-                manifest = json.loads(resp.read().decode("utf-8"))
+                config = json.loads(resp.read().decode("utf-8"))
+            labels = (config.get("config") or {}).get("Labels") or {}
+            rev = str(labels.get("org.opencontainers.image.revision") or "").strip().lower()
+            if _GIT_SHA_RE.match(rev):
+                image_revs.add(rev)
 
-        config_digest = (manifest.get("config") or {}).get("digest", "")
-        if not _DIGEST_RE.match(config_digest):
-            continue
-        blob_url = f"https://{host}/v2/{repo}/blobs/{urllib.parse.quote(config_digest, safe='')}"
-        with urllib.request.urlopen(
-            urllib.request.Request(blob_url, headers={"Authorization": f"Bearer {bearer}"}),
-            timeout=timeout,
-        ) as resp:
-            config = json.loads(resp.read().decode("utf-8"))
-        labels = (config.get("config") or {}).get("Labels") or {}
-        rev = str(labels.get("org.opencontainers.image.revision") or "").strip().lower()
-        if _GIT_SHA_RE.match(rev):
-            revisions.add(rev)
+        if not image_revs:
+            if f"{host}/{repo}:latest" not in unverified:
+                unverified.append(f"{host}/{repo}:latest")
+        else:
+            revisions.update(image_revs)
 
-    return revisions
+    return revisions, unverified
 
 
 def filter_stale_latest_tags(
@@ -614,10 +644,10 @@ def filter_stale_latest_tags(
     """Prevent an older or diverged build from rolling ``latest`` backwards.
 
     1. When *registry* is provided, inspects the revision currently serving
-       ``:latest`` on GHCR and verifies it is an ancestor of ``HEAD``
-       (``git merge-base --is-ancestor <rev> HEAD``). This catches both older
-       runs on the same branch AND diverged maintenance/release branches or
-       prior publishes whose Git marker tag failed to push.
+       ``:latest`` on GHCR across runnable platform manifests and verifies it
+       is an ancestor of ``HEAD`` (``git merge-base --is-ancestor <rev> HEAD``).
+       If an existing ``:latest`` tag's revision cannot be established, ``latest``
+       is stripped rather than overwritten blindly.
     2. Also checks ``git tag --contains HEAD --list oci-images/sha-*`` as
        defense in depth against newer descendant markers.
 
@@ -641,11 +671,14 @@ def filter_stale_latest_tags(
     )
 
     if registry:
-        published_revs = _get_published_latest_revisions(
+        published_revs, unverified = _get_published_latest_revisions(
             registry=registry,
             auth_user=auth_user,
             auth_credential=auth_credential,
         )
+        if unverified:
+            filtered = [t for t in tags if t != "latest"]
+            return filtered, False
         for rev in sorted(published_revs):
             if rev == head_sha:
                 continue

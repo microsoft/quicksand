@@ -1129,6 +1129,12 @@ def _build_ext4_qcow2_via_vm(
 
 def _image_cache_dir(cache_root: Path, manifest_digest: str) -> Path:
     safe_digest = manifest_digest.replace(":", "-")
+    return cache_root / "images" / f"v{_OCI_CONVERTER_VERSION}" / safe_digest
+
+
+def _legacy_image_cache_dir(cache_root: Path, manifest_digest: str) -> Path:
+    """Return the pre-v2 OCI cache path kept intact for existing saves."""
+    safe_digest = manifest_digest.replace(":", "-")
     return cache_root / "images" / safe_digest
 
 
@@ -1229,23 +1235,40 @@ def pull_oci_image(
             )
         except httpx.TransportError as e:
             # Offline resilience: only on transport/network errors, reuse a
-            # previously resolved cached image if still complete on disk.
+            # previously resolved cached image (v2 or legacy v1) if complete.
+            if not force and parsed.digest is not None:
+                legacy_direct = _legacy_image_cache_dir(root, parsed.digest)
+                if _is_cached_image_ready(
+                    legacy_direct, expected_arch=target_arch, allow_legacy=True
+                ):
+                    logger.warning(
+                        "Registry unreachable for %s (%s); using legacy cached image %s",
+                        ref,
+                        e,
+                        parsed.digest,
+                    )
+                    return legacy_direct
             if not force and tag_ptr.is_file():
                 try:
                     saved = json.loads(tag_ptr.read_text(encoding="utf-8"))
                     cached_digest = saved.get("digest")
                     if isinstance(cached_digest, str):
-                        fallback_dir = _image_cache_dir(root, cached_digest)
-                        if _is_cached_image_ready(
-                            fallback_dir, expected_arch=target_arch, allow_legacy=True
+                        for candidate, allow_legacy in (
+                            (_image_cache_dir(root, cached_digest), False),
+                            (_legacy_image_cache_dir(root, cached_digest), True),
                         ):
-                            logger.warning(
-                                "Registry unreachable for %s (%s); using cached image %s",
-                                ref,
-                                e,
-                                cached_digest,
-                            )
-                            return fallback_dir
+                            if _is_cached_image_ready(
+                                candidate,
+                                expected_arch=target_arch,
+                                allow_legacy=allow_legacy,
+                            ):
+                                logger.warning(
+                                    "Registry unreachable for %s (%s); using cached image %s",
+                                    ref,
+                                    e,
+                                    cached_digest,
+                                )
+                                return candidate
                 except (OSError, ValueError) as cache_err:
                     logger.debug(
                         "Failed to read cached OCI tag pointer %s: %s",

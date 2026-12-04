@@ -76,7 +76,7 @@ def test_build_image_oci_push_by_digest_forwards_indexes_and_records_digest(tmp_
     captured_cmd: list[str] = []
 
     def _fake_run(cmd, *, check):
-        assert check is True
+        assert check is False
         captured_cmd.extend(cmd)
         meta_idx = cmd.index("--metadata-file") + 1
         Path(cmd[meta_idx]).write_text(json.dumps({"containerimage.digest": digest}))
@@ -309,7 +309,9 @@ def test_filter_stale_latest_tags_prevents_rollback():
     # Only our own marker + older ancestor serving :latest -> allow promotion.
     with (
         patch.object(build_oci_image.subprocess, "run", side_effect=_run_factory(ancestor_ok=True)),
-        patch.object(build_oci_image, "_get_published_latest_revisions", return_value={older_sha}),
+        patch.object(
+            build_oci_image, "_get_published_latest_revisions", return_value=({older_sha}, [])
+        ),
     ):
         out_tags, promote = build_oci_image.filter_stale_latest_tags(
             tags=tags, sha_tag="sha-aaa1111", registry="ghcr.io/microsoft/quicksand"
@@ -323,7 +325,22 @@ def test_filter_stale_latest_tags_prevents_rollback():
             build_oci_image.subprocess, "run", side_effect=_run_factory(ancestor_ok=False)
         ),
         patch.object(
-            build_oci_image, "_get_published_latest_revisions", return_value={diverged_sha}
+            build_oci_image, "_get_published_latest_revisions", return_value=({diverged_sha}, [])
+        ),
+    ):
+        out_tags, promote = build_oci_image.filter_stale_latest_tags(
+            tags=tags, sha_tag="sha-aaa1111", registry="ghcr.io/microsoft/quicksand"
+        )
+    assert out_tags == ["0.16.0", "sha-aaa1111"]
+    assert promote is False
+
+    # Existing :latest with unverifiable revision (missing/malformed label) -> strip latest.
+    with (
+        patch.object(build_oci_image.subprocess, "run", side_effect=_run_factory(ancestor_ok=True)),
+        patch.object(
+            build_oci_image,
+            "_get_published_latest_revisions",
+            return_value=(set(), ["ghcr.io/microsoft/quicksand/agent:latest"]),
         ),
     ):
         out_tags, promote = build_oci_image.filter_stale_latest_tags(
@@ -342,7 +359,7 @@ def test_filter_stale_latest_tags_prevents_rollback():
                 tag_stdout="oci-images/sha-bbb2222\noci-images/sha-aaa1111\n",
             ),
         ),
-        patch.object(build_oci_image, "_get_published_latest_revisions", return_value=set()),
+        patch.object(build_oci_image, "_get_published_latest_revisions", return_value=(set(), [])),
     ):
         out_tags, promote = build_oci_image.filter_stale_latest_tags(
             tags=tags, sha_tag="sha-aaa1111", registry="ghcr.io/microsoft/quicksand"
@@ -358,6 +375,76 @@ def test_filter_stale_latest_tags_prevents_rollback():
     )
     assert out_tags == ["0.16.0a1", "sha-aaa1111"]
     assert promote is False
+
+
+def test_get_published_latest_revisions_skips_attestations_and_flags_unlabeled():
+    class _FakeResp:
+        def __init__(self, body: dict) -> None:
+            self._body = json.dumps(body).encode()
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    att_digest = "sha256:" + "1" * 64
+    amd_digest = "sha256:" + "2" * 64
+    cfg_digest = "sha256:" + "3" * 64
+    valid_rev = "a" * 40
+
+    def _index_with_attestation_first(req, *, timeout=30.0):
+        url = req if isinstance(req, str) else req.full_url
+        if "/token?" in url:
+            return _FakeResp({"token": "tok"})
+        if url.endswith("/manifests/latest"):
+            return _FakeResp(
+                {
+                    "manifests": [
+                        {
+                            "digest": att_digest,
+                            "platform": {"os": "unknown", "architecture": "unknown"},
+                        },
+                        {
+                            "digest": amd_digest,
+                            "platform": {"os": "linux", "architecture": "amd64"},
+                        },
+                    ]
+                }
+            )
+        if amd_digest in url:
+            return _FakeResp({"config": {"digest": cfg_digest}})
+        if cfg_digest in url:
+            if "/agent/" in url:
+                return _FakeResp({"config": {"Labels": {}}})  # missing revision!
+            return _FakeResp(
+                {"config": {"Labels": {"org.opencontainers.image.revision": valid_rev}}}
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    with patch.object(
+        build_oci_image.urllib.request, "urlopen", side_effect=_index_with_attestation_first
+    ):
+        revs, unverified = build_oci_image._get_published_latest_revisions()
+    assert revs == {valid_rev}
+    assert unverified == ["ghcr.io/microsoft/quicksand/agent:latest"]
+
+
+def test_build_image_oci_error_redacts_secret_path(monkeypatch):
+    monkeypatch.setenv("PIP_INDEX_URL", "https://user:pass@example.test/simple/")
+    failed = subprocess.CompletedProcess(["docker"], 1)
+    with (
+        patch.object(build_oci_image.subprocess, "run", return_value=failed),
+        pytest.raises(RuntimeError) as exc_info,
+    ):
+        build_oci_image.build_image_oci(name="agent", platform="linux/amd64")
+    msg = str(exc_info.value)
+    assert "Docker buildx build failed" in msg
+    assert "python_indexes" not in msg
+    assert "--secret" not in msg
 
 
 def test_release_workflow_skip_to_build_oci_preserves_release_and_publish():
@@ -489,25 +576,120 @@ def test_oci_min_disk_size_label_is_applied_and_capped():
 
 
 def test_oci_cache_readiness_invalidates_legacy_converter_marker(tmp_path):
+    import httpx
     from quicksand_core.qemu.oci import (
         _COMPLETE_MARKER,
         _OCI_CONVERTER_VERSION,
+        _image_cache_dir,
         _is_cached_image_ready,
+        _legacy_image_cache_dir,
+        pull_oci_image,
     )
 
-    img_dir = tmp_path / "cached"
-    img_dir.mkdir()
-    (img_dir / "image.qcow2").write_bytes(b"qcow2")
-    (img_dir / "manifest.json").write_text('{"arch": "amd64"}', encoding="utf-8")
-    (img_dir / _COMPLETE_MARKER).write_text("ok\n", encoding="utf-8")
+    digest = "sha256:" + "a" * 64
+    v2_dir = _image_cache_dir(tmp_path, digest)
+    legacy_dir = _legacy_image_cache_dir(tmp_path, digest)
+    assert v2_dir != legacy_dir
+    assert f"v{_OCI_CONVERTER_VERSION}" in v2_dir.parts
 
-    # Legacy ("ok") converted disk must trigger online rebuild while remaining usable offline.
-    assert _is_cached_image_ready(img_dir, expected_arch="amd64") is False
-    assert _is_cached_image_ready(img_dir, expected_arch="amd64", allow_legacy=True) is True
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "image.qcow2").write_bytes(b"legacy-qcow2")
+    (legacy_dir / "manifest.json").write_text('{"arch": "amd64"}', encoding="utf-8")
+    (legacy_dir / _COMPLETE_MARKER).write_text("ok\n", encoding="utf-8")
 
-    (img_dir / _COMPLETE_MARKER).write_text(f"{_OCI_CONVERTER_VERSION}\n", encoding="utf-8")
-    assert _is_cached_image_ready(img_dir, expected_arch="amd64") is True
-    assert _is_cached_image_ready(img_dir, expected_arch="arm64") is False
+    # Legacy ("ok") disk triggers online v2 rebuild while staying usable offline.
+    assert _is_cached_image_ready(legacy_dir, expected_arch="amd64") is False
+    assert _is_cached_image_ready(legacy_dir, expected_arch="amd64", allow_legacy=True) is True
+
+    # Offline fallback for a digest-pinned ref first pulled by tag (no tag pointer for @sha256:...)
+    # must find the legacy cache directory.
+    def _offline_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(_offline_handler)) as offline_client:
+        result = pull_oci_image(
+            f"ghcr.io/microsoft/quicksand/agent@{digest}",
+            arch="amd64",
+            cache_root=tmp_path,
+            http_client=offline_client,
+        )
+    assert result == legacy_dir
+    assert (legacy_dir / "image.qcow2").read_bytes() == b"legacy-qcow2"
+
+    v2_dir.mkdir(parents=True)
+    (v2_dir / "image.qcow2").write_bytes(b"v2-qcow2")
+    (v2_dir / "manifest.json").write_text('{"arch": "amd64"}', encoding="utf-8")
+    (v2_dir / _COMPLETE_MARKER).write_text(f"{_OCI_CONVERTER_VERSION}\n", encoding="utf-8")
+    assert _is_cached_image_ready(v2_dir, expected_arch="amd64") is True
+    assert _is_cached_image_ready(v2_dir, expected_arch="arm64") is False
+
+
+@pytest.mark.asyncio
+async def test_legacy_desktop_wheel_and_save_readiness_behavior(tmp_path, monkeypatch):
+    from typing import Literal
+
+    from quicksand_core._types import ResolvedImage
+    from quicksand_core.sandbox import Sandbox
+
+    disk = tmp_path / "image.qcow2"
+    disk.write_bytes(b"disk")
+    overlay = tmp_path / "overlay.qcow2"
+    overlay.write_bytes(b"overlay")
+
+    async def _noop(*a, **kw):
+        return None
+
+    def _make_sb(
+        source: Literal["local", "package"] | None,
+        name: str,
+        chain: list[Path],
+        *,
+        is_save: bool = False,
+    ) -> Sandbox:
+        sb = Sandbox(image=name, enable_display=True)
+        sb._image = ResolvedImage(name=name, chain=chain, source=source, is_save=is_save)
+        monkeypatch.setattr(sb, "_resolve_image", lambda: None)
+        monkeypatch.setattr(sb, "_detect_accelerator", lambda: None)
+        monkeypatch.setattr(sb, "_load_runtime", lambda: None)
+        monkeypatch.setattr(sb, "_setup_disk", lambda: None)
+        monkeypatch.setattr(sb, "_launch_process", lambda: None)
+        monkeypatch.setattr(sb, "_connect_to_guest_agent", _noop)
+        monkeypatch.setattr(sb, "_get_console_output", lambda max_bytes=16000: "")
+        monkeypatch.setattr(sb, "_parse_boot_sub_phases", lambda timing: None)
+        monkeypatch.setattr(sb, "_connect_to_qmp", _noop)
+        monkeypatch.setattr(sb, "_verify_live_base_after_boot", lambda: None)
+        monkeypatch.setattr(sb, "_post_boot_setup", _noop)
+        return sb
+
+    # 1. Legacy installed desktop wheel waits directly without opt-in probe.
+    pkg_sb = _make_sb("package", "ubuntu-desktop", [disk])
+    pkg_cmds: list[object] = []
+
+    async def _pkg_exec(cmd, *a, **kw):
+        pkg_cmds.append(cmd)
+        return SimpleNamespace(exit_code=0, stdout="", stderr="")
+
+    monkeypatch.setattr(pkg_sb, "execute", _pkg_exec)
+    await pkg_sb.start()
+    assert len(pkg_cmds) == 1
+    assert isinstance(pkg_cmds[0], str)
+    assert "while [ ! -f /run/quicksand/desktop-ready ]" in pkg_cmds[0]
+
+    # 2. Restored save checks opt-in marker OR `touch .../desktop-ready` (never matches `rm -f`).
+    save_sb = _make_sb("local", "my-save", [disk, overlay], is_save=True)
+    save_cmds: list[object] = []
+
+    async def _save_exec(cmd, *a, **kw):
+        save_cmds.append(cmd)
+        return SimpleNamespace(exit_code=0, stdout="", stderr="")
+
+    monkeypatch.setattr(save_sb, "execute", _save_exec)
+    await save_sb.start()
+    assert len(save_cmds) == 2
+    probe = save_cmds[0]
+    assert isinstance(probe, list) and probe[:2] == ["/bin/sh", "-c"]
+    assert "/etc/quicksand/desktop-readiness" in str(probe[2])
+    assert "*touch*/run/quicksand/desktop-ready*" in str(probe[2])
 
 
 def test_desktop_dockerfiles_opt_in_to_desktop_readiness():
