@@ -759,3 +759,56 @@ class TestPlatformFixes:
         assert sb._netstack is None
         assert sb._smb_server is None
         assert sb._starting is False
+
+    @pytest.mark.asyncio
+    async def test_stop_during_start_cancels_boot_and_cleans_up(self, tmp_path: Path):
+        """Calling stop() concurrently with start() cancels boot and cleans up idempotently."""
+        import asyncio
+        import threading
+
+        sb = Sandbox(image="alpine")
+        step_entered = threading.Event()
+        release_step = threading.Event()
+        events: list[str] = []
+
+        def _slow_setup_disk() -> None:
+            events.append("setup_enter")
+            step_entered.set()
+            release_step.wait(timeout=5.0)
+            work = tmp_path / "boot-in-flight"
+            work.mkdir(exist_ok=True)
+            sb._temp_dir = work
+            events.append("setup_exit")
+
+        orig_cleanup = sb._cleanup
+
+        async def _tracking_cleanup() -> None:
+            events.append("cleanup_enter")
+            await orig_cleanup()
+            events.append("cleanup_exit")
+
+        with (
+            patch.object(sb, "_resolve_image"),
+            patch.object(sb, "_detect_accelerator"),
+            patch.object(sb, "_load_runtime"),
+            patch.object(sb, "_setup_disk", side_effect=_slow_setup_disk),
+            patch.object(sb, "_cleanup", side_effect=_tracking_cleanup),
+        ):
+            t_start = asyncio.create_task(sb.start())
+            await asyncio.to_thread(step_entered.wait, 5.0)
+
+            t_stop = asyncio.create_task(sb.stop())
+            await asyncio.sleep(0.02)
+            assert sb._launch_cancelled.is_set()
+            assert not t_stop.done()
+
+            release_step.set()
+            await t_stop
+            with pytest.raises(asyncio.CancelledError):
+                await t_start
+
+        assert events == ["setup_enter", "setup_exit", "cleanup_enter", "cleanup_exit"]
+        assert sb._starting is False
+        assert sb._start_task is None
+        assert sb._temp_dir is None
+        assert not (tmp_path / "boot-in-flight").exists()

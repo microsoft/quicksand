@@ -436,6 +436,10 @@ class NetworkPolicy(BaseModel):
 
     Note: ``quicksand-net`` forwards TCP and UDP egress (including DNS) in userspace
     and responds to guest-local ICMP, but does not proxy external ICMP echo (``ping``).
+    Even under ``FULL``, guest DNS answers for ``A`` queries return synthetic
+    ``198.18.0.0/15`` Fake-IP addresses and ``AAAA`` queries return empty ``NOERROR``
+    answers (while the host dials the real resolved IPv4/IPv6 addresses transparently),
+    so live policy switches can still attribute and revoke flows by domain.
     Host loopback/unspecified targets (``127.0.0.0/8``, ``0.0.0.0/8``, ``::1``,
     ``::``, including via DNS such as ``localhost`` or NAT64) and unregistered
     destinations inside the virtual guest subnet ``10.0.2.0/24`` (including virtual

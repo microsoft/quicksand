@@ -27,20 +27,20 @@ import (
 )
 
 const (
-	udpPollInterval             = 5 * time.Second
-	defaultUDPIdleTimeout       = 30 * time.Second
-	defaultTCPIdleTimeout       = 5 * time.Minute
-	httpKeepAliveTimeout        = 60 * time.Second
-	httpRequestBodyIdleTimeout  = 30 * time.Second
-	httpResponseHeaderTimeout   = 30 * time.Second
-	httpResponseBodyIdleTimeout = 60 * time.Second
-	httpExpectContinueTimeout   = 1 * time.Second
-	defaultUpstreamDialTimeout  = 15 * time.Second
-	maxHTTPResponseHeaderBytes  = 64 * 1024
-	maxHTTPInterimResponses     = 8
-	nat64ProbeTimeout           = 2 * time.Second
-	nat64ProbeSuccessTTL        = 5 * time.Minute
-	nat64ProbeErrTTL            = 10 * time.Second
+	udpPollInterval                  = 5 * time.Second
+	defaultUDPIdleTimeout            = 30 * time.Second
+	defaultTCPIdleTimeout            = 0 // Disabled by default (matches SLIRP); bounded by MaxTCPFlows + keepalives + policy revocation.
+	httpKeepAliveTimeout             = 60 * time.Second
+	httpRequestBodyIdleTimeout       = 30 * time.Second
+	defaultHTTPResponseHeaderTimeout = 0 // Disabled by default so slow/long-poll plain HTTP is not aborted; bounded by MaxTCPFlows + policy revocation.
+	httpResponseBodyIdleTimeout      = 60 * time.Second
+	httpExpectContinueTimeout        = 1 * time.Second
+	defaultUpstreamDialTimeout       = 15 * time.Second
+	maxHTTPResponseHeaderBytes       = 64 * 1024
+	maxHTTPInterimResponses          = 8
+	nat64ProbeTimeout                = 2 * time.Second
+	nat64ProbeSuccessTTL             = 5 * time.Minute
+	nat64ProbeErrTTL                 = 10 * time.Second
 )
 
 type nat64ProbeCall struct {
@@ -142,17 +142,18 @@ func (f *activeFlow) closeFlow() {
 // EgressHandler enforces egress policy on all guest-originated TCP and UDP flows
 // and routes internal guest_forwards (SMB mount tunnel + Forward(Guest, Host)).
 type EgressHandler struct {
-	policy                  *PolicyEngine
-	fakeIPs                 *FakeIPPool
-	resolver                HostResolver
-	guestSubnet             netip.Prefix
-	guestForwards           map[guestFwdKey]GuestForward
-	dialCtx                 DialContextFunc
-	upstreamDialTimeout     time.Duration
-	tcpIdleTimeout          time.Duration
-	expectContinueTimeout   time.Duration
-	requestBodyIdleTimeout  time.Duration
-	responseBodyIdleTimeout time.Duration
+	policy                    *PolicyEngine
+	fakeIPs                   *FakeIPPool
+	resolver                  HostResolver
+	guestSubnet               netip.Prefix
+	guestForwards             map[guestFwdKey]GuestForward
+	dialCtx                   DialContextFunc
+	upstreamDialTimeout       time.Duration
+	tcpIdleTimeout            time.Duration
+	expectContinueTimeout     time.Duration
+	requestBodyIdleTimeout    time.Duration
+	httpResponseHeaderTimeout time.Duration
+	responseBodyIdleTimeout   time.Duration
 
 	baseCtx    context.Context
 	cancelBase context.CancelFunc
@@ -175,17 +176,18 @@ type EgressHandler struct {
 
 // EgressOptions configures resource limits and dial overrides for EgressHandler.
 type EgressOptions struct {
-	MaxTCPFlows             int
-	MaxUDPFlows             int
-	MaxGuestFwdFlows        int
-	MaxSMBFwdFlows          int
-	GuestSubnet             netip.Prefix
-	DialContext             DialContextFunc
-	UpstreamDialTimeout     time.Duration
-	TCPIdleTimeout          time.Duration
-	ExpectContinueTimeout   time.Duration
-	RequestBodyIdleTimeout  time.Duration
-	ResponseBodyIdleTimeout time.Duration
+	MaxTCPFlows               int
+	MaxUDPFlows               int
+	MaxGuestFwdFlows          int
+	MaxSMBFwdFlows            int
+	GuestSubnet               netip.Prefix
+	DialContext               DialContextFunc
+	UpstreamDialTimeout       time.Duration
+	TCPIdleTimeout            time.Duration
+	ExpectContinueTimeout     time.Duration
+	RequestBodyIdleTimeout    time.Duration
+	HTTPResponseHeaderTimeout time.Duration
+	ResponseBodyIdleTimeout   time.Duration
 }
 
 // NewEgressHandler constructs an EgressHandler with compiled guest-forward lookup
@@ -224,6 +226,10 @@ func NewEgressHandler(
 	if reqBodyIdleTimeout <= 0 {
 		reqBodyIdleTimeout = httpRequestBodyIdleTimeout
 	}
+	respHeaderTimeout := opt.HTTPResponseHeaderTimeout
+	if respHeaderTimeout <= 0 {
+		respHeaderTimeout = defaultHTTPResponseHeaderTimeout
+	}
 	bodyIdleTimeout := opt.ResponseBodyIdleTimeout
 	if bodyIdleTimeout <= 0 {
 		bodyIdleTimeout = httpResponseBodyIdleTimeout
@@ -258,24 +264,25 @@ func NewEgressHandler(
 	}
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 	return &EgressHandler{
-		policy:                  policy,
-		fakeIPs:                 fakeIPs,
-		resolver:                resolver,
-		guestSubnet:             guestSubnet,
-		guestForwards:           fwdMap,
-		dialCtx:                 dialFn,
-		upstreamDialTimeout:     upstreamDialTimeout,
-		tcpIdleTimeout:          tcpIdleTimeout,
-		expectContinueTimeout:   expectTimeout,
-		requestBodyIdleTimeout:  reqBodyIdleTimeout,
-		responseBodyIdleTimeout: bodyIdleTimeout,
-		baseCtx:                 baseCtx,
-		cancelBase:              cancelBase,
-		tcpSem:                  make(chan struct{}, opt.MaxTCPFlows),
-		udpSem:                  make(chan struct{}, opt.MaxUDPFlows),
-		guestFwdSem:             make(chan struct{}, opt.MaxGuestFwdFlows),
-		smbFwdSem:               make(chan struct{}, opt.MaxSMBFwdFlows),
-		activeFlows:             make(map[uint64]*activeFlow),
+		policy:                    policy,
+		fakeIPs:                   fakeIPs,
+		resolver:                  resolver,
+		guestSubnet:               guestSubnet,
+		guestForwards:             fwdMap,
+		dialCtx:                   dialFn,
+		upstreamDialTimeout:       upstreamDialTimeout,
+		tcpIdleTimeout:            tcpIdleTimeout,
+		expectContinueTimeout:     expectTimeout,
+		requestBodyIdleTimeout:    reqBodyIdleTimeout,
+		httpResponseHeaderTimeout: respHeaderTimeout,
+		responseBodyIdleTimeout:   bodyIdleTimeout,
+		baseCtx:                   baseCtx,
+		cancelBase:                cancelBase,
+		tcpSem:                    make(chan struct{}, opt.MaxTCPFlows),
+		udpSem:                    make(chan struct{}, opt.MaxUDPFlows),
+		guestFwdSem:               make(chan struct{}, opt.MaxGuestFwdFlows),
+		smbFwdSem:                 make(chan struct{}, opt.MaxSMBFwdFlows),
+		activeFlows:               make(map[uint64]*activeFlow),
 	}
 }
 
@@ -1886,11 +1893,14 @@ func (h *EgressHandler) proxyInspectedHTTP(
 					abortConn()
 					return
 				}
-				// Bound how long the origin may remain silent after the upload ends.
-				// Do not abort immediately on non-timeout upload errors: the origin may
-				// have already written an early final response (e.g. 413) before closing.
-				respTimer = time.NewTimer(httpResponseHeaderTimeout)
-				respTimeoutCh = respTimer.C
+				// Optionally bound how long the origin may remain silent after the upload ends
+				// when HTTPResponseHeaderTimeout is configured. Do not abort immediately on
+				// non-timeout upload errors: the origin may have already written an early
+				// final response (e.g. 413) before closing.
+				if h.httpResponseHeaderTimeout > 0 {
+					respTimer = time.NewTimer(h.httpResponseHeaderTimeout)
+					respTimeoutCh = respTimer.C
+				}
 			case <-respTimeoutCh:
 				abortConn()
 				return

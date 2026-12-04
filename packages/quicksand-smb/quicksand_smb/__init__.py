@@ -1,9 +1,11 @@
 """quicksand-smb: Pure-Python SMB3 server for host-guest directory mounts.
 
-The dispatch loop serves a single connection over either transport:
+The dispatch loop serves connections over three transports:
 
 - stdin/stdout (inetd-style), spawned per-connection by QEMU's guestfwd
-  mechanism (macOS/Linux), via :func:`serve_stdio`; or
+  mechanism (legacy SLIRP), via :func:`serve_stdio`;
+- a dedicated per-sandbox Unix domain socket process (macOS/Linux with
+  ``quicksand-net``), via :func:`serve_unix_socket`; or
 - a connected socket, used by a persistent loopback TCP listener (Windows),
   via :func:`serve_socket`.
 
@@ -11,24 +13,34 @@ No auth, no external deps.
 
 Usage:
     python -m quicksand_smb --config /path/to/config.json
+    python -m quicksand_smb --config /path/to/config.json --unix-socket /tmp/smb.sock
 
 Public API:
-    ShareConfig   — per-share grant configuration
-    SMBConfig     — share configuration
-    config_lock   — shared lock for config updates and SMB operations
-    serve_stdio   — serve one connection over stdin/stdout
-    serve_socket  — serve one connection over a connected socket
+    ShareConfig       — per-share grant configuration
+    SMBConfig         — share configuration
+    config_lock       — shared lock for config updates and SMB operations
+    serve_stdio       — serve one connection over stdin/stdout
+    serve_socket      — serve one connection over a connected socket
+    serve_unix_socket — serve concurrent connections over a mode-0600 AF_UNIX socket
 """
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import logging
+import os
+import signal
 import socket
 import struct
+import sys
+import threading
+import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import TextIO
 
 from ._config import ShareConfig, SMBConfig, config_lock
 from ._files import (
@@ -473,7 +485,7 @@ def serve_socket(
     """Serve one connection over a connected socket.
 
     Runs until the peer closes the socket. Used by the persistent listener
-    (TCP on Windows, Unix domain socket on macOS/Linux).
+    (TCP on Windows, dedicated Unix socket subprocess on macOS/Linux).
     """
     _serve_loop(
         lambda: read_frame_from_sock(sock, max_frame_size=max_frame_size),
@@ -483,3 +495,198 @@ def serve_socket(
         fd_budget=fd_budget,
         max_response_size=max_frame_size,
     )
+
+
+_TRANSIENT_ACCEPT_ERRNOS = frozenset(
+    code
+    for name in (
+        "EMFILE",
+        "ENFILE",
+        "ENOBUFS",
+        "ENOMEM",
+        "ECONNABORTED",
+        "EAGAIN",
+        "EWOULDBLOCK",
+        "EINTR",
+    )
+    if (code := getattr(errno, name, None)) is not None
+)
+
+
+def serve_unix_socket(
+    socket_path: str | Path,
+    config: SMBConfig,
+    config_path: str | None = None,
+    *,
+    max_connections: int = 64,
+    max_open_fds: int | None = None,
+    ready_stream: TextIO | None = None,
+    watch_stdin: bool = False,
+    install_signal_handlers: bool = False,
+) -> None:
+    """Serve concurrent SMB3 connections over a private mode-0600 AF_UNIX socket.
+
+    Intended to run inside a dedicated per-sandbox subprocess so SMB frame
+    parsing, memory, GIL, and file descriptors stay isolated from the host
+    orchestrator process. When ``watch_stdin`` is True, EOF on ``sys.stdin``
+    triggers clean shutdown (parent death-pact).
+    """
+    sock_path = Path(socket_path)
+    fd_budget = create_server_fd_budget(max_open_fds)
+    stopping = threading.Event()
+    conn_lock = threading.Lock()
+    active_conns: set[socket.socket] = set()
+    conn_threads: set[threading.Thread] = set()
+
+    server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        server_sock.bind(str(sock_path))
+        os.chmod(sock_path, 0o600)
+        server_sock.listen(8)
+        server_sock.settimeout(0.2)
+    except Exception:
+        with contextlib.suppress(OSError):
+            server_sock.close()
+        with contextlib.suppress(OSError):
+            sock_path.unlink()
+        raise
+
+    def _request_stop() -> None:
+        if stopping.is_set():
+            return
+        stopping.set()
+        with contextlib.suppress(OSError):
+            server_sock.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            server_sock.close()
+
+    last_transient_log = 0.0
+    try:
+        if install_signal_handlers and threading.current_thread() is threading.main_thread():
+            for sig_name in ("SIGTERM", "SIGINT"):
+                sig = getattr(signal, sig_name, None)
+                if sig is not None:
+                    signal.signal(sig, lambda _signum, _frame: _request_stop())
+
+        if watch_stdin:
+
+            def _watch_parent_stdin() -> None:
+                try:
+                    stdin_buf = sys.stdin.buffer
+                    while stdin_buf.read(64):
+                        pass
+                except Exception:
+                    pass
+                finally:
+                    _request_stop()
+
+            threading.Thread(
+                target=_watch_parent_stdin,
+                name="quicksand-smb-stdin-watch",
+                daemon=True,
+            ).start()
+
+        if ready_stream is not None:
+            ready_stream.write("READY\n")
+            ready_stream.flush()
+
+        while not stopping.is_set():
+            try:
+                conn, _addr = server_sock.accept()
+            except TimeoutError:
+                continue
+            except OSError as exc:
+                if stopping.is_set():
+                    break
+                if exc.errno in _TRANSIENT_ACCEPT_ERRNOS:
+                    now = time.monotonic()
+                    if now - last_transient_log >= 5.0:
+                        logger.warning(
+                            "SMB Unix server accept() hit transient error (%s); retrying",
+                            exc,
+                        )
+                        last_transient_log = now
+                    stopping.wait(0.05)
+                    continue
+                logger.warning("SMB Unix server accept() stopped on error: %s", exc)
+                break
+
+            with conn_lock:
+                if stopping.is_set() or len(active_conns) >= max_connections:
+                    if not stopping.is_set():
+                        logger.warning(
+                            "SMB Unix server reached max connections (%d); dropping peer",
+                            max_connections,
+                        )
+                    with contextlib.suppress(OSError):
+                        conn.close()
+                    continue
+                active_conns.add(conn)
+
+            def _serve(conn: socket.socket = conn) -> None:
+                try:
+                    conn_cfg = (
+                        SMBConfig.from_json_file(config_path) if config_path is not None else config
+                    )
+                    serve_socket(
+                        conn,
+                        conn_cfg,
+                        config_path=config_path,
+                        fd_budget=fd_budget,
+                    )
+                except Exception as e:
+                    logger.debug("SMB Unix connection handler ended: %s", e)
+                finally:
+                    with contextlib.suppress(OSError):
+                        conn.close()
+                    with conn_lock:
+                        active_conns.discard(conn)
+                        conn_threads.discard(threading.current_thread())
+
+            t = threading.Thread(target=_serve, name="quicksand-smb-conn", daemon=True)
+            with conn_lock:
+                if stopping.is_set():
+                    active_conns.discard(conn)
+                    with contextlib.suppress(OSError):
+                        conn.close()
+                    break
+                conn_threads.add(t)
+            try:
+                t.start()
+            except RuntimeError as exc:
+                with conn_lock:
+                    conn_threads.discard(t)
+                    active_conns.discard(conn)
+                with contextlib.suppress(OSError):
+                    conn.close()
+                now = time.monotonic()
+                if now - last_transient_log >= 5.0:
+                    logger.warning(
+                        "SMB Unix server failed to start worker thread (%s); retrying",
+                        exc,
+                    )
+                    last_transient_log = now
+                stopping.wait(0.05)
+                continue
+    finally:
+        stopping.set()
+        with contextlib.suppress(OSError):
+            server_sock.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            server_sock.close()
+        with conn_lock:
+            conns_to_close = list(active_conns)
+            threads_to_join = list(conn_threads)
+        for conn in conns_to_close:
+            with contextlib.suppress(OSError):
+                conn.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                conn.close()
+        join_deadline = time.monotonic() + 2.0
+        for t in threads_to_join:
+            remaining = join_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            t.join(timeout=remaining)
+        with contextlib.suppress(OSError):
+            sock_path.unlink()

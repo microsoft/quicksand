@@ -6,8 +6,8 @@ Pure-Python SMB3 server for quicksand host-guest directory mounting.
 
 An SMB3 file server supporting three transports:
 
-- **macOS/Linux with `quicksand-net` (default)**: `quicksand-core` runs `QuicksandSMBUnixServer` in-process via `serve_socket` over a private mode-0600 Unix domain socket relayed by `quicksand-net` (`10.0.2.100:445`), opening zero host TCP ports. Because connections share the host Python process's memory and FD space (unlike the per-connection subprocess model), concurrency and descriptor usage are bounded by `max_connections`, hierarchical `OpenFileBudget` caps, and `quicksand-net`'s SMB guest-forward cap.
-- **Windows**: `quicksand-core` runs `QuicksandSMBTCPServer` in-process via `serve_socket` on a persistent loopback-only (`127.0.0.1`) ephemeral TCP listener (also bounded by `max_connections` and `OpenFileBudget`), avoiding Administrator rights.
+- **macOS/Linux with `quicksand-net` (default)**: `quicksand-core` spawns `QuicksandSMBUnixServer` as a dedicated per-sandbox child subprocess (`python -m quicksand_smb --unix-socket ...`) running `serve_unix_socket` over a private mode-0600 Unix domain socket relayed by `quicksand-net` (`10.0.2.100:445`), opening zero host TCP ports while isolating SMB frame parsing, Python GIL, memory, and open FDs from the host orchestrator process (bounded by `max_connections`, hierarchical `OpenFileBudget` caps, and `quicksand-net`'s SMB guest-forward cap).
+- **Windows**: `quicksand-core` runs `QuicksandSMBTCPServer` in-process via `serve_socket` on a persistent loopback-only (`127.0.0.1`) ephemeral TCP listener (bounded by `max_connections` and `OpenFileBudget`), avoiding Administrator rights.
 - **Legacy inetd/stdio (`python -m quicksand_smb`)**: reads/writes on stdin/stdout so QEMU `guestfwd=cmd:` can spawn one process per guest TCP connection.
 
 ## Acceptance Criteria

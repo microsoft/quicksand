@@ -175,10 +175,16 @@ func selectScutilResolvers(resolvers []scutilResolver, qDomain string) (servers 
 	return appendUnique(defaults), false, nil
 }
 
-// parseResolvConf extracts unique nameserver host:53 endpoints from resolv.conf content.
-func parseResolvConf(raw string) []string {
+type resolvConf struct {
+	servers []string
+	useVC   bool
+}
+
+// parseResolvConfDetails extracts unique nameserver host:53 endpoints and
+// resolver options (such as `options use-vc`) from resolv.conf content.
+func parseResolvConfDetails(raw string) resolvConf {
 	seen := make(map[string]struct{})
-	var out []string
+	var cfg resolvConf
 	scanner := bufio.NewScanner(strings.NewReader(raw))
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -186,32 +192,144 @@ func parseResolvConf(raw string) []string {
 			line = line[:idx]
 		}
 		fields := strings.Fields(line)
-		if len(fields) < 2 || fields[0] != "nameserver" {
+		if len(fields) < 2 {
 			continue
 		}
-		if _, err := netip.ParseAddr(fields[1]); err != nil {
-			continue
+		switch fields[0] {
+		case "nameserver":
+			if _, err := netip.ParseAddr(fields[1]); err != nil {
+				continue
+			}
+			ep := net.JoinHostPort(fields[1], "53")
+			if _, dup := seen[ep]; dup {
+				continue
+			}
+			seen[ep] = struct{}{}
+			cfg.servers = append(cfg.servers, ep)
+		case "options":
+			for _, opt := range fields[1:] {
+				if opt == "use-vc" {
+					cfg.useVC = true
+				}
+			}
 		}
-		ep := net.JoinHostPort(fields[1], "53")
-		if _, dup := seen[ep]; dup {
-			continue
-		}
-		seen[ep] = struct{}{}
-		out = append(out, ep)
 	}
-	return out
+	return cfg
+}
+
+// parseResolvConf extracts unique nameserver host:53 endpoints from resolv.conf content.
+func parseResolvConf(raw string) []string {
+	return parseResolvConfDetails(raw).servers
+}
+
+func readResolvConf(path string) resolvConf {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return resolvConf{servers: []string{wireDNSDefaultServer}}
+	}
+	cfg := parseResolvConfDetails(string(data))
+	if len(cfg.servers) == 0 {
+		cfg.servers = []string{wireDNSDefaultServer}
+	}
+	return cfg
 }
 
 func readResolvConfServers(path string) []string {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return []string{wireDNSDefaultServer}
+	return readResolvConf(path).servers
+}
+
+const (
+	winDNSTypeCNAME uint16 = 5
+	winDNSTypeTEXT  uint16 = 16
+)
+
+// windowsDNSRecord is a platform-independent view of an Answer-section record
+// returned by Win32 DnsQuery, allowing CNAME-chain TTL clamping to be tested
+// on every OS.
+type windowsDNSRecord struct {
+	name    string
+	rtype   uint16
+	ttl     uint32
+	cname   string
+	txtSegs []string
+}
+
+// flattenWindowsTXTRecords extracts TXT records from a Windows DnsQuery answer
+// list while clamping each TXT TTL to the shortest CNAME hop linking qname to
+// the TXT owner name (matching the Unix wire path). If a TXT record's owner
+// cannot be linked to qname through the returned CNAME chain (e.g. a cached
+// flattened response without intermediate CNAMEs, or a broken/looped chain),
+// its TTL is clamped to 0 so it is never cached beyond an unknown alias TTL.
+func flattenWindowsTXTRecords(qname string, records []windowsDNSRecord) *wireDNSAnswer {
+	ans := &wireDNSAnswer{RCode: dnsmessage.RCodeSuccess}
+	wantDomain := normalizeDomain(qname)
+
+	type cnameHop struct {
+		target string
+		ttl    uint32
 	}
-	srvs := parseResolvConf(string(data))
-	if len(srvs) == 0 {
-		return []string{wireDNSDefaultServer}
+	cnames := make(map[string]cnameHop)
+	for _, rec := range records {
+		if rec.rtype != winDNSTypeCNAME {
+			continue
+		}
+		owner := normalizeDomain(rec.name)
+		if owner == "" || rec.cname == "" {
+			continue
+		}
+		if _, exists := cnames[owner]; !exists {
+			cnames[owner] = cnameHop{target: rec.cname, ttl: rec.ttl}
+		}
 	}
-	return srvs
+
+	validOwners := map[string]struct{}{wantDomain: {}}
+	chainOK := true
+	cur := wantDomain
+	for hop := 0; hop < 16; hop++ {
+		nextItem, ok := cnames[cur]
+		if !ok {
+			break
+		}
+		if !ans.HasCNAMEChain || nextItem.ttl < ans.CNAMEChainTTL {
+			ans.CNAMEChainTTL = nextItem.ttl
+			ans.HasCNAMEChain = true
+		}
+		nextNorm := normalizeDomain(nextItem.target)
+		if nextNorm == "" {
+			chainOK = false
+			break
+		}
+		if _, seen := validOwners[nextNorm]; seen {
+			chainOK = false
+			break
+		}
+		validOwners[nextNorm] = struct{}{}
+		ans.TerminalCNAME = nextItem.target
+		cur = nextNorm
+	}
+	if _, hasMore := cnames[cur]; hasMore {
+		chainOK = false
+	}
+
+	for _, rec := range records {
+		if rec.rtype != winDNSTypeTEXT {
+			continue
+		}
+		segs := rec.txtSegs
+		if len(segs) == 0 {
+			segs = []string{""}
+		}
+		owner := normalizeDomain(rec.name)
+		var ttl uint32
+		if chainOK {
+			if _, ok := validOwners[owner]; ok {
+				ttl = clampTTLWithCNAME(rec.ttl, ans.CNAMEChainTTL, ans.HasCNAMEChain)
+			}
+		}
+		ans.TXT = append(ans.TXT, segs)
+		ans.TXTTTL = append(ans.TXTTTL, ttl)
+	}
+	return ans
 }
 
 // errWireUnsupportedType lets a WireDNSResolver opt in for only a subset of
@@ -587,11 +705,14 @@ func exchangeWireTCP(ctx context.Context, server string, reqID uint16, query []b
 	return ans, nil
 }
 
-func queryWireDNSOnce(ctx context.Context, server string, fqdn string, qtype dnsmessage.Type) (*wireDNSAnswer, error) {
+func queryWireDNSOnce(ctx context.Context, server string, fqdn string, qtype dnsmessage.Type, useVC bool) (*wireDNSAnswer, error) {
 	reqID := randomDNSID()
 	query, err := buildWireQuery(reqID, fqdn, qtype)
 	if err != nil {
 		return nil, err
+	}
+	if useVC {
+		return exchangeWireTCP(ctx, server, reqID, query, fqdn, qtype)
 	}
 	ans, truncated, err := exchangeWireUDP(ctx, server, reqID, query, fqdn, qtype)
 	if err != nil {
@@ -614,6 +735,19 @@ func queryWireDNS(
 	selectServers func(domain string) ([]string, error),
 	name string,
 	qtype dnsmessage.Type,
+) (*wireDNSAnswer, error) {
+	return queryWireDNSWithTransport(ctx, selectServers, name, qtype, false)
+}
+
+// queryWireDNSWithTransport sends a wire DNS query using TCP directly when
+// useVC is true (honoring Linux resolv.conf `options use-vc`), or UDP with TCP
+// fallback on truncation otherwise.
+func queryWireDNSWithTransport(
+	ctx context.Context,
+	selectServers func(domain string) ([]string, error),
+	name string,
+	qtype dnsmessage.Type,
+	useVC bool,
 ) (*wireDNSAnswer, error) {
 	curFQDN := toFQDNOrRoot(name)
 	visited := map[string]struct{}{normalizeDomain(curFQDN): {}}
@@ -648,7 +782,7 @@ func queryWireDNS(
 				}
 				attemptCtx, cancel = context.WithTimeout(ctx, share)
 			}
-			ans, qerr := queryWireDNSOnce(attemptCtx, srv, curFQDN, qtype)
+			ans, qerr := queryWireDNSOnce(attemptCtx, srv, curFQDN, qtype, useVC)
 			if cancel != nil {
 				cancel()
 			}

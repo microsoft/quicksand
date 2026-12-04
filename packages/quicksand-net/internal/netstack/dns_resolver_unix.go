@@ -24,10 +24,10 @@ func defaultHostResolver() HostResolver {
 }
 
 func (r *unixHostResolver) LookupWireNonAddress(ctx context.Context, name string, qtype dnsmessage.Type) (*wireDNSAnswer, error) {
-	servers := readResolvConfServers(r.resolvConfPath)
-	return queryWireDNS(ctx, func(string) ([]string, error) {
-		return servers, nil
-	}, name, qtype)
+	cfg := readResolvConf(r.resolvConfPath)
+	return queryWireDNSWithTransport(ctx, func(string) ([]string, error) {
+		return cfg.servers, nil
+	}, name, qtype, cfg.useVC)
 }
 
 func (r *unixHostResolver) LookupTXTSegments(ctx context.Context, name string) ([][]string, error) {

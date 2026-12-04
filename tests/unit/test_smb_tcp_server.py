@@ -1293,6 +1293,9 @@ class TestInProcessHardening:
                 if timeout is not None:
                     clock[0] += min(timeout, 0.9)
 
+            def is_alive(self) -> bool:
+                return False
+
         srv._conn_threads = {cast(threading.Thread, _SlowWorker()) for _ in range(5)}
 
         with patch("quicksand_core.host.smb.time.monotonic", side_effect=lambda: clock[0]):
@@ -1350,7 +1353,7 @@ class TestInProcessHardening:
 
     @pytest.mark.skipif(sys.platform == "win32", reason="AF_UNIX test")
     def test_unix_server_cleans_up_temp_dir_on_chmod_failure(self, tmp_path):
-        """QuicksandSMBUnixServer removes its mkdtemp dir if chmod/socket fails."""
+        """QuicksandSMBUnixServer removes its mkdtemp dirs if chmod fails during start()."""
         created_dir = tmp_path / "qs-smb-fail"
         created_dir.mkdir()
         srv = QuicksandSMBUnixServer()
@@ -1359,8 +1362,99 @@ class TestInProcessHardening:
             patch("quicksand_core.host.smb.os.chmod", side_effect=OSError("chmod failed")),
             pytest.raises(OSError, match="chmod failed"),
         ):
-            srv._bind_server_socket()
+            srv._prepare_socket_dir()
         assert not created_dir.exists()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="AF_UNIX subprocess test")
+    def test_unix_server_runs_in_isolated_child_process_and_serves_smb(self, tmp_path):
+        """QuicksandSMBUnixServer runs in a dedicated child process on a mode-0600 Unix socket."""
+        srv = QuicksandSMBUnixServer()
+        srv.start()
+        try:
+            assert srv.pid is not None
+            assert srv.pid != os.getpid()
+            assert srv.socket_path is not None
+            assert srv.socket_path.exists()
+            assert (srv.socket_path.stat().st_mode & 0o777) == 0o600
+
+            share_name = srv.add_share(tmp_path, readonly=False)
+            assert share_name.startswith("QUICKSAND_")
+
+            # Send a real SMB2 NEGOTIATE frame over the Unix socket and verify response.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(5.0)
+                client.connect(str(srv.socket_path))
+                neg_body = struct.pack("<HHHHI16sQ", 36, 1, 1, 0, 0, b"\x00" * 16, 0) + struct.pack(
+                    "<H", 0x0300
+                )
+                frame = _smb_header(Command.NEGOTIATE) + neg_body
+                client.sendall(struct.pack(">I", len(frame)) + frame)
+                hdr4 = client.recv(4)
+                assert len(hdr4) == 4
+                resp_len = struct.unpack(">I", hdr4)[0]
+                resp = b""
+                while len(resp) < resp_len:
+                    chunk = client.recv(resp_len - len(resp))
+                    assert chunk
+                    resp += chunk
+                assert resp[:4] == b"\xfeSMB"
+                assert struct.unpack_from("<I", resp, 8)[0] == 0  # STATUS_SUCCESS
+
+            sock_path = srv.socket_path
+            sock_dir = srv._socket_dir
+            cfg_dir = srv._temp_dir
+        finally:
+            srv.stop()
+
+        assert srv.pid is None
+        assert srv.socket_path is None
+        assert sock_path is not None and not sock_path.exists()
+        assert sock_dir is not None and not sock_dir.exists()
+        assert cfg_dir is not None and not cfg_dir.exists()
+
+    def test_stop_does_not_block_on_stalled_worker_holding_config_lock(self):
+        """QuicksandSMBTCPServer.stop() stays bounded when a real worker holds config_lock."""
+        import threading
+        import time
+
+        from quicksand_smb import config_lock
+
+        srv = QuicksandSMBTCPServer()
+        lock_acquired = threading.Event()
+        release_worker = threading.Event()
+
+        def _stalled_serve_socket(_conn, _config, *, config_path=None, **_kwargs) -> None:
+            with config_lock(config_path):
+                lock_acquired.set()
+                release_worker.wait(timeout=10.0)
+
+        with patch("quicksand_smb.serve_socket", side_effect=_stalled_serve_socket):
+            srv.start()
+            cfg_path = srv._config_path
+            temp_dir = srv._temp_dir
+            assert cfg_path is not None and temp_dir is not None
+
+            with socket.create_connection(("127.0.0.1", srv.port), timeout=2.0):
+                assert lock_acquired.wait(timeout=2.0)
+
+            t0 = time.monotonic()
+            srv.stop()
+            elapsed = time.monotonic() - t0
+
+        # stop() must return shortly after the 2s worker-join deadline rather
+        # than deadlocking on config_lock(cfg_path).
+        assert elapsed < 4.5
+        assert srv.port == 0
+        assert srv._deferred_cleanup is True
+        assert temp_dir.exists()
+
+        # Releasing the worker triggers deferred cleanup inside _serve's finally block.
+        release_worker.set()
+        deadline = time.monotonic() + 2.0
+        while temp_dir.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not temp_dir.exists()
+        assert srv._deferred_cleanup is False
 
     def test_handle_write_access_enforced_across_create_write_and_set_info(self, tmp_path):
         """Read-only handles on writable shares cannot write, truncate, or gain write on rename."""

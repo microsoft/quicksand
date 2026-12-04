@@ -23,6 +23,17 @@ class NetworkController:
             raise RuntimeError("Network API requires the sandbox to be running.")
         return self._sandbox._netstack
 
+    def _sync_config_network(self) -> None:
+        """Keep ``sandbox.config.network`` aligned with the active policy snapshot."""
+        netstack = self._sandbox._netstack
+        if netstack is None:
+            return
+        try:
+            active = netstack.policy
+        except RuntimeError:
+            return
+        self._sandbox.config = self._sandbox.config.model_copy(update={"network": active})
+
     @property
     def policy(self) -> NetworkPolicy:
         """The currently active :class:`NetworkPolicy`.
@@ -37,7 +48,9 @@ class NetworkController:
 
     async def refresh_policy(self) -> NetworkPolicy:
         """Query ``quicksand-net`` and reconcile local policy state (read-only)."""
-        return await self._require_netstack().refresh_policy()
+        policy = await self._require_netstack().refresh_policy()
+        self._sandbox.config = self._sandbox.config.model_copy(update={"network": policy})
+        return policy
 
     async def update(self, policy: NetworkPolicy) -> None:
         """Replace active egress rules (revoking disallowed flows) and reconcile policy ingress.
@@ -53,15 +66,24 @@ class NetworkController:
                 "Cannot switch a running sandbox to NetworkPolicy.NONE (the VM NIC cannot be "
                 "unplugged at runtime); use NetworkPolicy.MOUNTS_ONLY to block all egress."
             )
-        await self._require_netstack().update_policy(policy)
+        try:
+            await self._require_netstack().update_policy(policy)
+        finally:
+            self._sync_config_network()
 
     async def add_ingress(self, rule: IngressRule) -> IngressBinding:
         """Bind a new host-to-guest ingress port forward at runtime."""
-        return await self._require_netstack().add_ingress(rule)
+        try:
+            return await self._require_netstack().add_ingress(rule)
+        finally:
+            self._sync_config_network()
 
     async def remove_ingress(self, rule_id: str) -> None:
         """Close and remove a dynamic or static ingress listener by ID."""
-        await self._require_netstack().remove_ingress(rule_id)
+        try:
+            await self._require_netstack().remove_ingress(rule_id)
+        finally:
+            self._sync_config_network()
 
     async def list_ingress(self) -> list[IngressBinding]:
         """List active host-to-guest ingress listeners."""

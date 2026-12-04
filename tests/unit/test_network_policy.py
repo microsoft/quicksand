@@ -1003,18 +1003,15 @@ class TestRound4PythonHardening:
         client: socket.socket | None = None
         try:
             assert srv.port == 0
+            assert srv.pid is not None and srv.pid != os.getpid()
             assert sock_path is not None and sock_path.exists()
             assert (sock_path.stat().st_mode & 0o777) == 0o600
             client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             client.settimeout(2.0)
             client.connect(str(sock_path))
 
-            deadline = time.monotonic() + 2.0
-            while len(srv._active_conns) < 1 and time.monotonic() < deadline:
-                time.sleep(0.02)
-            assert len(srv._active_conns) == 1
-
             srv.stop()
+            assert srv.pid is None
             assert not sock_path.exists()
             with contextlib.suppress(OSError):
                 assert client.recv(16) == b""
@@ -2730,3 +2727,147 @@ class TestRound6Hardening:
             )
         assert "open-lan" in caplog.text
         assert "empty allow_from" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_add_ingress_generated_id_retained_when_probe_or_delete_fails(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Generated ingress IDs stay in pending_ingress_removals if GET probe or DELETE fails."""
+        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, work_dir=tmp_path)
+        sidecar_bindings: dict[str, dict] = {}
+        get_should_fail = True
+        delete_should_fail = True
+        publish_on_post = True
+
+        async def _fake_request(method: str, path: str, *, json_body=None, timeout=10.0):
+            if method == "POST" and path == "/ingress":
+                assert json_body is not None
+                if publish_on_post:
+                    sidecar_bindings[str(json_body["id"])] = {
+                        "id": json_body["id"],
+                        "protocol": json_body["protocol"],
+                        "host_address": json_body["host_address"],
+                        "host_port": 51001,
+                        "guest_address": "10.0.2.15",
+                        "guest_port": json_body["guest_port"],
+                        "allow_from": json_body.get("allow_from", []),
+                    }
+                # Simulate dropped response after sidecar accepted/processed POST.
+                raise ConnectionError("response lost after POST")
+            if method == "GET" and path == "/ingress":
+                if get_should_fail:
+                    raise ConnectionError("probe GET failed")
+                return {"ingress": list(sidecar_bindings.values())}
+            if method == "DELETE" and path.startswith("/ingress/"):
+                rid = path.removeprefix("/ingress/").split("?", 1)[0]
+                if delete_should_fail:
+                    raise ConnectionError("compensating DELETE failed")
+                sidecar_bindings.pop(rid, None)
+                return {}
+            raise AssertionError(f"Unexpected request: {method} {path}")
+
+        monkeypatch.setattr(stack, "_request", _fake_request)
+
+        # Case 1: POST committed, response lost, follow-up GET fails -> ID stays tracked.
+        with pytest.raises(RuntimeError, match="status unknown after transport error"):
+            await stack.add_ingress(IngressRule(guest_port=8080, host_port=0))
+        assert len(stack.pending_ingress_removals) == 1
+        first_id = next(iter(stack.pending_ingress_removals))
+        assert first_id in sidecar_bindings
+
+        # Recover control path: next list_ingress reconciles and removes the orphan.
+        get_should_fail = False
+        delete_should_fail = False
+        assert await stack.list_ingress() == []
+        assert first_id not in sidecar_bindings
+        assert stack.pending_ingress_removals == frozenset()
+
+        # Case 2: POST response lost, GET returns empty (not yet published), DELETE fails ->
+        # ID still remains tracked so a late-binding listener is cleaned up on recovery.
+        publish_on_post = False
+        delete_should_fail = True
+        with pytest.raises(ConnectionError, match="response lost after POST"):
+            await stack.add_ingress(IngressRule(guest_port=8081, host_port=0))
+        assert len(stack.pending_ingress_removals) == 1
+        second_id = next(iter(stack.pending_ingress_removals))
+        # Simulate sidecar publishing late after our failed DELETE.
+        sidecar_bindings[second_id] = {
+            "id": second_id,
+            "protocol": "tcp",
+            "host_address": "127.0.0.1",
+            "host_port": 51002,
+            "guest_address": "10.0.2.15",
+            "guest_port": 8081,
+            "allow_from": [],
+        }
+
+        delete_should_fail = False
+        assert await stack.list_ingress() == []
+        assert second_id not in sidecar_bindings
+        assert stack.pending_ingress_removals == frozenset()
+
+    @pytest.mark.asyncio
+    async def test_network_update_syncs_sandbox_config_and_save_persists_policy(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """sb.network.update() updates sb.config.network so save() persists the live policy."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        from quicksand_core._types import ResolvedImage
+        from quicksand_core.sandbox import Sandbox
+
+        boot_policy = NetworkPolicy([EgressRule(domains=["pypi.org"], ports=[443])])
+        live_policy = NetworkPolicy([EgressRule(domains=["example.com"], ports=[443])])
+        sb = Sandbox(image="alpine", network=boot_policy)
+
+        fake_netstack = MagicMock(spec=HostNetStack)
+        fake_netstack.policy = boot_policy
+
+        async def _fake_update(policy: NetworkPolicy) -> None:
+            fake_netstack.policy = policy
+
+        async def _fake_refresh() -> NetworkPolicy:
+            return fake_netstack.policy
+
+        fake_netstack.update_policy = AsyncMock(side_effect=_fake_update)
+        fake_netstack.refresh_policy = AsyncMock(side_effect=_fake_refresh)
+
+        sb._netstack = fake_netstack
+        sb._is_running = True
+        monkeypatch.setattr(type(sb._process_manager), "is_running", property(lambda _self: True))
+
+        await sb.network.update(live_policy)
+        assert sb.network.policy == live_policy
+        assert sb.config.network == live_policy
+
+        # Verify _save() writes the updated live_policy into SaveManifest.config.network.
+        base_disk = tmp_path / "base.qcow2"
+        base_disk.write_bytes(b"fake-base")
+        overlay = tmp_path / "overlay.qcow2"
+        overlay.write_bytes(b"fake-overlay")
+        sb._temp_dir = tmp_path
+        sb._overlay_path = overlay
+        sb._image = ResolvedImage(
+            name="alpine",
+            source="package",
+            chain=[base_disk],
+            guest_arch="x86_64",
+        )
+        sb._qmp_client = MagicMock(execute=AsyncMock(return_value={}))
+        sb._overlay_manager = MagicMock(get_overlay_chain=MagicMock(return_value=[overlay]))
+        monkeypatch.setattr(sb, "_guest_sync", AsyncMock())
+
+        captured_manifests = []
+
+        class _FakeWriter:
+            def __init__(self, _name, workspace=None):
+                pass
+
+            def write(self, *, overlay_chain, manifest, **_kwargs):
+                captured_manifests.append(manifest)
+                return manifest
+
+        monkeypatch.setattr("quicksand_core.qemu.save.SaveWriter", _FakeWriter)
+        manifest = await sb.save("updated-net", workspace=tmp_path / "saves")
+        assert len(captured_manifests) == 1
+        assert manifest.config.network == live_policy

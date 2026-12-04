@@ -130,6 +130,12 @@ class _SaveMixin(_SandboxProtocol):
         expected_base_stats = getattr(self, "_base_disk_stats", None)
         _verify_live_base_unchanged(self._image, expected_base_stats)
 
+        # Snapshot the active network policy before pivoting the overlay so a
+        # sandbox whose runtime policy is uncertain fails cleanly rather than
+        # persisting stale boot-time rules.
+        netstack = getattr(self, "_netstack", None)
+        active_network = netstack.policy if netstack is not None else self.config.network
+
         # 1. Sync guest filesystem buffers and TRIM freed blocks so QEMU can
         #    deallocate qcow2 clusters.
         await self._guest_sync(timeout=60.0, trim=True)
@@ -173,7 +179,9 @@ class _SaveMixin(_SandboxProtocol):
         chain = self._overlay_manager.get_overlay_chain(snapshot_overlay, base)
         backing_files = [base, *chain[:-1]] if chain else []
 
-        save_config = self.config.model_copy(update={"image": self._image.name, "mounts": []})
+        save_config = self.config.model_copy(
+            update={"image": self._image.name, "mounts": [], "network": active_network}
+        )
         save_arch = (
             str(Architecture.from_str(self._image.guest_arch))
             if self._image.guest_arch

@@ -6856,4 +6856,163 @@ func TestRound17Hardening(t *testing.T) {
 			t.Fatalf("expected error on cross-hop CNAME cycle (must become SERVFAIL, not NOERROR)")
 		}
 	})
+
+	t.Run("ResolvConfUseVCDialsTCPDirectly", func(t *testing.T) {
+		cfg := parseResolvConfDetails(`
+# comment with options use-vc
+nameserver 127.0.0.1
+options edns0 timeout:2 use-vc
+`)
+		if !cfg.useVC {
+			t.Fatalf("expected useVC=true from resolv.conf options line")
+		}
+		if len(cfg.servers) != 1 || cfg.servers[0] != "127.0.0.1:53" {
+			t.Fatalf("unexpected servers: %v", cfg.servers)
+		}
+		cfgNoVC := parseResolvConfDetails("nameserver 127.0.0.1\noptions edns0 # use-vc\n")
+		if cfgNoVC.useVC {
+			t.Fatalf("commented use-vc must not enable useVC")
+		}
+
+		// Start a TCP-only DNS server (no UDP socket on the same port).
+		tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("Listen tcp: %v", err)
+		}
+		defer tcpLn.Close()
+
+		go func() {
+			conn, err := tcpLn.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			var lenBuf [2]byte
+			if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+				return
+			}
+			qlen := binary.BigEndian.Uint16(lenBuf[:])
+			qbuf := make([]byte, qlen)
+			if _, err := io.ReadFull(conn, qbuf); err != nil {
+				return
+			}
+			var p dnsmessage.Parser
+			hdr, err := p.Start(qbuf)
+			if err != nil {
+				return
+			}
+			q, err := p.Question()
+			if err != nil {
+				return
+			}
+			b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+				ID:                 hdr.ID,
+				Response:           true,
+				RecursionAvailable: true,
+				RCode:              dnsmessage.RCodeSuccess,
+			})
+			_ = b.StartQuestions()
+			_ = b.Question(q)
+			_ = b.StartAnswers()
+			_ = b.TXTResource(dnsmessage.ResourceHeader{
+				Name:  q.Name,
+				Type:  dnsmessage.TypeTXT,
+				Class: dnsmessage.ClassINET,
+				TTL:   45,
+			}, dnsmessage.TXTResource{TXT: []string{"tcp-only-ok"}})
+			resp, err := b.Finish()
+			if err != nil {
+				return
+			}
+			var outLen [2]byte
+			binary.BigEndian.PutUint16(outLen[:], uint16(len(resp)))
+			_, _ = conn.Write(outLen[:])
+			_, _ = conn.Write(resp)
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		ans, err := queryWireDNSWithTransport(ctx, func(string) ([]string, error) {
+			return []string{tcpLn.Addr().String()}, nil
+		}, "vc.example.com.", dnsmessage.TypeTXT, true)
+		if err != nil {
+			t.Fatalf("useVC TCP query failed: %v", err)
+		}
+		if len(ans.TXT) != 1 || len(ans.TXT[0]) != 1 || ans.TXT[0][0] != "tcp-only-ok" {
+			t.Fatalf("unexpected TXT answer: %+v", ans)
+		}
+		if len(ans.TXTTTL) != 1 || ans.TXTTTL[0] != 45 {
+			t.Fatalf("unexpected TXT TTL: %+v", ans.TXTTTL)
+		}
+	})
+
+	t.Run("FlattenWindowsTXTRecordsClampsCNAMETTL", func(t *testing.T) {
+		// 1. Direct TXT preserves its TTL.
+		direct := flattenWindowsTXTRecords("direct.example.com.", []windowsDNSRecord{
+			{name: "direct.example.com", rtype: winDNSTypeTEXT, ttl: 300, txtSegs: []string{"v=1"}},
+		})
+		if len(direct.TXTTTL) != 1 || direct.TXTTTL[0] != 300 {
+			t.Fatalf("direct TXT TTL=%v, want [300]", direct.TXTTTL)
+		}
+
+		// 2. Multi-hop CNAME chain clamps terminal TXT TTL to shortest CNAME hop.
+		chained := flattenWindowsTXTRecords("alias.example.com.", []windowsDNSRecord{
+			{name: "alias.example.com", rtype: winDNSTypeCNAME, ttl: 60, cname: "mid.example.com"},
+			{name: "mid.example.com", rtype: winDNSTypeCNAME, ttl: 15, cname: "target.example.com"},
+			{name: "target.example.com", rtype: winDNSTypeTEXT, ttl: 3600, txtSegs: []string{"v=2"}},
+		})
+		if len(chained.TXTTTL) != 1 || chained.TXTTTL[0] != 15 {
+			t.Fatalf("chained TXT TTL=%v, want [15]", chained.TXTTTL)
+		}
+
+		// 3. Flattened cached response without intermediate CNAME clamps unmatched owner TTL to 0.
+		unlinked := flattenWindowsTXTRecords("alias.example.com.", []windowsDNSRecord{
+			{name: "target.example.com", rtype: winDNSTypeTEXT, ttl: 3600, txtSegs: []string{"v=3"}},
+		})
+		if len(unlinked.TXTTTL) != 1 || unlinked.TXTTTL[0] != 0 {
+			t.Fatalf("unlinked TXT TTL=%v, want [0]", unlinked.TXTTTL)
+		}
+
+		// 4. CNAME loop clamps TTL to 0.
+		looped := flattenWindowsTXTRecords("a.example.com.", []windowsDNSRecord{
+			{name: "a.example.com", rtype: winDNSTypeCNAME, ttl: 60, cname: "b.example.com"},
+			{name: "b.example.com", rtype: winDNSTypeCNAME, ttl: 60, cname: "a.example.com"},
+			{name: "b.example.com", rtype: winDNSTypeTEXT, ttl: 120, txtSegs: []string{"v=4"}},
+		})
+		if len(looped.TXTTTL) != 1 || looped.TXTTTL[0] != 0 {
+			t.Fatalf("looped TXT TTL=%v, want [0]", looped.TXTTTL)
+		}
+	})
+
+	t.Run("DefaultIdleAndHTTPHeaderTimeoutsDisabledUnlessConfigured", func(t *testing.T) {
+		pe, err := NewPolicyEngine(PolicyConfig{DefaultEgress: "allow"})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		eh := NewEgressHandler(pe, NewFakeIPPool(), &stubResolver{}, nil)
+		defer eh.CloseAll()
+		if eh.tcpIdleTimeout != 0 {
+			t.Fatalf("default EgressHandler.tcpIdleTimeout = %v, want 0", eh.tcpIdleTimeout)
+		}
+		if eh.httpResponseHeaderTimeout != 0 {
+			t.Fatalf("default EgressHandler.httpResponseHeaderTimeout = %v, want 0", eh.httpResponseHeaderTimeout)
+		}
+
+		ehCustom := NewEgressHandler(pe, NewFakeIPPool(), &stubResolver{}, nil, EgressOptions{
+			TCPIdleTimeout:            2 * time.Second,
+			HTTPResponseHeaderTimeout: 3 * time.Second,
+		})
+		defer ehCustom.CloseAll()
+		if ehCustom.tcpIdleTimeout != 2*time.Second {
+			t.Fatalf("custom tcpIdleTimeout = %v, want 2s", ehCustom.tcpIdleTimeout)
+		}
+		if ehCustom.httpResponseHeaderTimeout != 3*time.Second {
+			t.Fatalf("custom httpResponseHeaderTimeout = %v, want 3s", ehCustom.httpResponseHeaderTimeout)
+		}
+
+		im := NewIngressManager(nil, 1, netip.MustParseAddr("10.0.2.15"), pe)
+		if im.tcpIdleTimeout != 0 {
+			t.Fatalf("default IngressManager.tcpIdleTimeout = %v, want 0", im.tcpIdleTimeout)
+		}
+	})
 }

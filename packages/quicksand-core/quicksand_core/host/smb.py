@@ -17,6 +17,7 @@ import errno
 import logging
 import os
 import secrets
+import select
 import shlex
 import shutil
 import socket
@@ -26,6 +27,7 @@ import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
+from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -362,6 +364,9 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
         self._conn_lock = threading.Lock()
         self._active_conns: set[socket.socket] = set()
         self._conn_threads: set[threading.Thread] = set()
+        self._deferred_cleanup: bool = False
+        self._deferred_temp_dir: Path | None = None
+        self._deferred_config_path: Path | None = None
 
     @property
     def port(self) -> int:
@@ -418,6 +423,10 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
         )
 
     def start(self) -> None:
+        with self._conn_lock:
+            self._deferred_cleanup = False
+            self._deferred_temp_dir = None
+            self._deferred_config_path = None
         super().start()
         self._fd_budget = create_server_fd_budget(self._max_open_fds)
         sock = self._bind_server_socket()
@@ -460,13 +469,36 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
             if remaining <= 0:
                 break
             t.join(timeout=remaining)
+
+        deferred_cleanup = False
         with self._conn_lock:
             self._active_conns.clear()
-            self._conn_threads.clear()
+            surviving = {t for t in self._conn_threads if t.is_alive()}
+            self._conn_threads = surviving
+            if surviving:
+                # A stalled worker may still hold config_lock(self._config_path).
+                # Skip synchronous _write_config({}) so Sandbox teardown does not
+                # deadlock waiting on host I/O; the last exiting worker removes
+                # the temp directory once it unwinds.
+                deferred_cleanup = True
+                self._deferred_cleanup = True
+                self._deferred_temp_dir = self._temp_dir
+                self._deferred_config_path = self._config_path
 
         self._cleanup_server_socket()
         self._port_value = 0
-        super().stop()
+        if deferred_cleanup:
+            logger.warning(
+                "%d SMB worker thread(s) still active after stop deadline; "
+                "deferring config directory cleanup until workers exit",
+                len(surviving),
+            )
+            with self._lock:
+                self._shares.clear()
+                self._temp_dir = None
+                self._config_path = None
+        else:
+            super().stop()
 
     def get_guestfwd_cmd(self) -> None:
         # Reached directly via the slirp gateway or quicksand-net guest_forward.
@@ -510,15 +542,20 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
                 self._active_conns.add(conn)
 
             self._configure_client_socket(conn)
+            config_path_str = str(self._config_path) if self._config_path is not None else None
 
-            def _serve(conn: socket.socket = conn) -> None:
+            def _serve(
+                conn: socket.socket = conn,
+                cfg_path: str | None = config_path_str,
+            ) -> None:
                 try:
-                    assert self._config_path is not None
-                    config = SMBConfig.from_json_file(str(self._config_path))
+                    if cfg_path is None:
+                        return
+                    config = SMBConfig.from_json_file(cfg_path)
                     serve_socket(
                         conn,
                         config,
-                        config_path=str(self._config_path),
+                        config_path=cfg_path,
                         fd_budget=self._fd_budget,
                     )
                 except Exception as e:
@@ -526,9 +563,17 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
                 finally:
                     with contextlib.suppress(OSError):
                         conn.close()
+                    cleanup_dir: Path | None = None
                     with self._conn_lock:
                         self._active_conns.discard(conn)
                         self._conn_threads.discard(threading.current_thread())
+                        if self._deferred_cleanup and not self._conn_threads:
+                            cleanup_dir = self._deferred_temp_dir
+                            self._deferred_cleanup = False
+                            self._deferred_temp_dir = None
+                            self._deferred_config_path = None
+                    if cleanup_dir is not None:
+                        shutil.rmtree(cleanup_dir, ignore_errors=True)
 
             t = threading.Thread(target=_serve, name="quicksand-smb-conn", daemon=True)
             with self._conn_lock:
@@ -557,13 +602,18 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
                 continue
 
 
-class QuicksandSMBUnixServer(QuicksandSMBTCPServer):
-    """Pure-Python SMB3 server listening on a private mode-0600 Unix domain socket.
+class QuicksandSMBUnixServer(_ConfigBackedSMBServer):
+    """Out-of-process pure-Python SMB3 server on a private mode-0600 Unix socket.
 
-    Used on macOS and Linux with ``quicksand-net``, preserving the
-    zero-host-TCP-ports invariant while supporting concurrent guest CIFS
-    connections via ``quicksand-net``'s ``unix:<path>`` guest forward.
+    Used on macOS and Linux with ``quicksand-net``: spawns a dedicated
+    ``python -m quicksand_smb --unix-socket ...`` child process per sandbox so
+    SMB frame parsing, Python GIL, memory, and open file descriptors stay
+    isolated from the host orchestrator process while still opening zero host
+    TCP ports. The child monitors stdin EOF as a parent death-pact and exits
+    cleanly when ``stop()`` closes stdin or if the parent terminates.
     """
+
+    _STARTUP_TIMEOUT_S = 10.0
 
     def __init__(
         self,
@@ -571,41 +621,176 @@ class QuicksandSMBUnixServer(QuicksandSMBTCPServer):
         max_connections: int = QuicksandSMBTCPServer.MAX_CONNECTIONS,
         max_open_fds: int | None = None,
     ) -> None:
-        super().__init__(max_connections=max_connections, max_open_fds=max_open_fds)
+        super().__init__()
+        self._max_connections = max_connections
+        self._max_open_fds = max_open_fds
         self._socket_dir: Path | None = None
         self._socket_path: Path | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._stderr_thread: threading.Thread | None = None
+        self._stderr_lines: deque[str] = deque(maxlen=32)
+
+    @property
+    def port(self) -> int:
+        return 0
 
     @property
     def socket_path(self) -> Path | None:
         return self._socket_path
 
-    def _bind_server_socket(self) -> socket.socket:
+    @property
+    def pid(self) -> int | None:
+        """PID of the dedicated SMB child process, or None when stopped."""
+        proc = self._proc
+        return proc.pid if proc is not None else None
+
+    def get_guestfwd_cmd(self) -> None:
+        return None
+
+    def _prepare_socket_dir(self) -> tuple[Path, Path]:
         # Use /tmp when available so sun_path stays well under macOS's 104-byte SUN_LEN.
         short_base = "/tmp" if Path("/tmp").is_dir() else None
         sock_dir = Path(tempfile.mkdtemp(prefix="qs-smb-", dir=short_base))
         sock_path = sock_dir / "s.sock"
-        sock: socket.socket | None = None
         try:
             os.chmod(sock_dir, 0o700)
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.bind(str(sock_path))
-            os.chmod(sock_path, 0o600)
-            sock.listen(8)
         except Exception:
-            if sock is not None:
-                with contextlib.suppress(OSError):
-                    sock.close()
             shutil.rmtree(sock_dir, ignore_errors=True)
             raise
-        self._socket_dir = sock_dir
-        self._socket_path = sock_path
-        return sock
+        return sock_dir, sock_path
 
-    def _configure_client_socket(self, conn: socket.socket) -> None:
-        # TCP_NODELAY does not apply to AF_UNIX sockets.
-        pass
+    def _wait_ready(self, proc: subprocess.Popen[bytes], *, timeout: float) -> None:
+        assert proc.stdout is not None
+        deadline = time.monotonic() + timeout
+        buf = bytearray()
+        fd = proc.stdout.fileno()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                tail = "\n".join(self._stderr_lines)
+                raise TimeoutError(
+                    f"quicksand-smb Unix server did not become ready within {timeout:.1f}s"
+                    + (f": {tail}" if tail else "")
+                )
+            ready, _, _ = select.select([fd], [], [], min(remaining, 0.2))
+            if not ready:
+                if proc.poll() is not None:
+                    tail = "\n".join(self._stderr_lines)
+                    raise RuntimeError(
+                        f"quicksand-smb Unix server exited during startup (code {proc.returncode})"
+                        + (f": {tail}" if tail else "")
+                    )
+                continue
+            chunk = os.read(fd, 256)
+            if not chunk:
+                proc.poll()
+                tail = "\n".join(self._stderr_lines)
+                raise RuntimeError(
+                    f"quicksand-smb Unix server closed stdout before READY "
+                    f"(code {proc.returncode})" + (f": {tail}" if tail else "")
+                )
+            buf.extend(chunk)
+            if b"\n" in buf:
+                line = bytes(buf.split(b"\n", 1)[0]).strip()
+                if line != b"READY":
+                    raise RuntimeError(
+                        f"Unexpected handshake from quicksand-smb Unix server: {line!r}"
+                    )
+                return
 
-    def _cleanup_server_socket(self) -> None:
+    def start(self) -> None:
+        super().start()
+        try:
+            sock_dir, sock_path = self._prepare_socket_dir()
+            self._socket_dir = sock_dir
+            self._socket_path = sock_path
+            self._stderr_lines.clear()
+            assert self._config_path is not None
+            cmd = [
+                sys.executable,
+                "-m",
+                "quicksand_smb",
+                "--config",
+                str(self._config_path),
+                "--unix-socket",
+                str(sock_path),
+                "--max-connections",
+                str(self._max_connections),
+            ]
+            if self._max_open_fds is not None:
+                cmd.extend(["--max-open-fds", str(self._max_open_fds)])
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self._proc = proc
+
+            def _drain_stderr() -> None:
+                assert proc.stderr is not None
+                try:
+                    for raw_line in proc.stderr:
+                        text = raw_line.decode("utf-8", errors="replace").rstrip()
+                        if text:
+                            self._stderr_lines.append(text)
+                            logger.debug("quicksand-smb[%d]: %s", proc.pid, text)
+                except Exception:
+                    pass
+                finally:
+                    with contextlib.suppress(OSError):
+                        proc.stderr.close()
+
+            self._stderr_thread = threading.Thread(
+                target=_drain_stderr,
+                name="quicksand-smb-stderr",
+                daemon=True,
+            )
+            self._stderr_thread.start()
+            self._wait_ready(proc, timeout=self._STARTUP_TIMEOUT_S)
+            if proc.stdout is not None:
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+            logger.info(
+                "QuicksandSMBUnixServer started (pid=%d) listening on %s (config=%s)",
+                proc.pid,
+                self._socket_path,
+                self._config_path,
+            )
+        except BaseException:
+            self.stop()
+            raise
+
+    def stop(self) -> None:
+        proc = self._proc
+        self._proc = None
+        proc_exited = True
+        if proc is not None:
+            if proc.stdin is not None:
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError):
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=2.0)
+            proc_exited = proc.poll() is not None
+            if proc.stdout is not None:
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+
+        stderr_thread = self._stderr_thread
+        self._stderr_thread = None
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=1.0)
+
         if self._socket_path is not None:
             with contextlib.suppress(OSError):
                 self._socket_path.unlink()
@@ -614,12 +799,15 @@ class QuicksandSMBUnixServer(QuicksandSMBTCPServer):
             shutil.rmtree(self._socket_dir, ignore_errors=True)
             self._socket_dir = None
 
-    def _log_started(self) -> None:
-        logger.info(
-            "QuicksandSMBUnixServer listening on %s (config=%s)",
-            self._socket_path,
-            self._config_path,
-        )
+        if proc_exited:
+            super().stop()
+        else:
+            with self._lock:
+                self._shares.clear()
+                if self._temp_dir is not None and self._temp_dir.exists():
+                    shutil.rmtree(self._temp_dir, ignore_errors=True)
+                    self._temp_dir = None
+                self._config_path = None
 
 
 def create_smb_server(
@@ -636,9 +824,9 @@ def create_smb_server(
       ``for_netstack=True`` (relayed via ``10.0.2.100:445 -> 127.0.0.1:445``)
       and legacy modes.
     - macOS/Linux with ``for_netstack=True``: returns ``QuicksandSMBUnixServer``
-      (in-process threaded SMB3 server over a private mode-0600 Unix domain
-      socket, zero host TCP ports), relayed by ``quicksand-net``'s SMB guest
-      forward.
+      (dedicated per-sandbox child subprocess serving SMB3 over a private
+      mode-0600 Unix domain socket, zero host TCP ports), relayed by
+      ``quicksand-net``'s SMB guest forward.
     - macOS/Linux with ``for_netstack=False``: returns ``QuicksandSMBServer``
       spawned per connection by QEMU guestfwd (no TCP port).
     """

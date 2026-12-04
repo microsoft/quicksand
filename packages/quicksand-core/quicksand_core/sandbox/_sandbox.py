@@ -140,6 +140,7 @@ class Sandbox(
         self._runtime_info = None
         self._boot_timing: BootTiming | None = None
         self._starting: bool = False
+        self._start_task: asyncio.Task[None] | None = None
         self._stopping: bool = False
         self._stop_task: asyncio.Task[None] | None = None
 
@@ -220,6 +221,7 @@ class Sandbox(
             raise RuntimeError("Sandbox is already running, starting, or stopping")
 
         self._starting = True
+        self._start_task = asyncio.current_task()
         timing = BootTiming()
 
         try:
@@ -304,6 +306,7 @@ class Sandbox(
             raise
         finally:
             self._starting = False
+            self._start_task = None
 
     async def _wait_for_shipped_desktop(
         self, timeout: float | None = None, *, check_boot_hook: bool = False
@@ -344,13 +347,29 @@ class Sandbox(
         """Stop the sandbox VM.
 
         If ``save`` was provided at construction, saves to
-        ``<workspace>/<save>/`` before stopping.
+        ``<workspace>/<save>/`` before stopping. If ``start()`` is currently in
+        progress in another task, cancels the in-flight boot and waits for
+        cleanup to finish so ``stop()`` remains idempotent.
         """
         if self._stop_task is not None:
             await asyncio.shield(self._stop_task)
             return
         if self._starting:
-            raise RuntimeError("Cannot stop Sandbox while start() is in progress")
+            start_task = self._start_task
+            if start_task is None or start_task is asyncio.current_task():
+                raise RuntimeError("Cannot call stop() synchronously from within start()")
+            self._launch_cancelled.set()
+            start_task.cancel()
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(start_task)
+            if self._stop_task is not None:
+                await asyncio.shield(self._stop_task)
+                return
+            if not self._has_active_resources():
+                return
+            task = self._start_stop_task(auto_save=False)
+            await asyncio.shield(task)
+            return
         if not self._has_active_resources():
             return
         task = self._start_stop_task(auto_save=True)

@@ -11,9 +11,10 @@ Sandbox(
 )
 ```
 
-CIFS mounts don't add any QEMU flags for the mount itself. Instead, `quicksand-net` intercepts guest TCP connections to `10.0.2.100:445` and relays them to Quicksand's pure-Python SMB3 server (`quicksand-smb`), which runs in-process inside the host Python application and listens on a private Unix domain socket on macOS/Linux (zero host TCP ports) or a loopback (`127.0.0.1`) TCP socket on Windows (no Administrator rights required).
+CIFS mounts don't add any QEMU flags for the mount itself. Instead, `quicksand-net` intercepts guest TCP connections to `10.0.2.100:445` and relays them to Quicksand's pure-Python SMB3 server (`quicksand-smb`):
 
-> **Resource-isolation trade-off:** Because `quicksand-smb` runs in-process inside the host Python process, it shares the host interpreter's GIL, memory space, and file-descriptor table (bounded by per-server connection, frame-size, and open-FD limits). If a workload mounts host directories into untrusted guests and requires strict out-of-process filesystem serving, use `Mount(..., type="9p")` so QEMU handles host file I/O in its own OS process.
+- **macOS/Linux**: runs in a dedicated per-sandbox child subprocess (`python -m quicksand_smb --unix-socket ...`) listening on a private mode-0600 Unix domain socket (zero host TCP ports), keeping SMB frame parsing, Python GIL, memory, and open file descriptors isolated from the host orchestrator process.
+- **Windows**: runs in-process on a persistent loopback (`127.0.0.1`) TCP listener (no Administrator rights required), bounded by per-server connection, frame-size, and open-FD caps. On Windows, if a workload mounts host directories into untrusted guests and requires strict out-of-process filesystem serving, prefer `Mount(..., type="9p")` or opt into native Windows SMB (`QUICKSAND_WINDOWS_NATIVE_SMB=1`).
 
 The guest agent then mounts the share directly via Linux's `mount(2)` syscall (when the agent advertises the `mount` capability, which removes any need for `/bin/mount` or `mount.cifs` in pristine images), falling back to a shell command on older packaged images:
 
@@ -38,7 +39,7 @@ Each mount gets its own SMB share name (`QUICKSAND0`, `QUICKSAND1`, ...). The SM
 handle = await sb.mount("/host/project", "/mnt/project")
 ```
 
-Hot-mounts use the same CIFS mechanism. The in-process SMB3 server is already available (wired up at boot — `quicksand-net` relays `10.0.2.100:445` to the server over a private Unix domain socket on macOS/Linux or a loopback TCP listener on Windows), so adding a mount just:
+Hot-mounts use the same CIFS mechanism. The per-sandbox SMB3 server is already available (wired up at boot — `quicksand-net` relays `10.0.2.100:445` to the dedicated SMB subprocess over a private Unix domain socket on macOS/Linux, or to the loopback TCP listener on Windows), so adding a mount just:
 
 1. Registers a new share name in the running SMB server
 2. Sends a native `mount` RPC (or falls back to `mount -t cifs` on older agents) to the guest via the agent

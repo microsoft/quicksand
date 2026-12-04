@@ -42,6 +42,7 @@ class _SandboxProtocol(Protocol):
     config: SandboxConfig
     _is_running: bool
     _starting: bool
+    _start_task: asyncio.Task[None] | None
     _stopping: bool
     _stop_task: asyncio.Task[None] | None
     _image: ResolvedImage | None

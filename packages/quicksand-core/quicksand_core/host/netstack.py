@@ -1169,10 +1169,18 @@ class HostNetStack:
             encoded = urllib.parse.quote(effective_id, safe="")
             payload = _serialize_ingress(rule, rule_id=effective_id)
             binding: IngressBinding | None = None
+            # For client-generated IDs (cannot collide with pre-existing caller
+            # bindings), track pending removal before issuing POST so any lost
+            # response, failed follow-up GET, failed compensating DELETE, or
+            # cancellation still reconciles and removes a leaked sidecar listener.
+            if generated_id:
+                self._pending_ingress_removals.add(effective_id)
             post_task = asyncio.ensure_future(self._request("POST", "/ingress", json_body=payload))
             try:
                 data = await asyncio.shield(post_task)
                 binding = IngressBinding.model_validate(data)
+                if generated_id:
+                    self._pending_ingress_removals.discard(effective_id)
             except asyncio.CancelledError:
                 # Shield POST to its definitive outcome so we know whether we
                 # created effective_id (roll it back) vs hit a conflict/error
@@ -1187,6 +1195,8 @@ class HostNetStack:
                 except _NetStackHTTPError:
                     # Definite HTTP rejection (e.g. 409 Conflict): never delete.
                     should_rollback = False
+                    if generated_id:
+                        self._pending_ingress_removals.discard(effective_id)
                 except BaseException:
                     # Ambiguous transport/timeout error: only clean up when the
                     # ID was freshly minted by this call and cannot collide with
@@ -1205,7 +1215,9 @@ class HostNetStack:
                             del_exc = exc
                     except BaseException as exc:
                         del_exc = exc
-                    if del_exc is not None:
+                    if del_exc is None:
+                        self._pending_ingress_removals.discard(effective_id)
+                    else:
                         self._pending_ingress_removals.add(effective_id)
                         logger.error(
                             "Cancelled add_ingress(%r) failed compensating DELETE (%s); "
@@ -1219,10 +1231,15 @@ class HostNetStack:
                         ) from del_exc
                 raise
             except _NetStackHTTPError:
+                if generated_id:
+                    self._pending_ingress_removals.discard(effective_id)
                 raise
             except Exception as exc:
                 # Transport/timeout error: probe live bindings to see whether the
                 # sidecar committed our request before the response was lost.
+                # If generated_id is True, effective_id remains in
+                # _pending_ingress_removals unless we either recover and return
+                # the committed binding or receive a confirmed DELETE (200/404).
                 try:
                     all_live = await self._list_all_ingress()
                 except Exception:
@@ -1232,11 +1249,20 @@ class HostNetStack:
                 live_match = next((b for b in all_live if b.id == effective_id), None)
                 if live_match is not None and generated_id:
                     binding = live_match
+                    self._pending_ingress_removals.discard(effective_id)
                 elif live_match is None:
-                    # Listener is not published; send best-effort DELETE to fence
+                    # Listener is not published; send compensating DELETE to fence
                     # any still-pending bind under effective_id in the sidecar.
-                    with contextlib.suppress(Exception):
+                    del_exc: BaseException | None = None
+                    try:
                         await self._request("DELETE", f"/ingress/{encoded}")
+                    except _NetStackHTTPError as derr:
+                        if derr.status_code != 404:
+                            del_exc = derr
+                    except Exception as derr:
+                        del_exc = derr
+                    if del_exc is None and generated_id:
+                        self._pending_ingress_removals.discard(effective_id)
                     raise
                 else:
                     raise RuntimeError(

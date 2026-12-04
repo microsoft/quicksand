@@ -71,30 +71,46 @@ func (r *windowsHostResolver) LookupWireNonAddress(ctx context.Context, name str
 		}
 		defer syscall.DnsRecordListFree(rec, 1)
 
-		ans := &wireDNSAnswer{RCode: dnsmessage.RCodeSuccess}
+		var records []windowsDNSRecord
 		for p := rec; p != nil; p = p.Next {
-			// Only include Answer-section TXT records (DNSREC_ANSWER == 1).
-			if p.Type != syscall.DNS_TYPE_TEXT || p.Dw&0x3 != 1 {
+			// Only include Answer-section CNAME and TXT records (DNSREC_ANSWER == 1).
+			if p.Dw&0x3 != 1 {
 				continue
 			}
-			d := (*syscall.DNSTXTData)(unsafe.Pointer(&p.Data[0]))
-			count := int(d.StringCount)
-			if count <= 0 {
-				ans.TXT = append(ans.TXT, []string{""})
-				ans.TXTTTL = append(ans.TXTTTL, p.Ttl)
-				continue
+			owner := utf16PtrToString(p.Name)
+			switch p.Type {
+			case syscall.DNS_TYPE_CNAME:
+				d := (*syscall.DNSPTRData)(unsafe.Pointer(&p.Data[0]))
+				records = append(records, windowsDNSRecord{
+					name:  owner,
+					rtype: winDNSTypeCNAME,
+					ttl:   p.Ttl,
+					cname: utf16PtrToString(d.Host),
+				})
+			case syscall.DNS_TYPE_TEXT:
+				d := (*syscall.DNSTXTData)(unsafe.Pointer(&p.Data[0]))
+				count := int(d.StringCount)
+				var segs []string
+				if count <= 0 {
+					segs = []string{""}
+				} else {
+					segs = make([]string, 0, count)
+					base := unsafe.Pointer(&d.StringArray[0])
+					ptrSize := unsafe.Sizeof(d.StringArray[0])
+					for i := uintptr(0); i < uintptr(count); i++ {
+						strPtr := *(**uint16)(unsafe.Add(base, i*ptrSize))
+						segs = append(segs, utf16PtrToString(strPtr))
+					}
+				}
+				records = append(records, windowsDNSRecord{
+					name:    owner,
+					rtype:   winDNSTypeTEXT,
+					ttl:     p.Ttl,
+					txtSegs: segs,
+				})
 			}
-			segs := make([]string, 0, count)
-			base := unsafe.Pointer(&d.StringArray[0])
-			ptrSize := unsafe.Sizeof(d.StringArray[0])
-			for i := uintptr(0); i < uintptr(count); i++ {
-				strPtr := *(**uint16)(unsafe.Add(base, i*ptrSize))
-				segs = append(segs, utf16PtrToString(strPtr))
-			}
-			ans.TXT = append(ans.TXT, segs)
-			ans.TXTTTL = append(ans.TXTTTL, p.Ttl)
 		}
-		return ans, nil
+		return flattenWindowsTXTRecords(name, records), nil
 	})
 }
 
