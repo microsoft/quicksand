@@ -55,8 +55,8 @@ async with Sandbox(
 
 ## Tags
 
-- `:latest` tracks the latest stable release.
-- `:<version>` matches a `quick-sandbox` release version (e.g. `:0.16.0`).
+- `:latest` tracks the most recently promoted build (from stable releases or promoted image builds on `main` / `release/*`).
+- `:<version>` pins a specific `quick-sandbox` release version (e.g. `:0.16.0`).
 - `:sha-<short>` pins an exact repository commit.
 
 Dockerfiles and boot hooks live in `images/` in the repository.

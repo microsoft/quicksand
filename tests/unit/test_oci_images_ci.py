@@ -469,10 +469,14 @@ def test_same_origin_auth_redirect_handler_protects_credentials():
     assert same is not None
     assert same.get_header("Authorization") == "Bearer secret-tok"
 
-    # HTTPS -> HTTP downgrade on authenticated request is rejected.
+    # HTTPS -> HTTP downgrade is rejected directly and on later hops after auth is stripped.
     with pytest.raises(urllib.error.HTTPError, match="HTTPS-to-HTTP"):
         handler.redirect_request(
             req, None, 307, "Temporary Redirect", headers, "http://storage.example.test/blob"
+        )
+    with pytest.raises(urllib.error.HTTPError, match="HTTPS-to-HTTP"):
+        handler.redirect_request(
+            cross, None, 307, "Temporary Redirect", headers, "http://cdn.example.test/blob?sig=1"
         )
 
 

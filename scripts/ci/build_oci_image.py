@@ -444,14 +444,13 @@ class _SameOriginAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Strip ``Authorization`` across origins and reject HTTPS downgrades."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        has_auth = any(k.lower() == "authorization" for k, _ in req.header_items())
         old_origin = _url_origin(req.full_url)
         new_origin = _url_origin(newurl)
-        if has_auth and old_origin[0] == "https" and new_origin[0] != "https":
+        if old_origin[0] == "https" and new_origin[0] != "https":
             raise urllib.error.HTTPError(
                 newurl,
                 code,
-                "Refusing HTTPS-to-HTTP redirect on authenticated request",
+                "Refusing HTTPS-to-HTTP redirect",
                 headers,
                 fp,
             )

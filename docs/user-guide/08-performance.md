@@ -38,7 +38,7 @@ async with Sandbox(image="ubuntu") as sb:
 
 Creating a new sandbox does not copy the base disk image — each sandbox starts with a lightweight writable layer that only stores files you add or modify. Starting multiple concurrent sandboxes from the same image is fast and shares the underlying base disk.
 
-See [Performance: Under the Hood](../under-the-hood/08-performance.md#disk-io) for the underlying storage and I/O optimizations.
+See [Performance: Under the Hood](../under-the-hood/08-performance.md#disk-i-o) for the underlying storage and I/O optimizations.
 
 ## Snapshot performance
 
