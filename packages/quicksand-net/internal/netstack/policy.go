@@ -1,6 +1,7 @@
 package netstack
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"strings"
@@ -9,16 +10,24 @@ import (
 	"time"
 )
 
+// ErrStalePolicyGeneration is returned when a policy update carries a generation
+// less than or equal to the already-committed generation.
+var ErrStalePolicyGeneration = errors.New("stale policy generation")
+
 // Decision is the result of evaluating an egress or ingress policy check.
 type Decision struct {
-	Allowed           bool
-	Reason            string
-	RuleIndex         int  // index of matched rule, or -1 if default_egress applied
-	ExplicitCIDRAllow bool // true when matched by an explicit CIDR allow rule
+	Allowed                 bool
+	Reason                  string
+	RuleIndex               int  // index of matched rule, or -1 if default_egress applied
+	ExplicitCIDRAllow       bool // true when matched by an explicit CIDR allow rule
+	UninspectedCIDRAllow    bool // true when ExplicitCIDRAllow and no applicable domain deny precedes RuleIndex
+	HasEarlierCIDRAllow     bool // true when an applicable CIDR allow rule could match before (or on) the domain match
+	HasUninspectedCIDRAllow bool // true when an applicable CIDR allow rule precedes any domain deny before (or on) the domain match
 }
 
 // NetworkEvent records an allow/deny decision for debugging and auditing.
 type NetworkEvent struct {
+	Seq       uint64 `json:"seq,omitempty"`
 	Timestamp string `json:"timestamp"`
 	Direction string `json:"direction"` // "egress", "dns", "ingress"
 	Protocol  string `json:"protocol"`
@@ -81,6 +90,7 @@ type PolicyEngine struct {
 	inspectSNI    bool
 	hasDomainDeny bool
 	rules         []compiledRule
+	generation    uint64
 	version       atomic.Uint64
 
 	eventsMu    sync.Mutex
@@ -245,14 +255,29 @@ func (pe *PolicyEngine) Update(cfg PolicyConfig) error {
 	}
 
 	pe.mu.Lock()
+	if (cfg.Generation > 0 || pe.generation > 0) && cfg.Generation <= pe.generation {
+		curGen := pe.generation
+		pe.mu.Unlock()
+		return fmt.Errorf("%w: got %d, current is %d", ErrStalePolicyGeneration, cfg.Generation, curGen)
+	}
 	pe.defaultAllow = defaultAction == "allow"
 	pe.blockPrivate = cfg.blockPrivate()
 	pe.inspectSNI = cfg.inspectSNI()
 	pe.hasDomainDeny = hasDomainDeny
 	pe.rules = compiled
+	if cfg.Generation > 0 {
+		pe.generation = cfg.Generation
+	}
 	pe.version.Add(1)
 	pe.mu.Unlock()
 	return nil
+}
+
+// Generation returns the latest committed client policy generation.
+func (pe *PolicyEngine) Generation() uint64 {
+	pe.mu.RLock()
+	defer pe.mu.RUnlock()
+	return pe.generation
 }
 
 // Version returns a monotonically increasing counter bumped on every policy update.
@@ -282,26 +307,6 @@ func (pe *PolicyEngine) HasPrecedingDomainDeny(proto string, port uint16, before
 	for i := 0; i < limit; i++ {
 		r := pe.rules[i]
 		if !r.allow && len(r.domains) > 0 && r.matchesProtoPort(proto, port) {
-			return true
-		}
-	}
-	return false
-}
-
-// HasPrecedingCIDRAllow reports whether any CIDR-based allow rule applicable
-// to (proto, port) precedes beforeRuleIdx (pass -1 to inspect all rules).
-func (pe *PolicyEngine) HasPrecedingCIDRAllow(proto string, port uint16, beforeRuleIdx int) bool {
-	proto = strings.ToLower(proto)
-	pe.mu.RLock()
-	defer pe.mu.RUnlock()
-
-	limit := len(pe.rules)
-	if beforeRuleIdx >= 0 && beforeRuleIdx < limit {
-		limit = beforeRuleIdx
-	}
-	for i := 0; i < limit; i++ {
-		r := pe.rules[i]
-		if r.allow && len(r.prefixes) > 0 && r.matchesProtoPort(proto, port) {
 			return true
 		}
 	}
@@ -513,6 +518,9 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 }
 
 // EvaluateDomain checks whether an outbound connection to (domain, proto, port) is permitted.
+// Also atomically reports whether an applicable CIDR allow rule exists before (or on,
+// for mixed domain+CIDR allow rules) the matched rule, and whether such a CIDR allow rule
+// precedes any applicable domain deny rule (allowing an uninspected CIDR splice).
 func (pe *PolicyEngine) EvaluateDomain(domain, proto string, port uint16) Decision {
 	host := normalizeDomain(domain)
 	proto = strings.ToLower(proto)
@@ -520,23 +528,62 @@ func (pe *PolicyEngine) EvaluateDomain(domain, proto string, port uint16) Decisi
 	pe.mu.RLock()
 	defer pe.mu.RUnlock()
 
+	seenDomainDeny := false
+	hasEarlierCIDRAllow := false
+	hasUninspectedCIDRAllow := false
+
 	for i, r := range pe.rules {
 		if !r.matchesProtoPort(proto, port) {
 			continue
 		}
-		if len(r.domains) == 0 || !matchesAnyDomain(r.domains, host) {
+		if !r.allow {
+			if len(r.domains) > 0 {
+				if matchesAnyDomain(r.domains, host) {
+					return Decision{
+						Allowed:                 false,
+						Reason:                  "matched egress domain deny rule",
+						RuleIndex:               i,
+						HasEarlierCIDRAllow:     hasEarlierCIDRAllow,
+						HasUninspectedCIDRAllow: hasUninspectedCIDRAllow,
+					}
+				}
+				seenDomainDeny = true
+			}
 			continue
 		}
-		if r.allow {
-			return Decision{Allowed: true, Reason: "matched egress domain allow rule", RuleIndex: i}
+		if len(r.prefixes) > 0 {
+			hasEarlierCIDRAllow = true
+			if !seenDomainDeny {
+				hasUninspectedCIDRAllow = true
+			}
 		}
-		return Decision{Allowed: false, Reason: "matched egress domain deny rule", RuleIndex: i}
+		if len(r.domains) > 0 && matchesAnyDomain(r.domains, host) {
+			return Decision{
+				Allowed:                 true,
+				Reason:                  "matched egress domain allow rule",
+				RuleIndex:               i,
+				HasEarlierCIDRAllow:     hasEarlierCIDRAllow,
+				HasUninspectedCIDRAllow: hasUninspectedCIDRAllow,
+			}
+		}
 	}
 
 	if pe.defaultAllow {
-		return Decision{Allowed: true, Reason: "default egress allow", RuleIndex: -1}
+		return Decision{
+			Allowed:                 true,
+			Reason:                  "default egress allow",
+			RuleIndex:               -1,
+			HasEarlierCIDRAllow:     hasEarlierCIDRAllow,
+			HasUninspectedCIDRAllow: hasUninspectedCIDRAllow,
+		}
 	}
-	return Decision{Allowed: false, Reason: "default egress deny", RuleIndex: -1}
+	return Decision{
+		Allowed:                 false,
+		Reason:                  "default egress deny",
+		RuleIndex:               -1,
+		HasEarlierCIDRAllow:     hasEarlierCIDRAllow,
+		HasUninspectedCIDRAllow: hasUninspectedCIDRAllow,
+	}
 }
 
 // EvaluateIP checks whether a direct-IP outbound connection to (addr, proto, port) is permitted.
@@ -551,8 +598,15 @@ func (pe *PolicyEngine) EvaluateIP(addr netip.Addr, proto string, port uint16) D
 	pe.mu.RLock()
 	defer pe.mu.RUnlock()
 
+	seenDomainDeny := false
 	for i, r := range pe.rules {
-		if !r.matchesProtoPort(proto, port) || len(r.prefixes) == 0 {
+		if !r.matchesProtoPort(proto, port) {
+			continue
+		}
+		if !r.allow && len(r.domains) > 0 {
+			seenDomainDeny = true
+		}
+		if len(r.prefixes) == 0 {
 			continue
 		}
 		matchedPrefix, ok := matchingPrefix(r.prefixes, addr)
@@ -567,10 +621,11 @@ func (pe *PolicyEngine) EvaluateIP(addr netip.Addr, proto string, port uint16) D
 			continue
 		}
 		return Decision{
-			Allowed:           true,
-			Reason:            "matched egress CIDR allow rule",
-			RuleIndex:         i,
-			ExplicitCIDRAllow: true,
+			Allowed:              true,
+			Reason:               "matched egress CIDR allow rule",
+			RuleIndex:            i,
+			ExplicitCIDRAllow:    true,
+			UninspectedCIDRAllow: !seenDomainDeny,
 		}
 	}
 
@@ -600,13 +655,17 @@ func (pe *PolicyEngine) EvaluateDirectIPWithHost(
 	pe.mu.RLock()
 	defer pe.mu.RUnlock()
 
+	seenDomainDeny := false
 	for i, r := range pe.rules {
 		if !r.matchesProtoPort(proto, port) {
 			continue
 		}
 		if !r.allow {
-			if host != "" && len(r.domains) > 0 && matchesAnyDomain(r.domains, host) {
-				return Decision{Allowed: false, Reason: "matched egress domain deny rule", RuleIndex: i}
+			if len(r.domains) > 0 {
+				seenDomainDeny = true
+				if host != "" && matchesAnyDomain(r.domains, host) {
+					return Decision{Allowed: false, Reason: "matched egress domain deny rule", RuleIndex: i}
+				}
 			}
 			if len(r.prefixes) > 0 {
 				if _, ok := matchingPrefix(r.prefixes, addr); ok {
@@ -619,10 +678,11 @@ func (pe *PolicyEngine) EvaluateDirectIPWithHost(
 			if matchedPrefix, ok := matchingPrefix(r.prefixes, addr); ok {
 				if !pe.blockPrivate || !isPriv || isPrivatePrefix(matchedPrefix) {
 					return Decision{
-						Allowed:           true,
-						Reason:            "matched egress CIDR allow rule",
-						RuleIndex:         i,
-						ExplicitCIDRAllow: true,
+						Allowed:              true,
+						Reason:               "matched egress CIDR allow rule",
+						RuleIndex:            i,
+						ExplicitCIDRAllow:    true,
+						UninspectedCIDRAllow: !seenDomainDeny,
 					}
 				}
 			}
@@ -736,6 +796,7 @@ func (pe *PolicyEngine) RecordEvent(ev NetworkEvent) {
 	}
 	pe.eventsMu.Lock()
 	pe.eventSeq++
+	ev.Seq = pe.eventSeq
 	se := sequencedEvent{seq: pe.eventSeq, ev: ev}
 	if ev.Allowed {
 		pe.allowEvents.push(se)

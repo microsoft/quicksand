@@ -23,6 +23,7 @@ type ControlServer struct {
 	token           string
 	policy          *PolicyEngine
 	ingress         *IngressManager
+	link            *QemuStreamLink
 	onPolicyUpdated func()
 }
 
@@ -33,6 +34,7 @@ func StartControlServer(
 	token string,
 	policy *PolicyEngine,
 	ingress *IngressManager,
+	link *QemuStreamLink,
 	onPolicyUpdated func(),
 ) (*ControlServer, error) {
 	if strings.TrimSpace(token) == "" {
@@ -53,12 +55,14 @@ func StartControlServer(
 		token:           token,
 		policy:          policy,
 		ingress:         ingress,
+		link:            link,
 		onPolicyUpdated: onPolicyUpdated,
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", cs.withAuth(cs.handleHealth))
 	mux.HandleFunc("/policy", cs.withAuth(cs.handlePolicy))
+	mux.HandleFunc("/qemu-peer", cs.withAuth(cs.handleQemuPeer))
 	mux.HandleFunc("/ingress", cs.withAuth(cs.handleIngress))
 	mux.HandleFunc("/ingress/", cs.withAuth(cs.handleIngressByID))
 	mux.HandleFunc("/events", cs.withAuth(cs.handleEvents))
@@ -113,28 +117,81 @@ func (c *ControlServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":            "ok",
+		"policy_generation": c.policy.Generation(),
+	})
 }
 
 func (c *ControlServer) handlePolicy(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"generation": c.policy.Generation(),
+		})
+	case http.MethodPut:
+		var cfg PolicyConfig
+		limited := http.MaxBytesReader(w, r.Body, maxControlBodyBytes)
+		if err := DecodeStrictJSON(limited, &cfg); err != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
+			return
+		}
+		if r.Context().Err() != nil {
+			return
+		}
+		if err := c.policy.Update(cfg); err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, ErrStalePolicyGeneration) {
+				status = http.StatusConflict
+			}
+			writeJSONError(w, status, err.Error())
+			return
+		}
+		if c.onPolicyUpdated != nil {
+			c.onPolicyUpdated()
+		}
+		gen := cfg.Generation
+		if gen == 0 {
+			gen = c.policy.Generation()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":     "updated",
+			"generation": gen,
+		})
+	default:
+		writeJSONError(w, http.StatusMethodNotAllowed, "expected GET or PUT")
+	}
+}
+
+func (c *ControlServer) handleQemuPeer(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPut {
 		writeJSONError(w, http.StatusMethodNotAllowed, "expected PUT")
 		return
 	}
-	var cfg PolicyConfig
+	if c.link == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "qemu stream link is not enabled")
+		return
+	}
+	var req struct {
+		PID int `json:"pid"`
+	}
 	limited := http.MaxBytesReader(w, r.Body, maxControlBodyBytes)
-	if err := DecodeStrictJSON(limited, &cfg); err != nil {
+	if err := DecodeStrictJSON(limited, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
 		return
 	}
-	if err := c.policy.Update(cfg); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+	if err := c.link.AuthorizePeerPID(req.PID); err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, ErrQemuPeerAlreadyAuthorized) {
+			status = http.StatusConflict
+		}
+		writeJSONError(w, status, err.Error())
 		return
 	}
-	if c.onPolicyUpdated != nil {
-		c.onPolicyUpdated()
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "authorized",
+		"pid":    req.PID,
+	})
 }
 
 func (c *ControlServer) handleIngress(w http.ResponseWriter, r *http.Request) {

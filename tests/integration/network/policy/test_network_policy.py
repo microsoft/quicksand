@@ -79,13 +79,15 @@ class TestNetworkPolicyVM:
                     ingress=initial_policy().ingress,
                 )
             )
-            before_imds = len(await policy_sandbox.get_network_events())
+            after_imds = max((e.seq for e in await policy_sandbox.get_network_events()), default=0)
             imds_res = await policy_sandbox.execute(
                 f"{_FETCH} fetch http://169.254.169.254/latest/meta-data/ >/dev/null",
                 timeout=15.0,
             )
             assert imds_res.exit_code != 0
-            imds_events = (await policy_sandbox.get_network_events())[before_imds:]
+            imds_events = [
+                e for e in await policy_sandbox.get_network_events() if e.seq > after_imds
+            ]
             assert any(
                 not e.allowed
                 and e.direction == "egress"
@@ -94,7 +96,7 @@ class TestNetworkPolicyVM:
                 for e in imds_events
             ), f"expected block_private denial for IMDS, got {imds_events}"
 
-            before_priv = len(await policy_sandbox.get_network_events())
+            after_priv = max((e.seq for e in await policy_sandbox.get_network_events()), default=0)
             priv_res = await policy_sandbox.execute(
                 f"{_RESOLVE_FAKE_IP}{_FETCH}"
                 'IP=$(resolve_fake_ip localhost); test -n "$IP" && '
@@ -102,7 +104,9 @@ class TestNetworkPolicyVM:
                 timeout=15.0,
             )
             assert priv_res.exit_code != 0
-            priv_events = (await policy_sandbox.get_network_events())[before_priv:]
+            priv_events = [
+                e for e in await policy_sandbox.get_network_events() if e.seq > after_priv
+            ]
             assert any(
                 not e.allowed and e.direction == "egress" and "private" in e.reason.lower()
                 for e in priv_events
@@ -190,7 +194,7 @@ class TestNetworkPolicyVM:
             assert fake_ip, "failed to resolve localhost via 10.0.2.3"
 
             # Positive path: matching Host header passes L7 HTTP inspection.
-            before_ok = len(await policy_sandbox.get_network_events())
+            after_ok = max((e.seq for e in await policy_sandbox.get_network_events()), default=0)
             ok_script = (
                 "printf 'GET /front-ok HTTP/1.1\\r\\nHost: localhost\\r\\n"
                 "Connection: close\\r\\n\\r\\n' "
@@ -202,12 +206,14 @@ class TestNetworkPolicyVM:
                     f"expected matching Host to reach controlled port-80 server: {ok_res}"
                 )
             else:
-                ok_events = (await policy_sandbox.get_network_events())[before_ok:]
+                ok_events = [
+                    e for e in await policy_sandbox.get_network_events() if e.seq > after_ok
+                ]
                 assert not any(not e.allowed and "host" in e.reason.lower() for e in ok_events), (
                     f"matching Host should not fail L7 Host check: {ok_events}"
                 )
 
-            before_events = len(await policy_sandbox.get_network_events())
+            after_spoof = max((e.seq for e in await policy_sandbox.get_network_events()), default=0)
 
             # Spoofed Host header to the same FakeIP port 80 must be rejected before dialing.
             spoof_script = (
@@ -220,7 +226,9 @@ class TestNetworkPolicyVM:
                 f"spoofed Host reached upstream: {spoof_res.stdout}"
             )
 
-            new_events = (await policy_sandbox.get_network_events())[before_events:]
+            new_events = [
+                e for e in await policy_sandbox.get_network_events() if e.seq > after_spoof
+            ]
             assert any(
                 not e.allowed
                 and e.direction == "egress"

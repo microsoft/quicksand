@@ -165,7 +165,8 @@ class _LifecycleMixin(_SandboxProtocol):
             if self.config.host_dns_proxy is True:
                 logger.warning(
                     "host_dns_proxy=True is superseded when network_policy is set; "
-                    "quicksand-net already resolves DNS via the host OS resolver."
+                    "quicksand-net resolves DNS on the host (OS resolver on macOS/Windows, "
+                    "pure-Go /etc/hosts + /etc/resolv.conf resolver on Linux)."
                 )
             self._start_netstack()
         else:
@@ -198,6 +199,16 @@ class _LifecycleMixin(_SandboxProtocol):
         if self._launch_cancelled.is_set():
             self._process_manager.terminate()
             raise RuntimeError("Sandbox launch cancelled")
+        if self._netstack is not None:
+            reaper_pid = self._process_manager.pid
+            if reaper_pid is None:
+                self._process_manager.terminate()
+                raise RuntimeError("VM reaper process has no PID for quicksand-net peer auth")
+            try:
+                self._netstack.authorize_qemu_peer(reaper_pid)
+            except Exception:
+                self._process_manager.terminate()
+                raise
 
         # Re-verify backing disks after QEMU starts so a concurrent rebuild
         # between digest verification and QEMU opening the backing file

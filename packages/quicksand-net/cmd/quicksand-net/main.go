@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -14,24 +16,62 @@ import (
 	"github.com/microsoft/quicksand/packages/quicksand-net/internal/netstack"
 )
 
+const maxStdinConfigBytes = 4 << 20 // 4 MiB
+
 type readyPayload struct {
 	QemuNetwork string `json:"qemu_network"` // "unix" or "tcp"
 	QemuAddr    string `json:"qemu_addr"`    // socket path or "127.0.0.1:port"
 	ControlAddr string `json:"control_addr"` // "127.0.0.1:port"
 }
 
+func readBoundedLine(br *bufio.Reader, maxBytes int) ([]byte, error) {
+	var out []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		out = append(out, frag...)
+		if len(out) > maxBytes {
+			return nil, fmt.Errorf("stdin config exceeds %d-byte limit", maxBytes)
+		}
+		if err == nil {
+			return out, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) && len(out) > 0 {
+			return out, nil
+		}
+		return nil, err
+	}
+}
+
 func main() {
-	configPath := flag.String("config", "", "path to JSON configuration file")
+	configPath := flag.String("config", "", "path to JSON configuration file (or '-' to read a single JSON line from stdin)")
 	flag.Parse()
 
 	if *configPath == "" {
-		fmt.Fprintln(os.Stderr, "usage: quicksand-net -config <path>")
+		fmt.Fprintln(os.Stderr, "usage: quicksand-net -config <path|->")
 		os.Exit(2)
 	}
 
-	raw, err := os.ReadFile(*configPath)
-	if err != nil {
-		log.Fatalf("quicksand-net: read config: %v", err)
+	var raw []byte
+	var err error
+	var stdinWatcher io.Reader = os.Stdin
+	if *configPath == "-" {
+		// Read one newline-terminated JSON object from stdin so secrets such as
+		// control_token never touch disk, while keeping the same buffered reader
+		// open for parent-death EOF detection below.
+		br := bufio.NewReader(os.Stdin)
+		raw, err = readBoundedLine(br, maxStdinConfigBytes)
+		if err != nil {
+			log.Fatalf("quicksand-net: read stdin config: %v", err)
+		}
+		stdinWatcher = br
+	} else {
+		raw, err = os.ReadFile(*configPath)
+		if err != nil {
+			log.Fatalf("quicksand-net: read config: %v", err)
+		}
 	}
 
 	var cfg netstack.Config
@@ -64,7 +104,7 @@ func main() {
 
 	stdinEOF := make(chan struct{})
 	go func() {
-		_, _ = io.Copy(io.Discard, os.Stdin)
+		_, _ = io.Copy(io.Discard, stdinWatcher)
 		close(stdinEOF)
 	}()
 

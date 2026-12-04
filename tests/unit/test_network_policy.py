@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -472,13 +472,17 @@ class TestHostNetStackLive:
             expected_policy_id = stack.policy.ingress[0].id
             assert final_ids == {expected_policy_id, "hostfwd-0"}
 
-            # Audit events endpoint returns structured events (including the ingress probe).
+            # Audit events endpoint returns structured events with strictly increasing seq.
             events = await stack.get_events()
             assert any(e.direction == "ingress" and e.allowed for e in events)
+            seqs = [e.seq for e in events]
+            assert all(s > 0 for s in seqs) and seqs == sorted(seqs) and len(set(seqs)) == len(seqs)
 
-            cfg = json.loads((work_dir / "netstack-config.json").read_text())
-            assert cfg["control_token"]
-            assert cfg["qemu_expected_parent_pid"] == os.getpid()
+            # Policy generation starts at 1 and increments on each live update_policy().
+            assert await stack.get_policy_generation() >= 4
+
+            # Config/token is streamed over stdin (-config -), never written to disk.
+            assert not (work_dir / "netstack-config.json").exists()
         finally:
             stack.stop()
 
@@ -989,3 +993,280 @@ class TestRound4PythonHardening:
             sb._launch_process()
 
         assert any("host_dns_proxy=True is superseded" in r.message for r in caplog.records)
+
+
+class TestRound5Hardening:
+    """Regression tests for Round 5 findings across peer auth, generations, binds, and DNS."""
+
+    def test_underscore_domain_labels_allowed_and_invalid_rejected(self):
+        rule = EgressRule(
+            domains=[
+                "_dmarc.example.com",
+                "foo_bar.example.com",
+                "*.svc_mesh.example.com",
+                "foo_bar.bücher.example",
+            ],
+            ports=[443],
+        )
+        assert rule.domains == (
+            "_dmarc.example.com",
+            "foo_bar.example.com",
+            "*.svc_mesh.example.com",
+            "foo_bar.xn--bcher-kva.example",
+        )
+
+        for bad in ("-_bad.example", "bad_-.example", "foo_bücher.example", "a..b_c.example"):
+            with pytest.raises(ValidationError):
+                EgressRule(domains=[bad])
+
+    def test_canonical_and_wildcard_ingress_bind_conflict_detection(self):
+        # Overlapping canonical and wildcard fixed binds must fail validation.
+        conflict_pairs = [
+            ("0.0.0.0", "127.0.0.1"),
+            ("127.0.0.1", "0.0.0.0"),
+            ("::1", "0:0:0:0:0:0:0:1"),
+            ("::ffff:127.0.0.1", "127.0.0.1"),
+            ("::ffff:127.0.0.1", "0.0.0.0"),
+            ("::", "::1"),
+            ("::", "127.0.0.1"),
+            ("::", "0.0.0.0"),
+        ]
+        for addr_a, addr_b in conflict_pairs:
+            with pytest.raises(ValidationError, match="Duplicate ingress listener"):
+                NetworkPolicy(
+                    ingress=[
+                        IngressRule(id="a", host_address=addr_a, host_port=8080, guest_port=80),
+                        IngressRule(id="b", host_address=addr_b, host_port=8080, guest_port=81),
+                    ]
+                )
+
+        # Forward(Host("0.0.0.0:8080"), ...) also conflicts with 127.0.0.1:8080 ingress.
+        with pytest.raises(ValidationError, match="Duplicate ingress listener"):
+            SandboxConfig(
+                image="alpine",
+                port_forwards=[Forward(Host("0.0.0.0:8080"), Guest(80))],
+                network_policy=NetworkPolicy(
+                    ingress=[
+                        IngressRule(id="a", host_address="127.0.0.1", host_port=8080, guest_port=81)
+                    ]
+                ),
+            )
+
+        # Non-overlapping pairs and multiple ephemeral host_port=0 rules remain valid.
+        ok = NetworkPolicy(
+            ingress=[
+                IngressRule(id="v4", host_address="127.0.0.1", host_port=8080, guest_port=80),
+                IngressRule(id="v6", host_address="::1", host_port=8080, guest_port=81),
+                IngressRule(
+                    id="udp",
+                    host_address="0.0.0.0",
+                    host_port=8080,
+                    guest_port=82,
+                    protocol="udp",
+                ),
+                IngressRule(id="eph1", host_address="0.0.0.0", host_port=0, guest_port=83),
+                IngressRule(id="eph2", host_address="127.0.0.1", host_port=0, guest_port=84),
+            ]
+        )
+        assert len(ok.ingress) == 5
+
+    @pytest.mark.asyncio
+    async def test_update_policy_preflight_fixed_bind_conflict_before_put_policy(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from quicksand_net import get_binary_path
+
+        try:
+            binary = get_binary_path()
+        except FileNotFoundError:
+            if os.environ.get("QUICKSAND_NET_REQUIRE_LIVE") == "1":
+                raise
+            pytest.skip("quicksand-net binary not built in this environment")
+
+        # Find a free fixed port for a dynamic/unmanaged binding.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            fixed_port = probe.getsockname()[1]
+
+        init_policy = NetworkPolicy(
+            egress=[EgressRule(domains=["initial.example"], ports=[443])],
+            ingress=[IngressRule(id="init-web", guest_port=8000, host_port=0)],
+        )
+        stack = HostNetStack(init_policy, tmp_path / "work", binary_path=binary)
+        stack.start()
+        try:
+            dyn = await stack.add_ingress(
+                IngressRule(
+                    id="dyn-fixed",
+                    host_address="127.0.0.1",
+                    host_port=fixed_port,
+                    guest_port=9000,
+                )
+            )
+            gen_before = await stack.get_policy_generation()
+
+            # Attempt to update policy with a conflicting 0.0.0.0:<fixed_port> rule:
+            # must fail in preflight BEFORE PUT /policy and BEFORE deleting init-web.
+            with pytest.raises(ValueError, match="conflicts with existing listener"):
+                await stack.update_policy(
+                    NetworkPolicy(
+                        egress=[EgressRule(domains=["should-not-apply.example"], ports=[443])],
+                        ingress=[
+                            IngressRule(
+                                id="clash",
+                                host_address="0.0.0.0",
+                                host_port=fixed_port,
+                                guest_port=8001,
+                            )
+                        ],
+                    )
+                )
+
+            assert await stack.get_policy_generation() == gen_before
+            assert stack.policy == init_policy
+            live_ids = {b.id for b in await stack.list_ingress()}
+            assert live_ids == {"init-web", dyn.id}
+
+            # Multiple ephemeral host_port=0 rules still succeed cleanly.
+            ephemeral_policy = NetworkPolicy(
+                egress=[EgressRule(domains=["ok.example"], ports=[443])],
+                ingress=[
+                    IngressRule(id="e1", guest_port=8001, host_port=0),
+                    IngressRule(id="e2", guest_port=8002, host_port=0),
+                ],
+            )
+            await stack.update_policy(ephemeral_policy)
+            assert {b.id for b in await stack.list_ingress()} == {"e1", "e2", dyn.id}
+        finally:
+            stack.stop()
+
+    @pytest.mark.asyncio
+    async def test_policy_generation_reconciles_lost_put_ack(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        stack = HostNetStack(NetworkPolicy(), tmp_path)
+        stack._policy_generation = 1
+        committed_gen = 1
+        sent_generations: list[int] = []
+
+        async def _fake_request(
+            method: str, path: str, *, json_body: dict[str, object] | None = None
+        ) -> object:
+            nonlocal committed_gen
+            if method == "GET" and path == "/policy":
+                return {"generation": committed_gen}
+            if method == "GET" and path == "/ingress":
+                return {"ingress": []}
+            if method == "PUT" and path == "/policy":
+                assert json_body is not None
+                raw_gen = json_body["generation"]
+                assert isinstance(raw_gen, int)
+                gen = raw_gen
+                sent_generations.append(gen)
+                committed_gen = gen
+                if gen == 2:
+                    raise TimeoutError("lost PUT /policy ack after sidecar commit")
+                return {"status": "updated", "generation": gen}
+            raise AssertionError(f"Unexpected request: {method} {path}")
+
+        monkeypatch.setattr(stack, "_request", _fake_request)
+
+        p1 = NetworkPolicy(egress=[EgressRule(domains=["first.example"], ports=[443])])
+        with pytest.raises(TimeoutError, match="lost PUT"):
+            await stack.update_policy(p1)
+
+        # Next update_policy reconciles against GET /policy, adopts p1's egress before
+        # running preflight, and sends generation 3.
+        p2 = NetworkPolicy(egress=[EgressRule(domains=["second.example"], ports=[443])])
+        await stack.update_policy(p2)
+        assert sent_generations == [2, 3]
+        assert stack.policy == p2
+
+    def test_sibling_sandboxes_under_same_python_parent_cannot_cross_connect_qemu_link(
+        self, tmp_path: Path
+    ):
+        from quicksand_core.host.netstack import _NetStackHTTPError
+        from quicksand_net import get_binary_path
+
+        try:
+            binary = get_binary_path()
+        except FileNotFoundError:
+            if os.environ.get("QUICKSAND_NET_REQUIRE_LIVE") == "1":
+                raise
+            pytest.skip("quicksand-net binary not built in this environment")
+
+        stack_a = HostNetStack(NetworkPolicy(), tmp_path / "sb_a", binary_path=binary)
+        stack_b = HostNetStack(NetworkPolicy(), tmp_path / "sb_b", binary_path=binary)
+        ep_a = stack_a.start()
+        stack_b.start()
+
+        # Spawn two sibling child processes under this SAME Python orchestrator,
+        # mirroring two concurrent sandboxes' dedicated _reaper.py processes.
+        probe_script = (
+            "import socket, sys, time\n"
+            "net, addr = sys.argv[1], sys.argv[2]\n"
+            "if net == 'unix':\n"
+            "    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "    s.connect(addr)\n"
+            "else:\n"
+            "    host, port = addr.rsplit(':', 1)\n"
+            "    s = socket.create_connection((host, int(port)), timeout=3)\n"
+            "s.settimeout(0.5)\n"
+            "try:\n"
+            "    data = s.recv(1)\n"
+            "    # Immediate EOF means peer auth rejected the connection.\n"
+            "    sys.exit(0 if data else 3)\n"
+            "except TimeoutError:\n"
+            "    # Connection stayed open -> peer auth accepted!\n"
+            "    sys.exit(0)\n"
+            "except OSError:\n"
+            "    sys.exit(3)\n"
+        )
+        # Keep a long-lived child A acting as Sandbox A's reaper, and spawn a grandchild
+        # under child A to dial stack_a (and a separate sibling child B under Python to
+        # verify sibling B is rejected by stack_a).
+        reaper_a_script = (
+            "import subprocess, sys\n"
+            "line = sys.stdin.readline().strip()\n"
+            "net, addr = line.split(' ', 1)\n"
+            "rc = subprocess.call([sys.executable, '-c', sys.argv[1], net, addr])\n"
+            "sys.exit(rc)\n"
+        )
+        reaper_a = subprocess.Popen(
+            [sys.executable, "-c", reaper_a_script, probe_script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            stack_a.authorize_qemu_peer(reaper_a.pid)
+            # Second authorization attempt must fail closed with 409 Conflict.
+            with pytest.raises(_NetStackHTTPError) as exc_info:
+                stack_a.authorize_qemu_peer(os.getpid())
+            assert exc_info.value.status_code == 409
+
+            # Sibling child B under the SAME Python parent MUST be rejected by stack_a!
+            sibling_b = subprocess.run(
+                [sys.executable, "-c", probe_script, ep_a.network, ep_a.address],
+                timeout=10,
+                check=False,
+            )
+            assert sibling_b.returncode == 3, (
+                "expected sibling process under same Python parent to be rejected, "
+                f"rc={sibling_b.returncode}"
+            )
+
+            # Grandchild under authorized reaper_a MUST be accepted by stack_a!
+            assert reaper_a.stdin is not None
+            reaper_a.stdin.write(f"{ep_a.network} {ep_a.address}\n".encode())
+            reaper_a.stdin.flush()
+            rc_a = reaper_a.wait(timeout=10)
+            assert rc_a == 0, (
+                f"expected authorized sandbox reaper child to connect cleanly, rc={rc_a}"
+            )
+        finally:
+            if reaper_a.poll() is None:
+                reaper_a.kill()
+                reaper_a.wait(timeout=5)
+            stack_a.stop()
+            stack_b.stop()

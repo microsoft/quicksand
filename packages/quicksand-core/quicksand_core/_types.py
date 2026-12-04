@@ -113,15 +113,100 @@ class NetworkProtocol(StrEnum):
     UDP = "udp"
 
 
+_ASCII_UNDERSCORE_LABEL_RE = re.compile(r"\A[a-z0-9_-]{1,63}\Z")
+
+
 def _to_idna_ascii(hostname: str, raw: str) -> str:
-    """Validate and convert hostname labels to lowercase IDNA2008 A-labels (UTS #46)."""
-    try:
-        encoded = idna.encode(hostname, uts46=True, transitional=False).decode("ascii").lower()
-    except (idna.IDNAError, UnicodeError) as exc:
-        raise ValueError(f"Invalid domain pattern {raw!r}: {exc}") from exc
+    """Validate and convert hostname labels to lowercase ASCII (IDNA2008 UTS #46).
+
+    Pure-ASCII labels containing underscores (common in service/internal DNS
+    names such as ``_dmarc.example.com`` or ``foo_bar.example.com``) are
+    accepted when matching ``[a-z0-9_-]{1,63}`` without leading or trailing
+    hyphens; all other labels are encoded with IDNA2008.
+    """
+    if "_" not in hostname:
+        try:
+            encoded = idna.encode(hostname, uts46=True, transitional=False).decode("ascii").lower()
+        except (idna.IDNAError, UnicodeError) as exc:
+            raise ValueError(f"Invalid domain pattern {raw!r}: {exc}") from exc
+    else:
+        encoded_labels: list[str] = []
+        for label in hostname.split("."):
+            if not label:
+                raise ValueError(f"Invalid domain pattern {raw!r}: empty label")
+            if "_" in label:
+                lower = label.lower()
+                if (
+                    not lower.isascii()
+                    or not _ASCII_UNDERSCORE_LABEL_RE.fullmatch(lower)
+                    or lower.startswith("-")
+                    or lower.endswith("-")
+                ):
+                    raise ValueError(
+                        f"Invalid domain pattern {raw!r}: invalid underscore label {label!r}"
+                    )
+                encoded_labels.append(lower)
+            else:
+                try:
+                    encoded_labels.append(
+                        idna.encode(label, uts46=True, transitional=False).decode("ascii").lower()
+                    )
+                except (idna.IDNAError, UnicodeError) as exc:
+                    raise ValueError(f"Invalid domain pattern {raw!r}: {exc}") from exc
+        encoded = ".".join(encoded_labels)
     if not encoded or len(encoded) > 253:
         raise ValueError(f"Invalid domain pattern {raw!r}: hostname exceeds 253 ASCII characters")
     return encoded
+
+
+def canonical_bind_ip(addr: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Parse a host bind IP address and unmap IPv4-mapped IPv6 addresses."""
+    ip = ipaddress.ip_address(addr.strip())
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def bind_addresses_overlap(addr_a: str, addr_b: str) -> bool:
+    """Return True if two host bind addresses conflict on the same port and protocol."""
+    ip_a = canonical_bind_ip(addr_a)
+    ip_b = canonical_bind_ip(addr_b)
+    if ip_a == ip_b:
+        return True
+    # IPv6 unspecified (::) binds dual-stack by default in Go net.Listen,
+    # overlapping with both IPv6 and IPv4 listeners on the same port/protocol.
+    if (isinstance(ip_a, ipaddress.IPv6Address) and ip_a.is_unspecified) or (
+        isinstance(ip_b, ipaddress.IPv6Address) and ip_b.is_unspecified
+    ):
+        return True
+    return (
+        isinstance(ip_a, ipaddress.IPv4Address)
+        and isinstance(ip_b, ipaddress.IPv4Address)
+        and (ip_a.is_unspecified or ip_b.is_unspecified)
+    )
+
+
+def check_fixed_bind_conflicts(
+    binds: Sequence[tuple[str, int, str]],
+) -> tuple[tuple[str, int, str], tuple[str, int, str]] | None:
+    """Return the first conflicting pair of fixed ``(host_address, host_port, protocol)`` binds.
+
+    Ephemeral binds with ``host_port == 0`` are skipped because the OS assigns
+    distinct free ports.
+    """
+    fixed: list[tuple[str, int, str]] = []
+    for addr, port, proto in binds:
+        if port == 0:
+            continue
+        for prev_addr, prev_port, prev_proto in fixed:
+            if (
+                prev_port == port
+                and prev_proto == proto
+                and bind_addresses_overlap(prev_addr, addr)
+            ):
+                return ((prev_addr, prev_port, prev_proto), (addr, port, proto))
+        fixed.append((addr, port, proto))
+    return None
 
 
 def _normalize_domain_pattern(raw: str) -> str:
@@ -276,8 +361,7 @@ class IngressRule(BaseModel):
     @field_validator("host_address")
     @classmethod
     def _validate_host_address(cls, v: str) -> str:
-        ipaddress.ip_address(v)
-        return v
+        return str(canonical_bind_ip(v))
 
     @field_validator("guest_address")
     @classmethod
@@ -340,6 +424,16 @@ class NetworkPolicy(BaseModel):
                 if rule.id in seen:
                     raise ValueError(f"Duplicate ingress rule id {rule.id!r} in NetworkPolicy")
                 seen.add(rule.id)
+        conflict = check_fixed_bind_conflicts(
+            [(r.host_address, r.host_port, r.protocol) for r in self.ingress]
+        )
+        if conflict is not None:
+            (prev_addr, prev_port, prev_proto), (addr, port, proto) = conflict
+            raise ValueError(
+                f"Duplicate ingress listener on {proto}://{addr}:{port} "
+                f"(conflicts with {prev_proto}://{prev_addr}:{prev_port}); "
+                "each host address/port/protocol may be bound only once."
+            )
         return self
 
 
@@ -367,6 +461,7 @@ class NetworkEvent(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
+    seq: int = 0
     timestamp: str
     direction: str
     protocol: str
@@ -1230,7 +1325,9 @@ class SandboxConfig(BaseModel):
     """Optional host-enforced egress/ingress policy powered by ``quicksand-net``.
     When set, replaces QEMU SLIRP with the userspace network stack, governs all
     egress regardless of ``network_mode`` (``MOUNTS_ONLY`` vs ``FULL``), and
-    supersedes ``host_dns_proxy`` (DNS always resolves via the host OS resolver).
+    supersedes ``host_dns_proxy`` (DNS resolves on the host via the OS resolver
+    on macOS/Windows, or Go's pure-Go ``/etc/hosts`` + ``/etc/resolv.conf``
+    resolver on Linux because the wheel binary is built with ``CGO_ENABLED=0``).
     Incompatible with ``network_mode=NetworkMode.NONE``."""
     extra_qemu_args: list[str] = []
     boot_timeout: float = Timeouts.BOOT_DEFAULT
@@ -1270,28 +1367,42 @@ class SandboxConfig(BaseModel):
                 "omit network_mode or use NetworkMode.MOUNTS_ONLY / NetworkMode.FULL."
             )
 
-        host_binds: set[tuple[str, int, str]] = set()
+        host_binds: list[tuple[str, int, str]] = []
         for f in self.host_forwards:
-            key = (f.host.address, f.host.port, "tcp")
-            if key in host_binds:
-                raise ValueError(
-                    f"Duplicate host-to-guest Forward listening on {f.host.address}:"
-                    f"{f.host.port}; each host address/port may be forwarded only once."
+            candidate = (f.host.address, f.host.port, "tcp")
+            for prev_addr, prev_port, prev_proto in host_binds:
+                if prev_port != candidate[1] or prev_proto != candidate[2]:
+                    continue
+                overlaps = (
+                    bind_addresses_overlap(prev_addr, candidate[0])
+                    if self.network_policy is not None
+                    else prev_addr == candidate[0]
                 )
-            host_binds.add(key)
+                if overlaps:
+                    raise ValueError(
+                        f"Duplicate host-to-guest Forward listening on {f.host.address}:"
+                        f"{f.host.port} (conflicts with {prev_addr}:{prev_port}); "
+                        "each host address/port may be forwarded only once."
+                    )
+            host_binds.append(candidate)
 
         if self.network_policy is not None:
             for rule in self.network_policy.ingress:
                 if rule.host_port == 0:
                     continue
-                key = (rule.host_address, rule.host_port, rule.protocol)
-                if key in host_binds:
-                    raise ValueError(
-                        f"Duplicate ingress listener on {rule.protocol}://"
-                        f"{rule.host_address}:{rule.host_port}; each host address/port/"
-                        "protocol may be bound only once."
-                    )
-                host_binds.add(key)
+                for prev_addr, prev_port, prev_proto in host_binds:
+                    if (
+                        prev_port == rule.host_port
+                        and prev_proto == rule.protocol
+                        and bind_addresses_overlap(prev_addr, rule.host_address)
+                    ):
+                        raise ValueError(
+                            f"Duplicate ingress listener on {rule.protocol}://"
+                            f"{rule.host_address}:{rule.host_port} "
+                            f"(conflicts with {prev_proto}://{prev_addr}:{prev_port}); "
+                            "each host address/port/protocol may be bound only once."
+                        )
+                host_binds.append((rule.host_address, rule.host_port, rule.protocol))
 
         guest_forwards = self.guest_forwards
         if not guest_forwards:

@@ -354,3 +354,56 @@ func TestTLSClientHelloStrictVectorsAndDuplicates(t *testing.T) {
 	}
 }
 
+func TestRound5StrictWireSNIAndUnderscoreHostnames(t *testing.T) {
+	// Valid uppercase ASCII SNI is accepted and ASCII-lowercased.
+	if sni, ok := ExtractTLSSNI(buildRawClientHelloRecord(buildSNIExt("Api.Example.COM"), -1, nil)); !ok || sni != "api.example.com" {
+		t.Fatalf("expected valid ASCII SNI to normalize to api.example.com, got sni=%q ok=%v", sni, ok)
+	}
+
+	// Valid underscore labels in wire SNI and HTTP Host are accepted (Finding #11).
+	for _, host := range []string{"_dmarc.example.com", "foo_bar.example.com"} {
+		if sni, ok := ExtractTLSSNI(buildRawClientHelloRecord(buildSNIExt(host), -1, nil)); !ok || sni != host {
+			t.Fatalf("expected underscore SNI %q to succeed, got sni=%q ok=%v", host, sni, ok)
+		}
+		gotHost, ok := ExtractHTTPHost([]byte("GET / HTTP/1.1\r\nHost: " + host + "\r\n\r\n"))
+		if !ok || gotHost != host {
+			t.Fatalf("expected underscore HTTP Host %q to succeed, got host=%q ok=%v", host, gotHost, ok)
+		}
+	}
+
+	// Finding #7: Malformed wire SNI bytes MUST fail closed before normalization
+	// (whitespace, trailing/leading dots, Unicode case-fold trap U+212A Kelvin sign,
+	// leading/trailing hyphens, control bytes).
+	malformedWireSNIs := []string{
+		" good.example",
+		"good.example ",
+		"good.example.",
+		".good.example",
+		"good..example",
+		"\u212A.example", // Kelvin sign U+212A folds to ASCII 'k' under strings.ToLower
+		"good.\u212A.example",
+		"-bad.example",
+		"bad-.example",
+		"-_bad.example",
+		"bad_-.example",
+		"good.example\x00",
+		"good\texample.com",
+	}
+	for _, bad := range malformedWireSNIs {
+		rec := buildRawClientHelloRecord(buildSNIExt(bad), -1, nil)
+		if sni, ok := ExtractTLSSNI(rec); ok {
+			t.Errorf("ExtractTLSSNI(%q) succeeded with %q; expected fail-closed rejection", bad, sni)
+		}
+		c, s := net.Pipe()
+		go func(payload []byte) {
+			_, _ = c.Write(payload)
+			_ = c.Close()
+		}(rec)
+		_, sni, err := ReadTLSClientHello(s, maxInspectBytes, inspectReadTimeout)
+		_ = s.Close()
+		if err == nil {
+			t.Errorf("ReadTLSClientHello(%q) succeeded with %q; expected error", bad, sni)
+		}
+	}
+}
+

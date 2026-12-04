@@ -188,7 +188,12 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 
 	// QEMU -netdev stream listener.
 	if !opts.SkipQemuLink {
-		link, err := ListenQemuStream(cfg.QemuListen, chEP, cfg.QemuExpectedParentPID)
+		var link *QemuStreamLink
+		if cfg.QemuDeferPeerAuth {
+			link, err = ListenQemuStreamDeferred(cfg.QemuListen, chEP)
+		} else {
+			link, err = ListenQemuStream(cfg.QemuListen, chEP, cfg.QemuExpectedParentPID)
+		}
 		if err != nil {
 			eng.Close()
 			return nil, fmt.Errorf("start qemu stream link: %w", err)
@@ -203,6 +208,7 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 			cfg.ControlToken,
 			policy,
 			eng.Ingress,
+			eng.Link,
 			eng.Egress.RevokeDisallowed,
 		)
 		if err != nil {

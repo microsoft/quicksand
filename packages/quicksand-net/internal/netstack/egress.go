@@ -218,7 +218,7 @@ func (h *EgressHandler) isFlowAllowed(f *activeFlow) bool {
 			if !dec.Allowed {
 				return false
 			}
-			if h.policy.InspectSNI() && !dec.ExplicitCIDRAllow {
+			if h.policy.InspectSNI() && !dec.UninspectedCIDRAllow {
 				if f.proto == "udp" && (f.dstPort == 443 || f.dstPort == 80) {
 					return false
 				}
@@ -233,11 +233,10 @@ func (h *EgressHandler) isFlowAllowed(f *activeFlow) bool {
 
 		// DNS resolution is still in flight (no candidate IP published yet).
 		domDec := h.policy.EvaluateDomain(f.domain, f.proto, f.dstPort)
-		hasEarlierCIDR := h.policy.HasPrecedingCIDRAllow(f.proto, f.dstPort, domDec.RuleIndex)
-		if !domDec.Allowed && !hasEarlierCIDR {
+		if !domDec.Allowed && !domDec.HasEarlierCIDRAllow {
 			return false
 		}
-		if h.policy.InspectSNI() && !hasEarlierCIDR {
+		if h.policy.InspectSNI() && !domDec.HasUninspectedCIDRAllow {
 			if f.proto == "udp" && (f.dstPort == 443 || f.dstPort == 80) {
 				return false
 			}
@@ -356,7 +355,7 @@ func (h *EgressHandler) HandleTCP(r *tcp.ForwarderRequest) {
 		}
 		policyVer := h.policy.Version()
 		dec := h.policy.EvaluateDomain(domain, "tcp", dstPort)
-		if !dec.Allowed && !h.policy.HasPrecedingCIDRAllow("tcp", dstPort, dec.RuleIndex) {
+		if !dec.Allowed && !dec.HasEarlierCIDRAllow {
 			releaseLease()
 			releaseSem()
 			h.policy.RecordEvent(NetworkEvent{
@@ -604,13 +603,14 @@ func (h *EgressHandler) proxyDomainTCP(
 		defer guestConn.Close()
 
 		// When inspect_sni is enabled on port 80/443 AND an explicit CIDR allow
-		// rule precedes the matched domain rule, resolve candidates first BEFORE
-		// consuming application bytes. If a resolved IP is authorized by that
-		// explicit CIDR allow rule, dial and splice directly (matching literal-IP
-		// behavior). Domain-authorized candidates still fall through to strict L7
-		// HTTP Host / TLS SNI inspection below.
+		// rule can match before (or on, for a mixed domain+CIDR rule) the matched
+		// domain rule without being preceded by a domain deny, resolve candidates
+		// first BEFORE consuming application bytes. If a resolved IP is authorized
+		// by that uninspected CIDR allow rule, dial and splice directly (matching
+		// literal-IP behavior). Candidates that require L7 inspection still fall
+		// through to strict HTTP Host / TLS SNI inspection below.
 		if h.policy.InspectSNI() && (port == 80 || port == 443) &&
-			h.policy.HasPrecedingCIDRAllow("tcp", port, dec.RuleIndex) {
+			dec.HasUninspectedCIDRAllow {
 			if handled := h.tryDialExplicitCIDRDomainTCP(guestConn, domain, port); handled {
 				return
 			}
@@ -800,7 +800,7 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 			blockedReason = candDec.Reason
 			continue
 		}
-		if candDec.ExplicitCIDRAllow {
+		if candDec.UninspectedCIDRAllow {
 			cidrCandidates = append(cidrCandidates, ip)
 		} else {
 			hasDomainCandidate = true
@@ -822,7 +822,7 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 			return true
 		}
 		liveDec := h.policy.EvaluateDomainAndIP(domain, ip, "tcp", port)
-		if !liveDec.Allowed || !liveDec.ExplicitCIDRAllow {
+		if !liveDec.Allowed || !liveDec.UninspectedCIDRAllow {
 			if liveDec.Allowed {
 				hasDomainCandidate = true
 			} else {
@@ -955,7 +955,7 @@ func (h *EgressHandler) proxyInspectedHTTP(
 				return true
 			}
 			dec := h.policy.EvaluateDomain(expectedDomain, "tcp", dstPort)
-			if !dec.Allowed && !h.policy.HasPrecedingCIDRAllow("tcp", dstPort, dec.RuleIndex) {
+			if !dec.Allowed && !dec.HasEarlierCIDRAllow {
 				h.policy.RecordEvent(NetworkEvent{
 					Direction: "egress",
 					Protocol:  "tcp",
@@ -1274,7 +1274,6 @@ func (h *EgressHandler) proxyInspectedHTTP(
 				}
 				r := msg.resp
 				if r.StatusCode == http.StatusSwitchingProtocols {
-					_ = r.Body.Close()
 					h.policy.RecordEvent(NetworkEvent{
 						Direction: "egress",
 						Protocol:  "tcp",
@@ -1284,20 +1283,21 @@ func (h *EgressHandler) proxyInspectedHTTP(
 						Reason:    "upstream 101 Switching Protocols rejected while inspect_sni is enabled",
 					})
 					abortConn()
+					_ = r.Body.Close()
 					return
 				}
 				if r.StatusCode >= 100 && r.StatusCode < 200 {
 					interimCount++
 					if interimCount > maxHTTPInterimResponses {
-						_ = r.Body.Close()
 						abortConn()
+						_ = r.Body.Close()
 						return
 					}
 					isDuplicateContinue := r.StatusCode == http.StatusContinue && sentContinue
 					if !isDuplicateContinue {
 						if _, werr := guestConn.Write(msg.rawHdr); werr != nil {
-							_ = r.Body.Close()
 							abortConn()
+							_ = r.Body.Close()
 							return
 						}
 						if r.StatusCode == http.StatusContinue {
@@ -1334,7 +1334,22 @@ func (h *EgressHandler) proxyInspectedHTTP(
 		}
 
 		<-readerDone
-		writeErr := finalResp.Write(guestConn)
+		// Wrap guestConn so any downstream write failure immediately closes
+		// upstream BEFORE Response.Write's internal Body.Close() or our explicit
+		// Body.Close() attempts to drain an unread persistent/streaming response
+		// body from a stalled origin (preventing leaked sockets and flow slots).
+		downstreamErr := false
+		dstWriter := &abortOnWriteErrWriter{
+			w: guestConn,
+			onError: func() {
+				downstreamErr = true
+				_ = upstream.Close()
+			},
+		}
+		writeErr := finalResp.Write(dstWriter)
+		if writeErr != nil || downstreamErr {
+			_ = upstream.Close()
+		}
 		_ = finalResp.Body.Close()
 
 		wantClose := writeErr != nil ||
@@ -1404,6 +1419,20 @@ func (h *EgressHandler) proxyInspectedHTTP(
 		}
 		curHdr = nextHdr
 	}
+}
+
+type abortOnWriteErrWriter struct {
+	w       io.Writer
+	onError func()
+	once    sync.Once
+}
+
+func (a *abortOnWriteErrWriter) Write(p []byte) (int, error) {
+	n, err := a.w.Write(p)
+	if err != nil {
+		a.once.Do(a.onError)
+	}
+	return n, err
 }
 
 func hasExpect100Continue(h http.Header) bool {
@@ -1514,8 +1543,7 @@ func (h *EgressHandler) HandleUDP(r *udp.ForwarderRequest) bool {
 			return false
 		}
 		dec := h.policy.EvaluateDomain(domain, "udp", dstPort)
-		hasEarlierCIDR := h.policy.HasPrecedingCIDRAllow("udp", dstPort, dec.RuleIndex)
-		if !dec.Allowed && !hasEarlierCIDR {
+		if !dec.Allowed && !dec.HasEarlierCIDRAllow {
 			releaseLease()
 			releaseSem()
 			h.policy.RecordEvent(NetworkEvent{
@@ -1529,9 +1557,9 @@ func (h *EgressHandler) HandleUDP(r *udp.ForwarderRequest) bool {
 			return false
 		}
 		// QUIC (UDP/443) and UDP/80 cannot be SNI/Host-inspected without QUIC Initial
-		// decryption; deny them when inspect_sni is enabled (unless an earlier explicit
-		// CIDR allow rule permits the resolved candidate IP).
-		if h.policy.InspectSNI() && (dstPort == 443 || dstPort == 80) && !hasEarlierCIDR {
+		// decryption; deny them when inspect_sni is enabled unless an explicit CIDR
+		// allow rule without a preceding domain deny permits the resolved candidate IP.
+		if h.policy.InspectSNI() && (dstPort == 443 || dstPort == 80) && !dec.HasUninspectedCIDRAllow {
 			releaseLease()
 			releaseSem()
 			h.policy.RecordEvent(NetworkEvent{
@@ -1717,7 +1745,7 @@ func (h *EgressHandler) dialDomainSafe(
 			blockedReason = dec.Reason
 			continue
 		}
-		if h.policy.InspectSNI() && !dec.ExplicitCIDRAllow {
+		if h.policy.InspectSNI() && !dec.UninspectedCIDRAllow {
 			if network == "udp" && (port == 443 || port == 80) {
 				blockedReason = "UDP/QUIC on port 80/443 denied while inspect_sni is enabled (use TCP)"
 				continue

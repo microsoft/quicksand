@@ -813,10 +813,10 @@ func TestControlAPIAndIngressSecurityHardening(t *testing.T) {
 	pe, _ := NewPolicyEngine(PolicyConfig{DefaultEgress: "deny"})
 
 	// Empty token and non-loopback control_listen must fail closed.
-	if _, err := StartControlServer("tcp:127.0.0.1:0", "", pe, nil, nil); err == nil {
+	if _, err := StartControlServer("tcp:127.0.0.1:0", "", pe, nil, nil, nil); err == nil {
 		t.Fatal("expected StartControlServer with empty token to fail")
 	}
-	if _, err := StartControlServer("tcp:0.0.0.0:0", "tok", pe, nil, nil); err == nil {
+	if _, err := StartControlServer("tcp:0.0.0.0:0", "tok", pe, nil, nil, nil); err == nil {
 		t.Fatal("expected StartControlServer on 0.0.0.0 to fail")
 	}
 
@@ -958,7 +958,7 @@ func TestQemuStreamLinkHardening(t *testing.T) {
 	// TCP loopback listener must survive repeated unauthorized peer attempts
 	// (e.g. local probes on Windows) and still accept the subsequent legitimate peer.
 	var attempts atomic.Int32
-	tcpLink, err := listenQemuStreamWithVerifier("tcp:127.0.0.1:0", chEP, os.Getpid(), func(_ net.Conn, _ int) error {
+	tcpLink, err := listenQemuStreamWithVerifier("tcp:127.0.0.1:0", chEP, os.Getpid(), false, func(_ net.Conn, _ int) error {
 		if attempts.Add(1) <= 20 {
 			return errors.New("unauthorized peer")
 		}
@@ -2533,6 +2533,429 @@ func TestRound4Hardening(t *testing.T) {
 		if string(ufOut) != "unix:hello" {
 			t.Fatalf("expected unix GuestForward echo 'unix:hello', got %q", string(ufOut))
 		}
+	}
+}
+
+func TestRound5EgressPrecedenceHTTPDrainMixedRuleAndControlAPI(t *testing.T) {
+	// 1. Findings #1 & #4:
+	// (a) When a domain deny precedes a CIDR allow, synthetic-IP TCP/80, TCP/443, and
+	// UDP/443 MUST NOT bypass L7 inspection (same ordering as direct literal IPs).
+	httpEchoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen http upstream: %v", err)
+	}
+	defer httpEchoLn.Close()
+	go func() {
+		for {
+			c, err := httpEchoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				br := bufio.NewReader(conn)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				body := "host=" + req.Host
+				_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+			}(c)
+		}
+	}()
+
+	rawEchoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen raw echo: %v", err)
+	}
+	defer rawEchoLn.Close()
+	go func() {
+		for {
+			c, err := rawEchoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	udpEchoConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp echo: %v", err)
+	}
+	defer udpEchoConn.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := udpEchoConn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = udpEchoConn.WriteTo(append([]byte("udp:"), buf[:n]...), addr)
+		}
+	}()
+
+	inspectTrue := true
+	engOrd, err := StartEngine(Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "r5-ord-token",
+		Policy: PolicyConfig{
+			DefaultEgress: "deny",
+			InspectSNI:    &inspectTrue,
+			Generation:    1,
+			Egress: []EgressRule{
+				{Action: "deny", Domains: []string{"evil.example"}, Ports: []int{80, 443}},
+				{Action: "allow", CIDRs: []string{"93.184.216.34/32"}, Ports: []int{80, 443}},
+				{Action: "allow", Domains: []string{"good.example"}, Ports: []int{80, 443}},
+			},
+		},
+	}, EngineOptions{
+		SkipQemuLink: true,
+		Resolver: &stubResolver{records: map[string][]net.IP{
+			"good.example": {net.ParseIP("93.184.216.34")},
+		}},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var d net.Dialer
+			if strings.HasPrefix(network, "udp") {
+				return d.DialContext(ctx, network, udpEchoConn.LocalAddr().String())
+			}
+			_, portStr, _ := net.SplitHostPort(addr)
+			if portStr == "80" {
+				return d.DialContext(ctx, network, httpEchoLn.Addr().String())
+			}
+			return d.DialContext(ctx, network, rawEchoLn.Addr().String())
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartEngine ord: %v", err)
+	}
+	defer engOrd.Close()
+
+	gsOrd, cleanupOrd := buildMockGuestStack(t, engOrd.ChEP)
+	defer cleanupOrd()
+
+	rcode, ips := queryGuestDNS(t, gsOrd, "good.example", dnsmessage.TypeA)
+	if rcode != dnsmessage.RCodeSuccess || len(ips) != 1 {
+		t.Fatalf("DNS good.example: %v", rcode)
+	}
+	fakeIP := tcpip.AddrFrom4(ips[0].As4())
+
+	// TCP/80 with spoofed Host: evil.example must be blocked despite later CIDR allow.
+	cEvil80, err := gonet.DialTCP(gsOrd, tcpip.FullAddress{NIC: 1, Addr: fakeIP, Port: 80}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial fake:80 evil: %v", err)
+	}
+	_ = cEvil80.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(cEvil80, "GET / HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n")
+	outEvil80, _ := io.ReadAll(cEvil80)
+	_ = cEvil80.Close()
+	if len(outEvil80) != 0 {
+		t.Fatalf("expected Host: evil.example on synthetic IP to fail closed under preceding domain deny, got %q", string(outEvil80))
+	}
+
+	// TCP/80 with allowed Host: good.example succeeds.
+	cGood80, err := gonet.DialTCP(gsOrd, tcpip.FullAddress{NIC: 1, Addr: fakeIP, Port: 80}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial fake:80 good: %v", err)
+	}
+	_ = cGood80.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(cGood80, "GET / HTTP/1.1\r\nHost: good.example\r\nConnection: close\r\n\r\n")
+	outGood80, _ := io.ReadAll(cGood80)
+	_ = cGood80.Close()
+	if !strings.Contains(string(outGood80), "host=good.example") {
+		t.Fatalf("expected Host: good.example to succeed, got %q", string(outGood80))
+	}
+
+	// TCP/443 with SNI evil.example must be blocked despite later CIDR allow.
+	cEvil443, err := gonet.DialTCP(gsOrd, tcpip.FullAddress{NIC: 1, Addr: fakeIP, Port: 443}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial fake:443 evil: %v", err)
+	}
+	_ = cEvil443.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = cEvil443.Write(buildRawClientHelloRecord(buildSNIExt("evil.example"), -1, nil))
+	outEvil443, _ := io.ReadAll(cEvil443)
+	_ = cEvil443.Close()
+	if len(outEvil443) != 0 {
+		t.Fatalf("expected SNI evil.example on synthetic IP to fail closed under preceding domain deny, got %d bytes", len(outEvil443))
+	}
+
+	// UDP/443 on synthetic IP must be blocked under preceding domain deny (no QUIC bypass).
+	uBlocked, err := gonet.DialUDP(gsOrd, nil, &tcpip.FullAddress{NIC: 1, Addr: fakeIP, Port: 443}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial udp/443 blocked: %v", err)
+	}
+	_, _ = uBlocked.Write([]byte("quic?"))
+	_ = uBlocked.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	uBuf := make([]byte, 64)
+	if n, rerr := uBlocked.Read(uBuf); rerr == nil && n > 0 {
+		t.Fatalf("expected UDP/443 on synthetic IP to be blocked under preceding domain deny, got %q", string(uBuf[:n]))
+	}
+	_ = uBlocked.Close()
+
+	// (b) Finding #4 + active-flow revocation (#1):
+	// Update policy to a single mixed domain+CIDR allow rule (generation 2):
+	// non-TLS TCP/443 AND UDP/443 to synthetic IP MUST succeed without ClientHello.
+	putPolicy := func(t *testing.T, tok, addr string, cfg PolicyConfig) int {
+		t.Helper()
+		b, _ := json.Marshal(cfg)
+		req, _ := http.NewRequest(http.MethodPut, "http://"+addr+"/policy", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("PUT /policy: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := putPolicy(t, "r5-ord-token", engOrd.Control.Addr(), PolicyConfig{
+		DefaultEgress: "deny",
+		InspectSNI:    &inspectTrue,
+		Generation:    2,
+		Egress: []EgressRule{{
+			Action:  "allow",
+			Domains: []string{"good.example"},
+			CIDRs:   []string{"93.184.216.34/32"},
+			Ports:   []int{443},
+		}},
+	}); code != http.StatusOK {
+		t.Fatalf("PUT mixed policy status = %d, want 200", code)
+	}
+
+	// UDP/443 to synthetic IP now succeeds under the mixed domain+CIDR rule!
+	uMixed, err := gonet.DialUDP(gsOrd, nil, &tcpip.FullAddress{NIC: 1, Addr: fakeIP, Port: 443}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial udp/443 mixed: %v", err)
+	}
+	_, _ = uMixed.Write([]byte("hi"))
+	_ = uMixed.SetReadDeadline(time.Now().Add(2 * time.Second))
+	nMixed, err := uMixed.Read(uBuf)
+	_ = uMixed.Close()
+	if err != nil || string(uBuf[:nMixed]) != "udp:hi" {
+		t.Fatalf("expected mixed domain+CIDR UDP/443 to succeed, got %q err=%v", string(uBuf[:nMixed]), err)
+	}
+
+	// Non-TLS TCP/443 on synthetic IP succeeds under mixed rule, and is REVOKED once
+	// a preceding domain deny is prepended in generation 3.
+	cMixedTCP, err := gonet.DialTCP(gsOrd, tcpip.FullAddress{NIC: 1, Addr: fakeIP, Port: 443}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial tcp/443 mixed: %v", err)
+	}
+	defer cMixedTCP.Close()
+	_ = cMixedTCP.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := cMixedTCP.Write([]byte("raw443")); err != nil {
+		t.Fatalf("write raw443: %v", err)
+	}
+	rb6 := make([]byte, 6)
+	if _, err := io.ReadFull(cMixedTCP, rb6); err != nil || string(rb6) != "raw443" {
+		t.Fatalf("expected non-TLS raw echo under mixed rule, got %q err=%v", string(rb6), err)
+	}
+
+	// Prepend domain deny (generation 3) -> active uninspected TCP/443 flow MUST be revoked!
+	if code := putPolicy(t, "r5-ord-token", engOrd.Control.Addr(), PolicyConfig{
+		DefaultEgress: "deny",
+		InspectSNI:    &inspectTrue,
+		Generation:    3,
+		Egress: []EgressRule{
+			{Action: "deny", Domains: []string{"evil.example"}, Ports: []int{443}},
+			{Action: "allow", Domains: []string{"good.example"}, CIDRs: []string{"93.184.216.34/32"}, Ports: []int{443}},
+		},
+	}); code != http.StatusOK {
+		t.Fatalf("PUT gen 3 status = %d, want 200", code)
+	}
+	_ = cMixedTCP.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var oneByte [1]byte
+	if _, rerr := cMixedTCP.Read(oneByte[:]); rerr == nil {
+		t.Fatal("expected uninspected synthetic-IP TCP/443 flow to be revoked when domain deny precedes CIDR allow")
+	} else if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+		t.Fatalf("expected immediate revocation of uninspected TCP/443 flow, got timeout: %v", rerr)
+	}
+
+	// 2. Finding #5: Control API GET /policy reports committed generation and rejects stale PUT with 409.
+	if code := putPolicy(t, "r5-ord-token", engOrd.Control.Addr(), PolicyConfig{
+		DefaultEgress: "allow",
+		Generation:    2,
+	}); code != http.StatusConflict {
+		t.Fatalf("stale PUT /policy gen 2 status = %d, want 409", code)
+	}
+	getReq, _ := http.NewRequest(http.MethodGet, "http://"+engOrd.Control.Addr()+"/policy", nil)
+	getReq.Header.Set("Authorization", "Bearer r5-ord-token")
+	getResp, err := http.DefaultClient.Do(getReq)
+	if err != nil || getResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /policy: %v %v", getResp, err)
+	}
+	var genBody struct {
+		Generation uint64 `json:"generation"`
+	}
+	if err := json.NewDecoder(getResp.Body).Decode(&genBody); err != nil {
+		t.Fatalf("decode GET /policy: %v", err)
+	}
+	_ = getResp.Body.Close()
+	if genBody.Generation != 3 {
+		t.Fatalf("GET /policy generation = %d, want 3", genBody.Generation)
+	}
+
+	// 3. Finding #3: Abandoned streaming HTTP response closes upstream immediately without
+	// draining and releases the TCP flow slot (MaxTCPFlows=1).
+	stallLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen stall server: %v", err)
+	}
+	defer stallLn.Close()
+	upstreamClosed := make(chan struct{}, 1)
+	var reqNum atomic.Int32
+	go func() {
+		for {
+			c, err := stallLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				br := bufio.NewReader(conn)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				if reqNum.Add(1) == 1 || req.URL.Path == "/stall" {
+					// Advertise a huge Content-Length and stream chunks continuously until
+					// peer closes; if proxy tries to drain on Body.Close, it would hang.
+					_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 10000000\r\n\r\n")
+					chunk := bytes.Repeat([]byte("A"), 32*1024)
+					for {
+						if _, werr := conn.Write(chunk); werr != nil {
+							select {
+							case upstreamClosed <- struct{}{}:
+							default:
+							}
+							return
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+				}
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+			}(c)
+		}
+	}()
+
+	engDrain, err := StartEngine(Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "r5-drain-token",
+		Policy: PolicyConfig{
+			DefaultEgress: "deny",
+			InspectSNI:    &inspectTrue,
+			Egress:        []EgressRule{{Action: "allow", Domains: []string{"stream.example"}, Ports: []int{80}}},
+		},
+	}, EngineOptions{
+		SkipQemuLink: true,
+		Resolver: &stubResolver{records: map[string][]net.IP{
+			"stream.example": {net.ParseIP("93.184.216.34")},
+		}},
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, stallLn.Addr().String())
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartEngine drain: %v", err)
+	}
+	defer engDrain.Close()
+	engDrain.Egress.tcpSem = make(chan struct{}, 1)
+
+	gsDrain, cleanupDrain := buildMockGuestStack(t, engDrain.ChEP)
+	defer cleanupDrain()
+
+	rcD, ipsD := queryGuestDNS(t, gsDrain, "stream.example", dnsmessage.TypeA)
+	if rcD != dnsmessage.RCodeSuccess || len(ipsD) != 1 {
+		t.Fatalf("DNS stream.example: %v", rcD)
+	}
+	streamAddr := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ipsD[0].As4()), Port: 80}
+
+	cAbandon, err := gonet.DialTCP(gsDrain, streamAddr, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial stream.example /stall: %v", err)
+	}
+	_, _ = io.WriteString(cAbandon, "GET /stall HTTP/1.1\r\nHost: stream.example\r\n\r\n")
+	// Read just enough to confirm headers started arriving, then abruptly close guest conn.
+	_ = cAbandon.SetReadDeadline(time.Now().Add(2 * time.Second))
+	headBuf := make([]byte, 32)
+	if _, err := io.ReadFull(cAbandon, headBuf); err != nil {
+		t.Fatalf("read initial stall bytes: %v", err)
+	}
+	_ = cAbandon.Close()
+
+	select {
+	case <-upstreamClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream connection was not closed promptly after guest abandoned HTTP response")
+	}
+
+	// Single TCP flow slot (MaxTCPFlows=1) must now be free for a follow-up request.
+	var secondOK bool
+	deadlineSlot := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadlineSlot) {
+		cNext, dialErr := gonet.DialTCP(gsDrain, streamAddr, ipv4.ProtocolNumber)
+		if dialErr != nil {
+			time.Sleep(25 * time.Millisecond)
+			continue
+		}
+		_ = cNext.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = io.WriteString(cNext, "GET /ok HTTP/1.1\r\nHost: stream.example\r\nConnection: close\r\n\r\n")
+		outNext, _ := io.ReadAll(cNext)
+		_ = cNext.Close()
+		if strings.Contains(string(outNext), "\r\n\r\nok") {
+			secondOK = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !secondOK {
+		t.Fatal("TCP flow slot was not released after abandoned HTTP response")
+	}
+
+	// 4. Finding #2: QemuDeferPeerAuth defers Accept until PUT /qemu-peer (write-once).
+	qemuSpec := "tcp:127.0.0.1:0"
+	if runtime.GOOS != "windows" {
+		shortDir, err := os.MkdirTemp("/tmp", "qs-r5-")
+		if err != nil {
+			t.Fatalf("MkdirTemp: %v", err)
+		}
+		defer os.RemoveAll(shortDir)
+		qemuSpec = "unix:" + filepath.Join(shortDir, "d.sock")
+	}
+	engDefer, err := StartEngine(Config{
+		QemuListen:        qemuSpec,
+		QemuDeferPeerAuth: true,
+		ControlListen:     "tcp:127.0.0.1:0",
+		ControlToken:      "r5-peer-token",
+		Policy:            PolicyConfig{DefaultEgress: "deny"},
+	}, EngineOptions{})
+	if err != nil {
+		t.Fatalf("StartEngine defer peer auth: %v", err)
+	}
+	defer engDefer.Close()
+
+	authPeer := func(pid int) int {
+		b, _ := json.Marshal(map[string]int{"pid": pid})
+		req, _ := http.NewRequest(http.MethodPut, "http://"+engDefer.Control.Addr()+"/qemu-peer", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer r5-peer-token")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("PUT /qemu-peer: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := authPeer(0); code != http.StatusBadRequest {
+		t.Fatalf("PUT /qemu-peer pid=0 status = %d, want 400", code)
+	}
+	if code := authPeer(os.Getpid()); code != http.StatusOK {
+		t.Fatalf("PUT /qemu-peer pid=self status = %d, want 200", code)
+	}
+	if code := authPeer(os.Getpid()); code != http.StatusConflict {
+		t.Fatalf("second PUT /qemu-peer status = %d, want 409", code)
 	}
 }
 

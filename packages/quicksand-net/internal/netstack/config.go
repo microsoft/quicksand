@@ -25,6 +25,7 @@ const (
 type Config struct {
 	QemuListen            string         `json:"qemu_listen"`                        // "unix:/path" or "tcp:127.0.0.1:0"
 	QemuExpectedParentPID int            `json:"qemu_expected_parent_pid,omitempty"` // optional parent PID for peer auth
+	QemuDeferPeerAuth     bool           `json:"qemu_defer_peer_auth,omitempty"`     // wait for PUT /qemu-peer PID registration before accepting QEMU peer
 	ControlListen         string         `json:"control_listen,omitempty"`           // "tcp:127.0.0.1:0" (default)
 	ControlToken          string         `json:"control_token,omitempty"`
 	GuestIP               string         `json:"guest_ip,omitempty"`
@@ -40,7 +41,8 @@ type Config struct {
 
 // PolicyConfig describes egress enforcement rules and toggles.
 type PolicyConfig struct {
-	DefaultEgress string       `json:"default_egress"` // "deny" (default) or "allow"
+	Generation    uint64       `json:"generation,omitempty"` // monotonically increasing update generation (optional)
+	DefaultEgress string       `json:"default_egress"`       // "deny" (default) or "allow"
 	Egress        []EgressRule `json:"egress,omitempty"`
 	BlockPrivate  *bool        `json:"block_private,omitempty"` // defaults to true
 	InspectSNI    *bool        `json:"inspect_sni,omitempty"`   // defaults to true

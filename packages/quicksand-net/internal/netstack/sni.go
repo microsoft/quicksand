@@ -158,10 +158,9 @@ func extractSNIFromHandshakeErr(hsRecord []byte) (string, error) {
 						return "", errors.New("duplicate TLS SNI host_name entry")
 					}
 					seenHostName = true
-					rawName := string(ext[p : p+nameLen])
-					norm := normalizeDomain(rawName)
-					if !isValidASCIIHostname(norm) {
-						return "", errors.New("invalid TLS SNI hostname")
+					norm, err := parseWireSNIHostname(ext[p : p+nameLen])
+					if err != nil {
+						return "", err
 					}
 					foundSNI = norm
 				}
@@ -275,6 +274,32 @@ func isHTTPToken(s string) bool {
 	return true
 }
 
+// parseWireSNIHostname validates raw TLS SNI host_name wire bytes strictly
+// BEFORE ASCII lowercasing so whitespace, trailing dots, control bytes, or
+// Unicode characters that fold to ASCII (e.g. Kelvin sign U+212A) fail closed
+// instead of passing validation while the original wire bytes are forwarded.
+func parseWireSNIHostname(raw []byte) (string, error) {
+	if len(raw) == 0 || len(raw) > 253 {
+		return "", errors.New("invalid TLS SNI hostname")
+	}
+	lower := make([]byte, len(raw))
+	for i, b := range raw {
+		switch {
+		case b >= 'A' && b <= 'Z':
+			lower[i] = b + ('a' - 'A')
+		case (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.':
+			lower[i] = b
+		default:
+			return "", errors.New("invalid TLS SNI hostname")
+		}
+	}
+	norm := string(lower)
+	if !isValidASCIIHostname(norm) {
+		return "", errors.New("invalid TLS SNI hostname")
+	}
+	return norm, nil
+}
+
 func isValidASCIIHostname(host string) bool {
 	if host == "" || len(host) > 253 {
 		return false
@@ -289,13 +314,25 @@ func isValidASCIIHostname(host string) bool {
 		}
 		for i := 0; i < len(label); i++ {
 			c := label[i]
-			ok := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+			ok := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
 			if !ok {
 				return false
 			}
 		}
 	}
 	return true
+}
+
+func asciiLower(s string) string {
+	b := make([]byte, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b[i] = c
+	}
+	return string(b)
 }
 
 func normalizeAuthorityHost(raw string) (string, error) {
@@ -332,7 +369,7 @@ func normalizeAuthorityHost(raw string) (string, error) {
 	if addr, err := netip.ParseAddr(val); err == nil {
 		return addr.Unmap().String(), nil
 	}
-	norm := normalizeDomain(val)
+	norm := strings.TrimSuffix(asciiLower(val), ".")
 	if !isValidASCIIHostname(norm) {
 		return "", fmt.Errorf("invalid HTTP hostname %q", raw)
 	}

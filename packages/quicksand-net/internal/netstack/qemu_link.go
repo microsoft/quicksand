@@ -26,6 +26,9 @@ const (
 	qemuAuthBackoffDelay        = 10 * time.Millisecond
 )
 
+// ErrQemuPeerAlreadyAuthorized is returned if AuthorizePeerPID is called more than once.
+var ErrQemuPeerAlreadyAuthorized = errors.New("qemu peer PID already authorized")
+
 // QemuStreamLink bridges QEMU's `-netdev stream` (4-byte big-endian length-prefixed
 // raw Ethernet frames) to a gVisor channel.Endpoint. Accepts exactly ONE authenticated
 // QEMU peer connection, immediately closes the listener (and unlinks any Unix socket),
@@ -34,6 +37,10 @@ type QemuStreamLink struct {
 	listener          net.Listener
 	createdUnixPath   string
 	expectedParentPID int
+	deferPeerAuth     bool
+	peerMu            sync.Mutex
+	authorizedPeerPID int
+	peerReady         chan struct{}
 	chEP              *channel.Endpoint
 	cancel            context.CancelFunc
 	closeMu           sync.Mutex
@@ -46,13 +53,20 @@ type QemuStreamLink struct {
 // ListenQemuStream binds a listener for QEMU `-netdev stream` ("unix:/path" or "tcp:127.0.0.1:0").
 // Refuses to overwrite an existing file at a Unix socket path and refuses non-loopback TCP binds.
 func ListenQemuStream(listenSpec string, chEP *channel.Endpoint, expectedParentPID int) (*QemuStreamLink, error) {
-	return listenQemuStreamWithVerifier(listenSpec, chEP, expectedParentPID, verifyQemuPeer)
+	return listenQemuStreamWithVerifier(listenSpec, chEP, expectedParentPID, false, verifyQemuPeer)
+}
+
+// ListenQemuStreamDeferred binds a QEMU stream listener that defers accepting connections
+// until AuthorizePeerPID registers the specific per-sandbox QEMU/reaper ancestor PID.
+func ListenQemuStreamDeferred(listenSpec string, chEP *channel.Endpoint) (*QemuStreamLink, error) {
+	return listenQemuStreamWithVerifier(listenSpec, chEP, 0, true, verifyQemuPeer)
 }
 
 func listenQemuStreamWithVerifier(
 	listenSpec string,
 	chEP *channel.Endpoint,
 	expectedParentPID int,
+	deferPeerAuth bool,
 	verifier func(net.Conn, int) error,
 ) (*QemuStreamLink, error) {
 	var ln net.Listener
@@ -97,6 +111,8 @@ func listenQemuStreamWithVerifier(
 		listener:          ln,
 		createdUnixPath:   createdUnixPath,
 		expectedParentPID: expectedParentPID,
+		deferPeerAuth:     deferPeerAuth,
+		peerReady:         make(chan struct{}),
 		chEP:              chEP,
 		cancel:            cancel,
 		peerVerifier:      verifier,
@@ -104,6 +120,25 @@ func listenQemuStreamWithVerifier(
 	link.wg.Add(1)
 	go link.acceptLoop(ctx)
 	return link, nil
+}
+
+// AuthorizePeerPID registers the specific per-sandbox QEMU or reaper ancestor PID
+// allowed to connect to this link. Write-once so a live link cannot be re-targeted.
+func (l *QemuStreamLink) AuthorizePeerPID(pid int) error {
+	if pid <= 0 {
+		return errors.New("qemu peer pid must be > 0")
+	}
+	l.peerMu.Lock()
+	defer l.peerMu.Unlock()
+	if !l.deferPeerAuth {
+		return errors.New("qemu_defer_peer_auth is not enabled on this link")
+	}
+	if l.authorizedPeerPID != 0 {
+		return fmt.Errorf("%w: pid=%d", ErrQemuPeerAlreadyAuthorized, l.authorizedPeerPID)
+	}
+	l.authorizedPeerPID = pid
+	close(l.peerReady)
+	return nil
 }
 
 // Addr returns the listener's bound address.
@@ -142,6 +177,17 @@ func (l *QemuStreamLink) Close() error {
 
 func (l *QemuStreamLink) acceptLoop(ctx context.Context) {
 	defer l.wg.Done()
+	expectedPID := l.expectedParentPID
+	if l.deferPeerAuth {
+		select {
+		case <-l.peerReady:
+			l.peerMu.Lock()
+			expectedPID = l.authorizedPeerPID
+			l.peerMu.Unlock()
+		case <-ctx.Done():
+			return
+		}
+	}
 	rejected := 0
 	for {
 		conn, err := l.listener.Accept()
@@ -153,7 +199,7 @@ func (l *QemuStreamLink) acceptLoop(ctx context.Context) {
 			return
 		}
 
-		if err := l.peerVerifier(conn, l.expectedParentPID); err != nil {
+		if err := l.peerVerifier(conn, expectedPID); err != nil {
 			_ = conn.Close()
 			rejected++
 			// Rate-limit logs and apply a short backoff after bursts, but NEVER close

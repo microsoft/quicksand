@@ -36,6 +36,9 @@ from .._types import (
     NetworkConstants,
     NetworkEvent,
     NetworkPolicy,
+    bind_addresses_overlap,
+    canonical_bind_ip,
+    check_fixed_bind_conflicts,
     validate_ingress_id,
 )
 
@@ -53,9 +56,9 @@ class NetStackEndpoint:
     address: str
 
 
-def _serialize_policy(policy: NetworkPolicy) -> dict[str, Any]:
+def _serialize_policy(policy: NetworkPolicy, *, generation: int = 0) -> dict[str, Any]:
     """Serialize a :class:`NetworkPolicy` to ``quicksand-net`` wire JSON."""
-    return {
+    payload: dict[str, Any] = {
         "default_egress": policy.default_egress.value,
         "block_private": policy.block_private,
         "inspect_sni": policy.inspect_sni,
@@ -70,6 +73,9 @@ def _serialize_policy(policy: NetworkPolicy) -> dict[str, Any]:
             for r in policy.egress
         ],
     }
+    if generation > 0:
+        payload["generation"] = generation
+    return payload
 
 
 def _serialize_ingress(rule: IngressRule, *, rule_id: str | None = None) -> dict[str, Any]:
@@ -113,14 +119,6 @@ def _assign_policy_ingress_ids(
     return assigned
 
 
-def _canonical_ip(addr: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
-    """Parse an IP address and unmap IPv4-mapped IPv6 addresses to match quicksand-net."""
-    ip = ipaddress.ip_address(addr)
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        return ip.ipv4_mapped
-    return ip
-
-
 def _binding_matches_rule(binding: IngressBinding, rule: IngressRule) -> bool:
     """Return True if a live sidecar binding matches the requested IngressRule."""
     if binding.protocol != rule.protocol:
@@ -131,9 +129,9 @@ def _binding_matches_rule(binding: IngressBinding, rule: IngressRule) -> bool:
         return False
     expected_guest = rule.guest_address or NetworkConstants.QEMU_SLIRP_GUEST_IP
     try:
-        if _canonical_ip(binding.host_address) != _canonical_ip(rule.host_address):
+        if canonical_bind_ip(binding.host_address) != canonical_bind_ip(rule.host_address):
             return False
-        if _canonical_ip(binding.guest_address) != _canonical_ip(expected_guest):
+        if canonical_bind_ip(binding.guest_address) != canonical_bind_ip(expected_guest):
             return False
         live_allow = tuple(
             str(ipaddress.ip_network(cidr, strict=False)) for cidr in binding.allow_from
@@ -185,13 +183,14 @@ class HostNetStack:
         self._binary_path = binary_path
 
         self._token = secrets.token_hex(32)
-        self._config_path = work_dir / "netstack-config.json"
         self._log_path = work_dir / "netstack.log"
         self._socket_path: Path | None = None
         self._socket_owned = False
         self._socket_temp_dir: Path | None = None
         self._policy_ingress: dict[str, IngressRule] = {}
         self._managed_policy_ids: set[str] = set()
+        self._policy_generation: int = 0
+        self._pending_policy: tuple[int, NetworkPolicy] | None = None
 
         self._lifecycle_lock = threading.Lock()
         self._stopped = False
@@ -251,7 +250,7 @@ class HostNetStack:
             return f"unix:{self._socket_path}"
         return "tcp:127.0.0.1:0"
 
-    def _write_config(self) -> None:
+    def _build_config(self) -> dict[str, Any]:
         ingress_specs: list[dict[str, Any]] = []
         if self._agent_port is not None:
             ingress_specs.append(
@@ -272,12 +271,14 @@ class HostNetStack:
         for rule_id, rule in self._policy_ingress.items():
             ingress_specs.append(_serialize_ingress(rule, rule_id=rule_id))
 
-        cfg = {
+        self._policy_generation = 1
+        self._pending_policy = None
+        return {
             "qemu_listen": self._choose_qemu_listen(),
-            "qemu_expected_parent_pid": os.getpid(),
+            "qemu_defer_peer_auth": True,
             "control_listen": "127.0.0.1:0",
             "control_token": self._token,
-            "policy": _serialize_policy(self._policy),
+            "policy": _serialize_policy(self._policy, generation=self._policy_generation),
             "guest_forwards": [
                 {
                     "guest_ip": g_ip,
@@ -289,13 +290,6 @@ class HostNetStack:
             ],
             "ingress": ingress_specs,
         }
-
-        self._work_dir.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(cfg, indent=2).encode("utf-8")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-        fd = os.open(self._config_path, flags, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(payload)
 
     def start(self, *, timeout: float = _STARTUP_TIMEOUT_S) -> NetStackEndpoint:
         """Start ``quicksand-net`` and wait for its readiness handshake."""
@@ -309,16 +303,24 @@ class HostNetStack:
                 if self._proc is not None:
                     raise RuntimeError("HostNetStack is already started")
                 needs_cleanup = True
-                self._write_config()
+                self._work_dir.mkdir(parents=True, exist_ok=True)
+                cfg = self._build_config()
+                payload = json.dumps(cfg, separators=(",", ":")).encode("utf-8") + b"\n"
                 with self._log_path.open("wb") as log_file:
                     proc = subprocess.Popen(
-                        [str(binary), "-config", str(self._config_path)],
+                        [str(binary), "-config", "-"],
                         stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE,
                         stderr=log_file,
                         creationflags=NO_WINDOW_CREATIONFLAGS,
                     )
                 self._proc = proc
+                # Stream the config (including the bearer token) over stdin so no
+                # secret ever touches disk, while keeping stdin open for EOF exit.
+                assert proc.stdin is not None
+                with contextlib.suppress(BrokenPipeError, OSError):
+                    proc.stdin.write(payload)
+                    proc.stdin.flush()
 
             ready = self._read_ready_line(proc, timeout)
 
@@ -461,15 +463,39 @@ class HostNetStack:
         if socket_temp_dir is not None:
             shutil.rmtree(socket_temp_dir, ignore_errors=True)
 
-        with contextlib.suppress(OSError):
-            self._config_path.unlink()
-
     # ------------------------------------------------------------------
     # Control API client
     # ------------------------------------------------------------------
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._token}"}
+
+    def authorize_qemu_peer(self, pid: int, *, timeout: float = 5.0) -> None:
+        """Register the per-sandbox QEMU/reaper ancestor PID allowed to attach.
+
+        Must be called once after spawning this sandbox's VM process when
+        ``qemu_defer_peer_auth`` is enabled so sibling sandboxes under the same
+        Python orchestrator cannot connect to this sidecar's stream listener.
+        """
+        if pid <= 0:
+            raise ValueError(f"QEMU peer pid must be > 0, got {pid}")
+        with httpx.Client(
+            base_url=self.control_url,
+            headers=self._headers(),
+            timeout=timeout,
+            trust_env=False,
+        ) as client:
+            resp = client.put("/qemu-peer", json={"pid": pid})
+        if resp.status_code >= 400:
+            detail = resp.text.strip()
+            with contextlib.suppress(json.JSONDecodeError):
+                parsed = resp.json()
+                if isinstance(parsed, dict) and "error" in parsed:
+                    detail = str(parsed["error"])
+            raise _NetStackHTTPError(
+                f"quicksand-net PUT /qemu-peer failed ({resp.status_code}): {detail}",
+                status_code=resp.status_code,
+            )
 
     async def _request(
         self, method: str, path: str, *, json_body: dict[str, Any] | None = None
@@ -497,9 +523,38 @@ class HostNetStack:
             return None
         return resp.json()
 
+    async def get_policy_generation(self) -> int:
+        """Return the latest policy generation committed on ``quicksand-net``."""
+        data = await self._request("GET", "/policy")
+        if not isinstance(data, dict) or not isinstance(data.get("generation"), int):
+            raise RuntimeError(f"Unexpected GET /policy payload: {data!r}")
+        return int(data["generation"])
+
+    async def _reconcile_pending_policy(self) -> None:
+        """Reconcile local policy state after an unacknowledged ``PUT /policy``."""
+        if self._pending_policy is None:
+            return
+        pending_gen, pending_policy = self._pending_policy
+        committed = await self.get_policy_generation()
+        self._policy_generation = max(self._policy_generation, committed)
+        if committed >= pending_gen:
+            self._policy = pending_policy.model_copy(
+                update={"ingress": tuple(self._policy_ingress.values())}
+            )
+        self._pending_policy = None
+
+    async def _list_all_ingress(self) -> list[IngressBinding]:
+        """Return all active sidecar listeners, including internal bindings."""
+        data = await self._request("GET", "/ingress")
+        items = data.get("ingress", []) if isinstance(data, dict) else []
+        return [IngressBinding.model_validate(item) for item in items]
+
     async def update_policy(self, policy: NetworkPolicy) -> None:
         """Atomically replace egress rules and reconcile policy-declared ingress rules."""
         async with self._control_lock:
+            if self._pending_policy is not None:
+                await self._reconcile_pending_policy()
+
             reserved_ids = {r.id for r in self._extra_ingress if r.id}
             for rule in policy.ingress:
                 if rule.id and rule.id in reserved_ids:
@@ -508,14 +563,19 @@ class HostNetStack:
                     )
 
             live_by_id: dict[str, IngressBinding] = {}
+            all_live_by_id: dict[str, IngressBinding] = {}
             unmanaged_live_ids: set[str] = set()
 
             if self._managed_policy_ids or policy.ingress:
                 # Inspect live sidecar bindings BEFORE PUT /policy so explicit ID
-                # collisions with dynamic/unmanaged bindings fail fast without
-                # partially mutating egress, and auto-generated policy-ing-N IDs
-                # automatically skip any occupied dynamic binding IDs.
-                live_by_id = {b.id: b for b in await self.list_ingress()}
+                # collisions and fixed-bind conflicts with retained/unmanaged
+                # bindings fail fast without partially mutating egress or tearing
+                # down existing listeners.
+                all_live = await self._list_all_ingress()
+                all_live_by_id = {b.id: b for b in all_live}
+                live_by_id = {
+                    b.id: b for b in all_live if not b.id.startswith(_INTERNAL_INGRESS_PREFIX)
+                }
                 unmanaged_live_ids = set(live_by_id) - self._managed_policy_ids
 
                 for rule in policy.ingress:
@@ -528,9 +588,83 @@ class HostNetStack:
 
             desired = _assign_policy_ingress_ids(policy.ingress, reserved_ids | unmanaged_live_ids)
 
-            await self._request("PUT", "/policy", json_body=_serialize_policy(policy))
-            # Reflect the newly applied egress state immediately so any subsequent
-            # ingress failure or cancellation never leaves stack.policy.egress stale.
+            # Preflight fixed host bind conflicts against all retained unmanaged,
+            # host-forward, internal, and unchanged-managed bindings (as well as
+            # pairwise within policy.ingress) while allowing multiple ephemeral
+            # host_port=0 rules.
+            retained_binds: list[tuple[str, str, int, str]] = []
+            retained_ids: set[str] = set()
+            for b in all_live_by_id.values():
+                if b.id not in self._managed_policy_ids:
+                    retained_binds.append((b.id, b.host_address, b.host_port, b.protocol))
+                    retained_ids.add(b.id)
+                else:
+                    target_rule = desired.get(b.id)
+                    prev_rule = self._policy_ingress.get(b.id)
+                    unchanged = (
+                        target_rule is not None
+                        and _binding_matches_rule(b, target_rule)
+                        and (prev_rule is None or prev_rule == target_rule)
+                    )
+                    if unchanged:
+                        retained_binds.append((b.id, b.host_address, b.host_port, b.protocol))
+                        retained_ids.add(b.id)
+            for extra in self._extra_ingress:
+                if extra.id and extra.id in retained_ids:
+                    continue
+                if extra.host_port != 0:
+                    retained_binds.append(
+                        (extra.id, extra.host_address, extra.host_port, extra.protocol)
+                    )
+            agent_id = f"{_INTERNAL_INGRESS_PREFIX}agent"
+            if self._agent_port is not None and agent_id not in retained_ids:
+                retained_binds.append(
+                    (agent_id, NetworkConstants.LOCALHOST, self._agent_port, "tcp")
+                )
+
+            policy_fixed_conflict = check_fixed_bind_conflicts(
+                [(r.host_address, r.host_port, r.protocol) for r in policy.ingress]
+            )
+            if policy_fixed_conflict is not None:
+                (prev_addr, prev_port, prev_proto), (addr, port, proto) = policy_fixed_conflict
+                raise ValueError(
+                    f"Duplicate ingress listener on {proto}://{addr}:{port} "
+                    f"(conflicts with {prev_proto}://{prev_addr}:{prev_port})"
+                )
+            for new_id, rule in desired.items():
+                if rule.host_port == 0:
+                    continue
+                for prev_id, prev_addr, prev_port, prev_proto in retained_binds:
+                    if prev_id and prev_id == new_id:
+                        continue
+                    if (
+                        prev_port == rule.host_port
+                        and prev_proto == rule.protocol
+                        and bind_addresses_overlap(prev_addr, rule.host_address)
+                    ):
+                        raise ValueError(
+                            f"Ingress listener on {rule.protocol}://"
+                            f"{rule.host_address}:{rule.host_port} conflicts with "
+                            f"existing listener on {prev_proto}://{prev_addr}:{prev_port}"
+                        )
+
+            next_gen = self._policy_generation + 1
+            self._policy_generation = next_gen
+            self._pending_policy = (next_gen, policy)
+            try:
+                await self._request(
+                    "PUT",
+                    "/policy",
+                    json_body=_serialize_policy(policy, generation=next_gen),
+                )
+            except _NetStackHTTPError:
+                # Definite sidecar rejection: next_gen did not commit.
+                self._pending_policy = None
+                raise
+            # Ack received: clear pending marker and reflect newly applied egress
+            # immediately so any subsequent ingress failure or cancellation never
+            # leaves stack.policy.egress stale.
+            self._pending_policy = None
             self._policy = policy.model_copy(
                 update={"ingress": tuple(self._policy_ingress.values())}
             )
@@ -622,12 +756,10 @@ class HostNetStack:
 
     async def list_ingress(self) -> list[IngressBinding]:
         """Return active user-facing ingress listeners."""
-        data = await self._request("GET", "/ingress")
-        items = data.get("ingress", []) if isinstance(data, dict) else []
         return [
-            IngressBinding.model_validate(item)
-            for item in items
-            if not str(item.get("id", "")).startswith(_INTERNAL_INGRESS_PREFIX)
+            b
+            for b in await self._list_all_ingress()
+            if not b.id.startswith(_INTERNAL_INGRESS_PREFIX)
         ]
 
     async def get_events(self) -> list[NetworkEvent]:

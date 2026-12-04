@@ -1,6 +1,7 @@
 package netstack
 
 import (
+	"errors"
 	"net/netip"
 	"testing"
 )
@@ -390,5 +391,141 @@ func TestPolicyEvaluateDNSEffectiveCoverageAndTransitionPrefixes(t *testing.T) {
 	}
 	if !peTrans.EvaluateIP(netip.MustParseAddr("64:ff9b::10.0.0.1"), "tcp", 8443).Allowed {
 		t.Error("expected explicit private-scoped NAT64 sub-prefix 64:ff9b::10.0.0.0/104 to allow 64:ff9b::10.0.0.1:8443")
+	}
+}
+
+func TestRound5PolicyPrecedenceGenerationSeqAndUnderscore(t *testing.T) {
+	// 1. Finding #1: Earlier applicable domain deny prevents a later CIDR allow from
+	// setting UninspectedCIDRAllow / HasUninspectedCIDRAllow, while a CIDR allow BEFORE
+	// any domain deny still allows uninspected bypass.
+	peDenyFirst, err := NewPolicyEngine(PolicyConfig{
+		DefaultEgress: "deny",
+		InspectSNI:    boolPtr(true),
+		Egress: []EgressRule{
+			{Action: "deny", Domains: []string{"evil.example"}, Ports: []int{443}},
+			{Action: "allow", CIDRs: []string{"93.184.216.34/32"}, Ports: []int{443}},
+			{Action: "allow", Domains: []string{"good.example"}, Ports: []int{443}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine deny-first: %v", err)
+	}
+	domDec := peDenyFirst.EvaluateDomain("good.example", "tcp", 443)
+	if !domDec.Allowed || !domDec.HasEarlierCIDRAllow || domDec.HasUninspectedCIDRAllow {
+		t.Fatalf("deny-first EvaluateDomain(good.example) = %+v, want Allowed=true HasEarlierCIDRAllow=true HasUninspectedCIDRAllow=false", domDec)
+	}
+	ipDec := peDenyFirst.EvaluateIP(netip.MustParseAddr("93.184.216.34"), "tcp", 443)
+	if !ipDec.Allowed || ipDec.UninspectedCIDRAllow {
+		t.Fatalf("deny-first EvaluateIP = %+v, want Allowed=true UninspectedCIDRAllow=false", ipDec)
+	}
+
+	peCIDRFirst, err := NewPolicyEngine(PolicyConfig{
+		DefaultEgress: "deny",
+		InspectSNI:    boolPtr(true),
+		Egress: []EgressRule{
+			{Action: "allow", CIDRs: []string{"93.184.216.34/32"}, Ports: []int{443}},
+			{Action: "deny", Domains: []string{"evil.example"}, Ports: []int{443}},
+			{Action: "allow", Domains: []string{"good.example"}, Ports: []int{443}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine cidr-first: %v", err)
+	}
+	domDec2 := peCIDRFirst.EvaluateDomain("good.example", "tcp", 443)
+	if !domDec2.Allowed || !domDec2.HasEarlierCIDRAllow || !domDec2.HasUninspectedCIDRAllow {
+		t.Fatalf("cidr-first EvaluateDomain(good.example) = %+v, want HasUninspectedCIDRAllow=true", domDec2)
+	}
+	ipDec2 := peCIDRFirst.EvaluateIP(netip.MustParseAddr("93.184.216.34"), "tcp", 443)
+	if !ipDec2.Allowed || !ipDec2.UninspectedCIDRAllow {
+		t.Fatalf("cidr-first EvaluateIP = %+v, want UninspectedCIDRAllow=true", ipDec2)
+	}
+
+	// 2. Finding #4: Mixed domain+CIDR allow rule includes its own CIDRs in
+	// HasEarlierCIDRAllow / HasUninspectedCIDRAllow.
+	peMixed, err := NewPolicyEngine(PolicyConfig{
+		DefaultEgress: "deny",
+		InspectSNI:    boolPtr(true),
+		Egress: []EgressRule{
+			{
+				Action:  "allow",
+				Domains: []string{"mixed.example"},
+				CIDRs:   []string{"93.184.216.34/32"},
+				Ports:   []int{443},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine mixed: %v", err)
+	}
+	for _, proto := range []string{"tcp", "udp"} {
+		dec := peMixed.EvaluateDomain("mixed.example", proto, 443)
+		if !dec.Allowed || !dec.HasEarlierCIDRAllow || !dec.HasUninspectedCIDRAllow {
+			t.Fatalf("mixed EvaluateDomain(%s/443) = %+v, want Allowed=true HasEarlierCIDRAllow=true HasUninspectedCIDRAllow=true", proto, dec)
+		}
+	}
+
+	// 3. Finding #5: Monotonic generation guard rejects stale updates.
+	peGen, err := NewPolicyEngine(PolicyConfig{DefaultEgress: "deny", Generation: 1})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine gen: %v", err)
+	}
+	if peGen.Generation() != 1 {
+		t.Fatalf("initial generation = %d, want 1", peGen.Generation())
+	}
+	if err := peGen.Update(PolicyConfig{DefaultEgress: "allow", Generation: 3}); err != nil {
+		t.Fatalf("Update gen 3: %v", err)
+	}
+	if peGen.Generation() != 3 {
+		t.Fatalf("generation after update = %d, want 3", peGen.Generation())
+	}
+	if err := peGen.Update(PolicyConfig{DefaultEgress: "deny", Generation: 2}); !errors.Is(err, ErrStalePolicyGeneration) {
+		t.Fatalf("stale update gen 2 err = %v, want ErrStalePolicyGeneration", err)
+	}
+	if err := peGen.Update(PolicyConfig{DefaultEgress: "deny", Generation: 3}); !errors.Is(err, ErrStalePolicyGeneration) {
+		t.Fatalf("duplicate update gen 3 err = %v, want ErrStalePolicyGeneration", err)
+	}
+	if !peGen.EvaluateDomain("any.example", "tcp", 443).Allowed {
+		t.Fatal("stale generation update mutated active policy")
+	}
+
+	// 4. Finding #11: Underscore labels in DNS hostnames are accepted; invalid hyphen/underscore combos rejected.
+	peUS, err := NewPolicyEngine(PolicyConfig{
+		DefaultEgress: "deny",
+		Egress: []EgressRule{
+			{Action: "allow", Domains: []string{"_dmarc.example.com", "foo_bar.example.com", "*.svc_mesh.internal"}, Ports: []int{443}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine underscore domains: %v", err)
+	}
+	for _, host := range []string{"_dmarc.example.com", "foo_bar.example.com", "a.svc_mesh.internal"} {
+		if !peUS.EvaluateDomain(host, "tcp", 443).Allowed {
+			t.Errorf("expected underscore domain %q to match policy", host)
+		}
+	}
+	for _, bad := range []string{"-_bad.example", "bad_-.example"} {
+		if _, err := NewPolicyEngine(PolicyConfig{Egress: []EgressRule{{Action: "allow", Domains: []string{bad}}}}); err == nil {
+			t.Errorf("expected invalid underscore domain %q to be rejected", bad)
+		}
+	}
+
+	// 5. Finding #12: Event sequence numbers increase monotonically even across ring wrap.
+	for i := 0; i < 300; i++ {
+		peGen.RecordEvent(NetworkEvent{Direction: "egress", Protocol: "tcp", Target: "allow.example", Allowed: true, Reason: "ok"})
+	}
+	peGen.RecordEvent(NetworkEvent{Direction: "egress", Protocol: "tcp", Target: "deny.example", Allowed: false, Reason: "blocked"})
+	evs := peGen.Events()
+	if len(evs) == 0 {
+		t.Fatal("expected events")
+	}
+	var prev uint64
+	for _, ev := range evs {
+		if ev.Seq == 0 || ev.Seq <= prev {
+			t.Fatalf("expected strictly increasing non-zero event seq, got prev=%d cur=%d", prev, ev.Seq)
+		}
+		prev = ev.Seq
+	}
+	if prev != 301 {
+		t.Fatalf("last event seq = %d, want 301", prev)
 	}
 }
