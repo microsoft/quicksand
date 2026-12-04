@@ -31,6 +31,7 @@ from quicksand_core._index import PYPI_INDEX_URL, QUICKSAND_INDEX_URL
 # Short aliases → actual project names on the simple index / PyPI.
 ALIASES: dict[str, list[str]] = {
     "qemu": ["quicksand-qemu"],
+    "net": ["quicksand-net"],
     "ubuntu": ["quicksand-ubuntu"],
     "alpine": ["quicksand-alpine"],
     "alpine-desktop": ["quicksand-alpine-desktop"],

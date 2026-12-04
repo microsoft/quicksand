@@ -256,7 +256,7 @@ type windowsDNSRecord struct {
 	txtSegs []string
 }
 
-func resolveWindowsCNAMEChain(qname string, records []windowsDNSRecord, ans *wireDNSAnswer) (map[string]struct{}, bool) {
+func resolveWindowsCNAMEChain(qname string, records []windowsDNSRecord, ans *wireDNSAnswer) (string, bool) {
 	wantDomain := normalizeDomain(qname)
 
 	type cnameHop struct {
@@ -298,6 +298,11 @@ func resolveWindowsCNAMEChain(qname string, records []windowsDNSRecord, ans *wir
 			chainOK = false
 			break
 		}
+		ans.CNAMEChain = append(ans.CNAMEChain, wireCNAMEHop{
+			Owner:  toFQDNOrRoot(cur),
+			Target: toFQDNOrRoot(nextNorm),
+			TTL:    nextItem.ttl,
+		})
 		validOwners[nextNorm] = struct{}{}
 		ans.TerminalCNAME = nextItem.target
 		cur = nextNorm
@@ -305,18 +310,24 @@ func resolveWindowsCNAMEChain(qname string, records []windowsDNSRecord, ans *wir
 	if _, hasMore := cnames[cur]; hasMore {
 		chainOK = false
 	}
-	return validOwners, chainOK
+	if !chainOK {
+		ans.CNAMEChain = nil
+		return "", false
+	}
+	return cur, true
 }
 
 // flattenWindowsTXTRecords extracts TXT records from a Windows DnsQuery answer
-// list while clamping each TXT TTL to the shortest CNAME hop linking qname to
-// the TXT owner name (matching the Unix wire path). If a TXT record's owner
-// cannot be linked to qname through the returned CNAME chain (e.g. a cached
-// flattened response without intermediate CNAMEs, or a broken/looped chain),
-// its TTL is clamped to 0 so it is never cached beyond an unknown alias TTL.
+// list while preserving valid CNAME chains and clamping each TXT TTL to the
+// shortest CNAME hop linking qname to the terminal TXT owner name (matching
+// the Unix wire path). If a TXT record's owner cannot be linked to qname
+// through the returned CNAME chain (e.g. a cached flattened response without
+// intermediate CNAMEs, or a broken/looped chain), its TTL is clamped to 0 and
+// no synthetic CNAME chain is emitted.
 func flattenWindowsTXTRecords(qname string, records []windowsDNSRecord) *wireDNSAnswer {
 	ans := &wireDNSAnswer{RCode: dnsmessage.RCodeSuccess}
-	validOwners, chainOK := resolveWindowsCNAMEChain(qname, records, ans)
+	terminalOwner, chainOK := resolveWindowsCNAMEChain(qname, records, ans)
+	allMatchTerminal := chainOK
 
 	for _, rec := range records {
 		if rec.rtype != winDNSTypeTEXT {
@@ -328,23 +339,28 @@ func flattenWindowsTXTRecords(qname string, records []windowsDNSRecord) *wireDNS
 		}
 		owner := normalizeDomain(rec.name)
 		var ttl uint32
-		if chainOK {
-			if _, ok := validOwners[owner]; ok {
-				ttl = clampTTLWithCNAME(rec.ttl, ans.CNAMEChainTTL, ans.HasCNAMEChain)
-			}
+		if chainOK && owner == terminalOwner {
+			ttl = clampTTLWithCNAME(rec.ttl, ans.CNAMEChainTTL, ans.HasCNAMEChain)
+		} else {
+			allMatchTerminal = false
 		}
 		ans.TXT = append(ans.TXT, segs)
 		ans.TXTTTL = append(ans.TXTTTL, ttl)
+	}
+	if !allMatchTerminal {
+		ans.CNAMEChain = nil
 	}
 	return ans
 }
 
 // flattenWindowsPTRRecords extracts PTR records from a Windows DnsQuery answer
 // list (supporting both reverse-IP and arbitrary DNS-SD owner names) while
-// clamping each PTR TTL to the shortest CNAME hop linking qname to the owner.
+// preserving valid CNAME chains and clamping each PTR TTL to the shortest
+// CNAME hop linking qname to the terminal owner.
 func flattenWindowsPTRRecords(qname string, records []windowsDNSRecord) *wireDNSAnswer {
 	ans := &wireDNSAnswer{RCode: dnsmessage.RCodeSuccess}
-	validOwners, chainOK := resolveWindowsCNAMEChain(qname, records, ans)
+	terminalOwner, chainOK := resolveWindowsCNAMEChain(qname, records, ans)
+	allMatchTerminal := chainOK
 
 	for _, rec := range records {
 		if rec.rtype != winDNSTypePTR || rec.ptr == "" {
@@ -352,13 +368,16 @@ func flattenWindowsPTRRecords(qname string, records []windowsDNSRecord) *wireDNS
 		}
 		owner := normalizeDomain(rec.name)
 		var ttl uint32
-		if chainOK {
-			if _, ok := validOwners[owner]; ok {
-				ttl = clampTTLWithCNAME(rec.ttl, ans.CNAMEChainTTL, ans.HasCNAMEChain)
-			}
+		if chainOK && owner == terminalOwner {
+			ttl = clampTTLWithCNAME(rec.ttl, ans.CNAMEChainTTL, ans.HasCNAMEChain)
+		} else {
+			allMatchTerminal = false
 		}
 		ans.PTR = append(ans.PTR, rec.ptr)
 		ans.PTRTTL = append(ans.PTRTTL, ttl)
+	}
+	if !allMatchTerminal {
+		ans.CNAMEChain = nil
 	}
 	return ans
 }
@@ -649,31 +668,31 @@ func parseWireAnswer(raw []byte, expectedID uint16, fqdn string, qtype dnsmessag
 	}
 
 	for _, item := range rawTXT {
-		if _, ok := validOwners[item.owner]; ok {
+		if item.owner == cur {
 			ans.TXT = append(ans.TXT, item.segs)
 			ans.TXTTTL = append(ans.TXTTTL, clampTTLWithCNAME(item.ttl, ans.CNAMEChainTTL, ans.HasCNAMEChain))
 		}
 	}
 	for _, item := range rawMX {
-		if _, ok := validOwners[item.owner]; ok {
+		if item.owner == cur {
 			ans.MX = append(ans.MX, item.rec)
 			ans.MXTTL = append(ans.MXTTL, clampTTLWithCNAME(item.ttl, ans.CNAMEChainTTL, ans.HasCNAMEChain))
 		}
 	}
 	for _, item := range rawSRV {
-		if _, ok := validOwners[item.owner]; ok {
+		if item.owner == cur {
 			ans.SRV = append(ans.SRV, item.rec)
 			ans.SRVTTL = append(ans.SRVTTL, clampTTLWithCNAME(item.ttl, ans.CNAMEChainTTL, ans.HasCNAMEChain))
 		}
 	}
 	for _, item := range rawNS {
-		if _, ok := validOwners[item.owner]; ok {
+		if item.owner == cur {
 			ans.NS = append(ans.NS, item.rec)
 			ans.NSTTL = append(ans.NSTTL, clampTTLWithCNAME(item.ttl, ans.CNAMEChainTTL, ans.HasCNAMEChain))
 		}
 	}
 	for _, item := range rawPTR {
-		if _, ok := validOwners[item.owner]; ok {
+		if item.owner == cur {
 			ans.PTR = append(ans.PTR, item.host)
 			ans.PTRTTL = append(ans.PTRTTL, clampTTLWithCNAME(item.ttl, ans.CNAMEChainTTL, ans.HasCNAMEChain))
 		}

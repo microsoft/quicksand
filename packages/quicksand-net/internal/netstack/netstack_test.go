@@ -6967,7 +6967,7 @@ options edns0 timeout:2 use-vc
 			t.Fatalf("direct TXT TTL=%v, want [300]", direct.TXTTTL)
 		}
 
-		// 2. Multi-hop CNAME chain clamps terminal TXT TTL to shortest CNAME hop.
+		// 2. Multi-hop CNAME chain preserves chain hops and clamps terminal TXT TTL to shortest hop.
 		chained := flattenWindowsTXTRecords("alias.example.com.", []windowsDNSRecord{
 			{name: "alias.example.com", rtype: winDNSTypeCNAME, ttl: 60, cname: "mid.example.com"},
 			{name: "mid.example.com", rtype: winDNSTypeCNAME, ttl: 15, cname: "target.example.com"},
@@ -6976,23 +6976,28 @@ options edns0 timeout:2 use-vc
 		if len(chained.TXTTTL) != 1 || chained.TXTTTL[0] != 15 {
 			t.Fatalf("chained TXT TTL=%v, want [15]", chained.TXTTTL)
 		}
+		if len(chained.CNAMEChain) != 2 ||
+			chained.CNAMEChain[0].Owner != "alias.example.com." || chained.CNAMEChain[0].Target != "mid.example.com." || chained.CNAMEChain[0].TTL != 60 ||
+			chained.CNAMEChain[1].Owner != "mid.example.com." || chained.CNAMEChain[1].Target != "target.example.com." || chained.CNAMEChain[1].TTL != 15 {
+			t.Fatalf("chained CNAMEChain=%+v, want 2 hops to target.example.com.", chained.CNAMEChain)
+		}
 
 		// 3. Flattened cached response without intermediate CNAME clamps unmatched owner TTL to 0.
 		unlinked := flattenWindowsTXTRecords("alias.example.com.", []windowsDNSRecord{
 			{name: "target.example.com", rtype: winDNSTypeTEXT, ttl: 3600, txtSegs: []string{"v=3"}},
 		})
-		if len(unlinked.TXTTTL) != 1 || unlinked.TXTTTL[0] != 0 {
-			t.Fatalf("unlinked TXT TTL=%v, want [0]", unlinked.TXTTTL)
+		if len(unlinked.TXTTTL) != 1 || unlinked.TXTTTL[0] != 0 || len(unlinked.CNAMEChain) != 0 {
+			t.Fatalf("unlinked TXT TTL=%v CNAMEChain=%+v, want [0] and empty chain", unlinked.TXTTTL, unlinked.CNAMEChain)
 		}
 
-		// 4. CNAME loop clamps TTL to 0.
+		// 4. CNAME loop clamps TTL to 0 and emits no synthetic CNAME chain.
 		looped := flattenWindowsTXTRecords("a.example.com.", []windowsDNSRecord{
 			{name: "a.example.com", rtype: winDNSTypeCNAME, ttl: 60, cname: "b.example.com"},
 			{name: "b.example.com", rtype: winDNSTypeCNAME, ttl: 60, cname: "a.example.com"},
 			{name: "b.example.com", rtype: winDNSTypeTEXT, ttl: 120, txtSegs: []string{"v=4"}},
 		})
-		if len(looped.TXTTTL) != 1 || looped.TXTTTL[0] != 0 {
-			t.Fatalf("looped TXT TTL=%v, want [0]", looped.TXTTTL)
+		if len(looped.TXTTTL) != 1 || looped.TXTTTL[0] != 0 || len(looped.CNAMEChain) != 0 {
+			t.Fatalf("looped TXT TTL=%v CNAMEChain=%+v, want [0] and empty chain", looped.TXTTTL, looped.CNAMEChain)
 		}
 	})
 
@@ -9674,6 +9679,178 @@ func TestRound28Hardening(t *testing.T) {
 		}
 		if len(c3) != 1 || c3[0].Owner != "alias3.example." || c3[0].Target != "existing.example." || c3[0].TTL != 50 {
 			t.Fatalf("multi-hop NODATA CNAME answers = %+v", c3)
+		}
+	})
+
+	t.Run("PreserveCNAMEChainOnPositiveWireReplies", func(t *testing.T) {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen mock upstream DNS: %v", err)
+		}
+		defer pc.Close()
+
+		go func() {
+			buf := make([]byte, 4096)
+			for {
+				n, peer, rerr := pc.ReadFrom(buf)
+				if rerr != nil {
+					return
+				}
+				var p dnsmessage.Parser
+				hdr, perr := p.Start(buf[:n])
+				if perr != nil {
+					continue
+				}
+				q, qerr := p.Question()
+				if qerr != nil {
+					continue
+				}
+				name := normalizeDomain(q.Name.String())
+				rb := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+					ID:                 hdr.ID,
+					Response:           true,
+					RecursionDesired:   hdr.RecursionDesired,
+					RecursionAvailable: true,
+					RCode:              dnsmessage.RCodeSuccess,
+				})
+				_ = rb.StartQuestions()
+				_ = rb.Question(q)
+				_ = rb.StartAnswers()
+				switch name {
+				case "txt-alias.example":
+					tgt, _ := dnsmessage.NewName("txt-target.example.")
+					_ = rb.CNAMEResource(
+						dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeCNAME, Class: dnsmessage.ClassINET, TTL: 60},
+						dnsmessage.CNAMEResource{CNAME: tgt},
+					)
+					_ = rb.TXTResource(
+						dnsmessage.ResourceHeader{Name: tgt, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET, TTL: 300},
+						dnsmessage.TXTResource{TXT: []string{"v=spf1"}},
+					)
+				case "hop1.example":
+					tgt, _ := dnsmessage.NewName("hop2.example.")
+					_ = rb.CNAMEResource(
+						dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeCNAME, Class: dnsmessage.ClassINET, TTL: 45},
+						dnsmessage.CNAMEResource{CNAME: tgt},
+					)
+				case "hop2.example":
+					leaf, _ := dnsmessage.NewName("leaf.example.")
+					_ = rb.CNAMEResource(
+						dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeCNAME, Class: dnsmessage.ClassINET, TTL: 20},
+						dnsmessage.CNAMEResource{CNAME: leaf},
+					)
+					_ = rb.TXTResource(
+						dnsmessage.ResourceHeader{Name: leaf, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET, TTL: 120},
+						dnsmessage.TXTResource{TXT: []string{"leaf-val"}},
+					)
+				case "mail-alias.example":
+					tgt, _ := dnsmessage.NewName("mail-target.example.")
+					mxHost, _ := dnsmessage.NewName("mx1.example.")
+					_ = rb.CNAMEResource(
+						dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeCNAME, Class: dnsmessage.ClassINET, TTL: 55},
+						dnsmessage.CNAMEResource{CNAME: tgt},
+					)
+					_ = rb.MXResource(
+						dnsmessage.ResourceHeader{Name: tgt, Type: dnsmessage.TypeMX, Class: dnsmessage.ClassINET, TTL: 300},
+						dnsmessage.MXResource{Pref: 10, MX: mxHost},
+					)
+				}
+				if out, ferr := rb.Finish(); ferr == nil {
+					_, _ = pc.WriteTo(out, peer)
+				}
+			}
+		}()
+
+		pol, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  boolPtr(false),
+			InspectSNI:    boolPtr(false),
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		upstreamAddr := pc.LocalAddr().String()
+		res := &r16WireResolver{
+			wireFn: func(ctx context.Context, name string, qtype dnsmessage.Type) (*wireDNSAnswer, error) {
+				return queryWireDNS(ctx, func(string) ([]string, error) {
+					return []string{upstreamAddr}, nil
+				}, name, qtype)
+			},
+		}
+		srv := &DNSServer{
+			policy:   pol,
+			fakeIPs:  NewFakeIPPool(),
+			resolver: res,
+			tcpConns: make(map[net.Conn]struct{}),
+		}
+
+		queryWire := func(rawQName string, qtype dnsmessage.Type, id uint16) []dnsmessage.Resource {
+			t.Helper()
+			qn, _ := dnsmessage.NewName(rawQName)
+			qb := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: id, RecursionDesired: true})
+			_ = qb.StartQuestions()
+			_ = qb.Question(dnsmessage.Question{Name: qn, Type: qtype, Class: dnsmessage.ClassINET})
+			req, _ := qb.Finish()
+
+			resp, qerr := srv.HandleQuery(context.Background(), req)
+			if qerr != nil {
+				t.Fatalf("HandleQuery(%s, %v): %v", rawQName, qtype, qerr)
+			}
+			var msg dnsmessage.Message
+			if uerr := msg.Unpack(resp); uerr != nil {
+				t.Fatalf("Unpack(%s): %v", rawQName, uerr)
+			}
+			if msg.Header.RCode != dnsmessage.RCodeSuccess {
+				t.Fatalf("HandleQuery(%s): got rcode=%v, want NOERROR", rawQName, msg.Header.RCode)
+			}
+			return msg.Answers
+		}
+
+		// (a) Single-reply CNAME -> TXT preserves CNAME hop (with QNAME casing) and terminal owner.
+		a1 := queryWire("Txt-Alias.Example.", dnsmessage.TypeTXT, 0x3101)
+		if len(a1) != 2 {
+			t.Fatalf("single-reply CNAME->TXT answers = %d, want 2: %+v", len(a1), a1)
+		}
+		if a1[0].Header.Type != dnsmessage.TypeCNAME || a1[0].Header.Name.String() != "Txt-Alias.Example." ||
+			a1[0].Header.TTL != 60 || a1[0].Body.(*dnsmessage.CNAMEResource).CNAME.String() != "txt-target.example." {
+			t.Fatalf("unexpected CNAME hop: %+v", a1[0])
+		}
+		if a1[1].Header.Type != dnsmessage.TypeTXT || a1[1].Header.Name.String() != "txt-target.example." ||
+			a1[1].Header.TTL != 60 || len(a1[1].Body.(*dnsmessage.TXTResource).TXT) != 1 ||
+			a1[1].Body.(*dnsmessage.TXTResource).TXT[0] != "v=spf1" {
+			t.Fatalf("unexpected terminal TXT: %+v", a1[1])
+		}
+
+		// (b) Multi-hop follow-up CNAME -> CNAME -> TXT emits full chain + terminal leaf owner.
+		a2 := queryWire("hop1.example.", dnsmessage.TypeTXT, 0x3102)
+		if len(a2) != 3 {
+			t.Fatalf("multi-hop CNAME->TXT answers = %d, want 3: %+v", len(a2), a2)
+		}
+		if a2[0].Header.Type != dnsmessage.TypeCNAME || a2[0].Header.Name.String() != "hop1.example." ||
+			a2[0].Body.(*dnsmessage.CNAMEResource).CNAME.String() != "hop2.example." || a2[0].Header.TTL != 45 {
+			t.Fatalf("unexpected hop 0: %+v", a2[0])
+		}
+		if a2[1].Header.Type != dnsmessage.TypeCNAME || a2[1].Header.Name.String() != "hop2.example." ||
+			a2[1].Body.(*dnsmessage.CNAMEResource).CNAME.String() != "leaf.example." || a2[1].Header.TTL != 20 {
+			t.Fatalf("unexpected hop 1: %+v", a2[1])
+		}
+		if a2[2].Header.Type != dnsmessage.TypeTXT || a2[2].Header.Name.String() != "leaf.example." ||
+			a2[2].Header.TTL != 20 || a2[2].Body.(*dnsmessage.TXTResource).TXT[0] != "leaf-val" {
+			t.Fatalf("unexpected multi-hop terminal TXT: %+v", a2[2])
+		}
+
+		// (c) Single-reply CNAME -> MX preserves CNAME hop and sets MX owner to canonical target.
+		a3 := queryWire("mail-alias.example.", dnsmessage.TypeMX, 0x3103)
+		if len(a3) != 2 {
+			t.Fatalf("CNAME->MX answers = %d, want 2: %+v", len(a3), a3)
+		}
+		if a3[0].Header.Type != dnsmessage.TypeCNAME || a3[0].Header.Name.String() != "mail-alias.example." ||
+			a3[0].Body.(*dnsmessage.CNAMEResource).CNAME.String() != "mail-target.example." {
+			t.Fatalf("unexpected MX CNAME hop: %+v", a3[0])
+		}
+		if a3[1].Header.Type != dnsmessage.TypeMX || a3[1].Header.Name.String() != "mail-target.example." ||
+			a3[1].Body.(*dnsmessage.MXResource).MX.String() != "mx1.example." {
+			t.Fatalf("unexpected terminal MX: %+v", a3[1])
 		}
 	})
 }

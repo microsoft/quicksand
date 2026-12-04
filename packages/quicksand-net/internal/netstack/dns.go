@@ -475,13 +475,16 @@ func resolveNonAddressDNS(
 	// Native net.Resolver APIs do not expose upstream record TTLs; use TTL=0
 	// so guests do not cache non-address answers longer than authoritative TTLs.
 	// WireDNSResolver implementations supply exact per-record upstream TTLs.
-	rrHdrTTL := func(t dnsmessage.Type, ttl uint32) dnsmessage.ResourceHeader {
+	rrHdrOwnerTTL := func(owner dnsmessage.Name, t dnsmessage.Type, ttl uint32) dnsmessage.ResourceHeader {
 		return dnsmessage.ResourceHeader{
-			Name:  q.Name,
+			Name:  owner,
 			Type:  t,
 			Class: dnsmessage.ClassINET,
 			TTL:   ttl,
 		}
+	}
+	rrHdrTTL := func(t dnsmessage.Type, ttl uint32) dnsmessage.ResourceHeader {
+		return rrHdrOwnerTTL(q.Name, t, ttl)
 	}
 	rrHdr := func(t dnsmessage.Type) dnsmessage.ResourceHeader {
 		return rrHdrTTL(t, 0)
@@ -508,10 +511,17 @@ func resolveNonAddressDNS(
 				if err != nil {
 					return nil, err
 				}
+				recordOwner := q.Name
+				if q.Type != dnsmessage.TypeCNAME && len(ans.CNAMEChain) > 0 {
+					recordOwner, err = appendCNAMEChain(b, q.Name, ans.CNAMEChain)
+					if err != nil {
+						return nil, err
+					}
+				}
 				switch q.Type {
 				case dnsmessage.TypeTXT:
 					for i, segs := range ans.TXT {
-						if err := b.TXTResource(rrHdrTTL(dnsmessage.TypeTXT, ttlAt(ans.TXTTTL, i)), dnsmessage.TXTResource{
+						if err := b.TXTResource(rrHdrOwnerTTL(recordOwner, dnsmessage.TypeTXT, ttlAt(ans.TXTTTL, i)), dnsmessage.TXTResource{
 							TXT: normalizeTXTSegments(segs),
 						}); err != nil {
 							return nil, err
@@ -526,7 +536,7 @@ func resolveNonAddressDNS(
 						if err != nil {
 							continue
 						}
-						if err := b.MXResource(rrHdrTTL(dnsmessage.TypeMX, ttlAt(ans.MXTTL, i)), dnsmessage.MXResource{
+						if err := b.MXResource(rrHdrOwnerTTL(recordOwner, dnsmessage.TypeMX, ttlAt(ans.MXTTL, i)), dnsmessage.MXResource{
 							Pref: rec.Pref,
 							MX:   mxName,
 						}); err != nil {
@@ -542,7 +552,7 @@ func resolveNonAddressDNS(
 						if err != nil {
 							continue
 						}
-						if err := b.SRVResource(rrHdrTTL(dnsmessage.TypeSRV, ttlAt(ans.SRVTTL, i)), dnsmessage.SRVResource{
+						if err := b.SRVResource(rrHdrOwnerTTL(recordOwner, dnsmessage.TypeSRV, ttlAt(ans.SRVTTL, i)), dnsmessage.SRVResource{
 							Priority: rec.Priority,
 							Weight:   rec.Weight,
 							Port:     rec.Port,
@@ -560,7 +570,7 @@ func resolveNonAddressDNS(
 						if err != nil {
 							continue
 						}
-						if err := b.NSResource(rrHdrTTL(dnsmessage.TypeNS, ttlAt(ans.NSTTL, i)), dnsmessage.NSResource{
+						if err := b.NSResource(rrHdrOwnerTTL(recordOwner, dnsmessage.TypeNS, ttlAt(ans.NSTTL, i)), dnsmessage.NSResource{
 							NS: nsName,
 						}); err != nil {
 							return nil, err
@@ -582,7 +592,7 @@ func resolveNonAddressDNS(
 						if err != nil {
 							continue
 						}
-						if err := b.PTRResource(rrHdrTTL(dnsmessage.TypePTR, ttlAt(ans.PTRTTL, i)), dnsmessage.PTRResource{
+						if err := b.PTRResource(rrHdrOwnerTTL(recordOwner, dnsmessage.TypePTR, ttlAt(ans.PTRTTL, i)), dnsmessage.PTRResource{
 							PTR: ptrName,
 						}); err != nil {
 							return nil, err
@@ -947,6 +957,37 @@ func buildDNSServFail(raw []byte) ([]byte, error) {
 	return buildDNSResponse(hdr, q, dnsmessage.RCodeServerFailure, netip.Addr{})
 }
 
+func appendCNAMEChain(b *dnsmessage.Builder, qname dnsmessage.Name, chain []wireCNAMEHop) (dnsmessage.Name, error) {
+	lastTarget := qname
+	for i, hop := range chain {
+		ownerName := qname
+		if i > 0 {
+			var err error
+			ownerName, err = toDNSName(hop.Owner)
+			if err != nil {
+				return dnsmessage.Name{}, err
+			}
+		}
+		targetName, err := toDNSName(hop.Target)
+		if err != nil {
+			return dnsmessage.Name{}, err
+		}
+		if err := b.CNAMEResource(
+			dnsmessage.ResourceHeader{
+				Name:  ownerName,
+				Type:  dnsmessage.TypeCNAME,
+				Class: dnsmessage.ClassINET,
+				TTL:   hop.TTL,
+			},
+			dnsmessage.CNAMEResource{CNAME: targetName},
+		); err != nil {
+			return dnsmessage.Name{}, err
+		}
+		lastTarget = targetName
+	}
+	return lastTarget, nil
+}
+
 func buildDNSNegativeCNAME(
 	reqHdr dnsmessage.Header,
 	q dnsmessage.Question,
@@ -973,30 +1014,8 @@ func buildDNSNegativeCNAME(
 		if err := b.StartAnswers(); err != nil {
 			return nil, err
 		}
-		for i, hop := range chain {
-			ownerName := q.Name
-			if i > 0 {
-				var err error
-				ownerName, err = toDNSName(hop.Owner)
-				if err != nil {
-					continue
-				}
-			}
-			targetName, err := toDNSName(hop.Target)
-			if err != nil {
-				continue
-			}
-			if err := b.CNAMEResource(
-				dnsmessage.ResourceHeader{
-					Name:  ownerName,
-					Type:  dnsmessage.TypeCNAME,
-					Class: dnsmessage.ClassINET,
-					TTL:   hop.TTL,
-				},
-				dnsmessage.CNAMEResource{CNAME: targetName},
-			); err != nil {
-				return nil, err
-			}
+		if _, err := appendCNAMEChain(&b, q.Name, chain); err != nil {
+			return nil, err
 		}
 	}
 	return b.Finish()

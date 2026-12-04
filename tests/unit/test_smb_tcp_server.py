@@ -2507,3 +2507,234 @@ class TestInProcessHardening:
             assert shares_by_name[sub_share] == sub_resolved
         finally:
             srv.stop()
+
+    def test_tcp_server_uses_exclusive_addr_use_on_windows(self):
+        """Windows SMB TCP bind sets SO_EXCLUSIVEADDRUSE instead of SO_REUSEADDR."""
+        real_socket = socket.socket
+        recorded_opts: list[tuple[int, int, int]] = []
+
+        class _RecordingSock:
+            def __init__(self, inner: socket.socket) -> None:
+                self._inner = inner
+
+            def setsockopt(self, level: int, optname: int, value: int) -> None:
+                recorded_opts.append((level, optname, value))
+                if optname != 99999:
+                    self._inner.setsockopt(level, optname, value)
+
+            def __getattr__(self, name: str):
+                return getattr(self._inner, name)
+
+        srv_win = QuicksandSMBTCPServer()
+        with (
+            patch("quicksand_core.host.smb.sys.platform", "win32"),
+            patch("quicksand_core.host.smb.socket.SO_EXCLUSIVEADDRUSE", 99999, create=True),
+            patch(
+                "quicksand_core.host.smb.socket.socket",
+                side_effect=lambda *a, **kw: _RecordingSock(real_socket(*a, **kw)),
+            ),
+        ):
+            sock = srv_win._bind_server_socket()
+            sock.close()
+        assert (socket.SOL_SOCKET, 99999, 1) in recorded_opts
+        assert (socket.SOL_SOCKET, socket.SO_REUSEADDR, 1) not in recorded_opts
+
+        recorded_opts.clear()
+        srv_posix = QuicksandSMBTCPServer()
+        with (
+            patch("quicksand_core.host.smb.sys.platform", "linux"),
+            patch(
+                "quicksand_core.host.smb.socket.socket",
+                side_effect=lambda *a, **kw: _RecordingSock(real_socket(*a, **kw)),
+            ),
+        ):
+            sock = srv_posix._bind_server_socket()
+            sock.close()
+        assert (socket.SOL_SOCKET, socket.SO_REUSEADDR, 1) in recorded_opts
+
+    def test_handle_delete_and_write_attributes_enforced(self, tmp_path):
+        """SET_INFO rename/disposition/basic and FILE_DELETE_ON_CLOSE enforce handle rights."""
+        import errno
+
+        from quicksand_smb._files import (
+            DELETE,
+            FILE_DELETE_ON_CLOSE,
+            FILE_OPEN,
+            FILE_READ_DATA,
+            FILE_WRITE_ATTRIBUTES,
+            MAXIMUM_ALLOWED,
+            HandleManager,
+            OpenFileBudget,
+            handle_close,
+            handle_create,
+            handle_write,
+        )
+        from quicksand_smb._protocol import SMBRequest, parse_header
+        from quicksand_smb._query import (
+            FILE_BASIC_INFORMATION,
+            FILE_DISPOSITION_INFORMATION,
+            FILE_RENAME_INFORMATION,
+            SMB2_0_INFO_FILE,
+            handle_set_info,
+        )
+        from quicksand_smb._status import STATUS_ACCESS_DENIED, STATUS_SUCCESS
+
+        target = tmp_path / "item.txt"
+        target.write_bytes(b"payload")
+        hm = HandleManager(fd_budget=OpenFileBudget(limit=8))
+        shares = {"SHARE": {"host_path": str(tmp_path), "readonly": False}}
+        tree_map = {1: "SHARE"}
+
+        def _create(name: str, access: int, create_options: int = 0) -> bytes:
+            nb = name.encode("utf-16-le")
+            hdr = _smb_header(Command.CREATE)
+            body = (
+                struct.pack(
+                    "<HBBIqQIIIIIHHII",
+                    57,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    access,
+                    0,
+                    7,
+                    FILE_OPEN,
+                    create_options,
+                    64 + 56,
+                    len(nb),
+                    0,
+                    0,
+                )
+                + nb
+            )
+            return handle_create(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                tmp_path,
+                False,
+                hm,
+                1,
+            )
+
+        def _set_info(fid: bytes, info_class: int, buf: bytes) -> int:
+            hdr = _smb_header(Command.SET_INFO)
+            body = (
+                struct.pack(
+                    "<HBBIHHII",
+                    33,
+                    SMB2_0_INFO_FILE,
+                    info_class,
+                    len(buf),
+                    64 + 32,
+                    0,
+                    0,
+                    0,
+                )[:16]
+                + fid
+                + buf
+            )
+            resp = handle_set_info(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                hm,
+                shares,
+                tree_map,
+            )
+            return struct.unpack_from("<I", resp, 8)[0]
+
+        def _close(fid: bytes) -> int:
+            hdr = _smb_header(Command.CLOSE)
+            body = struct.pack("<HHI16s", 24, 0, 0, fid)
+            resp = handle_close(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                hm,
+            )
+            return struct.unpack_from("<I", resp, 8)[0]
+
+        def _write(fid: bytes, data: bytes) -> int:
+            hdr = _smb_header(Command.WRITE)
+            body = (
+                struct.pack("<HHIQ16sIIHHI", 49, 64 + 48, len(data), 0, fid, 0, 0, 0, 0, 0) + data
+            )
+            resp = handle_write(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                hm,
+            )
+            return struct.unpack_from("<I", resp, 8)[0]
+
+        basic_buf = struct.pack("<QQQQI", 0, 0, 133500000000000000, 0, 0)
+        disp_buf = struct.pack("<B", 1)
+        new_name_b = "moved.txt".encode("utf-16-le")
+        rename_buf = struct.pack("<B7xQI", 1, 0, len(new_name_b)) + new_name_b
+
+        try:
+            # 1. FILE_READ_DATA-only handle cannot set basic info, disposition,
+            #    rename, or delete-on-close.
+            r_doc = _create("item.txt", FILE_READ_DATA, FILE_DELETE_ON_CLOSE)
+            assert struct.unpack_from("<I", r_doc, 8)[0] == STATUS_ACCESS_DENIED
+
+            r_ro = _create("item.txt", FILE_READ_DATA)
+            assert struct.unpack_from("<I", r_ro, 8)[0] == STATUS_SUCCESS
+            fid_ro = r_ro[64 + 64 : 64 + 80]
+            assert _set_info(fid_ro, FILE_BASIC_INFORMATION, basic_buf) == STATUS_ACCESS_DENIED
+            assert _set_info(fid_ro, FILE_DISPOSITION_INFORMATION, disp_buf) == STATUS_ACCESS_DENIED
+            assert _set_info(fid_ro, FILE_RENAME_INFORMATION, rename_buf) == STATUS_ACCESS_DENIED
+            assert _close(fid_ro) == STATUS_SUCCESS
+            assert target.exists()
+
+            # 2. FILE_WRITE_ATTRIBUTES-only allows BASIC_INFORMATION, denies
+            #    rename, disposition, and write.
+            r_attr = _create("item.txt", FILE_WRITE_ATTRIBUTES)
+            assert struct.unpack_from("<I", r_attr, 8)[0] == STATUS_SUCCESS
+            fid_attr = r_attr[64 + 64 : 64 + 80]
+            assert _set_info(fid_attr, FILE_BASIC_INFORMATION, basic_buf) == STATUS_SUCCESS
+            assert (
+                _set_info(fid_attr, FILE_DISPOSITION_INFORMATION, disp_buf) == STATUS_ACCESS_DENIED
+            )
+            assert _set_info(fid_attr, FILE_RENAME_INFORMATION, rename_buf) == STATUS_ACCESS_DENIED
+            assert _write(fid_attr, b"x") == STATUS_ACCESS_DENIED
+            assert _close(fid_attr) == STATUS_SUCCESS
+
+            # 3. MAXIMUM_ALLOWED O_RDONLY fallback clears can_delete and can_write_attributes,
+            #    and refuses FILE_DELETE_ON_CLOSE instead of downgrading.
+            real_open = os.open
+
+            def _deny_write_open(path: str, flags: int, mode: int = 0o777):
+                if flags & (os.O_RDWR | os.O_WRONLY):
+                    raise PermissionError(errno.EACCES, "Permission denied", path)
+                return real_open(path, flags, mode)
+
+            with patch("quicksand_smb._files.os.open", side_effect=_deny_write_open):
+                r_max_doc = _create("item.txt", MAXIMUM_ALLOWED, FILE_DELETE_ON_CLOSE)
+                assert struct.unpack_from("<I", r_max_doc, 8)[0] == STATUS_ACCESS_DENIED
+
+                r_max_ro = _create("item.txt", MAXIMUM_ALLOWED)
+                assert struct.unpack_from("<I", r_max_ro, 8)[0] == STATUS_SUCCESS
+                fid_max_ro = r_max_ro[64 + 64 : 64 + 80]
+                assert (
+                    _set_info(fid_max_ro, FILE_BASIC_INFORMATION, basic_buf) == STATUS_ACCESS_DENIED
+                )
+                assert (
+                    _set_info(fid_max_ro, FILE_DISPOSITION_INFORMATION, disp_buf)
+                    == STATUS_ACCESS_DENIED
+                )
+                assert (
+                    _set_info(fid_max_ro, FILE_RENAME_INFORMATION, rename_buf)
+                    == STATUS_ACCESS_DENIED
+                )
+                assert _close(fid_max_ro) == STATUS_SUCCESS
+
+            # 4. DELETE-only allows rename + disposition delete, denies BASIC_INFORMATION and WRITE.
+            r_del = _create("item.txt", DELETE)
+            assert struct.unpack_from("<I", r_del, 8)[0] == STATUS_SUCCESS
+            fid_del = r_del[64 + 64 : 64 + 80]
+            assert _set_info(fid_del, FILE_BASIC_INFORMATION, basic_buf) == STATUS_ACCESS_DENIED
+            assert _write(fid_del, b"x") == STATUS_ACCESS_DENIED
+            assert _set_info(fid_del, FILE_RENAME_INFORMATION, rename_buf) == STATUS_SUCCESS
+            assert (tmp_path / "moved.txt").exists()
+            assert _set_info(fid_del, FILE_DISPOSITION_INFORMATION, disp_buf) == STATUS_SUCCESS
+            assert _close(fid_del) == STATUS_SUCCESS
+            assert not (tmp_path / "moved.txt").exists()
+        finally:
+            hm.close_all()
+        assert hm.fd_budget.in_use == 0

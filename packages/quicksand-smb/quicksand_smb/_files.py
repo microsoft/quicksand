@@ -249,6 +249,8 @@ class HandleInfo:
     can_read: bool = True
     can_write: bool = False
     can_append: bool = False
+    can_delete: bool = False
+    can_write_attributes: bool = False
     delete_on_close: bool = False
     dir_scan_started: bool = False
     dir_dot_idx: int = 0
@@ -457,11 +459,17 @@ def handle_create(
     can_read = explicit_read or has_max_allowed
     can_write = (not share_readonly) and (explicit_write or has_max_allowed)
     can_append = (not share_readonly) and (explicit_append or can_write)
+    can_delete = (not share_readonly) and bool(
+        desired_access & (DELETE | GENERIC_ALL | MAXIMUM_ALLOWED)
+    )
+    can_write_attributes = (not share_readonly) and bool(
+        desired_access & (FILE_WRITE_ATTRIBUTES | GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED)
+    )
+    if delete_on_close and not can_delete:
+        return build_error_response(req.header, STATUS_ACCESS_DENIED)
     if create_disposition in (FILE_OVERWRITE, FILE_OVERWRITE_IF) and not can_write:
         return build_error_response(req.header, STATUS_ACCESS_DENIED)
-    if create_disposition == FILE_SUPERSEDE and not (
-        can_write or (not share_readonly and bool(desired_access & DELETE))
-    ):
+    if create_disposition == FILE_SUPERSEDE and not (can_write or can_delete):
         return build_error_response(req.header, STATUS_ACCESS_DENIED)
 
     try:
@@ -584,6 +592,7 @@ def handle_create(
                 )
                 if (
                     maximum_allowed_only
+                    and not delete_on_close
                     and create_disposition in (FILE_OPEN, FILE_OPEN_IF)
                     and (perm_denied or exc.errno == errno.EROFS)
                 ):
@@ -596,6 +605,8 @@ def handle_create(
                         can_read = True
                         can_write = False
                         can_append = False
+                        can_delete = False
+                        can_write_attributes = False
                     except FileNotFoundError:
                         # Original O_RDWR|O_CREAT failed with permission denied
                         # on a non-existent file (e.g. non-writable directory).
@@ -615,6 +626,8 @@ def handle_create(
                                 can_read = False
                                 can_write = True
                                 can_append = True
+                                can_delete = True
+                                can_write_attributes = True
                             except PermissionError:
                                 return build_error_response(req.header, STATUS_ACCESS_DENIED)
                             except FileNotFoundError:
@@ -728,6 +741,8 @@ def handle_create(
             can_read=can_read,
             can_write=can_write,
             can_append=can_append,
+            can_delete=can_delete,
+            can_write_attributes=can_write_attributes,
             delete_on_close=delete_on_close,
         )
         file_id = handles.allocate(handle_info)
@@ -810,7 +825,7 @@ def handle_close(req: SMBRequest, handles: HandleManager) -> bytes:
     handles.close_fd(info)
 
     # Delete on close
-    if info.delete_on_close and not info.readonly:
+    if info.delete_on_close and info.can_delete and not info.readonly:
         try:
             if info.is_dir:
                 info.path.rmdir()

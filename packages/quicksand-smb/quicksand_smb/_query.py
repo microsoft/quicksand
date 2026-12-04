@@ -811,6 +811,8 @@ def _handle_set_file_info(
         return STATUS_ACCESS_DENIED
 
     if info_class == FILE_BASIC_INFORMATION:
+        if not info.can_write_attributes:
+            return STATUS_ACCESS_DENIED
         # CreationTime(8), LastAccessTime(8), LastWriteTime(8), ChangeTime(8), FileAttributes(4)
         if len(data) < 36:
             return STATUS_INVALID_PARAMETER
@@ -830,6 +832,8 @@ def _handle_set_file_info(
         return STATUS_SUCCESS
 
     elif info_class == FILE_DISPOSITION_INFORMATION:
+        if not info.can_delete:
+            return STATUS_ACCESS_DENIED
         if len(data) < 1:
             return STATUS_INVALID_PARAMETER
         delete_pending = struct.unpack_from("<B", data)[0]
@@ -861,6 +865,8 @@ def _handle_set_file_info(
         return STATUS_SUCCESS  # No-op
 
     elif info_class == FILE_RENAME_INFORMATION:
+        if not info.can_delete:
+            return STATUS_ACCESS_DENIED
         # ReplaceIfExists(1), Reserved(7), RootDirectory(8),
         # FileNameLength(4), FileName(variable)
         if len(data) < 20:

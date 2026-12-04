@@ -68,7 +68,7 @@ def _create_request(
     *,
     options: int = 0,
     disposition: int = 1,
-    access: int = 0x12019F,
+    access: int = 0x13019F,
 ) -> bytes:
     filename = name.encode("utf-16-le")
     return (
@@ -95,7 +95,7 @@ def _create_request(
     )
 
 
-def _open(send: Client, tree: int, name: str, *, options: int = 0, access: int = 0x12019F) -> bytes:
+def _open(send: Client, tree: int, name: str, *, options: int = 0, access: int = 0x13019F) -> bytes:
     response = send(_create_request(tree, name, options=options, access=access))
     assert _get_status(response) == STATUS_SUCCESS
     return response[128:144]

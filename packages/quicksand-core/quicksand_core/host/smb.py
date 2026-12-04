@@ -397,7 +397,12 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
         try:
             for _ in range(64):
                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if sys.platform == "win32":
+                    exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+                    if exclusive is not None:
+                        sock.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+                else:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 try:
                     sock.bind(("127.0.0.1", 0))
                     port = sock.getsockname()[1]
