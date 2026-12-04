@@ -143,27 +143,21 @@ class _LifecycleMixin(_SandboxProtocol):
 
         self._check_memory_budget()
 
+        # Reserve any explicitly declared static TCP ingress/host_forward host
+        # ports so internal QEMU/agent/VNC host listeners never collide with them.
+        reserved_tcp_ports: set[int] = {
+            r.host_port
+            for r in self.config.network.ingress
+            if r.protocol == "tcp" and r.host_port > 0
+        } | {f.host.port for f in self.config.host_forwards if f.host.port > 0}
+
         self._agent_token = secrets.token_hex(16)
-        self._agent_port = find_free_port()
-        self._qmp_port = find_free_port()
+        self._agent_port = find_free_port(exclude=reserved_tcp_ports)
+        reserved_tcp_ports.add(self._agent_port)
 
-        if self.config.enable_display:
-            self._vnc_port = find_free_vnc_port()
-
-        # Create the virtio-serial agent chardev endpoint. On Linux/macOS this
-        # is a Unix domain socket addressed by filesystem path. On Windows,
-        # QEMU cannot serve a path-based socket chardev and asyncio has no
-        # open_unix_connection, so we use a loopback TCP socket instead.
-        assert self._temp_dir is not None
-        if sys.platform == "win32":
-            self._agent_socket_path = None
-            self._agent_socket_port = find_free_port()
-        else:
-            self._agent_socket_path = self._temp_dir / "agent.sock"
-            self._agent_socket_port = None
-
-        # Start the SMB server and host-side userspace network stack for all
-        # networked sandboxes (everything except NetworkPolicy.NONE).
+        # Start the SMB server and host-side userspace network stack before
+        # choosing internal QEMU/VNC/QMP ports so all static and ephemeral
+        # ingress listeners are already bound in the kernel.
         if self.config.network.enabled:
             self._ensure_smb_server()
             if self.config.host_dns_proxy is True:
@@ -173,6 +167,25 @@ class _LifecycleMixin(_SandboxProtocol):
                     "/etc/resolv.conf resolver on Linux)."
                 )
             self._start_netstack()
+
+        self._qmp_port = find_free_port(exclude=reserved_tcp_ports)
+        reserved_tcp_ports.add(self._qmp_port)
+
+        if self.config.enable_display:
+            self._vnc_port = find_free_vnc_port(exclude=reserved_tcp_ports)
+            reserved_tcp_ports.add(self._vnc_port)
+
+        # Create the virtio-serial agent chardev endpoint. On Linux/macOS this
+        # is a Unix domain socket addressed by filesystem path. On Windows,
+        # QEMU cannot serve a path-based socket chardev and asyncio has no
+        # open_unix_connection, so we use a loopback TCP socket instead.
+        assert self._temp_dir is not None
+        if sys.platform == "win32":
+            self._agent_socket_path = None
+            self._agent_socket_port = find_free_port(exclude=reserved_tcp_ports)
+        else:
+            self._agent_socket_path = self._temp_dir / "agent.sock"
+            self._agent_socket_port = None
 
         cmd = self._build_vm_command()
         logger.debug(

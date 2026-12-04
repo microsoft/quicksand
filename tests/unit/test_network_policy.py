@@ -2031,4 +2031,117 @@ class TestRound6Hardening:
         assert exc_info.value.status_code == 404
         assert stack.policy.ingress == ()
         assert "web" not in stack._policy_ingress
+        # Ownership tombstone stays until a newer generation confirms absence
+        # or add_ingress() explicitly reclaims the ID.
+        assert "web" in stack._managed_policy_ids
+
+    @pytest.mark.asyncio
+    async def test_remove_ingress_404_tombstone_cleans_up_late_same_gen_publish(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from quicksand_core.host.netstack import _NetStackHTTPError
+
+        web_rule = IngressRule(id="web", guest_port=8000, host_port=0)
+        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path)
+        stack._build_config()
+        stack._control_addr = "127.0.0.1:1"
+        # Simulate a lost POST /ingress for policy-managed "web" at generation 1:
+        # "web" is recorded in _managed_policy_ids, not yet published on the sidecar.
+        stack._managed_policy_ids.add("web")
+
+        published = False
+        deleted_in_gen2: list[str] = []
+
+        async def fake_request(
+            method: str, path: str, *, json_body: dict | None = None, timeout: float = 10.0
+        ):
+            nonlocal published
+            if method == "DELETE" and path == "/ingress/web?policy_generation=1":
+                raise _NetStackHTTPError("not found", status_code=404)
+            if method == "PUT" and path == "/policy":
+                assert json_body is not None
+                return {"status": "updated", "generation": json_body["generation"]}
+            if method == "GET" and path == "/ingress":
+                if published:
+                    return {
+                        "ingress": [
+                            {
+                                "id": "web",
+                                "protocol": "tcp",
+                                "host_address": "127.0.0.1",
+                                "host_port": 45123,
+                                "guest_address": "10.0.2.15",
+                                "guest_port": 8000,
+                                "allow_from": ["127.0.0.1/32"],
+                            }
+                        ]
+                    }
+                return {"ingress": []}
+            if method == "DELETE" and path == "/ingress/web?policy_generation=2":
+                published = False
+                deleted_in_gen2.append(path)
+                return {"status": "removed"}
+            if method == "POST" and path == "/ingress":
+                assert json_body is not None
+                return {
+                    "id": json_body["id"],
+                    "protocol": json_body["protocol"],
+                    "host_address": json_body["host_address"],
+                    "host_port": 45124,
+                    "guest_address": "10.0.2.15",
+                    "guest_port": json_body["guest_port"],
+                    "allow_from": json_body.get("allow_from", []),
+                }
+            raise AssertionError(f"Unexpected call: {method} {path}")
+
+        monkeypatch.setattr(stack, "_request", fake_request)
+
+        with pytest.raises(_NetStackHTTPError) as exc_info:
+            await stack.remove_ingress("web")
+        assert exc_info.value.status_code == 404
+        assert "web" in stack._managed_policy_ids
+
+        # Late same-generation POST publishes before generation 2 commits.
+        published = True
+        await stack.update_policy(NetworkPolicy.MOUNTS_ONLY)
+        assert deleted_in_gen2 == ["/ingress/web?policy_generation=2"]
         assert "web" not in stack._managed_policy_ids
+
+        # Reclaiming an ID via caller-managed add_ingress clears any tombstone.
+        stack._managed_policy_ids.add("web")
+        binding = await stack.add_ingress(web_rule)
+        assert binding.id == "web"
+        assert "web" not in stack._managed_policy_ids
+
+    def test_network_policy_presets_are_truthy(self):
+        assert bool(NetworkPolicy.FULL) is True
+        assert bool(NetworkPolicy.MOUNTS_ONLY) is True
+        assert bool(NetworkPolicy.NONE) is True
+        assert bool(NetworkPolicy()) is True
+        assert (NetworkPolicy.FULL or NetworkPolicy.MOUNTS_ONLY) == NetworkPolicy.FULL
+
+    def test_get_binary_path_override_returns_absolute_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from quicksand_net import get_binary_path
+
+        fake_bin = tmp_path / "quicksand-net"
+        fake_bin.write_bytes(b"#!/bin/sh\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("QUICKSAND_NET_BIN", "./quicksand-net")
+
+        resolved = get_binary_path()
+        assert resolved.is_absolute()
+        assert resolved == fake_bin
+
+    def test_find_free_vnc_port_excludes_static_ingress_ports(self):
+        from quicksand_core.utils.network import find_free_port, find_free_vnc_port
+
+        p1 = find_free_vnc_port()
+        p2 = find_free_vnc_port(exclude={p1})
+        assert p2 != p1
+        assert 5900 <= p2 < 6000
+
+        ep1 = find_free_port()
+        ep2 = find_free_port(exclude={ep1})
+        assert ep2 != ep1

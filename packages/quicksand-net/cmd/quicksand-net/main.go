@@ -16,7 +16,7 @@ import (
 	"github.com/microsoft/quicksand/packages/quicksand-net/internal/netstack"
 )
 
-const maxStdinConfigBytes = 4 << 20 // 4 MiB
+const maxStdinConfigBytes = netstack.MaxPolicyJSONBytes + (1 << 20) // 4 MiB policy + 1 MiB config envelope
 
 type readyPayload struct {
 	ProtocolVersion int    `json:"protocol_version"`

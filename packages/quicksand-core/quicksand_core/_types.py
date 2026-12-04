@@ -531,6 +531,12 @@ class NetworkPolicy(BaseModel):
     def __len__(self) -> int:
         return len(self.rules)
 
+    def __bool__(self) -> bool:
+        # Policy objects are always truthy even when they have zero explicit
+        # rules (e.g. NetworkPolicy.FULL, MOUNTS_ONLY, NONE), so idioms like
+        # ``policy or NetworkPolicy.MOUNTS_ONLY`` never discard a preset.
+        return True
+
     def __iter__(self) -> Iterator[NetworkRule]:  # type: ignore[override]  # ty: ignore[invalid-method-override]
         return iter(self.rules)
 

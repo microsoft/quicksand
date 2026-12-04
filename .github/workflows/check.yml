@@ -190,7 +190,7 @@ jobs:
           fi
           echo "Changed files:"
           echo "$CHANGED"
-          if echo "$CHANGED" | grep -Eq '^(packages/quicksand-net/|packages/quicksand-core/quicksand_core/(host/(netstack|smb)\.py|sandbox/(_network|_lifecycle|_sandbox|_mounts)\.py|qemu/platform\.py|_types\.py)|tests/integration/(conftest\.py|network/|execution/(conftest|test_network_default)\.py)|\.github/workflows/check\.yml$)'; then
+          if echo "$CHANGED" | grep -Eq '^(packages/quicksand-net/|packages/quicksand-smb/|packages/contrib/quicksand-alpine/|packages/quicksand-core/quicksand_core/(host/(netstack|smb)\.py|sandbox/(_network|_lifecycle|_sandbox|_mounts)\.py|qemu/platform\.py|_types\.py)|tests/integration/(conftest\.py|network/|execution/(conftest|test_network_default)\.py)|\.github/workflows/check\.yml$)'; then
             echo "net_changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "net_changed=false" >> "$GITHUB_OUTPUT"
@@ -237,25 +237,23 @@ jobs:
             quicksand-qemu quicksand-kernel quicksand-alpine
           # Bridge pre-0.11.1 PyPI quicksand-alpine wheels to the workspace's
           # PackagedImageProvider / images/<arch>/image.qcow2 layout (no-op once
-          # quicksand-alpine >= 0.11.1 is published).
+          # quicksand-alpine >= 0.11.1 is published). Only activates for the
+          # specific pre-0.11.1 flat layout so unrelated errors fail loudly.
           uv run --no-project --python .venv-net-int python - <<'PY'
           import hashlib, importlib, json, platform, shutil
           from pathlib import Path
           import quicksand_alpine
 
-          try:
-              quicksand_alpine.image.resolve()
-          except Exception:
-              pkg_dir = Path(quicksand_alpine.__file__).parent
-              images_dir = pkg_dir / "images"
-              arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "amd64"
-              arch_dir = images_dir / arch
+          pkg_dir = Path(quicksand_alpine.__file__).parent
+          images_dir = pkg_dir / "images"
+          arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "amd64"
+          arch_dir = images_dir / arch
+          dst_qcow2 = arch_dir / "image.qcow2"
+          legacy = sorted(images_dir.glob(f"*-{arch}.qcow2"))
+
+          if not dst_qcow2.is_file() and legacy:
               arch_dir.mkdir(parents=True, exist_ok=True)
-              dst_qcow2 = arch_dir / "image.qcow2"
-              if not dst_qcow2.is_file():
-                  legacy = sorted(images_dir.glob(f"*-{arch}.qcow2"))
-                  assert legacy, f"No legacy {arch} qcow2 found in {images_dir}"
-                  shutil.copy2(legacy[0], dst_qcow2)
+              shutil.copy2(legacy[0], dst_qcow2)
               dst_manifest = arch_dir / "manifest.json"
               if not dst_manifest.is_file():
                   legacy_manifest = images_dir / f"manifest-{arch}.json"
@@ -271,7 +269,10 @@ jobs:
               )
               importlib.reload(quicksand_alpine)
               resolved = quicksand_alpine.image.resolve()
-              print(f"Bridged legacy PyPI quicksand-alpine -> {resolved.chain[0]}")
+              print(f"Bridged legacy <0.11.1 PyPI quicksand-alpine -> {resolved.chain[0]}")
+          else:
+              resolved = quicksand_alpine.image.resolve()
+              print(f"Using published >=0.11.1 PyPI quicksand-alpine -> {resolved.chain[0]}")
           PY
       - name: Run network policy and guest-forward VM integration tests
         run: |

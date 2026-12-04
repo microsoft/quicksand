@@ -63,6 +63,9 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 		return nil, fmt.Errorf("invalid dns_ip %q", cfg.DNSIP)
 	}
 
+	if err := ValidatePolicyJSONSize(cfg.Policy); err != nil {
+		return nil, err
+	}
 	policy, err := NewPolicyEngine(cfg.Policy)
 	if err != nil {
 		return nil, fmt.Errorf("invalid policy: %w", err)

@@ -10,6 +10,7 @@ import (
 
 const (
 	ProtocolVersion          = 1
+	MaxPolicyJSONBytes       = 4 << 20 // 4 MiB (shared across startup and PUT /policy)
 	DefaultGuestIP           = "10.0.2.15"
 	DefaultGatewayIP         = "10.0.2.2"
 	DefaultDNSIP             = "10.0.2.3"
@@ -128,6 +129,20 @@ func (p PolicyConfig) inspectSNI() bool {
 		return true
 	}
 	return *p.InspectSNI
+}
+
+// ValidatePolicyJSONSize checks that cfg's JSON encoding fits within
+// MaxPolicyJSONBytes so startup configuration and live PUT /policy updates
+// enforce the same policy size ceiling.
+func ValidatePolicyJSONSize(cfg PolicyConfig) error {
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return fmt.Errorf("marshal policy: %w", err)
+	}
+	if len(raw) > MaxPolicyJSONBytes {
+		return fmt.Errorf("policy exceeds maximum size of %d bytes (%d bytes)", MaxPolicyJSONBytes, len(raw))
+	}
+	return nil
 }
 
 // DecodeStrictJSON decodes a single JSON object from r, rejecting unknown fields

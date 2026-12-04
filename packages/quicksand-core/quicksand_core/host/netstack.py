@@ -601,7 +601,15 @@ class HostNetStack:
             timeout=10.0,
             trust_env=False,
         ) as client:
-            resp = await client.request(method, path, json=json_body)
+            if json_body is not None:
+                resp = await client.request(
+                    method,
+                    path,
+                    content=json.dumps(json_body, separators=(",", ":")).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+            else:
+                resp = await client.request(method, path)
         if resp.status_code >= 400:
             detail = resp.text.strip()
             with contextlib.suppress(json.JSONDecodeError):
@@ -894,10 +902,24 @@ class HostNetStack:
                 self._policy = _with_ingress(self._policy, tuple(self._policy_ingress.values()))
             return binding
 
-    def _clear_local_ingress_state(self, rule_id: str, *, is_extra: bool) -> None:
-        """Remove a listener from local cached snapshots after confirmed deletion/absence."""
+    def _clear_local_ingress_state(
+        self,
+        rule_id: str,
+        *,
+        is_extra: bool,
+        keep_ownership_tombstone: bool = False,
+    ) -> None:
+        """Remove a listener from local cached snapshots after confirmed deletion/absence.
+
+        When *keep_ownership_tombstone* is True (used on HTTP 404), *rule_id* is
+        retained in ``_managed_policy_ids`` until a newer policy generation confirms
+        absence or a caller explicitly reclaims the ID via :meth:`add_ingress`, so a
+        delayed same-generation policy-managed POST that publishes late cannot become
+        an orphaned caller-managed listener.
+        """
         removed = self._policy_ingress.pop(rule_id, None)
-        self._managed_policy_ids.discard(rule_id)
+        if not keep_ownership_tombstone:
+            self._managed_policy_ids.discard(rule_id)
         if is_extra:
             self._extra_ingress = [r for r in self._extra_ingress if r.id != rule_id]
         if removed is not None:
@@ -935,10 +957,14 @@ class HostNetStack:
                             gen = observed
                             continue
                     if exc.status_code == 404:
-                        # Absence on the sidecar is confirmed (e.g. a previous DELETE
-                        # succeeded but its response was lost); reconcile local state
-                        # before surfacing the 404.
-                        self._clear_local_ingress_state(rule_id, is_extra=is_extra)
+                        # Absence in Go's published rules map is confirmed (e.g. a
+                        # previous DELETE succeeded but its response was lost); clear
+                        # local snapshots while keeping an ownership tombstone in
+                        # _managed_policy_ids until a newer generation confirms absence
+                        # or add_ingress() explicitly reclaims the ID.
+                        self._clear_local_ingress_state(
+                            rule_id, is_extra=is_extra, keep_ownership_tombstone=True
+                        )
                     raise
                 except BaseException:
                     if is_extra:

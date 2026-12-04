@@ -33,7 +33,7 @@ def get_binary_path() -> Path:
     """
     override = os.environ.get("QUICKSAND_NET_BIN")
     if override:
-        path = Path(override)
+        path = Path(os.path.abspath(override))
         if path.is_file():
             return path
         raise FileNotFoundError(f"QUICKSAND_NET_BIN points to a missing file: {path}")

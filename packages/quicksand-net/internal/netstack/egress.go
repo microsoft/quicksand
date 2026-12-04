@@ -255,15 +255,30 @@ func NewEgressHandler(
 	}
 }
 
+// needsNAT64Probe reports whether ip could be a DNS64/NAT64-synthesized IPv6
+// address under a non-well-known prefix (including global, ULA fc00::/7, and
+// RFC 8215 local-use 64:ff9b:1::/48 prefixes) that requires RFC 7050 discovery
+// to detect embedded private or host-loopback IPv4 destinations.
+func needsNAT64Probe(ip netip.Addr) bool {
+	if !ip.IsValid() || !ip.Is6() || ip.Is4In6() {
+		return false
+	}
+	if IsHostLoopbackOrUnspecified(ip) || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return false
+	}
+	return true
+}
+
 // probeNAT64Prefixes runs RFC 7050 discovery (ipv4only.arpa.) when candidates
-// include at least one non-built-in-private IPv6 address so translated private
-// and host-loopback IPv6 addresses are classified accurately even under
+// include at least one non-built-in-loopback IPv6 unicast address (including
+// global, ULA, and RFC 8215 local-use prefixes) so translated private and
+// host-loopback IPv6 addresses are classified accurately even under
 // block_private=false (e.g. NetworkPolicy.FULL).
 // Returns true if the effective set of discovered NAT64 prefixes changed.
 func (h *EgressHandler) probeNAT64Prefixes(ctx context.Context, candidates []netip.Addr) bool {
 	needsProbe := false
 	for _, ip := range candidates {
-		if ip.Is6() && !IsPrivateAddr(ip) {
+		if needsNAT64Probe(ip) {
 			needsProbe = true
 			break
 		}
@@ -392,14 +407,15 @@ func (h *EgressHandler) isFlowAllowed(f *activeFlow) bool {
 
 // RevokeDisallowed closes every active or pending-dial egress TCP/UDP flow that is
 // no longer permitted by the active policy (called atomically after policy updates).
-// If active global IPv6 flows exist, refreshes RFC 7050 NAT64 prefix discovery
-// first so translated private or loopback IPv6 flows are revoked immediately.
+// If active IPv6 flows exist that could be NAT64-synthesized (including global, ULA,
+// and local-use prefixes), refreshes RFC 7050 NAT64 prefix discovery first so
+// translated private or loopback IPv6 flows are revoked immediately.
 func (h *EgressHandler) RevokeDisallowed() {
 	h.flowsMu.Lock()
 	var ipv6Candidates []netip.Addr
 	for _, f := range h.activeFlows {
 		_, dstIP := f.getState()
-		if dstIP.IsValid() && dstIP.Is6() && !IsPrivateAddr(dstIP) {
+		if needsNAT64Probe(dstIP) {
 			ipv6Candidates = append(ipv6Candidates, dstIP)
 		}
 	}

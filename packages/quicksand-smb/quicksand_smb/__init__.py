@@ -33,6 +33,7 @@ from pathlib import Path
 from ._config import ShareConfig, SMBConfig, config_lock
 from ._files import (
     HandleManager,
+    OpenFileBudget,
     handle_close,
     handle_create,
     handle_flush,
@@ -42,6 +43,7 @@ from ._files import (
 from ._ioctl import handle_ioctl
 from ._negotiate import NegotiateState, handle_negotiate, handle_session_setup
 from ._protocol import (
+    MAX_FRAME_SIZE,
     Command,
     SMBRequest,
     _init_io,
@@ -253,6 +255,7 @@ def _serve_loop(
     write_frame_fn: Callable[[bytes], None],
     config: SMBConfig,
     config_path: str | None = None,
+    fd_budget: OpenFileBudget | None = None,
 ) -> None:
     """Dispatch SMB frames until the transport closes.
 
@@ -260,13 +263,17 @@ def _serve_loop(
     ``write_frame_fn``, so the same logic serves both the stdin/stdout (inetd)
     transport and a connected socket.
     """
-    session = SMBSession(config=config, config_path=config_path)
+    handles = HandleManager(fd_budget=fd_budget) if fd_budget is not None else HandleManager()
+    session = SMBSession(config=config, config_path=config_path, handles=handles)
 
     try:
         while True:
             try:
                 raw = read_frame_fn()
             except EOFError:
+                break
+            except ValueError as exc:
+                logger.warning("Closing SMB connection after invalid frame: %s", exc)
                 break
 
             logger.debug("Frame: %d bytes, hex=%s", len(raw), raw.hex())
@@ -358,15 +365,23 @@ def serve_stdio(config: SMBConfig, config_path: str | None = None) -> None:
     _serve_loop(read_frame, write_frame, config, config_path)
 
 
-def serve_socket(sock: socket.socket, config: SMBConfig, config_path: str | None = None) -> None:
+def serve_socket(
+    sock: socket.socket,
+    config: SMBConfig,
+    config_path: str | None = None,
+    *,
+    max_frame_size: int = MAX_FRAME_SIZE,
+    fd_budget: OpenFileBudget | None = None,
+) -> None:
     """Serve one connection over a connected socket.
 
-    Runs until the peer closes the socket. Used by the persistent TCP listener
-    on Windows, where ``os.read``/``os.write`` on a socket fd is unavailable.
+    Runs until the peer closes the socket. Used by the persistent listener
+    (TCP on Windows, Unix domain socket on macOS/Linux).
     """
     _serve_loop(
-        lambda: read_frame_from_sock(sock),
+        lambda: read_frame_from_sock(sock, max_frame_size=max_frame_size),
         lambda data: write_frame_to_sock(sock, data),
         config,
         config_path,
+        fd_budget=fd_budget,
     )

@@ -28,6 +28,16 @@ SMB2_HEADER_SIZE = 64
 # Default credits to grant per response
 DEFAULT_CREDITS = 256
 
+# Maximum NetBIOS-framed SMB message size accepted from a peer (4 MiB).
+# Well above MAX_WRITE_SIZE (1 MiB) + headers/compound frames and strictly
+# below the 24-bit Direct TCP transport limit (16 MiB - 1), preventing a
+# guest from triggering unbounded allocations in an in-process host server.
+MAX_FRAME_SIZE = 4 * 1024 * 1024
+
+# Read frames in bounded chunks so declaring a large length without sending
+# data does not pre-allocate a multi-megabyte buffer per call.
+_READ_CHUNK_SIZE = 65536
+
 
 class Command(IntEnum):
     NEGOTIATE = 0x0000
@@ -93,17 +103,19 @@ def _read_exactly(n: int) -> bytes:
     """Read exactly n bytes from stdin, or raise EOFError."""
     buf = bytearray()
     while len(buf) < n:
-        chunk = os.read(_stdin_fd, n - len(buf))
+        chunk = os.read(_stdin_fd, min(n - len(buf), _READ_CHUNK_SIZE))
         if not chunk:
             raise EOFError("stdin closed")
         buf.extend(chunk)
     return bytes(buf)
 
 
-def read_frame() -> bytes:
+def read_frame(max_frame_size: int = MAX_FRAME_SIZE) -> bytes:
     """Read one NetBIOS-framed SMB message from stdin."""
     length_bytes = _read_exactly(4)
     length = struct.unpack(">I", length_bytes)[0]
+    if length == 0 or length > max_frame_size:
+        raise ValueError(f"SMB frame length {length} outside allowed range 1..{max_frame_size}")
     return _read_exactly(length)
 
 
@@ -116,10 +128,10 @@ def write_frame(data: bytes) -> None:
 # ---------------------------------------------------------------------------
 # I/O: read/write over a connected socket
 #
-# Used when the server runs as a persistent TCP listener (Windows) rather than
-# inetd-style over stdin/stdout. ``os.read``/``os.write`` cannot be used on a
-# socket fd on Windows ("Bad file descriptor"), so these go through the socket's
-# own ``recv``/``sendall``.
+# Used when the server runs as a persistent listener (Windows TCP or POSIX
+# Unix socket) rather than inetd-style over stdin/stdout. ``os.read``/``os.write``
+# cannot be used on a socket fd on Windows ("Bad file descriptor"), so these go
+# through the socket's own ``recv``/``sendall``.
 # ---------------------------------------------------------------------------
 
 
@@ -127,17 +139,19 @@ def _read_exactly_sock(sock: socket.socket, n: int) -> bytes:
     """Read exactly n bytes from *sock*, or raise EOFError on close."""
     buf = bytearray()
     while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+        chunk = sock.recv(min(n - len(buf), _READ_CHUNK_SIZE))
         if not chunk:
             raise EOFError("socket closed")
         buf.extend(chunk)
     return bytes(buf)
 
 
-def read_frame_from_sock(sock: socket.socket) -> bytes:
+def read_frame_from_sock(sock: socket.socket, max_frame_size: int = MAX_FRAME_SIZE) -> bytes:
     """Read one NetBIOS-framed SMB message from *sock*."""
     length_bytes = _read_exactly_sock(sock, 4)
     length = struct.unpack(">I", length_bytes)[0]
+    if length == 0 or length > max_frame_size:
+        raise ValueError(f"SMB frame length {length} outside allowed range 1..{max_frame_size}")
     return _read_exactly_sock(sock, length)
 
 

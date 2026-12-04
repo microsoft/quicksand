@@ -22,6 +22,7 @@ from ._files import (
     _filetime_now,
     _resolve_path,
 )
+from ._negotiate import MAX_TRANSACT_SIZE
 from ._protocol import SMBRequest, build_error_response, build_response_header
 from ._status import (
     STATUS_ACCESS_DENIED,
@@ -235,6 +236,7 @@ def handle_query_info(
     _struct_size, info_type, file_info_class, output_buffer_length = struct.unpack_from(
         "<HBBI", payload
     )
+    output_buffer_length = min(output_buffer_length, MAX_TRANSACT_SIZE)
     file_id = payload[24:40]
 
     import logging
@@ -598,6 +600,7 @@ def handle_query_directory(
     _struct_size, info_class, flags, _file_index = struct.unpack_from("<HBBI", payload)
     file_id = payload[8:24]
     name_offset, name_length, output_buffer_length = struct.unpack_from("<HHI", payload, 24)
+    output_buffer_length = min(output_buffer_length, MAX_TRANSACT_SIZE)
     logger.debug("QUERY_DIRECTORY: info_class=%d flags=0x%x", info_class, flags)
 
     info = handles.get(file_id)

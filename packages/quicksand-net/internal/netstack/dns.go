@@ -240,12 +240,21 @@ func (d *DNSServer) handleQuery(ctx context.Context, raw []byte, maxUDPBytes int
 		return nil, err
 	}
 
-	domain := normalizeDomain(q.Name.String())
+	rawName := q.Name.String()
+	domain := normalizeDomain(rawName)
+	lookupFQDN := toFQDN(domain)
+	if lookupFQDN == "" && rawName == "." {
+		lookupFQDN = "."
+	}
+	auditTarget := domain
+	if auditTarget == "" && rawName == "." {
+		auditTarget = "."
+	}
 	dec := d.policy.EvaluateDNS(domain)
 	d.policy.RecordEvent(NetworkEvent{
 		Direction: "dns",
 		Protocol:  q.Type.String(),
-		Target:    domain,
+		Target:    auditTarget,
 		Port:      53,
 		Allowed:   dec.Allowed,
 		Reason:    dec.Reason,
@@ -289,7 +298,7 @@ func (d *DNSServer) handleQuery(ctx context.Context, raw []byte, maxUDPBytes int
 		if !ok {
 			return buildDNSResponse(hdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
 		}
-		resp, err := resolveNonAddressDNS(ctx, ext, hdr, q, domain)
+		resp, err := resolveNonAddressDNS(ctx, ext, hdr, q, domain, lookupFQDN)
 		if err != nil {
 			return nil, err
 		}
@@ -306,7 +315,7 @@ func (d *DNSServer) handleQuery(ctx context.Context, raw []byte, maxUDPBytes int
 	// NXDOMAIN so we never poison negative caches for existing non-address names.
 	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	addrs, err := d.resolver.LookupIPAddr(lookupCtx, toFQDN(domain))
+	addrs, err := d.resolver.LookupIPAddr(lookupCtx, lookupFQDN)
 	if err != nil {
 		var dnsErr *net.DNSError
 		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
@@ -314,7 +323,7 @@ func (d *DNSServer) handleQuery(ctx context.Context, raw []byte, maxUDPBytes int
 		}
 		return buildDNSResponse(hdr, q, dnsmessage.RCodeServerFailure, netip.Addr{})
 	}
-	if len(addrs) == 0 {
+	if len(addrs) == 0 || domain == "" {
 		return buildDNSResponse(hdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
 	}
 
@@ -331,11 +340,11 @@ func resolveNonAddressDNS(
 	reqHdr dnsmessage.Header,
 	q dnsmessage.Question,
 	domain string,
+	fqdn string,
 ) ([]byte, error) {
 	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	fqdn := toFQDN(domain)
 	mapLookupErr := func(err error) ([]byte, error) {
 		var dnsErr *net.DNSError
 		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {

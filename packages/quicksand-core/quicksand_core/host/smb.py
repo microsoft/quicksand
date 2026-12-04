@@ -13,6 +13,7 @@ All mounts (boot-time and dynamic) use CIFS over QEMU slirp networking.
 from __future__ import annotations
 
 import contextlib
+import errno
 import logging
 import os
 import secrets
@@ -23,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -33,6 +35,23 @@ if TYPE_CHECKING:
     pass
 
 logger = logging.getLogger("quicksand.smb")
+
+# Transient accept() failures that must not permanently retire the SMB listener
+# (e.g. temporary host RLIMIT_NOFILE exhaustion or peer reset before accept).
+_TRANSIENT_ACCEPT_ERRNOS = frozenset(
+    code
+    for name in (
+        "EMFILE",
+        "ENFILE",
+        "ENOBUFS",
+        "ENOMEM",
+        "ECONNABORTED",
+        "EAGAIN",
+        "EWOULDBLOCK",
+        "EINTR",
+    )
+    if (code := getattr(errno, name, None)) is not None
+)
 
 
 class SMBServer(ABC):
@@ -411,13 +430,27 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
     def _accept_loop(self, sock: socket.socket) -> None:
         from quicksand_smb import SMBConfig, serve_socket
 
+        last_transient_log = 0.0
         while not self._stopping.is_set():
             try:
                 conn, _addr = sock.accept()
             except TimeoutError:
                 continue
-            except OSError:
-                break  # listener closed during stop()
+            except OSError as exc:
+                if self._stopping.is_set():
+                    break
+                if exc.errno in _TRANSIENT_ACCEPT_ERRNOS:
+                    now = time.monotonic()
+                    if now - last_transient_log >= 5.0:
+                        logger.warning(
+                            "SMB server accept() hit transient error (%s); retrying",
+                            exc,
+                        )
+                        last_transient_log = now
+                    self._stopping.wait(0.05)
+                    continue
+                logger.warning("SMB server accept() stopped on error: %s", exc)
+                break  # fatal listener error or socket closed during stop()
 
             with self._conn_lock:
                 if self._stopping.is_set() or len(self._active_conns) >= self._max_connections:

@@ -132,12 +132,21 @@ func (c *ControlServer) handlePolicy(w http.ResponseWriter, r *http.Request) {
 		})
 	case http.MethodPut:
 		var cfg PolicyConfig
-		limited := http.MaxBytesReader(w, r.Body, maxControlBodyBytes)
+		limited := http.MaxBytesReader(w, r.Body, MaxPolicyJSONBytes)
 		if err := DecodeStrictJSON(limited, &cfg); err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				writeJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("policy exceeds maximum size of %d bytes", MaxPolicyJSONBytes))
+				return
+			}
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
 			return
 		}
 		if r.Context().Err() != nil {
+			return
+		}
+		if err := ValidatePolicyJSONSize(cfg); err != nil {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, err.Error())
 			return
 		}
 		if err := c.policy.Update(cfg); err != nil {
@@ -178,6 +187,11 @@ func (c *ControlServer) handleQemuPeer(w http.ResponseWriter, r *http.Request) {
 	}
 	limited := http.MaxBytesReader(w, r.Body, maxControlBodyBytes)
 	if err := DecodeStrictJSON(limited, &req); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body exceeds maximum size of %d bytes", maxControlBodyBytes))
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
 		return
 	}
@@ -203,6 +217,11 @@ func (c *ControlServer) handleIngress(w http.ResponseWriter, r *http.Request) {
 		var spec IngressSpec
 		limited := http.MaxBytesReader(w, r.Body, maxControlBodyBytes)
 		if err := DecodeStrictJSON(limited, &spec); err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				writeJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body exceeds maximum size of %d bytes", maxControlBodyBytes))
+				return
+			}
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json: %v", err))
 			return
 		}

@@ -226,3 +226,202 @@ class TestFactory:
         ):
             srv = create_smb_server(for_netstack=True)
         assert isinstance(srv, WindowsSMBServer)
+
+
+class TestInProcessHardening:
+    def test_oversized_frame_rejected_before_allocation(self, tcp_server, tmp_path):
+        """A peer declaring a huge NetBIOS frame length is disconnected without OOM."""
+        from quicksand_smb._protocol import MAX_FRAME_SIZE, read_frame_from_sock
+
+        s1, s2 = socket.socketpair()
+        try:
+            # Send only the 4-byte length prefix claiming 256 MiB (no body bytes).
+            s1.sendall(struct.pack(">I", 0x10000000))
+            with pytest.raises(ValueError, match="outside allowed range"):
+                read_frame_from_sock(s2)
+
+            s1.sendall(struct.pack(">I", 0))
+            with pytest.raises(ValueError, match="outside allowed range"):
+                read_frame_from_sock(s2)
+            assert MAX_FRAME_SIZE <= 0x00FFFFFF
+        finally:
+            s1.close()
+            s2.close()
+
+        # On the live threaded server, sending an oversized length drops only that
+        # connection and leaves the server healthy for subsequent clients.
+        tcp_server.add_share(str(tmp_path), readonly=False)
+        bad = socket.create_connection(("127.0.0.1", tcp_server.port), timeout=5)
+        try:
+            bad.sendall(struct.pack(">I", 0x10000000))
+            bad.settimeout(5)
+            assert bad.recv(64) == b""
+        finally:
+            bad.close()
+
+        good = socket.create_connection(("127.0.0.1", tcp_server.port), timeout=5)
+        try:
+            good.sendall(_negotiate_frame())
+            resp = good.recv(4096)
+            assert resp[4:8] == SMB2_MAGIC
+        finally:
+            good.close()
+
+    def test_oversized_read_rejected_before_pread(self, tmp_path):
+        """SMB2 READ requests exceeding MAX_READ_SIZE fail with STATUS_INVALID_PARAMETER."""
+        from quicksand_smb._files import HandleInfo, HandleManager, OpenFileBudget, handle_read
+        from quicksand_smb._negotiate import MAX_READ_SIZE
+        from quicksand_smb._protocol import SMBRequest, parse_header
+        from quicksand_smb._status import STATUS_INVALID_PARAMETER
+
+        target = tmp_path / "sample.bin"
+        target.write_bytes(b"hello")
+        budget = OpenFileBudget(limit=4)
+        assert budget.acquire()
+        fd = os.open(str(target), os.O_RDONLY)
+        handles = HandleManager(fd_budget=budget)
+        fid = handles.allocate(
+            HandleInfo(fd=fd, path=target, is_dir=False, tree_id=1, readonly=True)
+        )
+        try:
+            hdr_bytes = _smb_header(Command.READ)
+            # READ body: StructSize(49), Pad(1), Flags(1), Len(4), Offset(8), FileId(16), ...
+            body = struct.pack(
+                "<HBBIQ16sIIIHH",
+                49,
+                0,
+                0,
+                MAX_READ_SIZE + 1,
+                0,
+                fid,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+            req = SMBRequest(header=parse_header(hdr_bytes), payload=body, raw=hdr_bytes + body)
+            with patch("quicksand_smb._files._pread") as mock_pread:
+                resp = handle_read(req, handles)
+            mock_pread.assert_not_called()
+            assert struct.unpack_from("<I", resp, 8)[0] == STATUS_INVALID_PARAMETER
+        finally:
+            handles.close_all()
+        assert budget.in_use == 0
+
+    def test_open_file_budget_bounds_fds_across_sessions_and_releases(self, tmp_path):
+        """Aggregate OpenFileBudget caps open regular-file FDs across HandleManagers."""
+        from quicksand_smb._files import (
+            FILE_OPEN,
+            FILE_READ_DATA,
+            HandleManager,
+            OpenFileBudget,
+            handle_close,
+            handle_create,
+        )
+        from quicksand_smb._protocol import SMBRequest, parse_header
+        from quicksand_smb._status import STATUS_SUCCESS, STATUS_TOO_MANY_OPENED_FILES
+
+        for i in range(3):
+            (tmp_path / f"f{i}.txt").write_text(f"data-{i}")
+
+        budget = OpenFileBudget(limit=2)
+        hm1 = HandleManager(fd_budget=budget)
+        hm2 = HandleManager(fd_budget=budget)
+
+        def _make_create(name: str) -> SMBRequest:
+            name_bytes = name.encode("utf-16-le")
+            hdr_bytes = _smb_header(Command.CREATE)
+            body = (
+                struct.pack(
+                    "<HBBIqQIIIIIHHII",
+                    57,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    FILE_READ_DATA,
+                    0,
+                    0,
+                    FILE_OPEN,
+                    0,
+                    64 + 56,
+                    len(name_bytes),
+                    0,
+                    0,
+                )
+                + name_bytes
+            )
+            return SMBRequest(header=parse_header(hdr_bytes), payload=body, raw=hdr_bytes + body)
+
+        def _make_close(file_id: bytes) -> SMBRequest:
+            hdr_bytes = _smb_header(Command.CLOSE)
+            body = struct.pack("<HHI", 24, 0, 0) + file_id
+            return SMBRequest(header=parse_header(hdr_bytes), payload=body, raw=hdr_bytes + body)
+
+        try:
+            r0 = handle_create(_make_create("f0.txt"), tmp_path, False, hm1, tree_id=1)
+            assert struct.unpack_from("<I", r0, 8)[0] == STATUS_SUCCESS
+            fid0 = r0[64 + 64 : 64 + 80]
+
+            r1 = handle_create(_make_create("f1.txt"), tmp_path, False, hm2, tree_id=1)
+            assert struct.unpack_from("<I", r1, 8)[0] == STATUS_SUCCESS
+            assert budget.in_use == 2
+
+            # Third open across either session hits the shared cap without opening another FD.
+            r2 = handle_create(_make_create("f2.txt"), tmp_path, False, hm1, tree_id=1)
+            assert struct.unpack_from("<I", r2, 8)[0] == STATUS_TOO_MANY_OPENED_FILES
+            assert budget.in_use == 2
+
+            # Closing fid0 returns its slot so f2.txt can open.
+            rc = handle_close(_make_close(fid0), hm1)
+            assert struct.unpack_from("<I", rc, 8)[0] == STATUS_SUCCESS
+            assert budget.in_use == 1
+
+            r2_retry = handle_create(_make_create("f2.txt"), tmp_path, False, hm1, tree_id=1)
+            assert struct.unpack_from("<I", r2_retry, 8)[0] == STATUS_SUCCESS
+            assert budget.in_use == 2
+        finally:
+            hm1.close_all()
+            hm2.close_all()
+        assert budget.in_use == 0
+
+    def test_accept_loop_survives_transient_emfile(self, tmp_path):
+        """Transient EMFILE during accept() retries instead of killing the SMB listener."""
+        import errno
+        import threading
+        from typing import cast
+
+        srv = QuicksandSMBTCPServer()
+        srv._config_path = tmp_path / "smb.json"
+        srv.add_share(str(tmp_path), readonly=False)
+
+        s_client, s_server = socket.socketpair()
+        calls = 0
+        served = threading.Event()
+
+        class _FakeListener:
+            def accept(self):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise OSError(errno.EMFILE, "Too many open files")
+                if calls == 2:
+                    return s_server, ("127.0.0.1", 0)
+                srv._stopping.set()
+                raise TimeoutError
+
+        def _fake_serve(conn, config, config_path=None):
+            served.set()
+
+        try:
+            with patch("quicksand_smb.serve_socket", side_effect=_fake_serve):
+                srv._stopping.clear()
+                srv._accept_loop(cast(socket.socket, _FakeListener()))
+            assert calls >= 2
+            assert served.wait(timeout=2)
+        finally:
+            s_client.close()
+            s_server.close()
+            srv.stop()

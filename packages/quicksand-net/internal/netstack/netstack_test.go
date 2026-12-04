@@ -4659,3 +4659,318 @@ func TestRound10Hardening(t *testing.T) {
 		t.Fatalf("unexpected trailer capture: %+v", gotCap)
 	}
 }
+
+type rootNSStubResolver struct {
+	stubResolver
+	mu          sync.Mutex
+	nsQueries   []string
+	nsResponses map[string][]*net.NS
+}
+
+func (r *rootNSStubResolver) LookupTXT(ctx context.Context, name string) ([]string, error) {
+	return nil, &net.DNSError{Name: name, IsNotFound: true}
+}
+
+func (r *rootNSStubResolver) LookupMX(ctx context.Context, name string) ([]*net.MX, error) {
+	return nil, &net.DNSError{Name: name, IsNotFound: true}
+}
+
+func (r *rootNSStubResolver) LookupSRV(ctx context.Context, service, proto, name string) (string, []*net.SRV, error) {
+	return "", nil, &net.DNSError{Name: name, IsNotFound: true}
+}
+
+func (r *rootNSStubResolver) LookupNS(ctx context.Context, name string) ([]*net.NS, error) {
+	r.mu.Lock()
+	r.nsQueries = append(r.nsQueries, name)
+	res, ok := r.nsResponses[name]
+	r.mu.Unlock()
+	if !ok {
+		return nil, &net.DNSError{Name: name, IsNotFound: true}
+	}
+	return res, nil
+}
+
+func (r *rootNSStubResolver) LookupCNAME(ctx context.Context, host string) (string, error) {
+	return host, nil
+}
+
+func (r *rootNSStubResolver) LookupAddr(ctx context.Context, addr string) ([]string, error) {
+	return nil, &net.DNSError{Name: addr, IsNotFound: true}
+}
+
+type r11FuncResolver struct {
+	lookup func(context.Context, string) ([]net.IPAddr, error)
+}
+
+func (r *r11FuncResolver) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return r.lookup(ctx, host)
+}
+
+func TestRound11Hardening(t *testing.T) {
+	// 1. RemoveWithGeneration fences an in-flight pending add in IngressManager so
+	//    it cannot publish into m.rules after a concurrent DELETE returned 404.
+	t.Run("RemoveFencesPendingIngressAdd", func(t *testing.T) {
+		pe, err := NewPolicyEngine(PolicyConfig{DefaultEgress: "deny"})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		mgr := NewIngressManager(nil, nicID, netip.MustParseAddr(DefaultGuestIP), pe)
+
+		// Simulate an in-flight add() that reserved m.pending["web"] before binding.
+		mgr.mu.Lock()
+		mgr.pending["web"] = 42
+		mgr.mu.Unlock()
+
+		// Concurrent DELETE sees no published rule (ErrIngressNotFound) AND fences
+		// the pending reservation so the in-flight add cannot publish later.
+		err = mgr.RemoveWithGeneration("web", pe.Generation())
+		if !errors.Is(err, ErrIngressNotFound) {
+			t.Fatalf("expected ErrIngressNotFound, got %v", err)
+		}
+		mgr.mu.Lock()
+		_, stillPending := mgr.pending["web"]
+		mgr.mu.Unlock()
+		if stillPending {
+			t.Fatalf("expected RemoveWithGeneration to clear pending entry for web")
+		}
+	})
+
+	// 2. Cold-cache RFC 7050 discovery runs for ULA/local-use IPv6 NAT64 candidates
+	//    (e.g. fd00:64:ff9b::/96) under block_private=false (NetworkPolicy.FULL),
+	//    both on initial egress dials and on RevokeDisallowed() active-flow checks.
+	t.Run("ColdCacheULANAT64LoopbackDeniedUnderFull", func(t *testing.T) {
+		blockPrivFalse := false
+		inspectFalse := false
+		dialCount := atomic.Int32{}
+		probeCount := atomic.Int32{}
+
+		res := &r11FuncResolver{
+			lookup: func(_ context.Context, host string) ([]net.IPAddr, error) {
+				switch strings.TrimSuffix(strings.ToLower(host), ".") {
+				case "ipv4only.arpa":
+					probeCount.Add(1)
+					return []net.IPAddr{{IP: net.ParseIP("fd00:64:ff9b::c000:aa")}}, nil
+				case "ula-loopback.example":
+					// Synthesized 127.0.0.1 under ULA NAT64 prefix fd00:64:ff9b::/96
+					return []net.IPAddr{{IP: net.ParseIP("fd00:64:ff9b::7f00:1")}}, nil
+				default:
+					return nil, &net.DNSError{Name: host, IsNotFound: true}
+				}
+			},
+		}
+
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r11-ula-nat64-token",
+			Policy: PolicyConfig{
+				DefaultEgress: "allow",
+				BlockPrivate:  &blockPrivFalse,
+				InspectSNI:    &inspectFalse,
+			},
+		}, EngineOptions{
+			SkipQemuLink: true,
+			Resolver:     res,
+			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+				dialCount.Add(1)
+				return nil, errors.New("should never dial translated loopback")
+			},
+		})
+		if err != nil {
+			t.Fatalf("StartEngine: %v", err)
+		}
+		defer eng.Close()
+
+		gs, cleanup := buildMockGuestStack(t, eng.ChEP)
+		defer cleanup()
+
+		code, ips := queryGuestDNS(t, gs, "ula-loopback.example", dnsmessage.TypeA)
+		if code != dnsmessage.RCodeSuccess || len(ips) != 1 {
+			t.Fatalf("DNS ula-loopback.example failed: code=%v ips=%v", code, ips)
+		}
+
+		conn, err := gonet.DialTCP(gs, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ips[0].As4()), Port: 80}, ipv4.ProtocolNumber)
+		if err == nil {
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			buf := make([]byte, 16)
+			_, rerr := conn.Read(buf)
+			_ = conn.Close()
+			if rerr == nil {
+				t.Fatalf("expected translated ULA NAT64 loopback connection to be denied")
+			}
+		}
+		if probeCount.Load() == 0 {
+			t.Fatalf("expected cold-cache RFC 7050 probe for ULA IPv6 candidate")
+		}
+		if dialCount.Load() != 0 {
+			t.Fatalf("expected host dial to be blocked for ULA NAT64 127.0.0.1, got %d dials", dialCount.Load())
+		}
+
+		// Also verify RevokeDisallowed triggers cold-cache RFC 7050 probe for an
+		// active ULA NAT64 flow and closes it immediately.
+		eng.Policy.SetDiscoveredNAT64Prefixes(nil)
+		eng.Egress.nat64Mu.Lock()
+		eng.Egress.nat64LastProbe = time.Time{}
+		eng.Egress.nat64Mu.Unlock()
+		probesBefore := probeCount.Load()
+
+		closedCh := make(chan struct{}, 1)
+		f := &activeFlow{
+			proto:   "tcp",
+			dstPort: 80,
+			domain:  "ula-loopback.example",
+			dstIP:   netip.MustParseAddr("fd00:64:ff9b::7f00:1"),
+			dialCancel: func() {
+				select {
+				case closedCh <- struct{}{}:
+				default:
+				}
+			},
+		}
+		eng.Egress.flowsMu.Lock()
+		eng.Egress.activeFlows[999999] = f
+		eng.Egress.flowsMu.Unlock()
+
+		eng.Egress.RevokeDisallowed()
+		eng.Egress.flowsMu.Lock()
+		delete(eng.Egress.activeFlows, 999999)
+		eng.Egress.flowsMu.Unlock()
+
+		if probeCount.Load() <= probesBefore {
+			t.Fatalf("expected RevokeDisallowed to probe RFC 7050 for ULA IPv6 flow")
+		}
+		select {
+		case <-closedCh:
+		default:
+			t.Fatalf("expected RevokeDisallowed to revoke ULA NAT64 loopback flow")
+		}
+	})
+
+	// 3. Startup and live PUT /policy enforce the same MaxPolicyJSONBytes (4 MiB)
+	//    ceiling: a >1 MiB (<4 MiB) policy succeeds at both startup and PUT /policy,
+	//    while a >4 MiB policy fails explicitly at startup and returns 413 on PUT.
+	t.Run("ConsistentPolicySizeLimitStartupAndLiveUpdate", func(t *testing.T) {
+		domains13M := make([]string, 50000)
+		for i := range domains13M {
+			domains13M[i] = fmt.Sprintf("host-%05d.allowlist.example", i)
+		}
+		largePolicy := PolicyConfig{
+			DefaultEgress: "deny",
+			Egress: []EgressRule{
+				{Action: "allow", Domains: domains13M, Ports: []int{443}, Protocol: "tcp"},
+			},
+		}
+		encodedLarge, err := json.Marshal(largePolicy)
+		if err != nil {
+			t.Fatalf("marshal large policy: %v", err)
+		}
+		if len(encodedLarge) <= (1<<20) || len(encodedLarge) >= MaxPolicyJSONBytes {
+			t.Fatalf("expected test policy between 1 MiB and 4 MiB, got %d bytes", len(encodedLarge))
+		}
+
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r11-size-token",
+			Policy:        largePolicy,
+		}, EngineOptions{SkipQemuLink: true})
+		if err != nil {
+			t.Fatalf("StartEngine should accept 1.3 MiB policy: %v", err)
+		}
+		defer eng.Close()
+
+		// Reapplying the same >1 MiB policy over PUT /policy must succeed with 200.
+		largePolicy.Generation = 2
+		body2, _ := json.Marshal(largePolicy)
+		req, _ := http.NewRequest(http.MethodPut, "http://"+eng.Control.Addr()+"/policy", bytes.NewReader(body2))
+		req.Header.Set("Authorization", "Bearer r11-size-token")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("PUT /policy 1.3 MiB: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 OK for 1.3 MiB PUT /policy, got %d", resp.StatusCode)
+		}
+
+		// Oversized (>4 MiB) policy must fail explicitly at both startup and PUT /policy.
+		hugeDomains := make([]string, 160000)
+		for i := range hugeDomains {
+			hugeDomains[i] = fmt.Sprintf("host-%06d.oversized.example", i)
+		}
+		hugePolicy := PolicyConfig{
+			Generation:    3,
+			DefaultEgress: "deny",
+			Egress: []EgressRule{
+				{Action: "allow", Domains: hugeDomains, Ports: []int{443}, Protocol: "tcp"},
+			},
+		}
+		if _, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r11-size-token",
+			Policy:        hugePolicy,
+		}, EngineOptions{SkipQemuLink: true}); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Fatalf("expected StartEngine oversize policy error, got %v", err)
+		}
+		hugeBody, _ := json.Marshal(hugePolicy)
+		reqHuge, _ := http.NewRequest(http.MethodPut, "http://"+eng.Control.Addr()+"/policy", bytes.NewReader(hugeBody))
+		reqHuge.Header.Set("Authorization", "Bearer r11-size-token")
+		reqHuge.Header.Set("Content-Type", "application/json")
+		respHuge, err := http.DefaultClient.Do(reqHuge)
+		if err != nil {
+			t.Fatalf("PUT /policy huge: %v", err)
+		}
+		_ = respHuge.Body.Close()
+		if respHuge.StatusCode != http.StatusRequestEntityTooLarge {
+			t.Fatalf("expected 413 for >4 MiB PUT /policy, got %d", respHuge.StatusCode)
+		}
+	})
+
+	// 4. Root-zone (".") NS query under NetworkPolicy.FULL preserves "." when
+	//    calling the host resolver instead of collapsing it to "".
+	t.Run("RootZoneNSQueryPreservesDot", func(t *testing.T) {
+		blockPrivFalse := false
+		inspectFalse := false
+		res := &rootNSStubResolver{
+			nsResponses: map[string][]*net.NS{
+				".": {{Host: "a.root-servers.net."}},
+			},
+		}
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r11-root-ns-token",
+			Policy: PolicyConfig{
+				DefaultEgress: "allow",
+				BlockPrivate:  &blockPrivFalse,
+				InspectSNI:    &inspectFalse,
+			},
+		}, EngineOptions{
+			SkipQemuLink: true,
+			Resolver:     res,
+		})
+		if err != nil {
+			t.Fatalf("StartEngine root NS: %v", err)
+		}
+		defer eng.Close()
+
+		gs, cleanup := buildMockGuestStack(t, eng.ChEP)
+		defer cleanup()
+
+		respMsg := queryGuestDNSRaw(t, gs, ".", dnsmessage.TypeNS, false)
+		if respMsg.Header.RCode != dnsmessage.RCodeSuccess {
+			t.Fatalf("expected RCodeSuccess for root NS query, got %v", respMsg.Header.RCode)
+		}
+		if len(respMsg.Answers) != 1 {
+			t.Fatalf("expected 1 root NS answer, got %d", len(respMsg.Answers))
+		}
+		nsBody, ok := respMsg.Answers[0].Body.(*dnsmessage.NSResource)
+		if !ok || nsBody.NS.String() != "a.root-servers.net." {
+			t.Fatalf("unexpected root NS answer: %#v", respMsg.Answers[0].Body)
+		}
+		res.mu.Lock()
+		gotQueries := append([]string(nil), res.nsQueries...)
+		res.mu.Unlock()
+		if len(gotQueries) != 1 || gotQueries[0] != "." {
+			t.Fatalf("expected LookupNS to receive \".\", got %v", gotQueries)
+		}
+	})
+}

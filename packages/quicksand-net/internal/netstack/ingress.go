@@ -286,15 +286,20 @@ func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec,
 	// Atomically publish the listener. Policy-managed adds are fenced under the
 	// PolicyEngine read lock so a cancelled or delayed POST from an older policy
 	// generation can never publish after a newer PUT /policy has committed.
+	// Also verify the pending token was not fenced by a concurrent Remove.
 	var closedErr error
 	publish := func() {
 		m.mu.Lock()
-		if m.pending[id] == tok {
+		stillPending := m.pending[id] == tok
+		if stillPending {
 			delete(m.pending, id)
 		}
-		if m.closed {
+		switch {
+		case m.closed:
 			closedErr = errors.New("ingress manager closed")
-		} else {
+		case !stillPending:
+			closedErr = errors.New("ingress add cancelled by concurrent removal")
+		default:
 			m.rules[id] = entry
 		}
 		m.mu.Unlock()
@@ -334,6 +339,9 @@ func (m *IngressManager) RemoveWithGeneration(id string, expectedGen uint64) err
 	var ok bool
 	removeFn := func() {
 		m.mu.Lock()
+		// Fence any in-flight add() for this ID so it cannot publish after this
+		// removal completes (even when the listener was not yet in m.rules).
+		delete(m.pending, id)
 		entry, ok = m.rules[id]
 		if ok {
 			delete(m.rules, id)
