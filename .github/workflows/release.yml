@@ -195,7 +195,7 @@ jobs:
   # Release — create per-package GitHub releases
   # --------------------------------------------------------------------------
   release:
-    needs: [build, verify-licenses]
+    needs: [build, verify-licenses, build-oci]
     runs-on: ubuntu-latest
     if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'release') }}
     steps:
@@ -288,7 +288,7 @@ jobs:
 
   build-oci:
     needs: [plan-oci]
-    if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'publish-oci') }}
+    if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'publish-oci') && !contains(fromJSON(inputs.plan).skip, 'build-oci') }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     permissions:
@@ -308,25 +308,32 @@ jobs:
     - name: Log in to GHCR
       env:
         GHCR_TOKEN: ${{ github.token }}
+        GHCR_ACTOR: ${{ github.actor }}
       run: |
-        printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+        printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_ACTOR" --password-stdin
     - name: Set up Docker Buildx container driver
       run: |
         docker buildx create --name quicksand-builder --driver docker-container --use --bootstrap
     - name: Build and push ${{ matrix.image }} (${{ matrix.arch }}) by digest
+      env:
+        OCI_IMAGE: ${{ matrix.image }}
+        OCI_ARCH: ${{ matrix.arch }}
+        OCI_REGISTRY: ghcr.io/${{ github.repository }}
+        OCI_REVISION: ${{ github.sha }}
+        OCI_VERSION: ${{ needs.plan-oci.outputs.version }}
       run: |
         uv venv --seed --clear
         source .venv/bin/activate
         uv sync
         git restore uv.lock
         python scripts/ci/build_oci_image.py build \
-          --name "${{ matrix.image }}" \
-          --platform "linux/${{ matrix.arch }}" \
-          --registry "ghcr.io/${{ github.repository }}" \
-          --revision "${{ github.sha }}" \
-          --version "${{ needs.plan-oci.outputs.version }}" \
+          --name "$OCI_IMAGE" \
+          --platform "linux/$OCI_ARCH" \
+          --registry "$OCI_REGISTRY" \
+          --revision "$OCI_REVISION" \
+          --version "$OCI_VERSION" \
           --push-by-digest \
-          --digest-file "oci-digests/${{ matrix.image }}-${{ matrix.arch }}.digest"
+          --digest-file "oci-digests/${OCI_IMAGE}-${OCI_ARCH}.digest"
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: oci-digest-${{ matrix.image }}-${{ matrix.arch }}
@@ -338,39 +345,80 @@ jobs:
     if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'publish-oci') }}
     runs-on: ubuntu-24.04
     permissions:
-      contents: read
+      actions: read
+      contents: write
       packages: write
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
     - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       with:
         enable-cache: false
         python-version: ${{ fromJSON(inputs.plan).python_version }}
-    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+    - name: Verify reused run matches current commit
+      if: ${{ needs.build-oci.result == 'skipped' }}
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REUSE_RUN: ${{ fromJSON(inputs.plan).reuse_run }}
+      run: |
+        if [ -z "$REUSE_RUN" ]; then
+          echo "::error::build-oci was skipped without reuse_run; cannot locate per-arch OCI digests."
+          exit 1
+        fi
+        reused_sha=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${REUSE_RUN}" --jq .head_sha)
+        if [ "$reused_sha" != "$GITHUB_SHA" ]; then
+          echo "::error::Reused run $REUSE_RUN built $reused_sha, expected $GITHUB_SHA."
+          exit 1
+        fi
+    - name: Download OCI digests from current run
+      if: ${{ needs.build-oci.result == 'success' }}
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         pattern: oci-digest-*
         path: oci-digests/
         merge-multiple: true
+    - name: Download OCI digests from reused run
+      if: ${{ needs.build-oci.result == 'skipped' }}
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: oci-digest-*
+        path: oci-digests/
+        merge-multiple: true
+        run-id: ${{ fromJSON(inputs.plan).reuse_run }}
+        github-token: ${{ github.token }}
     - name: Log in to GHCR
       env:
         GHCR_TOKEN: ${{ github.token }}
+        GHCR_ACTOR: ${{ github.actor }}
       run: |
-        printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+        printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_ACTOR" --password-stdin
     - name: Publish multi-arch OCI manifests to GHCR
       env:
+        OCI_REGISTRY: ghcr.io/${{ github.repository }}
         OCI_TAGS: ${{ needs.plan-oci.outputs.tags }}
       run: |
         TAG_ARGS=()
         for tag in $OCI_TAGS; do
           TAG_ARGS+=(--tag "$tag")
         done
-        for img in alpine-desktop ubuntu-desktop agent cua; do
-          uv run --no-project --with packaging python scripts/ci/build_oci_image.py merge \
-            --name "$img" \
-            --registry "ghcr.io/${{ github.repository }}" \
-            --digest-dir oci-digests \
-            "${TAG_ARGS[@]}"
-        done
+        uv run --no-project --with packaging python scripts/ci/build_oci_image.py merge \
+          --all \
+          --registry "$OCI_REGISTRY" \
+          --digest-dir oci-digests \
+          "${TAG_ARGS[@]}"
+    - name: Record published OCI commit tag
+      if: ${{ needs.plan-oci.outputs.is_stable == 'true' }}
+      env:
+        OCI_SHA_TAG: ${{ needs.plan-oci.outputs.sha_tag }}
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+        marker="oci-images/${OCI_SHA_TAG}"
+        if ! git rev-parse -q --verify "refs/tags/${marker}" >/dev/null; then
+          git tag "$marker" HEAD
+          git push origin "refs/tags/${marker}"
+        fi
 
   # --------------------------------------------------------------------------
   # Bump — post-release version bump
@@ -380,6 +428,7 @@ jobs:
     if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'bump') }}
     needs:
     - release
+    - publish-oci
     steps:
     - id: checkout
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

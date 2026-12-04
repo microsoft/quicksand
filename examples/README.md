@@ -28,9 +28,7 @@ quicksand install dev
 ```
 
 **For desktop examples:**
-```bash
-quicksand install ubuntu-desktop
-```
+No extra install needed — desktop images pull automatically from GHCR (`ghcr.io/microsoft/quicksand/ubuntu-desktop` and `ghcr.io/microsoft/quicksand/alpine-desktop`).
 
 ## Examples
 
@@ -45,7 +43,7 @@ quicksand install ubuntu-desktop
 | `save_load_large.py` | Save/load stress test with large packages | qemu + ubuntu or alpine |
 | `error_handling.py` | Exit codes, stderr, timeouts | qemu + ubuntu |
 | `custom_image.py` | Use a custom image from Dockerfile | qemu + dev (Docker) |
-| `gui_input.py` | Desktop GUI automation (keyboard, mouse) | qemu + ubuntu-desktop |
+| `gui_input.py` | Desktop GUI automation (keyboard, mouse) | qemu (pulls `ghcr.io/microsoft/quicksand/ubuntu-desktop`) |
 
 ## Running
 

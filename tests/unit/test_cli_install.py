@@ -47,6 +47,39 @@ class TestExpandRequirement:
         for r in out:
             assert ">=0.3" in str(r.specifier)
 
+    @pytest.mark.parametrize(
+        ("retired", "expected_ref"),
+        [
+            ("agent", "ghcr.io/microsoft/quicksand/agent"),
+            ("cua==0.4.0", "ghcr.io/microsoft/quicksand/cua"),
+            ("alpine-desktop", "ghcr.io/microsoft/quicksand/alpine-desktop"),
+            ("ubuntu-desktop", "ghcr.io/microsoft/quicksand/ubuntu-desktop"),
+        ],
+    )
+    def test_retired_oci_aliases_raise_actionable_error(self, retired, expected_ref):
+        with pytest.raises(ValueError, match=expected_ref):
+            _expand_requirement(retired)
+
+    def test_explicit_legacy_package_name_still_passes_through(self):
+        out = _expand_requirement("quicksand-agent==0.4.0")
+        assert [str(r) for r in out] == ["quicksand-agent==0.4.0"]
+
+
+class TestUninstallLegacyAliases:
+    @pytest.mark.parametrize(
+        ("alias", "expected_pkg"),
+        [
+            ("agent", "quicksand-agent"),
+            ("cua", "quicksand-cua"),
+            ("alpine-desktop", "quicksand-alpine-desktop"),
+            ("ubuntu-desktop", "quicksand-ubuntu-desktop"),
+        ],
+    )
+    def test_uninstall_resolves_legacy_aliases(self, alias, expected_pkg):
+        from quicksand.cli.uninstall import _resolve
+
+        assert _resolve([alias]) == [expected_pkg]
+
 
 class TestCollect:
     def test_dedupes_after_alias_expansion(self):

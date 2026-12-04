@@ -46,7 +46,10 @@ Larger (>100 MB) environments (`alpine-desktop`, `ubuntu-desktop`, `agent`, and
 `plan-oci`, `build-oci`, and `publish-oci` jobs in `.github/workflows/release.yml`
 via `scripts/ci/build_oci_image.py`. `uvr_hooks.py` automatically skips
 `publish-oci` unless `quick-sandbox` is in the release plan or files under
-`images/` (or the OCI build/trust scripts) changed.
+`images/` (or the OCI build/trust scripts) changed since the last reachable
+`oci-images/sha-*` marker tag. To publish image-only changes without releasing
+any Python package, dispatch `.github/workflows/oci-images.yml` (`gh workflow
+run oci-images.yml`).
 
 Build jobs use uv 0.13.4 and install `quick-sandbox`, its extras, and the explicit
 `dev` group containing the release CLI. Azure runner-management dependencies are

@@ -2055,12 +2055,10 @@ async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(mon
             nonlocal saved
             saved = True
 
-        seen_timeouts: list[float] = []
+        seen_calls: list[tuple[object, float]] = []
 
-        async def _fake_exec_ok(cmd, _timeouts=seen_timeouts, **kwargs):
-            assert "/run/quicksand/desktop-ready" in cmd
-            assert "__QUICKSAND_DESKTOP_WAIT_SKIPPED__" in cmd
-            _timeouts.append(kwargs["timeout"])
+        async def _fake_exec_ok(cmd, _calls=seen_calls, **kwargs):
+            _calls.append((cmd, kwargs["timeout"]))
             return SimpleNamespace(exit_code=0, stdout="", stderr="")
 
         monkeypatch.setattr(type(sb), "boot_timeout", property(lambda self: 600.0))
@@ -2070,32 +2068,70 @@ async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(mon
         await sb.start()
         assert not cleaned_up
         assert not saved
-        assert seen_timeouts == [605.0]
+        assert len(seen_calls) == 2
+        probe_cmd, probe_timeout = seen_calls[0]
+        wait_cmd, wait_timeout = seen_calls[1]
+        assert isinstance(probe_cmd, list) and probe_cmd[:2] == ["/bin/sh", "-c"]
+        assert probe_timeout == 30.0
+        assert isinstance(wait_cmd, str) and "/run/quicksand/desktop-ready" in wait_cmd
+        assert wait_timeout == 750.0
 
-        sb._is_running = False
+        # Both exit_code=1 (deadline exceeded) and exit_code=-1 (agent timeout/error)
+        # during the readiness wait must raise TimeoutError and clean up.
+        for wait_exit in (1, -1):
+            sb._is_running = False
+            cleaned_up = False
+            call_idx = 0
 
-        async def _fake_exec_fail(cmd, **kwargs):
-            return SimpleNamespace(exit_code=1, stdout="", stderr="")
+            async def _fake_exec_fail(cmd, _exit=wait_exit, **kwargs):
+                nonlocal call_idx
+                call_idx += 1
+                if call_idx == 1:
+                    return SimpleNamespace(exit_code=0, stdout="", stderr="")
+                return SimpleNamespace(exit_code=_exit, stdout="", stderr="timed out")
 
-        monkeypatch.setattr(sb, "execute", _fake_exec_fail)
-        with pytest.raises(TimeoutError, match=r"600\.0s"):
-            await sb.start()
-        assert cleaned_up
-        assert not saved
+            monkeypatch.setattr(sb, "execute", _fake_exec_fail)
+            with pytest.raises(TimeoutError, match=r"600\.0s"):
+                await sb.start()
+            assert cleaned_up
+            assert not saved
 
-    # Images without a desktop boot hook or without /bin/sh skip cleanly instead of failing.
+    # Images without a desktop boot hook (probe exit 1) or without /bin/sh
+    # (probe exit -1 + ENOENT) skip cleanly without running the wait loop.
     for fake_result in (
-        SimpleNamespace(exit_code=0, stdout="__QUICKSAND_DESKTOP_WAIT_SKIPPED__\n", stderr=""),
+        SimpleNamespace(exit_code=1, stdout="", stderr=""),
         SimpleNamespace(exit_code=-1, stdout="", stderr="No such file or directory: /bin/sh"),
     ):
         skip_sb = Sandbox(image="alpine:3.23", enable_display=True)
         _wire_fake_boot(skip_sb, "alpine-3.23", "oci")
+        probe_calls = 0
 
         async def _fake_skip(cmd, _res=fake_result, **kwargs):
+            nonlocal probe_calls
+            probe_calls += 1
             return _res
 
         monkeypatch.setattr(skip_sb, "execute", _fake_skip)
         await skip_sb.start()
+        assert probe_calls == 1
+
+    # Unexpected probe error (e.g. guest-agent timeout with non-ENOENT stderr) must NOT skip.
+    err_sb = Sandbox(image="alpine:3.23", enable_display=True)
+    _wire_fake_boot(err_sb, "alpine-3.23", "oci")
+    err_cleaned = False
+
+    async def _err_cleanup():
+        nonlocal err_cleaned
+        err_cleaned = True
+
+    async def _fake_probe_timeout(cmd, **kwargs):
+        return SimpleNamespace(exit_code=-1, stdout="", stderr="guest agent timed out")
+
+    monkeypatch.setattr(err_sb, "_cleanup", _err_cleanup)
+    monkeypatch.setattr(err_sb, "execute", _fake_probe_timeout)
+    with pytest.raises(RuntimeError, match="Failed to probe desktop boot hook"):
+        await err_sb.start()
+    assert err_cleaned
 
 
 def test_build_image_in_context_new_output_dir_hits_cache_on_second_run(tmp_path, monkeypatch):
@@ -2991,7 +3027,7 @@ async def test_sandbox_start_guards_shipped_desktop_wait_for_restored_save(tmp_p
     monkeypatch.setattr(sb, "_verify_live_base_after_boot", lambda: None)
     monkeypatch.setattr(sb, "_post_boot_setup", _noop)
 
-    seen_cmds: list[str] = []
+    seen_cmds: list[object] = []
 
     async def _capture_exec(cmd, *a, **kw):
         seen_cmds.append(cmd)
@@ -2999,11 +3035,14 @@ async def test_sandbox_start_guards_shipped_desktop_wait_for_restored_save(tmp_p
 
     monkeypatch.setattr(sb, "execute", _capture_exec)
     await sb.start()
-    assert len(seen_cmds) == 1
-    assert "[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ]" in seen_cmds[0]
-    assert "grep -q /run/quicksand/desktop-ready /etc/quicksand/boot" in seen_cmds[0]
-    assert "__QUICKSAND_DESKTOP_WAIT_SKIPPED__" in seen_cmds[0]
-    assert "while [ ! -f /run/quicksand/desktop-ready ]" in seen_cmds[0]
+    assert len(seen_cmds) == 2
+    probe_cmd, wait_cmd = seen_cmds
+    assert isinstance(probe_cmd, list) and probe_cmd[:2] == ["/bin/sh", "-c"]
+    probe_script = str(probe_cmd[2])
+    assert "[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ]" in probe_script
+    assert "grep -q /run/quicksand/desktop-ready /etc/quicksand/boot" in probe_script
+    assert isinstance(wait_cmd, str)
+    assert "while [ ! -f /run/quicksand/desktop-ready ]" in wait_cmd
 
 
 def test_resolve_packaged_image_retries_when_disk_replaced_mid_hash(tmp_path, monkeypatch):

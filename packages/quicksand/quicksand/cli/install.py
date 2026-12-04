@@ -40,6 +40,14 @@ ALIASES: dict[str, list[str]] = {
     ],
 }
 
+# Larger (>100 MB) environments that moved from Python wheels to GHCR OCI images.
+RETIRED_OCI_ALIASES: dict[str, str] = {
+    "alpine-desktop": "ghcr.io/microsoft/quicksand/alpine-desktop",
+    "ubuntu-desktop": "ghcr.io/microsoft/quicksand/ubuntu-desktop",
+    "agent": "ghcr.io/microsoft/quicksand/agent",
+    "cua": "ghcr.io/microsoft/quicksand/cua",
+}
+
 
 # ── Helpers ───────────────────────────────────────────────────────────
 
@@ -51,6 +59,12 @@ def _expand_requirement(raw: str) -> list[Requirement]:
     ``dev`` → two Requirements (one per package in the alias).
     """
     req = Requirement(raw)
+    if req.name in RETIRED_OCI_ALIASES:
+        oci_ref = RETIRED_OCI_ALIASES[req.name]
+        raise ValueError(
+            f"'{req.name}' is no longer distributed as a Python wheel. "
+            f'Use it directly as an OCI image without installing: Sandbox(image="{oci_ref}")'
+        )
     mapped = ALIASES.get(req.name, [req.name])
     if mapped == [req.name]:
         return [req]
@@ -129,7 +143,12 @@ def register(subparsers: argparse._SubParsersAction) -> None:
 
 def cmd(args: argparse.Namespace) -> int:
     """Install packages from the quicksand simple index."""
-    return _install_packages(_collect(args.requirements))
+    try:
+        requirements = _collect(args.requirements)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return _install_packages(requirements)
 
 
 # ── Implementation ────────────────────────────────────────────────────

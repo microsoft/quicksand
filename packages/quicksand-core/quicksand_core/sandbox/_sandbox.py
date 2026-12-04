@@ -37,6 +37,13 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("quicksand.sandbox")
 
+
+def _is_missing_shell_error(stderr: str) -> bool:
+    """Return True when guest-agent stderr indicates `/bin/sh` does not exist."""
+    lower = stderr.lower()
+    return "no such file or directory" in lower or "enoent" in lower or "not found" in lower
+
+
 # Re-exported for backwards compatibility — defined in _types.py
 __all__ = ["ExecuteResult", "Sandbox", "SandboxConfig"]
 
@@ -209,36 +216,55 @@ class Sandbox(
     ) -> None:
         """Wait until the guest Xfce desktop session on :0 is ready."""
         budget = float(self.boot_timeout) if timeout is None else float(timeout)
+        if check_boot_hook:
+            # Probe first with argv execution so missing /bin/sh (distroless/scratch)
+            # or non-desktop images skip cleanly without masking real agent timeouts
+            # or execution errors during the readiness wait.
+            probe = await self.execute(
+                [
+                    "/bin/sh",
+                    "-c",
+                    "[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ] "
+                    "&& grep -q /run/quicksand/desktop-ready /etc/quicksand/boot 2>/dev/null",
+                ],
+                timeout=min(30.0, max(10.0, budget)),
+            )
+            if probe.exit_code == 1:
+                logger.debug(
+                    "Skipped desktop readiness wait "
+                    "(/etc/quicksand/boot does not signal desktop-ready)"
+                )
+                return
+            if probe.exit_code == -1 and _is_missing_shell_error(probe.stderr):
+                logger.debug("Skipped desktop readiness wait (/bin/sh not present in image)")
+                return
+            if probe.exit_code != 0:
+                detail = f": {probe.stderr.strip()}" if probe.stderr.strip() else ""
+                raise RuntimeError(
+                    f"Failed to probe desktop boot hook (exit_code={probe.exit_code}){detail}"
+                )
+
+        budget_secs = max(1, int(budget))
         ticks = max(1, int(budget * 10))
-        # Only wait when /etc/quicksand/boot is an executable regular file
-        # referencing /run/quicksand/desktop-ready (covers GHCR desktop OCI
-        # images, local desktop builds, and restored saves while skipping
-        # headless, custom, or distroless images).
-        guard = (
-            "[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ] "
-            "&& grep -q /run/quicksand/desktop-ready /etc/quicksand/boot 2>/dev/null "
-            "|| { echo __QUICKSAND_DESKTOP_WAIT_SKIPPED__; exit 0; }; "
-            if check_boot_hook
-            else ""
-        )
+        # Use a wall-clock deadline when `date +%s` is available (avoiding
+        # fork-overhead drift on slow TCG boots) with a tick cap as fallback,
+        # and give the guest-agent RPC generous headroom above the shell budget.
         result = await self.execute(
-            f"{guard}i=0; while [ ! -f /run/quicksand/desktop-ready ] "
+            "now=$(date +%s 2>/dev/null || echo ''); "
+            f"if [ -n \"$now\" ]; then deadline=$((now + {budget_secs})); else deadline=''; fi; "
+            "i=0; while [ ! -f /run/quicksand/desktop-ready ] "
             "|| [ ! -S /tmp/.X11-unix/X0 ] "
             "|| [ ! -s /home/quicksand/.Xauthority ]; do "
-            f"[ $i -ge {ticks} ] && exit 1; sleep 0.1; i=$((i + 1)); done",
-            timeout=max(5.0, budget + 5.0),
+            'if [ -n "$deadline" ]; then '
+            '[ "$(date +%s 2>/dev/null || echo 0)" -ge "$deadline" ] && exit 1; '
+            f"elif [ $i -ge {ticks} ]; then exit 1; fi; "
+            "sleep 0.1; i=$((i + 1)); done",
+            timeout=max(15.0, budget + max(30.0, budget * 0.25)),
         )
-        if check_boot_hook and (
-            result.exit_code == -1 or "__QUICKSAND_DESKTOP_WAIT_SKIPPED__" in result.stdout
-        ):
-            logger.debug(
-                "Skipped desktop readiness wait "
-                "(no shell or /etc/quicksand/boot does not signal desktop-ready)"
-            )
-            return
         if result.exit_code != 0:
+            detail = f" (stderr: {result.stderr.strip()})" if result.stderr.strip() else ""
             raise TimeoutError(
-                f"Guest X11 desktop (:0) did not become ready within {budget:.1f}s "
+                f"Guest X11 desktop (:0) did not become ready within {budget:.1f}s{detail} "
                 "(check /var/log/quicksand-boot.log and ensure enable_display=True)"
             )
 

@@ -23,7 +23,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict
 
 from packaging.version import InvalidVersion, Version
 
@@ -32,6 +32,9 @@ DEFAULT_REGISTRY = "ghcr.io/microsoft/quicksand"
 REPO_SOURCE_URL = "https://github.com/microsoft/quicksand"
 
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_OCI_TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+REQUIRED_ARCHES: tuple[str, ...] = ("amd64", "arm64")
 _PYTHON_INDEX_VARIABLES = (
     "PIP_INDEX_URL",
     "PIP_EXTRA_INDEX_URL",
@@ -108,6 +111,15 @@ def stage_context(name: str, dest: Path, *, repo_root: Path = REPO_ROOT) -> Path
         raise FileNotFoundError(f"Dockerfile not found at {src / 'Dockerfile'}")
 
     shutil.copytree(src, dest, dirs_exist_ok=True)
+    # Normalize CRLF -> LF on guest boot hooks so a Windows checkout cannot
+    # break the Linux `#!/bin/sh` shebang inside the image.
+    boot_hook = dest / "boot"
+    if boot_hook.is_file():
+        raw = boot_hook.read_bytes()
+        normalized = raw.replace(b"\r\n", b"\n")
+        if normalized != raw:
+            boot_hook.write_bytes(normalized)
+        boot_hook.chmod(0o755)
     for rel_path, content in _extra_context_files(spec).items():
         target = dest / rel_path
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -218,39 +230,80 @@ def build_image_oci(
         return digest
 
 
-def merge_image_digests(
+def _validate_oci_tag(tag: str) -> str:
+    """Ensure *tag* is a valid single-line OCI tag safe for registry and GITHUB_OUTPUT."""
+    if not _OCI_TAG_RE.match(tag):
+        raise ValueError(f"Invalid OCI tag {tag!r}")
+    return tag
+
+
+def collect_image_digests(
     *,
     name: str,
     digest_dir: Path,
-    tags: list[str],
-    registry: str = DEFAULT_REGISTRY,
+    required_arches: tuple[str, ...] = REQUIRED_ARCHES,
 ) -> list[str]:
-    """Assemble a multi-arch OCI manifest list on *registry* from per-arch digest files."""
+    """Read and validate the required per-architecture digests for *name*."""
     if name not in OCI_IMAGES:
         raise ValueError(f"Unknown OCI image {name!r}; expected one of {sorted(OCI_IMAGES)}")
-    if not tags:
-        raise ValueError("At least one tag is required for merge")
 
-    image_repo = f"{registry.strip().rstrip('/').lower()}/{name}"
-    digest_files = sorted(digest_dir.glob(f"{name}-*.digest"))
-    if not digest_files:
-        raise FileNotFoundError(f"No digest files matching {name}-*.digest in {digest_dir}")
-
-    sources: list[str] = []
-    for path in digest_files:
+    digests: list[str] = []
+    seen: set[str] = set()
+    for arch in required_arches:
+        path = digest_dir / f"{name}-{arch}.digest"
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing {arch} digest file for {name}: {path}")
         digest = path.read_text(encoding="utf-8").strip()
         if not _DIGEST_RE.match(digest):
             raise ValueError(f"Invalid digest {digest!r} in {path}")
-        sources.append(f"{image_repo}@{digest}")
+        if digest in seen:
+            raise ValueError(f"Duplicate digest {digest!r} across architectures for {name}")
+        seen.add(digest)
+        digests.append(digest)
+    return digests
 
-    cmd = ["docker", "buildx", "imagetools", "create"]
-    for tag in tags:
-        cmd.extend(["-t", f"{image_repo}:{tag}"])
-    cmd.extend(sources)
 
-    print(f"Running: {' '.join(shlex.quote(arg) for arg in cmd)}", flush=True)
-    subprocess.run(cmd, check=True)
-    return [f"{image_repo}:{tag}" for tag in tags]
+def merge_image_digests(
+    *,
+    names: list[str],
+    digest_dir: Path,
+    tags: list[str],
+    registry: str = DEFAULT_REGISTRY,
+    required_arches: tuple[str, ...] = REQUIRED_ARCHES,
+) -> list[str]:
+    """Assemble multi-arch OCI manifest lists on *registry* for *names*.
+
+    Validates all required per-arch digests and tags for every requested image
+    before publishing any manifest tag, preventing partial updates.
+    """
+    if not names:
+        raise ValueError("At least one image name is required for merge")
+    if not tags:
+        raise ValueError("At least one tag is required for merge")
+    validated_tags = [_validate_oci_tag(t) for t in tags]
+
+    base_registry = registry.strip().rstrip("/").lower()
+    planned: list[tuple[str, list[str]]] = []
+    for name in names:
+        digests = collect_image_digests(
+            name=name,
+            digest_dir=digest_dir,
+            required_arches=required_arches,
+        )
+        image_repo = f"{base_registry}/{name}"
+        planned.append((image_repo, [f"{image_repo}@{d}" for d in digests]))
+
+    published: list[str] = []
+    for image_repo, sources in planned:
+        cmd = ["docker", "buildx", "imagetools", "create"]
+        for tag in validated_tags:
+            cmd.extend(["-t", f"{image_repo}:{tag}"])
+        cmd.extend(sources)
+
+        print(f"Running: {' '.join(shlex.quote(arg) for arg in cmd)}", flush=True)
+        subprocess.run(cmd, check=True)
+        published.extend(f"{image_repo}:{tag}" for tag in validated_tags)
+    return published
 
 
 class ReleasePlanResolution(TypedDict):
@@ -261,6 +314,28 @@ class ReleasePlanResolution(TypedDict):
     images: list[str]
 
 
+def _extract_release_version(rel: Any) -> str:
+    """Extract and validate the PEP 440 release version string from a uvr Release entry."""
+    if not isinstance(rel, dict):
+        raise ValueError(f"Malformed release entry in plan: {rel!r}")
+    name = rel.get("name")
+    rv = rel.get("release_version")
+    if isinstance(rv, dict):
+        raw = rv.get("raw")
+    elif isinstance(rv, str):
+        raw = rv
+    else:
+        raise ValueError(f"Release entry for {name!r} is missing 'release_version.raw': {rel!r}")
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"Empty release_version for {name!r}: {rel!r}")
+    ver_str = raw.strip()
+    try:
+        Version(ver_str)
+    except InvalidVersion as exc:
+        raise ValueError(f"Invalid PEP 440 version {ver_str!r} for {name!r}") from exc
+    return ver_str
+
+
 def resolve_release_plan(
     plan: dict,
     *,
@@ -268,22 +343,23 @@ def resolve_release_plan(
 ) -> ReleasePlanResolution:
     """Derive OCI image version, stability flag, and tags from a uvr release plan."""
     releases = plan.get("releases") or []
-    short_sha = git_sha.strip()[:7] if git_sha.strip() else ""
-    sha_tag = f"sha-{short_sha}" if short_sha else ""
+    if not isinstance(releases, list):
+        raise ValueError(f"Plan 'releases' must be a list, got {type(releases).__name__}")
+
+    sha_clean = git_sha.strip()
+    if sha_clean and not _GIT_SHA_RE.match(sha_clean):
+        raise ValueError(f"Invalid git SHA {git_sha!r}")
+    sha_tag = _validate_oci_tag(f"sha-{sha_clean[:7].lower()}") if sha_clean else ""
 
     quick_sandbox_version: str | None = None
     is_stable = True
     for rel in releases:
-        ver_str = str(rel.get("version", "")).strip()
-        if rel.get("name") == "quick-sandbox" and ver_str:
-            quick_sandbox_version = ver_str
-        if ver_str:
-            try:
-                parsed = Version(ver_str)
-                if parsed.is_prerelease or parsed.is_devrelease:
-                    is_stable = False
-            except InvalidVersion:
-                is_stable = False
+        ver_str = _extract_release_version(rel)
+        parsed = Version(ver_str)
+        if parsed.is_prerelease or parsed.is_devrelease:
+            is_stable = False
+        if rel.get("name") == "quick-sandbox":
+            quick_sandbox_version = _validate_oci_tag(str(parsed))
 
     tags: list[str] = []
     if quick_sandbox_version:
@@ -292,9 +368,12 @@ def resolve_release_plan(
         tags.append(sha_tag)
     if is_stable:
         tags.append("latest")
+    for tag in tags:
+        _validate_oci_tag(tag)
 
+    version = _validate_oci_tag(quick_sandbox_version or sha_tag or "latest")
     return {
-        "version": quick_sandbox_version or sha_tag or "latest",
+        "version": version,
         "sha_tag": sha_tag,
         "is_stable": is_stable,
         "tags": tags,
@@ -320,8 +399,9 @@ def _cmd_build(args: argparse.Namespace) -> int:
 
 
 def _cmd_merge(args: argparse.Namespace) -> int:
+    names = sorted(OCI_IMAGES) if args.all else list(args.name)
     published = merge_image_digests(
-        name=args.name,
+        names=names,
         digest_dir=Path(args.digest_dir),
         tags=args.tag,
         registry=args.registry,
@@ -331,6 +411,44 @@ def _cmd_merge(args: argparse.Namespace) -> int:
     return 0
 
 
+def resolve_dispatch_tags(
+    *,
+    git_sha: str,
+    extra_tags: list[str] | None = None,
+    push_latest: bool = False,
+) -> ReleasePlanResolution:
+    """Resolve and validate OCI tags for standalone ``oci-images.yml`` dispatches."""
+    sha_clean = git_sha.strip()
+    if not _GIT_SHA_RE.match(sha_clean):
+        raise ValueError(f"Invalid git SHA {git_sha!r}")
+    sha_tag = _validate_oci_tag(f"sha-{sha_clean[:7].lower()}")
+
+    tags: list[str] = [sha_tag]
+    for raw in extra_tags or []:
+        tag = _validate_oci_tag(raw.strip())
+        if tag not in tags:
+            tags.append(tag)
+    if push_latest and "latest" not in tags:
+        tags.append("latest")
+
+    return {
+        "version": sha_tag,
+        "sha_tag": sha_tag,
+        "is_stable": push_latest,
+        "tags": tags,
+        "images": sorted(OCI_IMAGES),
+    }
+
+
+def _write_github_output(out_path: Path, resolved: ReleasePlanResolution) -> None:
+    with out_path.open("a", encoding="utf-8") as fh:
+        fh.write(f"version={resolved['version']}\n")
+        fh.write(f"sha_tag={resolved['sha_tag']}\n")
+        fh.write(f"is_stable={'true' if resolved['is_stable'] else 'false'}\n")
+        fh.write(f"tags={' '.join(resolved['tags'])}\n")
+        fh.write(f"images_json={json.dumps(resolved['images'])}\n")
+
+
 def _cmd_resolve_plan(args: argparse.Namespace) -> int:
     raw_plan = args.plan_json if args.plan_json is not None else os.environ.get("UVR_PLAN", "{}")
     plan = json.loads(raw_plan)
@@ -338,13 +456,22 @@ def _cmd_resolve_plan(args: argparse.Namespace) -> int:
     resolved = resolve_release_plan(plan, git_sha=sha)
 
     if args.github_output:
-        out_path = Path(args.github_output)
-        with out_path.open("a", encoding="utf-8") as fh:
-            fh.write(f"version={resolved['version']}\n")
-            fh.write(f"sha_tag={resolved['sha_tag']}\n")
-            fh.write(f"is_stable={'true' if resolved['is_stable'] else 'false'}\n")
-            fh.write(f"tags={' '.join(resolved['tags'])}\n")
-            fh.write(f"images_json={json.dumps(resolved['images'])}\n")
+        _write_github_output(Path(args.github_output), resolved)
+    else:
+        print(json.dumps(resolved, indent=2))
+    return 0
+
+
+def _cmd_resolve_dispatch(args: argparse.Namespace) -> int:
+    sha = args.sha if args.sha is not None else os.environ.get("GITHUB_SHA", "")
+    extra = str(args.extra_tags or "").split()
+    resolved = resolve_dispatch_tags(
+        git_sha=sha,
+        extra_tags=extra,
+        push_latest=args.push_latest,
+    )
+    if args.github_output:
+        _write_github_output(Path(args.github_output), resolved)
     else:
         print(json.dumps(resolved, indent=2))
     return 0
@@ -367,7 +494,11 @@ def main(argv: list[str] | None = None) -> int:
     p_build.set_defaults(func=_cmd_build)
 
     p_merge = subparsers.add_parser("merge", help="Merge per-arch digests into a multi-arch index")
-    p_merge.add_argument("--name", required=True, choices=sorted(OCI_IMAGES))
+    merge_target = p_merge.add_mutually_exclusive_group(required=True)
+    merge_target.add_argument("--name", action="append", choices=sorted(OCI_IMAGES))
+    merge_target.add_argument(
+        "--all", action="store_true", help="Validate and merge all OCI images"
+    )
     p_merge.add_argument("--digest-dir", required=True)
     p_merge.add_argument("--tag", action="append", required=True)
     p_merge.add_argument("--registry", default=DEFAULT_REGISTRY)
@@ -378,6 +509,15 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--sha", default=None)
     p_plan.add_argument("--github-output", default=None)
     p_plan.set_defaults(func=_cmd_resolve_plan)
+
+    p_dispatch = subparsers.add_parser(
+        "resolve-dispatch", help="Resolve OCI tags for standalone workflow_dispatch runs"
+    )
+    p_dispatch.add_argument("--sha", default=None)
+    p_dispatch.add_argument("--extra-tags", default="")
+    p_dispatch.add_argument("--push-latest", action="store_true")
+    p_dispatch.add_argument("--github-output", default=None)
+    p_dispatch.set_defaults(func=_cmd_resolve_dispatch)
 
     args = parser.parse_args(argv)
     return args.func(args)

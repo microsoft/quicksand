@@ -1,0 +1,162 @@
+name: Publish OCI Images
+
+on:
+  workflow_dispatch:
+    inputs:
+      push_latest:
+        description: Also update the :latest tag (allowed only on main or release/* branches).
+        type: boolean
+        default: true
+      extra_tags:
+        description: Optional space-separated extra OCI tags (e.g. 0.16.0).
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  PIP_INDEX_URL: https://packagefeedproxy.microsoft.io/pypi/simple/
+  UV_DEFAULT_INDEX: https://packagefeedproxy.microsoft.io/pypi/simple/
+  UV_INDEX_URL: https://packagefeedproxy.microsoft.io/pypi/simple/
+
+concurrency:
+  group: oci-images-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan-oci:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha_tag: ${{ steps.plan.outputs.sha_tag }}
+      tags: ${{ steps.plan.outputs.tags }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      with:
+        enable-cache: false
+        python-version: "3.12"
+    - id: plan
+      name: Validate branch and resolve OCI tags
+      env:
+        PUSH_LATEST: ${{ inputs.push_latest }}
+        EXTRA_TAGS: ${{ inputs.extra_tags }}
+      run: |
+        if [ "$PUSH_LATEST" = "true" ] && [ "$GITHUB_REF" != "refs/heads/main" ] && [[ "$GITHUB_REF" != refs/heads/release/* ]]; then
+          echo "::error::push_latest=true is only allowed on main or release/* branches (got $GITHUB_REF)."
+          exit 1
+        fi
+        LATEST_FLAG=()
+        if [ "$PUSH_LATEST" = "true" ]; then
+          LATEST_FLAG=(--push-latest)
+        fi
+        uv run --no-project --with packaging python scripts/ci/build_oci_image.py resolve-dispatch \
+          --extra-tags "$EXTRA_TAGS" \
+          "${LATEST_FLAG[@]}" \
+          --github-output "$GITHUB_OUTPUT"
+
+  build-oci:
+    needs: [plan-oci]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [alpine-desktop, ubuntu-desktop, agent, cua]
+        arch: [amd64, arm64]
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      with:
+        enable-cache: false
+        python-version: "3.12"
+    - name: Log in to GHCR
+      env:
+        GHCR_TOKEN: ${{ github.token }}
+        GHCR_ACTOR: ${{ github.actor }}
+      run: |
+        printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_ACTOR" --password-stdin
+    - name: Set up Docker Buildx container driver
+      run: |
+        docker buildx create --name quicksand-builder --driver docker-container --use --bootstrap
+    - name: Build and push ${{ matrix.image }} (${{ matrix.arch }}) by digest
+      env:
+        OCI_IMAGE: ${{ matrix.image }}
+        OCI_ARCH: ${{ matrix.arch }}
+        OCI_REGISTRY: ghcr.io/${{ github.repository }}
+        OCI_REVISION: ${{ github.sha }}
+        OCI_VERSION: ${{ needs.plan-oci.outputs.sha_tag }}
+      run: |
+        uv venv --seed --clear
+        source .venv/bin/activate
+        uv sync
+        git restore uv.lock
+        python scripts/ci/build_oci_image.py build \
+          --name "$OCI_IMAGE" \
+          --platform "linux/$OCI_ARCH" \
+          --registry "$OCI_REGISTRY" \
+          --revision "$OCI_REVISION" \
+          --version "$OCI_VERSION" \
+          --push-by-digest \
+          --digest-file "oci-digests/${OCI_IMAGE}-${OCI_ARCH}.digest"
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: oci-digest-${{ matrix.image }}-${{ matrix.arch }}
+        path: oci-digests/${{ matrix.image }}-${{ matrix.arch }}.digest
+        if-no-files-found: error
+
+  publish-oci:
+    needs: [plan-oci, build-oci]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+    - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      with:
+        enable-cache: false
+        python-version: "3.12"
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: oci-digest-*
+        path: oci-digests/
+        merge-multiple: true
+    - name: Log in to GHCR
+      env:
+        GHCR_TOKEN: ${{ github.token }}
+        GHCR_ACTOR: ${{ github.actor }}
+      run: |
+        printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_ACTOR" --password-stdin
+    - name: Publish multi-arch OCI manifests to GHCR
+      env:
+        OCI_REGISTRY: ghcr.io/${{ github.repository }}
+        OCI_TAGS: ${{ needs.plan-oci.outputs.tags }}
+      run: |
+        TAG_ARGS=()
+        for tag in $OCI_TAGS; do
+          TAG_ARGS+=(--tag "$tag")
+        done
+        uv run --no-project --with packaging python scripts/ci/build_oci_image.py merge \
+          --all \
+          --registry "$OCI_REGISTRY" \
+          --digest-dir oci-digests \
+          "${TAG_ARGS[@]}"
+    - name: Record published OCI commit tag
+      if: ${{ inputs.push_latest }}
+      env:
+        OCI_SHA_TAG: ${{ needs.plan-oci.outputs.sha_tag }}
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+        marker="oci-images/${OCI_SHA_TAG}"
+        if ! git rev-parse -q --verify "refs/tags/${marker}" >/dev/null; then
+          git tag "$marker" HEAD
+          git push origin "refs/tags/${marker}"
+        fi

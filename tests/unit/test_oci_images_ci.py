@@ -44,6 +44,28 @@ def test_stage_context_includes_dockerfile_and_browser_ca_distrust(tmp_path, nam
     assert expected_files.issubset(staged_names)
 
 
+def test_stage_context_normalizes_boot_crlf_and_executable_mode(tmp_path):
+    dest = build_oci_image.stage_context("ubuntu-desktop", tmp_path / "ubuntu-desktop")
+    boot = dest / "boot"
+    assert b"\r\n" not in boot.read_bytes()
+    assert boot.stat().st_mode & 0o111
+
+    # Simulate a CRLF-checked-out boot file in a fake image dir and verify LF normalization.
+    fake_src = tmp_path / "fake-img"
+    fake_src.mkdir()
+    (fake_src / "Dockerfile").write_text("FROM scratch\n")
+    (fake_src / "boot").write_bytes(b"#!/bin/sh\r\necho hi\r\n")
+    fake_spec = build_oci_image.OciImageSpec(
+        name="fake",
+        context_dir=fake_src,
+        description="Fake test image",
+    )
+    with patch.dict(build_oci_image.OCI_IMAGES, {"fake": fake_spec}):
+        staged = build_oci_image.stage_context("fake", tmp_path / "staged-fake")
+    assert (staged / "boot").read_bytes() == b"#!/bin/sh\necho hi\n"
+    assert (staged / "boot").stat().st_mode & 0o111
+
+
 def test_build_image_oci_push_by_digest_forwards_indexes_and_records_digest(tmp_path, monkeypatch):
     digest = "sha256:" + "a" * 64
     digest_file = tmp_path / "cua-amd64.digest"
@@ -90,7 +112,7 @@ def test_merge_image_digests_invokes_imagetools_create(tmp_path):
 
     with patch.object(build_oci_image.subprocess, "run") as mock_run:
         refs = build_oci_image.merge_image_digests(
-            name="agent",
+            names=["agent"],
             digest_dir=tmp_path,
             tags=["0.16.0", "sha-abc1234", "latest"],
             registry="ghcr.io/Microsoft/Quicksand",
@@ -109,37 +131,144 @@ def test_merge_image_digests_invokes_imagetools_create(tmp_path):
 
 def test_merge_image_digests_rejects_malformed_digest(tmp_path):
     (tmp_path / "agent-amd64.digest").write_text("not-a-digest\n")
+    (tmp_path / "agent-arm64.digest").write_text("sha256:" + "2" * 64 + "\n")
     with pytest.raises(ValueError, match="Invalid digest"):
-        build_oci_image.merge_image_digests(name="agent", digest_dir=tmp_path, tags=["latest"])
+        build_oci_image.merge_image_digests(names=["agent"], digest_dir=tmp_path, tags=["latest"])
+
+
+def test_merge_image_digests_requires_both_architectures(tmp_path):
+    (tmp_path / "agent-amd64.digest").write_text("sha256:" + "1" * 64 + "\n")
+    with pytest.raises(FileNotFoundError, match="Missing arm64 digest file"):
+        build_oci_image.merge_image_digests(names=["agent"], digest_dir=tmp_path, tags=["latest"])
+
+
+def test_merge_image_digests_rejects_duplicate_arch_digests(tmp_path):
+    same = "sha256:" + "3" * 64 + "\n"
+    (tmp_path / "agent-amd64.digest").write_text(same)
+    (tmp_path / "agent-arm64.digest").write_text(same)
+    with pytest.raises(ValueError, match="Duplicate digest"):
+        build_oci_image.merge_image_digests(names=["agent"], digest_dir=tmp_path, tags=["latest"])
+
+
+def test_merge_all_validates_every_image_before_pushing(tmp_path):
+    for name in ("agent", "alpine-desktop", "cua"):
+        (tmp_path / f"{name}-amd64.digest").write_text("sha256:" + "1" * 64 + "\n")
+        (tmp_path / f"{name}-arm64.digest").write_text("sha256:" + "2" * 64 + "\n")
+    # ubuntu-desktop is missing arm64 — no imagetools create call should run for any image.
+    (tmp_path / "ubuntu-desktop-amd64.digest").write_text("sha256:" + "1" * 64 + "\n")
+
+    with (
+        patch.object(build_oci_image.subprocess, "run") as mock_run,
+        pytest.raises(FileNotFoundError, match="ubuntu-desktop"),
+    ):
+        build_oci_image.main(
+            [
+                "merge",
+                "--all",
+                "--digest-dir",
+                str(tmp_path),
+                "--tag",
+                "0.16.0",
+                "--tag",
+                "latest",
+            ]
+        )
+    mock_run.assert_not_called()
+
+
+def _make_real_uvr_plan(releases: list[tuple[str, str]]) -> dict:
+    """Serialize a real uv-release Plan so schema mismatches fail immediately."""
+    from uv_release.dependencies.release.plan import Plan
+    from uv_release.types.release import Release
+    from uv_release.types.version import Version
+
+    plan = Plan(
+        releases=[
+            Release(
+                name=name,
+                current_version=Version.parse(ver),
+                release_version=Version.parse(ver),
+                next_version=Version.parse(ver),
+            )
+            for name, ver in releases
+        ]
+    )
+    return json.loads(plan.model_dump_json())
 
 
 @pytest.mark.parametrize(
-    ("plan", "sha", "expected_stable", "expected_tags"),
+    ("releases", "sha", "expected_version", "expected_stable", "expected_tags"),
     [
         (
-            {"releases": [{"name": "quick-sandbox", "version": "0.16.0"}]},
+            [("quick-sandbox", "0.16.0")],
             "abcdef1234567890",
+            "0.16.0",
             True,
             ["0.16.0", "sha-abcdef1", "latest"],
         ),
         (
-            {"releases": [{"name": "quick-sandbox", "version": "0.16.0a1"}]},
+            [("quick-sandbox", "0.16.0a1")],
             "abcdef1234567890",
+            "0.16.0a1",
             False,
             ["0.16.0a1", "sha-abcdef1"],
         ),
         (
-            {"releases": [{"name": "quicksand-core", "version": "0.17.0"}]},
+            [("quicksand-core", "0.17.0")],
             "1234567890abcdef",
+            "sha-1234567",
             True,
             ["sha-1234567", "latest"],
         ),
+        (
+            [("quicksand-core", "0.17.0.dev0")],
+            "1234567890abcdef",
+            "sha-1234567",
+            False,
+            ["sha-1234567"],
+        ),
     ],
 )
-def test_resolve_release_plan_tags_and_stability(plan, sha, expected_stable, expected_tags):
+def test_resolve_release_plan_from_real_uvr_plan(
+    releases, sha, expected_version, expected_stable, expected_tags
+):
+    plan = _make_real_uvr_plan(releases)
     resolved = build_oci_image.resolve_release_plan(plan, git_sha=sha)
+    assert resolved["version"] == expected_version
     assert resolved["is_stable"] is expected_stable
     assert resolved["tags"] == expected_tags
+
+
+def test_resolve_release_plan_rejects_malformed_release_or_sha():
+    with pytest.raises(ValueError, match="Invalid git SHA"):
+        build_oci_image.resolve_release_plan({"releases": []}, git_sha="not-a-sha!")
+    with pytest.raises(ValueError, match=r"missing 'release_version\.raw'"):
+        build_oci_image.resolve_release_plan(
+            {"releases": [{"name": "quick-sandbox"}]},
+            git_sha="abcdef1234567890",
+        )
+    with pytest.raises(ValueError, match="Invalid PEP 440"):
+        build_oci_image.resolve_release_plan(
+            {"releases": [{"name": "quick-sandbox", "release_version": {"raw": "$(id)"}}]},
+            git_sha="abcdef1234567890",
+        )
+
+
+def test_resolve_dispatch_tags_validates_tags():
+    resolved = build_oci_image.resolve_dispatch_tags(
+        git_sha="abcdef1234567890",
+        extra_tags=["0.16.0-rc1"],
+        push_latest=True,
+    )
+    assert resolved["tags"] == ["sha-abcdef1", "0.16.0-rc1", "latest"]
+    assert resolved["is_stable"] is True
+
+    with pytest.raises(ValueError, match="Invalid OCI tag"):
+        build_oci_image.resolve_dispatch_tags(
+            git_sha="abcdef1234567890",
+            extra_tags=["bad;tag"],
+            push_latest=False,
+        )
 
 
 @pytest.mark.parametrize(
@@ -150,7 +279,7 @@ def test_resolve_release_plan_tags_and_stability(plan, sha, expected_stable, exp
         (["quicksand-smb"], False, True),
     ],
 )
-def test_post_plan_skips_publish_oci_unless_needed(released, oci_changed, expect_skip):
+def test_post_plan_skips_oci_jobs_unless_needed(released, oci_changed, expect_skip):
     import uvr_hooks
 
     fake_plan = MagicMock()
@@ -162,4 +291,5 @@ def test_post_plan_skips_publish_oci_unless_needed(released, oci_changed, expect
     with patch.object(uvr_hooks, "_oci_images_changed", return_value=oci_changed):
         plan = uvr_hooks.Hooks().post_plan(Path("."), "release", fake_plan)
 
-    assert ("publish-oci" in plan.skip) is expect_skip
+    for job in ("plan-oci", "build-oci", "publish-oci"):
+        assert (job in plan.skip) is expect_skip

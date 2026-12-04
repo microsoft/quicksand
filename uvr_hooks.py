@@ -123,10 +123,22 @@ _OCI_IMAGE_TRIGGER_PATHS = (
 
 
 def _oci_images_changed(root: Path) -> bool:
-    """Return True if any GHCR OCI image inputs changed since the latest quick-sandbox tag."""
+    """Return True if any GHCR OCI image inputs changed since the last published marker tag."""
     try:
+        # Consider only tags reachable from HEAD so maintenance-branch tags are ignored.
+        # Prefer `oci-images/sha-*` markers pushed only after `publish-oci` succeeds,
+        # falling back to reachable `quick-sandbox/v*` release tags.
         tag_proc = subprocess.run(
-            ["git", "tag", "--list", "quick-sandbox/v*", "--sort=-creatordate"],
+            [
+                "git",
+                "tag",
+                "--merged",
+                "HEAD",
+                "--sort=-creatordate",
+                "--list",
+                "oci-images/sha-*",
+                "quick-sandbox/v*",
+            ],
             cwd=root,
             capture_output=True,
             text=True,
@@ -134,15 +146,17 @@ def _oci_images_changed(root: Path) -> bool:
         )
         if tag_proc.returncode != 0:
             return True
-        tags = [
+        all_tags = [
             t.strip()
             for t in tag_proc.stdout.splitlines()
             if t.strip() and not t.strip().endswith(("-base", "-dev"))
         ]
-        if not tags:
+        oci_tags = [t for t in all_tags if t.startswith("oci-images/sha-")]
+        baseline = oci_tags[0] if oci_tags else (all_tags[0] if all_tags else None)
+        if baseline is None:
             return True
         diff_proc = subprocess.run(
-            ["git", "diff", "--name-only", f"{tags[0]}..HEAD", "--", *_OCI_IMAGE_TRIGGER_PATHS],
+            ["git", "diff", "--name-only", f"{baseline}..HEAD", "--", *_OCI_IMAGE_TRIGGER_PATHS],
             cwd=root,
             capture_output=True,
             text=True,
@@ -168,7 +182,9 @@ class Hooks(ReleaseHook):
             and "quick-sandbox" not in changed
             and not _oci_images_changed(root)
         ):
-            plan.skip.append("publish-oci")
+            for job_name in ("plan-oci", "build-oci", "publish-oci"):
+                if job_name not in plan.skip:
+                    plan.skip.append(job_name)
 
         # Inject a platform-filter command after dep downloads.  uv
         # incorrectly picks linux_aarch64 over macosx_arm64 from find-links
