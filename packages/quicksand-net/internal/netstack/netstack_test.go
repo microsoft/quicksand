@@ -7847,7 +7847,7 @@ func TestRound22Hardening(t *testing.T) {
 			<-reqReceived
 		}
 
-		// (c) >4 KiB pipelined data fills guestBR completely -> watcher degrades to
+		// (c) >16 KiB pipelined data fills guestBR completely -> watcher degrades to
 		//     bounded fallback timer (ResponseBodyIdleTimeout = 200ms) rather than hanging.
 		gc3, gs3 := tcpPair()
 		done3 := make(chan struct{})
@@ -7856,7 +7856,7 @@ func TestRound22Hardening(t *testing.T) {
 			h.proxyInspectedHTTP(gs3, "pipe.example", netip.Addr{}, 80, "allow")
 		}()
 		bigPipeline := "GET /full-silent HTTP/1.1\r\nHost: pipe.example\r\n\r\n" +
-			"GET /" + strings.Repeat("a", 5000) + " HTTP/1.1\r\nHost: pipe.example\r\n\r\n"
+			"GET /" + strings.Repeat("a", maxInspectBytes+1024) + " HTTP/1.1\r\nHost: pipe.example\r\n\r\n"
 		_, _ = io.WriteString(gc3, bigPipeline)
 		select {
 		case p := <-reqReceived:
@@ -7872,7 +7872,7 @@ func TestRound22Hardening(t *testing.T) {
 		select {
 		case <-done3:
 		case <-time.After(2 * time.Second):
-			t.Fatal("proxyInspectedHTTP hung when guestBR filled with >4KiB pipelined bytes")
+			t.Fatal("proxyInspectedHTTP hung when guestBR filled with >16KiB pipelined bytes")
 		}
 	})
 

@@ -180,18 +180,28 @@ type EgressHandler struct {
 
 // EgressOptions configures resource limits and dial overrides for EgressHandler.
 type EgressOptions struct {
-	MaxTCPFlows               int
-	MaxUDPFlows               int
-	MaxGuestFwdFlows          int
-	MaxSMBFwdFlows            int
-	GuestSubnet               netip.Prefix
-	DialContext               DialContextFunc
-	UpstreamDialTimeout       time.Duration
-	TCPIdleTimeout            time.Duration
-	ExpectContinueTimeout     time.Duration
-	RequestBodyIdleTimeout    time.Duration
+	MaxTCPFlows            int
+	MaxUDPFlows            int
+	MaxGuestFwdFlows       int
+	MaxSMBFwdFlows         int
+	GuestSubnet            netip.Prefix
+	DialContext            DialContextFunc
+	UpstreamDialTimeout    time.Duration
+	TCPIdleTimeout         time.Duration
+	ExpectContinueTimeout  time.Duration
+	RequestBodyIdleTimeout time.Duration
+	// HTTPResponseHeaderTimeout bounds how long an origin may stay silent before
+	// sending response headers on inspected plain HTTP (0 = unbounded by default).
+	// When 0, a guest TCP RST watcher aborts abandoned flows; however, if a
+	// client pipelines more than maxInspectBytes (16 KiB) of unread request data
+	// behind an in-flight request (filling the inspection buffer so TCP RST
+	// cannot be observed without consuming pipelined bytes), the proxy falls back
+	// to ResponseBodyIdleTimeout as a bounded header deadline.
 	HTTPResponseHeaderTimeout time.Duration
-	ResponseBodyIdleTimeout   time.Duration
+	// ResponseBodyIdleTimeout bounds silent stalls while streaming an inspected
+	// HTTP response body (default 60s), and also serves as the degraded-watcher
+	// header deadline when pipelined bytes fill the 16 KiB inspection buffer.
+	ResponseBodyIdleTimeout time.Duration
 }
 
 // NewEgressHandler constructs an EgressHandler with compiled guest-forward lookup

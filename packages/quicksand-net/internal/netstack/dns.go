@@ -719,7 +719,7 @@ func buildFakeIPPTRResponse(
 	fakeIPs *FakeIPPool,
 	ip netip.Addr,
 ) ([]byte, error) {
-	mappedDomain, found := fakeIPs.Lookup(ip)
+	mappedDomain, ttl, found := fakeIPs.LookupWithTTL(ip)
 	if !found {
 		return buildDNSResponse(reqHdr, q, dnsmessage.RCodeNameError, netip.Addr{})
 	}
@@ -750,7 +750,7 @@ func buildFakeIPPTRResponse(
 			Name:  q.Name,
 			Type:  dnsmessage.TypePTR,
 			Class: dnsmessage.ClassINET,
-			TTL:   FakeIPDNSTTLSeconds,
+			TTL:   ttl,
 		},
 		dnsmessage.PTRResource{PTR: ptrName},
 	); err != nil {

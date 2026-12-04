@@ -115,13 +115,30 @@ func (p *FakeIPPool) Allocate(domain string) (netip.Addr, error) {
 
 // Lookup returns the domain associated with a synthetic IP, if any.
 func (p *FakeIPPool) Lookup(ip netip.Addr) (string, bool) {
+	domain, _, ok := p.LookupWithTTL(ip)
+	return domain, ok
+}
+
+// LookupWithTTL returns the domain associated with a synthetic IP together with
+// a DNS TTL capped at the mapping's remaining lease lifetime (and
+// FakeIPDNSTTLSeconds), or 0 once the lease has elapsed, so cached PTR answers
+// never outlive the mapping's protection against pool wraparound reuse.
+func (p *FakeIPPool) LookupWithTTL(ip netip.Addr) (string, uint32, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.entries[ip.Unmap()]
 	if !ok {
-		return "", false
+		return "", 0, false
 	}
-	return e.domain, true
+	remaining := e.expiresAt.Sub(p.nowFn())
+	if remaining <= 0 {
+		return e.domain, 0, true
+	}
+	secs := uint64(remaining / time.Second)
+	if secs > FakeIPDNSTTLSeconds {
+		secs = FakeIPDNSTTLSeconds
+	}
+	return e.domain, uint32(secs), true
 }
 
 // Acquire pins a synthetic IP mapping for the duration of an active flow so it

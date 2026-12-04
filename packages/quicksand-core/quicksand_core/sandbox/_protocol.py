@@ -44,7 +44,7 @@ class _SandboxProtocol(Protocol):
     _is_running: bool
     _starting: bool
     _boot_task: asyncio.Task[None] | None
-    _stop_requested_during_start: bool
+    _boot_stop_requested: threading.Event | None
     _stopping: bool
     _stop_task: asyncio.Task[None] | None
     _image: ResolvedImage | None

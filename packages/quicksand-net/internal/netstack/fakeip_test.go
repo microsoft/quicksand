@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"testing"
 	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 func TestFakeIPPool(t *testing.T) {
@@ -116,6 +118,96 @@ func TestFakeIPPoolLeaseAndActiveRefProtection(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		if _, err := pool.Allocate(fmt.Sprintf("%s.example", []string{"d", "e"}[i])); err != nil {
 			t.Fatalf("re-allocate existing: %v", err)
+		}
+	}
+}
+
+func TestFakeIPPoolLookupWithTTLAndPTRBounding(t *testing.T) {
+	now := time.Unix(2000, 0)
+	pool := newFakeIPPoolWithOptions(2, 70*time.Second, func() time.Time { return now })
+
+	ip1, err := pool.Allocate("a.example")
+	if err != nil {
+		t.Fatalf("Allocate a: %v", err)
+	}
+	if _, err := pool.Allocate("b.example"); err != nil {
+		t.Fatalf("Allocate b: %v", err)
+	}
+
+	queryPTR := func(ip netip.Addr) (string, uint32) {
+		t.Helper()
+		b := ip.As4()
+		ptrQName := fmt.Sprintf("%d.%d.%d.%d.in-addr.arpa.", b[3], b[2], b[1], b[0])
+		name, err := toDNSName(ptrQName)
+		if err != nil {
+			t.Fatalf("toDNSName(%q): %v", ptrQName, err)
+		}
+		q := dnsmessage.Question{Name: name, Type: dnsmessage.TypePTR, Class: dnsmessage.ClassINET}
+		raw, err := buildFakeIPPTRResponse(dnsmessage.Header{ID: 7}, q, pool, ip)
+		if err != nil {
+			t.Fatalf("buildFakeIPPTRResponse: %v", err)
+		}
+		var p dnsmessage.Parser
+		if _, err := p.Start(raw); err != nil {
+			t.Fatalf("parse response: %v", err)
+		}
+		if err := p.SkipAllQuestions(); err != nil {
+			t.Fatalf("skip questions: %v", err)
+		}
+		ans, err := p.AllAnswers()
+		if err != nil || len(ans) != 1 {
+			t.Fatalf("PTR answers = %d, err = %v; want 1", len(ans), err)
+		}
+		ptrBody, ok := ans[0].Body.(*dnsmessage.PTRResource)
+		if !ok {
+			t.Fatalf("expected PTRResource, got %T", ans[0].Body)
+		}
+		return ptrBody.PTR.String(), ans[0].Header.TTL
+	}
+
+	// Fresh allocation (remaining=70s) caps PTR TTL at FakeIPDNSTTLSeconds (60s).
+	if dom, ttl := queryPTR(ip1); dom != "a.example." || ttl != FakeIPDNSTTLSeconds {
+		t.Fatalf("fresh PTR = (%q, %d), want (a.example., %d)", dom, ttl, FakeIPDNSTTLSeconds)
+	}
+
+	// Near expiry (remaining=12s): PTR TTL must not exceed remaining lease.
+	now = now.Add(58 * time.Second)
+	if dom, ttl := queryPTR(ip1); dom != "a.example." || ttl != 12 {
+		t.Fatalf("near-expiry PTR = (%q, %d), want (a.example., 12)", dom, ttl)
+	}
+
+	// Sub-second remaining (remaining=500ms): floor to TTL 0.
+	now = now.Add(11*time.Second + 500*time.Millisecond)
+	if dom, ttl := queryPTR(ip1); dom != "a.example." || ttl != 0 {
+		t.Fatalf("sub-second PTR = (%q, %d), want (a.example., 0)", dom, ttl)
+	}
+
+	// Lease expired (remaining=-5s): PTR TTL is 0 so guest will not cache across reuse.
+	now = now.Add(5*time.Second + 500*time.Millisecond)
+	if dom, ttl := queryPTR(ip1); dom != "a.example." || ttl != 0 {
+		t.Fatalf("expired PTR = (%q, %d), want (a.example., 0)", dom, ttl)
+	}
+
+	// Pool wraparound reassigns ip1 -> PTR immediately reflects the new domain with fresh TTL.
+	ipReused, err := pool.Allocate("c.example")
+	if err != nil {
+		t.Fatalf("Allocate c after expiry: %v", err)
+	}
+	if ipReused != ip1 {
+		// Depending on cursor, allocating one more wraps to ip1.
+		ipReused, err = pool.Allocate("d.example")
+		if err != nil {
+			t.Fatalf("Allocate d after expiry: %v", err)
+		}
+		if ipReused != ip1 {
+			t.Fatalf("expected ip1 (%s) to be reused, got %s", ip1, ipReused)
+		}
+		if dom, ttl := queryPTR(ip1); dom != "d.example." || ttl != FakeIPDNSTTLSeconds {
+			t.Fatalf("reused PTR = (%q, %d), want (d.example., %d)", dom, ttl, FakeIPDNSTTLSeconds)
+		}
+	} else {
+		if dom, ttl := queryPTR(ip1); dom != "c.example." || ttl != FakeIPDNSTTLSeconds {
+			t.Fatalf("reused PTR = (%q, %d), want (c.example., %d)", dom, ttl, FakeIPDNSTTLSeconds)
 		}
 	}
 }

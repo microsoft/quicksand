@@ -999,3 +999,151 @@ class TestPlatformFixes:
         assert sb._boot_task is None
         assert sb._stop_task is None
         assert sb._temp_dir is None
+
+    @pytest.mark.asyncio
+    async def test_failed_boot_cleanup_does_not_clear_concurrent_retry_starting_guard(self):
+        """Only the active boot task may clear _starting when a retry overlaps old boot unwind."""
+        import asyncio
+        import threading
+
+        sb = Sandbox(image="alpine")
+        attempt = 0
+        retry_in_flight = threading.Event()
+        release_retry = threading.Event()
+
+        def _fake_resolve_image() -> None:
+            nonlocal attempt
+            attempt += 1
+            if attempt == 1:
+                raise RuntimeError("transient boot failure")
+            retry_in_flight.set()
+            release_retry.wait(timeout=5.0)
+            raise RuntimeError("retry aborted for test")
+
+        t2: asyncio.Task[None] | None = None
+
+        async def _fake_cleanup() -> None:
+            return None
+
+        orig_shield = asyncio.shield
+
+        def _spawn_retry_on_first_boot_done(arg):
+            shielded = orig_shield(arg)
+            if isinstance(arg, asyncio.Task) and arg is sb._boot_task and attempt == 0:
+
+                def _on_first_boot_done(_fut: asyncio.Future[object]) -> None:
+                    nonlocal t2
+                    # Simulate a retry that starts right as the old boot finishes,
+                    # before start() #1's finally/unwind runs.
+                    if t2 is None and sb._starting is False:
+                        t2 = asyncio.create_task(sb.start())
+
+                arg.add_done_callback(_on_first_boot_done)
+            return shielded
+
+        with (
+            patch.object(sb, "_resolve_image", side_effect=_fake_resolve_image),
+            patch.object(sb, "_cleanup", side_effect=_fake_cleanup),
+            patch(
+                "quicksand_core.sandbox._sandbox.asyncio.shield",
+                side_effect=_spawn_retry_on_first_boot_done,
+            ),
+        ):
+            t1 = asyncio.create_task(sb.start())
+            with pytest.raises(RuntimeError, match="transient boot failure"):
+                await t1
+
+            # Old boot must NOT have released _starting until start() #1 unwound,
+            # so t2 could not race in prematurely.
+            assert t2 is None
+            assert sb._starting is False
+            assert sb._boot_task is None
+
+            # Now start retry #2 and verify a stale old-boot _finish_boot_task
+            # cannot clear retry #2's guard or admit a concurrent 3rd start().
+            t2 = asyncio.create_task(sb.start())
+            assert await asyncio.to_thread(retry_in_flight.wait, 5.0)
+            boot2 = sb._boot_task
+            assert boot2 is not None
+            assert sb._starting is True
+
+            # Stale finish call from an earlier task must be a complete no-op.
+            stale_task = asyncio.create_task(asyncio.sleep(0))
+            await stale_task
+            assert sb._finish_boot_task(stale_task) is False
+            assert sb._starting is True
+            assert sb._boot_task is boot2
+
+            with pytest.raises(RuntimeError, match="already running, starting, or stopping"):
+                await sb.start()
+
+            release_retry.set()
+            with pytest.raises(RuntimeError, match="retry aborted for test"):
+                await t2
+
+        assert sb._starting is False
+        assert sb._boot_task is None
+
+    @pytest.mark.asyncio
+    async def test_stop_resuming_after_retry_does_not_clear_retry_guard_or_resources(
+        self, tmp_path: Path
+    ):
+        """A stop() returning after a retry already started must not clobber the retry."""
+        import asyncio
+        import threading
+
+        sb = Sandbox(image="alpine")
+        boot1_started = threading.Event()
+        boot2_started = threading.Event()
+        release_boot2 = threading.Event()
+        boot2_dir = tmp_path / "boot2"
+        boot2_dir.mkdir()
+        attempt = 0
+
+        def _fake_resolve_image() -> None:
+            nonlocal attempt
+            attempt += 1
+            if attempt == 1:
+                boot1_started.set()
+                sb._launch_cancelled.wait(timeout=5.0)
+                return
+            sb._temp_dir = boot2_dir
+            boot2_started.set()
+            release_boot2.wait(timeout=5.0)
+            raise RuntimeError("finish boot2")
+
+        async def _fake_cleanup() -> None:
+            sb._temp_dir = None
+
+        with (
+            patch.object(sb, "_resolve_image", side_effect=_fake_resolve_image),
+            patch.object(sb, "_cleanup", side_effect=_fake_cleanup),
+        ):
+            t_start1 = asyncio.create_task(sb.start())
+            assert await asyncio.to_thread(boot1_started.wait, 5.0)
+
+            t_stop1 = asyncio.create_task(sb.stop())
+            # t_start1 raises as soon as boot1 finishes; immediately launch retry #2
+            # before t_stop1 finishes resuming from await asyncio.shield(boot_task).
+            with pytest.raises(RuntimeError, match="stopped during start"):
+                await t_start1
+
+            t_start2 = asyncio.create_task(sb.start())
+            assert await asyncio.to_thread(boot2_started.wait, 5.0)
+            boot2 = sb._boot_task
+            assert boot2 is not None
+
+            await asyncio.wait_for(t_stop1, timeout=2.0)
+            # t_stop1 must NOT have cleared boot2's _starting, _boot_task, or _temp_dir.
+            assert sb._starting is True
+            assert sb._boot_task is boot2
+            assert sb._temp_dir == boot2_dir
+            with pytest.raises(RuntimeError, match="already running, starting, or stopping"):
+                await sb.start()
+
+            release_boot2.set()
+            with pytest.raises(RuntimeError, match="finish boot2"):
+                await t_start2
+
+        assert sb._starting is False
+        assert sb._boot_task is None

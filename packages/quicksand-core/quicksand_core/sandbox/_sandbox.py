@@ -142,9 +142,18 @@ class Sandbox(
         self._boot_timing: BootTiming | None = None
         self._starting: bool = False
         self._boot_task: asyncio.Task[None] | None = None
-        self._stop_requested_during_start: bool = False
+        self._boot_stop_requested: threading.Event | None = None
         self._stopping: bool = False
         self._stop_task: asyncio.Task[None] | None = None
+
+    def _finish_boot_task(self, task: asyncio.Task[None]) -> bool:
+        """Clear boot ownership only if *task* is still the active boot."""
+        if self._boot_task is task:
+            self._boot_task = None
+            self._boot_stop_requested = None
+            self._starting = False
+            return True
+        return False
 
     @property
     def is_running(self) -> bool:
@@ -223,17 +232,12 @@ class Sandbox(
             raise RuntimeError("Sandbox is already running, starting, or stopping")
 
         self._starting = True
-        self._stop_requested_during_start = False
         self._launch_cancelled.clear()
+        stop_requested = threading.Event()
+        self._boot_stop_requested = stop_requested
         boot_task = asyncio.create_task(self._start_impl())
         self._boot_task = boot_task
 
-        def _on_boot_done(task: asyncio.Task[None]) -> None:
-            if self._boot_task is task:
-                self._boot_task = None
-            self._starting = False
-
-        boot_task.add_done_callback(_on_boot_done)
         try:
             await asyncio.shield(boot_task)
         except asyncio.CancelledError:
@@ -241,11 +245,23 @@ class Sandbox(
             caller_cancelled = cur is not None and cur.cancelling() > 0
             if (
                 not caller_cancelled
-                and self._stop_requested_during_start
+                and stop_requested.is_set()
                 and boot_task.done()
                 and boot_task.cancelled()
             ):
                 raise RuntimeError("Sandbox was stopped during start()") from None
+            # If stop() already finished this boot (and a concurrent retry may
+            # already own the sandbox), do not touch shared state; only wait for
+            # an in-flight teardown if no new boot has taken ownership.
+            if self._boot_task is not boot_task:
+                if self._boot_task is None and self._stop_task is not None:
+                    stop_task = self._stop_task
+                    while not stop_task.done():
+                        with contextlib.suppress(BaseException):
+                            await asyncio.shield(stop_task)
+                    with contextlib.suppress(BaseException):
+                        stop_task.exception()
+                raise
             # Caller itself was cancelled: cancel the boot task and wait for its
             # cleanup to complete before propagating CancelledError. If boot_task
             # already succeeded before cancellation arrived, tear down the running
@@ -257,11 +273,16 @@ class Sandbox(
                 with contextlib.suppress(BaseException):
                     await asyncio.shield(boot_task)
             boot_succeeded = not boot_task.cancelled() and boot_task.exception() is None
-            if self._boot_task is boot_task:
-                self._boot_task = None
-            self._starting = False
-            if boot_succeeded or self._stop_task is not None or self._has_active_resources():
+            released = self._finish_boot_task(boot_task)
+            if released and (
+                boot_succeeded or self._stop_task is not None or self._has_active_resources()
+            ):
                 stop_task = self._start_stop_task(auto_save=False)
+            elif not released and self._boot_task is None and self._stop_task is not None:
+                stop_task = self._stop_task
+            else:
+                stop_task = None
+            if stop_task is not None:
                 while not stop_task.done():
                     with contextlib.suppress(BaseException):
                         await asyncio.shield(stop_task)
@@ -270,13 +291,12 @@ class Sandbox(
             raise
         finally:
             if boot_task.done():
-                if self._boot_task is boot_task:
-                    self._boot_task = None
-                self._starting = False
+                self._finish_boot_task(boot_task)
 
     async def _start_impl(self) -> None:
         """Sandbox-owned boot task body so ``stop()`` cancels only boot, never the caller."""
         timing = BootTiming()
+        stop_requested = self._boot_stop_requested
 
         try:
             # Clean up stale host resources left behind if a previous QEMU
@@ -284,7 +304,7 @@ class Sandbox(
             # server, working directory, or bound ingress ports).
             if self._has_active_resources():
                 await asyncio.shield(self._start_stop_task(auto_save=False))
-            if self._stop_requested_during_start:
+            if stop_requested is not None and stop_requested.is_set():
                 raise RuntimeError("Sandbox was stopped during start()")
             self._launch_cancelled.clear()
 
@@ -365,10 +385,6 @@ class Sandbox(
             with contextlib.suppress(BaseException):
                 cleanup_task.exception()
             raise
-        finally:
-            self._starting = False
-            if self._boot_task is asyncio.current_task():
-                self._boot_task = None
 
     async def _wait_for_shipped_desktop(
         self, timeout: float | None = None, *, check_boot_hook: bool = False
@@ -419,7 +435,8 @@ class Sandbox(
             boot_task = self._boot_task
             if boot_task is None or boot_task is asyncio.current_task():
                 raise RuntimeError("Cannot call stop() synchronously from within start()")
-            self._stop_requested_during_start = True
+            if self._boot_stop_requested is not None:
+                self._boot_stop_requested.set()
             self._launch_cancelled.set()
             boot_task.cancel()
             try:
@@ -432,9 +449,9 @@ class Sandbox(
             except Exception:
                 # Boot failed with a non-cancellation error; teardown still runs below.
                 pass
-            if self._boot_task is boot_task:
-                self._boot_task = None
-            self._starting = False
+            self._finish_boot_task(boot_task)
+            if self._boot_task is not None:
+                return
             if self._stop_task is not None:
                 await asyncio.shield(self._stop_task)
                 return
