@@ -1,6 +1,6 @@
 [project]
 name = "quick-sandbox"
-version = "0.15.0.dev0"
+version = "0.15.0"
 description = "A VM harness for AI agents that works on macOS, Linux, and Windows."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -22,14 +22,14 @@ alpine-desktop = ["quicksand-alpine-desktop>=0.10.1"]
 ubuntu-desktop = ["quicksand-ubuntu-desktop>=0.10.1"]
 agent = ["quicksand-agent>=0.5.1"]
 cua = ["quicksand-cua>=0.4.1"]
-dev = ["quicksand-image-tools>=0.7.1"]
+dev = ["quicksand-image-tools>=0.8.0"]
 all = [
     "quicksand-qemu>=0.4.3",
     "quicksand-ubuntu>=0.11.1",
     "quicksand-alpine>=0.11.1",
     "quicksand-alpine-desktop>=0.10.1",
     "quicksand-ubuntu-desktop>=0.10.1",
-    "quicksand-image-tools>=0.7.1",
+    "quicksand-image-tools>=0.8.0",
     "quicksand-agent>=0.5.1",
     "quicksand-cua>=0.4.1",
     "quicksand-kernel>=0.1.1,<0.2.0",

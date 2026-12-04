@@ -1,6 +1,6 @@
 [project]
 name = "quicksand-cua"
-version = "0.4.1.dev0"
+version = "0.4.1"
 description = "Pre-built browser automation (CUA) VM image for quicksand"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -11,7 +11,7 @@ dependencies = ["quicksand-core>=0.16.0,<0.17.0", "quicksand-kernel>=0.1.1,<0.2.
 quicksand-cua = "quicksand_cua:image"
 
 [build-system]
-requires = ["hatchling", "quicksand-image-tools>=0.7.1,<0.8.0", "quicksand-core>=0.16.0,<0.17.0"]
+requires = ["hatchling", "quicksand-image-tools>=0.8.0,<0.9.0", "quicksand-core>=0.16.0,<0.17.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
