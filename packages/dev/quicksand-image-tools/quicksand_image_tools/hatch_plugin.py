@@ -33,8 +33,13 @@ _PYPI_WHEEL_SIZE_LIMIT_BYTES = 100 * 1024 * 1024  # 100 MiB PyPI default file li
 def _append_excludes(build_config: Any, patterns: list[str]) -> None:
     """Add *patterns* to the target's Hatch ``exclude`` list and refresh its cache."""
     target_config = build_config.target_config
-    existing = target_config.get("exclude")
-    merged = list(build_config.default_exclude()) if existing is None else list(existing)
+    if "exclude" in target_config:
+        existing = target_config["exclude"]
+    elif "exclude" in build_config.build_config:
+        existing = build_config.build_config["exclude"]
+    else:
+        existing = build_config.default_exclude()
+    merged = list(existing)
     for pattern in patterns:
         if pattern not in merged:
             merged.append(pattern)
@@ -103,11 +108,14 @@ class QuicksandImageBuildHook(BuildHookInterface):
             _append_excludes(
                 self.build_config,
                 [
+                    ".quicksand-wheel-snapshots",
                     f"{pkg_under}/images/*.qcow2",
                     f"{pkg_under}/images/*.buildhash",
+                    f"{pkg_under}/images/*.tmp",
                     f"{pkg_under}/images/manifest*.json",
                     f"{pkg_under}/images/*/*.qcow2",
                     f"{pkg_under}/images/*/*.buildhash",
+                    f"{pkg_under}/images/*/*.tmp",
                     f"{pkg_under}/images/*/manifest*.json",
                 ],
             )

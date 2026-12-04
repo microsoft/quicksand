@@ -52,7 +52,7 @@ RUN apt-get update --error-on=any && apt-get install -y --no-install-recommends 
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /tmp/*
 
-# Staged by hatch_build.py via extra_context_files (not checked into docker/).
+# Staged by the quicksand-image Hatch build hook via browser-ca-distrust (not checked into docker/).
 COPY quicksand-ca-distrust.cfg /usr/lib/firefox-esr/quicksand-ca-distrust.cfg
 COPY quicksand-ca-distrust.js /usr/lib/firefox-esr/defaults/pref/quicksand-ca-distrust.js
 COPY xorg.conf /etc/X11/xorg.conf

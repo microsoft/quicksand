@@ -154,9 +154,9 @@ def scaffold(
         upper = f"{major}.{minor + 1}.0" if major == 0 else f"{major + 1}.0.0"
         return f"{dist_name}>={floor},<{upper}"
 
-    core_dep = _compatible_range("quicksand-core", "quicksand-core>=0.14.4,<0.15.0")
+    core_dep = _compatible_range("quicksand-core", "quicksand-core>=0.15.1,<0.16.0")
     kernel_dep = _compatible_range("quicksand-kernel", "quicksand-kernel>=0.1.0,<0.2.0")
-    tools_dep = _compatible_range("quicksand-image-tools", "quicksand-image-tools>=0.7.0,<0.8.0")
+    tools_dep = _compatible_range("quicksand-image-tools", "quicksand-image-tools>=0.7.1,<0.8.0")
 
     (dest / "pyproject.toml").write_text(
         f"""[project]

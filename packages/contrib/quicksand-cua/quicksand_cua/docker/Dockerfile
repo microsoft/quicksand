@@ -70,7 +70,7 @@ RUN find /opt/python/bin -maxdepth 1 \( -type f -o -type l \) -executable \
     && rm -rf /opt/playwright/chromium_headless_shell-* \
     && rm -f /usr/lib/*/libvulkan_*.so* /usr/lib/*/libnode.so*
 
-# Staged by hatch_build.py via extra_context_files (not checked into docker/).
+# Staged by the quicksand-image Hatch build hook via browser-ca-distrust (not checked into docker/).
 COPY quicksand-ca-distrust.json /etc/opt/chrome_for_testing/policies/managed/quicksand-ca-distrust.json
 COPY boot /etc/quicksand/boot
 RUN chmod 0644 /etc/opt/chrome_for_testing/policies/managed/quicksand-ca-distrust.json \

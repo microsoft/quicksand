@@ -2291,19 +2291,35 @@ def test_scaffold_excludes_generated_disks_from_sdist_and_wheels(tmp_path, monke
     from quicksand_image_tools.scaffold import scaffold
 
     dest = scaffold("quicksand-demo", output_dir=tmp_path / "quicksand-demo")
+    # Also verify global [tool.hatch.build] exclude is preserved when the hook appends excludes.
+    pyproject = dest / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text() + '\n[tool.hatch.build]\nexclude = ["secret.txt"]\n',
+        encoding="utf-8",
+    )
+    (dest / "secret.txt").write_text("do-not-ship")
     # Remove .gitignore so exclusions must come from the hatch plugin itself.
     (dest / "quicksand_demo" / "images" / ".gitignore").unlink()
     stale_arch = dest / "quicksand_demo" / "images" / "amd64"
     stale_arch.mkdir(parents=True, exist_ok=True)
     (stale_arch / "image.qcow2").write_bytes(b"stale-amd64")
     (stale_arch / "manifest.json").write_text("{}")
+    (stale_arch / ".image.qcow2.abc.tmp").write_bytes(b"partial-build")
     (dest / "quicksand_demo" / "images" / "old.qcow2").write_bytes(b"stale-flat")
+    (dest / "quicksand_demo" / "images" / ".old.qcow2.abc.tmp").write_bytes(b"partial-flat")
+    snap_dir = dest / ".quicksand-wheel-snapshots" / "quicksand_demo-1234"
+    snap_dir.mkdir(parents=True)
+    (snap_dir / "image.qcow2").write_bytes(b"cross-device-snap")
 
     sdist_path = next(SdistBuilder(str(dest)).build(directory=str(tmp_path / "sdist")))
     with tarfile.open(sdist_path) as tf:
         sdist_names = tf.getnames()
     assert any(n.endswith("quicksand_demo/docker/Dockerfile") for n in sdist_names)
-    assert not any(n.endswith(".qcow2") or n.endswith("manifest.json") for n in sdist_names)
+    assert not any(
+        n.endswith((".qcow2", ".tmp", "manifest.json", "secret.txt"))
+        or ".quicksand-wheel-snapshots" in n
+        for n in sdist_names
+    )
 
     monkeypatch.setenv("QUICKSAND_PURE_WHEEL", "1")
     pure_whl = next(WheelBuilder(str(dest)).build(directory=str(tmp_path / "pure")))
@@ -2372,6 +2388,32 @@ def test_resolve_packaged_image_supports_arch_subdir_layout(tmp_path, monkeypatc
     assert amd_res.chain == [images_dir / "amd64" / "image.qcow2"]
     assert amd_res.config is not None
     assert amd_res.config.env == {"ARCH": "amd64"}
+
+    # Layout isolation: a flat disk ignores a stale subdir manifest, and a subdir disk
+    # ignores a stale root manifest.
+    flat_disk = images_dir / "demo-arm64.qcow2"
+    flat_disk.write_bytes(qcow2_header + b"flat-arm64")
+    flat_sha = hashlib.sha256(flat_disk.read_bytes()).hexdigest()
+    (images_dir / "manifest-arm64.json").write_text(
+        json.dumps({"arch": "arm64", "image_sha256": flat_sha, "config": {"env": {"L": "flat"}}})
+    )
+    flat_res = resolve_packaged_image(
+        "demo",
+        "quicksand-demo",
+        images_dir,
+        filename="demo-{arch}.qcow2",
+        arch="arm64",
+        require_manifest=True,
+    )
+    assert flat_res.chain == [flat_disk]
+    assert flat_res.config is not None
+    assert flat_res.config.env == {"L": "flat"}
+
+    (images_dir / "arm64" / "manifest.json").unlink()
+    with pytest.raises(RuntimeError, match=r"missing its manifest\.json"):
+        resolve_packaged_image(
+            "demo", "quicksand-demo", images_dir, arch="arm64", require_manifest=True
+        )
 
 
 def test_dockerignore_char_class_escaping_and_unknown_posix_class():

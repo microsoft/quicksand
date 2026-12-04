@@ -202,13 +202,19 @@ def _load_packaged_image_config(
 
     candidates: list[Path] = []
     if image_path is not None and image_path.parent != images_dir:
+        # Arch-subdir layout: only read the sibling manifest next to image.qcow2
+        # so a stale root manifest cannot be mixed with a subdirectory disk.
         candidates.append(image_path.parent / FilePatterns.MANIFEST)
-    if arch:
-        arch_manifest = images_dir / arch / FilePatterns.MANIFEST
-        if arch_manifest not in candidates:
-            candidates.append(arch_manifest)
-        candidates.append(images_dir / f"manifest-{arch}.json")
-    candidates.append(images_dir / FilePatterns.MANIFEST)
+    elif image_path is not None:
+        # Legacy flat layout: only check root-level manifests next to the disk.
+        if arch:
+            candidates.append(images_dir / f"manifest-{arch}.json")
+        candidates.append(images_dir / FilePatterns.MANIFEST)
+    else:
+        if arch:
+            candidates.append(images_dir / arch / FilePatterns.MANIFEST)
+            candidates.append(images_dir / f"manifest-{arch}.json")
+        candidates.append(images_dir / FilePatterns.MANIFEST)
 
     for attempt in range(2):
         manifest_path = next((p for p in candidates if p.is_file()), None)
