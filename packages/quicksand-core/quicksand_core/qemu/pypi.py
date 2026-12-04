@@ -41,7 +41,7 @@ PYPI_REF_PREFIX = "pypi://"
 
 _COMPLETE_MARKER = ".complete"
 _PKG_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
-_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+_VERSION_RE = re.compile(r"^(?:\d+!)?[A-Za-z0-9][A-Za-z0-9._+-]*$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _WHEEL_RE = re.compile(
     r"^(?P<dist>[^-]+)-(?P<ver>[^-]+)(?:-(?P<build>[0-9][^-]*))?"
@@ -384,6 +384,10 @@ def _safe_cached_dir(root: Path, package: str, version: str, target_arch: str) -
 
 
 def _is_cached_pypi_dir_ready(image_dir: Path, *, expected_arch: str) -> bool:
+    from pydantic import ValidationError
+
+    from .._types import LocalImageManifest
+
     manifest_path = image_dir / FilePatterns.MANIFEST
     if not (
         (image_dir / _COMPLETE_MARKER).is_file()
@@ -393,9 +397,10 @@ def _is_cached_pypi_dir_ready(image_dir: Path, *, expected_arch: str) -> bool:
         return False
     try:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        manifest = LocalImageManifest.model_validate(data)
+    except (OSError, ValueError, ValidationError):
         return False
-    return isinstance(data, dict) and data.get("arch") == expected_arch
+    return manifest.arch == expected_arch
 
 
 def _latest_pointer_path(cache_root: Path, package: str, target_arch: str) -> Path:

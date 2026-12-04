@@ -1073,8 +1073,20 @@ class ImageResolver:
     # =================================================================
 
     @staticmethod
+    def _entry_point_dist_name(ep: EntryPoint) -> str | None:
+        """Safely read an entry point's distribution name (tolerates missing metadata)."""
+        dist = getattr(ep, "dist", None)
+        if dist is None:
+            return None
+        try:
+            name = getattr(dist, "name", None)
+        except KeyError:
+            return None
+        return name if isinstance(name, str) else None
+
+    @classmethod
     def _matching_package_entry_points(
-        name: str, *, match_dist: bool = True, raise_on_ambiguous: bool = True
+        cls, name: str, *, match_dist: bool = True, raise_on_ambiguous: bool = True
     ) -> list[EntryPoint]:
         """Return matching ``quicksand.images`` entry points by entry-point or dist name."""
         from .pypi import _normalize_package_name
@@ -1086,8 +1098,7 @@ class ImageResolver:
             dist_matches = [
                 ep
                 for ep in all_eps
-                if (dist := getattr(ep, "dist", None)) is not None
-                and isinstance((dist_name := getattr(dist, "name", None)), str)
+                if (dist_name := cls._entry_point_dist_name(ep)) is not None
                 and _normalize_package_name(dist_name) == normalized
             ]
             if len(dist_matches) == 1:
@@ -1137,13 +1148,11 @@ class ImageResolver:
 
         matches = []
         for ep in entry_points(group="quicksand.images"):
+            dist_name = cls._entry_point_dist_name(ep)
+            if dist_name is None or _normalize_package_name(dist_name) != package:
+                continue
             dist = getattr(ep, "dist", None)
-            if dist is None:
-                continue
-            dist_name = getattr(dist, "name", None)
-            if not isinstance(dist_name, str) or _normalize_package_name(dist_name) != package:
-                continue
-            if version is not None and dist.version != version:
+            if version is not None and (dist is None or dist.version != version):
                 continue
             matches.append(ep)
 
@@ -1157,8 +1166,8 @@ class ImageResolver:
             )
 
         ep = matches[0]
+        provider = ep.load()
         try:
-            provider = ep.load()
             if isinstance(provider, PackagedImageProvider):
                 result = provider.resolve(arch=arch, allow_auto_install=False)
             else:

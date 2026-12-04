@@ -75,7 +75,7 @@ Container images do not need a shell, init system, `sudo`, or guest utilities:
       print(result.stdout)  # 4
   ```
 - **Image metadata (`ENV` and `WORKDIR`)**: OCI `ENV` entries and `WORKDIR` are imported automatically into every `execute()` call and exposed on `sb.image_config`.
-- **Mounts, disk resize, and saves**: host mounts (`9p` and `cifs`), disk resizing (`disk_size`), checkpoints, and `save()`/`Sandbox(save=...)` work natively through kernel syscalls in the guest agent. No guest `mount` or `resize2fs` binary is required.
+- **Mounts, disk resize, and saves**: host mounts (`cifs`, plus `9p` on macOS/Linux), disk resizing (`disk_size`), checkpoints, and `save()`/`Sandbox(save=...)` work natively through kernel syscalls in the guest agent. No guest `mount` or `resize2fs` binary is required.
 
 ### Pre-pulling from Python
 

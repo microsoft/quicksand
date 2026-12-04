@@ -648,20 +648,52 @@ class TestImageResolverPypi:
             "1.0.post1",
         ]
 
-    def test_unrelated_dist_with_none_name_does_not_break_resolution(
+    def test_unrelated_dist_with_missing_name_does_not_break_resolution(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        broken_dist_ep = SimpleNamespace(
-            name="other-image",
-            dist=SimpleNamespace(name=None, version="1.0.0"),
-            load=lambda: None,
-        )
+        class _KeyErrorDist:
+            version = "1.0.0"
+
+            @property
+            def name(self) -> str:
+                raise KeyError("Name")
+
+        broken_eps = [
+            SimpleNamespace(
+                name="other-none",
+                dist=SimpleNamespace(name=None, version="1.0.0"),
+                load=lambda: None,
+            ),
+            SimpleNamespace(
+                name="other-keyerror",
+                dist=_KeyErrorDist(),
+                load=lambda: None,
+            ),
+        ]
         monkeypatch.setattr(
             "quicksand_core.qemu.image_resolver.entry_points",
-            lambda group="": [broken_dist_ep] if group == "quicksand.images" else [],
+            lambda group="": broken_eps if group == "quicksand.images" else [],
         )
         assert ImageResolver._resolve_package_by_name("quicksand-alpine") is None
         assert ImageResolver._resolve_installed_pypi_package("quicksand-alpine") is None
+
+    def test_installed_pypi_load_file_not_found_propagates(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _broken_load() -> None:
+            raise FileNotFoundError("broken entry point import")
+
+        ep = SimpleNamespace(
+            name="alpine",
+            dist=SimpleNamespace(name="quicksand-alpine", version="0.11.1"),
+            load=_broken_load,
+        )
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver.entry_points",
+            lambda group="": [ep] if group == "quicksand.images" else [],
+        )
+        with pytest.raises(FileNotFoundError, match="broken entry point import"):
+            ImageResolver._resolve_installed_pypi_package("quicksand-alpine")
 
     def test_malformed_cache_json_does_not_mask_transport_error(self, tmp_path: Path) -> None:
         from quicksand_core.qemu.pypi import _is_cached_pypi_dir_ready
@@ -669,27 +701,83 @@ class TestImageResolverPypi:
         cache_root = tmp_path / "cache"
         pkg_dir = cache_root / "quicksand-alpine"
         pkg_dir.mkdir(parents=True)
-        (pkg_dir / "latest-arm64.json").write_text("null", encoding="utf-8")
 
-        bad_version_dir = pkg_dir / "0.11.1-arm64"
-        bad_version_dir.mkdir()
+        bad_version_dir = pkg_dir / "0.11.1" / "arm64"
+        bad_version_dir.mkdir(parents=True)
+        (bad_version_dir / ".complete").write_text("", encoding="utf-8")
         (bad_version_dir / "image.qcow2").write_bytes(b"q")
+
+        # Non-object manifest JSON must be rejected.
         (bad_version_dir / "manifest.json").write_text("[]", encoding="utf-8")
+        assert _is_cached_pypi_dir_ready(bad_version_dir, expected_arch="arm64") is False
+
+        # Schema-incomplete manifest JSON must also be rejected.
+        (bad_version_dir / "manifest.json").write_text('{"arch": "arm64"}', encoding="utf-8")
         assert _is_cached_pypi_dir_ready(bad_version_dir, expected_arch="arm64") is False
 
         def _offline(request: httpx.Request) -> httpx.Response:
             raise httpx.ConnectError("offline")
 
-        client = httpx.Client(transport=httpx.MockTransport(_offline), follow_redirects=False)
-        try:
-            with pytest.raises(RuntimeError, match="Failed to query package index"):
-                pull_pypi_image(
-                    "pypi://quicksand-alpine",
-                    arch="arm64",
-                    cache_root=cache_root,
-                    index_urls=["https://pypi.example/simple/"],
-                    http_client=client,
+        # Both a non-dict latest pointer and a pointer to an incomplete cached dir
+        # must propagate the transport error instead of returning a broken cache dir.
+        for pointer_payload in ("null", '{"version": "0.11.1"}'):
+            (pkg_dir / "latest-arm64.json").write_text(pointer_payload, encoding="utf-8")
+            client = httpx.Client(transport=httpx.MockTransport(_offline), follow_redirects=False)
+            try:
+                with pytest.raises(RuntimeError, match="Failed to query package index"):
+                    pull_pypi_image(
+                        "pypi://quicksand-alpine",
+                        arch="arm64",
+                        cache_root=cache_root,
+                        index_urls=["https://pypi.example/simple/"],
+                        http_client=client,
+                    )
+            finally:
+                client.close()
+
+    def test_pep440_epoch_version_pinned_and_unpinned(self, tmp_path: Path) -> None:
+        ref = parse_pypi_ref("pypi://quicksand-alpine==1!1.0")
+        assert ref.version == "1!1.0"
+
+        old_wheel, old_sha = _make_image_wheel(
+            tmp_path / "quicksand_alpine-2.0.0-py3-none-linux_aarch64.whl",
+            pkg_dir="quicksand_alpine",
+            arch="arm64",
+        )
+        epoch_wheel, epoch_sha = _make_image_wheel(
+            tmp_path / "quicksand_alpine-1!1.0-py3-none-linux_aarch64.whl",
+            pkg_dir="quicksand_alpine",
+            arch="arm64",
+        )
+        old_bytes = old_wheel.read_bytes()
+        epoch_bytes = epoch_wheel.read_bytes()
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if url.endswith("/simple/quicksand-alpine/"):
+                return httpx.Response(
+                    200,
+                    text=(
+                        f'<a href="{old_wheel.name}#sha256={old_sha}">old</a>'
+                        f'<a href="{epoch_wheel.name}#sha256={epoch_sha}">epoch</a>'
+                    ),
                 )
+            if url.endswith(epoch_wheel.name):
+                return httpx.Response(200, content=epoch_bytes)
+            if url.endswith(old_wheel.name):
+                return httpx.Response(200, content=old_bytes)
+            return httpx.Response(404)
+
+        client = httpx.Client(transport=httpx.MockTransport(_handler), follow_redirects=False)
+        try:
+            out = pull_pypi_image(
+                "pypi://quicksand-alpine",
+                arch="arm64",
+                cache_root=tmp_path / "cache",
+                index_urls=["https://pypi.example/simple/"],
+                http_client=client,
+            )
+            assert out.parent.name == "1!1.0"
         finally:
             client.close()
 

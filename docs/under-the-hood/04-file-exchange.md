@@ -46,7 +46,7 @@ Hot-mounts use the same CIFS mechanism. The SMB server is already available (wir
 
 No QEMU restart or new flags needed.
 
-## 9p mounts
+## 9p mounts (macOS / Linux)
 
 ```python
 Sandbox(
@@ -56,7 +56,7 @@ Sandbox(
 )
 ```
 
-9p mounts add QEMU flags at launch time:
+9p mounts are supported on macOS and Linux (Windows requires CIFS). They add QEMU flags at launch time:
 
 ```bash
 -fsdev local,id=pb_fs_0,path=/host/data,security_model=none \
@@ -68,7 +68,7 @@ Sandbox(
 | `-fsdev local,...` | Expose a host directory to QEMU via the Plan 9 protocol |
 | `security_model=none` | No UID/GID mapping — files appear as-is |
 | `-device virtio-9p-pci,...` | Attach the filesystem as a virtio device the guest can mount |
-| `mount_tag=pb9p0` | Tag used by the guest `mount -t 9p pb9p0 /mnt/data` command |
+| `mount_tag=pb9p0` | Tag mounted by the guest agent's native `mount` RPC (`trans=virtio,version=9p2000.L`) |
 
 On MMIO machines such as `virt` (ARM64), the device type is `virtio-9p-device` instead of `virtio-9p-pci`.
 
@@ -76,10 +76,10 @@ Read-only 9p mounts add `,readonly=on` to the `-fsdev` flags.
 
 ## Why CIFS is the default
 
-| | CIFS | 9p |
+| | CIFS | 9p (macOS / Linux) |
 |---|---|---|
 | Hot-mountable at runtime | Yes (share added to running SMB server) | No (requires QEMU flags at launch) |
 | Works with `NetworkMode.NONE` | No (needs guestfwd, which needs a netdev) | Yes (uses virtio device, no network) |
-| Host dependency | Pure-Python SMB server (bundled) | QEMU built-in |
+| Host dependency | Pure-Python SMB server (bundled) | QEMU built-in (macOS / Linux only) |
 
-CIFS is default because hot-mounting is the common case. 9p exists for the `NetworkMode.NONE` scenario where no network stack is configured at all.
+CIFS is default because hot-mounting is the common case and works on all host platforms. 9p exists for the `NetworkMode.NONE` scenario on macOS and Linux where no network stack is configured at all.

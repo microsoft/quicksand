@@ -391,13 +391,13 @@ Reuses the same SMB server instance (lazily started on first mount). No QEMU res
 
 ### Network requirement
 
-Mounts work with `MOUNTS_ONLY` (default) or `FULL` network modes. In `MOUNTS_ONLY` mode, QEMU uses `restrict=on` but sets up guestfwd tunnels so the guest can reach the SMB server without internet access. In `FULL` mode, the guest reaches the SMB server directly via the slirp gateway (10.0.2.2). `NONE` disables networking entirely and does not support CIFS mounts (use 9p mounts instead).
+Mounts work with `MOUNTS_ONLY` (default) or `FULL` network modes. In `MOUNTS_ONLY` mode, QEMU uses `restrict=on` with a guestfwd tunnel (`10.0.2.100:445`) so the guest can reach the SMB server without internet access. On macOS/Linux, CIFS mounts use that same guestfwd path (`10.0.2.100:445`) in both `MOUNTS_ONLY` and `FULL` modes. On Windows, `MOUNTS_ONLY` forwards `10.0.2.100:445` over a QEMU socket chardev to the in-process TCP SMB listener on `127.0.0.1`, while `FULL` connects via the slirp gateway (`10.0.2.2`) on the SMB listener's port. `NONE` disables networking entirely and does not support CIFS mounts (use 9p mounts on macOS/Linux instead).
 
 ### Guest-side mount path
 
-The guest agent mounts shares directly via Linux's `mount(2)` syscall with options `username=guest,sec=none,vers=3.0,port=445` (plus `nosharesock` except on Windows `MOUNTS_ONLY` relay mounts, and `nobrl` for the bundled SMB server).
+The guest agent mounts shares directly via Linux's `mount(2)` syscall with options `username=guest,sec=none,vers=3.0,port=<port>` (`445` over guestfwd, or the Windows TCP listener port in Windows `FULL` mode), plus `nosharesock` (except on Windows `MOUNTS_ONLY`) and `nobrl` for the bundled SMB server.
 
-In `MOUNTS_ONLY` mode, `10.0.2.100` is the guestfwd virtual IP. On macOS/Linux, QEMU routes guest connections to the SMB server's stdin/stdout. For the Windows TCP server, the guestfwd tunnel is relayed through a small helper (`_tcp_relay.py`) to the loopback listener. In `FULL` mode, the guest connects to the host via the slirp gateway (`10.0.2.2`).
+On macOS/Linux, QEMU routes guestfwd connections on `10.0.2.100:445` to the SMB server's stdin/stdout in both `MOUNTS_ONLY` and `FULL` modes. On Windows, `MOUNTS_ONLY` uses a QEMU socket chardev (`guestfwd=tcp:10.0.2.100:445-tcp:127.0.0.1:<port>`) to reach the loopback TCP listener, while `FULL` connects directly to `10.0.2.2:<port>`.
 
 ---
 
