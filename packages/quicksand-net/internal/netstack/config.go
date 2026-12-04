@@ -204,6 +204,9 @@ func DecodeStrictJSON(r io.Reader, dst any) error {
 // to their equivalent IPv4 prefixes so they match unmapped IPv4 destinations.
 func parseCIDROrIP(raw string) (netip.Prefix, error) {
 	s := strings.TrimSpace(raw)
+	if strings.Contains(s, "%") {
+		return netip.Prefix{}, fmt.Errorf("invalid CIDR %q: IPv6 zone identifiers are not allowed", raw)
+	}
 	if strings.Contains(s, "/") {
 		p, err := netip.ParsePrefix(s)
 		if err != nil {

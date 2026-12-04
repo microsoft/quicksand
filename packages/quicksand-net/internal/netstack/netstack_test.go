@@ -8661,3 +8661,558 @@ func TestRound25Hardening(t *testing.T) {
 		}
 	})
 }
+
+type r26DeadlineConn struct {
+	net.Conn
+	mu          sync.Mutex
+	readDead    time.Time
+	hasReadDead bool
+}
+
+func (c *r26DeadlineConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	if !t.IsZero() && !c.hasReadDead {
+		c.readDead = t
+		c.hasReadDead = true
+	}
+	c.mu.Unlock()
+	return c.Conn.SetReadDeadline(t)
+}
+
+func TestRound26Hardening(t *testing.T) {
+	buildServerHelloRecord := func(isHRR bool) []byte {
+		var rnd [32]byte
+		if isHRR {
+			rnd = tlsHelloRetryRequestRandom
+		} else {
+			for i := range rnd {
+				rnd[i] = byte(0x20 + i)
+			}
+		}
+		var body []byte
+		body = append(body, 0x03, 0x03)
+		body = append(body, rnd[:]...)
+		body = append(body, 0x00)
+		body = append(body, 0x13, 0x01)
+		body = append(body, 0x00)
+		body = append(body, 0x00, 0x00)
+		hs := make([]byte, 4+len(body))
+		hs[0] = 0x02
+		hs[1] = byte(len(body) >> 16)
+		hs[2] = byte(len(body) >> 8)
+		hs[3] = byte(len(body))
+		copy(hs[4:], body)
+		rec := make([]byte, 5+len(hs))
+		rec[0] = 0x16
+		rec[1] = 0x03
+		rec[2] = 0x03
+		rec[3] = byte(len(hs) >> 8)
+		rec[4] = byte(len(hs))
+		copy(rec[5:], hs)
+		return rec
+	}
+
+	tcpPair := func(t *testing.T) (*net.TCPConn, net.Conn) {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen pair: %v", err)
+		}
+		defer ln.Close()
+		srvCh := make(chan net.Conn, 1)
+		go func() {
+			c, _ := ln.Accept()
+			srvCh <- c
+		}()
+		c, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatalf("dial pair: %v", err)
+		}
+		srv := <-srvCh
+		if srv == nil {
+			_ = c.Close()
+			t.Fatalf("accept pair failed")
+		}
+		return c.(*net.TCPConn), srv
+	}
+
+	hrrRec := buildServerHelloRecord(true)
+	normalSHRec := buildServerHelloRecord(false)
+	chPlain := buildRawClientHelloRecord(buildSNIExt("allowed.example"), -1, nil)
+
+	// 1. Default options (TCPIdleTimeout == 0):
+	//    - Wait 1 and Wait 2 (post-HRR) both abort promptly on guest TCP RST
+	//      while upstream is silent, closing upstream and releasing the flow.
+	//    - Default ServerHello read arms a finite handshake deadline (~30s), not 0.
+	//    - Guest FIN (half-close) is NOT treated as a reset and still receives ServerHello.
+	//    - Pipelined bytes sent during ServerHello wait are preserved in order.
+	t.Run("TLSServerHelloDefaultOptionsResetAndHalfClose", func(t *testing.T) {
+		pol, err := NewPolicyEngine(PolicyConfig{DefaultEgress: "deny"})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		// Default EgressOptions (TCPIdleTimeout == 0).
+		h := NewEgressHandler(pol, NewFakeIPPool(), &stubResolver{}, nil)
+		defer h.CloseAll()
+
+		// (a) Wait 1: silent upstream + guest TCP RST releases immediately and sets finite deadline.
+		gClient, gProxy := tcpPair(t)
+		defer gProxy.Close()
+		uClient, uServer := tcpPair(t)
+		defer uServer.Close()
+		uObserved := &r26DeadlineConn{Conn: uClient}
+		defer uObserved.Close()
+
+		upGotCH1 := make(chan struct{}, 1)
+		upClosed := make(chan struct{}, 1)
+		go func() {
+			buf := make([]byte, len(chPlain))
+			if _, rerr := io.ReadFull(uServer, buf); rerr == nil {
+				upGotCH1 <- struct{}{}
+			}
+			var b [1]byte
+			_, _ = uServer.Read(b[:])
+			upClosed <- struct{}{}
+		}()
+
+		if _, err := gClient.Write(chPlain); err != nil {
+			t.Fatalf("write CH1: %v", err)
+		}
+		ch1Rec, ch1Tail, sni1, ch1ED, err := readTLSClientHelloSplit(gProxy, maxInspectBytes, inspectReadTimeout, false, false)
+		if err != nil {
+			t.Fatalf("CH1 split: %v", err)
+		}
+
+		done := make(chan struct {
+			reason  string
+			splice  bool
+			allowed bool
+		}, 1)
+		start := time.Now()
+		go func() {
+			_, _, reason, splice, allowed := h.inspectTLSHandshake(gProxy, uObserved, ch1Rec, ch1Tail, sni1, ch1ED)
+			done <- struct {
+				reason  string
+				splice  bool
+				allowed bool
+			}{reason, splice, allowed}
+		}()
+
+		select {
+		case <-upGotCH1:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("upstream did not receive CH1")
+		}
+		// Trigger a genuine TCP RST from the guest while upstream remains silent.
+		_ = gClient.SetLinger(0)
+		_ = gClient.Close()
+
+		select {
+		case res := <-done:
+			if time.Since(start) > 2*time.Second {
+				t.Fatalf("guest RST took too long (%v) to abort silent ServerHello wait", time.Since(start))
+			}
+			if !res.allowed || res.splice || !strings.Contains(res.reason, "guest connection reset") {
+				t.Fatalf("Wait 1 RST = (allowed=%v splice=%v reason=%q), want guest connection reset", res.allowed, res.splice, res.reason)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("Wait 1 did not abort after guest TCP RST under default options")
+		}
+		select {
+		case <-upClosed:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("upstream socket was not closed after Wait 1 guest RST")
+		}
+		uObserved.mu.Lock()
+		hasDead := uObserved.hasReadDead
+		deadDelta := time.Until(uObserved.readDead)
+		uObserved.mu.Unlock()
+		if !hasDead || deadDelta <= 0 || deadDelta > defaultTLSHandshakeTimeout+time.Second {
+			t.Fatalf("expected finite defaultTLSHandshakeTimeout (~%v) on upstream read, got hasDead=%v delta=%v", defaultTLSHandshakeTimeout, hasDead, deadDelta)
+		}
+
+		// (b) Wait 2 (post-HRR): silent upstream after CH2 + guest TCP RST aborts promptly.
+		gClient2, gProxy2 := tcpPair(t)
+		defer gProxy2.Close()
+		uProxy2, uServer2 := tcpPair(t)
+		defer uProxy2.Close()
+		defer uServer2.Close()
+
+		upGotCH2 := make(chan struct{}, 1)
+		upClosed2 := make(chan struct{}, 1)
+		go func() {
+			b1 := make([]byte, len(chPlain))
+			if _, rerr := io.ReadFull(uServer2, b1); rerr != nil {
+				return
+			}
+			_, _ = uServer2.Write(hrrRec)
+			b2 := make([]byte, len(chPlain))
+			if _, rerr := io.ReadFull(uServer2, b2); rerr != nil {
+				return
+			}
+			upGotCH2 <- struct{}{}
+			var b [1]byte
+			_, _ = uServer2.Read(b[:])
+			upClosed2 <- struct{}{}
+		}()
+
+		if _, err := gClient2.Write(chPlain); err != nil {
+			t.Fatalf("write CH1 (HRR): %v", err)
+		}
+		ch1Rec2, ch1Tail2, sni1_2, ch1ED2, err := readTLSClientHelloSplit(gProxy2, maxInspectBytes, inspectReadTimeout, false, false)
+		if err != nil {
+			t.Fatalf("CH1 (HRR) split: %v", err)
+		}
+		done2 := make(chan struct {
+			reason  string
+			splice  bool
+			allowed bool
+		}, 1)
+		go func() {
+			_, _, reason, splice, allowed := h.inspectTLSHandshake(gProxy2, uProxy2, ch1Rec2, ch1Tail2, sni1_2, ch1ED2)
+			done2 <- struct {
+				reason  string
+				splice  bool
+				allowed bool
+			}{reason, splice, allowed}
+		}()
+
+		hrrBuf := make([]byte, len(hrrRec))
+		if _, err := io.ReadFull(gClient2, hrrBuf); err != nil {
+			t.Fatalf("read HRR: %v", err)
+		}
+		if _, err := gClient2.Write(chPlain); err != nil {
+			t.Fatalf("write CH2: %v", err)
+		}
+		select {
+		case <-upGotCH2:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("upstream did not receive CH2")
+		}
+		_ = gClient2.SetLinger(0)
+		_ = gClient2.Close()
+
+		select {
+		case res := <-done2:
+			if !res.allowed || res.splice || !strings.Contains(res.reason, "guest connection reset") {
+				t.Fatalf("Wait 2 RST = (allowed=%v splice=%v reason=%q), want guest connection reset", res.allowed, res.splice, res.reason)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("Wait 2 (post-HRR) did not abort after guest TCP RST under default options")
+		}
+		select {
+		case <-upClosed2:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("upstream socket was not closed after Wait 2 guest RST")
+		}
+
+		// (c) Guest half-close (FIN) during Wait 1 is NOT treated as a reset;
+		//     delayed ServerHello still succeeds and splices cleanly.
+		gClient3, gProxy3 := tcpPair(t)
+		defer gClient3.Close()
+		defer gProxy3.Close()
+		uProxy3, uServer3 := tcpPair(t)
+		defer uProxy3.Close()
+		defer uServer3.Close()
+
+		go func() {
+			b1 := make([]byte, len(chPlain))
+			if _, rerr := io.ReadFull(uServer3, b1); rerr != nil {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+			_, _ = uServer3.Write(append(append([]byte(nil), normalSHRec...), []byte("HALF-CLOSE-OK")...))
+			_ = uServer3.Close()
+		}()
+		if _, err := gClient3.Write(chPlain); err != nil {
+			t.Fatalf("write CH1 (FIN): %v", err)
+		}
+		ch1Rec3, ch1Tail3, sni1_3, ch1ED3, err := readTLSClientHelloSplit(gProxy3, maxInspectBytes, inspectReadTimeout, false, false)
+		if err != nil {
+			t.Fatalf("CH1 (FIN) split: %v", err)
+		}
+		if err := gClient3.CloseWrite(); err != nil {
+			t.Fatalf("CloseWrite: %v", err)
+		}
+		gNext3, uNext3, reason3, splice3, allowed3 := h.inspectTLSHandshake(gProxy3, uProxy3, ch1Rec3, ch1Tail3, sni1_3, ch1ED3)
+		if !allowed3 || !splice3 || reason3 != "" {
+			t.Fatalf("FIN half-close during ServerHello failed: allowed=%v splice=%v reason=%q", allowed3, splice3, reason3)
+		}
+		spliceBidirectionalWithIdle(gNext3, uNext3, 0)
+		got3, _ := io.ReadAll(gClient3)
+		if !bytes.Contains(got3, []byte("HALF-CLOSE-OK")) {
+			t.Fatalf("guest did not receive delayed ServerHello after FIN half-close: %q", string(got3))
+		}
+
+		// (d) Pipelined guest bytes sent while waiting for normal ServerHello are preserved in order.
+		gClient4, gProxy4 := tcpPair(t)
+		defer gClient4.Close()
+		defer gProxy4.Close()
+		uProxy4, uServer4 := tcpPair(t)
+		defer uProxy4.Close()
+		defer uServer4.Close()
+
+		pipelined := []byte("PIPELINED-CLIENT-PAYLOAD-ORDER")
+		upGotPipelined := make(chan string, 1)
+		go func() {
+			b1 := make([]byte, len(chPlain))
+			if _, rerr := io.ReadFull(uServer4, b1); rerr != nil {
+				return
+			}
+			time.Sleep(80 * time.Millisecond)
+			_, _ = uServer4.Write(normalSHRec)
+			pbuf := make([]byte, len(pipelined))
+			_, _ = io.ReadFull(uServer4, pbuf)
+			upGotPipelined <- string(pbuf)
+			_ = uServer4.Close()
+		}()
+		if _, err := gClient4.Write(chPlain); err != nil {
+			t.Fatalf("write CH1 (pipelined): %v", err)
+		}
+		ch1Rec4, ch1Tail4, sni1_4, ch1ED4, err := readTLSClientHelloSplit(gProxy4, maxInspectBytes, inspectReadTimeout, false, false)
+		if err != nil {
+			t.Fatalf("CH1 (pipelined) split: %v", err)
+		}
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			_, _ = gClient4.Write(pipelined)
+		}()
+		gNext4, uNext4, reason4, splice4, allowed4 := h.inspectTLSHandshake(gProxy4, uProxy4, ch1Rec4, ch1Tail4, sni1_4, ch1ED4)
+		if !allowed4 || !splice4 || reason4 != "" {
+			t.Fatalf("pipelined bytes during ServerHello failed: allowed=%v splice=%v reason=%q", allowed4, splice4, reason4)
+		}
+		spliceDone4 := make(chan struct{})
+		go func() {
+			defer close(spliceDone4)
+			spliceBidirectionalWithIdle(gNext4, uNext4, 0)
+		}()
+		select {
+		case got := <-upGotPipelined:
+			if got != string(pipelined) {
+				t.Fatalf("pipelined payload mismatch: got %q want %q", got, string(pipelined))
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("upstream did not receive pipelined guest payload")
+		}
+		_ = gClient4.Close()
+		<-spliceDone4
+	})
+
+	// 2. DNS-over-TCP > 65,535-byte rebuilt answer returns bounded SERVFAIL
+	//    instead of wrapping uint16 length and desynchronizing the TCP stream.
+	t.Run("DNSOverTCPOversizedResponseReturnsServFailWithoutDesync", func(t *testing.T) {
+		pol, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  boolPtr(false),
+			InspectSNI:    boolPtr(false),
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		// Build a TXT answer exceeding 65,535 bytes once re-emitted under the question name.
+		bigSeg := strings.Repeat("A", 250)
+		bigRecords := make([][]string, 270)
+		for i := range bigRecords {
+			bigRecords[i] = []string{bigSeg}
+		}
+		longAlias := strings.Repeat("a", 50) + "." + strings.Repeat("b", 50) + ".example"
+		res := &r14RawTXTResolver{
+			stubResolver: stubResolver{records: map[string][]net.IP{
+				"after.example": {net.IPv4(93, 184, 216, 34)},
+			}},
+			txtSegments: map[string][][]string{
+				longAlias: bigRecords,
+			},
+		}
+		// Sanity-check that resolveNonAddressDNS genuinely builds >65,535 bytes for this input.
+		q1Name, _ := dnsmessage.NewName(longAlias + ".")
+		rawOversized, err := resolveNonAddressDNS(
+			context.Background(),
+			res,
+			dnsmessage.Header{ID: 0x2601, RecursionDesired: true},
+			dnsmessage.Question{Name: q1Name, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET},
+			longAlias,
+			longAlias+".",
+		)
+		if err != nil {
+			t.Fatalf("resolveNonAddressDNS sanity check: %v", err)
+		}
+		if len(rawOversized) <= dnsTCPMaxPayload {
+			t.Fatalf("expected raw rebuilt TXT response > %d bytes, got %d", dnsTCPMaxPayload, len(rawOversized))
+		}
+
+		srv := &DNSServer{
+			policy:   pol,
+			fakeIPs:  NewFakeIPPool(),
+			resolver: res,
+			tcpConns: make(map[net.Conn]struct{}),
+		}
+
+		clientConn, serverConn := net.Pipe()
+		defer clientConn.Close()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.handleTCPConn(context.Background(), serverConn)
+		}()
+
+		writeTCPQuery := func(q []byte) []byte {
+			t.Helper()
+			var lb [2]byte
+			binary.BigEndian.PutUint16(lb[:], uint16(len(q)))
+			if _, werr := writeAll(clientConn, lb[:], q); werr != nil {
+				t.Fatalf("write TCP DNS query: %v", werr)
+			}
+			if _, rerr := io.ReadFull(clientConn, lb[:]); rerr != nil {
+				t.Fatalf("read TCP DNS response length: %v", rerr)
+			}
+			n := int(binary.BigEndian.Uint16(lb[:]))
+			resp := make([]byte, n)
+			if _, rerr := io.ReadFull(clientConn, resp); rerr != nil {
+				t.Fatalf("read TCP DNS response body: %v", rerr)
+			}
+			return resp
+		}
+
+		// Query 1: oversized TXT response must become bounded SERVFAIL (<= 65535 bytes).
+		b1 := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x2601, RecursionDesired: true})
+		_ = b1.StartQuestions()
+		_ = b1.Question(dnsmessage.Question{Name: q1Name, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET})
+		q1, _ := b1.Finish()
+
+		r1 := writeTCPQuery(q1)
+		var p1 dnsmessage.Parser
+		h1, err := p1.Start(r1)
+		if err != nil {
+			t.Fatalf("parse SERVFAIL response: %v", err)
+		}
+		if h1.ID != 0x2601 || h1.RCode != dnsmessage.RCodeServerFailure {
+			t.Fatalf("oversized TCP DNS response: id=0x%x rcode=%v, want 0x2601 SERVFAIL", h1.ID, h1.RCode)
+		}
+
+		// Query 2 on the SAME TCP connection must stay synchronized and succeed.
+		q2Name, _ := dnsmessage.NewName("after.example.")
+		b2 := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x2602, RecursionDesired: true})
+		_ = b2.StartQuestions()
+		_ = b2.Question(dnsmessage.Question{Name: q2Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET})
+		q2, _ := b2.Finish()
+
+		r2 := writeTCPQuery(q2)
+		var p2 dnsmessage.Parser
+		h2, err := p2.Start(r2)
+		if err != nil {
+			t.Fatalf("parse follow-up TCP DNS response: %v", err)
+		}
+		if h2.ID != 0x2602 || h2.RCode != dnsmessage.RCodeSuccess {
+			t.Fatalf("follow-up TCP DNS query desynchronized: id=0x%x rcode=%v, want 0x2602 NOERROR", h2.ID, h2.RCode)
+		}
+		_ = clientConn.Close()
+		<-done
+	})
+
+	// 3. DNS opcode validation (NOTIMP preserving opcode) and QUERY QDCOUNT != 1 (FORMERR).
+	t.Run("DNSUnsupportedOpcodeAndMultipleQuestions", func(t *testing.T) {
+		pol, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  boolPtr(false),
+			InspectSNI:    boolPtr(false),
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		var hostCalls atomic.Int32
+		res := &r11FuncResolver{
+			lookup: func(_ context.Context, _ string) ([]net.IPAddr, error) {
+				hostCalls.Add(1)
+				return []net.IPAddr{{IP: net.IPv4(93, 184, 216, 34)}}, nil
+			},
+		}
+		srv := &DNSServer{
+			policy:   pol,
+			fakeIPs:  NewFakeIPPool(),
+			resolver: res,
+			tcpConns: make(map[net.Conn]struct{}),
+		}
+
+		// (a) DNS UPDATE (opcode 5) with SOA zone question -> NOTIMP with OpCode=5.
+		zoneName, _ := dnsmessage.NewName("example.com.")
+		ub := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x2610, OpCode: 5})
+		_ = ub.StartQuestions()
+		_ = ub.Question(dnsmessage.Question{Name: zoneName, Type: dnsmessage.TypeSOA, Class: dnsmessage.ClassINET})
+		updateReq, _ := ub.Finish()
+
+		updateResp, err := srv.HandleQuery(context.Background(), updateReq)
+		if err != nil {
+			t.Fatalf("HandleQuery UPDATE: %v", err)
+		}
+		var up dnsmessage.Parser
+		uh, err := up.Start(updateResp)
+		if err != nil {
+			t.Fatalf("parse UPDATE response: %v", err)
+		}
+		if uh.ID != 0x2610 || uh.OpCode != 5 || uh.RCode != dnsmessage.RCodeNotImplemented {
+			t.Fatalf("UPDATE response = (id=0x%x opcode=%d rcode=%v), want 0x2610 opcode=5 NOTIMP", uh.ID, uh.OpCode, uh.RCode)
+		}
+
+		// (b) DNS NOTIFY (opcode 4) with 0 questions -> NOTIMP with OpCode=4.
+		nb := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x2611, OpCode: 4})
+		notifyReq, _ := nb.Finish()
+		notifyResp, err := srv.HandleQuery(context.Background(), notifyReq)
+		if err != nil {
+			t.Fatalf("HandleQuery NOTIFY: %v", err)
+		}
+		var np dnsmessage.Parser
+		nh, err := np.Start(notifyResp)
+		if err != nil || nh.ID != 0x2611 || nh.OpCode != 4 || nh.RCode != dnsmessage.RCodeNotImplemented {
+			t.Fatalf("NOTIFY response = (id=0x%x opcode=%d rcode=%v err=%v), want 0x2611 opcode=4 NOTIMP", nh.ID, nh.OpCode, nh.RCode, err)
+		}
+
+		// (c) QUERY with 2 questions -> FORMERR with QDCOUNT=0 (RFC 9619).
+		qA, _ := dnsmessage.NewName("a.example.")
+		qB, _ := dnsmessage.NewName("b.example.")
+		mb := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x2612, RecursionDesired: true})
+		_ = mb.StartQuestions()
+		_ = mb.Question(dnsmessage.Question{Name: qA, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET})
+		_ = mb.Question(dnsmessage.Question{Name: qB, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET})
+		multiReq, _ := mb.Finish()
+
+		multiResp, err := srv.HandleQuery(context.Background(), multiReq)
+		if err != nil {
+			t.Fatalf("HandleQuery multi-question: %v", err)
+		}
+		var mp dnsmessage.Parser
+		mh, err := mp.Start(multiResp)
+		if err != nil || mh.ID != 0x2612 || mh.OpCode != 0 || mh.RCode != dnsmessage.RCodeFormatError {
+			t.Fatalf("multi-question response = (id=0x%x opcode=%d rcode=%v err=%v), want FORMERR", mh.ID, mh.OpCode, mh.RCode, err)
+		}
+		if _, qerr := mp.Question(); !errors.Is(qerr, dnsmessage.ErrSectionDone) {
+			t.Fatalf("expected QDCOUNT=0 on FORMERR, got err=%v", qerr)
+		}
+
+		// (d) QUERY with 0 questions -> FORMERR.
+		zb := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x2613, RecursionDesired: true})
+		zeroReq, _ := zb.Finish()
+		zeroResp, err := srv.HandleQuery(context.Background(), zeroReq)
+		if err != nil {
+			t.Fatalf("HandleQuery 0-question: %v", err)
+		}
+		var zp dnsmessage.Parser
+		zh, err := zp.Start(zeroResp)
+		if err != nil || zh.ID != 0x2613 || zh.RCode != dnsmessage.RCodeFormatError {
+			t.Fatalf("0-question response = (id=0x%x rcode=%v err=%v), want FORMERR", zh.ID, zh.RCode, err)
+		}
+
+		if hostCalls.Load() != 0 {
+			t.Fatalf("expected 0 host DNS lookups for rejected opcodes/multi-question queries, got %d", hostCalls.Load())
+		}
+	})
+
+	// 4. Go parseCIDROrIP also rejects IPv6 zone IDs (matching Python validation).
+	t.Run("GoCIDRParserRejectsIPv6Zones", func(t *testing.T) {
+		for _, bad := range []string{"fe80::a%en0/64", "fe80::1%en0"} {
+			if _, err := parseCIDROrIP(bad); err == nil {
+				t.Fatalf("parseCIDROrIP(%q) unexpectedly succeeded", bad)
+			}
+		}
+	})
+}

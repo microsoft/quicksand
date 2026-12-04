@@ -38,6 +38,7 @@ const (
 	httpResponseBodyIdleTimeout      = 60 * time.Second
 	httpExpectContinueTimeout        = 1 * time.Second
 	defaultUpstreamDialTimeout       = 15 * time.Second
+	defaultTLSHandshakeTimeout       = 30 * time.Second
 	maxHTTPResponseHeaderBytes       = 64 * 1024
 	maxHTTPInterimResponses          = 8
 	nat64ProbeTimeout                = 2 * time.Second
@@ -1332,7 +1333,7 @@ func (h *EgressHandler) inspectTLSHandshake(
 ) (guestNext net.Conn, upstreamNext net.Conn, reason string, splice bool, allowed bool) {
 	serverTimeout := h.tcpIdleTimeout
 	if serverTimeout <= 0 {
-		serverTimeout = defaultTCPIdleTimeout
+		serverTimeout = defaultTLSHandshakeTimeout
 	}
 	writeAll := func(c net.Conn, data []byte, timeout time.Duration) error {
 		if len(data) == 0 {
@@ -1352,11 +1353,62 @@ func (h *EgressHandler) inspectTLSHandshake(
 		return nil
 	}
 
+	// Watch guestConn for TCP resets while blocked waiting for upstream
+	// ServerHello flights. Pipelined guest bytes (e.g. 0-RTT early_data) are
+	// buffered up to maxTLSServerInspectBytes and replayed in order, and a
+	// guest half-close (io.EOF) stops watching without aborting upstream.
+	startGuestResetWatcher := func() func() ([]byte, bool) {
+		var stopFlag atomic.Bool
+		var guestReset atomic.Bool
+		done := make(chan struct{})
+		var peeked []byte
+		go func() {
+			defer close(done)
+			var tmp [4096]byte
+			for !stopFlag.Load() && len(peeked) < maxTLSServerInspectBytes {
+				chunk := min(len(tmp), maxTLSServerInspectBytes-len(peeked))
+				n, rerr := guestConn.Read(tmp[:chunk])
+				if n > 0 {
+					peeked = append(peeked, tmp[:n]...)
+				}
+				if rerr != nil {
+					if stopFlag.Load() || isNetTimeout(rerr) || errors.Is(rerr, io.EOF) {
+						return
+					}
+					guestReset.Store(true)
+					_ = upstream.Close()
+					return
+				}
+			}
+		}()
+		return func() ([]byte, bool) {
+			stopFlag.Store(true)
+			select {
+			case <-done:
+			default:
+				_ = guestConn.SetReadDeadline(time.Now())
+				<-done
+				_ = guestConn.SetReadDeadline(time.Time{})
+			}
+			return peeked, guestReset.Load()
+		}
+	}
+
 	if err := writeAll(upstream, ch1Rec, serverTimeout); err != nil {
 		return nil, nil, fmt.Sprintf("TLS ClientHello1 upstream write failed: %v", err), false, true
 	}
 
+	stopWatch1 := startGuestResetWatcher()
 	serverFlight, serverTail, isHRR, rerr := readTLSServerFlightForHRR(upstream, maxTLSServerInspectBytes, serverTimeout, false)
+	peeked1, reset1 := stopWatch1()
+	guestTail1 := concatBytes(ch1Tail, peeked1)
+
+	if isHRR && rerr != nil {
+		return nil, nil, fmt.Sprintf("TLS HelloRetryRequest inspection failed closed: %v", rerr), false, false
+	}
+	if reset1 {
+		return nil, nil, "TLS ServerHello inspection aborted: guest connection reset", false, true
+	}
 	if !isHRR {
 		if rerr != nil {
 			if len(serverFlight) > 0 {
@@ -1364,10 +1416,7 @@ func (h *EgressHandler) inspectTLSHandshake(
 			}
 			return nil, nil, fmt.Sprintf("TLS ServerHello inspection ended before splice: %v", rerr), false, true
 		}
-		return wrapPrefixedConn(guestConn, ch1Tail), wrapPrefixedConn(upstream, serverFlight), "", true, true
-	}
-	if rerr != nil {
-		return nil, nil, fmt.Sprintf("TLS HelloRetryRequest inspection failed closed: %v", rerr), false, false
+		return wrapPrefixedConn(guestConn, guestTail1), wrapPrefixedConn(upstream, serverFlight), "", true, true
 	}
 
 	// Forward the HRR flight to the guest, then inspect ClientHello2 before any
@@ -1376,7 +1425,7 @@ func (h *EgressHandler) inspectTLSHandshake(
 		return nil, nil, fmt.Sprintf("TLS HelloRetryRequest forwarding failed: %v", err), false, false
 	}
 
-	guestWithTail := wrapPrefixedConn(guestConn, ch1Tail)
+	guestWithTail := wrapPrefixedConn(guestConn, guestTail1)
 	ch2Rec, ch2Tail, sni2, _, cerr := readTLSClientHelloSplit(guestWithTail, maxInspectBytes, inspectReadTimeout, true, ch1HasEarlyData)
 	if cerr != nil {
 		return nil, nil, fmt.Sprintf("TLS HRR ClientHello2 inspection failed closed: %v", cerr), false, false
@@ -1384,6 +1433,7 @@ func (h *EgressHandler) inspectTLSHandshake(
 	if sni2 != expectedSNI {
 		return nil, nil, fmt.Sprintf("TLS HRR SNI mismatch: ClientHello2 sent %q, expected %q", sni2, expectedSNI), false, false
 	}
+	postCH2Tail := extractPrefixedTail(guestWithTail, ch2Tail)
 
 	if err := writeAll(upstream, ch2Rec, serverTimeout); err != nil {
 		return nil, nil, fmt.Sprintf("TLS ClientHello2 upstream write failed: %v", err), false, true
@@ -1391,9 +1441,14 @@ func (h *EgressHandler) inspectTLSHandshake(
 
 	// RFC 8446 §4.1.4 forbids a second HelloRetryRequest; fail closed if seen.
 	upstreamWithTail := wrapPrefixedConn(upstream, serverTail)
+	stopWatch2 := startGuestResetWatcher()
 	server2Flight, _, isHRR2, rerr2 := readTLSServerFlightForHRR(upstreamWithTail, maxTLSServerInspectBytes, serverTimeout, true)
+	peeked2, reset2 := stopWatch2()
 	if isHRR2 {
 		return nil, nil, "unexpected second TLS HelloRetryRequest rejected", false, false
+	}
+	if reset2 {
+		return nil, nil, "TLS post-HRR ServerHello inspection aborted: guest connection reset", false, true
 	}
 	if rerr2 != nil {
 		if len(server2Flight) > 0 {
@@ -1401,7 +1456,27 @@ func (h *EgressHandler) inspectTLSHandshake(
 		}
 		return nil, nil, fmt.Sprintf("TLS post-HRR ServerHello inspection ended before splice: %v", rerr2), false, true
 	}
-	return wrapPrefixedConn(guestWithTail, ch2Tail), wrapPrefixedConn(upstreamWithTail, server2Flight), "", true, true
+	finalGuestTail := concatBytes(postCH2Tail, peeked2)
+	return wrapPrefixedConn(guestConn, finalGuestTail), wrapPrefixedConn(upstreamWithTail, server2Flight), "", true, true
+}
+
+func concatBytes(a, b []byte) []byte {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	out := make([]byte, 0, len(a)+len(b))
+	out = append(out, a...)
+	out = append(out, b...)
+	return out
+}
+
+func extractPrefixedTail(c net.Conn, leading []byte) []byte {
+	var extra []byte
+	if pc, ok := c.(*prefixedConn); ok {
+		extra = pc.prefix
+		pc.prefix = nil
+	}
+	return concatBytes(leading, extra)
 }
 
 func wrapPrefixedConn(c net.Conn, prefix []byte) net.Conn {

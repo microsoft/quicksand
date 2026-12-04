@@ -115,6 +115,19 @@ class TestPolicyValidation:
         with pytest.raises(ValidationError):
             EgressRule(cidrs=["not-an-ip"])
 
+    @pytest.mark.parametrize("zoned", ["fe80::a%en0/64", "fe80::1%en0"])
+    def test_cidr_selectors_reject_ipv6_zone_ids(self, zoned: str):
+        with pytest.raises(ValidationError, match="zone"):
+            EgressRule(cidrs=[zoned])
+        with pytest.raises(ValidationError, match="zone"):
+            IngressRule(guest_port=80, allow_from=[zoned])
+
+    def test_nat64_prefix_rejects_ipv6_zone_id_while_bind_address_allows_zone(self):
+        with pytest.raises(ValidationError, match="zone"):
+            NetworkPolicy(nat64_prefixes=["64:ff9b::%en0/96"])
+        bind_rule = IngressRule(guest_port=80, host_address="fe80::1%en0")
+        assert bind_rule.host_address == "fe80::1%en0"
+
     def test_ingress_rule_validation_and_normalization(self):
         rule = IngressRule(
             id="web_1-ok",

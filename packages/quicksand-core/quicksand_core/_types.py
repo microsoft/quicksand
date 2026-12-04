@@ -142,6 +142,8 @@ def _normalize_nat64_prefix(raw: str) -> str:
             f"Invalid NAT64 prefix {raw!r}: expected an IPv6 CIDR prefix "
             "with length /32, /40, /48, /56, /64, or /96"
         )
+    if "%" in s:
+        raise ValueError(f"Invalid NAT64 prefix {raw!r}: IPv6 zone identifiers are not allowed")
     try:
         net = ipaddress.ip_network(s, strict=False)
     except ValueError as exc:
@@ -260,11 +262,14 @@ def _normalize_cidr(raw: str) -> str:
 
     IPv4-mapped IPv6 prefixes (``::ffff:a.b.c.d/96..128``) are normalized to
     their equivalent IPv4 CIDR so policy checks match dual-stack addresses
-    identically on both Python and Go sides.
+    identically on both Python and Go sides. IPv6 zone identifiers (``%zone``)
+    are rejected because policy CIDRs cannot enforce interface scopes.
     """
     s = raw.strip()
     if not s:
         raise ValueError("CIDR must not be empty")
+    if "%" in s:
+        raise ValueError(f"Invalid CIDR {raw!r}: IPv6 zone identifiers are not allowed")
     net = ipaddress.ip_network(s, strict=False)
     if isinstance(net, ipaddress.IPv6Network) and net.prefixlen >= 96:
         mapped = net.network_address.ipv4_mapped

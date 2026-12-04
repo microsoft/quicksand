@@ -55,6 +55,7 @@ type WireDNSResolver interface {
 const (
 	dnsTCPTimeout    = 10 * time.Second
 	dnsUDPMaxPayload = 512
+	dnsTCPMaxPayload = 65535
 )
 
 // DNSServer answers guest DNS queries on 10.0.2.3:53 (UDP + TCP), enforcing
@@ -231,6 +232,13 @@ func (d *DNSServer) handleTCPConn(ctx context.Context, conn net.Conn) {
 		if err != nil || len(resp) == 0 {
 			return
 		}
+		if len(resp) > dnsTCPMaxPayload {
+			fallback, ferr := buildDNSServFail(query)
+			if ferr != nil || len(fallback) == 0 || len(fallback) > dnsTCPMaxPayload {
+				return
+			}
+			resp = fallback
+		}
 		binary.BigEndian.PutUint16(lenBuf[:], uint16(len(resp)))
 		_ = conn.SetWriteDeadline(time.Now().Add(dnsTCPTimeout))
 		if _, err := writeAll(conn, lenBuf[:], resp); err != nil {
@@ -250,9 +258,36 @@ func (d *DNSServer) handleQuery(ctx context.Context, raw []byte, maxUDPBytes int
 	if err != nil {
 		return nil, err
 	}
+	if hdr.OpCode != 0 {
+		d.policy.RecordEvent(NetworkEvent{
+			Direction: "dns",
+			Protocol:  fmt.Sprintf("opcode:%d", hdr.OpCode),
+			Target:    "",
+			Port:      53,
+			Allowed:   false,
+			Reason:    fmt.Sprintf("unsupported DNS opcode %d", hdr.OpCode),
+		})
+		return buildDNSHeaderError(hdr, dnsmessage.RCodeNotImplemented)
+	}
 	q, err := p.Question()
 	if err != nil {
+		if errors.Is(err, dnsmessage.ErrSectionDone) {
+			return buildDNSHeaderError(hdr, dnsmessage.RCodeFormatError)
+		}
 		return nil, err
+	}
+	if _, nextErr := p.Question(); !errors.Is(nextErr, dnsmessage.ErrSectionDone) {
+		// RFC 9619: reject QUERY messages with QDCOUNT > 1 (or malformed extra
+		// questions) with FORMERR and QDCOUNT=0 rather than answering only Q1.
+		d.policy.RecordEvent(NetworkEvent{
+			Direction: "dns",
+			Protocol:  q.Type.String(),
+			Target:    normalizeDomain(q.Name.String()),
+			Port:      53,
+			Allowed:   false,
+			Reason:    "multiple DNS questions not supported",
+		})
+		return buildDNSHeaderError(hdr, dnsmessage.RCodeFormatError)
 	}
 
 	rawName := q.Name.String()
@@ -301,6 +336,9 @@ func (d *DNSServer) handleQuery(ctx context.Context, raw []byte, maxUDPBytes int
 				if maxUDPBytes > 0 && len(resp) > maxUDPBytes {
 					return buildTruncatedDNSResponse(hdr, q)
 				}
+				if maxUDPBytes == 0 && len(resp) > dnsTCPMaxPayload {
+					return buildDNSResponse(hdr, q, dnsmessage.RCodeServerFailure, netip.Addr{})
+				}
 				return resp, nil
 			}
 		}
@@ -343,6 +381,9 @@ func (d *DNSServer) handleQuery(ctx context.Context, raw []byte, maxUDPBytes int
 		}
 		if maxUDPBytes > 0 && len(resp) > maxUDPBytes {
 			return buildTruncatedDNSResponse(hdr, q)
+		}
+		if maxUDPBytes == 0 && len(resp) > dnsTCPMaxPayload {
+			return buildDNSResponse(hdr, q, dnsmessage.RCodeServerFailure, netip.Addr{})
 		}
 		return resp, nil
 	}
@@ -858,15 +899,34 @@ func buildTruncatedDNSResponse(reqHdr dnsmessage.Header, q dnsmessage.Question) 
 	return b.Finish()
 }
 
+func buildDNSHeaderError(reqHdr dnsmessage.Header, rcode dnsmessage.RCode) ([]byte, error) {
+	respHdr := dnsmessage.Header{
+		ID:                 reqHdr.ID,
+		Response:           true,
+		OpCode:             reqHdr.OpCode,
+		RecursionDesired:   reqHdr.RecursionDesired,
+		RecursionAvailable: true,
+		RCode:              rcode,
+	}
+	b := dnsmessage.NewBuilder(nil, respHdr)
+	return b.Finish()
+}
+
 func buildDNSServFail(raw []byte) ([]byte, error) {
 	var p dnsmessage.Parser
 	hdr, err := p.Start(raw)
 	if err != nil {
 		return nil, err
 	}
+	if hdr.OpCode != 0 {
+		return buildDNSHeaderError(hdr, dnsmessage.RCodeServerFailure)
+	}
 	q, err := p.Question()
 	if err != nil {
-		return nil, err
+		return buildDNSHeaderError(hdr, dnsmessage.RCodeServerFailure)
+	}
+	if _, nextErr := p.Question(); !errors.Is(nextErr, dnsmessage.ErrSectionDone) {
+		return buildDNSHeaderError(hdr, dnsmessage.RCodeServerFailure)
 	}
 	return buildDNSResponse(hdr, q, dnsmessage.RCodeServerFailure, netip.Addr{})
 }
@@ -880,6 +940,7 @@ func buildDNSResponse(
 	respHdr := dnsmessage.Header{
 		ID:                 reqHdr.ID,
 		Response:           true,
+		OpCode:             reqHdr.OpCode,
 		RecursionDesired:   reqHdr.RecursionDesired,
 		RecursionAvailable: true,
 		RCode:              rcode,
