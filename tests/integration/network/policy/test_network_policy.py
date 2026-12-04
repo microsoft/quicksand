@@ -161,8 +161,25 @@ class TestNetworkPolicyVM:
     async def test_allowlisted_domain_succeeds_and_unlisted_port_blocked(
         self, policy_sandbox, host_http_server
     ):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class _BlockedPortHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                body = b"blocked-port-reached\n"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args) -> None:
+                pass
+
         allowed_port = host_http_server.server_port
-        blocked_port = allowed_port + 1 if allowed_port < 65535 else allowed_port - 1
+        blocked_server = ThreadingHTTPServer(("127.0.0.1", 0), _BlockedPortHandler)
+        blocked_port = blocked_server.server_port
+        blocked_thread = threading.Thread(target=blocked_server.serve_forever, daemon=True)
+        blocked_thread.start()
         try:
             # Controlled host-side HTTP server resolved via FakeIP DNS ("localhost"
             # -> 198.18.x.y -> host 127.0.0.1) keeps CI deterministic and offline-safe.
@@ -194,12 +211,22 @@ class TestNetworkPolicyVM:
             assert ok_res.exit_code == 0, ok_res.stderr
             assert ok_res.stdout.strip() == "host-ok:/controlled"
 
-            # Unlisted port on the same FakeIP is blocked.
+            # Unlisted port on the same FakeIP is blocked by policy (a real HTTP
+            # server is listening on blocked_port, and we verify the deny event).
+            after_seq = max((e.seq for e in await policy_sandbox.network.events()), default=0)
             port_res = await policy_sandbox.execute(
                 f"{_FETCH} fetch http://{fake_ip}:{blocked_port}/ >/dev/null", timeout=15.0
             )
             assert port_res.exit_code != 0
+            deny_events = [e for e in await policy_sandbox.network.events() if e.seq > after_seq]
+            assert any(
+                not e.allowed and e.direction == "egress" and e.port == blocked_port
+                for e in deny_events
+            ), f"expected policy denial event on port {blocked_port}, got {deny_events}"
         finally:
+            blocked_server.shutdown()
+            blocked_server.server_close()
+            blocked_thread.join(timeout=2)
             await policy_sandbox.network.update(initial_policy())
 
     @pytest.mark.asyncio

@@ -4484,3 +4484,178 @@ func TestRound9Hardening(t *testing.T) {
 		t.Fatalf("unexpected POST response: %q", string(postResp))
 	}
 }
+
+func TestRound10Hardening(t *testing.T) {
+	// 1. A query for an existing TXT-only name (no A/AAAA records) must return
+	//    empty NOERROR (NODATA), not NXDOMAIN, so negative DNS caches are not
+	//    poisoned while TXT resolution succeeds under NetworkPolicy.FULL.
+	bpFalse := false
+	inspectFalse := false
+	txtRes := &stubExtendedResolver{
+		stubResolver: stubResolver{
+			records: map[string][]net.IP{
+				"has-a.example": {net.ParseIP("93.184.216.34")},
+			},
+		},
+		txt: map[string][]string{
+			"txt-only.example": {"v=spf1 -all"},
+		},
+	}
+	engDNS, err := StartEngine(Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "r10-dns-token",
+		Policy: PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  &bpFalse,
+			InspectSNI:    &inspectFalse,
+		},
+	}, EngineOptions{
+		SkipQemuLink: true,
+		Resolver:     txtRes,
+	})
+	if err != nil {
+		t.Fatalf("StartEngine TXT-only DNS: %v", err)
+	}
+	defer engDNS.Close()
+
+	gsDNS, cleanupDNS := buildMockGuestStack(t, engDNS.ChEP)
+	defer cleanupDNS()
+
+	aRcode, aIPs := queryGuestDNS(t, gsDNS, "txt-only.example", dnsmessage.TypeA)
+	if aRcode != dnsmessage.RCodeSuccess || len(aIPs) != 0 {
+		t.Fatalf("expected empty NOERROR (NODATA) for TXT-only A lookup, got rcode=%v ips=%v", aRcode, aIPs)
+	}
+	txtMsg := queryGuestDNSRaw(t, gsDNS, "txt-only.example", dnsmessage.TypeTXT, false)
+	if txtMsg.Header.RCode != dnsmessage.RCodeSuccess || len(txtMsg.Answers) != 1 {
+		t.Fatalf("expected TXT answer for txt-only.example, got rcode=%v answers=%d", txtMsg.Header.RCode, len(txtMsg.Answers))
+	}
+	txtBody, ok := txtMsg.Answers[0].Body.(*dnsmessage.TXTResource)
+	if !ok || len(txtBody.TXT) != 1 || txtBody.TXT[0] != "v=spf1 -all" {
+		t.Fatalf("unexpected TXT resource: %+v", txtMsg.Answers[0].Body)
+	}
+
+	// 2. Chunked Expect: 100-continue upload with Trailer declaration must preserve
+	//    the Trailer header before 100 Continue AND forward the trailer values after
+	//    the chunked body.
+	type trailerCapture struct {
+		announcedTrailer string
+		body             string
+		receivedChecksum string
+	}
+	capCh := make(chan trailerCapture, 1)
+	trLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen trailer server: %v", err)
+	}
+	defer trLn.Close()
+	go func() {
+		c, err := trLn.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		br := bufio.NewReader(c)
+		// Parse headers first so we can verify Trailer is announced BEFORE 100 Continue.
+		req, err := http.ReadRequest(br)
+		if err != nil {
+			return
+		}
+		announcedKeys := make([]string, 0, len(req.Trailer))
+		for k := range req.Trailer {
+			announcedKeys = append(announcedKeys, k)
+		}
+		if _, ok := req.Trailer["X-Checksum"]; !ok {
+			_, _ = io.WriteString(c, "HTTP/1.1 400 Bad Request\r\nContent-Length: 15\r\n\r\nmissing trailer")
+			capCh <- trailerCapture{announcedTrailer: strings.Join(announcedKeys, ",")}
+			return
+		}
+		_, _ = io.WriteString(c, "HTTP/1.1 100 Continue\r\n\r\n")
+		bodyBytes, err := io.ReadAll(req.Body)
+		if err != nil {
+			return
+		}
+		capCh <- trailerCapture{
+			announcedTrailer: strings.Join(announcedKeys, ","),
+			body:             string(bodyBytes),
+			receivedChecksum: req.Trailer.Get("X-Checksum"),
+		}
+		_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\ntrailer-ok")
+	}()
+
+	inspectTrue := true
+	engTr, err := StartEngine(Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "r10-trailer-token",
+		Policy: PolicyConfig{
+			DefaultEgress: "deny",
+			InspectSNI:    &inspectTrue,
+			Egress: []EgressRule{
+				{Action: "allow", Domains: []string{"trailer.example"}, Ports: []int{80}, Protocol: "tcp"},
+			},
+		},
+	}, EngineOptions{
+		SkipQemuLink: true,
+		Resolver: &stubResolver{
+			records: map[string][]net.IP{"trailer.example": {net.ParseIP("93.184.216.34")}},
+		},
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, trLn.Addr().String())
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartEngine trailer: %v", err)
+	}
+	defer engTr.Close()
+
+	gsTr, cleanupTr := buildMockGuestStack(t, engTr.ChEP)
+	defer cleanupTr()
+
+	trCode, trIPs := queryGuestDNS(t, gsTr, "trailer.example", dnsmessage.TypeA)
+	if trCode != dnsmessage.RCodeSuccess || len(trIPs) != 1 {
+		t.Fatalf("DNS trailer.example failed: %v", trCode)
+	}
+
+	cTr, err := gonet.DialTCP(gsTr, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(trIPs[0].As4()), Port: 80}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial trailer upload: %v", err)
+	}
+	defer cTr.Close()
+	_ = cTr.SetDeadline(time.Now().Add(5 * time.Second))
+
+	reqHdr := "POST /upload HTTP/1.1\r\n" +
+		"Host: trailer.example\r\n" +
+		"Expect: 100-continue\r\n" +
+		"Transfer-Encoding: chunked\r\n" +
+		"Trailer: X-Checksum\r\n" +
+		"Connection: close\r\n\r\n"
+	if _, err := io.WriteString(cTr, reqHdr); err != nil {
+		t.Fatalf("write headers: %v", err)
+	}
+
+	brGuest := bufio.NewReader(cTr)
+	interimLine, err := brGuest.ReadString('\n')
+	if err != nil || !strings.Contains(interimLine, "100 Continue") {
+		t.Fatalf("expected 100 Continue after announced Trailer header, got %q err=%v", interimLine, err)
+	}
+	// Consume blank line ending 100 Continue.
+	if _, err := brGuest.ReadString('\n'); err != nil {
+		t.Fatalf("read 100 Continue terminator: %v", err)
+	}
+
+	chunkedBody := "7\r\npayload\r\n0\r\nX-Checksum: sha256=abc123\r\n\r\n"
+	if _, err := io.WriteString(cTr, chunkedBody); err != nil {
+		t.Fatalf("write chunked body + trailer: %v", err)
+	}
+	finalRaw, err := io.ReadAll(brGuest)
+	if err != nil {
+		t.Fatalf("read final response: %v", err)
+	}
+	if !strings.HasSuffix(string(finalRaw), "trailer-ok") {
+		t.Fatalf("expected final 200 trailer-ok, got %q", string(finalRaw))
+	}
+	gotCap := <-capCh
+	if gotCap.announcedTrailer != "X-Checksum" || gotCap.body != "payload" || gotCap.receivedChecksum != "sha256=abc123" {
+		t.Fatalf("unexpected trailer capture: %+v", gotCap)
+	}
+}

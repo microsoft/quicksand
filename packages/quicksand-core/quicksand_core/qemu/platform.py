@@ -654,7 +654,8 @@ def check_qemu_stream_netdev(
             str(module_dir) if module_dir is not None else None,
         )
     except OSError:
-        pass
+        # Best-effort cache-key derivation: still probe the binary when stat/resolve fails.
+        cache_key = None
 
     if cache_key is not None and cache_key in _VERIFIED_STREAM_NETDEV:
         return

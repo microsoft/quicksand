@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2098,6 +2099,14 @@ func writeCanonicalHTTPRequestHeaders(w io.Writer, req *http.Request) error {
 	}
 	if len(req.TransferEncoding) > 0 && strings.EqualFold(req.TransferEncoding[0], "chunked") {
 		buf.WriteString("Transfer-Encoding: chunked\r\n")
+		if len(req.Trailer) > 0 {
+			trailerKeys := make([]string, 0, len(req.Trailer))
+			for k := range req.Trailer {
+				trailerKeys = append(trailerKeys, k)
+			}
+			slices.Sort(trailerKeys)
+			fmt.Fprintf(&buf, "Trailer: %s\r\n", strings.Join(trailerKeys, ", "))
+		}
 	} else if req.ContentLength > 0 || (req.ContentLength == 0 && len(req.Header["Content-Length"]) > 0) {
 		fmt.Fprintf(&buf, "Content-Length: %d\r\n", req.ContentLength)
 	}
@@ -2105,6 +2114,7 @@ func writeCanonicalHTTPRequestHeaders(w io.Writer, req *http.Request) error {
 		"Host":              true,
 		"Transfer-Encoding": true,
 		"Content-Length":    true,
+		"Trailer":           true,
 	}
 	if err := req.Header.WriteSubset(&buf, exclude); err != nil {
 		return err

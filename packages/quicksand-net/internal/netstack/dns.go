@@ -301,18 +301,21 @@ func (d *DNSServer) handleQuery(ctx context.Context, raw []byte, maxUDPBytes int
 
 	// Verify the domain resolves on the host (honoring OS/VPN/split-DNS) using an
 	// absolute FQDN (trailing root dot) so local search domains cannot silently rewrite it.
+	// Note: Go's net.DNSError.IsNotFound conflates NXDOMAIN and NODATA (e.g. an existing
+	// TXT/SRV-only name with no A/AAAA records). Return empty NOERROR (NODATA) rather than
+	// NXDOMAIN so we never poison negative caches for existing non-address names.
 	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	addrs, err := d.resolver.LookupIPAddr(lookupCtx, toFQDN(domain))
 	if err != nil {
 		var dnsErr *net.DNSError
 		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
-			return buildDNSResponse(hdr, q, dnsmessage.RCodeNameError, netip.Addr{})
+			return buildDNSResponse(hdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
 		}
 		return buildDNSResponse(hdr, q, dnsmessage.RCodeServerFailure, netip.Addr{})
 	}
 	if len(addrs) == 0 {
-		return buildDNSResponse(hdr, q, dnsmessage.RCodeNameError, netip.Addr{})
+		return buildDNSResponse(hdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
 	}
 
 	fakeIP, err := d.fakeIPs.Allocate(domain)

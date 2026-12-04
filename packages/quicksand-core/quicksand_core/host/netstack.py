@@ -894,6 +894,15 @@ class HostNetStack:
                 self._policy = _with_ingress(self._policy, tuple(self._policy_ingress.values()))
             return binding
 
+    def _clear_local_ingress_state(self, rule_id: str, *, is_extra: bool) -> None:
+        """Remove a listener from local cached snapshots after confirmed deletion/absence."""
+        removed = self._policy_ingress.pop(rule_id, None)
+        self._managed_policy_ids.discard(rule_id)
+        if is_extra:
+            self._extra_ingress = [r for r in self._extra_ingress if r.id != rule_id]
+        if removed is not None:
+            self._policy = _with_ingress(self._policy, tuple(self._policy_ingress.values()))
+
     async def remove_ingress(self, rule_id: str) -> None:
         """Close and remove an active ingress listener by ID."""
         validate_ingress_id(rule_id, allow_empty=False)
@@ -925,19 +934,17 @@ class HostNetStack:
                         if observed > gen:
                             gen = observed
                             continue
-                    if exc.status_code == 404 and is_extra:
-                        self._extra_ingress = [r for r in self._extra_ingress if r.id != rule_id]
+                    if exc.status_code == 404:
+                        # Absence on the sidecar is confirmed (e.g. a previous DELETE
+                        # succeeded but its response was lost); reconcile local state
+                        # before surfacing the 404.
+                        self._clear_local_ingress_state(rule_id, is_extra=is_extra)
                     raise
                 except BaseException:
                     if is_extra:
                         self._extra_ingress_dirty = True
                     raise
-            removed = self._policy_ingress.pop(rule_id, None)
-            self._managed_policy_ids.discard(rule_id)
-            if is_extra:
-                self._extra_ingress = [r for r in self._extra_ingress if r.id != rule_id]
-            if removed is not None:
-                self._policy = _with_ingress(self._policy, tuple(self._policy_ingress.values()))
+            self._clear_local_ingress_state(rule_id, is_extra=is_extra)
 
     async def list_ingress(self) -> list[IngressBinding]:
         """Return active user-facing ingress listeners."""

@@ -1620,6 +1620,13 @@ assert _td_keys == _bm_keys, (
 # =============================================================================
 
 
+_LEGACY_NETWORK_MODE_TO_POLICY: dict[str, NetworkPolicy] = {
+    "none": NetworkPolicy.NONE,
+    "mounts_only": NetworkPolicy.MOUNTS_ONLY,
+    "full": NetworkPolicy.FULL,
+}
+
+
 class SaveManifest(BaseModel):
     """Manifest stored in a save directory's ``manifest.json``.
 
@@ -1635,6 +1642,37 @@ class SaveManifest(BaseModel):
     base_layer_sha256s: list[str] | None = None
     base_source: Literal["local", "package"] | None = None
     base_path: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_network_config(cls, data: Any) -> Any:
+        """Migrate pre-NetworkPolicy v7 manifests storing ``config.network_mode``."""
+        if not isinstance(data, dict):
+            return data
+        raw_config = data.get("config")
+        if not isinstance(raw_config, dict):
+            return data
+        if "network_mode" not in raw_config and "network_policy" not in raw_config:
+            return data
+
+        migrated = dict(raw_config)
+        legacy_mode = migrated.pop("network_mode", None)
+        legacy_policy = migrated.pop("network_policy", None)
+        if migrated.get("network") is None:
+            if legacy_policy is not None:
+                migrated["network"] = legacy_policy
+            elif legacy_mode is not None:
+                mapped = (
+                    _LEGACY_NETWORK_MODE_TO_POLICY.get(legacy_mode.lower())
+                    if isinstance(legacy_mode, str)
+                    else None
+                )
+                if mapped is None:
+                    raise ValueError(
+                        f"Unsupported legacy config.network_mode {legacy_mode!r} in SaveManifest"
+                    )
+                migrated["network"] = mapped
+        return {**data, "config": migrated}
 
 
 class ImageConfig(BaseModel):

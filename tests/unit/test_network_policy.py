@@ -1949,3 +1949,86 @@ class TestRound6Hardening:
         sb_default = Sandbox(image="alpine")
         sb_default._load_runtime()
         assert checked == [fake_qemu]
+
+    def test_save_manifest_migrates_legacy_v7_network_mode(self, tmp_path: Path):
+        import json
+
+        from quicksand_core import SaveManifest
+        from quicksand_core.qemu.image_resolver import ImageResolver
+
+        base_config = SandboxConfig(image="ubuntu").model_dump(mode="json")
+        base_config.pop("network")
+
+        for legacy_value, expected_policy in (
+            ("none", NetworkPolicy.NONE),
+            ("mounts_only", NetworkPolicy.MOUNTS_ONLY),
+            ("full", NetworkPolicy.FULL),
+        ):
+            payload = {
+                "version": 7,
+                "config": {**base_config, "network_mode": legacy_value},
+            }
+            manifest = SaveManifest.model_validate_json(json.dumps(payload))
+            assert manifest.config.network == expected_policy
+
+        # Direct SandboxConfig construction still rejects removed network_mode.
+        with pytest.raises(ValidationError, match="network_mode"):
+            SandboxConfig.model_validate({**base_config, "network_mode": "mounts_only"})
+
+        # Unknown legacy network_mode fails validation cleanly.
+        with pytest.raises(ValidationError, match=r"Unsupported legacy config\.network_mode"):
+            SaveManifest.model_validate_json(
+                json.dumps({"version": 7, "config": {**base_config, "network_mode": "invalid"}})
+            )
+
+        # End-to-end validate_save() on disk with a legacy v7 manifest.json.
+        save_dir = tmp_path / "legacy-save"
+        overlays = save_dir / "overlays"
+        overlays.mkdir(parents=True)
+        (overlays / "0.qcow2").write_bytes(b"fake-qcow2")
+        (save_dir / "manifest.json").write_text(
+            json.dumps({"version": 7, "config": {**base_config, "network_mode": "full"}})
+        )
+        validated = ImageResolver().validate_save(save_dir)
+        assert validated.version == 7
+        assert validated.config.network == NetworkPolicy.FULL
+
+    @pytest.mark.asyncio
+    async def test_remove_ingress_reconciles_policy_managed_listener_on_404(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from quicksand_core.host.netstack import _NetStackHTTPError
+
+        web_rule = IngressRule(id="web", guest_port=8000, host_port=0)
+        stack = HostNetStack(NetworkPolicy([web_rule]), tmp_path)
+        stack._build_config()
+        stack._control_addr = "127.0.0.1:1"
+        assert [r.id for r in stack.policy.ingress] == ["web"]
+        assert "web" in stack._managed_policy_ids
+
+        calls = 0
+
+        async def fake_request(
+            method: str, path: str, *, json_body: dict | None = None, timeout: float = 10.0
+        ):
+            nonlocal calls
+            assert method == "DELETE" and path == "/ingress/web?policy_generation=1"
+            calls += 1
+            if calls == 1:
+                # First DELETE succeeded on sidecar, but response was lost.
+                raise TimeoutError("lost DELETE response")
+            # Retry confirms absence on sidecar with 404.
+            raise _NetStackHTTPError("not found", status_code=404)
+
+        monkeypatch.setattr(stack, "_request", fake_request)
+
+        with pytest.raises(TimeoutError):
+            await stack.remove_ingress("web")
+        assert [r.id for r in stack.policy.ingress] == ["web"]
+
+        with pytest.raises(_NetStackHTTPError) as exc_info:
+            await stack.remove_ingress("web")
+        assert exc_info.value.status_code == 404
+        assert stack.policy.ingress == ()
+        assert "web" not in stack._policy_ingress
+        assert "web" not in stack._managed_policy_ids
