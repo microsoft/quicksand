@@ -119,7 +119,12 @@ jobs:
           QUICKSAND_NET_REQUIRE_LIVE: "1"
         run: |
           uv venv .venv-net-smoke
-          uv pip install --python .venv-net-smoke dist-net/quicksand_net-*.whl ./packages/quicksand-core ./packages/quicksand-smb ./packages/quicksand pytest pytest-asyncio
+          uv pip install --python .venv-net-smoke --no-sources \
+            dist-net/quicksand_net-*.whl \
+            ./packages/quicksand-core \
+            ./packages/quicksand-smb \
+            packaging pytest pytest-asyncio
+          uv pip install --python .venv-net-smoke --no-deps ./packages/quicksand
           uv run --no-project --python .venv-net-smoke pytest tests/unit/test_network_policy.py -v
 
   detect-net-changes:
@@ -188,13 +193,13 @@ jobs:
       - name: Install VM integration test environment
         run: |
           uv venv .venv-net-int
-          uv pip install --python .venv-net-int \
+          uv pip install --python .venv-net-int --no-sources \
             dist-net/quicksand_net-*.whl \
             ./packages/quicksand-core \
             ./packages/quicksand-smb \
+            packaging pytest pytest-asyncio pytest-timeout
+          uv pip install --python .venv-net-int --no-deps \
             ./packages/quicksand \
-            pytest pytest-asyncio pytest-timeout
-          uv pip install --python .venv-net-int --no-deps --reinstall \
             quicksand-qemu quicksand-kernel quicksand-alpine
       - name: Run network policy and guest-forward VM integration tests
         run: |
