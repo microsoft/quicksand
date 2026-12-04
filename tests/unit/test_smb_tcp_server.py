@@ -1251,7 +1251,7 @@ class TestInProcessHardening:
 
     def test_fd_budget_does_not_mutate_rlimit_and_respects_low_hard_limit(self):
         """create_server_fd_budget never mutates RLIMIT_NOFILE and caps budgets <= 50% of soft."""
-        import resource
+        resource = pytest.importorskip("resource")
 
         from quicksand_smb._files import (
             _default_max_open_fds,
