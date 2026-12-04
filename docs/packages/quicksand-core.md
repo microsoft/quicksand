@@ -92,8 +92,8 @@ asyncio.run(main())
 
 ## Features
 
-- **Zero-Docker OCI booting**: Pulls OCI images (`python:3.12-slim`, `ghcr.io/org/app:v1`, `oci://...`, `docker://...`) directly over HTTPS from Docker Hub, GHCR, MCR, ECR, etc., merges layers in Python, and builds an ext4 rootfs via an ephemeral `quicksand-kernel` VM
-- **On-demand PyPI image wheels (`pypi://`)**: Resolves `pypi://<package>[==<version>]` via installed packages or downloads and caches the wheel under `~/.quicksand/cache/pypi/` without modifying your virtualenv
+- **Zero-Docker OCI booting**: Pulls any OCI image over HTTPS, merges layers in Python, and builds an ext4 rootfs in a one-shot `quicksand-kernel` VM
+- **PyPI image packages (`pypi://`)**: Boot published image wheels on demand, cached under `~/.quicksand/cache/pypi/`
 - **Real VM isolation**: Hypervisor-level isolation (KVM, HVF, WHPX)
 - **Cross-platform**: Linux, macOS, Windows
 - **Streaming commands**: Incremental stdin and output, with backpressure, EOF, and cancellation; direct argv execution for shell-less/distroless images
@@ -105,9 +105,7 @@ asyncio.run(main())
   - io_uring disk AIO (~50% lower latency on Linux)
   - IOThreads for better concurrent disk I/O (all platforms)
 
-All images booted with `quicksand-kernel` (including OCI images
-and current packaged images) automatically include streaming stdin,
-guest-user APIs, argv execution, and native mount/resize syscalls.
+All images include streaming stdin, guest-user APIs, argv execution, and native mount/resize syscalls.
 
 ## For Most Users
 

@@ -17,8 +17,8 @@ hero:
       link: /under-the-hood/
 
 features:
-  - title: 📦 Run Any Container Image in a Real VM
-    details: Pull and boot any container image from Docker Hub, GHCR, or any OCI registry, even distroless or scratch images. No Docker daemon and no root required (~0.6s warm).
+  - title: 📦 Run Any Container
+    details: Boot any Docker or OCI image, even distroless, in a real VM. No Docker daemon, no root.
     link: /user-guide/docker-images
   - title: ⚡ Run Commands
     details: Execute shell or direct argv commands inside a VM and get stdout, stderr, and exit code back.

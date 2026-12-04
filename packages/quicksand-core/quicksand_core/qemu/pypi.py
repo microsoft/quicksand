@@ -638,8 +638,12 @@ def pull_pypi_image(
                                 saved_ver,
                             )
                             return fallback_dir
-                except (OSError, ValueError, RuntimeError):
-                    pass
+                except (OSError, ValueError, RuntimeError) as exc:
+                    logger.debug(
+                        "Offline cache fallback unavailable for %s (%s); raising transport error",
+                        ref,
+                        exc,
+                    )
             raise RuntimeError(
                 f"Failed to query package index for {ref}: {transport_errors[0]}"
             ) from transport_errors[0]

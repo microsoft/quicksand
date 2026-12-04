@@ -573,3 +573,70 @@ class TestImageResolverPypi:
 
         assert ImageResolver._resolve_package_by_name("multi-pkg") is None
         assert ImageResolver._resolve_package_by_name("first") is not None
+
+        # pypi:// also refuses to pick arbitrarily when a distribution has multiple entry points
+        with pytest.raises(RuntimeError, match="Ambiguous installed package"):
+            ImageResolver().resolve("pypi://multi-pkg")
+
+    def test_quicksand_prefix_retry_does_not_match_dist_name(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from quicksand_core.qemu.image_resolver import ResolvedImage
+
+        disk = tmp_path / "installed.qcow2"
+        disk.write_bytes(_make_standalone_qcow2())
+        kernel = tmp_path / "quicksand.kernel"
+        kernel.write_bytes(b"kernel")
+
+        fake_ep = SimpleNamespace(
+            name="custom-ep",
+            dist=SimpleNamespace(name="quicksand-python", version="1.0.0"),
+            load=lambda: SimpleNamespace(
+                resolve=lambda arch=None: ResolvedImage(
+                    name="custom-ep", chain=[disk], kernel=kernel, source="package"
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver.entry_points",
+            lambda group="": [fake_ep] if group == "quicksand.images" else [],
+        )
+        pulled: list[str] = []
+        monkeypatch.setattr(
+            "quicksand_core.qemu.oci.pull_oci_image",
+            lambda ref, **kw: (pulled.append(ref), (_ for _ in ()).throw(RuntimeError("oci")))[1],
+        )
+
+        # Bare "python" or malformed ".python" must NOT hijack via quicksand- prefix + dist match
+        for bad in ("python", "PYTHON", ".python", "-python", "_python"):
+            with pytest.raises(RuntimeError):
+                ImageResolver().resolve(bad)
+        assert "python" in pulled
+
+        # Exact distribution name still matches directly
+        assert ImageResolver().resolve("quicksand-python").chain == [disk]
+
+    def test_installed_pypi_propagates_runtime_error_without_pulling(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _raise_missing_kernel(arch=None):
+            raise RuntimeError("quicksand-kernel is not installed")
+
+        fake_ep = SimpleNamespace(
+            name="alpine",
+            dist=SimpleNamespace(name="quicksand-alpine", version="0.11.1"),
+            load=lambda: SimpleNamespace(resolve=_raise_missing_kernel),
+        )
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver.entry_points",
+            lambda group="": [fake_ep] if group == "quicksand.images" else [],
+        )
+        monkeypatch.setattr(
+            "quicksand_core.qemu.pypi.pull_pypi_image",
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                AssertionError("must not fall back to PyPI on RuntimeError")
+            ),
+        )
+
+        with pytest.raises(RuntimeError, match="quicksand-kernel is not installed"):
+            ImageResolver().resolve("pypi://quicksand-alpine")

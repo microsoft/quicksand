@@ -156,7 +156,7 @@ All configuration is passed as keyword arguments to `Sandbox(...)`:
 
 | Kwarg | Description |
 |-------|-------------|
-| `image` | Required image reference (resolved in order: explicit `docker://` / `oci://` OCI ref, `pypi://` image package, explicit path to a save dir or local image dir, local save/image in `.quicksand/` or `~/.quicksand/`, `quicksand.images` entry points, then schemeless OCI fallback) |
+| `image` | Required image reference. See [Image Resolution Order](docker-images.md#image-resolution-order). |
 | `arch` | Target architecture (e.g., `"amd64"`, `"arm64"`). Auto-detected if `None`. Forces TCG emulation when cross-arch. |
 | `memory` | Memory allocation (e.g., `"512M"`, `"2G"`) |
 | `cpus` | Number of virtual CPUs |
@@ -525,7 +525,7 @@ Image packages register via `quicksand.images` entry points:
 ubuntu = "quicksand_ubuntu:image"
 ```
 
-Image resolution uses these entry points to discover installed packages dynamically. Each provider implements `ImageProvider` (`typing.Protocol`) and returns a `ResolvedImage` (with `name`, `chain`, `kernel`, `initrd`, `guest_arch`, `pristine`, `config`).
+Image resolution uses these entry points to discover installed packages dynamically. Each provider implements `ImageProvider` (`typing.Protocol`) and returns a `ResolvedImage` (with `name`, `chain`, `kernel`, `initrd`, `guest_arch`, `config`).
 
 ### OCI Registry Images
 

@@ -12,7 +12,7 @@ Install Quicksand directly from PyPI (bundled QEMU and `quicksand-kernel` are in
 pip install quick-sandbox
 ```
 
-Pass any OCI image reference directly to `Sandbox` or `quicksand run` (no `docker://` prefix needed):
+Pass any OCI image reference to `Sandbox` or `quicksand run`:
 
 ```python
 import asyncio
@@ -52,12 +52,12 @@ Subsequent launches reuse the cached disk with copy-on-write overlays. For `pyth
 | `ghcr.io/org/app:v1` | GitHub Container Registry |
 | `mcr.microsoft.com/dotnet/runtime:8.0` | Microsoft Container Registry |
 | `alpine@sha256:...` | Digest-pinned (zero network calls once cached) |
-| `oci://alpine` / `docker://alpine` | Explicit OCI scheme (bypasses any local save, local image, or installed package named `alpine`) |
-| `pypi://quicksand-alpine` | Pre-built PyPI image package (uses installed package if matching, otherwise downloads and caches the wheel in `~/.quicksand/cache/pypi/` without modifying your virtualenv) |
+| `oci://alpine` / `docker://alpine` | Docker Hub, skipping local images named `alpine` |
+| `pypi://quicksand-alpine` | PyPI image package, cached in `~/.quicksand/cache/pypi/` |
 | `pypi://quicksand-alpine==0.11.1` | Version-pinned PyPI image package |
 
 ::: tip Offline and deterministic runs
-Pinning a manifest digest (`alpine@sha256:...`) skips registry checks completely once the image is in `~/.quicksand/cache/oci/`. For tag references, if the registry cannot be reached, Quicksand falls back to the last cached digest for that tag. Similarly, `pypi://` refs with an exact version pin (`==`) hit `~/.quicksand/cache/pypi/` offline once cached.
+Pinning a manifest digest (`alpine@sha256:...`) skips registry checks completely once the image is in `~/.quicksand/cache/oci/`. For tag references, if the registry cannot be reached, Quicksand falls back to the last cached digest for that tag. Version-pinned `pypi://...==x.y.z` refs also boot offline once cached.
 :::
 
 ### Private registries
@@ -79,10 +79,10 @@ Container images do not need a shell, init system, `sudo`, or guest utilities:
 
 ### Pre-pulling from Python
 
-To pull and cache an OCI or PyPI image ahead of time (or inspect parsed references), use the helpers exported from `quicksand`:
+Pull and cache images ahead of time with helpers from `quicksand`:
 
 ```python
-from quicksand import parse_oci_ref, pull_oci_image, parse_pypi_ref, pull_pypi_image
+from quicksand import parse_oci_ref, pull_oci_image, pull_pypi_image
 
 ref = parse_oci_ref("python:3.12-slim")
 print(ref.registry, ref.repository, ref.tag)
@@ -122,19 +122,17 @@ quicksand run my-app
 
 Local images are stored in `~/.quicksand/images/<name>/` (or `<workspace>/.quicksand/images/<name>/` with `--workspace`). List or remove them with `quicksand list` and `quicksand clean <name>`.
 
-## OCI Registry vs. PyPI Image Package
+## OCI Image or PyPI Package?
 
-In most cases, **using an OCI container image directly is the best default**:
+Use OCI images directly by default. They need no packaging, work with any registry, and have no size limit.
 
-- **Use an OCI / Docker image directly** (`Sandbox(image="python:3.12-slim")`, `Sandbox(image="ghcr.io/org/app:v1")`) when:
-  - Your image already lives on Docker Hub, GHCR, MCR, ECR, or a private container registry.
-  - The image is large (>100 MB, such as browsers, desktop stacks, or ML toolchains) — PyPI enforces a 100 MB wheel size limit.
-  - You want zero Python packaging overhead and standard container CI / registry auth.
+Package a Dockerfile as a PyPI wheel when you want:
 
-- **Package a Dockerfile as a PyPI wheel** (`pip install my-image` or `Sandbox(image="pypi://my-image")`) when:
-  - **Instant, offline-ready first boot:** The wheel bundles the pre-built ext4 `image.qcow2`, skipping OCI layer downloads and first-boot `mke2fs` conversion completely.
-  - **Lock the VM image inside `pyproject.toml` / `uv.lock`:** A Python library, agent, or benchmark can declare its exact VM environment as a normal Python dependency with no container registry to operate or authenticate against.
-  - **Ship a custom Python API alongside the image:** A wheel can bundle a tailored `Sandbox` subclass (like `AlpineDesktopSandbox`, `AgentSandbox`, or `CuaSandbox`) with custom helpers and defaults versioned in lockstep with the VM disk.
+- **Offline first boot.** The wheel ships a pre-built `image.qcow2`, skipping layer pulls and ext4 conversion.
+- **Lockfile pinning.** Declare the VM image in `pyproject.toml` / `uv.lock` like any other Python dependency.
+- **A custom Python API.** Ship a `Sandbox` subclass (like `AgentSandbox`) versioned with the image.
+
+Public PyPI caps wheels at 100 MB, so use OCI for large images (browsers, ML stacks).
 
 To scaffold a publishable image package:
 

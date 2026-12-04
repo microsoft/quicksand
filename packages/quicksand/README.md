@@ -57,7 +57,7 @@ pip install quicksand-core quicksand-kernel
 
 ### Boot any container image without Docker or root
 
-Boot any container image from Docker Hub, GHCR, or any OCI registry directly (no `docker://` prefix required; `oci://` and `docker://` are also accepted to bypass local names):
+Boot any container image from Docker Hub, GHCR, or any OCI registry:
 
 ```python
 import asyncio
@@ -85,14 +85,14 @@ async with Sandbox(image="gcr.io/distroless/python3-debian12") as sb:
     print(result.stdout)
 ```
 
-You can also boot pre-built PyPI image packages on demand with `pypi://` (cached under `~/.quicksand/cache/pypi/` without modifying your virtualenv):
+Or boot a pre-built image package straight from PyPI:
 
 ```python
 async with Sandbox(image="pypi://quicksand-alpine") as sb:
     result = await sb.execute("cat /etc/os-release")
 ```
 
-See the [Docker & OCI Images guide](docs/user-guide/docker-images.md) for custom Dockerfiles, registry auth, and when to use OCI images directly vs. PyPI image packages.
+See the [Docker & OCI Images guide](docs/user-guide/docker-images.md) for custom Dockerfiles, registry auth, and PyPI image packages.
 
 ### Pre-built images & running commands
 
@@ -199,7 +199,7 @@ Here are the main `Sandbox` configuration options:
 
 ```python
 Sandbox(
-    # OCI ref (python:3.12-slim, oci://..., docker://...), pypi:// package, local/installed image, or save name
+    # OCI ref, pypi:// package, local image, or save name
     image="python:3.12-slim",
     # Guest RAM (default: "512M")
     memory="2G",

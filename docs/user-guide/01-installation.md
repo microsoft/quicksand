@@ -58,7 +58,7 @@ async with Sandbox(image="python:3.12-slim") as sb:
     result = await sb.execute("python3 --version")
     print(result.stdout)
 
-# Or boot a pre-built PyPI image on demand (or pre-installed)
+# Or boot a pre-built image package from PyPI
 async with Sandbox(image="pypi://quicksand-alpine") as sb:
     result = await sb.execute("echo hello")
     print(result.stdout)
@@ -74,7 +74,7 @@ async with Sandbox(image="pypi://quicksand-alpine") as sb:
 
 ### Shared Kernel (`quicksand install kernel`)
 
-`quicksand-kernel` (~15 MB wheel) bundles Alpine's `linux-virt` kernel (~10 MB) and an initramfs (~4 MB) containing `quicksand-init`, the static guest agent, `/sbin/mke2fs`, and virtio/ext4/9p/cifs/desktop kernel modules. Every OCI container image, local build, and shipped image package boots with `quicksand-kernel`.
+`quicksand-kernel` (~15 MB wheel) bundles Alpine's `linux-virt` kernel (~10 MB) and an initramfs (~4 MB) containing `quicksand-init`, the static guest agent, `/sbin/mke2fs`, and virtio/ext4/9p/cifs/desktop kernel modules. Every image boots with `quicksand-kernel`.
 
 ### Pre-built Images
 

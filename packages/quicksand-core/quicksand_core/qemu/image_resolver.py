@@ -25,7 +25,7 @@ import dataclasses
 import hashlib
 import logging
 import struct
-from importlib.metadata import entry_points
+from importlib.metadata import EntryPoint, entry_points
 from pathlib import Path
 
 from .._types import FilePatterns, ImageConfig, LocalImageManifest, ResolvedImage, SaveManifest
@@ -669,23 +669,30 @@ class ImageResolver:
                 try:
                     cwd_root = local_images_root(Path.cwd()).resolve()
                     if image_dir.parent.resolve() == cwd_root:
-                        ep_names = {ep.name for ep in entry_points(group="quicksand.images")}
-                        if image in ep_names or (
-                            not image.startswith("quicksand-") and f"quicksand-{image}" in ep_names
-                        ):
+                        shadows_pkg = bool(self._matching_package_entry_points(image)) or (
+                            not image.startswith("quicksand-")
+                            and bool(
+                                self._matching_package_entry_points(
+                                    f"quicksand-{image}", match_dist=False
+                                )
+                            )
+                        )
+                        if shadows_pkg:
                             logger.warning(
                                 "Workspace local image %s shadows installed package image %r.",
                                 image_dir,
                                 image,
                             )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Skipping workspace-shadowing check for %s: %s", image, exc)
                 return self._resolve_local_image(image_dir, arch=arch)
 
             # 6. Entry points (quicksand.images)
             result = self._resolve_package_by_name(image, arch=arch)
             if result is None and not image.startswith("quicksand-"):
-                result = self._resolve_package_by_name(f"quicksand-{image}", arch=arch)
+                result = self._resolve_package_by_name(
+                    f"quicksand-{image}", arch=arch, match_dist=False
+                )
             if result is not None:
                 # Tag with guest_arch when cross-building
                 if arch is not None:
@@ -1061,16 +1068,14 @@ class ImageResolver:
     # Internal: base image resolution
     # =================================================================
 
-    @classmethod
-    def _resolve_package_by_name(
-        cls, name: str, *, arch: str | None = None
-    ) -> ResolvedImage | None:
-        """Look up a packaged base image by entry-point name or distribution name."""
+    @staticmethod
+    def _matching_package_entry_points(name: str, *, match_dist: bool = True) -> list[EntryPoint]:
+        """Return matching ``quicksand.images`` entry points by entry-point or dist name."""
         from .pypi import _normalize_package_name
 
         all_eps = list(entry_points(group="quicksand.images"))
         candidates = [ep for ep in all_eps if ep.name == name]
-        if not candidates:
+        if not candidates and match_dist:
             normalized = _normalize_package_name(name)
             dist_matches = [
                 ep
@@ -1080,6 +1085,14 @@ class ImageResolver:
             ]
             if len(dist_matches) == 1:
                 candidates = dist_matches
+        return candidates
+
+    @classmethod
+    def _resolve_package_by_name(
+        cls, name: str, *, arch: str | None = None, match_dist: bool = True
+    ) -> ResolvedImage | None:
+        """Look up a packaged base image by entry-point name or distribution name."""
+        candidates = cls._matching_package_entry_points(name, match_dist=match_dist)
 
         last_error: RuntimeError | FileNotFoundError | ValueError | None = None
         for ep in candidates:
@@ -1111,31 +1124,43 @@ class ImageResolver:
         """Look up an already-installed ``quicksand.images`` provider by PyPI distribution name."""
         from .pypi import _normalize_package_name
 
+        matches = []
         for ep in entry_points(group="quicksand.images"):
             dist = getattr(ep, "dist", None)
             if dist is None or _normalize_package_name(dist.name) != package:
                 continue
             if version is not None and dist.version != version:
                 continue
-            try:
-                provider = ep.load()
-                if isinstance(provider, PackagedImageProvider):
-                    result = provider.resolve(arch=arch, allow_auto_install=False)
-                else:
-                    result = provider.resolve(arch=arch)
-                if result.name != ep.name or result.source != "package":
-                    result = dataclasses.replace(result, name=ep.name, source="package")
-                logger.info("Resolved pypi://%s via installed entry point: %s", package, ep.name)
-                return result
-            except Exception:
-                logger.debug(
-                    "Installed package %s could not resolve arch=%s; falling back to PyPI cache",
-                    package,
-                    arch,
-                    exc_info=True,
-                )
-                return None
-        return None
+            matches.append(ep)
+
+        if not matches:
+            return None
+        if len(matches) > 1:
+            names = ", ".join(sorted(ep.name for ep in matches))
+            raise RuntimeError(
+                f"Ambiguous installed package '{package}': multiple quicksand.images "
+                f"entry points found ({names}). Pass the entry-point name directly."
+            )
+
+        ep = matches[0]
+        try:
+            provider = ep.load()
+            if isinstance(provider, PackagedImageProvider):
+                result = provider.resolve(arch=arch, allow_auto_install=False)
+            else:
+                result = provider.resolve(arch=arch)
+            if result.name != ep.name or result.source != "package":
+                result = dataclasses.replace(result, name=ep.name, source="package")
+            logger.info("Resolved pypi://%s via installed entry point: %s", package, ep.name)
+            return result
+        except FileNotFoundError:
+            logger.debug(
+                "Installed package %s missing disk for arch=%s; falling back to PyPI cache",
+                package,
+                arch,
+                exc_info=True,
+            )
+            return None
 
     @classmethod
     def _resolve_base_by_name(cls, name: str, *, arch: str | None = None) -> ResolvedImage | None:

@@ -1,19 +1,8 @@
 # Creating Images
 
-This guide covers authoring publishable PyPI image packages. Before creating a package, decide whether you actually need one or whether booting a container image directly from an OCI registry is simpler.
+This guide covers publishing image packages to PyPI. To run an existing registry image you don't need one: pass it straight to `Sandbox(image="python:3.12-slim")`. See [OCI Image or PyPI Package?](../user-guide/docker-images.md#oci-image-or-pypi-package) to decide.
 
-## When to create a PyPI package vs. use an OCI image directly
-
-| Use case | Recommended approach |
-|----------|----------------------|
-| Running an existing container image (`python:3.12-slim`, `ghcr.io/org/app:v1`) | **OCI image directly** (`Sandbox(image="python:3.12-slim")`) — zero packaging boilerplate, no Docker daemon required at runtime |
-| Shipping a large image (>100 MB: browsers, ML stacks, large toolchains) | **OCI image directly** (or a private PEP 503 index) — public PyPI enforces a 100 MB wheel limit |
-| Instant, offline-ready first boot with no registry pulls or first-boot `mke2fs` conversion | **PyPI image package** — pre-builds `image.qcow2` at wheel build time |
-| Pinning the VM image in `pyproject.toml` / `uv.lock` alongside Python code (no container registry needed) | **PyPI image package** — `pip install my-image` or `Sandbox(image="pypi://my-image==1.0.0")` |
-| Shipping a custom `Sandbox` subclass with defaults and helper methods in lockstep with the VM disk | **PyPI image package** — e.g. `AlpineDesktopSandbox`, `AgentSandbox`, `CuaSandbox` |
-| Iterating on a local `Dockerfile` during development | **`quicksand dev build-image ./Dockerfile --name my-app`** (see [quicksand-image-tools](../packages/quicksand-image-tools.md)) |
-
-All shipped image packages (`quicksand-ubuntu`, `quicksand-alpine`, `quicksand-agent`, `quicksand-cua`, `quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`) are **pristine rootfs packages**: built from a standard `Dockerfile` via `quicksand-image-tools` and booted with the shared `quicksand-kernel` package. Once published to PyPI (or a private PEP 503 index via `QUICKSAND_PYPI_INDEX_URL`), users can either `pip install` the package or boot it directly with `Sandbox(image="pypi://<package-name>")` without modifying their virtualenv.
+All shipped image packages (`quicksand-ubuntu`, `quicksand-alpine`, `quicksand-agent`, `quicksand-cua`, `quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`) are **pristine rootfs packages**: built from a standard `Dockerfile` via `quicksand-image-tools` and booted with `quicksand-kernel`. Once published (to PyPI or a private index via `QUICKSAND_PYPI_INDEX_URL`), users can `pip install` it or boot it with `Sandbox(image="pypi://<name>")`.
 
 ## Prerequisites
 
@@ -78,7 +67,7 @@ asyncio.run(main())
 
 - `docker/Dockerfile` is the VM rootfs definition
 - `__init__.py` exports `image` (a `PackagedImageProvider`) and `QuicksandMylinuxSandbox` (a thin `Sandbox` subclass accepting `**kwargs`)
-- `pyproject.toml` declares `quicksand-core` and `quicksand-kernel` dependencies, registers the `quicksand.images` entry point, and enables `[tool.hatch.build.hooks.quicksand-image]` (provided by `quicksand-image-tools`) to build `images/<arch>/image.qcow2` + `manifest.json` during `uv build`
+- `pyproject.toml` declares dependencies, the `quicksand.images` entry point, and the `quicksand-image` build hook that builds `images/<arch>/image.qcow2` during `uv build`
 
 Reference: `packages/contrib/quicksand-ubuntu/` and `packages/contrib/quicksand-agent/` for complete examples.
 
