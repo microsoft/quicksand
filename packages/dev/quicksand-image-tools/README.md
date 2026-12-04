@@ -155,7 +155,7 @@ Raw mode. Build a Dockerfile to a pristine qcow2 file.
 
 ### `quicksand-image-tools package init <name> [--from IMAGE] [-o DIR]`
 
-Scaffold a publishable pristine image package (`pyproject.toml`, `hatch_build.py`, `__init__.py`, `docker/Dockerfile`). Also available as `quicksand dev scaffold`.
+Scaffold a publishable pristine image package (`pyproject.toml`, `__init__.py`, `docker/Dockerfile`). Also available as `quicksand dev scaffold`.
 
 ## Python API Reference
 

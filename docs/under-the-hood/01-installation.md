@@ -111,8 +111,8 @@ Packages whose platform wheels stay under PyPI's 100 MB limit (`quicksand-alpine
 All shipped image packages (`quicksand-ubuntu`, `quicksand-alpine`, `quicksand-ubuntu-desktop`, `quicksand-alpine-desktop`, `quicksand-agent`, `quicksand-cua`) are standalone pristine rootfs packages that depend on `quicksand-kernel` for the shared Linux kernel and initramfs:
 
 ```
-quicksand_ubuntu/images/
-├── ubuntu-24.04-arm64.qcow2     # Root filesystem (qcow2 format)
+quicksand_ubuntu/images/arm64/
+├── image.qcow2                  # Root filesystem (qcow2 format)
 └── manifest.json                # OCI metadata (ENV, WORKDIR, etc.)
 ```
 

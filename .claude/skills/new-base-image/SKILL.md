@@ -19,18 +19,17 @@ Use the scaffolding tool:
 quicksand dev scaffold quicksand-{name} --from ubuntu:24.04
 ```
 
-This creates `quicksand-{name}/` with a starter `Dockerfile`, `hatch_build.py`, `__init__.py`, and `pyproject.toml`. Customize the Dockerfile and build with `uv build`.
+This creates `quicksand-{name}/` with a starter `Dockerfile`, `__init__.py`, and `pyproject.toml`. Customize the Dockerfile and build with `uv build`.
 
 ## Package Structure
 
 ```
 quicksand-{name}/
-├── pyproject.toml
-├── hatch_build.py              # Calls quicksand_image_tools.build_image() during `uv build`
+├── pyproject.toml              # Enables [tool.hatch.build.hooks.quicksand-image]
 ├── README.md
 └── quicksand_{name}/
     ├── __init__.py             # Python API (resolve_packaged_image + Sandbox subclass)
-    ├── images/                 # Built <name>-<arch>.qcow2 + manifest.json (git-ignored)
+    ├── images/                 # Built <arch>/image.qcow2 + <arch>/manifest.json (git-ignored)
     └── docker/
         ├── Dockerfile
         └── [optional files, e.g. boot script at /etc/quicksand/boot]
@@ -80,30 +79,28 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["quicksand_{name}"]
-exclude = [
-    "quicksand_{name}/docker",
-    "quicksand_{name}/images/*.qcow2",
-    "quicksand_{name}/images/*.buildhash",
-    "quicksand_{name}/images/manifest*.json",
-]
 
-[tool.hatch.build.targets.wheel.hooks.custom]
+[tool.hatch.build.hooks.quicksand-image]
+# Optional hook settings:
+# min-fs-size-mb = 5120
+# forward-python-indexes = true
+# browser-ca-distrust = "chromium"  # or "firefox"
 
 [project.entry-points."quicksand.images"]
 {name} = "quicksand_{name}:image"
 ```
 
-## hatch_build.py
+## Build Hook Plugin
 
-Reference: `packages/contrib/quicksand-ubuntu/hatch_build.py` and `packages/dev/quicksand-image-tools/quicksand_image_tools/scaffold.py`.
+`quicksand-image-tools` registers the `quicksand-image` Hatchling build hook plugin (`quicksand_image_tools/hatch_plugin.py`), so image packages do not need a `hatch_build.py` file.
 
-The build hook calls `set_platform_wheel_tag(...)`; for fat wheels, it builds `<name>-<arch>.qcow2` and `manifest-<arch>.json` with `platform=f"linux/{arch}"` and adds both to `build_data["force_include"]` (mapping `manifest-<arch>.json` to `quicksand_{name}/images/manifest.json`). Pure-wheel builds (`QUICKSAND_PURE_WHEEL=1`) skip building and leave `force_include` untouched so no fat artifacts leak into the `py3-none-any` stub.
+For sdists, the plugin excludes generated disks/manifests while keeping `docker/`. For wheels, it excludes `docker/` and stale `images/` files, calls `set_platform_wheel_tag(...)`, builds `images/<arch>/image.qcow2` and `images/<arch>/manifest.json` with `platform=f"linux/{arch}"`, and adds an atomic snapshot of both via `build_data["force_include"]`. Pure-wheel builds (`QUICKSAND_PURE_WHEEL=1`) skip building and leave `force_include` untouched so no fat artifacts leak into the `py3-none-any` stub.
 
 ## Release
 
 To release a new image package for both x64 and ARM64:
 1. Register its build runners in the root `pyproject.toml` under `[tool.uvr.runners]` (mapping the package to both `ubuntu-24.04` and `ubuntu-24.04-arm`, staying aligned with `uvr_hooks.py`).
-2. `uvr_hooks.py` automatically discovers pure-wheel candidates by scanning `packages/contrib/` for packages with a custom Hatch build hook (`[tool.hatch.build.targets.wheel.hooks.custom]`).
+2. `uvr_hooks.py` automatically discovers pure-wheel candidates by scanning `packages/contrib/` for packages using `[tool.hatch.build.hooks.quicksand-image]` (or a custom wheel hook).
 
 ## Testing
 

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed
+- **quicksand-image-tools / image packages:** Added a reusable `quicksand-image` Hatchling build hook plugin (`[tool.hatch.build.hooks.quicksand-image]`), removing per-package `hatch_build.py` files and manual wheel/sdist `exclude` lists across all 6 shipped image packages and `quicksand dev scaffold`.
+- **quicksand-core / image packages:** Standardized packaged wheel image paths onto `images/<arch>/image.qcow2` and `images/<arch>/manifest.json` (matching the local/OCI directory format, with backwards-compatible fallback in `resolve_packaged_image()` for legacy wheel filenames).
+
 ## [quick-sandbox v0.14.0, quicksand-core v0.15.0, quicksand-kernel v0.1.0, quicksand-image-tools v0.7.0, quicksand-alpine v0.11.0, quicksand-ubuntu v0.11.0, quicksand-alpine-desktop v0.10.0, quicksand-ubuntu-desktop v0.10.0, quicksand-agent v0.5.0, quicksand-cua v0.4.0] - 2026-12-03
 
 Stable release introducing the shared `quicksand-kernel`, Dockerless `docker://` OCI image booting, unified pristine rootfs images, portable single-file `.qsi` archives, and zero-extra default installation (`pip install quick-sandbox` includes `quicksand-kernel` and platform-matched `quicksand-qemu`).

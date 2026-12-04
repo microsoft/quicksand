@@ -16,14 +16,11 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["quicksand_cua"]
-exclude = [
-    "quicksand_cua/docker",
-    "quicksand_cua/images/*.qcow2",
-    "quicksand_cua/images/*.buildhash",
-    "quicksand_cua/images/manifest*.json",
-]
 
-[tool.hatch.build.targets.wheel.hooks.custom]
+[tool.hatch.build.hooks.quicksand-image]
+min-fs-size-mb = 10240
+forward-python-indexes = true
+browser-ca-distrust = "chromium"
 
 [tool.uv.sources]
 quicksand-core = { workspace = true }

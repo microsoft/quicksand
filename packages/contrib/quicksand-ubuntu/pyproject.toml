@@ -16,20 +16,13 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["quicksand_ubuntu"]
-exclude = [
-  "quicksand_ubuntu/docker",
-  "quicksand_ubuntu/images/*.qcow2",
-  "quicksand_ubuntu/images/*.buildhash",
-  "quicksand_ubuntu/images/manifest*.json",
-]
 
-[tool.hatch.build.targets.wheel.hooks.custom]
+[tool.hatch.build.hooks.quicksand-image]
 
 [tool.uv.sources]
 quicksand-core = { workspace = true }
 quicksand-kernel = { workspace = true }
 quicksand-qemu = { workspace = true }
-# Build hook in hatch_build.py builds images if they don't exist
 
 [project.entry-points."quicksand.images"]
 ubuntu = "quicksand_ubuntu:image"

@@ -16,14 +16,10 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["quicksand_ubuntu_desktop"]
-exclude = [
-    "quicksand_ubuntu_desktop/docker",
-    "quicksand_ubuntu_desktop/images/*.qcow2",
-    "quicksand_ubuntu_desktop/images/*.buildhash",
-    "quicksand_ubuntu_desktop/images/manifest*.json",
-]
 
-[tool.hatch.build.targets.wheel.hooks.custom]
+[tool.hatch.build.hooks.quicksand-image]
+min-fs-size-mb = 5120
+browser-ca-distrust = "firefox"
 
 [tool.uv.sources]
 quicksand-core = { workspace = true }

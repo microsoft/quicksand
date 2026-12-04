@@ -16,20 +16,13 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["quicksand_alpine"]
-exclude = [
-  "quicksand_alpine/docker",
-  "quicksand_alpine/images/*.qcow2",
-  "quicksand_alpine/images/*.buildhash",
-  "quicksand_alpine/images/manifest*.json",
-]
 
-[tool.hatch.build.targets.wheel.hooks.custom]
+[tool.hatch.build.hooks.quicksand-image]
 
 [tool.uv.sources]
 quicksand-core = { workspace = true }
 quicksand-kernel = { workspace = true }
 quicksand-qemu = { workspace = true }
-# Build hook in hatch_build.py builds images if they don't exist
 
 [project.entry-points."quicksand.images"]
 alpine = "quicksand_alpine:image"

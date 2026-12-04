@@ -7,8 +7,8 @@ Companion to [Save and Rollback](../user-guide/05-save-and-rollback.md).
 Every sandbox runs on a copy-on-write overlay, never the base image directly.
 
 ```
-base image (read-only)          overlay (read-write)
-ubuntu-24.04-arm64.qcow2  ←──  overlay-1234.qcow2
+base image (read-only)         overlay (read-write)
+arm64/image.qcow2       ←──    overlay-1234.qcow2
 ```
 
 The overlay starts empty. Reads fall through to the base. Writes go to the overlay. This is why sandbox creation is instant. No disk copying is needed.

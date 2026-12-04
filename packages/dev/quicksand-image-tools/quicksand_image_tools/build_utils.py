@@ -74,6 +74,8 @@ def stage_wheel_image(
     manifest_path: Path,
     platform: str,
     log: logging.Logger,
+    arch: str | None = None,
+    project_root: Path | None = None,
     extra_context_files: dict[str, bytes] | None = None,
     forward_python_indexes: bool = False,
     min_fs_size_mb: int | None = None,
@@ -98,7 +100,10 @@ def stage_wheel_image(
     try:
         if snap_root.stat().st_dev != image_path.parent.stat().st_dev:
             # Prefer a same-filesystem root outside the package directory so os.link stays O(1).
-            snap_root = image_path.parent.parent.parent / ".quicksand-wheel-snapshots"
+            fallback_base = (
+                project_root if project_root is not None else image_path.parents[3 if arch else 2]
+            )
+            snap_root = fallback_base / ".quicksand-wheel-snapshots"
             snap_root.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         log.debug("Could not inspect snapshot filesystem; using default snapshot dir", exc_info=exc)
@@ -123,7 +128,8 @@ def stage_wheel_image(
 
     snap_image = snap_dir / image_path.name
     snap_manifest = snap_dir / manifest_path.name
+    wheel_images_dir = f"{pkg_under}/images/{arch}" if arch else f"{pkg_under}/images"
     force_include = build_data.setdefault("force_include", {})
-    force_include[str(snap_image)] = f"{pkg_under}/images/{image_path.name}"
-    force_include[str(snap_manifest)] = f"{pkg_under}/images/manifest.json"
+    force_include[str(snap_image)] = f"{wheel_images_dir}/{image_path.name}"
+    force_include[str(snap_manifest)] = f"{wheel_images_dir}/manifest.json"
     return snap_dir
