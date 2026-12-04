@@ -185,10 +185,13 @@ await sb.revert("before-experiment")  # the VM snaps back to the checkpoint
 
 ### Control a desktop
 
-Desktop images provide a full Xfce4 graphical environment with a browser. Install one with `quicksand install ubuntu-desktop` or `quicksand install alpine-desktop`.
+Desktop images provide a full Xfce4 graphical environment with a browser, published on GHCR (`ghcr.io/microsoft/quicksand/ubuntu-desktop` and `ghcr.io/microsoft/quicksand/alpine-desktop`):
 
 ```python
-async with Sandbox(image="ubuntu-desktop", enable_display=True) as sb:
+async with Sandbox(
+    image="ghcr.io/microsoft/quicksand/ubuntu-desktop",
+    enable_display=True,
+) as sb:
     await sb.screenshot("screen.png")
     await sb.type_text("hello world")
     await sb.press_key(Key.RET)
@@ -225,18 +228,18 @@ Sandbox(
 
 ## Available images
 
-In addition to pulling any container image from an OCI registry (or building from a local Dockerfile), Quicksand ships pre-built standalone pristine rootfs packages that all share the ~15 MB `quicksand-kernel` package at boot:
+In addition to pulling any container image from an OCI registry (or building from a local Dockerfile), Quicksand ships lightweight offline base wheels on PyPI and larger multi-arch OCI images on GHCR:
 
-| Image | Install command | Approx. wheel size | What is it |
-|-------|-----------------|--------------------|------------|
-| `alpine` | `quicksand install alpine` | ~8 MB (PyPI) | Alpine 3.23 headless (fastest boot) |
-| `ubuntu` | `quicksand install ubuntu` | ~48 MB (PyPI) | Ubuntu 24.04 headless |
-| `alpine-desktop` | `quicksand install alpine-desktop` | ~340 MB | Alpine 3.23 + Xfce4 + Chromium |
-| `ubuntu-desktop` | `quicksand install ubuntu-desktop` | ~320 MB | Ubuntu 24.04 + Xfce4 + Firefox ESR |
-| `quicksand-agent` | `quicksand install agent` | ~330 MB | Ubuntu 24.04 + Python 3.12, uv, build-essential, requests, pyyaml, ddgs, markitdown |
-| `quicksand-cua` | `quicksand install cua` | ~770 MB | Ubuntu 24.04 + Python 3.12, Xvfb, x11vnc, noVNC, Playwright, Chromium |
+| Image | Reference / install | Distribution | What is it |
+|-------|---------------------|--------------|------------|
+| `alpine` | `pip install 'quick-sandbox[alpine]'` | PyPI (~8 MB) | Alpine 3.23 headless (fastest boot) |
+| `ubuntu` | `pip install 'quick-sandbox[ubuntu]'` | PyPI (~48 MB) | Ubuntu 24.04 headless |
+| `alpine-desktop` | `ghcr.io/microsoft/quicksand/alpine-desktop` | GHCR (OCI) | Alpine 3.23 + Xfce4 + Chromium |
+| `ubuntu-desktop` | `ghcr.io/microsoft/quicksand/ubuntu-desktop` | GHCR (OCI) | Ubuntu 24.04 + Xfce4 + Firefox ESR |
+| `agent` | `ghcr.io/microsoft/quicksand/agent` | GHCR (OCI) | Ubuntu 24.04 + Python 3.12, uv, build-essential, requests, pyyaml, ddgs, markitdown |
+| `cua` | `ghcr.io/microsoft/quicksand/cua` | GHCR (OCI) | Ubuntu 24.04 + Python 3.12, Xvfb, x11vnc, noVNC, Playwright, Chromium |
 
-`quicksand-alpine`, `quicksand-ubuntu`, and `quicksand-kernel` are well under PyPI's 100 MB wheel limit and install directly from PyPI. Larger desktop, agent, and CUA wheels (>100 MB) are hosted on GitHub Releases and downloaded automatically via `quicksand install` or on first use.
+All images share the ~15 MB `quicksand-kernel` package at boot. Packages under PyPI's 100 MB limit (`quicksand-alpine`, `quicksand-ubuntu`, `quicksand-kernel`, `quicksand-qemu`) ship as PyPI wheels; larger (>100 MB) environments are published as multi-arch OCI images on GHCR and require no extra `pip install`.
 
 ## Building from source
 

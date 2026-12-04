@@ -18,16 +18,7 @@ pip install 'quick-sandbox[alpine,ubuntu]'
 
 This installs the core Python library, CLI, `quicksand-kernel`, and bundled `quicksand-qemu` on supported platforms (macOS ARM64, Linux x86_64/ARM64, Windows x86_64/ARM64). On those platforms, no system QEMU installation is needed.
 
-Packages whose platform wheels fit under PyPI's 100 MB limit (`quicksand-qemu`,
-`quicksand-kernel`, `quicksand-alpine`, and `quicksand-ubuntu`) publish full
-platform wheels directly to PyPI. Larger image packages (>100 MB:
-`quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`, `quicksand-agent`, and
-`quicksand-cua`) are published to PyPI as small stubs and download their full
-platform wheel on first use from the
-[Quicksand index](https://microsoft.github.io/quicksand/simple/). Both automatic
-downloads and `quicksand install` require `pip` in that Python environment
-(`uv venv --seed` when using uv). Use the CLI to fetch images before first use. Set
-`QUICKSAND_AUTO_INSTALL=0` to disable automatic image downloads.
+All Python packages (`quick-sandbox`, `quicksand-core`, `quicksand-qemu`, `quicksand-kernel`, `quicksand-smb`, `quicksand-alpine`, and `quicksand-ubuntu`) fit under PyPI's 100 MB wheel limit and install directly from PyPI. Larger pre-built environments (>100 MB: `alpine-desktop`, `ubuntu-desktop`, `agent`, and `cua`) are published as multi-arch OCI images on GHCR (`ghcr.io/microsoft/quicksand/<name>`), so you can pass them directly to `Sandbox(image=...)` with no extra `pip install`.
 
 To declare it as a dependency in your `pyproject.toml`:
 
@@ -78,19 +69,18 @@ async with Sandbox(image="pypi://quicksand-alpine") as sb:
 
 ### Pre-built Images
 
-| Image | CLI alias | Approx. wheel size | PyPI / Releases | Display |
-|-------|-----------|--------------------|-----------------|---------|
-| `alpine` | `alpine` | ~8 MB | Direct PyPI wheel | No |
-| `ubuntu` | `ubuntu` | ~48 MB | Direct PyPI wheel | No |
-| `alpine-desktop` | `alpine-desktop` | ~340 MB | PyPI stub + GitHub Releases | Yes |
-| `ubuntu-desktop` | `ubuntu-desktop` | ~320 MB | PyPI stub + GitHub Releases | Yes |
-| `quicksand-agent` | `agent` | ~330 MB | PyPI stub + GitHub Releases | No |
-| `quicksand-cua` | `cua` | ~770 MB | PyPI stub + GitHub Releases | No |
+| Image | Reference / install | Distribution | Display |
+|-------|---------------------|--------------|---------|
+| `alpine` | `pip install 'quick-sandbox[alpine]'` | PyPI wheel (~8 MB) | No |
+| `ubuntu` | `pip install 'quick-sandbox[ubuntu]'` | PyPI wheel (~48 MB) | No |
+| `alpine-desktop` | `ghcr.io/microsoft/quicksand/alpine-desktop` | GHCR OCI image | Yes |
+| `ubuntu-desktop` | `ghcr.io/microsoft/quicksand/ubuntu-desktop` | GHCR OCI image | Yes |
+| `agent` | `ghcr.io/microsoft/quicksand/agent` | GHCR OCI image | No |
+| `cua` | `ghcr.io/microsoft/quicksand/cua` | GHCR OCI image | No |
 
-`quicksand install` accepts multiple names, for example
-`quicksand install qemu ubuntu alpine`.
+`quicksand install` accepts multiple package aliases, for example `quicksand install qemu ubuntu alpine`.
 
-Alpine is smaller and boots faster. Ubuntu has a larger package ecosystem. Desktop images add a graphical Xfce4 environment for screenshot/keyboard/mouse interaction. The agent sandbox images are pre-configured agent environments with Python 3.12, browser automation tools, and common AI agent dependencies. All shipped images are standalone pristine rootfs packages that depend on `quicksand-kernel` at boot.
+Alpine is smaller and boots faster. Ubuntu has a larger package ecosystem. Desktop images add a graphical Xfce4 environment for screenshot/keyboard/mouse interaction. The `agent` and `cua` GHCR images provide pre-configured Python 3.12 and browser automation environments. All shipped images boot with `quicksand-kernel`.
 
 ## Verify the installation
 

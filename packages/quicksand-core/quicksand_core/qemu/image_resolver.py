@@ -293,7 +293,7 @@ def resolve_packaged_image(
     """Resolve a packaged rootfs image at ``images/<arch>/image.qcow2``.
 
     Args:
-        name: Logical image name (e.g. ``"alpine"``, ``"quicksand-agent"``).
+        name: Logical image name (e.g. ``"alpine"``, ``"ubuntu"``).
         package_name: Distribution package name for auto-install fallback.
         images_dir: Path to the package's ``images/`` directory.
         arch: Target image architecture (``"amd64"`` or ``"arm64"``). Defaults to host.

@@ -11,9 +11,8 @@ image packages only need declarative configuration in ``pyproject.toml``::
 For sdist builds the hook excludes built image artifacts while keeping
 ``docker/`` so users can still build from source. For wheel builds it excludes
 ``docker/`` and any stale files under ``images/``, tags the wheel for the
-target platform (unless ``QUICKSAND_PURE_WHEEL=1``), and stages an isolated
-``images/{arch}/image.qcow2`` + ``images/{arch}/manifest.json`` snapshot via
-``force_include``.
+target platform, and stages an isolated ``images/{arch}/image.qcow2`` +
+``images/{arch}/manifest.json`` snapshot via ``force_include``.
 """
 
 from __future__ import annotations

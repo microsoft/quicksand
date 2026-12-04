@@ -183,36 +183,27 @@ def test_scaffold_creates_pristine_image_package(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("runner", "retag_expected", "pure_expected"),
+    ("runner", "retag_expected"),
     [
-        (["ubuntu-24.04"], True, True),
-        (["ubuntu-24.04-arm"], True, False),
-        (["self-hosted", "macos", "arm64"], False, False),
-        (["macos-15"], False, False),
-        (["windows-2025"], False, False),
-        (["windows-11-arm"], False, False),
+        (["ubuntu-24.04"], True),
+        (["ubuntu-24.04-arm"], True),
+        (["self-hosted", "macos", "arm64"], False),
+        (["macos-15"], False),
+        (["windows-2025"], False),
+        (["windows-11-arm"], False),
     ],
 )
-def test_release_wheel_hooks_follow_the_build_runner(
-    monkeypatch, runner, retag_expected, pure_expected
-):
+def test_release_wheel_hooks_follow_the_build_runner(monkeypatch, runner, retag_expected):
     import uvr_hooks
 
     monkeypatch.setenv("UVR_RUNNER", json.dumps(runner))
-    with (
-        patch.object(uvr_hooks, "_retag_wheels") as retag,
-        patch.object(uvr_hooks, "_build_pure_wheels") as pure,
-    ):
+    with patch.object(uvr_hooks, "_retag_wheels") as retag:
         uvr_hooks.Hooks().post_build()
 
     if retag_expected:
         retag.assert_called_once_with(Path("dist"))
     else:
         retag.assert_not_called()
-    if pure_expected:
-        pure.assert_called_once_with(Path("dist"))
-    else:
-        pure.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -439,21 +430,6 @@ def test_quicksand_image_hatch_hook_warns_on_large_wheel(tmp_path):
     hook, app = _make("sdist")
     hook.finalize("standard", {}, str(large_whl))
     app.display_warning.assert_not_called()
-
-
-def test_discover_contrib_packages_finds_all_six_image_packages():
-    import uvr_hooks
-
-    found = uvr_hooks._discover_contrib_packages()
-    expected = {
-        "quicksand_alpine",
-        "quicksand_ubuntu",
-        "quicksand_alpine_desktop",
-        "quicksand_ubuntu_desktop",
-        "quicksand_agent",
-        "quicksand_cua",
-    }
-    assert expected.issubset(found.keys())
 
 
 def test_context_hash_tracks_dockerfile_and_file_mode(tmp_path):
@@ -2014,10 +1990,9 @@ def test_scaffold_rejects_reserved_shipped_image_name(tmp_path):
 def test_desktop_boot_hooks_avoid_cookie_in_argv_and_signal_ready():
     """Desktop boot hooks pass X11 cookie via stdin, clear machine-id, and signal desktop-ready."""
     repo_root = Path(__file__).resolve().parents[2]
-    for pkg in ("quicksand-alpine-desktop", "quicksand-ubuntu-desktop"):
-        mod = pkg.replace("-", "_")
-        boot = (repo_root / "packages/contrib" / pkg / mod / "docker/boot").read_text()
-        dockerfile = (repo_root / "packages/contrib" / pkg / mod / "docker/Dockerfile").read_text()
+    for image_name in ("alpine-desktop", "ubuntu-desktop"):
+        boot = (repo_root / "images" / image_name / "boot").read_text()
+        dockerfile = (repo_root / "images" / image_name / "Dockerfile").read_text()
         assert 'xauth -f "$XAUTH_FILE" source -' in boot
         assert 'xauth -f "$XAUTH_FILE" add' not in boot
         assert 'grep -q "$COOKIE"' not in boot
@@ -2030,12 +2005,10 @@ def test_desktop_boot_hooks_avoid_cookie_in_argv_and_signal_ready():
 
 @pytest.mark.asyncio
 async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(monkeypatch):
-    """Generic Sandbox and desktop subclasses wait for desktop readiness and clean up safely."""
+    """Sandbox(enable_display=True) waits for desktop readiness across OCI/local/package images."""
     from types import SimpleNamespace
 
-    from quicksand_alpine_desktop import AlpineDesktopSandbox
     from quicksand_core import Sandbox
-    from quicksand_ubuntu_desktop import UbuntuDesktopSandbox
 
     def _wire_fake_boot(sb, resolved_name: str, source: str):
         async def _noop(*a, **kw):
@@ -2056,13 +2029,21 @@ async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(mon
         monkeypatch.setattr(sb, "_verify_live_base_after_boot", lambda: None)
         monkeypatch.setattr(sb, "_post_boot_setup", _noop)
 
-    for sb, expected_name in (
-        (UbuntuDesktopSandbox(image="saved-gui", save="existing"), "ubuntu-desktop"),
-        (AlpineDesktopSandbox(image="saved-gui", save="existing"), "alpine-desktop"),
-        (Sandbox(image="ubuntu-desktop", enable_display=True), "ubuntu-desktop"),
-        (Sandbox(image="alpine-desktop", enable_display=True), "alpine-desktop"),
+    for sb, expected_name, source in (
+        (
+            Sandbox(image="ghcr.io/microsoft/quicksand/ubuntu-desktop", enable_display=True),
+            "ubuntu-desktop",
+            "oci",
+        ),
+        (
+            Sandbox(image="ghcr.io/microsoft/quicksand/alpine-desktop", enable_display=True),
+            "alpine-desktop",
+            "oci",
+        ),
+        (Sandbox(image="ubuntu-desktop", enable_display=True), "ubuntu-desktop", "local"),
+        (Sandbox(image="alpine-desktop", enable_display=True), "alpine-desktop", "package"),
     ):
-        _wire_fake_boot(sb, expected_name, "package")
+        _wire_fake_boot(sb, expected_name, source)
         cleaned_up = False
         saved = False
 
@@ -2078,6 +2059,7 @@ async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(mon
 
         async def _fake_exec_ok(cmd, _timeouts=seen_timeouts, **kwargs):
             assert "/run/quicksand/desktop-ready" in cmd
+            assert "__QUICKSAND_DESKTOP_WAIT_SKIPPED__" in cmd
             _timeouts.append(kwargs["timeout"])
             return SimpleNamespace(exit_code=0, stdout="", stderr="")
 
@@ -2101,19 +2083,19 @@ async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(mon
         assert cleaned_up
         assert not saved
 
-    # Local shadows must not require the shipped desktop-ready sentinel.
-    skip_sb = UbuntuDesktopSandbox()
-    _wire_fake_boot(skip_sb, "ubuntu-desktop", "local")
-    exec_called = False
+    # Images without a desktop boot hook or without /bin/sh skip cleanly instead of failing.
+    for fake_result in (
+        SimpleNamespace(exit_code=0, stdout="__QUICKSAND_DESKTOP_WAIT_SKIPPED__\n", stderr=""),
+        SimpleNamespace(exit_code=-1, stdout="", stderr="No such file or directory: /bin/sh"),
+    ):
+        skip_sb = Sandbox(image="alpine:3.23", enable_display=True)
+        _wire_fake_boot(skip_sb, "alpine-3.23", "oci")
 
-    async def _unexpected_exec(*a, **kw):
-        nonlocal exec_called
-        exec_called = True
-        return SimpleNamespace(exit_code=0, stdout="", stderr="")
+        async def _fake_skip(cmd, _res=fake_result, **kwargs):
+            return _res
 
-    monkeypatch.setattr(skip_sb, "execute", _unexpected_exec)
-    await skip_sb.start()
-    assert not exec_called
+        monkeypatch.setattr(skip_sb, "execute", _fake_skip)
+        await skip_sb.start()
 
 
 def test_build_image_in_context_new_output_dir_hits_cache_on_second_run(tmp_path, monkeypatch):
@@ -2191,15 +2173,6 @@ def test_scaffold_excludes_generated_disks_from_sdist_and_wheels(tmp_path, monke
         or ".quicksand-wheel-snapshots" in n
         for n in sdist_names
     )
-
-    monkeypatch.setenv("QUICKSAND_PURE_WHEEL", "1")
-    pure_whl = next(WheelBuilder(str(dest)).build(directory=str(tmp_path / "pure")))
-    assert "py3-none-any.whl" in pure_whl
-    with zipfile.ZipFile(pure_whl) as zf:
-        pure_names = zf.namelist()
-    assert not any("/docker/" in n or "/images/" in n for n in pure_names)
-
-    monkeypatch.delenv("QUICKSAND_PURE_WHEEL")
 
     def _fake_build(dockerfile, *, output_path, manifest_path, snapshot_dir, **kwargs):
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3426,9 +3399,9 @@ def test_uvr_hooks_validate_wheel_sizes_rejects_oversized_github_asset(tmp_path)
     ok_whl.write_bytes(b"x" * 100)
     uvr_hooks._validate_wheel_sizes(tmp_path, max_bytes=1024)
 
-    big_whl = tmp_path / "quicksand_cua-0.1.0-py3-none-manylinux_2_17_x86_64.whl"
+    big_whl = tmp_path / "quicksand_big-0.1.0-py3-none-manylinux_2_17_x86_64.whl"
     big_whl.write_bytes(b"x" * 1024)
-    with pytest.raises(RuntimeError, match="exceed GitHub Release asset limit"):
+    with pytest.raises(RuntimeError, match="exceed PyPI per-file limit"):
         uvr_hooks._validate_wheel_sizes(tmp_path, max_bytes=1024)
 
 

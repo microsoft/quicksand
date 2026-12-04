@@ -31,12 +31,12 @@ KERNEL_PKG = REPO / "packages" / "quicksand-kernel"
 
 _DESKTOP_SPECS = {
     "ubuntu-desktop": (
-        REPO / "packages" / "contrib" / "quicksand-ubuntu-desktop" / "quicksand_ubuntu_desktop",
+        REPO / "images" / "ubuntu-desktop",
         5 * 1024,
         firefox_ca_distrust_files,
     ),
     "alpine-desktop": (
-        REPO / "packages" / "contrib" / "quicksand-alpine-desktop" / "quicksand_alpine_desktop",
+        REPO / "images" / "alpine-desktop",
         5 * 1024,
         chromium_ca_distrust_files,
     ),
@@ -73,13 +73,14 @@ def fresh_kernel() -> str:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("image_name", ["ubuntu-desktop", "alpine-desktop"])
 async def test_shipped_desktop_boots_authenticated_xfce_session(
-    fresh_kernel: str, image_name: str
+    fresh_kernel: str, image_name: str, tmp_path: Path
 ) -> None:
     """Checkout desktop images emit desktop-ready and serve authenticated X11/WM as quicksand."""
-    pkg_dir, min_fs_size_mb, trust_fn = _DESKTOP_SPECS[image_name]
-    images_dir = pkg_dir / "images" / fresh_kernel
+    docker_dir, min_fs_size_mb, trust_fn = _DESKTOP_SPECS[image_name]
+    workspace = tmp_path / "ws"
+    images_dir = workspace / ".quicksand" / "images" / image_name
     build_image(
-        pkg_dir / "docker" / "Dockerfile",
+        docker_dir / "Dockerfile",
         output_path=images_dir / "image.qcow2",
         manifest_path=images_dir / "manifest.json",
         min_fs_size_mb=min_fs_size_mb,
@@ -88,7 +89,7 @@ async def test_shipped_desktop_boots_authenticated_xfce_session(
         log=logging.getLogger(image_name),
     )
 
-    async with Sandbox(image=image_name, enable_display=True) as sb:
+    async with Sandbox(image=image_name, workspace=workspace, enable_display=True) as sb:
         res = await sb.execute(
             "test -f /run/quicksand/desktop-ready "
             "&& test -S /tmp/.X11-unix/X0 "

@@ -60,10 +60,7 @@ export default withMermaid(
             { text: 'quicksand-smb', link: '/packages/quicksand-smb' },
             { text: 'quicksand-ubuntu', link: '/packages/quicksand-ubuntu' },
             { text: 'quicksand-alpine', link: '/packages/quicksand-alpine' },
-            { text: 'quicksand-ubuntu-desktop', link: '/packages/quicksand-ubuntu-desktop' },
-            { text: 'quicksand-alpine-desktop', link: '/packages/quicksand-alpine-desktop' },
-            { text: 'quicksand-agent', link: '/packages/quicksand-agent' },
-            { text: 'quicksand-cua', link: '/packages/quicksand-cua' },
+            { text: 'OCI Images (GHCR)', link: '/packages/oci-images' },
             { text: 'quicksand-image-tools', link: '/packages/quicksand-image-tools' },
             { text: 'quicksand-build-tools', link: '/packages/quicksand-build-tools' },
             { text: 'quicksand-gh-runners', link: '/packages/quicksand-gh-runners' },
@@ -135,10 +132,7 @@ export default withMermaid(
             items: [
               { text: 'quicksand-ubuntu', link: '/packages/quicksand-ubuntu' },
               { text: 'quicksand-alpine', link: '/packages/quicksand-alpine' },
-              { text: 'quicksand-ubuntu-desktop', link: '/packages/quicksand-ubuntu-desktop' },
-              { text: 'quicksand-alpine-desktop', link: '/packages/quicksand-alpine-desktop' },
-              { text: 'quicksand-agent', link: '/packages/quicksand-agent' },
-              { text: 'quicksand-cua', link: '/packages/quicksand-cua' },
+              { text: 'OCI Images (GHCR)', link: '/packages/oci-images' },
             ],
           },
           {

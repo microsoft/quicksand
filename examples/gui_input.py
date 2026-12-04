@@ -1,9 +1,9 @@
 """GUI input and screenshot example for quicksand.
 
 Demonstrates QEMU's built-in VNC display with QMP input injection using
-the Ubuntu Desktop image (Xorg + Xfce4 via `/etc/quicksand/boot`).
+the Ubuntu Desktop GHCR OCI image (Xorg + Xfce4 via `/etc/quicksand/boot`).
 
-  - UbuntuDesktopSandbox boots directly into an Xfce4 desktop
+  - Boots directly into an Xfce4 desktop from ghcr.io/microsoft/quicksand/ubuntu-desktop
   - sb.screenshot() captures the guest framebuffer via QMP screendump
   - sb.type_text() and sb.press_key() inject keyboard events
   - sb.mouse_move() and sb.mouse_click() control the pointer
@@ -13,14 +13,12 @@ To watch live, connect any VNC viewer:
     vncviewer 127.0.0.1:<sb.vnc_port>
 
 Run with: uv run python examples/gui_input.py
-Requires: pip install quick-sandbox[ubuntu-desktop]
 """
 
 import asyncio
 from pathlib import Path
 
-from quicksand import Key
-from quicksand_ubuntu_desktop import UbuntuDesktopSandbox
+from quicksand import Key, Sandbox
 
 SCREENSHOTS_DIR = Path(".quicksand/gui-screenshots")
 
@@ -35,7 +33,12 @@ async def main() -> None:
     SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
 
     print("Starting desktop sandbox...")
-    async with UbuntuDesktopSandbox(memory="1G", cpus=2) as sb:
+    async with Sandbox(
+        image="ghcr.io/microsoft/quicksand/ubuntu-desktop",
+        enable_display=True,
+        memory="1G",
+        cpus=2,
+    ) as sb:
         print(f"VNC: 127.0.0.1:{sb.vnc_port}  (connect any VNC viewer to watch live)")
 
         # Verify guest agent works

@@ -72,7 +72,7 @@ class TestRunPipInstall:
             captured["argv"] = argv
             return _DummyCompleted(0)
 
-        reqs = [Requirement("quicksand-qemu"), Requirement("quicksand-cua")]
+        reqs = [Requirement("quicksand-qemu"), Requirement("quicksand-ubuntu")]
         with patch("quicksand.cli.install.subprocess.run", side_effect=fake_run):
             rc = _run_pip_install(reqs)
 
@@ -84,7 +84,7 @@ class TestRunPipInstall:
         assert argv[idx + 1] == "https://microsoft.github.io/quicksand/simple/"
         eidx = argv.index("--extra-index-url")
         assert argv[eidx + 1] == "https://pypi.org/simple/"
-        assert argv[-2:] == ["quicksand-qemu", "quicksand-cua"]
+        assert argv[-2:] == ["quicksand-qemu", "quicksand-ubuntu"]
 
     def test_forwards_specifiers(self):
         captured: dict = {}

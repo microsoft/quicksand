@@ -51,7 +51,7 @@ RUN apt-get update --error-on=any && apt-get install -y --no-install-recommends 
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /tmp/*
 
-# Staged by the quicksand-image Hatch build hook via browser-ca-distrust (not checked into docker/).
+# Staged at build time by scripts/ci/build_oci_image.py via browser_trust (not checked into images/).
 COPY quicksand-ca-distrust.cfg /usr/lib/firefox-esr/quicksand-ca-distrust.cfg
 COPY quicksand-ca-distrust.js /usr/lib/firefox-esr/defaults/pref/quicksand-ca-distrust.js
 COPY xorg.conf /etc/X11/xorg.conf

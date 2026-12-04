@@ -195,13 +195,8 @@ class Sandbox(
 
             t = time.perf_counter()
             await self._post_boot_setup()
-            if (
-                self.config.enable_display
-                and self._image is not None
-                and self._image.source == "package"
-                and self._image.name in {"ubuntu-desktop", "alpine-desktop"}
-            ):
-                await self._wait_for_shipped_desktop(check_boot_hook=self._image.is_save)
+            if self.config.enable_display and self._image is not None:
+                await self._wait_for_shipped_desktop(check_boot_hook=True)
             timing.post_boot_s = round(time.perf_counter() - t, 4)
 
             self._boot_timing = timing
@@ -215,9 +210,10 @@ class Sandbox(
         """Wait until the guest Xfce desktop session on :0 is ready."""
         budget = float(self.boot_timeout) if timeout is None else float(timeout)
         ticks = max(1, int(budget * 10))
-        # Restored saves may have disabled (chmod -x) or replaced /etc/quicksand/boot
-        # with a custom session that does not emit the stock Xfce marker; only wait
-        # when the hook is an executable regular file referencing that marker.
+        # Only wait when /etc/quicksand/boot is an executable regular file
+        # referencing /run/quicksand/desktop-ready (covers GHCR desktop OCI
+        # images, local desktop builds, and restored saves while skipping
+        # headless, custom, or distroless images).
         guard = (
             "[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ] "
             "&& grep -q /run/quicksand/desktop-ready /etc/quicksand/boot 2>/dev/null "
@@ -232,10 +228,12 @@ class Sandbox(
             f"[ $i -ge {ticks} ] && exit 1; sleep 0.1; i=$((i + 1)); done",
             timeout=max(5.0, budget + 5.0),
         )
-        if check_boot_hook and "__QUICKSAND_DESKTOP_WAIT_SKIPPED__" in result.stdout:
+        if check_boot_hook and (
+            result.exit_code == -1 or "__QUICKSAND_DESKTOP_WAIT_SKIPPED__" in result.stdout
+        ):
             logger.debug(
-                "Skipped shipped desktop readiness wait for restored save "
-                "(custom or non-executable /etc/quicksand/boot)"
+                "Skipped desktop readiness wait "
+                "(no shell or /etc/quicksand/boot does not signal desktop-ready)"
             )
             return
         if result.exit_code != 0:

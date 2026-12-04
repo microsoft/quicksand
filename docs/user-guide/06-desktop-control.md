@@ -8,13 +8,13 @@ Desktop sandboxes give agents a full graphical Linux environment. This includes 
 
 ```python
 async with Sandbox(
-    image="ubuntu-desktop",   # or "alpine-desktop"
-    enable_display=True,       # Required for GUI interaction
+    image="ghcr.io/microsoft/quicksand/ubuntu-desktop",  # or alpine-desktop
+    enable_display=True,                                  # Required for GUI interaction
 ) as sb:
     await sb.screenshot("screen.png")
 ```
 
-Both `image` and `enable_display=True` are needed. Headless images (`"ubuntu"`, `"alpine"`) don't have a desktop environment installed.
+Both a desktop image and `enable_display=True` are needed. Headless images (`"ubuntu"`, `"alpine"`) don't have a desktop environment installed.
 
 ## Screenshots
 
@@ -88,8 +88,8 @@ print(f"VNC port: {sb.vnc_port}")
 
 | Image | Desktop | Browser | Boot |
 |-------|---------|---------|------|
-| `alpine-desktop` | Xorg + Xfce4 | Chromium | `quicksand-init` |
-| `ubuntu-desktop` | Xorg + Xfce4 | Firefox ESR | `quicksand-init` |
+| `ghcr.io/microsoft/quicksand/alpine-desktop` | Xorg + Xfce4 | Chromium | `quicksand-init` |
+| `ghcr.io/microsoft/quicksand/ubuntu-desktop` | Xorg + Xfce4 | Firefox ESR | `quicksand-init` |
 
 Both auto-login (no password prompt) and use software rendering.
 

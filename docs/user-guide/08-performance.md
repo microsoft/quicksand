@@ -10,10 +10,10 @@ Measured with `quicksand benchmark -n 5` on macOS ARM64 (Apple M3 Max, HVF):
 |-------|----------|----------|
 | `alpine` | 0.37s | 0.45s |
 | `ubuntu` | 0.88s | 0.91s |
-| `alpine-desktop` | 0.47s | 0.54s |
-| `ubuntu-desktop` | 0.90s | 0.96s |
-| `quicksand-agent` | 0.91s | 0.92s |
-| `quicksand-cua` | 0.85s | 1.01s |
+| `ghcr.io/microsoft/quicksand/alpine-desktop` (warm) | 0.47s | 0.54s |
+| `ghcr.io/microsoft/quicksand/ubuntu-desktop` (warm) | 0.90s | 0.96s |
+| `ghcr.io/microsoft/quicksand/agent` (warm) | 0.91s | 0.92s |
+| `ghcr.io/microsoft/quicksand/cua` (warm) | 0.85s | 1.01s |
 
 For OCI registry images pulled without Docker, the first launch includes pulling layers over HTTPS and formatting the ext4 disk in a one-shot `quicksand-kernel` VM, after which the disk is cached under `~/.quicksand/cache/oci/`:
 
