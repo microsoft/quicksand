@@ -950,6 +950,53 @@ func (pe *PolicyEngine) EvaluateDomain(domain, proto string, port uint16) Decisi
 	}
 }
 
+// IsAddrInSubnetOrNAT64 reports whether addr (unmapped) or any IPv4 address
+// embedded inside addr via IPv6 transition/NAT64 mechanisms (RFC 6052 well-known,
+// configured/discovered NAT64 prefixes, 6to4, Teredo, or IPv4-compatible IPv6)
+// falls inside subnet.
+func (pe *PolicyEngine) IsAddrInSubnetOrNAT64(addr netip.Addr, subnet netip.Prefix) bool {
+	if !addr.IsValid() || !subnet.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	if subnet.Contains(addr) {
+		return true
+	}
+	if !addr.Is6() || !subnet.Addr().Is4() {
+		return false
+	}
+	b := addr.As16()
+	switch {
+	case nat64WellKnown.Contains(addr) || ipv4Compat.Contains(addr):
+		v4 := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+		return subnet.Contains(v4)
+	case sixToFour.Contains(addr):
+		v4 := netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
+		return subnet.Contains(v4)
+	case teredoPrefix.Contains(addr):
+		clientV4 := netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]})
+		serverV4 := netip.AddrFrom4([4]byte{b[4], b[5], b[6], b[7]})
+		return subnet.Contains(clientV4) || subnet.Contains(serverV4)
+	}
+	pe.mu.RLock()
+	defer pe.mu.RUnlock()
+	for _, nat64 := range pe.nat64Prefixes {
+		if nat64.Contains(addr) {
+			if v4, ok := extractRFC6052IPv4(addr, nat64.Bits()); ok && subnet.Contains(v4) {
+				return true
+			}
+		}
+	}
+	for _, nat64 := range pe.discoveredNAT64 {
+		if nat64.Contains(addr) {
+			if v4, ok := extractRFC6052IPv4(addr, nat64.Bits()); ok && subnet.Contains(v4) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (pe *PolicyEngine) isPrivateAddrLocked(addr netip.Addr) bool {
 	return isPrivateAddrWithNAT64(addr, pe.nat64Prefixes, pe.discoveredNAT64)
 }
@@ -1047,6 +1094,7 @@ func (pe *PolicyEngine) EvaluateDirectIPWithHost(
 	isLoopback := pe.isHostLoopbackAddrLocked(addr)
 
 	seenDomainDeny := false
+	seenDomainAllow := false
 	for i, r := range pe.rules {
 		if !r.matchesProtoPort(proto, port) {
 			continue
@@ -1075,7 +1123,7 @@ func (pe *PolicyEngine) EvaluateDirectIPWithHost(
 						Reason:               "matched egress CIDR allow rule",
 						RuleIndex:            i,
 						ExplicitCIDRAllow:    true,
-						UninspectedCIDRAllow: !seenDomainDeny,
+						UninspectedCIDRAllow: !seenDomainDeny && !seenDomainAllow,
 					}
 				}
 			}
@@ -1084,6 +1132,10 @@ func (pe *PolicyEngine) EvaluateDirectIPWithHost(
 			if !isLoopback && (!pe.blockPrivate || !isPriv) {
 				return Decision{Allowed: true, Reason: "matched egress domain allow rule", RuleIndex: i}
 			}
+			// An earlier matching domain allow rule means the flow is domain-scoped
+			// and must still satisfy L7 inspection even if a later explicit CIDR rule
+			// authorizes the resolved private/loopback IP.
+			seenDomainAllow = true
 		}
 	}
 

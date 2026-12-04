@@ -415,7 +415,7 @@ class TestInProcessHardening:
                 srv._stopping.set()
                 raise TimeoutError
 
-        def _fake_serve(conn, config, config_path=None):
+        def _fake_serve(conn, config, config_path=None, **_kwargs):
             served.set()
 
         try:
@@ -869,3 +869,328 @@ class TestInProcessHardening:
             assert len(session.tree_map) == 3
         finally:
             session.handles.close_all()
+
+    def test_per_server_fd_budget_isolates_sandboxes_and_tracks_live_rlimit(self):
+        """Per-sandbox child budgets share a global cap without cross-sandbox starvation."""
+        from quicksand_smb._files import OpenFileBudget
+
+        live_limit = [4]
+        parent = OpenFileBudget(limit_fn=lambda: live_limit[0])
+        server_a = OpenFileBudget(limit=2, parent=parent)
+        server_b = OpenFileBudget(limit=2, parent=parent)
+
+        assert parent.limit == 4
+        assert server_a.acquire()
+        assert server_a.acquire()
+        # Server A hit its own cap (2) — cannot steal Server B's headroom.
+        assert not server_a.acquire()
+        assert parent.in_use == 2
+
+        # Server B can still acquire its own slots.
+        assert server_b.acquire()
+        assert server_b.acquire()
+        assert parent.in_use == 4
+
+        # Raising the underlying dynamic limit immediately takes effect without restart.
+        live_limit[0] = 6
+        assert parent.limit == 6
+        server_c = OpenFileBudget(limit=2, parent=parent)
+        assert server_c.acquire()
+        assert parent.in_use == 5
+
+        server_a.release()
+        server_a.release()
+        server_b.release()
+        server_b.release()
+        server_c.release()
+        assert server_a.in_use == 0
+        assert server_b.in_use == 0
+        assert server_c.in_use == 0
+        assert parent.in_use == 0
+
+    def test_compound_preflight_rejects_mutating_write_and_close_before_dispatch(self, tmp_path):
+        """Over-budget compound WRITE and CLOSE fail before mutating state."""
+        from quicksand_smb import _serve_loop
+        from quicksand_smb._config import ShareConfig, SMBConfig
+        from quicksand_smb._files import FILE_OPEN, OpenFileBudget
+        from quicksand_smb._protocol import ERROR_RESPONSE_SIZE, split_compound
+        from quicksand_smb._status import STATUS_INSUFFICIENT_RESOURCES, STATUS_SUCCESS
+
+        target = tmp_path / "keep.txt"
+        target.write_bytes(b"original")
+        config = SMBConfig(shares={"SHARE": ShareConfig(host_path=str(tmp_path), readonly=False)})
+
+        def _hdr(
+            cmd: int,
+            *,
+            msg_id: int,
+            next_cmd: int = 0,
+            flags: int = 0,
+            tree_id: int = 0,
+        ) -> bytes:
+            return struct.pack(
+                "<4sHHIHHIIQIIQ16s",
+                SMB2_MAGIC,
+                64,
+                0,
+                0,
+                cmd,
+                1,
+                flags,
+                next_cmd,
+                msg_id,
+                0,
+                tree_id,
+                1,
+                b"\x00" * 16,
+            )
+
+        def _pad8(msg: bytes) -> bytes:
+            pad = (-len(msg)) & 7
+            return msg + (b"\x00" * pad)
+
+        def _chain(msgs: list[bytes]) -> bytes:
+            out = bytearray()
+            for idx, msg in enumerate(msgs):
+                if idx < len(msgs) - 1:
+                    padded = bytearray(_pad8(msg))
+                    struct.pack_into("<I", padded, 20, len(padded))
+                    out.extend(padded)
+                else:
+                    out.extend(msg)
+            return bytes(out)
+
+        unc = r"\\10.0.2.100\SHARE".encode("utf-16-le")
+        tc_msg = (
+            _hdr(Command.TREE_CONNECT, msg_id=1)
+            + struct.pack("<HHHH", 9, 0, 64 + 8, len(unc))
+            + unc
+        )
+        name_bytes = "keep.txt".encode("utf-16-le")
+        create_body = (
+            struct.pack(
+                "<HBBIqQIIIIIHHII",
+                57,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0xC0000000,
+                0,
+                7,
+                FILE_OPEN,
+                0,
+                64 + 56,
+                len(name_bytes),
+                0,
+                0,
+            )
+            + name_bytes
+        )
+        create_msg = _hdr(Command.CREATE, msg_id=2, flags=0x04, tree_id=0xFFFFFFFF) + create_body
+        echo_msg = _hdr(Command.ECHO, msg_id=10) + struct.pack("<HH", 4, 0)
+        write_payload = b"MUTATED!"
+        write_body = (
+            struct.pack(
+                "<HHIQ16sIIHHI",
+                49,
+                64 + 48,
+                len(write_payload),
+                0,
+                b"\x00" * 16,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+            + write_payload
+        )
+        close_body = struct.pack("<HHI16s", 24, 0, 0, b"\x00" * 16)
+        read_body_tpl = struct.pack("<HBBIQ16sIIIHH", 49, 0, 0, 8, 0, b"\x00" * 16, 0, 0, 0, 0, 0)
+
+        frames_out: list[bytes] = []
+        step = [0]
+        captured_fid = [b"\x00" * 16]
+        captured_tid = [0]
+
+        def _read_fn() -> bytes:
+            s = step[0]
+            step[0] += 1
+            if s == 0:
+                return _chain([tc_msg, create_msg])
+            if s == 1:
+                fid = captured_fid[0]
+                tid = captured_tid[0]
+                wb = write_body[:16] + fid + write_body[32:]
+                cb = close_body[:8] + fid
+                w_msg = _hdr(Command.WRITE, msg_id=12, tree_id=tid) + wb
+                c_msg = _hdr(Command.CLOSE, msg_id=13, tree_id=tid) + cb
+                # With max_response_size = 4 * 72 = 288:
+                # ECHO(0) -> 72 padded, ECHO(1) -> 72 padded, leaving avail == 72 for WRITE (80)
+                # and avail == 72 for CLOSE (124). Both must fail preflight BEFORE _dispatch.
+                return _chain([echo_msg, echo_msg, w_msg, c_msg])
+            if s == 2:
+                fid = captured_fid[0]
+                tid = captured_tid[0]
+                rb = read_body_tpl[:16] + fid + read_body_tpl[32:]
+                return _hdr(Command.READ, msg_id=14, tree_id=tid) + rb
+            raise EOFError
+
+        def _write_fn(data: bytes) -> None:
+            frames_out.append(data)
+            if len(frames_out) == 1:
+                parts = split_compound(data)
+                captured_tid[0] = struct.unpack_from("<I", parts[0], 36)[0]
+                captured_fid[0] = parts[1][64 + 64 : 64 + 80]
+
+        budget = OpenFileBudget(limit=4)
+        _serve_loop(
+            _read_fn,
+            _write_fn,
+            config,
+            fd_budget=budget,
+            max_response_size=4 * ERROR_RESPONSE_SIZE,  # 288 bytes
+        )
+
+        assert len(frames_out) == 3
+        frame2_parts = split_compound(frames_out[1])
+        assert len(frame2_parts) == 4
+        assert struct.unpack_from("<I", frame2_parts[0], 8)[0] == STATUS_SUCCESS
+        assert struct.unpack_from("<I", frame2_parts[1], 8)[0] == STATUS_SUCCESS
+        assert struct.unpack_from("<I", frame2_parts[2], 8)[0] == STATUS_INSUFFICIENT_RESOURCES
+        assert struct.unpack_from("<I", frame2_parts[3], 8)[0] == STATUS_INSUFFICIENT_RESOURCES
+
+        # Frame 3 READ on the SAME handle must succeed and return the unmodified bytes
+        # (proving CLOSE did not close the handle and WRITE did not overwrite the file).
+        assert struct.unpack_from("<I", frames_out[2], 8)[0] == STATUS_SUCCESS
+        assert frames_out[2][64 + 16 :] == b"original"
+        assert target.read_bytes() == b"original"
+        assert budget.in_use == 0
+
+    def test_query_info_preflight_uses_output_buffer_length_at_offset_4(self):
+        """_max_expected_response_size reads QUERY_INFO OutputBufferLength at payload offset 4."""
+        from quicksand_smb import _max_expected_response_size
+        from quicksand_smb._protocol import SMB2_HEADER_SIZE, SMBRequest, parse_header
+
+        hdr = _smb_header(Command.QUERY_INFO)
+        # StructureSize(41), InfoType(1), FileInfoClass(4), OutputBufferLength(4096),
+        # InputBufferOffset(0), Reserved(0), InputBufferLength(0), ...
+        payload = struct.pack("<HBBIHHIII16s", 41, 1, 4, 4096, 0, 0, 0, 0, 0, b"\x00" * 16)
+        req = SMBRequest(header=parse_header(hdr), payload=payload, raw=hdr + payload)
+
+        assert _max_expected_response_size(req, pad_to_8=False) == SMB2_HEADER_SIZE + 8 + 4096
+
+    def test_directory_enumeration_mid_scan_oserror_returns_error_not_eof(self, tmp_path):
+        """Mid-scan scandir OSError returns an SMB error, frees fd_budget, and avoids EOF."""
+        import errno as errno_mod
+
+        from quicksand_smb._files import HandleInfo, HandleManager, OpenFileBudget
+        from quicksand_smb._protocol import SMBRequest, parse_header
+        from quicksand_smb._query import (
+            FILE_ID_BOTH_DIRECTORY_INFORMATION,
+            SMB2_RESTART_SCANS,
+            handle_query_directory,
+        )
+        from quicksand_smb._status import STATUS_ACCESS_DENIED, STATUS_UNSUCCESSFUL
+
+        (tmp_path / "good.txt").write_text("hi")
+
+        class _FailingScandir:
+            def __init__(self, err_no: int) -> None:
+                self._real = os.scandir(str(tmp_path))
+                self._yielded = 0
+                self._err_no = err_no
+                self.closed = False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                if self._yielded == 0:
+                    self._yielded += 1
+                    return next(self._real)
+                raise OSError(self._err_no, "simulated directory read failure")
+
+            def close(self) -> None:
+                self.closed = True
+                self._real.close()
+
+        budget = OpenFileBudget(limit=2)
+        hm = HandleManager(fd_budget=budget)
+        fid = hm.allocate(HandleInfo(fd=-1, path=tmp_path, is_dir=True, tree_id=1, readonly=True))
+        shares = {"SHARE": {"host_path": str(tmp_path), "readonly": True}}
+        tree_map = {1: "SHARE"}
+
+        def _make_qdir(flags: int = 0) -> SMBRequest:
+            hdr = _smb_header(Command.QUERY_DIRECTORY)
+            body = struct.pack(
+                "<HBBI16sHHI",
+                33,
+                FILE_ID_BOTH_DIRECTORY_INFORMATION,
+                flags,
+                0,
+                fid,
+                64 + 32,
+                0,
+                65536,
+            )
+            return SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body)
+
+        try:
+            failing_eio = _FailingScandir(errno_mod.EIO)
+            with patch("quicksand_smb._query.os.scandir", return_value=failing_eio):
+                resp = handle_query_directory(_make_qdir(), hm, shares, tree_map)
+            assert struct.unpack_from("<I", resp, 8)[0] == STATUS_UNSUCCESSFUL
+            assert failing_eio.closed
+            assert budget.in_use == 0
+
+            # Subsequent call without SMB2_RESTART_SCANS must keep reporting the error,
+            # NOT STATUS_NO_MORE_FILES.
+            resp2 = handle_query_directory(_make_qdir(), hm, shares, tree_map)
+            assert struct.unpack_from("<I", resp2, 8)[0] == STATUS_UNSUCCESSFUL
+
+            # Restart with EACCES maps to STATUS_ACCESS_DENIED and releases fd_budget.
+            failing_eacces = _FailingScandir(errno_mod.EACCES)
+            with patch("quicksand_smb._query.os.scandir", return_value=failing_eacces):
+                resp3 = handle_query_directory(
+                    _make_qdir(flags=SMB2_RESTART_SCANS), hm, shares, tree_map
+                )
+            assert struct.unpack_from("<I", resp3, 8)[0] == STATUS_ACCESS_DENIED
+            assert failing_eacces.closed
+            assert budget.in_use == 0
+        finally:
+            hm.close_all()
+        assert budget.in_use == 0
+
+    def test_serve_loop_skips_frame_hex_when_debug_disabled(self, tmp_path):
+        """_serve_loop avoids hex-encoding raw SMB frames when DEBUG logging is disabled."""
+        import logging
+
+        import quicksand_smb
+        from quicksand_smb import _serve_loop
+        from quicksand_smb._config import SMBConfig
+
+        class _NoHexBytes(bytes):
+            def hex(self, *args, **kwargs):
+                raise AssertionError("raw.hex() must not be called when DEBUG logging is off")
+
+        echo_frame = _NoHexBytes(_smb_header(Command.ECHO) + struct.pack("<HH", 4, 0))
+        sent = [False]
+
+        def _read_fn() -> bytes:
+            if sent[0]:
+                raise EOFError
+            sent[0] = True
+            return echo_frame
+
+        responses: list[bytes] = []
+        old_level = quicksand_smb.logger.level
+        quicksand_smb.logger.setLevel(logging.WARNING)
+        try:
+            _serve_loop(_read_fn, responses.append, SMBConfig(shares={}))
+        finally:
+            quicksand_smb.logger.setLevel(old_level)
+
+        assert len(responses) == 1

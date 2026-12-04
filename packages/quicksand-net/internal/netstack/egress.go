@@ -346,9 +346,24 @@ func (h *EgressHandler) registerFlow(f *activeFlow) func() {
 	}
 }
 
+// isGuestSubnetCandidate reports whether ip (or an embedded IPv4 address via
+// NAT64/6to4/Teredo/IPv4-compatible IPv6) falls inside the reserved virtual
+// guest subnet. Non-forwarded traffic must never reach the host dialer for
+// addresses in this range, even when block_private is disabled.
+func (h *EgressHandler) isGuestSubnetCandidate(ip netip.Addr) bool {
+	if !ip.IsValid() || !h.guestSubnet.IsValid() {
+		return false
+	}
+	return h.policy.IsAddrInSubnetOrNAT64(ip, h.guestSubnet)
+}
+
 // isFlowAllowed re-evaluates an existing or pending flow against the current policy.
 func (h *EgressHandler) isFlowAllowed(f *activeFlow) bool {
 	l7Host, dstIP := f.getState()
+
+	if dstIP.IsValid() && h.isGuestSubnetCandidate(dstIP) {
+		return false
+	}
 
 	if f.domain != "" {
 		if dstIP.IsValid() {
@@ -498,9 +513,9 @@ func (h *EgressHandler) HandleTCP(r *tcp.ForwarderRequest) {
 	}
 
 	// 1b. Fail closed for any other destination in the guest virtual subnet
-	// (including gateway 10.0.2.2) so traffic never leaks onto the host's real
-	// network even under NetworkPolicy.FULL.
-	if h.guestSubnet.IsValid() && h.guestSubnet.Contains(dstIP) {
+	// (including gateway 10.0.2.2 and IPv6 transition/NAT64 encodings) so traffic
+	// never leaks onto the host's real network even under NetworkPolicy.FULL.
+	if h.isGuestSubnetCandidate(dstIP) {
 		h.policy.RecordEvent(NetworkEvent{
 			Direction: "egress",
 			Protocol:  "tcp",
@@ -1193,6 +1208,10 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 	hasDomainCandidate := false
 	var blockedReason string
 	for _, ip := range resolvedAddrs {
+		if h.isGuestSubnetCandidate(ip) {
+			blockedReason = "resolved IP falls inside reserved guest virtual subnet"
+			continue
+		}
 		candDec := h.policy.EvaluateDomainAndIP(domain, ip, "tcp", port)
 		if !candDec.Allowed {
 			blockedReason = candDec.Reason
@@ -1220,6 +1239,10 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 			return true
 		}
 		h.ensureNAT64Discovery(dialCtx, []netip.Addr{ip})
+		if h.isGuestSubnetCandidate(ip) {
+			blockedReason = "resolved IP falls inside reserved guest virtual subnet"
+			continue
+		}
 		liveDec := h.policy.EvaluateDomainAndIP(domain, ip, "tcp", port)
 		if !liveDec.Allowed || !liveDec.UninspectedCIDRAllow {
 			if liveDec.Allowed {
@@ -2174,10 +2197,10 @@ func (h *EgressHandler) HandleUDP(r *udp.ForwarderRequest) bool {
 	dstPort := id.LocalPort
 
 	// Fail closed for destinations in the guest virtual subnet (including
-	// gateway 10.0.2.2) so traffic never leaks onto the host's real network
-	// even under NetworkPolicy.FULL. (DNS on 10.0.2.3:53 is handled by the
-	// dedicated DNS listener before this forwarder runs.)
-	if h.guestSubnet.IsValid() && h.guestSubnet.Contains(dstIP) {
+	// gateway 10.0.2.2 and IPv6 transition/NAT64 encodings) so traffic never leaks
+	// onto the host's real network even under NetworkPolicy.FULL. (DNS on
+	// 10.0.2.3:53 is handled by the dedicated DNS listener before this forwarder runs.)
+	if h.isGuestSubnetCandidate(dstIP) {
 		h.policy.RecordEvent(NetworkEvent{
 			Direction: "egress",
 			Protocol:  "udp",
@@ -2424,6 +2447,10 @@ func (h *EgressHandler) dialDomainSafe(
 			return nil, netip.Addr{}, "revoked by concurrent policy update", ctx.Err()
 		}
 		h.ensureNAT64Discovery(ctx, []netip.Addr{ip})
+		if h.isGuestSubnetCandidate(ip) {
+			blockedReason = "resolved IP falls inside reserved guest virtual subnet"
+			continue
+		}
 		dec := h.policy.EvaluateDomainAndIP(domain, ip, network, port)
 		if !dec.Allowed {
 			blockedReason = dec.Reason

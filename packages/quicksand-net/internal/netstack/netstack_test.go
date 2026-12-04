@@ -5177,3 +5177,199 @@ func TestRound12Hardening(t *testing.T) {
 		}
 	})
 }
+
+func TestRound13Hardening(t *testing.T) {
+	// 1. DNS-resolved candidates inside the guest virtual subnet (including NAT64
+	//    encodings) are blocked in dialDomainSafe, tryDialExplicitCIDRDomainTCP,
+	//    and isFlowAllowed even under NetworkPolicy.FULL (block_private=false).
+	t.Run("DNSResolvedGuestSubnetDenied", func(t *testing.T) {
+		var dialTargets []string
+		var mu sync.Mutex
+		recordDial := func(_ context.Context, _ string, addr string) (net.Conn, error) {
+			mu.Lock()
+			dialTargets = append(dialTargets, addr)
+			mu.Unlock()
+			return nil, errors.New("unexpected host dial to guest virtual subnet")
+		}
+
+		blockFalse := false
+		inspectTrue := true
+		resolver := &stubResolver{records: map[string][]net.IP{
+			"gateway.example": {net.ParseIP("10.0.2.2")},
+			"nat64gw.example": {net.ParseIP("64:ff9b::10.0.2.2")},
+			"cidr-gw.example": {net.ParseIP("10.0.2.15")},
+		}}
+
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r13-subnet",
+			Policy: PolicyConfig{
+				DefaultEgress: "allow",
+				BlockPrivate:  &blockFalse,
+				InspectSNI:    &inspectTrue,
+				Egress: []EgressRule{
+					{Action: "allow", CIDRs: []string{"10.0.2.0/24"}, Ports: []int{443}, Protocol: "tcp"},
+				},
+			},
+		}, EngineOptions{
+			SkipQemuLink: true,
+			Resolver:     resolver,
+			DialContext:  recordDial,
+		})
+		if err != nil {
+			t.Fatalf("StartEngine guest subnet test: %v", err)
+		}
+		defer eng.Close()
+
+		// Direct dialDomainSafe for v4 and NAT64 guest subnet IPs must fail without dialing.
+		for _, host := range []string{"gateway.example", "nat64gw.example"} {
+			flow := &activeFlow{proto: "tcp", domain: host, dstPort: 443}
+			conn, _, reason, derr := eng.Egress.dialDomainSafe(context.Background(), flow, "tcp", host, 443, false, "")
+			if conn != nil || derr == nil {
+				t.Fatalf("expected dialDomainSafe(%s) to be blocked, got conn=%v err=%v", host, conn, derr)
+			}
+			if !strings.Contains(reason, "guest virtual subnet") {
+				t.Fatalf("expected guest virtual subnet reason for %s, got %q", host, reason)
+			}
+		}
+
+		// isFlowAllowed defense-in-depth rejects both IPv4 and NAT64 guest subnet dstIPs.
+		for _, ipStr := range []string{"10.0.2.2", "64:ff9b::10.0.2.2"} {
+			f := &activeFlow{proto: "tcp", domain: "gateway.example", dstIP: netip.MustParseAddr(ipStr), dstPort: 443}
+			if eng.Egress.isFlowAllowed(f) {
+				t.Fatalf("expected isFlowAllowed to deny guest subnet dstIP %s", ipStr)
+			}
+		}
+
+		// Explicit-CIDR domain TCP fast-path must also reject 10.0.2.15 without dialing.
+		gs, cleanup := buildMockGuestStack(t, eng.ChEP)
+		defer cleanup()
+
+		rc, ips := queryGuestDNS(t, gs, "cidr-gw.example", dnsmessage.TypeA)
+		if rc != dnsmessage.RCodeSuccess || len(ips) != 1 {
+			t.Fatalf("DNS cidr-gw.example: %v", rc)
+		}
+		c, derr := gonet.DialTCP(gs, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ips[0].As4()), Port: 443}, ipv4.ProtocolNumber)
+		if derr == nil {
+			_ = c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+			var b [1]byte
+			_, _ = c.Read(b[:])
+			_ = c.Close()
+		}
+
+		mu.Lock()
+		gotDials := append([]string(nil), dialTargets...)
+		mu.Unlock()
+		if len(gotDials) != 0 {
+			t.Fatalf("expected zero host dials for guest virtual subnet targets, got %v", gotDials)
+		}
+	})
+
+	// 2. EvaluateDomain and EvaluateDomainAndIP agree on UninspectedCIDRAllow when
+	//    block_private=true and a private/loopback CIDR allow appears AFTER an
+	//    earlier matching domain allow rule: both require L7 inspection (so an
+	//    existing uninspected UDP/443 flow is revoked just like a new one is denied),
+	//    whereas putting the CIDR allow BEFORE the domain allow permits uninspected CIDR.
+	t.Run("EvaluateDomainAndIPAgreeOnUninspectedCIDRAllowOrder", func(t *testing.T) {
+		blockTrue := true
+		inspectTrue := true
+		peDomFirst, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "deny",
+			BlockPrivate:  &blockTrue,
+			InspectSNI:    &inspectTrue,
+			Egress: []EgressRule{
+				{Action: "allow", Domains: []string{"*.example.com"}, Ports: []int{443}, Protocol: "udp"},
+				{Action: "allow", CIDRs: []string{"10.0.0.0/8"}, Ports: []int{443}, Protocol: "udp"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine domain-first: %v", err)
+		}
+
+		domDec := peDomFirst.EvaluateDomain("svc.example.com", "udp", 443)
+		privDec := peDomFirst.EvaluateDomainAndIP("svc.example.com", netip.MustParseAddr("10.1.2.3"), "udp", 443)
+		directDec := peDomFirst.EvaluateDirectIPWithHost(netip.MustParseAddr("10.1.2.3"), "", "udp", 443)
+
+		if !domDec.Allowed || domDec.HasUninspectedCIDRAllow {
+			t.Fatalf("expected EvaluateDomain to keep HasUninspectedCIDRAllow=false, got %+v", domDec)
+		}
+		if !privDec.Allowed || !privDec.ExplicitCIDRAllow || privDec.UninspectedCIDRAllow {
+			t.Fatalf("expected EvaluateDomainAndIP to clear UninspectedCIDRAllow after earlier domain allow, got %+v", privDec)
+		}
+		if !directDec.Allowed || !directDec.UninspectedCIDRAllow {
+			t.Fatalf("expected direct-IP flow (no domain) to keep UninspectedCIDRAllow=true, got %+v", directDec)
+		}
+
+		// Live revalidation must agree with fresh admission: existing uninspected
+		// UDP/443 domain flow is revoked once inspect_sni=true, while a direct-IP
+		// UDP/443 flow matching the CIDR allow survives.
+		egDomFirst := NewEgressHandler(peDomFirst, nil, nil, nil, EgressOptions{})
+		defer egDomFirst.CloseAll()
+		if egDomFirst.isFlowAllowed(&activeFlow{proto: "udp", domain: "svc.example.com", dstIP: netip.MustParseAddr("10.1.2.3"), dstPort: 443}) {
+			t.Fatal("expected uninspected domain UDP/443 flow to be revoked when domain allow precedes private CIDR allow")
+		}
+		if !egDomFirst.isFlowAllowed(&activeFlow{proto: "udp", dstIP: netip.MustParseAddr("10.1.2.3"), dstPort: 443}) {
+			t.Fatal("expected direct-IP UDP/443 flow matching CIDR allow to survive")
+		}
+
+		// Reversing the order (CIDR allow BEFORE domain allow) grants UninspectedCIDRAllow
+		// consistently in both fresh admission and live revalidation.
+		peCIDRFirst, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "deny",
+			BlockPrivate:  &blockTrue,
+			InspectSNI:    &inspectTrue,
+			Egress: []EgressRule{
+				{Action: "allow", CIDRs: []string{"10.0.0.0/8"}, Ports: []int{443}, Protocol: "udp"},
+				{Action: "allow", Domains: []string{"*.example.com"}, Ports: []int{443}, Protocol: "udp"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine cidr-first: %v", err)
+		}
+		domFirstCIDR := peCIDRFirst.EvaluateDomain("svc.example.com", "udp", 443)
+		privFirstCIDR := peCIDRFirst.EvaluateDomainAndIP("svc.example.com", netip.MustParseAddr("10.1.2.3"), "udp", 443)
+		if !domFirstCIDR.HasUninspectedCIDRAllow || !privFirstCIDR.UninspectedCIDRAllow {
+			t.Fatalf("expected CIDR-first order to grant UninspectedCIDRAllow in both paths: dom=%+v priv=%+v", domFirstCIDR, privFirstCIDR)
+		}
+		egCIDRFirst := NewEgressHandler(peCIDRFirst, nil, nil, nil, EgressOptions{})
+		defer egCIDRFirst.CloseAll()
+		if !egCIDRFirst.isFlowAllowed(&activeFlow{proto: "udp", domain: "svc.example.com", dstIP: netip.MustParseAddr("10.1.2.3"), dstPort: 443}) {
+			t.Fatal("expected CIDR-first domain UDP/443 flow to survive revalidation")
+		}
+	})
+
+	// 3. Control HTTP server disables HTTP keep-alives and closes connections after
+	//    responding (including unauthenticated 401s) so idle clients cannot pin FDs.
+	t.Run("ControlServerDisablesKeepAlive", func(t *testing.T) {
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r13-control-secret",
+			Policy:        PolicyConfig{DefaultEgress: "deny"},
+		}, EngineOptions{SkipQemuLink: true})
+		if err != nil {
+			t.Fatalf("StartEngine control test: %v", err)
+		}
+		defer eng.Close()
+
+		addr := strings.TrimPrefix(eng.Control.Addr(), "tcp:")
+		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial control server %s: %v", addr, err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+		req := "GET /policy HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+		if _, err := io.WriteString(conn, req); err != nil {
+			t.Fatalf("write raw request: %v", err)
+		}
+		respBytes, err := io.ReadAll(conn)
+		if err != nil {
+			t.Fatalf("expected control server to close connection cleanly after 401, got err=%v", err)
+		}
+		respStr := string(respBytes)
+		if !strings.Contains(respStr, "401 Unauthorized") || !strings.Contains(respStr, "Connection: close") {
+			t.Fatalf("expected 401 response with Connection: close, got %q", respStr)
+		}
+	})
+}

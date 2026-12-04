@@ -36,6 +36,7 @@ from ._status import (
     STATUS_OBJECT_NAME_NOT_FOUND,
     STATUS_SUCCESS,
     STATUS_TOO_MANY_OPENED_FILES,
+    STATUS_UNSUCCESSFUL,
 )
 
 logger = logging.getLogger("quicksand.smb.query")
@@ -629,6 +630,7 @@ def handle_query_directory(
         info.dir_scan_started = False
         info.dir_dot_idx = 0
         info.dir_exhausted = False
+        info.dir_failed_status = None
         if not handles.fd_budget.acquire():
             return build_error_response(req.header, STATUS_TOO_MANY_OPENED_FILES)
         try:
@@ -642,6 +644,9 @@ def handle_query_directory(
                 return build_error_response(req.header, STATUS_TOO_MANY_OPENED_FILES)
             return build_error_response(req.header, STATUS_OBJECT_NAME_NOT_FOUND)
         info.dir_scan_started = True
+
+    if info.dir_failed_status is not None:
+        return build_error_response(req.header, info.dir_failed_status)
 
     if info.dir_exhausted:
         return build_error_response(req.header, STATUS_NO_MORE_FILES)
@@ -674,10 +679,19 @@ def handle_query_directory(
         elif info.dir_iter is not None:
             try:
                 scandir_entry = next(info.dir_iter)
-            except (StopIteration, OSError):
+            except StopIteration:
                 handles.close_dir_iter(info)
                 info.dir_exhausted = True
                 break
+            except OSError as exc:
+                handles.close_dir_iter(info)
+                status = (
+                    STATUS_ACCESS_DENIED
+                    if exc.errno in (errno.EACCES, errno.EPERM)
+                    else STATUS_UNSUCCESSFUL
+                )
+                info.dir_failed_status = status
+                return build_error_response(req.header, status)
         else:
             info.dir_exhausted = True
             break

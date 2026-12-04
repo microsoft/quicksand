@@ -33,12 +33,17 @@ from pathlib import Path
 from ._config import ShareConfig, SMBConfig, config_lock
 from ._files import (
     HandleManager,
-    OpenFileBudget,
     handle_close,
     handle_create,
     handle_flush,
     handle_read,
     handle_write,
+)
+from ._files import (
+    OpenFileBudget as OpenFileBudget,
+)
+from ._files import (
+    create_server_fd_budget as create_server_fd_budget,
 )
 from ._ioctl import handle_ioctl
 from ._negotiate import (
@@ -266,7 +271,13 @@ def _dispatch_authorized(session: SMBSession, req: SMBRequest) -> bytes:
 
 
 def _max_expected_response_size(req: SMBRequest, *, pad_to_8: bool) -> int | None:
-    """Return the upper-bound wire size for large or stateful SMB commands, or None."""
+    """Return the upper-bound wire size for SMB commands before dispatch.
+
+    Covering every mutating and variable-length command ensures compound frames
+    reject over-budget commands with STATUS_INSUFFICIENT_RESOURCES *before*
+    ``_dispatch`` runs, rather than executing a side effect and then replacing
+    the success response with an error.
+    """
     cmd = req.header.command
     if cmd == Command.READ and len(req.payload) >= 8:
         read_len = struct.unpack_from("<I", req.payload, 4)[0]
@@ -277,13 +288,30 @@ def _max_expected_response_size(req: SMBRequest, *, pad_to_8: bool) -> int | Non
     elif cmd == Command.QUERY_DIRECTORY and len(req.payload) >= 32:
         out_len = min(struct.unpack_from("<I", req.payload, 28)[0], MAX_TRANSACT_SIZE)
         size = SMB2_HEADER_SIZE + 8 + out_len
-    elif cmd == Command.QUERY_INFO and len(req.payload) >= 16:
-        out_len = min(struct.unpack_from("<I", req.payload, 12)[0], MAX_TRANSACT_SIZE)
+    elif cmd == Command.QUERY_INFO and len(req.payload) >= 40:
+        # QUERY_INFO layout: StructureSize(2), InfoType(1), FileInfoClass(1),
+        # OutputBufferLength(4) at offset 4.
+        out_len = min(struct.unpack_from("<I", req.payload, 4)[0], MAX_TRANSACT_SIZE)
         size = SMB2_HEADER_SIZE + 8 + out_len
     elif cmd == Command.CREATE:
         size = SMB2_HEADER_SIZE + 88
-    elif cmd == Command.TREE_CONNECT:
+    elif cmd == Command.CLOSE:
+        size = SMB2_HEADER_SIZE + 60
+    elif cmd in (Command.WRITE, Command.TREE_CONNECT):
         size = SMB2_HEADER_SIZE + 16
+    elif cmd == Command.IOCTL:
+        # FSCTL_VALIDATE_NEGOTIATE_INFO returns 48-byte body + 24-byte payload.
+        size = SMB2_HEADER_SIZE + 48 + 24
+    elif cmd == Command.NEGOTIATE:
+        # 64-byte fixed body + SPNEGO negTokenInit (~40 bytes).
+        size = SMB2_HEADER_SIZE + 64 + 64
+    elif cmd == Command.SESSION_SETUP:
+        # 8-byte fixed body + RawNTLMSSP challenge (~92 bytes).
+        size = SMB2_HEADER_SIZE + 8 + 128
+    elif cmd in (Command.FLUSH, Command.TREE_DISCONNECT, Command.LOGOFF, Command.ECHO):
+        size = SMB2_HEADER_SIZE + 4
+    elif cmd == Command.SET_INFO:
+        size = SMB2_HEADER_SIZE + 2
     else:
         return None
     return ((size + 7) & ~7) if pad_to_8 else size
@@ -316,7 +344,8 @@ def _serve_loop(
                 logger.warning("Closing SMB connection after invalid frame: %s", exc)
                 break
 
-            logger.debug("Frame: %d bytes, hex=%s", len(raw), raw.hex())
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug("Frame: %d bytes, hex=%s", len(raw), raw[:64].hex())
 
             # SMB1 negotiate: some clients send \xFFSMB first to discover SMB2.
             # Respond with SMB2 negotiate error to force protocol upgrade.
@@ -424,7 +453,13 @@ def serve_stdio(config: SMBConfig, config_path: str | None = None) -> None:
     Runs until stdin is closed (QEMU terminates the connection).
     """
     _init_io()
-    _serve_loop(read_frame, write_frame, config, config_path)
+    _serve_loop(
+        read_frame,
+        write_frame,
+        config,
+        config_path,
+        fd_budget=create_server_fd_budget(),
+    )
 
 
 def serve_socket(

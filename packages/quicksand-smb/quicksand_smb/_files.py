@@ -16,6 +16,7 @@ import stat as stat_mod
 import struct
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -145,37 +146,79 @@ FILE_CREATED = 0x00000002
 FILE_OVERWRITTEN = 0x00000003
 
 
-_DEFAULT_MAX_OPEN_FDS_CAP = 512
-_MIN_OPEN_FDS_BUDGET = 16
+_DEFAULT_GLOBAL_MAX_OPEN_FDS_CAP = 2048
+_DEFAULT_SERVER_MAX_OPEN_FDS_CAP = 256
+_MIN_GLOBAL_OPEN_FDS_BUDGET = 32
+_MIN_SERVER_OPEN_FDS_BUDGET = 16
+_TARGET_NOFILE_SOFT_LIMIT = 4096
 DEFAULT_MAX_HANDLES_PER_SESSION = 1024
 
 
+def _raise_nofile_soft_limit(target: int = _TARGET_NOFILE_SOFT_LIMIT) -> int | None:
+    """Best-effort bump of RLIMIT_NOFILE soft limit (never raises hard limit)."""
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft == resource.RLIM_INFINITY or soft >= target:
+            return soft
+        new_soft = target if hard == resource.RLIM_INFINITY else min(hard, target)
+        if new_soft > soft:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (new_soft, hard))
+            return new_soft
+        return soft
+    except (ImportError, OSError, ValueError):
+        return None
+
+
 def _default_max_open_fds() -> int:
-    """Compute an aggregate open-FD budget leaving headroom for the host process."""
+    """Compute a process-wide SMB open-FD budget leaving headroom for the host process."""
     try:
         import resource
 
         soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         if soft > 0 and soft != resource.RLIM_INFINITY:
-            # Reserve at least 75% of the process soft limit for host application I/O.
-            return min(_DEFAULT_MAX_OPEN_FDS_CAP, max(_MIN_OPEN_FDS_BUDGET, soft // 4))
+            # Reserve at least 50% of the process soft limit for host application I/O.
+            return min(
+                _DEFAULT_GLOBAL_MAX_OPEN_FDS_CAP,
+                max(_MIN_GLOBAL_OPEN_FDS_BUDGET, soft // 2),
+            )
     except (ImportError, OSError, ValueError):
         # RLIMIT_NOFILE is unavailable on Windows or restricted platforms; fall back to default cap.
-        return _DEFAULT_MAX_OPEN_FDS_CAP
-    return _DEFAULT_MAX_OPEN_FDS_CAP
+        return _DEFAULT_GLOBAL_MAX_OPEN_FDS_CAP
+    return _DEFAULT_GLOBAL_MAX_OPEN_FDS_CAP
+
+
+def _default_server_max_open_fds() -> int:
+    """Compute a per-sandbox SMB open-FD cap so one sandbox cannot starve peers."""
+    global_cap = _default_max_open_fds()
+    return min(
+        _DEFAULT_SERVER_MAX_OPEN_FDS_CAP,
+        max(_MIN_SERVER_OPEN_FDS_BUDGET, global_cap // 2),
+    )
 
 
 class OpenFileBudget:
-    """Thread-safe aggregate cap on open OS file descriptors across SMB sessions."""
+    """Thread-safe open-FD cap supporting hierarchical (per-sandbox -> global) limits."""
 
-    def __init__(self, limit: int | None = None) -> None:
-        self._limit = _default_max_open_fds() if limit is None else max(1, limit)
+    def __init__(
+        self,
+        limit: int | None = None,
+        *,
+        parent: OpenFileBudget | None = None,
+        limit_fn: Callable[[], int] | None = None,
+    ) -> None:
+        self._explicit_limit = None if limit is None else max(1, limit)
+        self._limit_fn = _default_max_open_fds if limit_fn is None else limit_fn
+        self._parent = parent
         self._in_use = 0
         self._lock = threading.Lock()
 
     @property
     def limit(self) -> int:
-        return self._limit
+        if self._explicit_limit is not None:
+            return self._explicit_limit
+        return max(1, self._limit_fn())
 
     @property
     def in_use(self) -> int:
@@ -183,19 +226,39 @@ class OpenFileBudget:
             return self._in_use
 
     def acquire(self) -> bool:
+        cap = self.limit
         with self._lock:
-            if self._in_use >= self._limit:
+            if self._in_use >= cap:
                 return False
             self._in_use += 1
-            return True
+        if self._parent is not None and not self._parent.acquire():
+            with self._lock:
+                if self._in_use > 0:
+                    self._in_use -= 1
+            return False
+        return True
 
     def release(self) -> None:
+        released = False
         with self._lock:
             if self._in_use > 0:
                 self._in_use -= 1
+                released = True
+        if released and self._parent is not None:
+            self._parent.release()
 
 
 _GLOBAL_FD_BUDGET = OpenFileBudget()
+
+
+def create_server_fd_budget(limit: int | None = None) -> OpenFileBudget:
+    """Create a per-sandbox FD budget bounded by both its own cap and the global budget."""
+    _raise_nofile_soft_limit()
+    return OpenFileBudget(
+        limit=limit,
+        parent=_GLOBAL_FD_BUDGET,
+        limit_fn=_default_server_max_open_fds,
+    )
 
 
 @dataclass
@@ -213,6 +276,7 @@ class HandleInfo:
     dir_iter: Any = None  # streaming os.ScandirIterator bounded by HandleManager.fd_budget
     dir_pending: Any = None  # single peeked os.DirEntry that did not fit on prior page
     dir_exhausted: bool = False
+    dir_failed_status: int | None = None
 
 
 @dataclass

@@ -29,7 +29,13 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from quicksand_smb import ShareConfig, SMBConfig, config_lock
+from quicksand_smb import (
+    OpenFileBudget,
+    ShareConfig,
+    SMBConfig,
+    config_lock,
+    create_server_fd_budget,
+)
 
 if TYPE_CHECKING:
     pass
@@ -334,10 +340,17 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
 
     MAX_CONNECTIONS = 64
 
-    def __init__(self, *, max_connections: int = MAX_CONNECTIONS) -> None:
+    def __init__(
+        self,
+        *,
+        max_connections: int = MAX_CONNECTIONS,
+        max_open_fds: int | None = None,
+    ) -> None:
         super().__init__()
         self._port_value = 0
         self._max_connections = max_connections
+        self._max_open_fds = max_open_fds
+        self._fd_budget: OpenFileBudget | None = None
         self._server_sock: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
         self._stopping = threading.Event()
@@ -381,6 +394,7 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
 
     def start(self) -> None:
         super().start()
+        self._fd_budget = create_server_fd_budget(self._max_open_fds)
         sock = self._bind_server_socket()
         sock.settimeout(0.2)
         self._server_sock = sock
@@ -470,7 +484,12 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
                 try:
                     assert self._config_path is not None
                     config = SMBConfig.from_json_file(str(self._config_path))
-                    serve_socket(conn, config, config_path=str(self._config_path))
+                    serve_socket(
+                        conn,
+                        config,
+                        config_path=str(self._config_path),
+                        fd_budget=self._fd_budget,
+                    )
                 except Exception as e:
                     logger.debug("SMB connection handler ended: %s", e)
                 finally:
@@ -499,8 +518,13 @@ class QuicksandSMBUnixServer(QuicksandSMBTCPServer):
     connections via ``quicksand-net``'s ``unix:<path>`` guest forward.
     """
 
-    def __init__(self, *, max_connections: int = QuicksandSMBTCPServer.MAX_CONNECTIONS) -> None:
-        super().__init__(max_connections=max_connections)
+    def __init__(
+        self,
+        *,
+        max_connections: int = QuicksandSMBTCPServer.MAX_CONNECTIONS,
+        max_open_fds: int | None = None,
+    ) -> None:
+        super().__init__(max_connections=max_connections, max_open_fds=max_open_fds)
         self._socket_dir: Path | None = None
         self._socket_path: Path | None = None
 

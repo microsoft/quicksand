@@ -71,7 +71,11 @@ func StartControlServer(
 	cs.server = &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       5 * time.Second,
 	}
+	cs.server.SetKeepAlivesEnabled(false)
 	go func() {
 		_ = cs.server.Serve(ln)
 	}()
