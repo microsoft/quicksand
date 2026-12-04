@@ -3826,3 +3826,175 @@ class TestRound6Hardening:
         listed = await ctrl.list_ingress()
         assert [(b.id, b.guest_port) for b in listed] == [("hostfwd-0", 9999)]
         assert sb.config.port_forwards == []
+
+    @pytest.mark.asyncio
+    async def test_hot_save_captures_concurrent_network_update_and_serializes_pivot(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Hot save reflects updates completed during guest sync and serializes the pivot."""
+        import asyncio
+        from typing import Any
+        from unittest.mock import MagicMock
+
+        from quicksand_core._types import Forward, Guest, Host, ResolvedImage
+        from quicksand_core.sandbox import Sandbox
+
+        boot_fwd = Forward(Host("127.0.0.1", 18080), Guest("10.0.2.15", 8000))
+        initial_policy = NetworkPolicy.FULL
+        tighter_policy = NetworkPolicy(
+            [EgressRule(domains=["pypi.org"], ports=[443])],
+        )
+        post_pivot_policy = NetworkPolicy.MOUNTS_ONLY
+
+        sb = Sandbox(
+            image="alpine",
+            network=initial_policy,
+            port_forwards=[boot_fwd],
+        )
+        stack = HostNetStack(
+            initial_policy,
+            work_dir=tmp_path,
+            extra_ingress=[
+                IngressRule(
+                    id="hostfwd-0",
+                    host_address="127.0.0.1",
+                    host_port=18080,
+                    guest_port=8000,
+                )
+            ],
+        )
+        stack._control_addr = "127.0.0.1:1"
+        live_bindings: dict[str, dict[str, Any]] = {
+            "hostfwd-0": {
+                "id": "hostfwd-0",
+                "protocol": "tcp",
+                "host_address": "127.0.0.1",
+                "host_port": 18080,
+                "guest_address": "10.0.2.15",
+                "guest_port": 8000,
+                "allow_from": ["127.0.0.1/32"],
+                "instance_id": "inst-1",
+            }
+        }
+        gen = [1]
+        events_order: list[str] = []
+
+        async def _fake_request(
+            method: str, path: str, *, json_body: dict[str, Any] | None = None
+        ) -> Any:
+            if method == "GET" and path == "/policy":
+                return {"generation": gen[0]}
+            if method == "PUT" and path == "/policy":
+                assert json_body is not None
+                gen[0] = int(json_body["generation"])
+                events_order.append(f"put-policy-gen-{gen[0]}")
+                return {"generation": gen[0]}
+            if method == "GET" and path == "/ingress":
+                return {"ingress": list(live_bindings.values())}
+            if method == "DELETE" and path.startswith("/ingress/hostfwd-0"):
+                live_bindings.pop("hostfwd-0", None)
+                events_order.append("delete-hostfwd-0")
+                return {}
+            raise AssertionError(f"Unexpected request: {method} {path}")
+
+        monkeypatch.setattr(stack, "_request", _fake_request)
+        sb._netstack = stack
+        sb._port_forward_ids = [("hostfwd-0", boot_fwd)]
+        sb._is_running = True
+        monkeypatch.setattr(type(sb._process_manager), "is_running", property(lambda _self: True))
+
+        base_disk = tmp_path / "base.qcow2"
+        base_disk.write_bytes(b"fake-base")
+        overlay = tmp_path / "overlay.qcow2"
+        overlay.write_bytes(b"fake-overlay")
+        sb._temp_dir = tmp_path
+        sb._overlay_path = overlay
+        sb._image = ResolvedImage(
+            name="alpine",
+            source="package",
+            chain=[base_disk],
+            guest_arch="x86_64",
+        )
+        sb._overlay_manager = MagicMock(get_overlay_chain=MagicMock(return_value=[overlay]))
+
+        sync_entered = asyncio.Event()
+        release_sync = asyncio.Event()
+
+        async def _paused_guest_sync(*, timeout: float = 30.0, trim: bool = False) -> None:
+            sync_entered.set()
+            await release_sync.wait()
+
+        monkeypatch.setattr(sb, "_guest_sync", _paused_guest_sync)
+
+        pivot_entered = asyncio.Event()
+        release_pivot = asyncio.Event()
+
+        async def _fake_qmp_execute(command: str, **kwargs: Any) -> dict[str, Any]:
+            if command == "blockdev-snapshot-sync":
+                pivot_entered.set()
+                await release_pivot.wait()
+                events_order.append("pivot-done")
+            return {}
+
+        sb._qmp_client = MagicMock(execute=_fake_qmp_execute)
+
+        class _FakeWriter:
+            def __init__(self, _name: str, workspace: Path | None = None):
+                pass
+
+            def write(self, *, overlay_chain: Any, manifest: Any, **_kwargs: Any) -> Any:
+                return manifest
+
+        monkeypatch.setattr("quicksand_core.qemu.save.SaveWriter", _FakeWriter)
+
+        save_task = asyncio.create_task(sb.save("hot-sync-race", workspace=tmp_path / "saves"))
+        await sync_entered.wait()
+
+        # Tighten egress AND remove static forward while guest sync is waiting.
+        await sb.network.update(tighter_policy)
+        await sb.network.remove_ingress("hostfwd-0")
+        release_sync.set()
+
+        # Wait until save holds _control_lock inside QMP blockdev-snapshot-sync,
+        # then kick off another policy change and prove it waits until after pivot.
+        await pivot_entered.wait()
+        post_pivot_task = asyncio.create_task(sb.network.update(post_pivot_policy))
+        await asyncio.sleep(0.02)
+        assert not post_pivot_task.done()
+
+        release_pivot.set()
+        manifest = await save_task
+        await post_pivot_task
+
+        assert manifest.config.network == tighter_policy
+        assert manifest.config.port_forwards == []
+        assert sb.network.policy == post_pivot_policy
+        assert events_order == [
+            "put-policy-gen-1",
+            "delete-hostfwd-0",
+            "pivot-done",
+            "put-policy-gen-2",
+        ]
+
+    def test_build_network_args_validates_tcp_endpoint(self):
+        from quicksand_core.host.netstack import NetStackEndpoint
+        from quicksand_core.qemu.platform import get_platform_config
+
+        cfg = SandboxConfig(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+        platform = get_platform_config()
+
+        v4_args = platform._build_network_args(cfg, NetStackEndpoint("tcp", "127.0.0.1:42000"))
+        assert "stream,id=net0,addr.type=inet,addr.host=127.0.0.1,addr.port=42000" in v4_args
+
+        v6_args = platform._build_network_args(cfg, NetStackEndpoint("tcp", "[::1]:42000"))
+        assert "stream,id=net0,addr.type=inet,addr.host=::1,addr.port=42000" in v6_args
+
+        for bad_ep in (
+            NetStackEndpoint("tcp", "127.0.0.1,foo=bar:42000"),
+            NetStackEndpoint("tcp", "127.0.0.1"),
+            NetStackEndpoint("tcp", "127.0.0.1:0"),
+            NetStackEndpoint("tcp", "127.0.0.1:70000"),
+            NetStackEndpoint("udp", "127.0.0.1:42000"),  # ty: ignore[invalid-argument-type]
+        ):
+            with pytest.raises(ValueError):
+                platform._build_network_args(cfg, bad_ep)

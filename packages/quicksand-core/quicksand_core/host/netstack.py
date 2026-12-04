@@ -931,6 +931,39 @@ class HostNetStack:
             if rid not in all_live_by_id or (del_gen > 0 and observed_gen > del_gen):
                 del self._uncertain_extra_removals[rid]
 
+    async def _refresh_policy_locked(self) -> NetworkPolicy:
+        """Reconcile local policy and ingress state while ``self._control_lock`` is held."""
+        observed = await self.get_policy_generation()
+        self._apply_observed_generation(observed)
+        if (
+            self._managed_policy_ids
+            or self._policy_ingress
+            or self._uncertain_ingress_ops
+            or self._pending_ingress_removals
+            or self._uncertain_extra_removals
+        ):
+            all_live = await self._list_all_ingress()
+            all_live_by_id = {b.id: b for b in all_live}
+            if self._uncertain_extra_removals:
+                self._reconcile_uncertain_extra_ingress(all_live_by_id, observed_gen=observed)
+            live_by_id = {
+                b.id: b for b in all_live if not b.id.startswith(_INTERNAL_INGRESS_PREFIX)
+            }
+            self._sync_policy_ingress_from_live(live_by_id, observed_gen=observed)
+            self._policy = _with_ingress(self._policy, tuple(self._policy_ingress.values()))
+            if self._pending_ingress_removals:
+                # Absence from GET /ingress does not fence an in-flight POST
+                # bind on the sidecar (GET lists published rules, not pending
+                # binds). Keep these IDs pending until a compensating DELETE
+                # acknowledges removal or fences the pending add.
+                unresolved = ", ".join(sorted(self._pending_ingress_removals))
+                raise RuntimeError(
+                    f"Unresolved ingress rollback: listener(s) [{unresolved}] may remain "
+                    "active or pending on quicksand-net; call remove_ingress(), "
+                    "list_ingress(), or update() to reconcile removal."
+                )
+        return self._policy
+
     async def refresh_policy(self) -> NetworkPolicy:
         """Query ``quicksand-net`` and reconcile local policy state (read-only).
 
@@ -942,36 +975,7 @@ class HostNetStack:
         is observed or a new :meth:`update_policy` fences it.
         """
         async with self._control_lock:
-            observed = await self.get_policy_generation()
-            self._apply_observed_generation(observed)
-            if (
-                self._managed_policy_ids
-                or self._policy_ingress
-                or self._uncertain_ingress_ops
-                or self._pending_ingress_removals
-                or self._uncertain_extra_removals
-            ):
-                all_live = await self._list_all_ingress()
-                all_live_by_id = {b.id: b for b in all_live}
-                if self._uncertain_extra_removals:
-                    self._reconcile_uncertain_extra_ingress(all_live_by_id, observed_gen=observed)
-                live_by_id = {
-                    b.id: b for b in all_live if not b.id.startswith(_INTERNAL_INGRESS_PREFIX)
-                }
-                self._sync_policy_ingress_from_live(live_by_id, observed_gen=observed)
-                self._policy = _with_ingress(self._policy, tuple(self._policy_ingress.values()))
-                if self._pending_ingress_removals:
-                    # Absence from GET /ingress does not fence an in-flight POST
-                    # bind on the sidecar (GET lists published rules, not pending
-                    # binds). Keep these IDs pending until a compensating DELETE
-                    # acknowledges removal or fences the pending add.
-                    unresolved = ", ".join(sorted(self._pending_ingress_removals))
-                    raise RuntimeError(
-                        f"Unresolved ingress rollback: listener(s) [{unresolved}] may remain "
-                        "active or pending on quicksand-net; call remove_ingress(), "
-                        "list_ingress(), or update() to reconcile removal."
-                    )
-            return self._policy
+            return await self._refresh_policy_locked()
 
     async def _list_all_ingress(self) -> list[IngressBinding]:
         """Return all active sidecar listeners, including internal bindings."""

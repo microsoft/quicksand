@@ -10,6 +10,7 @@ Performance optimizations applied automatically:
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import re
@@ -400,9 +401,22 @@ class PlatformConfig:
         if netstack_endpoint.network == "unix":
             escaped = netstack_endpoint.address.replace(",", ",,")
             netdev_opts = f"stream,id=net0,addr.type=unix,addr.path={escaped}"
+        elif netstack_endpoint.network == "tcp":
+            host, sep, port_str = netstack_endpoint.address.rpartition(":")
+            if not sep:
+                raise ValueError(f"Invalid netstack TCP endpoint {netstack_endpoint.address!r}")
+            try:
+                parsed_ip = ipaddress.ip_address(host.strip("[]"))
+                port = int(port_str)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid netstack TCP endpoint {netstack_endpoint.address!r}"
+                ) from exc
+            if not 1 <= port <= 65535:
+                raise ValueError(f"Invalid netstack TCP port in {netstack_endpoint.address!r}")
+            netdev_opts = f"stream,id=net0,addr.type=inet,addr.host={parsed_ip},addr.port={port}"
         else:
-            host, port_str = netstack_endpoint.address.rsplit(":", 1)
-            netdev_opts = f"stream,id=net0,addr.type=inet,addr.host={host},addr.port={port_str}"
+            raise ValueError(f"Unsupported netstack endpoint network {netstack_endpoint.network!r}")
         return [
             "-netdev",
             netdev_opts,

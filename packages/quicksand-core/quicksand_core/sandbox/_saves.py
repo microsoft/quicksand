@@ -13,14 +13,57 @@ QMP is always started alongside QEMU, so save() is always non-destructive.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from pathlib import Path
+from typing import Any
 
-from .._types import FilePatterns, ResolvedImage, SaveManifest
+from .._types import (
+    FilePatterns,
+    Forward,
+    NetworkPolicy,
+    ResolvedImage,
+    SandboxConfig,
+    SaveManifest,
+)
 from ._protocol import _SandboxProtocol
 
 logger = logging.getLogger("quicksand.sandbox")
+
+
+async def _capture_save_network(
+    netstack: Any,
+    config: SandboxConfig,
+    port_forward_ids: list[tuple[str | None, Forward]] | None,
+    *,
+    locked: bool,
+) -> tuple[NetworkPolicy, list[Forward]]:
+    """Snapshot the active network policy and port forwards for a save manifest."""
+    if netstack is not None and getattr(netstack, "has_uncertain_extra_ingress", False) is True:
+        refresh_fn = (
+            netstack._refresh_policy_locked
+            if locked and hasattr(netstack, "_refresh_policy_locked")
+            else netstack.refresh_policy
+        )
+        await refresh_fn()
+        if getattr(netstack, "has_uncertain_extra_ingress", False) is True:
+            raise RuntimeError(
+                "Active host port forwards are uncertain after an unacknowledged "
+                "remove_ingress(); await sb.network.update(...) or retry "
+                "remove_ingress() to fence before saving."
+            )
+    active_network = netstack.policy if netstack is not None else config.network
+    active_extra_ids = (
+        getattr(netstack, "active_extra_ingress_ids", None) if netstack is not None else None
+    )
+    if active_extra_ids is not None and port_forward_ids is not None:
+        active_port_forwards = [
+            fwd for rid, fwd in port_forward_ids if rid is None or rid in active_extra_ids
+        ]
+    else:
+        active_port_forwards = list(config.port_forwards)
+    return active_network, active_port_forwards
 
 
 def _verify_live_base_unchanged(
@@ -130,65 +173,82 @@ class _SaveMixin(_SandboxProtocol):
         expected_base_stats = getattr(self, "_base_disk_stats", None)
         _verify_live_base_unchanged(self._image, expected_base_stats)
 
-        # Snapshot the active network policy and port_forwards before pivoting
-        # the overlay so a sandbox whose runtime policy is uncertain fails
-        # cleanly rather than persisting stale boot-time rules, and removed
-        # hostfwd-* listeners cannot collide with reused policy ingress ports.
+        # Pre-flight check under the netstack mutation lock before touching guest
+        # state so a sandbox whose runtime policy or port forwards are already
+        # uncertain fails cleanly without running guest sync/TRIM. Release the
+        # lock during _guest_sync() so urgent policy updates are not blocked.
         netstack = getattr(self, "_netstack", None)
-        if netstack is not None and getattr(netstack, "has_uncertain_extra_ingress", False) is True:
-            await netstack.refresh_policy()
-            if getattr(netstack, "has_uncertain_extra_ingress", False) is True:
-                raise RuntimeError(
-                    "Active host port forwards are uncertain after an unacknowledged "
-                    "remove_ingress(); await sb.network.update(...) or retry "
-                    "remove_ingress() to fence before saving."
+        preflight_lock = getattr(netstack, "_control_lock", None) if netstack is not None else None
+        if isinstance(preflight_lock, asyncio.Lock):
+            async with preflight_lock:
+                await _capture_save_network(
+                    netstack,
+                    self.config,
+                    getattr(self, "_port_forward_ids", None),
+                    locked=True,
                 )
-        active_network = netstack.policy if netstack is not None else self.config.network
-        port_forward_ids = getattr(self, "_port_forward_ids", None)
-        active_extra_ids = (
-            getattr(netstack, "active_extra_ingress_ids", None) if netstack is not None else None
-        )
-        if active_extra_ids is not None and port_forward_ids is not None:
-            active_port_forwards = [
-                fwd for rid, fwd in port_forward_ids if rid is None or rid in active_extra_ids
-            ]
         else:
-            active_port_forwards = list(self.config.port_forwards)
+            await _capture_save_network(
+                netstack,
+                self.config,
+                getattr(self, "_port_forward_ids", None),
+                locked=False,
+            )
 
         # 1. Sync guest filesystem buffers and TRIM freed blocks so QEMU can
         #    deallocate qcow2 clusters.
         await self._guest_sync(timeout=60.0, trim=True)
 
-        # 2. Delete checkpoint snapshots if requested.
-        assert self._qmp_client is not None
-        if delete_checkpoints:
-            for tag in self._qmp_checkpoints:
-                logger.debug("Deleting checkpoint snapshot '%s' before save", tag)
-                await self._qmp_client.execute(
-                    "human-monitor-command",
-                    **{"command-line": f"delvm {tag}"},
-                )
-            self._qmp_checkpoints.clear()
-
-        # 3. Flush QEMU block layer.
-        logger.debug("Flushing QEMU block layer for drive0 before snapshot pivot")
-        await self._qmp_client.execute(
-            "human-monitor-command",
-            **{"command-line": 'qemu-io drive0 "flush"'},
+        # Capture the live network policy and port forwards under the netstack
+        # mutation lock and hold it across checkpoint deletion, block flush, and
+        # the QMP disk pivot so concurrent network updates/removals during sync
+        # are reflected in the manifest and mutations after capture cannot race
+        # ahead of the snapshot pivot.
+        netstack = getattr(self, "_netstack", None)
+        pivot_lock = getattr(netstack, "_control_lock", None) if netstack is not None else None
+        pivot_locked = isinstance(pivot_lock, asyncio.Lock)
+        lock_cm: contextlib.AbstractAsyncContextManager[Any] = (
+            pivot_lock if pivot_locked else contextlib.nullcontext()
         )
+        async with lock_cm:
+            active_network, active_port_forwards = await _capture_save_network(
+                netstack,
+                self.config,
+                getattr(self, "_port_forward_ids", None),
+                locked=pivot_locked,
+            )
 
-        # 4. QMP atomic pivot — VM continues on a new overlay.
-        snapshot_overlay = self._overlay_path
-        new_overlay = self._temp_dir / f"overlay-{time.time_ns()}.qcow2"
+            # 2. Delete checkpoint snapshots if requested.
+            if self._qmp_client is None:
+                raise RuntimeError("QMP disconnected before snapshot pivot")
+            if delete_checkpoints:
+                for tag in self._qmp_checkpoints:
+                    logger.debug("Deleting checkpoint snapshot '%s' before save", tag)
+                    await self._qmp_client.execute(
+                        "human-monitor-command",
+                        **{"command-line": f"delvm {tag}"},
+                    )
+                self._qmp_checkpoints.clear()
 
-        await self._qmp_client.execute(
-            "blockdev-snapshot-sync",
-            device="drive0",
-            **{"snapshot-file": str(new_overlay)},
-            format="qcow2",
-            mode="absolute-paths",
-        )
-        self._overlay_path = new_overlay
+            # 3. Flush QEMU block layer.
+            logger.debug("Flushing QEMU block layer for drive0 before snapshot pivot")
+            await self._qmp_client.execute(
+                "human-monitor-command",
+                **{"command-line": 'qemu-io drive0 "flush"'},
+            )
+
+            # 4. QMP atomic pivot — VM continues on a new overlay.
+            snapshot_overlay = self._overlay_path
+            new_overlay = self._temp_dir / f"overlay-{time.time_ns()}.qcow2"
+
+            await self._qmp_client.execute(
+                "blockdev-snapshot-sync",
+                device="drive0",
+                **{"snapshot-file": str(new_overlay)},
+                format="qcow2",
+                mode="absolute-paths",
+            )
+            self._overlay_path = new_overlay
 
         # 5. Collect the overlay chain above the base disk. Track each overlay's
         #    backing file so compress can pass -B to qemu-img convert (preserving

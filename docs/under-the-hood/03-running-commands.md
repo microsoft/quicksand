@@ -45,19 +45,20 @@ This transport does not require guest networking.
 
 The HTTP fallback sends a POST to the guest agent. The guest is attached to
 `quicksand-net` over `-netdev stream`, so `quicksand-net` opens a loopback-only
-internal ingress listener on the host forwarding to port `8080` inside the
-guest (`10.0.2.15:8080`):
+internal ingress listener on the host forwarding `127.0.0.1:<port>` to the same
+dynamically selected `<port>` inside the guest (`10.0.2.15:<port>`, matching
+`quicksand_port=<port>` on the kernel command line):
 
 ```bash
 -netdev stream,id=net0,addr.type=unix,addr.path=/tmp/quicksand-net.sock
 ```
 
-This means `localhost:<port>` on the host is forwarded to port `8080` inside the guest, where the agent is listening. The flow:
+This means `localhost:<port>` on the host is forwarded to `<port>` inside the guest, where the agent is listening. The flow:
 
 ```
 sb.execute("ls /")
   → HTTP POST http://127.0.0.1:<port>/execute {"command": "ls /"}
-    → quicksand-net internal ingress routes to guest 10.0.2.15:8080
+    → quicksand-net internal ingress routes to guest 10.0.2.15:<port>
       → Guest agent runs the command
       → Returns {"stdout": "bin\nboot\n...", "exit_code": 0}
 ```
