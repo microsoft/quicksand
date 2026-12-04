@@ -17,7 +17,7 @@ import errno
 import logging
 import os
 import secrets
-import select
+import selectors
 import shlex
 import shutil
 import socket
@@ -664,39 +664,61 @@ class QuicksandSMBUnixServer(_ConfigBackedSMBServer):
         deadline = time.monotonic() + timeout
         buf = bytearray()
         fd = proc.stdout.fileno()
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                tail = "\n".join(self._stderr_lines)
-                raise TimeoutError(
-                    f"quicksand-smb Unix server did not become ready within {timeout:.1f}s"
-                    + (f": {tail}" if tail else "")
-                )
-            ready, _, _ = select.select([fd], [], [], min(remaining, 0.2))
-            if not ready:
-                if proc.poll() is not None:
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     tail = "\n".join(self._stderr_lines)
-                    raise RuntimeError(
-                        f"quicksand-smb Unix server exited during startup (code {proc.returncode})"
+                    raise TimeoutError(
+                        f"quicksand-smb Unix server did not become ready within {timeout:.1f}s"
                         + (f": {tail}" if tail else "")
                     )
-                continue
-            chunk = os.read(fd, 256)
-            if not chunk:
-                proc.poll()
-                tail = "\n".join(self._stderr_lines)
-                raise RuntimeError(
-                    f"quicksand-smb Unix server closed stdout before READY "
-                    f"(code {proc.returncode})" + (f": {tail}" if tail else "")
-                )
-            buf.extend(chunk)
-            if b"\n" in buf:
-                line = bytes(buf.split(b"\n", 1)[0]).strip()
-                if line != b"READY":
+                events = selector.select(timeout=min(remaining, 0.2))
+                if not events:
+                    if proc.poll() is not None:
+                        tail = "\n".join(self._stderr_lines)
+                        raise RuntimeError(
+                            "quicksand-smb Unix server exited during startup "
+                            f"(code {proc.returncode})" + (f": {tail}" if tail else "")
+                        )
+                    continue
+                chunk = os.read(fd, 256)
+                if not chunk:
+                    proc.poll()
+                    tail = "\n".join(self._stderr_lines)
                     raise RuntimeError(
-                        f"Unexpected handshake from quicksand-smb Unix server: {line!r}"
+                        f"quicksand-smb Unix server closed stdout before READY "
+                        f"(code {proc.returncode})" + (f": {tail}" if tail else "")
                     )
-                return
+                buf.extend(chunk)
+                if b"\n" in buf:
+                    line = bytes(buf.split(b"\n", 1)[0]).strip()
+                    if line != b"READY":
+                        raise RuntimeError(
+                            f"Unexpected handshake from quicksand-smb Unix server: {line!r}"
+                        )
+                    return
+
+    @staticmethod
+    def _subprocess_env() -> dict[str, str]:
+        """Build a child environment immune to untrusted working-directory imports."""
+        env = os.environ.copy()
+        env["PYTHONSAFEPATH"] = "1"
+        env.pop("PYTHONSTARTUP", None)
+        env.pop("PYTHONINSPECT", None)
+        raw_pythonpath = env.get("PYTHONPATH")
+        if raw_pythonpath is not None:
+            safe_entries = [
+                entry
+                for entry in raw_pythonpath.split(os.pathsep)
+                if entry and os.path.isabs(entry)
+            ]
+            if safe_entries:
+                env["PYTHONPATH"] = os.pathsep.join(safe_entries)
+            else:
+                env.pop("PYTHONPATH", None)
+        return env
 
     def start(self) -> None:
         super().start()
@@ -706,8 +728,12 @@ class QuicksandSMBUnixServer(_ConfigBackedSMBServer):
             self._socket_path = sock_path
             self._stderr_lines.clear()
             assert self._config_path is not None
+            # Use safe-path mode (-P) and the private 0700 socket directory as
+            # cwd so an untrusted caller working directory can never shadow
+            # quicksand_smb or stdlib modules when launching the SMB child.
             cmd = [
                 sys.executable,
+                "-P",
                 "-m",
                 "quicksand_smb",
                 "--config",
@@ -721,6 +747,8 @@ class QuicksandSMBUnixServer(_ConfigBackedSMBServer):
                 cmd.extend(["--max-open-fds", str(self._max_open_fds)])
             proc = subprocess.Popen(
                 cmd,
+                cwd=str(sock_dir),
+                env=self._subprocess_env(),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -736,7 +764,10 @@ class QuicksandSMBUnixServer(_ConfigBackedSMBServer):
                             self._stderr_lines.append(text)
                             logger.debug("quicksand-smb[%d]: %s", proc.pid, text)
                 except Exception:
-                    pass
+                    logger.debug(
+                        "Ignoring error while draining quicksand-smb stderr",
+                        exc_info=True,
+                    )
                 finally:
                     with contextlib.suppress(OSError):
                         proc.stderr.close()

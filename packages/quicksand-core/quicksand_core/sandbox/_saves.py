@@ -130,11 +130,24 @@ class _SaveMixin(_SandboxProtocol):
         expected_base_stats = getattr(self, "_base_disk_stats", None)
         _verify_live_base_unchanged(self._image, expected_base_stats)
 
-        # Snapshot the active network policy before pivoting the overlay so a
-        # sandbox whose runtime policy is uncertain fails cleanly rather than
-        # persisting stale boot-time rules.
+        # Snapshot the active network policy and port_forwards before pivoting
+        # the overlay so a sandbox whose runtime policy is uncertain fails
+        # cleanly rather than persisting stale boot-time rules, and removed
+        # hostfwd-* listeners cannot collide with reused policy ingress ports.
         netstack = getattr(self, "_netstack", None)
+        if netstack is not None and getattr(netstack, "has_uncertain_extra_ingress", False):
+            await netstack.refresh_policy()
         active_network = netstack.policy if netstack is not None else self.config.network
+        port_forward_ids = getattr(self, "_port_forward_ids", None)
+        active_extra_ids = (
+            getattr(netstack, "active_extra_ingress_ids", None) if netstack is not None else None
+        )
+        if active_extra_ids is not None and port_forward_ids is not None:
+            active_port_forwards = [
+                fwd for rid, fwd in port_forward_ids if rid is None or rid in active_extra_ids
+            ]
+        else:
+            active_port_forwards = list(self.config.port_forwards)
 
         # 1. Sync guest filesystem buffers and TRIM freed blocks so QEMU can
         #    deallocate qcow2 clusters.
@@ -180,7 +193,12 @@ class _SaveMixin(_SandboxProtocol):
         backing_files = [base, *chain[:-1]] if chain else []
 
         save_config = self.config.model_copy(
-            update={"image": self._image.name, "mounts": [], "network": active_network}
+            update={
+                "image": self._image.name,
+                "mounts": [],
+                "network": active_network,
+                "port_forwards": active_port_forwards,
+            }
         )
         save_arch = (
             str(Architecture.from_str(self._image.guest_arch))

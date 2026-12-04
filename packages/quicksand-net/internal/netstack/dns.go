@@ -442,16 +442,12 @@ func resolveNonAddressDNS(
 		return 0
 	}
 
-	// Prefer direct wire queries when supported so upstream TTLs and explicit
-	// NXDOMAIN responses are preserved faithfully for non-address records.
+	// Prefer direct wire queries when supported so upstream TTLs, arbitrary PTR
+	// owner names (such as RFC 6763 DNS-SD browse queries), and explicit NXDOMAIN
+	// responses are preserved faithfully for non-address records.
 	if wireRes, ok := ext.(WireDNSResolver); ok {
 		switch q.Type {
 		case dnsmessage.TypeTXT, dnsmessage.TypeMX, dnsmessage.TypeSRV, dnsmessage.TypeNS, dnsmessage.TypeCNAME, dnsmessage.TypePTR:
-			if q.Type == dnsmessage.TypePTR {
-				if _, valid := parseReverseDNSName(domain); !valid {
-					return buildDNSResponse(reqHdr, q, dnsmessage.RCodeNameError, netip.Addr{})
-				}
-			}
 			ans, err := wireRes.LookupWireNonAddress(lookupCtx, fqdn, q.Type)
 			if err == nil && ans != nil {
 				b, err := startBuilder()
@@ -686,7 +682,10 @@ func resolveNonAddressDNS(
 	case dnsmessage.TypePTR:
 		ipStr, ok := parseReverseDNSName(domain)
 		if !ok {
-			return buildDNSResponse(reqHdr, q, dnsmessage.RCodeNameError, netip.Addr{})
+			// Fallback ExtendedHostResolver.LookupAddr only accepts IP strings;
+			// return empty NOERROR rather than fabricating NXDOMAIN for valid
+			// non-reverse PTR owner names (e.g. DNS-SD).
+			return buildDNSResponse(reqHdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
 		}
 		names, err := ext.LookupAddr(lookupCtx, ipStr)
 		if err != nil {

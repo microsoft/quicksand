@@ -11,6 +11,7 @@ import errno
 import logging
 import os
 import struct
+import sys
 from pathlib import Path
 
 from ._files import (
@@ -29,6 +30,7 @@ from ._status import (
     STATUS_ACCESS_DENIED,
     STATUS_BUFFER_OVERFLOW,
     STATUS_BUFFER_TOO_SMALL,
+    STATUS_FILE_IS_A_DIRECTORY,
     STATUS_INVALID_HANDLE,
     STATUS_INVALID_PARAMETER,
     STATUS_NO_MORE_FILES,
@@ -835,20 +837,23 @@ def _handle_set_file_info(
         return STATUS_SUCCESS
 
     elif info_class == FILE_END_OF_FILE_INFORMATION:
-        if not info.can_write:
+        if info.is_dir:
+            return STATUS_FILE_IS_A_DIRECTORY
+        if not info.can_write or info.fd < 0:
             return STATUS_ACCESS_DENIED
         if len(data) < 8:
             return STATUS_INVALID_PARAMETER
         new_size = struct.unpack_from("<Q", data)[0]
         try:
-            if info.fd >= 0:
-                os.ftruncate(info.fd, new_size)
+            os.ftruncate(info.fd, new_size)
         except OSError:
             return STATUS_ACCESS_DENIED
         return STATUS_SUCCESS
 
     elif info_class == FILE_ALLOCATION_INFORMATION:
-        if not info.can_write:
+        if info.is_dir:
+            return STATUS_FILE_IS_A_DIRECTORY
+        if not info.can_write or info.fd < 0:
             return STATUS_ACCESS_DENIED
         # Can treat same as end-of-file for our purposes
         if len(data) < 8:
@@ -881,6 +886,9 @@ def _handle_set_file_info(
 
         old_path = info.path
         had_fd = info.fd >= 0
+        # POSIX keeps open file descriptors attached to the inode across rename;
+        # only Windows requires closing and reopening the handle around os.rename.
+        close_for_rename = had_fd and sys.platform == "win32"
         if info.can_write:
             reopen_flags = os.O_RDWR
         elif info.can_append:
@@ -893,13 +901,13 @@ def _handle_set_file_info(
 
                 return STATUS_OBJECT_NAME_COLLISION
 
-            if had_fd:
+            if close_for_rename:
                 os.close(info.fd)
                 info.fd = -1
 
             os.rename(str(old_path), str(new_path))
         except OSError:
-            if had_fd and info.fd == -1 and not info.is_dir and old_path.exists():
+            if close_for_rename and info.fd == -1 and not info.is_dir and old_path.exists():
                 try:
                     info.fd = _reopen_regular_fd(
                         str(old_path),
@@ -907,15 +915,16 @@ def _handle_set_file_info(
                     )
                 except OSError:
                     info.fd = -1
-            if had_fd and info.fd == -1:
+            if close_for_rename and info.fd == -1:
                 handles.fd_budget.release()
             return STATUS_ACCESS_DENIED
 
         # Rename has committed on disk; update handle path and report success
-        # even if reopening the fd fails so client dentries stay consistent
-        # with host disk state (subsequent READ/WRITE fail cleanly on fd=-1).
+        # even if reopening the fd on Windows fails so client dentries stay
+        # consistent with host disk state (subsequent READ/WRITE/TRUNCATE/FLUSH
+        # explicitly reject fd == -1 with STATUS_ACCESS_DENIED).
         info.path = new_path
-        if had_fd and not info.is_dir:
+        if close_for_rename and not info.is_dir:
             try:
                 info.fd = _reopen_regular_fd(str(new_path), reopen_flags)
             except OSError:

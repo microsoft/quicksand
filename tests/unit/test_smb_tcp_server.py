@@ -1788,3 +1788,139 @@ class TestInProcessHardening:
             srv.stop()
         assert len(srv._conn_threads) == 0
         assert len(srv._active_conns) == 0
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="AF_UNIX test")
+    def test_serve_unix_socket_bind_failure_preserves_existing_path_and_identity(self):
+        """serve_unix_socket keeps existing files/sockets on bind error and checks inode."""
+        import tempfile
+        from pathlib import Path
+
+        from quicksand_smb import _unlink_if_same_socket, serve_unix_socket
+        from quicksand_smb._config import SMBConfig
+
+        # Use a short /tmp dir to stay well under macOS's 104-byte AF_UNIX path limit.
+        with tempfile.TemporaryDirectory(prefix="qs-u-") as short_dir:
+            base = Path(short_dir)
+
+            # (a) Existing regular file at socket_path must survive bind() failure.
+            regular_file = base / "keep.txt"
+            regular_file.write_bytes(b"precious-data")
+            with pytest.raises(OSError):
+                serve_unix_socket(regular_file, SMBConfig(shares={}))
+            assert regular_file.exists()
+            assert regular_file.read_bytes() == b"precious-data"
+
+            # (b) Existing live Unix socket at socket_path must survive bind() failure.
+            live_path = base / "live.sock"
+            existing_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                existing_sock.bind(str(live_path))
+                existing_sock.listen(1)
+                orig_stat = os.lstat(live_path)
+                with pytest.raises(OSError):
+                    serve_unix_socket(live_path, SMBConfig(shares={}))
+                assert live_path.exists()
+                after_stat = os.lstat(live_path)
+                assert (after_stat.st_dev, after_stat.st_ino) == (
+                    orig_stat.st_dev,
+                    orig_stat.st_ino,
+                )
+
+                # (c) _unlink_if_same_socket skips changed inodes and removes exact matches only.
+                _unlink_if_same_socket(live_path, (orig_stat.st_dev, orig_stat.st_ino + 999999))
+                assert live_path.exists()
+                _unlink_if_same_socket(live_path, (orig_stat.st_dev, orig_stat.st_ino))
+                assert not live_path.exists()
+            finally:
+                existing_sock.close()
+                live_path.unlink(missing_ok=True)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="AF_UNIX subprocess test")
+    def test_unix_server_ignores_untrusted_cwd_and_relative_pythonpath(self, tmp_path, monkeypatch):
+        """QuicksandSMBUnixServer uses -P, private cwd, and sanitized env against shadowing."""
+        hostile_dir = tmp_path / "untrusted_cwd"
+        hostile_dir.mkdir()
+        (hostile_dir / "quicksand_smb.py").write_text(
+            'raise RuntimeError("untrusted cwd shadowed quicksand_smb")\n',
+            encoding="utf-8",
+        )
+        (hostile_dir / "logging.py").write_text(
+            'raise RuntimeError("untrusted cwd shadowed stdlib logging")\n',
+            encoding="utf-8",
+        )
+
+        abs_entry = str(tmp_path / "abs_extra")
+        monkeypatch.chdir(hostile_dir)
+        monkeypatch.setenv("PYTHONPATH", os.pathsep.join(["", ".", "rel/dir", abs_entry]))
+        monkeypatch.setenv("PYTHONSTARTUP", str(hostile_dir / "quicksand_smb.py"))
+        monkeypatch.setenv("PYTHONINSPECT", "1")
+
+        env = QuicksandSMBUnixServer._subprocess_env()
+        assert env["PYTHONSAFEPATH"] == "1"
+        assert "PYTHONSTARTUP" not in env
+        assert "PYTHONINSPECT" not in env
+        assert env.get("PYTHONPATH") == abs_entry
+
+        srv = QuicksandSMBUnixServer()
+        srv.start()
+        try:
+            assert srv.socket_path is not None and srv.socket_path.exists()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(5.0)
+                client.connect(str(srv.socket_path))
+                neg_body = struct.pack("<HHHHI16sQ", 36, 1, 1, 0, 0, b"\x00" * 16, 0) + struct.pack(
+                    "<H", 0x0300
+                )
+                frame = _smb_header(Command.NEGOTIATE) + neg_body
+                client.sendall(struct.pack(">I", len(frame)) + frame)
+                hdr4 = client.recv(4)
+                assert len(hdr4) == 4
+                resp_len = struct.unpack(">I", hdr4)[0]
+                resp = client.recv(resp_len)
+                assert resp[:4] == b"\xfeSMB"
+                assert struct.unpack_from("<I", resp, 8)[0] == 0
+        finally:
+            srv.stop()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="AF_UNIX selector test")
+    def test_unix_server_wait_ready_handles_high_fd_via_selector(self):
+        """_wait_ready uses selectors.DefaultSelector instead of select.select for FD >= 1024."""
+        import subprocess
+        from types import SimpleNamespace
+        from typing import cast
+
+        srv = QuicksandSMBUnixServer()
+        registered_fds: list[int] = []
+
+        class _FakeSelector:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def register(self, fileobj, events):
+                registered_fds.append(fileobj)
+
+            def select(self, timeout=None):
+                return [(None, 1)]
+
+        fake_proc = cast(
+            subprocess.Popen[bytes],
+            SimpleNamespace(
+                stdout=SimpleNamespace(fileno=lambda: 1500),
+                poll=lambda: None,
+                returncode=None,
+            ),
+        )
+        with (
+            patch(
+                "quicksand_core.host.smb.selectors.DefaultSelector",
+                return_value=_FakeSelector(),
+            ),
+            patch("quicksand_core.host.smb.os.read", return_value=b"READY\n") as mock_read,
+        ):
+            srv._wait_ready(fake_proc, timeout=1.0)
+
+        assert registered_fds == [1500]
+        mock_read.assert_called_once_with(1500, 256)

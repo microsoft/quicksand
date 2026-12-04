@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+
 from .._types import IngressBinding, IngressRule, NetworkEvent, NetworkPolicy
 from ..host.netstack import HostNetStack
 from ._protocol import _SandboxProtocol
@@ -24,15 +26,25 @@ class NetworkController:
         return self._sandbox._netstack
 
     def _sync_config_network(self) -> None:
-        """Keep ``sandbox.config.network`` aligned with the active policy snapshot."""
+        """Keep ``sandbox.config.network`` and ``port_forwards`` aligned with live state."""
         netstack = self._sandbox._netstack
         if netstack is None:
             return
-        try:
-            active = netstack.policy
-        except RuntimeError:
-            return
-        self._sandbox.config = self._sandbox.config.model_copy(update={"network": active})
+        updates: dict[str, object] = {}
+        with contextlib.suppress(RuntimeError):
+            updates["network"] = netstack.policy
+        port_forward_ids = getattr(self._sandbox, "_port_forward_ids", None)
+        active_extra_ids = getattr(netstack, "active_extra_ingress_ids", None)
+        if (
+            port_forward_ids is not None
+            and active_extra_ids is not None
+            and not getattr(netstack, "has_uncertain_extra_ingress", False)
+        ):
+            updates["port_forwards"] = [
+                fwd for rid, fwd in port_forward_ids if rid is None or rid in active_extra_ids
+            ]
+        if updates:
+            self._sandbox.config = self._sandbox.config.model_copy(update=updates)
 
     @property
     def policy(self) -> NetworkPolicy:
@@ -48,9 +60,10 @@ class NetworkController:
 
     async def refresh_policy(self) -> NetworkPolicy:
         """Query ``quicksand-net`` and reconcile local policy state (read-only)."""
-        policy = await self._require_netstack().refresh_policy()
-        self._sandbox.config = self._sandbox.config.model_copy(update={"network": policy})
-        return policy
+        try:
+            return await self._require_netstack().refresh_policy()
+        finally:
+            self._sync_config_network()
 
     async def update(self, policy: NetworkPolicy) -> None:
         """Replace active egress rules (revoking disallowed flows) and reconcile policy ingress.

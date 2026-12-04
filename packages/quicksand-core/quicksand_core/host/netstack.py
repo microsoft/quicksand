@@ -335,6 +335,16 @@ class HostNetStack:
         """Listener IDs awaiting confirmed rollback deletion after cancellation."""
         return frozenset(self._pending_ingress_removals)
 
+    @property
+    def active_extra_ingress_ids(self) -> frozenset[str]:
+        """IDs of active extra/host-forward ingress bindings tracked on this stack."""
+        return frozenset(r.id for r in self._extra_ingress if r.id)
+
+    @property
+    def has_uncertain_extra_ingress(self) -> bool:
+        """True if an extra/host-forward removal did not receive a definitive response."""
+        return self._extra_ingress_dirty
+
     @staticmethod
     def _warn_open_ingress(rule: IngressRule, effective_id: str) -> None:
         if not rule.allow_from and not ipaddress.ip_address(rule.host_address).is_loopback:
@@ -845,22 +855,30 @@ class HostNetStack:
                 or self._policy_ingress
                 or self._uncertain_ingress_ops
                 or self._pending_ingress_removals
+                or self._extra_ingress_dirty
             ):
                 all_live = await self._list_all_ingress()
+                all_live_by_id = {b.id: b for b in all_live}
+                if self._extra_ingress_dirty:
+                    self._extra_ingress = [
+                        r for r in self._extra_ingress if not r.id or r.id in all_live_by_id
+                    ]
+                    self._extra_ingress_dirty = False
                 live_by_id = {
                     b.id: b for b in all_live if not b.id.startswith(_INTERNAL_INGRESS_PREFIX)
                 }
-                for rid in list(self._pending_ingress_removals):
-                    if rid not in live_by_id:
-                        self._pending_ingress_removals.discard(rid)
                 self._sync_policy_ingress_from_live(live_by_id, observed_gen=observed)
                 self._policy = _with_ingress(self._policy, tuple(self._policy_ingress.values()))
                 if self._pending_ingress_removals:
+                    # Absence from GET /ingress does not fence an in-flight POST
+                    # bind on the sidecar (GET lists published rules, not pending
+                    # binds). Keep these IDs pending until a compensating DELETE
+                    # acknowledges removal or fences the pending add.
                     unresolved = ", ".join(sorted(self._pending_ingress_removals))
                     raise RuntimeError(
-                        f"Unresolved ingress rollback: listener(s) [{unresolved}] remain active "
-                        "on quicksand-net; call remove_ingress(), list_ingress(), or update() "
-                        "to reconcile removal."
+                        f"Unresolved ingress rollback: listener(s) [{unresolved}] may remain "
+                        "active or pending on quicksand-net; call remove_ingress(), "
+                        "list_ingress(), or update() to reconcile removal."
                     )
             return self._policy
 

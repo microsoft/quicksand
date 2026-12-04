@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 from .._types import (
     EnvironmentVariables,
     FilePatterns,
+    Forward,
     IngressRule,
     NetworkConstants,
     ResolvedAccelerator,
@@ -272,18 +273,27 @@ class _LifecycleMixin(_SandboxProtocol):
             guest_forwards.append((f.guest.address, f.guest.port, f.host.address, f.host.port))
 
         extra_ingress: list[IngressRule] = []
-        for idx, f in enumerate(self.config.host_forwards):
-            extra_ingress.append(
-                IngressRule(
-                    id=f"hostfwd-{idx}",
-                    host_address=f.host.address,
-                    host_port=f.host.port,
-                    guest_address=f.guest.address,
-                    guest_port=f.guest.port,
-                    protocol="tcp",
+        port_forward_ids: list[tuple[str | None, Forward]] = []
+        host_idx = 0
+        for f in self.config.port_forwards:
+            if f.host_to_guest:
+                rid = f"hostfwd-{host_idx}"
+                host_idx += 1
+                port_forward_ids.append((rid, f))
+                extra_ingress.append(
+                    IngressRule(
+                        id=rid,
+                        host_address=f.host.address,
+                        host_port=f.host.port,
+                        guest_address=f.guest.address,
+                        guest_port=f.guest.port,
+                        protocol="tcp",
+                    )
                 )
-            )
+            else:
+                port_forward_ids.append((None, f))
 
+        self._port_forward_ids = port_forward_ids
         netstack = HostNetStack(
             self.config.network,
             self._temp_dir,
@@ -604,11 +614,14 @@ class _LifecycleMixin(_SandboxProtocol):
             if self._netstack is not None:
                 netstack = self._netstack
                 self._netstack = None
+                self._port_forward_ids = None
                 try:
                     await asyncio.to_thread(netstack.stop)
                 except Exception as e:
                     cleanup_errors.append(("network stack", e))
                     logger.warning("Failed to stop network stack: %s", e)
+            else:
+                self._port_forward_ids = None
 
             temp_dir = self._temp_dir
             self._temp_dir = None

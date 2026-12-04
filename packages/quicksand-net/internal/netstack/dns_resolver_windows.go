@@ -48,7 +48,13 @@ const (
 )
 
 func (r *windowsHostResolver) LookupWireNonAddress(ctx context.Context, name string, qtype dnsmessage.Type) (*wireDNSAnswer, error) {
-	if qtype != dnsmessage.TypeTXT {
+	var winQType uint16
+	switch qtype {
+	case dnsmessage.TypeTXT:
+		winQType = syscall.DNS_TYPE_TEXT
+	case dnsmessage.TypePTR:
+		winQType = syscall.DNS_TYPE_PTR
+	default:
 		return nil, errWireUnsupportedType
 	}
 	sem := r.txtSem
@@ -57,7 +63,7 @@ func (r *windowsHostResolver) LookupWireNonAddress(ctx context.Context, name str
 	}
 	return runBoundedBlockingCall(ctx, sem, func() (*wireDNSAnswer, error) {
 		var rec *syscall.DNSRecord
-		err := syscall.DnsQuery(name, syscall.DNS_TYPE_TEXT, 0, nil, &rec, nil)
+		err := syscall.DnsQuery(name, winQType, 0, nil, &rec, nil)
 		if err != nil {
 			if errno, ok := err.(syscall.Errno); ok {
 				if errno == dnsInfoNoRecords {
@@ -73,7 +79,7 @@ func (r *windowsHostResolver) LookupWireNonAddress(ctx context.Context, name str
 
 		var records []windowsDNSRecord
 		for p := rec; p != nil; p = p.Next {
-			// Only include Answer-section CNAME and TXT records (DNSREC_ANSWER == 1).
+			// Only include Answer-section records (DNSREC_ANSWER == 1).
 			if p.Dw&0x3 != 1 {
 				continue
 			}
@@ -86,6 +92,14 @@ func (r *windowsHostResolver) LookupWireNonAddress(ctx context.Context, name str
 					rtype: winDNSTypeCNAME,
 					ttl:   p.Ttl,
 					cname: utf16PtrToString(d.Host),
+				})
+			case syscall.DNS_TYPE_PTR:
+				d := (*syscall.DNSPTRData)(unsafe.Pointer(&p.Data[0]))
+				records = append(records, windowsDNSRecord{
+					name:  owner,
+					rtype: winDNSTypePTR,
+					ttl:   p.Ttl,
+					ptr:   utf16PtrToString(d.Host),
 				})
 			case syscall.DNS_TYPE_TEXT:
 				d := (*syscall.DNSTXTData)(unsafe.Pointer(&p.Data[0]))
@@ -109,6 +123,9 @@ func (r *windowsHostResolver) LookupWireNonAddress(ctx context.Context, name str
 					txtSegs: segs,
 				})
 			}
+		}
+		if qtype == dnsmessage.TypePTR {
+			return flattenWindowsPTRRecords(name, records), nil
 		}
 		return flattenWindowsTXTRecords(name, records), nil
 	})

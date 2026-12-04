@@ -7015,4 +7015,245 @@ options edns0 timeout:2 use-vc
 			t.Fatalf("default IngressManager.tcpIdleTimeout = %v, want 0", im.tcpIdleTimeout)
 		}
 	})
+
+	t.Run("GuestResetDuringSilentFirstResponseHeaderReclaimsUpstream", func(t *testing.T) {
+		// With default zero HTTPResponseHeaderTimeout, a guest TCP RST while waiting
+		// for a silent origin's first response headers must immediately close the
+		// upstream socket and return from proxyInspectedHTTP, whereas a clean guest
+		// half-close (FIN) must still receive a delayed response.
+		upLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen upstream: %v", err)
+		}
+		defer upLn.Close()
+
+		reqReceived := make(chan struct{}, 2)
+		upClosed := make(chan struct{}, 2)
+		releaseDelayed := make(chan struct{})
+		go func() {
+			for {
+				c, err := upLn.Accept()
+				if err != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					br := bufio.NewReader(conn)
+					req, err := http.ReadRequest(br)
+					if err != nil {
+						return
+					}
+					select {
+					case reqReceived <- struct{}{}:
+					default:
+					}
+					if req.URL.Path == "/delayed" {
+						<-releaseDelayed
+						_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+						return
+					}
+					// Silent origin: never writes headers until proxy closes upstream.
+					var b [1]byte
+					_, _ = conn.Read(b[:])
+					select {
+					case upClosed <- struct{}{}:
+					default:
+					}
+				}(c)
+			}
+		}()
+
+		inspectTrue := true
+		pol, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "deny",
+			InspectSNI:    &inspectTrue,
+			Egress:        []EgressRule{{Action: "allow", Domains: []string{"silent.example"}, Ports: []int{80}}},
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		res := &stubResolver{records: map[string][]net.IP{"silent.example": {net.IPv4(93, 184, 216, 34)}}}
+		h := NewEgressHandler(pol, NewFakeIPPool(), res, nil, EgressOptions{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "tcp", upLn.Addr().String())
+			},
+		})
+		defer h.CloseAll()
+
+		// Helper to create a real loopback TCP pair so SetLinger(0) sends a genuine RST
+		// and CloseWrite() sends a genuine FIN.
+		tcpPair := func() (client *net.TCPConn, server net.Conn) {
+			t.Helper()
+			ln, lerr := net.Listen("tcp", "127.0.0.1:0")
+			if lerr != nil {
+				t.Fatalf("listen guest pair: %v", lerr)
+			}
+			defer ln.Close()
+			srvCh := make(chan net.Conn, 1)
+			go func() {
+				c, _ := ln.Accept()
+				srvCh <- c
+			}()
+			c, derr := net.Dial("tcp", ln.Addr().String())
+			if derr != nil {
+				t.Fatalf("dial guest pair: %v", derr)
+			}
+			return c.(*net.TCPConn), <-srvCh
+		}
+
+		// (a) Guest sends GET /silent then aborts with TCP RST while origin is silent.
+		guestClient, guestServer := tcpPair()
+		proxyDone := make(chan struct{})
+		go func() {
+			defer close(proxyDone)
+			h.proxyInspectedHTTP(guestServer, "silent.example", netip.Addr{}, 80, "allow")
+		}()
+		_, _ = io.WriteString(guestClient, "GET /silent HTTP/1.1\r\nHost: silent.example\r\n\r\n")
+		select {
+		case <-reqReceived:
+		case <-time.After(2 * time.Second):
+			t.Fatal("upstream did not receive GET /silent")
+		}
+		_ = guestClient.SetLinger(0)
+		_ = guestClient.Close()
+
+		select {
+		case <-upClosed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("upstream socket was not closed after guest TCP RST during silent header wait")
+		}
+		select {
+		case <-proxyDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("proxyInspectedHTTP did not exit after guest TCP RST during silent header wait")
+		}
+
+		// (b) Guest sends GET /delayed and cleanly half-closes (FIN); response must still arrive.
+		guestClient2, guestServer2 := tcpPair()
+		proxyDone2 := make(chan struct{})
+		go func() {
+			defer close(proxyDone2)
+			h.proxyInspectedHTTP(guestServer2, "silent.example", netip.Addr{}, 80, "allow")
+		}()
+		_, _ = io.WriteString(guestClient2, "GET /delayed HTTP/1.1\r\nHost: silent.example\r\nConnection: close\r\n\r\n")
+		_ = guestClient2.CloseWrite()
+		select {
+		case <-reqReceived:
+		case <-time.After(2 * time.Second):
+			t.Fatal("upstream did not receive GET /delayed")
+		}
+		// Give the reset watcher time to observe FIN/EOF before origin replies.
+		time.Sleep(50 * time.Millisecond)
+		close(releaseDelayed)
+
+		_ = guestClient2.SetReadDeadline(time.Now().Add(2 * time.Second))
+		respBytes, rerr := io.ReadAll(guestClient2)
+		_ = guestClient2.Close()
+		if rerr != nil {
+			t.Fatalf("read half-closed response: %v", rerr)
+		}
+		if !strings.Contains(string(respBytes), "\r\n\r\nok") {
+			t.Fatalf("expected 200 ok on half-closed guest connection, got %q", string(respBytes))
+		}
+		select {
+		case <-proxyDone2:
+		case <-time.After(2 * time.Second):
+			t.Fatal("proxyInspectedHTTP did not exit after half-closed response")
+		}
+	})
+
+	t.Run("DNSSDPTRForwardedViaWireResolverAndWindowsFlatten", func(t *testing.T) {
+		var queriedName string
+		wireRes := &r16WireResolver{
+			wireFn: func(_ context.Context, name string, qtype dnsmessage.Type) (*wireDNSAnswer, error) {
+				if qtype != dnsmessage.TypePTR {
+					return nil, errWireUnsupportedType
+				}
+				queriedName = name
+				return &wireDNSAnswer{
+					RCode:  dnsmessage.RCodeSuccess,
+					PTR:    []string{"printer._ipp._tcp.example.org."},
+					PTRTTL: []uint32{120},
+				}, nil
+			},
+		}
+		bpFalse := false
+		inspectFalse := false
+		unrestrictedPolicy := PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  &bpFalse,
+			InspectSNI:    &inspectFalse,
+		}
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r20-dnssd-token",
+			Policy:        unrestrictedPolicy,
+		}, EngineOptions{
+			SkipQemuLink: true,
+			Resolver:     wireRes,
+		})
+		if err != nil {
+			t.Fatalf("StartEngine wire PTR: %v", err)
+		}
+		defer eng.Close()
+
+		gs, cleanup := buildMockGuestStack(t, eng.ChEP)
+		defer cleanup()
+
+		resp := queryGuestDNSRaw(t, gs, "_ipp._tcp.example.org", dnsmessage.TypePTR, false)
+		if resp.Header.RCode != dnsmessage.RCodeSuccess || len(resp.Answers) != 1 {
+			t.Fatalf("DNS-SD PTR via wire resolver: rcode=%v answers=%d", resp.Header.RCode, len(resp.Answers))
+		}
+		ptrBody, ok := resp.Answers[0].Body.(*dnsmessage.PTRResource)
+		if !ok || ptrBody.PTR.String() != "printer._ipp._tcp.example.org." {
+			t.Fatalf("unexpected DNS-SD PTR answer: %#v", resp.Answers[0].Body)
+		}
+		if queriedName != "_ipp._tcp.example.org." {
+			t.Fatalf("queried wire name = %q, want _ipp._tcp.example.org.", queriedName)
+		}
+
+		// Non-wire ExtendedHostResolver returns empty NOERROR (not NXDOMAIN) for non-reverse PTR names.
+		engNoWire, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r20-dnssd-nowire-token",
+			Policy:        unrestrictedPolicy,
+		}, EngineOptions{
+			SkipQemuLink: true,
+			Resolver:     &dynamicStubResolver{},
+		})
+		if err != nil {
+			t.Fatalf("StartEngine non-wire PTR: %v", err)
+		}
+		defer engNoWire.Close()
+
+		gs2, cleanup2 := buildMockGuestStack(t, engNoWire.ChEP)
+		defer cleanup2()
+
+		respNoWire := queryGuestDNSRaw(t, gs2, "_ipp._tcp.example.org", dnsmessage.TypePTR, false)
+		if respNoWire.Header.RCode != dnsmessage.RCodeSuccess || len(respNoWire.Answers) != 0 {
+			t.Fatalf("non-wire DNS-SD PTR: rcode=%v answers=%d, want NOERROR/0", respNoWire.Header.RCode, len(respNoWire.Answers))
+		}
+
+		// Windows DnsQuery PTR flattening clamps PTR TTLs through CNAME chains.
+		direct := flattenWindowsPTRRecords("_ipp._tcp.example.org.", []windowsDNSRecord{
+			{name: "_ipp._tcp.example.org", rtype: winDNSTypePTR, ttl: 240, ptr: "printer._ipp._tcp.example.org"},
+		})
+		if len(direct.PTR) != 1 || direct.PTR[0] != "printer._ipp._tcp.example.org" || direct.PTRTTL[0] != 240 {
+			t.Fatalf("direct Windows PTR=%v TTL=%v", direct.PTR, direct.PTRTTL)
+		}
+		chained := flattenWindowsPTRRecords("_ipp._tcp.alias.org.", []windowsDNSRecord{
+			{name: "_ipp._tcp.alias.org", rtype: winDNSTypeCNAME, ttl: 30, cname: "_ipp._tcp.example.org"},
+			{name: "_ipp._tcp.example.org", rtype: winDNSTypePTR, ttl: 600, ptr: "printer._ipp._tcp.example.org"},
+		})
+		if len(chained.PTRTTL) != 1 || chained.PTRTTL[0] != 30 {
+			t.Fatalf("chained Windows PTR TTL=%v, want [30]", chained.PTRTTL)
+		}
+		unlinked := flattenWindowsPTRRecords("_ipp._tcp.alias.org.", []windowsDNSRecord{
+			{name: "_ipp._tcp.example.org", rtype: winDNSTypePTR, ttl: 600, ptr: "printer._ipp._tcp.example.org"},
+		})
+		if len(unlinked.PTRTTL) != 1 || unlinked.PTRTTL[0] != 0 {
+			t.Fatalf("unlinked Windows PTR TTL=%v, want [0]", unlinked.PTRTTL)
+		}
+	})
 }

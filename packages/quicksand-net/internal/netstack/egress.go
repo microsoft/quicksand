@@ -1853,6 +1853,44 @@ func (h *EgressHandler) proxyInspectedHTTP(
 		var respTimer *time.Timer
 		var respTimeoutCh <-chan time.Time
 
+		var guestAborted atomic.Bool
+		var stopPeek atomic.Bool
+		var peekDone chan struct{}
+		guestAbortCh := make(chan struct{}, 1)
+
+		// When no request upload is reading guestBR, watch for immediate guest TCP
+		// resets (RST) both while waiting for the first final response headers and
+		// while streaming the response body, without treating a legitimate half-close
+		// (FIN/EOF) or pipelined next request as a disconnect.
+		startGuestResetWatcher := func() {
+			if peekDone != nil {
+				return
+			}
+			peekDone = make(chan struct{})
+			go func() {
+				defer close(peekDone)
+				_, perr := guestBR.Peek(1)
+				if perr != nil && !stopPeek.Load() && !errors.Is(perr, io.EOF) && !isNetTimeout(perr) {
+					guestAborted.Store(true)
+					_ = upstream.Close()
+					select {
+					case guestAbortCh <- struct{}{}:
+					default:
+					}
+				}
+			}()
+		}
+		stopGuestResetWatcher := func() {
+			if peekDone == nil {
+				return
+			}
+			stopPeek.Store(true)
+			_ = guestConn.SetReadDeadline(time.Now())
+			<-peekDone
+			_ = guestConn.SetReadDeadline(time.Time{})
+			peekDone = nil
+		}
+
 		abortConn := func() {
 			if expectTimer != nil {
 				expectTimer.Stop()
@@ -1860,6 +1898,7 @@ func (h *EgressHandler) proxyInspectedHTTP(
 			if respTimer != nil {
 				respTimer.Stop()
 			}
+			stopPeek.Store(true)
 			uploadCanceled.Store(true)
 			_ = upstream.Close()
 			_ = guestConn.Close()
@@ -1871,6 +1910,10 @@ func (h *EgressHandler) proxyInspectedHTTP(
 			if bodyStarted && !uploadFinished {
 				<-uploadDone
 				uploadFinished = true
+			}
+			if peekDone != nil {
+				<-peekDone
+				peekDone = nil
 			}
 		}
 
@@ -1893,6 +1936,11 @@ func (h *EgressHandler) proxyInspectedHTTP(
 					abortConn()
 					return
 				}
+				// Start watching for a guest TCP reset immediately once the upload
+				// goroutine is done with guestBR so an abandoned request waiting on
+				// a silent origin (with default zero header timeout) does not hold
+				// its upstream socket and TCP flow slot indefinitely.
+				startGuestResetWatcher()
 				// Optionally bound how long the origin may remain silent after the upload ends
 				// when HTTPResponseHeaderTimeout is configured. Do not abort immediately on
 				// non-timeout upload errors: the origin may have already written an early
@@ -1901,6 +1949,9 @@ func (h *EgressHandler) proxyInspectedHTTP(
 					respTimer = time.NewTimer(h.httpResponseHeaderTimeout)
 					respTimeoutCh = respTimer.C
 				}
+			case <-guestAbortCh:
+				abortConn()
+				return
 			case <-respTimeoutCh:
 				abortConn()
 				return
@@ -2018,19 +2069,8 @@ func (h *EgressHandler) proxyInspectedHTTP(
 				timeout:    h.responseBodyIdleTimeout,
 			}
 		}
-		var guestAborted atomic.Bool
-		var doneWriting atomic.Bool
-		var peekDone chan struct{}
 		if uploadFinished {
-			peekDone = make(chan struct{})
-			go func() {
-				defer close(peekDone)
-				_, perr := guestBR.Peek(1)
-				if perr != nil && !doneWriting.Load() && !errors.Is(perr, io.EOF) && !isNetTimeout(perr) {
-					guestAborted.Store(true)
-					_ = upstream.Close()
-				}
-			}()
+			startGuestResetWatcher()
 		}
 
 		if req.ProtoMajor == 1 && req.ProtoMinor == 0 && len(finalResp.TransferEncoding) > 0 {
@@ -2066,14 +2106,9 @@ func (h *EgressHandler) proxyInspectedHTTP(
 			},
 		}
 		writeErr := finalResp.Write(dstWriter)
-		doneWriting.Store(true)
 		_ = guestConn.SetWriteDeadline(time.Time{})
 		_ = upstream.SetReadDeadline(time.Time{})
-		if peekDone != nil {
-			_ = guestConn.SetReadDeadline(time.Now())
-			<-peekDone
-			_ = guestConn.SetReadDeadline(time.Time{})
-		}
+		stopGuestResetWatcher()
 		if writeErr != nil || downstreamErr || guestAborted.Load() {
 			_ = upstream.Close()
 		}

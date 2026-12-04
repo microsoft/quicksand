@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from .._types import (
     ExecuteResult,
+    Forward,
     MountHandle,
     QuicksandGuestAgentMethod,
     ResolvedAccelerator,
@@ -42,7 +43,8 @@ class _SandboxProtocol(Protocol):
     config: SandboxConfig
     _is_running: bool
     _starting: bool
-    _start_task: asyncio.Task[None] | None
+    _boot_task: asyncio.Task[None] | None
+    _stop_requested_during_start: bool
     _stopping: bool
     _stop_task: asyncio.Task[None] | None
     _image: ResolvedImage | None
@@ -53,6 +55,7 @@ class _SandboxProtocol(Protocol):
     _process_manager: VMProcessManager
     _smb_server: SMBServer | None
     _netstack: HostNetStack | None
+    _port_forward_ids: list[tuple[str | None, Forward]] | None
     _launch_cancelled: threading.Event
     _dynamic_mounts: list[MountHandle]
     _progress_callback: Callable[[str, int, int], None] | None

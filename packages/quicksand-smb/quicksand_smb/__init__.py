@@ -32,6 +32,7 @@ import logging
 import os
 import signal
 import socket
+import stat
 import struct
 import sys
 import threading
@@ -513,6 +514,14 @@ _TRANSIENT_ACCEPT_ERRNOS = frozenset(
 )
 
 
+def _unlink_if_same_socket(sock_path: Path, expected_identity: tuple[int, int]) -> None:
+    """Unlink *sock_path* only if it still refers to the socket created by this server."""
+    with contextlib.suppress(OSError):
+        st = os.lstat(sock_path)
+        if stat.S_ISSOCK(st.st_mode) and (st.st_dev, st.st_ino) == expected_identity:
+            sock_path.unlink()
+
+
 def serve_unix_socket(
     socket_path: str | Path,
     config: SMBConfig,
@@ -538,17 +547,20 @@ def serve_unix_socket(
     active_conns: set[socket.socket] = set()
     conn_threads: set[threading.Thread] = set()
 
+    bound_identity: tuple[int, int] | None = None
     server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         server_sock.bind(str(sock_path))
+        bound_st = os.lstat(sock_path)
+        bound_identity = (bound_st.st_dev, bound_st.st_ino)
         os.chmod(sock_path, 0o600)
         server_sock.listen(8)
         server_sock.settimeout(0.2)
     except Exception:
         with contextlib.suppress(OSError):
             server_sock.close()
-        with contextlib.suppress(OSError):
-            sock_path.unlink()
+        if bound_identity is not None:
+            _unlink_if_same_socket(sock_path, bound_identity)
         raise
 
     def _request_stop() -> None:
@@ -576,7 +588,10 @@ def serve_unix_socket(
                     while stdin_buf.read(64):
                         pass
                 except Exception:
-                    pass
+                    logger.debug(
+                        "SMB Unix server stdin watcher failed; shutting down",
+                        exc_info=True,
+                    )
                 finally:
                     _request_stop()
 
@@ -688,5 +703,5 @@ def serve_unix_socket(
             if remaining <= 0:
                 break
             t.join(timeout=remaining)
-        with contextlib.suppress(OSError):
-            sock_path.unlink()
+        if bound_identity is not None:
+            _unlink_if_same_socket(sock_path, bound_identity)

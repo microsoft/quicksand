@@ -827,12 +827,17 @@ def handle_read(req: SMBRequest, handles: HandleManager) -> bytes:
     if info.is_dir:
         return build_error_response(req.header, STATUS_FILE_IS_A_DIRECTORY)
 
+    if info.fd < 0:
+        return build_error_response(req.header, STATUS_ACCESS_DENIED)
+
     if length > MAX_READ_SIZE:
         return build_error_response(req.header, STATUS_INVALID_PARAMETER)
 
     try:
         data = _pread(info.fd, length, offset)
-    except OSError:
+    except OSError as exc:
+        if exc.errno == errno.EBADF:
+            return build_error_response(req.header, STATUS_ACCESS_DENIED)
         return build_error_response(req.header, STATUS_END_OF_FILE)
 
     if not data:
@@ -880,7 +885,7 @@ def handle_write(req: SMBRequest, handles: HandleManager) -> bytes:
     if info.is_dir:
         return build_error_response(req.header, STATUS_FILE_IS_A_DIRECTORY)
 
-    if info.readonly or (not info.can_write and not info.can_append):
+    if info.readonly or (not info.can_write and not info.can_append) or info.fd < 0:
         return build_error_response(req.header, STATUS_ACCESS_DENIED)
 
     if length > MAX_WRITE_SIZE:
@@ -939,6 +944,9 @@ def handle_flush(req: SMBRequest, handles: HandleManager) -> bytes:
     info = handles.get(file_id)
     if info is None:
         return build_error_response(req.header, STATUS_INVALID_HANDLE)
+
+    if not info.is_dir and info.fd < 0:
+        return build_error_response(req.header, STATUS_ACCESS_DENIED)
 
     if info.fd >= 0:
         with contextlib.suppress(OSError):

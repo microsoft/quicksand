@@ -804,11 +804,144 @@ class TestPlatformFixes:
 
             release_step.set()
             await t_stop
-            with pytest.raises(asyncio.CancelledError):
+            with pytest.raises(RuntimeError, match="stopped during start"):
                 await t_start
 
         assert events == ["setup_enter", "setup_exit", "cleanup_enter", "cleanup_exit"]
         assert sb._starting is False
-        assert sb._start_task is None
+        assert sb._boot_task is None
         assert sb._temp_dir is None
         assert not (tmp_path / "boot-in-flight").exists()
+
+    @pytest.mark.asyncio
+    async def test_stop_during_start_does_not_cancel_caller_or_deadlock_watchdog(
+        self, tmp_path: Path
+    ):
+        """stop() cancels only boot task; caller can await watchdog without deadlock."""
+        import asyncio
+        import threading
+
+        sb = Sandbox(image="alpine")
+        step_entered = threading.Event()
+        release_step = threading.Event()
+
+        def _slow_setup_disk() -> None:
+            step_entered.set()
+            release_step.wait(timeout=5.0)
+            work = tmp_path / "watchdog-boot"
+            work.mkdir(exist_ok=True)
+            sb._temp_dir = work
+
+        async def _watchdog() -> None:
+            await asyncio.to_thread(step_entered.wait, 5.0)
+            loop = asyncio.get_running_loop()
+            loop.call_later(0.02, release_step.set)
+            await sb.stop()
+
+        caller_cancelling = -1
+        with (
+            patch.object(sb, "_resolve_image"),
+            patch.object(sb, "_detect_accelerator"),
+            patch.object(sb, "_load_runtime"),
+            patch.object(sb, "_setup_disk", side_effect=_slow_setup_disk),
+        ):
+            watchdog = asyncio.create_task(_watchdog())
+            try:
+                with pytest.raises(RuntimeError, match="stopped during start"):
+                    await sb.start()
+                cur = asyncio.current_task()
+                caller_cancelling = cur.cancelling() if cur is not None else -1
+            finally:
+                await asyncio.wait_for(watchdog, timeout=2.0)
+
+        assert caller_cancelling == 0
+        assert sb._starting is False
+        assert sb._boot_task is None
+        assert not (tmp_path / "watchdog-boot").exists()
+
+    @pytest.mark.asyncio
+    async def test_stop_during_start_propagates_stopper_cancellation(self):
+        """Cancelling a task awaiting stop() propagates CancelledError instead of returning."""
+        import asyncio
+        import threading
+
+        sb = Sandbox(image="alpine")
+        step_entered = threading.Event()
+        release_step = threading.Event()
+
+        def _slow_setup_disk() -> None:
+            step_entered.set()
+            release_step.wait(timeout=5.0)
+
+        with (
+            patch.object(sb, "_resolve_image"),
+            patch.object(sb, "_detect_accelerator"),
+            patch.object(sb, "_load_runtime"),
+            patch.object(sb, "_setup_disk", side_effect=_slow_setup_disk),
+        ):
+            t_start = asyncio.create_task(sb.start())
+            await asyncio.to_thread(step_entered.wait, 5.0)
+
+            t_stop = asyncio.create_task(sb.stop())
+            await asyncio.sleep(0.02)
+            assert not t_stop.done()
+
+            t_stop.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await t_stop
+
+            release_step.set()
+            with pytest.raises(RuntimeError, match="stopped during start"):
+                await t_start
+
+        assert sb._starting is False
+        assert sb._boot_task is None
+
+    @pytest.mark.asyncio
+    async def test_stop_during_crash_recovery_stale_cleanup_aborts_boot(self, tmp_path: Path):
+        """stop() during start()'s stale crash-recovery cleanup prevents launching a new VM."""
+        import asyncio
+
+        sb = Sandbox(image="alpine")
+        stale_dir = tmp_path / "stale-prev-run"
+        stale_dir.mkdir()
+        sb._temp_dir = stale_dir
+
+        cleanup_entered = asyncio.Event()
+        release_cleanup = asyncio.Event()
+        orig_cleanup = sb._cleanup
+
+        async def _slow_cleanup() -> None:
+            cleanup_entered.set()
+            await release_cleanup.wait()
+            await orig_cleanup()
+
+        resolve_called = False
+
+        def _unexpected_resolve() -> None:
+            nonlocal resolve_called
+            resolve_called = True
+
+        with (
+            patch.object(sb, "_cleanup", side_effect=_slow_cleanup),
+            patch.object(sb, "_resolve_image", side_effect=_unexpected_resolve),
+        ):
+            t_start = asyncio.create_task(sb.start())
+            await cleanup_entered.wait()
+            assert sb._starting is True
+            assert sb._stop_task is not None
+
+            t_stop = asyncio.create_task(sb.stop())
+            await asyncio.sleep(0.02)
+            assert not t_stop.done()
+
+            release_cleanup.set()
+            await asyncio.wait_for(t_stop, timeout=2.0)
+            with pytest.raises(RuntimeError, match="stopped during start"):
+                await t_start
+
+        assert resolve_called is False
+        assert sb._starting is False
+        assert sb._boot_task is None
+        assert sb._stop_task is None
+        assert not stale_dir.exists()

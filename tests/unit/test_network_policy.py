@@ -2871,3 +2871,210 @@ class TestRound6Hardening:
         manifest = await sb.save("updated-net", workspace=tmp_path / "saves")
         assert len(captured_manifests) == 1
         assert manifest.config.network == live_policy
+
+    @pytest.mark.asyncio
+    async def test_refresh_policy_keeps_pending_removal_when_absent_from_get_ingress(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """refresh_policy() retains pending rollback IDs even when absent from GET /ingress."""
+        import asyncio
+
+        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path)
+        stack._control_addr = "127.0.0.1:1"
+        post_started = asyncio.Event()
+        release_post = asyncio.Event()
+        sidecar_bindings: dict[str, dict[str, object]] = {}
+        delete_should_fail = True
+        delete_attempts: list[str] = []
+
+        async def _fake_request(
+            method: str, path: str, *, json_body: dict[str, object] | None = None
+        ):
+            if method == "POST" and path == "/ingress":
+                assert json_body is not None
+                post_started.set()
+                await release_post.wait()
+                # Sidecar publishes only AFTER refresh_policy() ran while bind was pending.
+                return {
+                    "id": json_body["id"],
+                    "protocol": json_body["protocol"],
+                    "host_address": json_body["host_address"],
+                    "host_port": 50009,
+                    "guest_address": "10.0.2.15",
+                    "guest_port": json_body["guest_port"],
+                    "allow_from": json_body.get("allow_from", []),
+                }
+            if method == "DELETE" and path.startswith("/ingress/"):
+                rid = path.removeprefix("/ingress/").split("?", 1)[0]
+                delete_attempts.append(rid)
+                if delete_should_fail:
+                    raise ConnectionError("control socket reset")
+                sidecar_bindings.pop(rid, None)
+                return {}
+            if method == "GET" and path == "/ingress":
+                return {"ingress": list(sidecar_bindings.values())}
+            if method == "GET" and path == "/policy":
+                return {"generation": 1}
+            raise AssertionError(f"Unexpected request: {method} {path}")
+
+        monkeypatch.setattr(stack, "_request", _fake_request)
+
+        task = asyncio.create_task(stack.add_ingress(IngressRule(guest_port=8080, host_port=0)))
+        await post_started.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        release_post.set()
+
+        with pytest.raises(RuntimeError, match=r"ing-"):
+            await task
+
+        leaked_id = next(iter(stack.pending_ingress_removals))
+        assert sidecar_bindings == {}  # Not yet published in GET /ingress (still pending bind)
+
+        # Even though GET /ingress returns [], refresh_policy() must keep leaked_id pending.
+        with pytest.raises(RuntimeError, match=leaked_id):
+            await stack.refresh_policy()
+        assert leaked_id in stack.pending_ingress_removals
+
+        # Late publish arrives on the sidecar; list_ingress() sends DELETE and cleans it up.
+        sidecar_bindings[leaked_id] = {
+            "id": leaked_id,
+            "protocol": "tcp",
+            "host_address": "127.0.0.1",
+            "host_port": 50009,
+            "guest_address": "10.0.2.15",
+            "guest_port": 8080,
+            "allow_from": [],
+        }
+        delete_should_fail = False
+        assert await stack.list_ingress() == []
+        assert leaked_id not in sidecar_bindings
+        assert stack.pending_ingress_removals == frozenset()
+        assert delete_attempts.count(leaked_id) == 2
+
+    @pytest.mark.asyncio
+    async def test_removing_hostfwd_reconciles_port_forwards_for_reuse_and_save(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Removing hostfwd-* prunes config.port_forwards so port reuse passes SaveManifest."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        from quicksand_core._types import Forward, Guest, Host, ResolvedImage
+        from quicksand_core.sandbox import Sandbox
+
+        fwd = Forward(Host("127.0.0.1", 18080), Guest("10.0.2.15", 8000))
+        sb = Sandbox(image="alpine", port_forwards=[fwd])
+        stack = HostNetStack(
+            sb.config.network,
+            tmp_path,
+            extra_ingress=[
+                IngressRule(
+                    id="hostfwd-0",
+                    host_address="127.0.0.1",
+                    host_port=18080,
+                    guest_address="10.0.2.15",
+                    guest_port=8000,
+                    protocol="tcp",
+                )
+            ],
+        )
+        stack._control_addr = "127.0.0.1:1"
+        live_bindings: dict[str, dict[str, object]] = {
+            "hostfwd-0": {
+                "id": "hostfwd-0",
+                "protocol": "tcp",
+                "host_address": "127.0.0.1",
+                "host_port": 18080,
+                "guest_address": "10.0.2.15",
+                "guest_port": 8000,
+                "allow_from": [],
+            }
+        }
+        gen = [1]
+
+        async def _fake_request(
+            method: str, path: str, *, json_body: dict[str, object] | None = None
+        ):
+            if method == "GET" and path == "/policy":
+                return {"generation": gen[0]}
+            if method == "PUT" and path == "/policy":
+                assert json_body is not None
+                raw_gen = json_body["generation"]
+                assert isinstance(raw_gen, int)
+                gen[0] = raw_gen
+                return {}
+            if method == "GET" and path == "/ingress":
+                return {"ingress": list(live_bindings.values())}
+            if method == "DELETE" and path.startswith("/ingress/"):
+                rid = path.removeprefix("/ingress/").split("?", 1)[0]
+                live_bindings.pop(rid, None)
+                return {}
+            if method == "POST" and path == "/ingress":
+                assert json_body is not None
+                binding = {
+                    "id": json_body["id"],
+                    "protocol": json_body["protocol"],
+                    "host_address": json_body["host_address"],
+                    "host_port": json_body["host_port"],
+                    "guest_address": json_body.get("guest_address", "10.0.2.15"),
+                    "guest_port": json_body["guest_port"],
+                    "allow_from": json_body.get("allow_from", []),
+                }
+                live_bindings[str(json_body["id"])] = binding
+                return binding
+            raise AssertionError(f"Unexpected request: {method} {path}")
+
+        monkeypatch.setattr(stack, "_request", _fake_request)
+        sb._netstack = stack
+        sb._port_forward_ids = [("hostfwd-0", fwd)]
+        sb._is_running = True
+        monkeypatch.setattr(type(sb._process_manager), "is_running", property(lambda _self: True))
+
+        await sb.network.remove_ingress("hostfwd-0")
+        assert sb.config.port_forwards == []
+
+        reused_policy = NetworkPolicy(
+            [
+                IngressRule(
+                    id="reused-web",
+                    host_address="127.0.0.1",
+                    host_port=18080,
+                    guest_port=8001,
+                )
+            ]
+        )
+        await sb.network.update(reused_policy)
+        assert sb.config.port_forwards == []
+        assert sb.config.network == reused_policy
+
+        base_disk = tmp_path / "base.qcow2"
+        base_disk.write_bytes(b"fake-base")
+        overlay = tmp_path / "overlay.qcow2"
+        overlay.write_bytes(b"fake-overlay")
+        sb._temp_dir = tmp_path
+        sb._overlay_path = overlay
+        sb._image = ResolvedImage(
+            name="alpine",
+            source="package",
+            chain=[base_disk],
+            guest_arch="x86_64",
+        )
+        sb._qmp_client = MagicMock(execute=AsyncMock(return_value={}))
+        sb._overlay_manager = MagicMock(get_overlay_chain=MagicMock(return_value=[overlay]))
+        monkeypatch.setattr(sb, "_guest_sync", AsyncMock())
+
+        captured_manifests = []
+
+        class _FakeWriter:
+            def __init__(self, _name, workspace=None):
+                pass
+
+            def write(self, *, overlay_chain, manifest, **_kwargs):
+                captured_manifests.append(manifest)
+                return manifest
+
+        monkeypatch.setattr("quicksand_core.qemu.save.SaveWriter", _FakeWriter)
+        manifest = await sb.save("reused-port", workspace=tmp_path / "saves")
+        assert len(captured_manifests) == 1
+        assert manifest.config.port_forwards == []
+        assert manifest.config.network == reused_policy
