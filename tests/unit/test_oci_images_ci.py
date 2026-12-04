@@ -675,7 +675,7 @@ def test_oci_cache_readiness_invalidates_legacy_converter_marker(tmp_path):
 
 @pytest.mark.asyncio
 async def test_legacy_desktop_wheel_and_save_readiness_behavior(tmp_path, monkeypatch):
-    from typing import Literal
+    from typing import Any, Literal
 
     from quicksand_core._types import ResolvedImage
     from quicksand_core.sandbox import Sandbox
@@ -724,34 +724,60 @@ async def test_legacy_desktop_wheel_and_save_readiness_behavior(tmp_path, monkey
     assert isinstance(pkg_cmds[0], str)
     assert "while [ ! -f /run/quicksand/desktop-ready ]" in pkg_cmds[0]
 
-    # 2. Restored save verifies /etc/quicksand/desktop-readiness hash if present,
-    # and falls back to exact stock readiness command for legacy wheel saves.
-    save_sb = _make_sb("local", "my-save", [disk, overlay], is_save=True)
-    save_cmds: list[object] = []
+    # 2. Restored save from a legacy desktop package verifies
+    # /etc/quicksand/desktop-readiness if present and falls back to exact
+    # shipped legacy desktop boot-hook SHA-256 digests when absent. Both probe
+    # and wait run with cwd="/" and an explicit system PATH.
+    legacy_save_sb = _make_sb("package", "ubuntu-desktop", [disk, overlay], is_save=True)
+    save_calls: list[tuple[object, dict[str, Any]]] = []
 
     async def _save_exec(cmd, *a, **kw):
-        save_cmds.append(cmd)
+        save_calls.append((cmd, kw))
         return SimpleNamespace(exit_code=0, stdout="", stderr="")
 
-    monkeypatch.setattr(save_sb, "execute", _save_exec)
-    await save_sb.start()
-    assert len(save_cmds) == 2
-    probe = save_cmds[0]
+    monkeypatch.setattr(legacy_save_sb, "execute", _save_exec)
+    await legacy_save_sb.start()
+    assert len(save_calls) == 2
+    probe, probe_kw = save_calls[0]
+    _wait, wait_kw = save_calls[1]
     assert isinstance(probe, list) and probe[:2] == ["/bin/sh", "-c"]
     assert "/etc/quicksand/desktop-readiness" in str(probe[2])
     assert "sha256sum" in str(probe[2])
-    assert "mkdir -p /run/quicksand && touch /run/quicksand/desktop-ready" in str(probe[2])
+    assert "06587fac8becaf8d68d5de11f3a40388ec9d2a8d9c15259106062572c35caf8b" in str(probe[2])
+    assert probe_kw["cwd"] == "/"
+    assert isinstance(probe_kw["env"], dict) and "/usr/bin" in str(probe_kw["env"].get("PATH"))
+    assert wait_kw["cwd"] == "/"
+    assert isinstance(wait_kw["env"], dict) and "/usr/bin" in str(wait_kw["env"].get("PATH"))
 
     # 3. Direct call from a legacy wheel wrapper (check_boot_hook=True, default
-    # allow_legacy_save_hook) derives allow_legacy_save_hook from self._image.is_save.
-    save_cmds.clear()
-    await save_sb._wait_for_shipped_desktop(30.0, check_boot_hook=True)
-    assert len(save_cmds) == 2
-    save_probe = save_cmds[0]
+    # allow_legacy_save_hook) derives allow_legacy_save_hook from the legacy base.
+    save_calls.clear()
+    await legacy_save_sb._wait_for_shipped_desktop(30.0, check_boot_hook=True)
+    assert len(save_calls) == 2
+    save_probe = save_calls[0][0]
     assert isinstance(save_probe, list)
-    assert "mkdir -p /run/quicksand && touch /run/quicksand/desktop-ready" in str(save_probe[2])
+    assert "5b9813d842fba65765ca33660886c692050a2f8045dcb2de23741ae817d6aa27" in str(save_probe[2])
 
-    # 4. Fresh OCI/custom image requires /etc/quicksand/desktop-readiness matching
+    # 4. Restored save from a non-legacy OCI/local image does NOT get the legacy
+    # fallback: removing /etc/quicksand/desktop-readiness disables waiting.
+    oci_save_sb = _make_sb("local", "my-oci-save", [disk, overlay], is_save=True)
+    oci_save_cmds: list[object] = []
+
+    async def _oci_save_exec(cmd, *a, **kw):
+        oci_save_cmds.append(cmd)
+        return SimpleNamespace(exit_code=1, stdout="", stderr="")
+
+    monkeypatch.setattr(oci_save_sb, "execute", _oci_save_exec)
+    await oci_save_sb.start()
+    assert len(oci_save_cmds) == 1
+    oci_save_probe = oci_save_cmds[0]
+    assert isinstance(oci_save_probe, list)
+    assert "/etc/quicksand/desktop-readiness" in str(oci_save_probe[2])
+    assert "5b9813d842fba65765ca33660886c692050a2f8045dcb2de23741ae817d6aa27" not in str(
+        oci_save_probe[2]
+    )
+
+    # 5. Fresh OCI/custom image requires /etc/quicksand/desktop-readiness matching
     # the SHA-256 of /etc/quicksand/boot (no legacy fallback).
     fresh_sb = _make_sb("local", "custom-oci", [disk], is_save=False)
     fresh_cmds: list[object] = []
@@ -766,22 +792,31 @@ async def test_legacy_desktop_wheel_and_save_readiness_behavior(tmp_path, monkey
     fresh_probe = fresh_cmds[0]
     assert isinstance(fresh_probe, list)
     assert "/etc/quicksand/desktop-readiness" in str(fresh_probe[2])
-    assert "mkdir -p /run/quicksand && touch /run/quicksand/desktop-ready" not in str(
+    assert "5b9813d842fba65765ca33660886c692050a2f8045dcb2de23741ae817d6aa27" not in str(
         fresh_probe[2]
     )
 
-    # 5. Execute the real probe logic in /bin/sh when sha256sum is available.
+    # 6. Checksum-tool failure (exit_code=2) raises RuntimeError rather than
+    # silently skipping the wait.
+    async def _tool_err_exec(cmd, *a, **kw):
+        return SimpleNamespace(exit_code=2, stdout="", stderr="sha256sum: not found\n")
+
+    monkeypatch.setattr(fresh_sb, "execute", _tool_err_exec)
+    with pytest.raises(RuntimeError, match="exit_code=2"):
+        await fresh_sb._wait_for_shipped_desktop(30.0, check_boot_hook=True)
+
+    # 7. Execute the real probe logic in /bin/sh when sha256sum is available.
     if Path("/bin/sh").exists() and shutil.which("sha256sum"):
         etc_dir = tmp_path / "etc-quicksand"
         etc_dir.mkdir()
         marker = etc_dir / "desktop-readiness"
         hook = etc_dir / "boot"
 
-        def _run_probe(script: str) -> int:
+        def _run_probe(script: str, *, env: dict[str, str] | None = None) -> int:
             localized = script.replace("/etc/quicksand/desktop-readiness", str(marker)).replace(
                 "/etc/quicksand/boot", str(hook)
             )
-            return subprocess.run(["/bin/sh", "-c", localized], check=False).returncode
+            return subprocess.run(["/bin/sh", "-c", localized], check=False, env=env).returncode
 
         # a) Shipped OCI desktop boot hooks with matching SHA-256 marker -> 0.
         for name in ("alpine-desktop", "ubuntu-desktop"):
@@ -793,45 +828,170 @@ async def test_legacy_desktop_wheel_and_save_readiness_behavior(tmp_path, monkey
             hook.chmod(0o755)
             marker.write_text(f"{real_sha}  {hook}\n", encoding="utf-8")
             assert _run_probe(str(fresh_probe[2])) == 0
+            assert _run_probe(str(oci_save_probe[2])) == 0
             assert _run_probe(str(save_probe[2])) == 0
 
-            # Legacy wheel save without marker still matches unmodified stock hook on save,
-            # while fresh images require the marker.
+            # Missing sha256sum returns exit_code=2 (tool error, not exit_code=1).
+            assert _run_probe(str(fresh_probe[2]), env={"PATH": str(tmp_path)}) == 2
+
+            # Without marker: only legacy desktop save matches unmodified stock hook;
+            # non-legacy OCI save and fresh image both skip (exit 1).
             marker.unlink()
             assert _run_probe(str(save_probe[2])) == 0
+            assert _run_probe(str(oci_save_probe[2])) == 1
             assert _run_probe(str(fresh_probe[2])) == 1
 
-        # Restore marker for stock hook to verify modification detection.
+            # Inserting an early `exit 0` into the stock hook invalidates the
+            # legacy digest too (no text-scanning false positive).
+            disabled_stock = real_hook.replace("#!/bin/sh\n", "#!/bin/sh\nexit 0\n", 1)
+            hook.write_text(disabled_stock, encoding="utf-8")
+            hook.chmod(0o755)
+            assert _run_probe(str(save_probe[2])) == 1
+            assert _run_probe(str(oci_save_probe[2])) == 1
+
+        # b) Any modified/replaced boot hook fails the marker digest check -> 1.
         stock_hook = (
             "#!/bin/sh\n    mkdir -p /run/quicksand && touch /run/quicksand/desktop-ready\n"
         )
         stock_sha = hashlib.sha256(stock_hook.encode()).hexdigest()
         marker.write_text(f"{stock_sha}  {hook}\n", encoding="utf-8")
-
-        # b) Any modified/replaced boot hook (even with log text containing the touch
-        # command) fails the digest check for BOTH fresh and saved images -> 1.
         for bad_hook in (
             "#!/bin/sh\nexit 0\n",
             "#!/bin/sh\n# touch /run/quicksand/desktop-ready\n",
-            "#!/bin/sh\n  # mkdir -p /run/quicksand && touch /run/quicksand/desktop-ready\n",
             "#!/bin/sh\ntouch /run/quicksand/desktop-ready.old\n",
-            "#!/bin/sh\nrm -f /run/quicksand/desktop-ready\n",
             "#!/bin/sh\necho 'disabled: touch /run/quicksand/desktop-ready not needed'\n",
-            '#!/bin/sh\necho "disabled: touch /run/quicksand/desktop-ready not needed"\n',
         ):
             hook.write_text(bad_hook, encoding="utf-8")
             hook.chmod(0o755)
             assert _run_probe(str(fresh_probe[2])) == 1, f"Fresh matched {bad_hook!r}"
             assert _run_probe(str(save_probe[2])) == 1, f"Save matched {bad_hook!r}"
 
-        # c) Legacy wheel save (no marker) rejects quoted/commented hooks too.
-        marker.unlink()
-        hook.write_text(
-            "#!/bin/sh\necho 'disabled: touch /run/quicksand/desktop-ready not needed'\n",
-            encoding="utf-8",
+
+def test_missing_retired_save_parent_recommends_distribution_name(tmp_path):
+    """Missing retired wheel parent for a save recommends the distribution wheel name."""
+    from quicksand_core._types import FilePatterns, SandboxConfig, SaveManifest
+    from quicksand_core.qemu.image_resolver import ImageResolver
+
+    save_dir = tmp_path / "old-desktop-save"
+    overlays_dir = save_dir / FilePatterns.OVERLAYS_DIR
+    overlays_dir.mkdir(parents=True)
+    (overlays_dir / "0.qcow2").write_bytes(b"overlay")
+    manifest = SaveManifest(
+        version=1,
+        config=SandboxConfig(image="ubuntu-desktop"),
+        base_source="package",
+        base_sha256="a" * 64,
+    )
+    (save_dir / FilePatterns.MANIFEST).write_text(manifest.model_dump_json(), encoding="utf-8")
+
+    resolver = ImageResolver()
+    with (
+        patch.object(resolver, "_resolve_package_by_name", return_value=None),
+        pytest.raises(RuntimeError) as exc_info,
+    ):
+        resolver._resolve_save(save_dir)
+
+    msg = str(exc_info.value)
+    assert "quicksand install quicksand-ubuntu-desktop==<version>" in msg
+    assert "quicksand install ubuntu-desktop\n" not in msg
+
+
+def test_pull_oci_image_multi_arch_index_digest_zero_network_on_warm_cache(tmp_path):
+    """Pinning a multi-arch OCI index digest hits the warm cache with zero HTTP calls."""
+    import httpx
+    from quicksand_core.qemu import oci
+
+    child_manifest = json.dumps(
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": "sha256:" + "1" * 64,
+                "size": 2,
+            },
+            "layers": [],
+        }
+    ).encode()
+    child_digest = "sha256:" + hashlib.sha256(child_manifest).hexdigest()
+
+    index_doc = json.dumps(
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": child_digest,
+                    "size": len(child_manifest),
+                    "platform": {"os": "linux", "architecture": "amd64"},
+                }
+            ],
+        }
+    ).encode()
+    index_digest = "sha256:" + hashlib.sha256(index_doc).hexdigest()
+
+    # Pre-populate the built child image directory in v2 cache.
+    child_dir = oci._image_cache_dir(tmp_path, child_digest)
+    child_dir.mkdir(parents=True)
+    (child_dir / "image.qcow2").write_bytes(b"qcow2")
+    (child_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "name": "agent",
+                "arch": "amd64",
+                "kernel": "quicksand-kernel",
+                "kernel_version": "0.1.0",
+                "source": f"ghcr.io/microsoft/quicksand/agent@{index_digest}",
+                "digest": child_digest,
+                "created": "2026-01-01T00:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (child_dir / oci._COMPLETE_MARKER).write_text(
+        f"{oci._OCI_CONVERTER_VERSION}\n", encoding="utf-8"
+    )
+
+    requests_made: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        requests_made.append(str(request.url))
+        if request.url.path.endswith(f"/manifests/{index_digest}"):
+            return httpx.Response(
+                200,
+                content=index_doc,
+                headers={"Content-Type": "application/vnd.oci.image.index.v1+json"},
+            )
+        if request.url.path.endswith(f"/manifests/{child_digest}"):
+            return httpx.Response(
+                200,
+                content=child_manifest,
+                headers={"Content-Type": "application/vnd.oci.image.manifest.v1+json"},
+            )
+        return httpx.Response(404)
+
+    ref = f"ghcr.io/microsoft/quicksand/agent@{index_digest}"
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as client:
+        first = oci.pull_oci_image(ref, arch="amd64", cache_root=tmp_path, http_client=client)
+    assert first == child_dir
+    assert len(requests_made) == 2
+
+    # Second call (bare digest AND decorative tag + digest) makes ZERO network calls.
+    def _fail_handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"Unexpected network request on warm index digest: {request.url}")
+
+    with httpx.Client(transport=httpx.MockTransport(_fail_handler)) as fail_client:
+        second = oci.pull_oci_image(ref, arch="amd64", cache_root=tmp_path, http_client=fail_client)
+        third = oci.pull_oci_image(
+            f"ghcr.io/microsoft/quicksand/agent:v0.15.0@{index_digest}",
+            arch="amd64",
+            cache_root=tmp_path,
+            http_client=fail_client,
         )
-        hook.chmod(0o755)
-        assert _run_probe(str(save_probe[2])) == 1
+    assert second == child_dir
+    assert third == child_dir
 
 
 def test_desktop_dockerfiles_opt_in_to_desktop_readiness():

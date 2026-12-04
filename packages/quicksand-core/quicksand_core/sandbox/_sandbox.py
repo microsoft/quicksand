@@ -38,6 +38,29 @@ if TYPE_CHECKING:
 logger = logging.getLogger("quicksand.sandbox")
 
 _LEGACY_DESKTOP_PACKAGE_IMAGES = frozenset({"alpine-desktop", "ubuntu-desktop"})
+_SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+_LEGACY_DESKTOP_BOOT_HOOK_SHA256S: tuple[str, ...] = (
+    # quicksand-alpine-desktop v0.10.x stock /etc/quicksand/boot
+    "5b9813d842fba65765ca33660886c692050a2f8045dcb2de23741ae817d6aa27",
+    # quicksand-ubuntu-desktop v0.10.x stock /etc/quicksand/boot
+    "06587fac8becaf8d68d5de11f3a40388ec9d2a8d9c15259106062572c35caf8b",
+)
+
+
+def _is_legacy_desktop_base(image: ResolvedImage | None) -> bool:
+    """Return True if *image* originates from a legacy desktop wheel package."""
+    if image is None:
+        return False
+    if image.source == "package" and image.name in _LEGACY_DESKTOP_PACKAGE_IMAGES:
+        return True
+    return image.name.startswith(
+        (
+            "pypi://quicksand-alpine-desktop",
+            "pypi://quicksand-ubuntu-desktop",
+            "quicksand-alpine-desktop-",
+            "quicksand-ubuntu-desktop-",
+        )
+    )
 
 
 def _is_missing_shell_error(stderr: str) -> bool:
@@ -212,7 +235,9 @@ class Sandbox(
                 )
                 await self._wait_for_shipped_desktop(
                     check_boot_hook=not is_legacy_pkg_desktop,
-                    allow_legacy_save_hook=self._image.is_save,
+                    allow_legacy_save_hook=(
+                        self._image.is_save and _is_legacy_desktop_base(self._image)
+                    ),
                 )
             timing.post_boot_s = round(time.perf_counter() - t, 4)
 
@@ -231,7 +256,11 @@ class Sandbox(
         """Wait until the guest Xfce desktop session on :0 is ready."""
         budget = float(self.boot_timeout) if timeout is None else float(timeout)
         allow_legacy = (
-            bool(self._image is not None and self._image.is_save)
+            bool(
+                self._image is not None
+                and self._image.is_save
+                and _is_legacy_desktop_base(self._image)
+            )
             if allow_legacy_save_hook is None
             else allow_legacy_save_hook
         )
@@ -239,31 +268,34 @@ class Sandbox(
             # Shipped OCI desktop images write `sha256sum /etc/quicksand/boot`
             # into /etc/quicksand/desktop-readiness, binding readiness opt-in to
             # the exact unmodified boot hook. Restored saves from legacy desktop
-            # wheels (which predate that file) fall back to matching the stock
-            # readiness line when /etc/quicksand/desktop-readiness is absent.
+            # wheels (which predate that file) match only the exact SHA-256 of
+            # the shipped legacy desktop boot hooks. Exit codes:
+            #   0 = verified match, 1 = not opted in / modified hook, 2 = checksum tool error.
             probe_script = (
                 "if [ -f /etc/quicksand/desktop-readiness ]; then "
                 "[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ] || exit 1; "
                 "read -r expected path < /etc/quicksand/desktop-readiness || exit 1; "
                 '[ "$path" = "/etc/quicksand/boot" ] || exit 1; '
-                "actual=$(sha256sum /etc/quicksand/boot 2>/dev/null) || exit 1; "
+                'actual=$(sha256sum /etc/quicksand/boot 2>&1) || { echo "$actual" >&2; exit 2; }; '
                 'actual="${actual%% *}"; '
                 '[ -n "$expected" ] && [ "$actual" = "$expected" ]; exit $?; fi; '
             )
             if allow_legacy:
+                legacy_pattern = "|".join(_LEGACY_DESKTOP_BOOT_HOOK_SHA256S)
                 probe_script += (
                     "[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ] || exit 1; "
-                    'while IFS= read -r line || [ -n "$line" ]; do '
-                    "set -f; set -- $line; set +f; "
-                    '[ "$*" = "mkdir -p /run/quicksand && touch /run/quicksand/desktop-ready" ] '
-                    "&& exit 0; "
-                    "done < /etc/quicksand/boot; exit 1"
+                    "actual=$(sha256sum /etc/quicksand/boot 2>&1) "
+                    '|| { echo "$actual" >&2; exit 2; }; '
+                    'actual="${actual%% *}"; '
+                    f'case "$actual" in {legacy_pattern}) exit 0;; esac; exit 1'
                 )
             else:
                 probe_script += "exit 1"
             probe = await self.execute(
                 ["/bin/sh", "-c", probe_script],
                 timeout=min(30.0, max(10.0, budget)),
+                cwd="/",
+                env={"PATH": _SYSTEM_PATH},
             )
             if probe.exit_code == 1:
                 logger.debug(
@@ -296,6 +328,8 @@ class Sandbox(
             f"elif [ $i -ge {ticks} ]; then exit 1; fi; "
             "sleep 0.1; i=$((i + 1)); done",
             timeout=max(15.0, budget + max(30.0, budget * 0.25)),
+            cwd="/",
+            env={"PATH": _SYSTEM_PATH},
         )
         if result.exit_code != 0:
             detail = f" (stderr: {result.stderr.strip()})" if result.stderr.strip() else ""

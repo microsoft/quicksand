@@ -829,12 +829,22 @@ class ImageResolver:
 
         if parent_resolved is None:
             arch_msg = f" for {image_arch}" if image_arch else ""
-            install_hint = (
-                f"Install the {image_arch} wheel for '{parent_name}' "
-                f"(or run on a {image_arch} host)"
-                if image_arch
-                else f"Install it with: quicksand install {parent_name}"
-            )
+            if parent_name in {"alpine-desktop", "ubuntu-desktop", "agent", "cua"}:
+                dist_name = f"quicksand-{parent_name}"
+                install_hint = (
+                    f"Install the original {image_arch} wheel for '{dist_name}' "
+                    f"(or run on a {image_arch} host)"
+                    if image_arch
+                    else f"Install the original wheel version that created this save: "
+                    f"quicksand install {dist_name}==<version>"
+                )
+            else:
+                install_hint = (
+                    f"Install the {image_arch} wheel for '{parent_name}' "
+                    f"(or run on a {image_arch} host)"
+                    if image_arch
+                    else f"Install it with: quicksand install {parent_name}"
+                )
             raise RuntimeError(
                 f"Base image '{parent_name}'{arch_msg} not installed.\n"
                 f"{install_hint}\n"

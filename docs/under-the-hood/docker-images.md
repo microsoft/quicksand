@@ -81,7 +81,7 @@ Because this runs under native hardware acceleration (`HVF`/`KVM`/`WHPX`), forma
 └── tags/<registry>/<repo>/<tag>    # Last resolved digest for offline fallback
 ```
 
-- Digest-pinned refs (`@sha256:...`) hit `images/v2/<digest>/` directly with zero network calls.
+- Digest-pinned refs (`@sha256:...`) hit `images/v2/<digest>/` directly with zero network calls (using the cached platform-manifest pointer for multi-arch index digests).
 - Tag refs check the manifest digest with the registry and fall back to the recorded digest in `tags/` on network errors (also checking legacy `images/<digest>/` from older converter versions while leaving legacy disks untouched for existing saves).
 
 ## PyPI Image Cache (`pypi://`)

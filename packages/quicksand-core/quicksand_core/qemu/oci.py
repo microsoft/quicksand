@@ -1217,14 +1217,41 @@ def pull_oci_image(
     root = Path(cache_root) if cache_root is not None else default_oci_cache_dir()
     _mkdir_private(root, parents=True, exist_ok=True)
     blobs_dir = root / "blobs"
-    tag_ptr = _tag_pointer_path(root, parsed.canonical, target_arch)
+    pointer_key = (
+        f"{OCI_REF_PREFIX}{parsed.registry}/{parsed.repository}@{parsed.digest}"
+        if parsed.digest is not None
+        else parsed.canonical
+    )
+    tag_ptr = _tag_pointer_path(root, pointer_key, target_arch)
 
     # Fast path: digest-pinned reference already cached -> zero network calls.
+    # Handles both direct platform-manifest digests and immutable multi-arch
+    # OCI index digests via their cached platform-manifest pointer.
     if not force and parsed.digest is not None:
         direct_dir = _image_cache_dir(root, parsed.digest)
         if _is_cached_image_ready(direct_dir, expected_arch=target_arch):
             logger.debug("Using cached digest-pinned OCI image: %s", direct_dir)
             return direct_dir
+        if tag_ptr.is_file():
+            try:
+                saved = json.loads(tag_ptr.read_text(encoding="utf-8"))
+                cached_digest = saved.get("digest")
+                if (
+                    saved.get("ref") == pointer_key
+                    and saved.get("arch") == target_arch
+                    and isinstance(cached_digest, str)
+                    and _DIGEST_RE.match(cached_digest)
+                ):
+                    indexed_dir = _image_cache_dir(root, cached_digest)
+                    if _is_cached_image_ready(indexed_dir, expected_arch=target_arch):
+                        logger.debug(
+                            "Using cached digest-pinned OCI index image: %s -> %s",
+                            parsed.digest,
+                            indexed_dir,
+                        )
+                        return indexed_dir
+            except (OSError, ValueError) as cache_err:
+                logger.debug("Failed to read cached OCI digest pointer %s: %s", tag_ptr, cache_err)
 
     with _OciRegistryClient(parsed.registry, client=http_client, scheme=scheme) as client:
         try:
@@ -1300,7 +1327,7 @@ def pull_oci_image(
         # Check digest-pinned cache dir if the manifest was resolved via an index or tag.
         cached_dir = _image_cache_dir(root, manifest_digest)
         if not force and _is_cached_image_ready(cached_dir, expected_arch=target_arch):
-            _write_tag_pointer(tag_ptr, parsed.canonical, target_arch, manifest_digest)
+            _write_tag_pointer(tag_ptr, pointer_key, target_arch, manifest_digest)
             logger.info("Using cached OCI image %s (%s)", ref, manifest_digest[:19])
             return cached_dir
 
@@ -1387,7 +1414,7 @@ def pull_oci_image(
             # Another concurrent process may have published the exact same digest.
             if _is_cached_image_ready(cached_dir, expected_arch=target_arch):
                 shutil.rmtree(tmp_dir, ignore_errors=True)
-                _write_tag_pointer(tag_ptr, parsed.canonical, target_arch, manifest_digest)
+                _write_tag_pointer(tag_ptr, pointer_key, target_arch, manifest_digest)
                 return cached_dir
             raise
     except Exception:
@@ -1395,6 +1422,6 @@ def pull_oci_image(
         raise
 
     # Advance offline tag pointer only after the target image is complete on disk.
-    _write_tag_pointer(tag_ptr, parsed.canonical, target_arch, manifest_digest)
+    _write_tag_pointer(tag_ptr, pointer_key, target_arch, manifest_digest)
     logger.info("Cached OCI image %s at %s", ref, cached_dir)
     return cached_dir
