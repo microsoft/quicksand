@@ -2,7 +2,7 @@
 
 This package provides development tools for building custom VM images from Dockerfiles and scaffolding publishable image packages for the [quicksand](https://github.com/microsoft/quicksand) agent harness.
 
-> **Just want to boot an existing registry image?** You don't need this package or Docker. Install `quick-sandbox` and pass `Sandbox(image="docker://python:3.12-slim")` directly to pull and boot OCI images without Docker. Use `quicksand-image-tools` when building from a custom `Dockerfile` or authoring an image package.
+> **Just want to boot an existing registry image?** You don't need this package or Docker. Install `quick-sandbox` and pass `Sandbox(image="python:3.12-slim")`. Use `quicksand-image-tools` to build a local `Dockerfile` or author a PyPI image package.
 
 ## Installation
 

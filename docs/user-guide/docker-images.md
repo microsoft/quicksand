@@ -12,14 +12,14 @@ Install Quicksand directly from PyPI (bundled QEMU and `quicksand-kernel` are in
 pip install quick-sandbox
 ```
 
-Prefix an OCI image reference with `docker://` when passing it to `Sandbox` or `quicksand run`:
+Pass any OCI image reference to `Sandbox` or `quicksand run`:
 
 ```python
 import asyncio
 from quicksand import Sandbox
 
 async def main():
-    async with Sandbox(image="docker://python:3.12-slim") as sb:
+    async with Sandbox(image="python:3.12-slim") as sb:
         result = await sb.execute("python3 --version")
         print(result.stdout)  # Python 3.12.x
 
@@ -29,7 +29,7 @@ asyncio.run(main())
 Or launch an interactive shell from the CLI:
 
 ```bash
-quicksand run docker://alpine:3.23
+quicksand run alpine:3.23
 ```
 
 ### What happens on boot
@@ -45,16 +45,19 @@ Subsequent launches reuse the cached disk with copy-on-write overlays. For `pyth
 
 ### Supported references
 
-| Reference | Registry & Repository |
-|-----------|-----------------------|
-| `docker://alpine:3.23` | Docker Hub `library/alpine:3.23` |
-| `docker://python:3.12-slim` | Docker Hub `library/python:3.12-slim` |
-| `docker://ghcr.io/org/app:v1` | GitHub Container Registry |
-| `docker://mcr.microsoft.com/dotnet/runtime:8.0` | Microsoft Container Registry |
-| `docker://alpine@sha256:...` | Digest-pinned (zero network calls once cached) |
+| Reference | Source |
+|-----------|--------|
+| `alpine:3.23` | Docker Hub `library/alpine:3.23` |
+| `python:3.12-slim` | Docker Hub `library/python:3.12-slim` |
+| `ghcr.io/org/app:v1` | GitHub Container Registry |
+| `mcr.microsoft.com/dotnet/runtime:8.0` | Microsoft Container Registry |
+| `alpine@sha256:...` | Digest-pinned (zero network calls once cached for platform digests) |
+| `oci://alpine` / `docker://alpine` | Docker Hub, skipping local images named `alpine` |
+| `pypi://quicksand-alpine` | PyPI image package, cached in `~/.quicksand/cache/pypi/` |
+| `pypi://quicksand-alpine==0.11.1` | Version-pinned PyPI image package |
 
 ::: tip Offline and deterministic runs
-Pinning a manifest digest (`docker://alpine@sha256:...`) skips registry checks completely once the image is in `~/.quicksand/cache/oci/`. For tag references, if the registry cannot be reached, Quicksand falls back to the last cached digest for that tag.
+Pinning a platform manifest digest (`alpine@sha256:...`) skips registry checks completely once the image is in `~/.quicksand/cache/oci/`. For tag or multi-arch index references, if the registry cannot be reached, Quicksand falls back to the last cached digest. Version-pinned `pypi://...==x.y.z` refs also boot offline once cached.
 :::
 
 ### Private registries
@@ -67,24 +70,25 @@ Container images do not need a shell, init system, `sudo`, or guest utilities:
 
 - **Direct argv execution**: pass a `list[str]` to `execute()` to run binaries directly without `/bin/sh`:
   ```python
-  async with Sandbox(image="docker://gcr.io/distroless/python3-debian12") as sb:
+  async with Sandbox(image="gcr.io/distroless/python3-debian12") as sb:
       result = await sb.execute(["/usr/bin/python3", "-c", "print(2 + 2)"])
       print(result.stdout)  # 4
   ```
 - **Image metadata (`ENV` and `WORKDIR`)**: OCI `ENV` entries and `WORKDIR` are imported automatically into every `execute()` call and exposed on `sb.image_config`.
-- **Mounts, disk resize, and saves**: host mounts (`9p` and `cifs`), disk resizing (`disk_size`), checkpoints, and `save()`/`Sandbox(save=...)` work natively through kernel syscalls in the guest agent. No guest `mount` or `resize2fs` binary is required.
+- **Mounts, disk resize, and saves**: host mounts (`cifs`, plus `9p` on macOS/Linux) and disk resizing (`disk_size`) work natively through kernel syscalls in the guest agent (no guest `mount` or `resize2fs` binary required), and QEMU-backed `checkpoint()` and `save()`/`Sandbox(save=...)` work out of the box.
 
 ### Pre-pulling from Python
 
-To pull and cache an OCI image ahead of time (or inspect parsed references), use the helpers exported from `quicksand`:
+Pull and cache images ahead of time with helpers from `quicksand`:
 
 ```python
-from quicksand import is_oci_ref, parse_oci_ref, pull_oci_image
+from quicksand import parse_oci_ref, pull_oci_image, pull_pypi_image
 
-ref = parse_oci_ref("docker://python:3.12-slim")
+ref = parse_oci_ref("python:3.12-slim")
 print(ref.registry, ref.repository, ref.tag)
 
-image_dir = pull_oci_image("docker://python:3.12-slim")
+image_dir = pull_oci_image("python:3.12-slim")
+pypi_dir = pull_pypi_image("pypi://quicksand-alpine")
 ```
 
 ## Build from a Local Dockerfile
@@ -118,9 +122,19 @@ quicksand run my-app
 
 Local images are stored in `~/.quicksand/images/<name>/` (or `<workspace>/.quicksand/images/<name>/` with `--workspace`). List or remove them with `quicksand list` and `quicksand clean <name>`.
 
-## Distributing Images as Python Packages
+## OCI Image or PyPI Package?
 
-To publish a reusable image as a pip-installable package discovered automatically via entry points, scaffold one with:
+Use OCI images directly by default. They need no packaging, work with any registry, and avoid PyPI's 100 MB wheel limit (up to 16 GiB uncompressed).
+
+Package a Dockerfile as a PyPI wheel when you want:
+
+- **Offline first boot.** The wheel ships a pre-built `image.qcow2`, skipping layer pulls and ext4 conversion.
+- **Lockfile pinning.** Declare the VM image in `pyproject.toml` / `uv.lock` like any other Python dependency.
+- **A custom Python API.** Ship a `Sandbox` subclass (like `AgentSandbox`) versioned with the image.
+
+Public PyPI caps wheels at 100 MB, so use OCI for large images (browsers, ML stacks).
+
+To scaffold a publishable image package:
 
 ```bash
 quicksand dev scaffold quicksand-mylinux --from ubuntu:24.04

@@ -111,7 +111,7 @@ packages/
 
 **quicksand-ubuntu / quicksand-alpine** — optional packages bundling pre-built headless VM images. Each provides `<Distro>Sandbox` (a `Sandbox` subclass that accepts `**kwargs`).
 
-**quicksand-kernel**: Alpine's `linux-virt` kernel plus an initramfs holding `quicksand-init`, the static guest agent, `/sbin/mke2fs` (for Dockerless `docker://` OCI ext4 creation via `quicksand.mkfs=1`), and the virtio (including GPU/input for desktops), ext4, 9p, and cifs modules (with on-demand `modprobe`). Shared boot path for all `docker://` OCI images, local images built with `quicksand dev build-image`, and shipped pristine image packages, so any container image can run without an embedded kernel, init system, or agent.
+**quicksand-kernel**: Alpine's `linux-virt` kernel plus an initramfs holding `quicksand-init`, the static guest agent, `/sbin/mke2fs` (for Dockerless OCI ext4 creation via `quicksand.mkfs=1`), and the virtio (including GPU/input for desktops), ext4, 9p, and cifs modules (with on-demand `modprobe`). Shared boot path for all OCI container images, local images built with `quicksand dev build-image`, and shipped pristine image packages, so any container image can run without an embedded kernel, init system, or agent.
 
 **quicksand-ubuntu-desktop / quicksand-alpine-desktop** — optional packages bundling pristine desktop VM images with Xorg + Xfce4 started via `/etc/quicksand/boot` (booted with `quicksand-kernel`), enabling GUI input (keyboard, mouse) and screenshot capture.
 
@@ -158,7 +158,7 @@ All configuration is passed as keyword arguments to `Sandbox(...)`:
 
 | Kwarg | Description |
 |-------|-------------|
-| `image` | Required image reference (resolved in order: `docker://...` OCI ref, explicit path to a save dir or local image dir, local save/image in `.quicksand/` or `~/.quicksand/`, then `quicksand.images` entry points) |
+| `image` | Required image reference. See [Image Resolution Order](docker-images.md#image-resolution-order). |
 | `arch` | Target architecture (e.g., `"amd64"`, `"arm64"`). Auto-detected if `None`. Forces TCG emulation when cross-arch. |
 | `memory` | Memory allocation (e.g., `"512M"`, `"2G"`) |
 | `cpus` | Number of virtual CPUs |
@@ -204,9 +204,10 @@ quicksand_core/
 │   ├── process.py          # VMProcessManager — QEMU subprocess lifecycle
 │   ├── overlay.py          # OverlayManager — qcow2 overlay operations
 │   ├── qmp.py              # QMPClient — TCP JSON-RPC for snapshots, input, display
-│   ├── oci.py              # Dockerless docker:// OCI pull, whiteout merge, quicksand.mkfs=1 ext4 builder
+│   ├── oci.py              # Dockerless OCI pull, whiteout merge, quicksand.mkfs=1 ext4 builder
+│   ├── pypi.py             # On-demand pypi:// wheel download, verification, and cache
 │   ├── save.py             # SaveWriter, SaveManifest
-│   └── image_resolver.py   # Image resolution (docker://, saves, local images, entry points)
+│   └── image_resolver.py   # Image resolution (OCI, pypi://, saves, local images, entry points)
 ├── sandbox/                # Sandbox orchestration (mixin architecture)
 │   ├── _sandbox.py         # Sandbox class (composes all mixins)
 │   ├── _lifecycle.py       # _LifecycleMixin — start, stop, boot sequence
@@ -343,16 +344,16 @@ Operations (exposed as virtio-serial RPC methods and HTTP endpoints):
 
 ## File Sharing
 
-Default mounts (boot-time and dynamic) use CIFS relayed through `quicksand-net` (9p is also supported at boot, including with `NetworkPolicy.NONE`). The host runs an SMB server, and the guest mounts shares via the agent's native `mount` RPC (calling Linux `mount(2)` directly, with a `mount -t cifs` shell fallback on older agents).
+Default mounts (boot-time and dynamic) use CIFS relayed through `quicksand-net` (9p is also supported at boot on macOS/Linux, including with `NetworkPolicy.NONE`). The host runs an SMB server, and the guest mounts shares via the agent's native `mount` RPC (calling Linux `mount(2)` directly).
 
 ### Architecture
 
 ```
 Host                                                Guest (10.0.2.15)
 ┌───────────────────────────┐   quicksand-net      ┌─────────────────────┐
-│  quicksand-smb            │◄─── Unix socket ────│  mount -t cifs       │
-│  (pure-Python SMB3)       │   (or 127.0.0.1     │  //10.0.2.100:445    │
-│  child subprocess / TCP   │    TCP on Windows)  │  /mnt/data           │
+│  quicksand-smb            │◄─── Unix socket ────│  guest-agent        │
+│  (pure-Python SMB3)       │   (or 127.0.0.1     │  mount(2) CIFS      │
+│  child subprocess / TCP   │    TCP on Windows)  │  //10.0.2.100:445   │
 └───────────────────────────┘                     └─────────────────────┘
 ```
 
@@ -373,7 +374,7 @@ Sandbox(
 )
 ```
 
-After the guest agent connects, `_mount_shares()` creates shares via `add_share()` and mounts them in the guest via the agent's native `mount` RPC (or `mount -t cifs` on older agents).
+After the guest agent connects, `_mount_shares()` creates shares via `add_share()` and mounts them in the guest via the agent's native `mount` RPC.
 
 ### Dynamic hot-mounts
 
@@ -388,13 +389,11 @@ Reuses the same SMB server instance (lazily started on first mount). No QEMU res
 
 ### Network requirement
 
-Mounts work with any enabled `NetworkPolicy` (`MOUNTS_ONLY` default, `FULL`, or custom rules). `quicksand-net` intercepts guest traffic to `10.0.2.100:445` and forwards it to the host SMB server over a private Unix socket (macOS/Linux) or loopback TCP (Windows), even when all outbound internet traffic is denied. `NetworkPolicy.NONE` disables networking entirely and does not support CIFS mounts (use 9p mounts instead).
+Mounts work with any enabled `NetworkPolicy` (`MOUNTS_ONLY` default, `FULL`, or custom rules). `quicksand-net` intercepts guest traffic to `10.0.2.100:445` and forwards it to the host SMB server over a private Unix socket (macOS/Linux) or loopback TCP (Windows), even when all outbound internet traffic is denied. `NetworkPolicy.NONE` disables networking entirely and does not support CIFS mounts (use 9p mounts on macOS/Linux instead).
 
-### Guest-side mount command
+### Guest-side mount path
 
-```bash
-sudo mount -t cifs //10.0.2.100/QUICKSAND0 /mnt/data -o username=guest,password=,sec=none,vers=3.0,port=445,nosharesock
-```
+The guest agent mounts shares directly via Linux's `mount(2)` syscall, passing `username=guest,sec=none,vers=3.0,port=445,nosharesock,nobrl` for the bundled SMB server (and configured credentials with `sec=ntlmssp` when using the optional native Windows SMB backend).
 
 In every enabled `NetworkPolicy` (`MOUNTS_ONLY`, `FULL`, or custom), `10.0.2.100:445` is the virtual SMB endpoint intercepted by `quicksand-net` and forwarded directly to the host SMB server over a private Unix socket (macOS/Linux) or loopback TCP (Windows). Destinations inside `10.0.2.0/24` other than registered pinholes (such as virtual gateway `10.0.2.2`) always fail closed; use `Forward(Guest(...), Host(...))` to expose host services to the guest.
 
@@ -522,7 +521,7 @@ Image packages register via `quicksand.images` entry points:
 ubuntu = "quicksand_ubuntu:image"
 ```
 
-Image resolution uses these entry points to discover installed packages dynamically. Each provider implements `ImageProvider` (`typing.Protocol`) and returns a `ResolvedImage` (with `name`, `chain`, `kernel`, `initrd`, `guest_arch`, `pristine`, `config`).
+Image resolution uses these entry points to discover installed packages dynamically. Each provider implements `ImageProvider` (`typing.Protocol`) and returns a `ResolvedImage` (with `name`, `chain`, `kernel`, `initrd`, `guest_arch`, `config`).
 
 ### OCI Registry Images
 
@@ -680,9 +679,10 @@ Starts the QMP server on a random free port alongside QEMU. TCP transport is use
 | `quicksand_core/qemu/process.py` | `VMProcessManager` — QEMU subprocess lifecycle |
 | `quicksand_core/qemu/overlay.py` | `OverlayManager` — qcow2 overlay creation and chain management |
 | `quicksand_core/qemu/qmp.py` | `QMPClient` — TCP QMP for snapshots, input, and display |
-| `quicksand_core/qemu/oci.py` | Dockerless `docker://` OCI pull, layer whiteout merger, `quicksand.mkfs=1` ext4 builder |
+| `quicksand_core/qemu/oci.py` | Dockerless OCI pull, layer whiteout merger, `quicksand.mkfs=1` ext4 builder |
+| `quicksand_core/qemu/pypi.py` | On-demand `pypi://` wheel fetching, SHA-256 verification, and cache |
 | `quicksand_core/qemu/save.py` | `SaveWriter`, `SaveManifest` |
-| `quicksand_core/qemu/image_resolver.py` | Image resolution (`docker://`, saves, local images, entry points) |
+| `quicksand_core/qemu/image_resolver.py` | Image resolution (OCI, `pypi://`, saves, local images, entry points) |
 | `packages/dev/quicksand-image-tools/quicksand-guest-agent/` | Rust guest agent source |
 
 ---
@@ -701,7 +701,7 @@ Starts the QMP server on a random free port alongside QEMU. TCP transport is use
 | **[TCG](https://www.qemu.org/docs/master/devel/tcg.html)** | Tiny Code Generator — QEMU's software emulation fallback. ~10-50x slower but works everywhere. |
 | **[Machine type](https://www.qemu.org/docs/master/system/invocation.html#hxtool-1)** | Virtual hardware platform: **Q35** (modern Intel chipset, x86_64), **VIRT** (ARM64 paravirt). |
 | **[virtio](https://www.qemu.org/docs/master/system/devices/virtio.html)** | Paravirtualized I/O — efficient virtual devices where the guest knows it's virtualized. Used for disk, network, and filesystem sharing. |
-| **CIFS** | Common Internet File System — the protocol used by quicksand for host→guest file sharing. The host runs a pure-Python SMB3 server (`quicksand-smb`); the guest mounts via `mount -t cifs`. |
+| **CIFS** | Common Internet File System — the protocol used by quicksand for host→guest file sharing. The host runs a pure-Python SMB3 server (`quicksand-smb`); the guest agent mounts shares via its native `mount` RPC. |
 | **User-mode networking (`quicksand-net`)** | Host-side Go userspace TCP/IP stack (gVisor `netstack`) attached to QEMU via `-netdev stream`. Guest gets IP `10.0.2.15`, virtual gateway `10.0.2.2`, DNS `10.0.2.3`, and SMB pinhole `10.0.2.100:445`. Enforces `NetworkPolicy` egress/ingress rules without root/admin privileges. |
 | **[QMP](https://www.qemu.org/docs/master/interop/qmp-intro.html)** | QEMU Machine Protocol — JSON-RPC protocol for host-side VM control (block snapshots, input injection, display capture). TCP transport. |
 

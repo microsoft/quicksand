@@ -29,7 +29,8 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "image",
         metavar="IMAGE",
-        help="Image to boot: base name (ubuntu, alpine), packaged image, save name, or path",
+        help="Image to boot: OCI ref (python:3.12-slim, oci://..., docker://...), "
+        "PyPI image (pypi://quicksand-alpine), installed/local image, save name, or path",
     )
     parser.add_argument(
         "--arch",

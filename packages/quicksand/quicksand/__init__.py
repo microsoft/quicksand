@@ -9,16 +9,16 @@ Quick start with any container image (pip install quick-sandbox):
     from quicksand import Sandbox
 
     async def main():
-        async with Sandbox(image="docker://python:3.12-slim") as sb:
+        async with Sandbox(image="python:3.12-slim") as sb:
             result = await sb.execute("python3 --version")
             print(result.stdout)
 
     asyncio.run(main())
 
-Or with pre-built Alpine (pip install 'quick-sandbox[alpine]'):
+Or with a pre-built PyPI image (downloaded and cached automatically, or pre-installed):
     from quicksand import Sandbox
 
-    async with Sandbox(image="alpine") as sb:
+    async with Sandbox(image="pypi://quicksand-alpine") as sb:
         result = await sb.execute("cat /etc/os-release")
 
 Install extras:
@@ -52,8 +52,10 @@ from quicksand_core import (
     NetworkPolicy,
     NetworkProtocol,
     NetworkRule,
+    OciImageNotFoundError,
     OciImageRef,
     PlatformConfig,
+    PypiImageRef,
     RuleAction,
     RuntimeInfo,
     Sandbox,
@@ -69,9 +71,12 @@ from quicksand_core import (
     get_runtime,
     install_qemu,
     is_oci_ref,
+    is_pypi_ref,
     is_runtime_available,
     parse_oci_ref,
+    parse_pypi_ref,
     pull_oci_image,
+    pull_pypi_image,
 )
 
 from quicksand.cli.install import install
@@ -132,10 +137,16 @@ __all__ = [  # noqa: RUF022
     # Save
     "SaveManifest",
     # Dockerless OCI images
+    "OciImageNotFoundError",
     "OciImageRef",
     "is_oci_ref",
     "parse_oci_ref",
     "pull_oci_image",
+    # PyPI image wheels
+    "PypiImageRef",
+    "is_pypi_ref",
+    "parse_pypi_ref",
+    "pull_pypi_image",
     # Runtime management
     "get_runtime",
     "RuntimeInfo",

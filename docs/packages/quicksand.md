@@ -17,7 +17,7 @@ import asyncio
 from quicksand import Sandbox
 
 async def main():
-    async with Sandbox(image="docker://python:3.12-slim") as sb:
+    async with Sandbox(image="python:3.12-slim") as sb:
         result = await sb.execute("python3 --version")
         print(result.stdout)
 

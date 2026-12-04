@@ -1,0 +1,1014 @@
+"""Unit tests for pypi:// image wheel parsing, fetching, validation, and caching."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import struct
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from quicksand_core._types import FilePatterns, ResolvedImage
+from quicksand_core.qemu.image_resolver import ImageResolver
+from quicksand_core.qemu.pypi import (
+    is_pypi_ref,
+    parse_pypi_ref,
+    pull_pypi_image,
+)
+
+
+def _make_standalone_qcow2() -> bytes:
+    """Build a minimal valid standalone qcow2 v3 header (no backing file)."""
+    header = bytearray(104)
+    struct.pack_into(">4sIQIIQQIIQ", header, 0, b"QFI\xfb", 3, 0, 0, 16, 65536, 0, 0, 0, 0)
+    return bytes(header)
+
+
+def _make_image_wheel(
+    path: Path,
+    *,
+    pkg_dir: str = "quicksand_alpine",
+    arch: str = "arm64",
+    qcow2_bytes: bytes | None = None,
+    include_image: bool = True,
+    corrupt_sha: bool = False,
+    evil_member: str | None = None,
+) -> tuple[Path, str]:
+    """Create a synthetic wheel zip containing ``<pkg_dir>/images/<arch>/``."""
+    data = qcow2_bytes if qcow2_bytes is not None else _make_standalone_qcow2()
+    digest = hashlib.sha256(data).hexdigest()
+    if corrupt_sha:
+        digest = "0" * 64
+    manifest = {
+        "config": {"cmd": ["/bin/sh"], "workdir": "/"},
+        "image_sha256": digest,
+    }
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr(f"{pkg_dir}/__init__.py", "")
+        if include_image:
+            zf.writestr(f"{pkg_dir}/images/{arch}/image.qcow2", data)
+            zf.writestr(f"{pkg_dir}/images/{arch}/manifest.json", json.dumps(manifest))
+        if evil_member is not None:
+            zf.writestr(evil_member, b"evil")
+    wheel_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    return path, wheel_sha
+
+
+class TestParsePypiRef:
+    def test_valid_refs_and_normalization(self) -> None:
+        assert is_pypi_ref("pypi://quicksand-alpine")
+        assert not is_pypi_ref("docker://alpine")
+        assert not is_pypi_ref("alpine")
+
+        r1 = parse_pypi_ref("pypi://Quicksand_Alpine")
+        assert r1.package == "quicksand-alpine"
+        assert r1.version is None
+        assert r1.canonical == "pypi://quicksand-alpine"
+
+        r2 = parse_pypi_ref("pypi://quicksand-alpine==0.11.1")
+        assert r2.package == "quicksand-alpine"
+        assert r2.version == "0.11.1"
+        assert r2.canonical == "pypi://quicksand-alpine==0.11.1"
+
+    def test_rejects_invalid_refs(self) -> None:
+        for bad in (
+            "quicksand-alpine",
+            "pypi://",
+            "pypi://   ",
+            "pypi://../evil",
+            "pypi://quicksand-alpine>=0.11",
+            "pypi://quicksand-alpine==not a version!",
+            "pypi://quicksand-alpine==",
+        ):
+            with pytest.raises(ValueError):
+                parse_pypi_ref(bad)
+
+
+class TestPullPypiImage:
+    def test_prefers_platform_wheel_over_any_stub_and_caches(self, tmp_path: Path) -> None:
+        stub_whl, stub_sha = _make_image_wheel(
+            tmp_path / "quicksand_alpine-0.11.1-py3-none-any.whl",
+            include_image=False,
+        )
+        fat_whl, fat_sha = _make_image_wheel(
+            tmp_path / "quicksand_alpine-0.11.1-py3-none-macosx_11_0_arm64.whl",
+            arch="arm64",
+            include_image=True,
+        )
+        # Also include a yanked newer version and a prerelease that must be ignored
+        pypi_html = (
+            "<html><body>"
+            f'<a href="https://files.example/quicksand_alpine-0.11.1-py3-none-any.whl'
+            f'#sha256={stub_sha}">stub</a>'
+            '<a href="https://files.example/'
+            'quicksand_alpine-0.12.0a1-py3-none-macosx_11_0_arm64.whl">pre</a>'
+            '<a href="https://files.example/'
+            'quicksand_alpine-0.12.0-py3-none-macosx_11_0_arm64.whl" '
+            'data-yanked="broken">yanked</a>'
+            "</body></html>"
+        )
+        extra_html = (
+            "<html><body>"
+            '<a href="https://cdn.example/'
+            f'quicksand_alpine-0.11.1-py3-none-macosx_11_0_arm64.whl#sha256={fat_sha}">fat</a>'
+            "</body></html>"
+        )
+        requests: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            requests.append(url)
+            if url == "https://pypi.example/simple/quicksand-alpine/":
+                return httpx.Response(200, text=pypi_html, request=request)
+            if url == "https://extra.example/simple/quicksand-alpine/":
+                return httpx.Response(200, text=extra_html, request=request)
+            if url == "https://cdn.example/quicksand_alpine-0.11.1-py3-none-macosx_11_0_arm64.whl":
+                return httpx.Response(200, content=fat_whl.read_bytes(), request=request)
+            if url == "https://files.example/quicksand_alpine-0.11.1-py3-none-any.whl":
+                return httpx.Response(200, content=stub_whl.read_bytes(), request=request)
+            return httpx.Response(404, request=request)
+
+        cache_root = tmp_path / "cache"
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        indexes = ["https://pypi.example/simple/", "https://extra.example/simple/"]
+
+        image_dir = pull_pypi_image(
+            "pypi://quicksand-alpine",
+            arch="arm64",
+            cache_root=cache_root,
+            index_urls=indexes,
+            http_client=client,
+        )
+        assert (image_dir / FilePatterns.LOCAL_IMAGE_QCOW2).is_file()
+        assert (image_dir / FilePatterns.MANIFEST).is_file()
+        manifest = json.loads((image_dir / FilePatterns.MANIFEST).read_text())
+        assert manifest["arch"] == "arm64"
+        assert manifest["kernel"] == "quicksand-kernel"
+        # Platform wheel was chosen first, stub was never downloaded
+        assert not any("py3-none-any" in r for r in requests)
+
+        # Pinned version hits cache with zero HTTP calls
+        def fail_handler(request: httpx.Request) -> httpx.Response:
+            raise AssertionError(f"Unexpected HTTP request: {request.url}")
+
+        cached_dir = pull_pypi_image(
+            "pypi://quicksand-alpine==0.11.1",
+            arch="arm64",
+            cache_root=cache_root,
+            index_urls=indexes,
+            http_client=httpx.Client(transport=httpx.MockTransport(fail_handler)),
+        )
+        assert cached_dir == image_dir
+
+        # Unpinned offline fallback uses latest-arm64.json pointer
+        def offline_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("offline", request=request)
+
+        offline_dir = pull_pypi_image(
+            "pypi://quicksand-alpine",
+            arch="arm64",
+            cache_root=cache_root,
+            index_urls=indexes,
+            http_client=httpx.Client(transport=httpx.MockTransport(offline_handler)),
+        )
+        assert offline_dir == image_dir
+
+    def test_rejects_corrupt_wheel_and_zip_traversal(self, tmp_path: Path) -> None:
+        bad_whl, _ = _make_image_wheel(tmp_path / "pkg-1.0.0-py3-none-any.whl", arch="arm64")
+        html = (
+            '<html><a href="https://files.example/pkg-1.0.0-py3-none-any.whl#sha256='
+            + "f" * 64
+            + '">whl</a></html>'
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/pkg/"):
+                return httpx.Response(200, text=html, request=request)
+            return httpx.Response(200, content=bad_whl.read_bytes(), request=request)
+
+        with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+            pull_pypi_image(
+                "pypi://pkg==1.0.0",
+                arch="arm64",
+                cache_root=tmp_path / "cache1",
+                index_urls=["https://pypi.example/simple/"],
+                http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+            )
+
+        evil_whl, evil_sha = _make_image_wheel(
+            tmp_path / "evil-1.0.0-py3-none-any.whl",
+            arch="arm64",
+            evil_member="../escape.txt",
+        )
+        evil_html = (
+            f'<a href="https://files.example/evil-1.0.0-py3-none-any.whl#sha256={evil_sha}">w</a>'
+        )
+
+        def evil_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/evil/"):
+                return httpx.Response(200, text=evil_html, request=request)
+            return httpx.Response(200, content=evil_whl.read_bytes(), request=request)
+
+        with pytest.raises(RuntimeError, match="Unsafe path"):
+            pull_pypi_image(
+                "pypi://evil==1.0.0",
+                arch="arm64",
+                cache_root=tmp_path / "cache2",
+                index_urls=["https://pypi.example/simple/"],
+                http_client=httpx.Client(transport=httpx.MockTransport(evil_handler)),
+            )
+
+    def test_rejects_traversal_versions_and_https_downgrade_redirects(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from quicksand_core.qemu.pypi import _default_index_urls
+
+        # QUICKSAND_PYPI_INDEX_URL replaces public defaults (no dependency confusion)
+        monkeypatch.setenv("QUICKSAND_PYPI_INDEX_URL", "https://corp.example/simple/")
+        assert _default_index_urls() == ["https://corp.example/simple/"]
+
+        # Malicious traversal wheel filenames in index HTML are ignored
+        traversal_html = (
+            '<a href="https://files.example/pkg-..-py3-none-arm64.whl">dotdot</a>'
+            '<a href="https://files.example/pkg-..%2F..%2Fpwn-py3-none-arm64.whl">enc</a>'
+            '<a href="https://files.example/pkg-%2Ftmp%2Fpwn-py3-none-arm64.whl">abs</a>'
+        )
+        with pytest.raises(RuntimeError, match="No compatible wheel"):
+            pull_pypi_image(
+                "pypi://pkg",
+                arch="arm64",
+                cache_root=tmp_path / "cache_trav",
+                index_urls=["https://pypi.example/simple/"],
+                http_client=httpx.Client(
+                    transport=httpx.MockTransport(
+                        lambda req: httpx.Response(200, text=traversal_html, request=req)
+                    )
+                ),
+            )
+
+        # HTTPS -> HTTP redirect is rejected BEFORE issuing the HTTP request
+        seen_hosts: list[str] = []
+
+        def redirect_handler(request: httpx.Request) -> httpx.Response:
+            seen_hosts.append(str(request.url))
+            if request.url.host == "pypi.example":
+                return httpx.Response(
+                    302,
+                    headers={"Location": "http://169.254.169.254/latest/meta-data"},
+                    request=request,
+                )
+            raise AssertionError(f"Should never connect to insecure redirect target: {request.url}")
+
+        with pytest.raises(RuntimeError, match="Refusing insecure URL"):
+            pull_pypi_image(
+                "pypi://pkg",
+                arch="arm64",
+                cache_root=tmp_path / "cache_redir",
+                index_urls=["https://pypi.example/simple/"],
+                http_client=httpx.Client(transport=httpx.MockTransport(redirect_handler)),
+            )
+        assert seen_hosts == ["https://pypi.example/simple/pkg/"]
+
+    def test_recovers_incomplete_cache_and_falls_back_from_newer_stub(self, tmp_path: Path) -> None:
+        newer_stub, stub_sha = _make_image_wheel(
+            tmp_path / "quicksand_alpine-0.12.0-py3-none-any.whl",
+            include_image=False,
+        )
+        older_fat, fat_sha = _make_image_wheel(
+            tmp_path / "quicksand_alpine-0.11.1-py3-none-macosx_11_0_arm64.whl",
+            arch="arm64",
+            include_image=True,
+        )
+        html = (
+            f'<a href="https://cdn.example/quicksand_alpine-0.12.0-py3-none-any.whl'
+            f'#sha256={stub_sha}">stub</a>'
+            f'<a href="https://cdn.example/quicksand_alpine-0.11.1-py3-none-macosx_11_0_arm64.whl'
+            f'#sha256={fat_sha}">fat</a>'
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/quicksand-alpine/"):
+                return httpx.Response(200, text=html, request=request)
+            if "0.12.0" in request.url.path:
+                return httpx.Response(200, content=newer_stub.read_bytes(), request=request)
+            return httpx.Response(200, content=older_fat.read_bytes(), request=request)
+
+        # Pre-seed an incomplete/corrupt cache dir (missing .complete) for 0.11.1
+        cache_root = tmp_path / "cache"
+        corrupt = cache_root / "quicksand-alpine" / "0.11.1" / "arm64"
+        corrupt.mkdir(parents=True)
+        (corrupt / FilePatterns.LOCAL_IMAGE_QCOW2).write_bytes(b"corrupt")
+
+        result = pull_pypi_image(
+            "pypi://quicksand-alpine",
+            arch="arm64",
+            cache_root=cache_root,
+            index_urls=["https://cdn.example/simple/"],
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        assert result == corrupt
+        assert (result / ".complete").is_file()
+
+    def test_strips_client_auth_cross_origin_and_blocks_https_to_localhost_href(
+        self, tmp_path: Path
+    ) -> None:
+        whl, sha = _make_image_wheel(tmp_path / "pkg-1.0.0-py3-none-arm64.whl", arch="arm64")
+        seen_auth: dict[str, str | None] = {}
+
+        def auth_handler(request: httpx.Request) -> httpx.Response:
+            seen_auth[request.url.host] = request.headers.get("authorization")
+            if request.url.host == "private.example":
+                return httpx.Response(
+                    200,
+                    text=(
+                        f'<a href="https://cdn.other/pkg-1.0.0-py3-none-arm64.whl'
+                        f'#sha256={sha}">whl</a>'
+                    ),
+                    request=request,
+                )
+            return httpx.Response(200, content=whl.read_bytes(), request=request)
+
+        client = httpx.Client(
+            auth=("alice", "secret"),
+            transport=httpx.MockTransport(auth_handler),
+        )
+        pull_pypi_image(
+            "pypi://pkg==1.0.0",
+            arch="arm64",
+            cache_root=tmp_path / "cache_auth",
+            index_urls=["https://private.example/simple/"],
+            http_client=client,
+        )
+        assert seen_auth["private.example"] is not None
+        assert seen_auth["cdn.other"] is None
+
+        # HTTPS index cannot point a wheel href at http://127.0.0.1
+        def downgrade_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "pypi.example":
+                return httpx.Response(
+                    200,
+                    text='<a href="http://127.0.0.1:9999/pkg-1.0.0-py3-none-arm64.whl">whl</a>',
+                    request=request,
+                )
+            raise AssertionError(f"Should not connect to localhost HTTP: {request.url}")
+
+        with pytest.raises(RuntimeError, match="Refusing insecure URL"):
+            pull_pypi_image(
+                "pypi://pkg==1.0.0",
+                arch="arm64",
+                cache_root=tmp_path / "cache_down",
+                index_urls=["https://pypi.example/simple/"],
+                http_client=httpx.Client(transport=httpx.MockTransport(downgrade_handler)),
+            )
+
+
+class TestImageResolverPypi:
+    def test_uses_installed_package_first_and_falls_back_on_version_mismatch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        installed_disk = tmp_path / "installed.qcow2"
+        installed_disk.write_bytes(_make_standalone_qcow2())
+        kernel = tmp_path / "quicksand.kernel"
+        kernel.write_bytes(b"kernel")
+        fake_resolved = ResolvedImage(
+            name="alpine",
+            chain=[installed_disk],
+            kernel=kernel,
+            initrd=None,
+            source="package",
+        )
+
+        class _Provider:
+            def resolve(self, arch: str | None = None) -> ResolvedImage:
+                return fake_resolved
+
+        fake_ep = SimpleNamespace(
+            name="alpine",
+            dist=SimpleNamespace(name="quicksand-alpine", version="0.11.1"),
+            load=lambda: _Provider(),
+        )
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver.entry_points",
+            lambda group="": [fake_ep] if group == "quicksand.images" else [],
+        )
+
+        pulled: list[str] = []
+
+        def _fake_pull(ref: str, **kwargs):
+            pulled.append(ref)
+            cache_dir = tmp_path / "pulled"
+            cache_dir.mkdir(exist_ok=True)
+            (cache_dir / FilePatterns.LOCAL_IMAGE_QCOW2).write_bytes(_make_standalone_qcow2())
+            from quicksand_core._types import LocalImageManifest
+            from quicksand_core.host.arch import _detect_architecture
+
+            arch = _detect_architecture().image_arch
+            digest = hashlib.sha256(
+                (cache_dir / FilePatterns.LOCAL_IMAGE_QCOW2).read_bytes()
+            ).hexdigest()
+            (cache_dir / FilePatterns.MANIFEST).write_text(
+                LocalImageManifest(
+                    version=1,
+                    name="quicksand-alpine-0.10.0",
+                    kernel="quicksand-kernel",
+                    arch=arch,
+                    source=ref,
+                    digest=f"sha256:{digest}",
+                ).model_dump_json()
+            )
+            return cache_dir
+
+        monkeypatch.setattr("quicksand_core.qemu.pypi.pull_pypi_image", _fake_pull)
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver._quicksand_kernel_artifacts",
+            lambda manifest, arch: (kernel, None),
+        )
+
+        # Unpinned or matching pin uses installed entry point directly (no pull)
+        r1 = ImageResolver().resolve("pypi://quicksand-alpine")
+        assert r1.chain == [installed_disk]
+        r2 = ImageResolver().resolve("pypi://quicksand-alpine==0.11.1")
+        assert r2.chain == [installed_disk]
+        assert pulled == []
+
+        # Different pinned version downloads wheel into cache without mutating venv
+        r3 = ImageResolver().resolve("pypi://quicksand-alpine==0.10.0")
+        assert r3.chain == [tmp_path / "pulled" / FilePatterns.LOCAL_IMAGE_QCOW2]
+        assert pulled == ["pypi://quicksand-alpine==0.10.0"]
+
+    def test_installed_stub_does_not_trigger_auto_install(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from quicksand_core.qemu.image_resolver import PackagedImageProvider
+
+        empty_images = tmp_path / "stub_images"
+        empty_images.mkdir()
+        stub_provider = PackagedImageProvider("alpine", "quicksand-alpine", empty_images)
+        fake_ep = SimpleNamespace(
+            name="alpine",
+            dist=SimpleNamespace(name="quicksand-alpine", version="0.11.1"),
+            load=lambda: stub_provider,
+        )
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver.entry_points",
+            lambda group="": [fake_ep] if group == "quicksand.images" else [],
+        )
+
+        def _no_auto_install(*args, **kwargs):
+            raise AssertionError("pypi:// must not invoke auto_install_images")
+
+        monkeypatch.setattr(
+            "quicksand_core._auto_install.auto_install_images",
+            _no_auto_install,
+        )
+
+        kernel = tmp_path / "quicksand.kernel"
+        kernel.write_bytes(b"kernel")
+        cache_dir = tmp_path / "cached_stub_fallback"
+        cache_dir.mkdir()
+        (cache_dir / FilePatterns.LOCAL_IMAGE_QCOW2).write_bytes(_make_standalone_qcow2())
+        from quicksand_core._types import LocalImageManifest
+        from quicksand_core.host.arch import _detect_architecture
+
+        arch = _detect_architecture().image_arch
+        digest = hashlib.sha256(
+            (cache_dir / FilePatterns.LOCAL_IMAGE_QCOW2).read_bytes()
+        ).hexdigest()
+        (cache_dir / FilePatterns.MANIFEST).write_text(
+            LocalImageManifest(
+                version=1,
+                name="quicksand-alpine-0.11.1",
+                kernel="quicksand-kernel",
+                arch=arch,
+                source="pypi://quicksand-alpine",
+                digest=f"sha256:{digest}",
+            ).model_dump_json()
+        )
+        monkeypatch.setattr("quicksand_core.qemu.pypi.pull_pypi_image", lambda ref, **kw: cache_dir)
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver._quicksand_kernel_artifacts",
+            lambda manifest, arch: (kernel, None),
+        )
+
+        resolved = ImageResolver().resolve("pypi://quicksand-alpine")
+        assert resolved.chain == [cache_dir / FilePatterns.LOCAL_IMAGE_QCOW2]
+
+    def test_bare_distribution_name_matches_installed_entry_point(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from quicksand_core.qemu.image_resolver import ResolvedImage
+
+        disk = tmp_path / "installed.qcow2"
+        disk.write_bytes(_make_standalone_qcow2())
+        kernel = tmp_path / "quicksand.kernel"
+        kernel.write_bytes(b"kernel")
+
+        fake_ep = SimpleNamespace(
+            name="alpine",
+            dist=SimpleNamespace(name="quicksand-alpine", version="0.11.1"),
+            load=lambda: SimpleNamespace(
+                resolve=lambda arch=None: ResolvedImage(
+                    name="alpine", chain=[disk], kernel=kernel, source="package"
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver.entry_points",
+            lambda group="": [fake_ep] if group == "quicksand.images" else [],
+        )
+        monkeypatch.setattr(
+            "quicksand_core.qemu.oci.pull_oci_image",
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                AssertionError("should resolve installed package without hitting OCI")
+            ),
+        )
+
+        # Both entry-point name and distribution name resolve offline
+        r1 = ImageResolver().resolve("alpine")
+        r2 = ImageResolver().resolve("quicksand-alpine")
+        r3 = ImageResolver().resolve("quicksand_alpine")
+        assert r1.chain == [disk]
+        assert r2.chain == [disk]
+        assert r3.chain == [disk]
+        assert r2.name == "alpine"
+        assert r2.source == "package"
+
+    def test_bare_distribution_name_ignored_when_multiple_entry_points(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from quicksand_core.qemu.image_resolver import ResolvedImage
+
+        disk = tmp_path / "installed.qcow2"
+        disk.write_bytes(_make_standalone_qcow2())
+        kernel = tmp_path / "quicksand.kernel"
+        kernel.write_bytes(b"kernel")
+
+        eps = [
+            SimpleNamespace(
+                name="first",
+                dist=SimpleNamespace(name="multi-pkg", version="1.0.0"),
+                load=lambda: SimpleNamespace(
+                    resolve=lambda arch=None: ResolvedImage(
+                        name="first", chain=[disk], kernel=kernel, source="package"
+                    )
+                ),
+            ),
+            SimpleNamespace(
+                name="second",
+                dist=SimpleNamespace(name="multi-pkg", version="1.0.0"),
+                load=lambda: SimpleNamespace(
+                    resolve=lambda arch=None: ResolvedImage(
+                        name="second", chain=[disk], kernel=kernel, source="package"
+                    )
+                ),
+            ),
+        ]
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver.entry_points",
+            lambda group="": eps if group == "quicksand.images" else [],
+        )
+
+        # Both bare dist name and pypi:// refuse to pick arbitrarily or fall through to OCI
+        with pytest.raises(RuntimeError, match="Ambiguous installed package"):
+            ImageResolver._resolve_package_by_name("multi-pkg")
+        assert ImageResolver._resolve_package_by_name("first") is not None
+
+        with pytest.raises(RuntimeError, match="Ambiguous installed package"):
+            ImageResolver().resolve("pypi://multi-pkg")
+
+    def test_broken_installed_entry_point_does_not_fall_through_to_oci(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _broken_load():
+            raise ImportError("corrupted install")
+
+        fake_ep = SimpleNamespace(
+            name="alpine",
+            dist=SimpleNamespace(name="quicksand-alpine", version="0.11.1"),
+            load=_broken_load,
+        )
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver.entry_points",
+            lambda group="": [fake_ep] if group == "quicksand.images" else [],
+        )
+        monkeypatch.setattr(
+            "quicksand_core.qemu.oci.pull_oci_image",
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                AssertionError("must not fall through to OCI when installed package fails")
+            ),
+        )
+
+        with pytest.raises(ImportError, match="corrupted install"):
+            ImageResolver().resolve("alpine")
+
+    def test_fallback_pep440_prerelease_without_packaging(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import sys
+
+        from quicksand_core.qemu.pypi import _is_prerelease, _version_sort_key
+
+        monkeypatch.setitem(sys.modules, "packaging", None)
+        monkeypatch.setitem(sys.modules, "packaging.version", None)
+
+        assert _is_prerelease("1.0rc1") is True
+        assert _is_prerelease("1.0a1") is True
+        assert _is_prerelease("1.0.dev0") is True
+        assert _is_prerelease("1.0") is False
+        assert _is_prerelease("1.0.post1") is False
+
+        ordered = sorted(
+            [
+                "1.0",
+                "1.0rc1",
+                "1.0rc1.post1.dev1",
+                "1.0rc1.post1",
+                "1.0b2",
+                "1.0a1",
+                "1.0.dev0",
+                "1.0.post1",
+                "1.0+build.10",
+                "1.0+build.2",
+            ],
+            key=_version_sort_key,
+        )
+        assert ordered == [
+            "1.0.dev0",
+            "1.0a1",
+            "1.0b2",
+            "1.0rc1",
+            "1.0rc1.post1.dev1",
+            "1.0rc1.post1",
+            "1.0",
+            "1.0+build.2",
+            "1.0+build.10",
+            "1.0.post1",
+        ]
+
+    def test_unrelated_dist_with_missing_name_does_not_break_resolution(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _KeyErrorDist:
+            @property
+            def name(self) -> str:
+                raise KeyError("Name")
+
+            @property
+            def version(self) -> str:
+                raise KeyError("Version")
+
+        class _MissingVersionDist:
+            name = "quicksand-alpine"
+
+            @property
+            def version(self) -> str:
+                raise KeyError("Version")
+
+        class _MissingMetadataDist:
+            @property
+            def name(self) -> str:
+                raise FileNotFoundError("METADATA")
+
+        broken_eps = [
+            SimpleNamespace(
+                name="other-none",
+                dist=SimpleNamespace(name=None, version="1.0.0"),
+                load=lambda: None,
+            ),
+            SimpleNamespace(
+                name="other-keyerror",
+                dist=_KeyErrorDist(),
+                load=lambda: None,
+            ),
+            SimpleNamespace(
+                name="other-missing-metadata",
+                dist=_MissingMetadataDist(),
+                load=lambda: None,
+            ),
+            SimpleNamespace(
+                name="alpine-missing-ver",
+                dist=_MissingVersionDist(),
+                load=lambda: None,
+            ),
+        ]
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver.entry_points",
+            lambda group="": broken_eps if group == "quicksand.images" else [],
+        )
+        assert ImageResolver._resolve_package_by_name("quicksand-ubuntu") is None
+        assert (
+            ImageResolver._resolve_installed_pypi_package("quicksand-alpine", version="1.0.0")
+            is None
+        )
+
+    def test_installed_pypi_load_file_not_found_propagates(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _broken_load() -> None:
+            raise FileNotFoundError("broken entry point import")
+
+        ep = SimpleNamespace(
+            name="alpine",
+            dist=SimpleNamespace(name="quicksand-alpine", version="0.11.1"),
+            load=_broken_load,
+        )
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver.entry_points",
+            lambda group="": [ep] if group == "quicksand.images" else [],
+        )
+        with pytest.raises(FileNotFoundError, match="broken entry point import"):
+            ImageResolver._resolve_installed_pypi_package("quicksand-alpine")
+
+    def test_malformed_cache_json_does_not_mask_transport_error(self, tmp_path: Path) -> None:
+        from quicksand_core.qemu.pypi import _is_cached_pypi_dir_ready
+
+        cache_root = tmp_path / "cache"
+        pkg_dir = cache_root / "quicksand-alpine"
+        pkg_dir.mkdir(parents=True)
+
+        bad_version_dir = pkg_dir / "0.11.1" / "arm64"
+        bad_version_dir.mkdir(parents=True)
+        (bad_version_dir / ".complete").write_text("", encoding="utf-8")
+        (bad_version_dir / "image.qcow2").write_bytes(b"q")
+
+        # Non-object, schema-incomplete, wrong-version, and missing-kernel manifests
+        # must all be rejected.
+        for bad_manifest in (
+            "[]",
+            json.dumps({"arch": "arm64"}),
+            json.dumps(
+                {
+                    "version": 2,
+                    "name": "quicksand-alpine",
+                    "source": "pypi://quicksand-alpine",
+                    "arch": "arm64",
+                    "kernel": "quicksand-kernel",
+                }
+            ),
+            json.dumps(
+                {
+                    "version": 1,
+                    "name": "quicksand-alpine",
+                    "source": "pypi://quicksand-alpine",
+                    "arch": "arm64",
+                }
+            ),
+        ):
+            (bad_version_dir / "manifest.json").write_text(bad_manifest, encoding="utf-8")
+            assert _is_cached_pypi_dir_ready(bad_version_dir, expected_arch="arm64") is False
+
+        def _offline(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("offline")
+
+        # Both a non-dict latest pointer and a pointer to an incomplete cached dir
+        # must propagate the transport error instead of returning a broken cache dir.
+        for pointer_payload in ("null", '{"version": "0.11.1"}'):
+            (pkg_dir / "latest-arm64.json").write_text(pointer_payload, encoding="utf-8")
+            client = httpx.Client(transport=httpx.MockTransport(_offline), follow_redirects=False)
+            try:
+                with pytest.raises(RuntimeError, match="Failed to query package index"):
+                    pull_pypi_image(
+                        "pypi://quicksand-alpine",
+                        arch="arm64",
+                        cache_root=cache_root,
+                        index_urls=["https://pypi.example/simple/"],
+                        http_client=client,
+                    )
+            finally:
+                client.close()
+
+    def test_pep440_epoch_version_pinned_and_unpinned(self, tmp_path: Path) -> None:
+        ref = parse_pypi_ref("pypi://quicksand-alpine==1!1.0")
+        assert ref.version == "1!1.0"
+
+        old_wheel, old_sha = _make_image_wheel(
+            tmp_path / "quicksand_alpine-2.0.0-py3-none-linux_aarch64.whl",
+            pkg_dir="quicksand_alpine",
+            arch="arm64",
+        )
+        epoch_wheel, epoch_sha = _make_image_wheel(
+            tmp_path / "quicksand_alpine-1!1.0-py3-none-linux_aarch64.whl",
+            pkg_dir="quicksand_alpine",
+            arch="arm64",
+        )
+        old_bytes = old_wheel.read_bytes()
+        epoch_bytes = epoch_wheel.read_bytes()
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if url.endswith("/simple/quicksand-alpine/"):
+                return httpx.Response(
+                    200,
+                    text=(
+                        f'<a href="{old_wheel.name}#sha256={old_sha}">old</a>'
+                        f'<a href="{epoch_wheel.name}#sha256={epoch_sha}">epoch</a>'
+                    ),
+                )
+            if url.endswith(epoch_wheel.name):
+                return httpx.Response(200, content=epoch_bytes)
+            if url.endswith(old_wheel.name):
+                return httpx.Response(200, content=old_bytes)
+            return httpx.Response(404)
+
+        client = httpx.Client(transport=httpx.MockTransport(_handler), follow_redirects=False)
+        try:
+            out = pull_pypi_image(
+                "pypi://quicksand-alpine",
+                arch="arm64",
+                cache_root=tmp_path / "cache",
+                index_urls=["https://pypi.example/simple/"],
+                http_client=client,
+            )
+            assert out.parent.name == "1!1.0"
+        finally:
+            client.close()
+
+    def test_wheel_manifest_arch_mismatch_rejected(self, tmp_path: Path) -> None:
+        from quicksand_core.qemu.pypi import _extract_wheel_image
+
+        qcow2 = _make_standalone_qcow2()
+        wheel = tmp_path / "quicksand_alpine-0.11.1-py3-none-linux_aarch64.whl"
+        with zipfile.ZipFile(wheel, "w") as zf:
+            zf.writestr("quicksand_alpine/images/arm64/image.qcow2", qcow2)
+            zf.writestr(
+                "quicksand_alpine/images/arm64/manifest.json",
+                json.dumps(
+                    {
+                        "arch": "amd64",
+                        "image_sha256": hashlib.sha256(qcow2).hexdigest(),
+                    }
+                ),
+            )
+
+        out = tmp_path / "out"
+        out.mkdir()
+        with pytest.raises(RuntimeError, match="Architecture mismatch"):
+            _extract_wheel_image(
+                wheel,
+                out,
+                parsed=parse_pypi_ref("pypi://quicksand-alpine==0.11.1"),
+                resolved_version="0.11.1",
+                target_arch="arm64",
+            )
+
+    def test_cross_origin_index_redirect_does_not_leak_auth_on_wheel_download(
+        self, tmp_path: Path
+    ) -> None:
+        wheel_path, wheel_sha = _make_image_wheel(
+            tmp_path / "quicksand_alpine-0.11.1-py3-none-linux_aarch64.whl",
+            pkg_dir="quicksand_alpine",
+            arch="arm64",
+        )
+        wheel_bytes = wheel_path.read_bytes()
+        seen_auth: list[tuple[str, str | None]] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            seen_auth.append((str(request.url), request.headers.get("authorization")))
+            if str(request.url) == "https://private.example/simple/quicksand-alpine/":
+                return httpx.Response(
+                    302,
+                    headers={"Location": "https://cdn.other/simple/quicksand-alpine/"},
+                )
+            if str(request.url) == "https://cdn.other/simple/quicksand-alpine/":
+                return httpx.Response(
+                    200,
+                    text=(
+                        f'<a href="quicksand_alpine-0.11.1-py3-none-linux_aarch64.whl'
+                        f'#sha256={wheel_sha}">wheel</a>'
+                    ),
+                )
+            if (
+                str(request.url) == "https://cdn.other/simple/quicksand-alpine/"
+                "quicksand_alpine-0.11.1-py3-none-linux_aarch64.whl"
+            ):
+                return httpx.Response(200, content=wheel_bytes)
+            return httpx.Response(404)
+
+        client = httpx.Client(
+            transport=httpx.MockTransport(_handler),
+            auth=("alice", "secret"),
+            follow_redirects=False,
+        )
+        try:
+            cached = pull_pypi_image(
+                "pypi://quicksand-alpine",
+                arch="arm64",
+                cache_root=tmp_path / "cache",
+                index_urls=["https://private.example/simple/"],
+                http_client=client,
+            )
+            assert (cached / FilePatterns.LOCAL_IMAGE_QCOW2).is_file()
+        finally:
+            client.close()
+
+        assert seen_auth[0][0] == "https://private.example/simple/quicksand-alpine/"
+        assert seen_auth[0][1] is not None
+        for url, auth_header in seen_auth[1:]:
+            assert url.startswith("https://cdn.other/")
+            assert auth_header is None
+
+    def test_partial_index_outage_falls_back_to_cache_or_raises_transport_error(
+        self, tmp_path: Path
+    ) -> None:
+        stub_path, stub_sha = _make_image_wheel(
+            tmp_path / "quicksand_agent-0.6.0-py3-none-any.whl",
+            pkg_dir="quicksand_agent",
+            arch="arm64",
+            include_image=False,
+        )
+        stub_bytes = stub_path.read_bytes()
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url) == "https://pypi.example/simple/quicksand-agent/":
+                return httpx.Response(
+                    200,
+                    text=(
+                        f'<a href="https://pypi.example/files/'
+                        f'quicksand_agent-0.6.0-py3-none-any.whl#sha256={stub_sha}">stub</a>'
+                    ),
+                )
+            if (
+                str(request.url)
+                == "https://pypi.example/files/quicksand_agent-0.6.0-py3-none-any.whl"
+            ):
+                return httpx.Response(200, content=stub_bytes)
+            raise httpx.ConnectError("quicksand index unreachable")
+
+        client = httpx.Client(transport=httpx.MockTransport(_handler), follow_redirects=False)
+        try:
+            with pytest.raises(RuntimeError, match="Failed to query package index"):
+                pull_pypi_image(
+                    "pypi://quicksand-agent",
+                    arch="arm64",
+                    cache_root=tmp_path / "empty-cache",
+                    index_urls=["https://pypi.example/simple/", "https://releases.example/simple/"],
+                    http_client=client,
+                )
+        finally:
+            client.close()
+
+    def test_quicksand_prefix_retry_does_not_match_dist_name(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from quicksand_core.qemu.image_resolver import ResolvedImage
+
+        disk = tmp_path / "installed.qcow2"
+        disk.write_bytes(_make_standalone_qcow2())
+        kernel = tmp_path / "quicksand.kernel"
+        kernel.write_bytes(b"kernel")
+
+        fake_ep = SimpleNamespace(
+            name="custom-ep",
+            dist=SimpleNamespace(name="quicksand-python", version="1.0.0"),
+            load=lambda: SimpleNamespace(
+                resolve=lambda arch=None: ResolvedImage(
+                    name="custom-ep", chain=[disk], kernel=kernel, source="package"
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver.entry_points",
+            lambda group="": [fake_ep] if group == "quicksand.images" else [],
+        )
+        pulled: list[str] = []
+        monkeypatch.setattr(
+            "quicksand_core.qemu.oci.pull_oci_image",
+            lambda ref, **kw: (pulled.append(ref), (_ for _ in ()).throw(RuntimeError("oci")))[1],
+        )
+
+        # Bare "python" or malformed ".python" must NOT hijack via quicksand- prefix + dist match
+        for bad in ("python", "PYTHON", ".python", "-python", "_python"):
+            with pytest.raises(RuntimeError):
+                ImageResolver().resolve(bad)
+        assert "python" in pulled
+
+        # Exact distribution name still matches directly
+        assert ImageResolver().resolve("quicksand-python").chain == [disk]
+
+    def test_installed_pypi_propagates_runtime_error_without_pulling(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _raise_missing_kernel(arch=None):
+            raise RuntimeError("quicksand-kernel is not installed")
+
+        fake_ep = SimpleNamespace(
+            name="alpine",
+            dist=SimpleNamespace(name="quicksand-alpine", version="0.11.1"),
+            load=lambda: SimpleNamespace(resolve=_raise_missing_kernel),
+        )
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver.entry_points",
+            lambda group="": [fake_ep] if group == "quicksand.images" else [],
+        )
+        monkeypatch.setattr(
+            "quicksand_core.qemu.pypi.pull_pypi_image",
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                AssertionError("must not fall back to PyPI on RuntimeError")
+            ),
+        )
+
+        with pytest.raises(RuntimeError, match="quicksand-kernel is not installed"):
+            ImageResolver().resolve("pypi://quicksand-alpine")

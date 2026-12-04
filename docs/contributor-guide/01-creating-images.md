@@ -1,8 +1,8 @@
 # Creating Images
 
-If you just want to run an existing OCI registry image without building a Dockerfile, pass `image="docker://..."` directly to `Sandbox`. No Docker daemon is required (see [Docker & OCI Images](../user-guide/docker-images.md)). To build a custom local image from a Dockerfile, use `quicksand dev build-image` (see [quicksand-image-tools](../packages/quicksand-image-tools.md)). It stores the container filesystem unmodified and boots it with `quicksand-kernel`, so no kernel, init system, or guest agent needs to be added.
+This guide covers publishing image packages to PyPI. To run an existing registry image you don't need one: pass it straight to `Sandbox(image="python:3.12-slim")`. See [OCI Image or PyPI Package?](../user-guide/docker-images.md#oci-image-or-pypi-package) to decide.
 
-This guide covers authoring publishable image packages. All shipped image packages (`quicksand-ubuntu`, `quicksand-alpine`, `quicksand-agent`, `quicksand-cua`, `quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`) are **pristine rootfs packages**: built from a standard `Dockerfile` via `quicksand-image-tools` and booted with the shared `quicksand-kernel` package.
+All shipped image packages (`quicksand-ubuntu`, `quicksand-alpine`, `quicksand-agent`, `quicksand-cua`, `quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`) are **pristine rootfs packages**: built from a standard `Dockerfile` via `quicksand-image-tools` and booted with `quicksand-kernel`. Once published (to PyPI or a private index via `QUICKSAND_PYPI_INDEX_URL`), users can `pip install` it or boot it with `Sandbox(image="pypi://<name>")`.
 
 ## Prerequisites
 
@@ -67,7 +67,7 @@ asyncio.run(main())
 
 - `docker/Dockerfile` is the VM rootfs definition
 - `__init__.py` exports `image` (a `PackagedImageProvider`) and `QuicksandMylinuxSandbox` (a thin `Sandbox` subclass accepting `**kwargs`)
-- `pyproject.toml` declares `quicksand-core` and `quicksand-kernel` dependencies, registers the `quicksand.images` entry point, and enables `[tool.hatch.build.hooks.quicksand-image]` (provided by `quicksand-image-tools`) to build `images/<arch>/image.qcow2` + `manifest.json` during `uv build`
+- `pyproject.toml` declares dependencies, the `quicksand.images` entry point, and the `quicksand-image` build hook that builds `images/<arch>/image.qcow2` during `uv build`
 
 Reference: `packages/contrib/quicksand-ubuntu/` and `packages/contrib/quicksand-agent/` for complete examples.
 

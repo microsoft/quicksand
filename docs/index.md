@@ -17,8 +17,8 @@ hero:
       link: /under-the-hood/
 
 features:
-  - title: 📦 Run Any Container Image in a Real VM
-    details: Pull and boot any container image from Docker Hub, GHCR, or any OCI registry, even distroless or scratch images. No Docker daemon and no root required (~0.6s warm).
+  - title: 📦 Run Any Container
+    details: Boot any Docker or OCI image, even distroless, in a real VM. No Docker daemon, no root.
     link: /user-guide/docker-images
   - title: ⚡ Run Commands
     details: Execute shell or direct argv commands inside a VM and get stdout, stderr, and exit code back.
@@ -54,7 +54,7 @@ from quicksand import Sandbox, Mount
 async def main():
     # Pulls python:3.12-slim over HTTPS and boots it as an isolated Linux VM
     async with Sandbox(
-        image="docker://python:3.12-slim",
+        image="python:3.12-slim",
         mounts=[Mount(".", "/mnt/workspace")],  # Share your project into the VM
     ) as sb:
         result = await sb.execute("python3 --version && ls /mnt/workspace")

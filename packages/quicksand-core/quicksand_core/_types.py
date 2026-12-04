@@ -1419,9 +1419,11 @@ class BootTiming:
 class SandboxConfig(BaseModel):
     """Configuration for a sandbox VM.
 
-    ``image`` is a string resolved at start time: a ``docker://...`` OCI
-    reference, a packaged/local image name (``"ubuntu"``, ``"alpine"``), a save
-    name (``"my-save"``), or a filesystem path.
+    ``image`` is a string resolved at start time: an OCI reference
+    (``"python:3.12-slim"``, ``"docker://..."``, ``"oci://..."``), a PyPI image
+    package (``"pypi://quicksand-alpine"``), an installed/local image name
+    (``"ubuntu"``, ``"alpine"``), a save name (``"my-save"``), or a filesystem
+    path.
 
     Frozen after construction — never mutated.
     """
