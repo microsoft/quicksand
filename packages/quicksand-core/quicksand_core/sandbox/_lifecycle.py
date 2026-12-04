@@ -566,7 +566,7 @@ class _LifecycleMixin(_SandboxProtocol):
                     raise
                 logger.debug("Virtio-serial connection failed, falling back to HTTP: %s", e)
 
-        # Fallback: HTTP via hostfwd
+        # Fallback: HTTP via quicksand-net internal ingress forward
         self._agent_client = QuicksandGuestAgentClient(self._agent_port, self._agent_token)
 
         try:

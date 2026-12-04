@@ -10482,3 +10482,99 @@ func TestRound37QemuUnixSocketIdentityAndIngressGuestAddress(t *testing.T) {
 		}
 	})
 }
+
+func TestRound41Hardening(t *testing.T) {
+	t.Run("WireDNSFailoverPreservesProportionalShareUnderSubSecondDeadline", func(t *testing.T) {
+		// Silent first nameserver drops all packets.
+		silentPC, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("ListenPacket silent: %v", err)
+		}
+		defer silentPC.Close()
+
+		// Healthy second nameserver answers TXT immediately.
+		healthyPC, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("ListenPacket healthy: %v", err)
+		}
+		defer healthyPC.Close()
+		go func() {
+			buf := make([]byte, 1024)
+			for {
+				n, addr, rerr := healthyPC.ReadFrom(buf)
+				if rerr != nil {
+					return
+				}
+				var p dnsmessage.Parser
+				hdr, perr := p.Start(buf[:n])
+				if perr != nil {
+					continue
+				}
+				q, qerr := p.Question()
+				if qerr != nil {
+					continue
+				}
+				b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+					ID:                 hdr.ID,
+					Response:           true,
+					RecursionAvailable: true,
+					RCode:              dnsmessage.RCodeSuccess,
+				})
+				_ = b.StartQuestions()
+				_ = b.Question(q)
+				_ = b.StartAnswers()
+				_ = b.TXTResource(dnsmessage.ResourceHeader{
+					Name:  q.Name,
+					Type:  dnsmessage.TypeTXT,
+					Class: dnsmessage.ClassINET,
+					TTL:   60,
+				}, dnsmessage.TXTResource{TXT: []string{"failover-ok"}})
+				if resp, ferr := b.Finish(); ferr == nil {
+					_, _ = healthyPC.WriteTo(resp, addr)
+				}
+			}
+		}()
+
+		// 800 ms total deadline across 2 servers gives 400 ms (< 500 ms) per server.
+		// Previously the 500 ms floor gave the silent first server the full 800 ms.
+		ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+		defer cancel()
+		ans, err := queryWireDNS(ctx, func(string) ([]string, error) {
+			return []string{silentPC.LocalAddr().String(), healthyPC.LocalAddr().String()}, nil
+		}, "failover.example.com.", dnsmessage.TypeTXT)
+		if err != nil {
+			t.Fatalf("expected failover to healthy second server within 800ms deadline, got %v", err)
+		}
+		if len(ans.TXT) != 1 || len(ans.TXT[0]) != 1 || ans.TXT[0][0] != "failover-ok" {
+			t.Fatalf("unexpected failover TXT answer: %+v", ans.TXT)
+		}
+	})
+
+	t.Run("RejectsDuplicateGuestForwardEndpointAllowsDistinctPorts", func(t *testing.T) {
+		if _, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r41-dup-gf-token",
+			Policy:        PolicyConfig{DefaultEgress: "deny"},
+			GuestForwards: []GuestForward{
+				{GuestIP: "10.0.2.100", GuestPort: 8081, HostAddr: "127.0.0.1", HostPort: 9001},
+				{GuestIP: "10.0.2.100", GuestPort: 8081, HostAddr: "127.0.0.1", HostPort: 9002},
+			},
+		}, EngineOptions{SkipQemuLink: true}); err == nil {
+			t.Fatal("expected StartEngine to reject duplicate (guest_ip, guest_port) guest_forwards")
+		}
+
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r41-multi-port-gf-token",
+			Policy:        PolicyConfig{DefaultEgress: "deny"},
+			GuestForwards: []GuestForward{
+				{GuestIP: "10.0.2.100", GuestPort: 8081, HostAddr: "127.0.0.1", HostPort: 9001},
+				{GuestIP: "10.0.2.100", GuestPort: 8082, HostAddr: "127.0.0.1", HostPort: 9002},
+			},
+		}, EngineOptions{SkipQemuLink: true})
+		if err != nil {
+			t.Fatalf("expected distinct ports on the same guest_ip to succeed, got %v", err)
+		}
+		eng.Close()
+	})
+}

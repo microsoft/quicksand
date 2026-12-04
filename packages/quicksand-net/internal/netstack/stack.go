@@ -116,6 +116,7 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 	guestSubnet := netip.PrefixFrom(guestIP, DefaultSubnetBits).Masked()
 	localIPs := []netip.Addr{gwIP, dnsIP}
 	seen := map[netip.Addr]struct{}{gwIP: {}, dnsIP: {}}
+	seenEndpoints := make(map[netip.AddrPort]struct{}, len(cfg.GuestForwards))
 	for i, gf := range cfg.GuestForwards {
 		ip, parseErr := netip.ParseAddr(gf.GuestIP)
 		if parseErr != nil || !ip.Is4() {
@@ -136,6 +137,12 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 			s.Close()
 			return nil, fmt.Errorf("guest_forwards[%d]: invalid target (expected host_addr+host_port or unix:<path> with host_port=0)", i)
 		}
+		ep := netip.AddrPortFrom(ip, gf.GuestPort)
+		if _, dup := seenEndpoints[ep]; dup {
+			s.Close()
+			return nil, fmt.Errorf("guest_forwards[%d]: duplicate guest endpoint %s", i, ep)
+		}
+		seenEndpoints[ep] = struct{}{}
 		if _, dup := seen[ip]; !dup {
 			seen[ip] = struct{}{}
 			localIPs = append(localIPs, ip)

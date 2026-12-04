@@ -885,9 +885,13 @@ func queryWireDNSWithTransport(
 			var cancel context.CancelFunc
 			if dl, ok := ctx.Deadline(); ok && len(servers)-idx > 1 {
 				rem := time.Until(dl)
+				if rem <= 0 {
+					lastErr = context.DeadlineExceeded
+					break
+				}
 				share := rem / time.Duration(len(servers)-idx)
-				if share < 500*time.Millisecond {
-					share = rem
+				if share <= 0 {
+					share = 1
 				}
 				attemptCtx, cancel = context.WithTimeout(ctx, share)
 			}

@@ -311,7 +311,7 @@ QMP is used for both VM control and input injection:
 
 ### QuicksandGuestAgentClient (`host/quicksand_guest_agent_client.py`)
 
-Host→guest client supporting length-prefixed JSON RPC over virtio-serial (primary, requires no guest networking) and HTTP over QEMU's user-mode port forward (fallback). Authenticates with a per-session bearer token passed via kernel cmdline and negotiates capabilities returned on authentication. Uses exponential backoff for transient errors during startup.
+Host→guest client supporting length-prefixed JSON RPC over virtio-serial (primary, requires no guest networking) and HTTP over `quicksand-net`'s internal host-to-guest forward (fallback). Authenticates with a per-session bearer token passed via kernel cmdline and negotiates capabilities returned on authentication. Uses exponential backoff for transient errors during startup.
 
 ### SMBServer (`host/smb.py`)
 
