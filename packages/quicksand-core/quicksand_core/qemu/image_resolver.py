@@ -829,6 +829,15 @@ class ImageResolver:
 
         if parent_resolved is None:
             arch_msg = f" for {image_arch}" if image_arch else ""
+            if manifest.base_source == "local":
+                path_detail = (
+                    f" (recorded path: {manifest.base_path})" if manifest.base_path else ""
+                )
+                raise RuntimeError(
+                    f"Base image '{parent_name}'{arch_msg} not found{path_detail}.\n"
+                    "Restore the matching local backing disk (or rebuild the identical base "
+                    f"image with: quicksand dev build-image <source> --name {parent_name})."
+                )
             retired_dists = {
                 "alpine-desktop": "quicksand-alpine-desktop",
                 "quicksand-alpine-desktop": "quicksand-alpine-desktop",

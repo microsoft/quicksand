@@ -514,10 +514,12 @@ class _OciRegistryClient:
         reference: str,
         *,
         target_arch: str,
+        _index_digests: list[str] | None = None,
     ) -> tuple[dict[str, Any], str]:
         """Fetch and resolve an OCI/Docker manifest for *target_arch*.
 
-        Returns ``(manifest_dict, platform_manifest_digest)``.
+        Returns ``(manifest_dict, platform_manifest_digest)``. Any multi-arch
+        OCI index digests traversed are appended to *_index_digests* if given.
         """
         url = f"{self._base_url()}/v2/{repository}/manifests/{reference}"
         resp = self._request_with_auth(url, headers={"Accept": _MANIFEST_ACCEPT})
@@ -544,6 +546,8 @@ class _OciRegistryClient:
         doc_media = doc.get("mediaType") or media_type
 
         if doc_media in _INDEX_MEDIA_TYPES or "manifests" in doc:
+            if _index_digests is not None:
+                _index_digests.append(manifest_digest)
             chosen = _select_platform_manifest(doc.get("manifests") or [], target_arch)
             if chosen is None:
                 available = sorted(
@@ -560,7 +564,12 @@ class _OciRegistryClient:
             sub_digest = chosen["digest"]
             if not _DIGEST_RE.match(sub_digest):
                 raise RuntimeError(f"Unsupported platform manifest digest: {sub_digest!r}")
-            return self.fetch_manifest(repository, sub_digest, target_arch=target_arch)
+            return self.fetch_manifest(
+                repository,
+                sub_digest,
+                target_arch=target_arch,
+                _index_digests=_index_digests,
+            )
 
         if "config" not in doc or "layers" not in doc:
             raise RuntimeError(
@@ -1283,12 +1292,23 @@ def pull_oci_image(
                 )
                 return indexed_dir
 
+    resolved_index_digests: list[str] = []
+
+    def _persist_pointers(digest: str) -> None:
+        _write_tag_pointer(tag_ptr, pointer_key, target_arch, digest)
+        for idx_digest in resolved_index_digests:
+            idx_key = f"{OCI_REF_PREFIX}{parsed.registry}/{parsed.repository}@{idx_digest}"
+            if idx_key != pointer_key:
+                idx_ptr = _tag_pointer_path(root, idx_key, target_arch)
+                _write_tag_pointer(idx_ptr, idx_key, target_arch, digest)
+
     with _OciRegistryClient(parsed.registry, client=http_client, scheme=scheme) as client:
         try:
             manifest, manifest_digest = client.fetch_manifest(
                 parsed.repository,
                 parsed.reference,
                 target_arch=target_arch,
+                _index_digests=resolved_index_digests,
             )
         except httpx.TransportError as e:
             # Offline resilience: only on transport/network errors, reuse a
@@ -1358,7 +1378,7 @@ def pull_oci_image(
         # Check digest-pinned cache dir if the manifest was resolved via an index or tag.
         cached_dir = _image_cache_dir(root, manifest_digest)
         if not force and _is_cached_image_ready(cached_dir, expected_arch=target_arch):
-            _write_tag_pointer(tag_ptr, pointer_key, target_arch, manifest_digest)
+            _persist_pointers(manifest_digest)
             logger.info("Using cached OCI image %s (%s)", ref, manifest_digest[:19])
             return cached_dir
 
@@ -1445,7 +1465,7 @@ def pull_oci_image(
             # Another concurrent process may have published the exact same digest.
             if _is_cached_image_ready(cached_dir, expected_arch=target_arch):
                 shutil.rmtree(tmp_dir, ignore_errors=True)
-                _write_tag_pointer(tag_ptr, pointer_key, target_arch, manifest_digest)
+                _persist_pointers(manifest_digest)
                 return cached_dir
             raise
     except Exception:
@@ -1453,6 +1473,6 @@ def pull_oci_image(
         raise
 
     # Advance offline tag pointer only after the target image is complete on disk.
-    _write_tag_pointer(tag_ptr, pointer_key, target_arch, manifest_digest)
+    _persist_pointers(manifest_digest)
     logger.info("Cached OCI image %s at %s", ref, cached_dir)
     return cached_dir

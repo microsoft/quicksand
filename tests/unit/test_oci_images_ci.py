@@ -77,17 +77,20 @@ def test_build_image_oci_push_by_digest_forwards_indexes_and_records_digest(tmp_
 
     captured_cmd: list[str] = []
 
-    def _fake_run(cmd, *, check):
-        assert check is False
-        captured_cmd.extend(cmd)
-        meta_idx = cmd.index("--metadata-file") + 1
-        Path(cmd[meta_idx]).write_text(json.dumps({"containerimage.digest": digest}))
-        secret_arg = next(arg for arg in cmd if arg.startswith("id=python_indexes,src="))
-        secret_path = Path(secret_arg.split("src=", 1)[1])
-        assert "PIP_INDEX_URL=https://mirror.example/simple/" in secret_path.read_text()
-        return subprocess.CompletedProcess(cmd, 0)
+    class _FakePopen:
+        def __init__(self, cmd, **kwargs):
+            captured_cmd.extend(cmd)
+            meta_idx = cmd.index("--metadata-file") + 1
+            Path(cmd[meta_idx]).write_text(json.dumps({"containerimage.digest": digest}))
+            secret_arg = next(arg for arg in cmd if arg.startswith("id=python_indexes,src="))
+            secret_path = Path(secret_arg.split("src=", 1)[1])
+            assert "PIP_INDEX_URL=https://mirror.example/simple/" in secret_path.read_text()
+            self.stdout = iter([])
 
-    with patch.object(build_oci_image.subprocess, "run", side_effect=_fake_run):
+        def wait(self) -> int:
+            return 0
+
+    with patch.object(build_oci_image.subprocess, "Popen", _FakePopen):
         got = build_oci_image.build_image_oci(
             name="cua",
             platform="linux/amd64",
@@ -484,9 +487,16 @@ def test_same_origin_auth_redirect_handler_protects_credentials():
 
 def test_build_image_oci_error_redacts_secret_path(monkeypatch):
     monkeypatch.setenv("PIP_INDEX_URL", "https://user:pass@example.test/simple/")
-    failed = subprocess.CompletedProcess(["docker"], 1)
+
+    class _FailPopen:
+        def __init__(self, cmd, **kwargs):
+            self.stdout = iter([])
+
+        def wait(self) -> int:
+            return 1
+
     with (
-        patch.object(build_oci_image.subprocess, "run", return_value=failed),
+        patch.object(build_oci_image.subprocess, "Popen", _FailPopen),
         pytest.raises(RuntimeError) as exc_info,
     ):
         build_oci_image.build_image_oci(name="agent", platform="linux/amd64")
@@ -504,9 +514,9 @@ def test_release_workflow_skip_to_build_oci_preserves_release_and_publish():
     job_names = list(workflow["jobs"].keys())
     assert job_names.index("plan-oci") < job_names.index("build-oci")
     assert job_names.index("build-oci") < job_names.index("release")
-    assert job_names.index("release") < job_names.index("publish")
-    assert job_names.index("publish") < job_names.index("publish-oci")
-    assert job_names.index("publish-oci") < job_names.index("bump")
+    assert job_names.index("release") < job_names.index("publish-oci")
+    assert job_names.index("publish-oci") < job_names.index("publish")
+    assert job_names.index("publish") < job_names.index("bump")
 
     # Resuming at build-oci skips only jobs declared before build-oci.
     skipped = set(job_names[: job_names.index("build-oci")])
@@ -907,6 +917,105 @@ def test_missing_retired_save_parent_recommends_distribution_name(
     assert f"quicksand install {parent_name}\n" not in msg
 
 
+def test_missing_local_save_parent_named_like_retired_package_does_not_suggest_wheel(tmp_path):
+    """A missing local save named 'ubuntu-desktop' reports base_path, not wheel install."""
+    from quicksand_core._types import FilePatterns, SandboxConfig, SaveManifest
+    from quicksand_core.qemu.image_resolver import ImageResolver
+
+    save_dir = tmp_path / "local-desktop-save"
+    overlays_dir = save_dir / FilePatterns.OVERLAYS_DIR
+    overlays_dir.mkdir(parents=True)
+    (overlays_dir / "0.qcow2").write_bytes(b"overlay")
+    recorded_path = str(tmp_path / "missing-local-base" / "image.qcow2")
+    manifest = SaveManifest(
+        version=1,
+        config=SandboxConfig(image="ubuntu-desktop"),
+        base_source="local",
+        base_path=recorded_path,
+        base_sha256="b" * 64,
+    )
+    (save_dir / FilePatterns.MANIFEST).write_text(manifest.model_dump_json(), encoding="utf-8")
+
+    resolver = ImageResolver()
+    with (
+        patch.object(resolver, "_resolve_save_parent", return_value=(None, {}, None)),
+        pytest.raises(RuntimeError) as exc_info,
+    ):
+        resolver._resolve_save(save_dir)
+
+    msg = str(exc_info.value)
+    assert recorded_path in msg
+    assert "Restore the matching local backing disk" in msg
+    assert "quicksand install" not in msg
+
+
+def test_build_image_oci_disables_cache_and_redacts_python_index_logs(
+    tmp_path, monkeypatch, capsys
+):
+    """Agent/CUA builds pass --no-cache and scrub forwarded index credentials from build logs."""
+    monkeypatch.setenv(
+        "PIP_INDEX_URL",
+        "https://TOKENUSER99:SECRETPASS88@private.example/TOKENPATH77/simple/",
+    )
+    captured_cmd: list[str] = []
+
+    class _FakePopen:
+        def __init__(self, cmd, **kwargs):
+            captured_cmd.extend(cmd)
+            self.stdout = iter(
+                [
+                    "Looking in indexes: https://TOKENUSER99:****@private.example/TOKENPATH77/simple/\n",
+                    "Downloading https://private.example/TOKENPATH77/pkg.whl\n",
+                ]
+            )
+
+        def wait(self) -> int:
+            return 0
+
+    with patch.object(build_oci_image.subprocess, "Popen", _FakePopen):
+        build_oci_image.build_image_oci(name="agent", platform="linux/amd64", load=True)
+
+    assert "--no-cache" in captured_cmd
+    assert any(arg.startswith("id=python_indexes,src=") for arg in captured_cmd)
+    out = capsys.readouterr().out
+    assert "TOKENUSER99" not in out
+    assert "SECRETPASS88" not in out
+    assert "TOKENPATH77" not in out
+    assert "<redacted>" in out
+
+    # Even without configured mirror env vars, agent/cua still pass --no-cache so
+    # switching back to default indexes never reuses a cached mirror layer.
+    monkeypatch.delenv("PIP_INDEX_URL", raising=False)
+    for var in build_oci_image._PYTHON_INDEX_VARIABLES:
+        monkeypatch.delenv(var, raising=False)
+    default_cmd: list[str] = []
+
+    def _fake_run(cmd, **kwargs):
+        default_cmd.extend(cmd)
+        return SimpleNamespace(returncode=0)
+
+    with patch.object(build_oci_image.subprocess, "run", _fake_run):
+        build_oci_image.build_image_oci(name="agent", platform="linux/amd64", load=True)
+
+    assert "--no-cache" in default_cmd
+
+
+def test_release_workflow_publish_waits_for_publish_oci():
+    """PyPI publish job must wait for publish-oci unless publish-oci is intentionally skipped."""
+    import yaml
+
+    wf = yaml.safe_load(
+        (build_oci_image.REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    publish_job = wf["jobs"]["publish"]
+    assert "publish-oci" in publish_job["needs"]
+    cond = publish_job["if"]
+    assert "needs.publish-oci.result == 'success'" in cond
+    assert "contains(fromJSON(inputs.plan).skip, 'publish-oci')" in cond
+
+
 def test_is_legacy_desktop_base_ignores_oci_display_name_spoofing(tmp_path):
     """OCI images named quicksand-ubuntu-desktop-* are NOT treated as legacy desktop wheels."""
     from quicksand_core._types import FilePatterns, LocalImageManifest, ResolvedImage
@@ -1064,6 +1173,50 @@ def test_pull_oci_image_multi_arch_index_digest_zero_network_on_warm_cache(tmp_p
         )
     assert second == child_dir
     assert third == child_dir
+
+    # Tag-first pull warms the multi-arch index digest pointer too, so switching
+    # from `:stable` to `@sha256:<index>` offline succeeds with zero HTTP calls.
+    tag_first_root = tmp_path / "tag-first-cache"
+    tf_child_dir = oci._image_cache_dir(tag_first_root, child_digest)
+    tf_child_dir.mkdir(parents=True)
+    (tf_child_dir / "image.qcow2").write_bytes(b"qcow2")
+    (tf_child_dir / "manifest.json").write_text(
+        (child_dir / "manifest.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (tf_child_dir / oci._COMPLETE_MARKER).write_text(
+        f"{oci._OCI_CONVERTER_VERSION}\n", encoding="utf-8"
+    )
+
+    def _tag_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/manifests/stable"):
+            return httpx.Response(
+                200,
+                content=index_doc,
+                headers={"Content-Type": "application/vnd.oci.image.index.v1+json"},
+            )
+        if request.url.path.endswith(f"/manifests/{child_digest}"):
+            return httpx.Response(
+                200,
+                content=child_manifest,
+                headers={"Content-Type": "application/vnd.oci.image.manifest.v1+json"},
+            )
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(_tag_handler)) as tag_client:
+        warmed = oci.pull_oci_image(
+            "ghcr.io/microsoft/quicksand/agent:stable",
+            arch="amd64",
+            cache_root=tag_first_root,
+            http_client=tag_client,
+        )
+    assert warmed == tf_child_dir
+
+    with httpx.Client(transport=httpx.MockTransport(_fail_handler)) as fail_client:
+        pinned_after_tag = oci.pull_oci_image(
+            ref, arch="amd64", cache_root=tag_first_root, http_client=fail_client
+        )
+    assert pinned_after_tag == tf_child_dir
 
     # Offline backwards compatibility: a v1 cache keyed by parsed.canonical for
     # tag@index-digest still resolves offline and migrates to the normalized pointer,

@@ -350,42 +350,7 @@ jobs:
         uvr jobs release
 
   # --------------------------------------------------------------------------
-  # Publish — upload wheels to PyPI
-  # --------------------------------------------------------------------------
-  publish:
-    needs: [validate, check, build, verify-licenses, release]
-    if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'publish') }}
-    runs-on: ubuntu-latest
-    environment: ${{ fromJSON(inputs.plan).publish_environment || null }}
-    permissions:
-      actions: read
-      contents: read
-      id-token: write
-    steps:
-    - id: checkout
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        fetch-depth: 0
-    - id: setup-uv
-      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-      with:
-        enable-cache: false
-        python-version: ${{ fromJSON(inputs.plan).python_version }}
-    - id: publish
-      name: Publish to PyPI
-      env:
-        GH_TOKEN: ${{ github.token }}
-        UVR_PLAN: ${{ inputs.plan }}
-        RUN_ID: ${{ fromJSON(inputs.plan).reuse_run || github.run_id }}
-      run: |
-        uv venv --seed --clear
-        source .venv/bin/activate
-        uv sync
-        git restore uv.lock
-        uvr jobs publish
-
-  # --------------------------------------------------------------------------
-  # GHCR OCI Images — publish multi-arch manifests
+  # GHCR OCI Images — publish multi-arch manifests (before PyPI publish)
   # --------------------------------------------------------------------------
   publish-oci:
     needs: [validate, check, build, verify-licenses, release, plan-oci, build-oci]
@@ -494,6 +459,41 @@ jobs:
           git tag "$marker" HEAD
           git push origin "refs/tags/${marker}"
         fi
+
+  # --------------------------------------------------------------------------
+  # Publish — upload wheels to PyPI (after GHCR OCI images are published & verified)
+  # --------------------------------------------------------------------------
+  publish:
+    needs: [validate, check, build, verify-licenses, release, publish-oci]
+    if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'publish') && (needs.publish-oci.result == 'success' || (needs.publish-oci.result == 'skipped' && contains(fromJSON(inputs.plan).skip, 'publish-oci'))) }}
+    runs-on: ubuntu-latest
+    environment: ${{ fromJSON(inputs.plan).publish_environment || null }}
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+    - id: checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+    - id: setup-uv
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      with:
+        enable-cache: false
+        python-version: ${{ fromJSON(inputs.plan).python_version }}
+    - id: publish
+      name: Publish to PyPI
+      env:
+        GH_TOKEN: ${{ github.token }}
+        UVR_PLAN: ${{ inputs.plan }}
+        RUN_ID: ${{ fromJSON(inputs.plan).reuse_run || github.run_id }}
+      run: |
+        uv venv --seed --clear
+        source .venv/bin/activate
+        uv sync
+        git restore uv.lock
+        uvr jobs publish
 
   # --------------------------------------------------------------------------
   # Bump — post-release version bump

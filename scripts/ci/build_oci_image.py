@@ -131,6 +131,95 @@ def stage_context(name: str, dest: Path, *, repo_root: Path = REPO_ROOT) -> Path
     return dest
 
 
+def _split_named_index_token(tok: str) -> tuple[str, str]:
+    """Split an optional ``name=url`` uv index token into ``(name, url)``."""
+    if "=" in tok:
+        prefix, rest = tok.split("=", 1)
+        if "://" not in prefix and "://" in rest:
+            return prefix, rest
+    return "", tok
+
+
+def _python_index_redactions(env: dict[str, str] | None = None) -> list[tuple[str, str]]:
+    """Return ``(secret_text, replacement)`` pairs to scrub forwarded index URLs from logs."""
+    from urllib.parse import unquote, urlsplit
+
+    source = os.environ if env is None else env
+    pairs: list[tuple[str, str]] = []
+    generic_segments = {
+        "simple",
+        "pypi",
+        "packages",
+        "python",
+        "legacy",
+        "upload",
+        "repository",
+        "artifactory",
+        "api",
+        "v1",
+        "v2",
+        "files",
+        "public",
+        "private",
+    }
+    for name in _PYTHON_INDEX_VARIABLES:
+        raw = source.get(name, "").strip()
+        if not raw:
+            continue
+        for tok in raw.split():
+            _, url = _split_named_index_token(tok)
+            parsed = urlsplit(url)
+            if not parsed.scheme:
+                continue
+            host = parsed.hostname or ""
+            try:
+                port = f":{parsed.port}" if parsed.port else ""
+            except ValueError:
+                port = ""
+            host_only = f"{parsed.scheme}://{host}{port}/<redacted>"
+            pairs.append((url, host_only))
+            if url.endswith("/"):
+                pairs.append((url.rstrip("/"), host_only))
+            raw_path = parsed.path or ""
+            stripped_path = raw_path.strip("/")
+            if stripped_path and stripped_path not in ("simple", "pypi", "packages"):
+                pairs.append((raw_path, "/<redacted>"))
+                if raw_path.endswith("/"):
+                    pairs.append((raw_path.rstrip("/"), "/<redacted>"))
+                for seg in stripped_path.split("/"):
+                    for candidate in (seg, unquote(seg)):
+                        if len(candidate) >= 8 and candidate.lower() not in generic_segments:
+                            pairs.append((candidate, "<redacted>"))
+            if parsed.username is not None or parsed.password is not None or parsed.query:
+                if parsed.query:
+                    pairs.append((f"?{parsed.query}", "?<redacted>"))
+                for raw_pw in (
+                    parsed.password,
+                    unquote(parsed.password) if parsed.password else None,
+                ):
+                    if raw_pw:
+                        pairs.append((f":{raw_pw}@", ":<redacted>@"))
+                        if len(raw_pw) >= 8:
+                            pairs.append((raw_pw, "<redacted>"))
+                for raw_user in (
+                    parsed.username,
+                    unquote(parsed.username) if parsed.username else None,
+                ):
+                    if raw_user:
+                        pairs.append((f"//{raw_user}:", "//<redacted>:"))
+                        pairs.append((f"{raw_user}@", "<redacted>@"))
+                        if len(raw_user) >= 8:
+                            pairs.append((raw_user, "<redacted>"))
+    pairs.sort(key=lambda item: len(item[0]), reverse=True)
+    return pairs
+
+
+def _redact_text(text: str, redactions: list[tuple[str, str]]) -> str:
+    for secret_val, replacement in redactions:
+        text = text.replace(secret_val, replacement)
+    return text
+
+
 def write_python_index_secret(tmpdir: Path) -> Path | None:
     """Write configured host Python index variables to a 0600 BuildKit secret file."""
     lines = [
@@ -196,10 +285,16 @@ def build_image_oci(
         if version:
             cmd.extend(["--label", f"org.opencontainers.image.version={version}"])
 
+        redactions: list[tuple[str, str]] = []
         if spec.forward_python_indexes:
+            # BuildKit excludes --secret contents from layer cache keys; always
+            # disable layer caching for images mounting python_indexes so
+            # switching mirrors (or back to defaults) never reuses a stale layer.
+            cmd.append("--no-cache")
             secret_path = write_python_index_secret(tmp_path)
             if secret_path is not None:
                 cmd.extend(["--secret", f"id=python_indexes,src={secret_path}"])
+                redactions = _python_index_redactions()
 
         metadata_file = tmp_path / "metadata.json"
         if push_by_digest:
@@ -219,11 +314,24 @@ def build_image_oci(
 
         cmd.append(str(ctx_dir))
         print(f"Building {image_repo} ({platform})...", flush=True)
-        proc = subprocess.run(cmd, check=False)
-        if proc.returncode != 0:
+        if redactions:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+            )
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                print(_redact_text(line.rstrip("\r\n"), redactions), flush=True)
+            returncode = proc.wait()
+        else:
+            returncode = subprocess.run(cmd, check=False).returncode
+        if returncode != 0:
             raise RuntimeError(
                 f"Docker buildx build failed for {image_repo} ({platform}) "
-                f"with exit code {proc.returncode}"
+                f"with exit code {returncode}"
             )
 
         if not push_by_digest:
