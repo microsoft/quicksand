@@ -1,12 +1,14 @@
 # Docker & OCI Images
 
-Quicksand lets you boot any OCI or Docker container image in a real hardware-isolated Linux VM on macOS, Windows, or Linux. Install directly from PyPI. **No Docker daemon and no root required.**
+*See [Under the Hood: Docker & OCI Images](../under-the-hood/docker-images.md) for how OCI layers are pulled, merged, converted to ext4, and cached.*
 
-Quicksand runs unmodified container filesystems from Docker Hub, GHCR, MCR, ECR, or any OCI registry on top of a shared Linux kernel (`quicksand-kernel`) and minimal initramfs (`quicksand-init` + static guest agent). Because the kernel, init, and guest agent live outside the root disk, you don't need Docker installed, you don't need root privileges, you don't need to modify your images, and even minimal, distroless, or `scratch` containers boot cleanly.
+Quicksand lets you boot any OCI or Docker container image in a real hardware-isolated Linux VM on macOS, Windows, or Linux. Install directly from PyPI. **No Docker daemon and no root privileges required.**
 
-## Boot Any Registry Image Without Docker or Root
+Pull and boot container images directly from Docker Hub, GHCR, MCR, ECR, or any OCI registry — including minimal, distroless, and `scratch` images — without modifying them.
 
-Install Quicksand directly from PyPI (bundled QEMU and `quicksand-kernel` are included by default):
+## Boot Any Registry Image Without Docker or Root Privileges
+
+Install Quicksand from PyPI:
 
 ```bash
 pip install quick-sandbox
@@ -32,16 +34,9 @@ Or launch an interactive shell from the CLI:
 quicksand run alpine:3.23
 ```
 
-### What happens on boot
+### Caching and startup speed
 
-On the first launch of a registry image, Quicksand:
-
-1. Pulls the OCI manifest and layers over HTTPS directly from the registry (Docker Hub, GHCR, MCR, ECR, or any OCI Distribution v2 registry). It selects the matching `linux/amd64` or `linux/arm64` variant automatically.
-2. Merges layers and OCI whiteouts in pure Python (without extracting onto the host filesystem).
-3. Boots a brief one-shot `quicksand-kernel` VM to format and populate a sparse ext4 `image.qcow2` disk.
-4. Caches the resulting image under `~/.quicksand/cache/oci/`.
-
-Subsequent launches reuse the cached disk with copy-on-write overlays. For `python:3.12-slim`, a cold launch (including pull and disk creation) takes ~1.8s and warm boots take ~0.6s with hardware acceleration.
+On first launch, Quicksand pulls the matching `linux/amd64` or `linux/arm64` variant and caches it under `~/.quicksand/cache/oci/`. Subsequent launches reuse the cache. For `python:3.12-slim`, a cold launch takes ~1.8s and warm boots take ~0.6s with hardware acceleration.
 
 ### Supported references
 
@@ -75,7 +70,7 @@ Container images do not need a shell, init system, `sudo`, or guest utilities:
       print(result.stdout)  # 4
   ```
 - **Image metadata (`ENV` and `WORKDIR`)**: OCI `ENV` entries and `WORKDIR` are imported automatically into every `execute()` call and exposed on `sb.image_config`.
-- **Mounts, disk resize, and saves**: host mounts (`cifs`, plus `9p` on macOS/Linux) and disk resizing (`disk_size`) work natively through kernel syscalls in the guest agent (no guest `mount` or `resize2fs` binary required), and QEMU-backed `checkpoint()` and `save()`/`Sandbox(save=...)` work out of the box.
+- **Mounts, disk resize, and saves**: host mounts (`cifs`, plus `9p` on macOS/Linux), disk resizing (`disk_size`), `checkpoint()`, and `save()` work out of the box even without `mount`, `resize2fs`, or other guest utilities.
 
 ### Pre-pulling from Python
 
@@ -99,7 +94,7 @@ When you need custom packages or files baked into an image from a local `Dockerf
 pip install 'quick-sandbox[dev]'
 ```
 
-`quicksand dev build-image` uses Docker on the host to build or export the rootfs into a pristine Quicksand image booted by `quicksand-kernel`:
+`quicksand dev build-image` uses Docker on the host to build a Dockerfile or export a local Docker image for Quicksand:
 
 ```bash
 # Build from a Dockerfile and register locally as "my-app"
@@ -128,9 +123,9 @@ Use OCI images directly by default. They need no packaging, work with any regist
 
 Package a Dockerfile as a PyPI wheel when you want:
 
-- **Offline first boot.** The wheel ships a pre-built `image.qcow2`, skipping layer pulls and ext4 conversion.
+- **Offline first boot.** The wheel ships a ready-to-boot disk image, skipping the initial registry pull.
 - **Lockfile pinning.** Declare the VM image in `pyproject.toml` / `uv.lock` like any other Python dependency.
-- **A custom Python API.** Ship a `Sandbox` subclass (like `AgentSandbox`) versioned with the image.
+- **A custom Python API.** Ship a `Sandbox` subclass (like `UbuntuSandbox`) versioned with the image.
 
 Public PyPI caps wheels at 100 MB, so use OCI for large images (browsers, ML stacks).
 
@@ -140,8 +135,4 @@ To scaffold a publishable image package:
 quicksand dev scaffold quicksand-mylinux --from ubuntu:24.04
 ```
 
-See [Creating Images](/contributor-guide/01-creating-images) for the full packaging workflow.
-
----
-
-For protocol, caching, and ext4 conversion internals, see [Docker & OCI Images: Under the Hood](/under-the-hood/docker-images).
+See [Creating Images](../contributor-guide/01-creating-images.md) for the full packaging workflow.

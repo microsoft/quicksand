@@ -4,7 +4,7 @@ layout: home
 hero:
   name: Quicksand
   # text: Full Linux VMs from Python
-  tagline: <span>Quicksand gives AI agents hardware-isolated Linux VMs with zero system dependencies. Install from PyPI on macOS, Windows, or Linux and boot any Docker or OCI container image with no Docker daemon or root required.</span>
+  tagline: <span>Quicksand gives AI agents hardware-isolated Linux VMs with zero system dependencies. Install from PyPI on macOS, Windows, or Linux and boot any Docker or OCI container image with no Docker daemon or root privileges required.</span>
   actions:
     - theme: brand
       text: Get Started
@@ -18,7 +18,7 @@ hero:
 
 features:
   - title: 📦 Run Any Container
-    details: Boot any Docker or OCI image, even distroless, in a real VM. No Docker daemon, no root.
+    details: Boot any Docker or OCI image, even distroless, in a real VM. No Docker daemon, no root privileges.
     link: /user-guide/docker-images
   - title: ⚡ Run Commands
     details: Execute shell or direct argv commands inside a VM and get stdout, stderr, and exit code back.
@@ -39,7 +39,7 @@ features:
 
 ## Example: Boot Any Container Image in a Real VM
 
-Install directly from PyPI. Bundled QEMU and the shared Linux kernel (`quicksand-kernel`) are included by default. No Docker daemon and no root privileges required:
+Install directly from PyPI. Everything needed to boot Linux VMs is bundled — no Docker daemon and no root privileges required:
 
 ```bash
 pip install quick-sandbox
@@ -52,7 +52,7 @@ import asyncio
 from quicksand import Sandbox, Mount
 
 async def main():
-    # Pulls python:3.12-slim over HTTPS and boots it as an isolated Linux VM
+    # Pulls python:3.12-slim and boots it as an isolated Linux VM
     async with Sandbox(
         image="python:3.12-slim",
         mounts=[Mount(".", "/mnt/workspace")],  # Share your project into the VM
@@ -66,4 +66,4 @@ asyncio.run(main())
 
 Prefer an offline pre-built base image instead? Install `quick-sandbox[alpine]` (~8 MB) or `quick-sandbox[ubuntu]` (~48 MB) and pass `image="alpine"` or `image="ubuntu"`.
 
-That's it. No Docker daemon, no root, no cloud account. Just a normal user process with hypervisor-level isolation.
+No cloud account or host setup — just a normal user process with hypervisor-level isolation.

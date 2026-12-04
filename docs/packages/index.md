@@ -1,6 +1,6 @@
 # Packages
 
-Quicksand is a monorepo with 14 packages organized into three groups.
+Quicksand is a monorepo with 9 Python packages plus 4 multi-arch GHCR OCI images.
 
 ## Runtime
 
@@ -14,14 +14,11 @@ Quicksand is a monorepo with 14 packages organized into three groups.
 
 ## Images
 
-| Package | What it is |
-|---------|-----------|
-| [quicksand-ubuntu](quicksand-ubuntu.md) | Ubuntu 24.04 headless (~48 MB wheel, PyPI) |
-| [quicksand-alpine](quicksand-alpine.md) | Alpine 3.23 headless (~8 MB wheel, PyPI) |
-| [quicksand-ubuntu-desktop](quicksand-ubuntu-desktop.md) | Ubuntu 24.04 + Xfce4 + Firefox ESR (~320 MB wheel) |
-| [quicksand-alpine-desktop](quicksand-alpine-desktop.md) | Alpine 3.23 + Xfce4 + Chromium (~340 MB wheel) |
-| [quicksand-agent](quicksand-agent.md) | Ubuntu 24.04 + Python 3.12, uv, build tools (~330 MB wheel) |
-| [quicksand-cua](quicksand-cua.md) | Ubuntu 24.04 + Python 3.12, Xvfb, x11vnc, noVNC, Playwright, Chromium (~770 MB wheel) |
+| Image | Distribution | What it is |
+|-------|-------------|-----------|
+| [quicksand-ubuntu](quicksand-ubuntu.md) | PyPI wheel (~48 MB) | Ubuntu 24.04 headless |
+| [quicksand-alpine](quicksand-alpine.md) | PyPI wheel (~8 MB) | Alpine 3.23 headless |
+| [OCI Images (GHCR)](oci-images.md) | `ghcr.io/microsoft/quicksand/*` | `alpine-desktop`, `ubuntu-desktop`, `agent`, `cua` (>100 MB multi-arch OCI images) |
 
 ## Dev tools
 
@@ -29,4 +26,3 @@ Quicksand is a monorepo with 14 packages organized into three groups.
 |---------|-----------|
 | [quicksand-image-tools](quicksand-image-tools.md) | CLI and API for building and scaffolding custom VM images |
 | [quicksand-build-tools](quicksand-build-tools.md) | Shared build utilities for native binary bundling |
-| [quicksand-gh-runners](quicksand-gh-runners.md) | GitHub Actions self-hosted runner management |

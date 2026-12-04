@@ -31,14 +31,17 @@ RUN apk add --no-cache \
     && rm -rf /var/cache/apk/* /tmp/* /etc/machine-id /var/lib/dbus/machine-id
 
 COPY xfwm4.xml xfce4-screensaver.xml xfce4-power-manager.xml /home/quicksand/.config/xfce4/xfconf/xfce-perchannel-xml/
-# Staged by the quicksand-image Hatch build hook via browser-ca-distrust (not checked into docker/).
+# Staged at build time by scripts/ci/build_oci_image.py via browser_trust (not checked into images/).
 COPY quicksand-ca-distrust.json /etc/chromium/policies/managed/quicksand-ca-distrust.json
 COPY xorg.conf /etc/X11/xorg.conf
 COPY boot /etc/quicksand/boot
 RUN chown -R quicksand:quicksand /home/quicksand/.config \
     && chmod 0644 /etc/chromium/policies/managed/quicksand-ca-distrust.json /etc/X11/xorg.conf \
-    && chmod 0755 /etc/quicksand/boot
+    && chmod 0755 /etc/quicksand/boot \
+    && sha256sum /etc/quicksand/boot > /etc/quicksand/desktop-readiness
 
 ENV LIBGL_ALWAYS_SOFTWARE=1 \
     DISPLAY=:0 \
     XAUTHORITY=/home/quicksand/.Xauthority
+
+LABEL io.quicksand.min-disk-size-mb="5120"

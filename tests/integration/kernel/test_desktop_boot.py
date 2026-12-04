@@ -8,14 +8,18 @@ X11/WM session as the ``quicksand`` user. Needs Docker and QEMU.
 
 from __future__ import annotations
 
+import datetime as _dt
 import importlib.util
+import json
 import logging
 from pathlib import Path
 
 import pytest
 import quicksand_kernel
 from quicksand import Sandbox
+from quicksand_core._types import FilePatterns, LocalImageManifest
 from quicksand_core.host.arch import _detect_architecture
+from quicksand_core.qemu.image_resolver import LOCAL_IMAGE_VERSION, QUICKSAND_KERNEL
 from quicksand_image_tools.browser_trust import (
     chromium_ca_distrust_files,
     firefox_ca_distrust_files,
@@ -31,12 +35,12 @@ KERNEL_PKG = REPO / "packages" / "quicksand-kernel"
 
 _DESKTOP_SPECS = {
     "ubuntu-desktop": (
-        REPO / "packages" / "contrib" / "quicksand-ubuntu-desktop" / "quicksand_ubuntu_desktop",
+        REPO / "images" / "ubuntu-desktop",
         5 * 1024,
         firefox_ca_distrust_files,
     ),
     "alpine-desktop": (
-        REPO / "packages" / "contrib" / "quicksand-alpine-desktop" / "quicksand_alpine_desktop",
+        REPO / "images" / "alpine-desktop",
         5 * 1024,
         chromium_ca_distrust_files,
     ),
@@ -73,22 +77,37 @@ def fresh_kernel() -> str:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("image_name", ["ubuntu-desktop", "alpine-desktop"])
 async def test_shipped_desktop_boots_authenticated_xfce_session(
-    fresh_kernel: str, image_name: str
+    fresh_kernel: str, image_name: str, tmp_path: Path
 ) -> None:
     """Checkout desktop images emit desktop-ready and serve authenticated X11/WM as quicksand."""
-    pkg_dir, min_fs_size_mb, trust_fn = _DESKTOP_SPECS[image_name]
-    images_dir = pkg_dir / "images" / fresh_kernel
+    docker_dir, min_fs_size_mb, trust_fn = _DESKTOP_SPECS[image_name]
+    workspace = tmp_path / "ws"
+    images_dir = tmp_path / "built-images" / image_name
     build_image(
-        pkg_dir / "docker" / "Dockerfile",
-        output_path=images_dir / "image.qcow2",
-        manifest_path=images_dir / "manifest.json",
+        docker_dir / "Dockerfile",
+        output_path=images_dir / FilePatterns.LOCAL_IMAGE_QCOW2,
         min_fs_size_mb=min_fs_size_mb,
         platform=f"linux/{fresh_kernel}",
         extra_context_files=trust_fn(),
         log=logging.getLogger(image_name),
     )
+    kernel_art = quicksand_kernel.get_kernel(fresh_kernel)
+    manifest = LocalImageManifest(
+        version=LOCAL_IMAGE_VERSION,
+        name=image_name,
+        source=str(docker_dir / "Dockerfile"),
+        arch=fresh_kernel,
+        digest=f"test-{image_name}",
+        created=_dt.datetime.now(_dt.UTC).isoformat(timespec="seconds"),
+        kernel=QUICKSAND_KERNEL,
+        kernel_version=kernel_art.version,
+    )
+    (images_dir / FilePatterns.MANIFEST).write_text(
+        json.dumps(manifest.model_dump(), indent=2) + "\n",
+        encoding="utf-8",
+    )
 
-    async with Sandbox(image=image_name, enable_display=True) as sb:
+    async with Sandbox(image=str(images_dir), workspace=workspace, enable_display=True) as sb:
         res = await sb.execute(
             "test -f /run/quicksand/desktop-ready "
             "&& test -S /tmp/.X11-unix/X0 "

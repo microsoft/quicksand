@@ -183,36 +183,27 @@ def test_scaffold_creates_pristine_image_package(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("runner", "retag_expected", "pure_expected"),
+    ("runner", "retag_expected"),
     [
-        (["ubuntu-24.04"], True, True),
-        (["ubuntu-24.04-arm"], True, False),
-        (["self-hosted", "macos", "arm64"], False, False),
-        (["macos-15"], False, False),
-        (["windows-2025"], False, False),
-        (["windows-11-arm"], False, False),
+        (["ubuntu-24.04"], True),
+        (["ubuntu-24.04-arm"], True),
+        (["self-hosted", "macos", "arm64"], False),
+        (["macos-15"], False),
+        (["windows-2025"], False),
+        (["windows-11-arm"], False),
     ],
 )
-def test_release_wheel_hooks_follow_the_build_runner(
-    monkeypatch, runner, retag_expected, pure_expected
-):
+def test_release_wheel_hooks_follow_the_build_runner(monkeypatch, runner, retag_expected):
     import uvr_hooks
 
     monkeypatch.setenv("UVR_RUNNER", json.dumps(runner))
-    with (
-        patch.object(uvr_hooks, "_retag_wheels") as retag,
-        patch.object(uvr_hooks, "_build_pure_wheels") as pure,
-    ):
+    with patch.object(uvr_hooks, "_retag_wheels") as retag:
         uvr_hooks.Hooks().post_build()
 
     if retag_expected:
         retag.assert_called_once_with(Path("dist"))
     else:
         retag.assert_not_called()
-    if pure_expected:
-        pure.assert_called_once_with(Path("dist"))
-    else:
-        pure.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -439,21 +430,6 @@ def test_quicksand_image_hatch_hook_warns_on_large_wheel(tmp_path):
     hook, app = _make("sdist")
     hook.finalize("standard", {}, str(large_whl))
     app.display_warning.assert_not_called()
-
-
-def test_discover_contrib_packages_finds_all_six_image_packages():
-    import uvr_hooks
-
-    found = uvr_hooks._discover_contrib_packages()
-    expected = {
-        "quicksand_alpine",
-        "quicksand_ubuntu",
-        "quicksand_alpine_desktop",
-        "quicksand_ubuntu_desktop",
-        "quicksand_agent",
-        "quicksand_cua",
-    }
-    assert expected.issubset(found.keys())
 
 
 def test_context_hash_tracks_dockerfile_and_file_mode(tmp_path):
@@ -2014,10 +1990,9 @@ def test_scaffold_rejects_reserved_shipped_image_name(tmp_path):
 def test_desktop_boot_hooks_avoid_cookie_in_argv_and_signal_ready():
     """Desktop boot hooks pass X11 cookie via stdin, clear machine-id, and signal desktop-ready."""
     repo_root = Path(__file__).resolve().parents[2]
-    for pkg in ("quicksand-alpine-desktop", "quicksand-ubuntu-desktop"):
-        mod = pkg.replace("-", "_")
-        boot = (repo_root / "packages/contrib" / pkg / mod / "docker/boot").read_text()
-        dockerfile = (repo_root / "packages/contrib" / pkg / mod / "docker/Dockerfile").read_text()
+    for image_name in ("alpine-desktop", "ubuntu-desktop"):
+        boot = (repo_root / "images" / image_name / "boot").read_text()
+        dockerfile = (repo_root / "images" / image_name / "Dockerfile").read_text()
         assert 'xauth -f "$XAUTH_FILE" source -' in boot
         assert 'xauth -f "$XAUTH_FILE" add' not in boot
         assert 'grep -q "$COOKIE"' not in boot
@@ -2030,12 +2005,10 @@ def test_desktop_boot_hooks_avoid_cookie_in_argv_and_signal_ready():
 
 @pytest.mark.asyncio
 async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(monkeypatch):
-    """Generic Sandbox and desktop subclasses wait for desktop readiness and clean up safely."""
+    """Sandbox(enable_display=True) waits for desktop readiness across OCI/local/package images."""
     from types import SimpleNamespace
 
-    from quicksand_alpine_desktop import AlpineDesktopSandbox
     from quicksand_core import Sandbox
-    from quicksand_ubuntu_desktop import UbuntuDesktopSandbox
 
     def _wire_fake_boot(sb, resolved_name: str, source: str):
         async def _noop(*a, **kw):
@@ -2056,13 +2029,21 @@ async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(mon
         monkeypatch.setattr(sb, "_verify_live_base_after_boot", lambda: None)
         monkeypatch.setattr(sb, "_post_boot_setup", _noop)
 
-    for sb, expected_name in (
-        (UbuntuDesktopSandbox(image="saved-gui", save="existing"), "ubuntu-desktop"),
-        (AlpineDesktopSandbox(image="saved-gui", save="existing"), "alpine-desktop"),
-        (Sandbox(image="ubuntu-desktop", enable_display=True), "ubuntu-desktop"),
-        (Sandbox(image="alpine-desktop", enable_display=True), "alpine-desktop"),
+    for sb, expected_name, source in (
+        (
+            Sandbox(image="ghcr.io/microsoft/quicksand/ubuntu-desktop", enable_display=True),
+            "ubuntu-desktop",
+            "oci",
+        ),
+        (
+            Sandbox(image="ghcr.io/microsoft/quicksand/alpine-desktop", enable_display=True),
+            "alpine-desktop",
+            "oci",
+        ),
+        (Sandbox(image="ubuntu-desktop", enable_display=True), "ubuntu-desktop", "local"),
+        (Sandbox(image="alpine-desktop", enable_display=True), "alpine-desktop", "package"),
     ):
-        _wire_fake_boot(sb, expected_name, "package")
+        _wire_fake_boot(sb, expected_name, source)
         cleaned_up = False
         saved = False
 
@@ -2074,11 +2055,10 @@ async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(mon
             nonlocal saved
             saved = True
 
-        seen_timeouts: list[float] = []
+        seen_calls: list[tuple[object, float]] = []
 
-        async def _fake_exec_ok(cmd, _timeouts=seen_timeouts, **kwargs):
-            assert "/run/quicksand/desktop-ready" in cmd
-            _timeouts.append(kwargs["timeout"])
+        async def _fake_exec_ok(cmd, _calls=seen_calls, **kwargs):
+            _calls.append((cmd, kwargs["timeout"]))
             return SimpleNamespace(exit_code=0, stdout="", stderr="")
 
         monkeypatch.setattr(type(sb), "boot_timeout", property(lambda self: 600.0))
@@ -2088,32 +2068,74 @@ async def test_desktop_sandboxes_wait_for_desktop_and_cleanup_without_saving(mon
         await sb.start()
         assert not cleaned_up
         assert not saved
-        assert seen_timeouts == [605.0]
+        if source == "package":
+            assert len(seen_calls) == 1
+            wait_cmd, wait_timeout = seen_calls[0]
+        else:
+            assert len(seen_calls) == 2
+            probe_cmd, probe_timeout = seen_calls[0]
+            wait_cmd, wait_timeout = seen_calls[1]
+            assert isinstance(probe_cmd, list) and probe_cmd[:2] == ["/bin/sh", "-c"]
+            assert probe_timeout == 30.0
+        assert isinstance(wait_cmd, str) and "/run/quicksand/desktop-ready" in wait_cmd
+        assert wait_timeout == 750.0
 
-        sb._is_running = False
+        # Both exit_code=1 (deadline exceeded) and exit_code=-1 (agent timeout/error)
+        # during the readiness wait must raise TimeoutError and clean up.
+        for wait_exit in (1, -1):
+            sb._is_running = False
+            cleaned_up = False
+            call_idx = 0
 
-        async def _fake_exec_fail(cmd, **kwargs):
-            return SimpleNamespace(exit_code=1, stdout="", stderr="")
+            async def _fake_exec_fail(cmd, _exit=wait_exit, _src=source, **kwargs):
+                nonlocal call_idx
+                call_idx += 1
+                if _src != "package" and call_idx == 1:
+                    return SimpleNamespace(exit_code=0, stdout="", stderr="")
+                return SimpleNamespace(exit_code=_exit, stdout="", stderr="timed out")
 
-        monkeypatch.setattr(sb, "execute", _fake_exec_fail)
-        with pytest.raises(TimeoutError, match=r"600\.0s"):
-            await sb.start()
-        assert cleaned_up
-        assert not saved
+            monkeypatch.setattr(sb, "execute", _fake_exec_fail)
+            with pytest.raises(TimeoutError, match=r"600\.0s"):
+                await sb.start()
+            assert cleaned_up
+            assert not saved
 
-    # Local shadows must not require the shipped desktop-ready sentinel.
-    skip_sb = UbuntuDesktopSandbox()
-    _wire_fake_boot(skip_sb, "ubuntu-desktop", "local")
-    exec_called = False
+    # Images without a desktop boot hook (probe exit 1) or without /bin/sh
+    # (probe exit -1 + ENOENT) skip cleanly without running the wait loop.
+    for fake_result in (
+        SimpleNamespace(exit_code=1, stdout="", stderr=""),
+        SimpleNamespace(exit_code=-1, stdout="", stderr="No such file or directory: /bin/sh"),
+    ):
+        skip_sb = Sandbox(image="alpine:3.23", enable_display=True)
+        _wire_fake_boot(skip_sb, "alpine-3.23", "oci")
+        probe_calls = 0
 
-    async def _unexpected_exec(*a, **kw):
-        nonlocal exec_called
-        exec_called = True
-        return SimpleNamespace(exit_code=0, stdout="", stderr="")
+        async def _fake_skip(cmd, _res=fake_result, **kwargs):
+            nonlocal probe_calls
+            probe_calls += 1
+            return _res
 
-    monkeypatch.setattr(skip_sb, "execute", _unexpected_exec)
-    await skip_sb.start()
-    assert not exec_called
+        monkeypatch.setattr(skip_sb, "execute", _fake_skip)
+        await skip_sb.start()
+        assert probe_calls == 1
+
+    # Unexpected probe error (e.g. guest-agent timeout with non-ENOENT stderr) must NOT skip.
+    err_sb = Sandbox(image="alpine:3.23", enable_display=True)
+    _wire_fake_boot(err_sb, "alpine-3.23", "oci")
+    err_cleaned = False
+
+    async def _err_cleanup():
+        nonlocal err_cleaned
+        err_cleaned = True
+
+    async def _fake_probe_timeout(cmd, **kwargs):
+        return SimpleNamespace(exit_code=-1, stdout="", stderr="guest agent timed out")
+
+    monkeypatch.setattr(err_sb, "_cleanup", _err_cleanup)
+    monkeypatch.setattr(err_sb, "execute", _fake_probe_timeout)
+    with pytest.raises(RuntimeError, match="Failed to probe desktop boot hook"):
+        await err_sb.start()
+    assert err_cleaned
 
 
 def test_build_image_in_context_new_output_dir_hits_cache_on_second_run(tmp_path, monkeypatch):
@@ -3018,7 +3040,7 @@ async def test_sandbox_start_guards_shipped_desktop_wait_for_restored_save(tmp_p
     monkeypatch.setattr(sb, "_verify_live_base_after_boot", lambda: None)
     monkeypatch.setattr(sb, "_post_boot_setup", _noop)
 
-    seen_cmds: list[str] = []
+    seen_cmds: list[object] = []
 
     async def _capture_exec(cmd, *a, **kw):
         seen_cmds.append(cmd)
@@ -3026,11 +3048,16 @@ async def test_sandbox_start_guards_shipped_desktop_wait_for_restored_save(tmp_p
 
     monkeypatch.setattr(sb, "execute", _capture_exec)
     await sb.start()
-    assert len(seen_cmds) == 1
-    assert "[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ]" in seen_cmds[0]
-    assert "grep -q /run/quicksand/desktop-ready /etc/quicksand/boot" in seen_cmds[0]
-    assert "__QUICKSAND_DESKTOP_WAIT_SKIPPED__" in seen_cmds[0]
-    assert "while [ ! -f /run/quicksand/desktop-ready ]" in seen_cmds[0]
+    assert len(seen_cmds) == 2
+    probe_cmd, wait_cmd = seen_cmds
+    assert isinstance(probe_cmd, list) and probe_cmd[:2] == ["/bin/sh", "-c"]
+    probe_script = str(probe_cmd[2])
+    assert "[ -f /etc/quicksand/desktop-readiness ]" in probe_script
+    assert "sha256sum /etc/quicksand/boot" in probe_script
+    assert "06587fac8becaf8d68d5de11f3a40388ec9d2a8d9c15259106062572c35caf8b" in probe_script
+    assert "grep" not in probe_script
+    assert isinstance(wait_cmd, str)
+    assert "while [ ! -f /run/quicksand/desktop-ready ]" in wait_cmd
 
 
 def test_resolve_packaged_image_retries_when_disk_replaced_mid_hash(tmp_path, monkeypatch):
@@ -3426,9 +3453,9 @@ def test_uvr_hooks_validate_wheel_sizes_rejects_oversized_github_asset(tmp_path)
     ok_whl.write_bytes(b"x" * 100)
     uvr_hooks._validate_wheel_sizes(tmp_path, max_bytes=1024)
 
-    big_whl = tmp_path / "quicksand_cua-0.1.0-py3-none-manylinux_2_17_x86_64.whl"
+    big_whl = tmp_path / "quicksand_big-0.1.0-py3-none-manylinux_2_17_x86_64.whl"
     big_whl.write_bytes(b"x" * 1024)
-    with pytest.raises(RuntimeError, match="exceed GitHub Release asset limit"):
+    with pytest.raises(RuntimeError, match="exceed PyPI per-file limit"):
         uvr_hooks._validate_wheel_sizes(tmp_path, max_bytes=1024)
 
 

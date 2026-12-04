@@ -3,7 +3,7 @@
 #
 # Ubuntu 24.04 rootfs with uv, Python 3.12 venv at /opt/python, build-essential,
 # and common Python agent packages. Booted with quicksand-kernel.
-# Note: keep base Ubuntu/Python security pins in sync with quicksand-ubuntu and quicksand-cua.
+# Note: keep base Ubuntu/Python security pins in sync with quicksand-ubuntu and images/cua.
 
 FROM ubuntu:24.04
 
@@ -43,3 +43,5 @@ RUN find /opt/python/bin -maxdepth 1 \( -type f -o -type l \) -executable \
 
 ENV VIRTUAL_ENV=/opt/python \
     PATH=/opt/python/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+LABEL io.quicksand.min-disk-size-mb="10240"

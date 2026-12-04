@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 dependencies = [
-    "quicksand-core>=0.16.0,<0.17.0",
+    "quicksand-core>=0.16.1.dev0,<0.17.0",
     "quicksand-kernel>=0.1.1,<0.2.0",
     "quicksand-qemu>=0.4.3; (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'ARM64'))",
     "packaging>=23",
@@ -18,20 +18,12 @@ qemu = ["quicksand-qemu>=0.4.3"]
 kernel = ["quicksand-kernel>=0.1.1,<0.2.0"]
 ubuntu = ["quicksand-ubuntu>=0.11.1"]
 alpine = ["quicksand-alpine>=0.11.1"]
-alpine-desktop = ["quicksand-alpine-desktop>=0.10.1"]
-ubuntu-desktop = ["quicksand-ubuntu-desktop>=0.10.1"]
-agent = ["quicksand-agent>=0.5.1"]
-cua = ["quicksand-cua>=0.4.1"]
 dev = ["quicksand-image-tools>=0.8.0"]
 all = [
     "quicksand-qemu>=0.4.3",
     "quicksand-ubuntu>=0.11.1",
     "quicksand-alpine>=0.11.1",
-    "quicksand-alpine-desktop>=0.10.1",
-    "quicksand-ubuntu-desktop>=0.10.1",
     "quicksand-image-tools>=0.8.0",
-    "quicksand-agent>=0.5.1",
-    "quicksand-cua>=0.4.1",
     "quicksand-kernel>=0.1.1,<0.2.0",
 ]
 
@@ -49,5 +41,3 @@ packages = ["quicksand"]
 quicksand-core = { workspace = true }
 quicksand-kernel = { workspace = true }
 quicksand-qemu = { workspace = true }
-quicksand-agent = { workspace = true }
-quicksand-cua = { workspace = true }

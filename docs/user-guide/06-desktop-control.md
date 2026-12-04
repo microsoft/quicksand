@@ -1,6 +1,6 @@
 # Desktop Control
 
-*See [Under the Hood: Desktop Control](../under-the-hood/06-desktop-control.md) for how display, keyboard, and mouse map to QEMU devices and QMP commands.*
+*See [Under the Hood: Desktop Control](../under-the-hood/06-desktop-control.md) for how display, keyboard, and mouse are implemented at the QEMU level.*
 
 Desktop sandboxes give agents a full graphical Linux environment. This includes a real desktop with a window manager, browser, and file manager. Agents interact with it through screenshots and programmatic keyboard/mouse input.
 
@@ -8,13 +8,13 @@ Desktop sandboxes give agents a full graphical Linux environment. This includes 
 
 ```python
 async with Sandbox(
-    image="ubuntu-desktop",   # or "alpine-desktop"
-    enable_display=True,       # Required for GUI interaction
+    image="ghcr.io/microsoft/quicksand/ubuntu-desktop",  # or alpine-desktop
+    enable_display=True,                                  # Required for GUI interaction
 ) as sb:
     await sb.screenshot("screen.png")
 ```
 
-Both `image` and `enable_display=True` are needed. Headless images (`"ubuntu"`, `"alpine"`) don't have a desktop environment installed.
+Both a desktop image and `enable_display=True` are needed. Headless images (`"ubuntu"`, `"alpine"`) don't have a desktop environment installed.
 
 ## Screenshots
 
@@ -86,10 +86,10 @@ print(f"VNC port: {sb.vnc_port}")
 
 ## Desktop images
 
-| Image | Desktop | Browser | Boot |
-|-------|---------|---------|------|
-| `alpine-desktop` | Xorg + Xfce4 | Chromium | `quicksand-init` |
-| `ubuntu-desktop` | Xorg + Xfce4 | Firefox ESR | `quicksand-init` |
+| Image | Desktop | Browser |
+|-------|---------|---------|
+| `ghcr.io/microsoft/quicksand/alpine-desktop` | Xfce4 | Chromium |
+| `ghcr.io/microsoft/quicksand/ubuntu-desktop` | Xfce4 | Firefox ESR |
 
 Both auto-login (no password prompt) and use software rendering.
 

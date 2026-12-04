@@ -104,12 +104,12 @@ await sb.stop()  # auto-saves if save= was set
 
 ```python
 sb.is_running       # bool — is the VM running?
-sb.image_config     # ImageConfig | None. Container ENV, WORKDIR, ENTRYPOINT, CMD, USER
+sb.image_config     # ImageConfig | None — container ENV, WORKDIR, ENTRYPOINT, CMD, USER
 sb.accelerator      # Accelerator enum — KVM, HVF, WHPX, or TCG
 sb.vnc_port         # int | None — VNC port for debugging (if display enabled)
 sb.boot_timeout     # float — effective boot timeout in seconds
-sb.boot_timing      # BootTiming | None. Per-phase boot timing breakdown
-sb.qemu_command     # list[str]. Assembled QEMU command line
+sb.boot_timing      # BootTiming | None — per-phase boot timing breakdown
+sb.qemu_command     # list[str] — assembled QEMU command line
 sb.active_mounts    # list[MountHandle] — currently mounted directories
 ```
 

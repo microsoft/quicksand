@@ -26,6 +26,7 @@ import subprocess
 import sys
 
 from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 from quicksand_core._index import PYPI_INDEX_URL, QUICKSAND_INDEX_URL
 
 # Short aliases → actual project names on the simple index / PyPI.
@@ -33,15 +34,19 @@ ALIASES: dict[str, list[str]] = {
     "qemu": ["quicksand-qemu"],
     "ubuntu": ["quicksand-ubuntu"],
     "alpine": ["quicksand-alpine"],
-    "alpine-desktop": ["quicksand-alpine-desktop"],
-    "ubuntu-desktop": ["quicksand-ubuntu-desktop"],
-    "agent": ["quicksand-agent"],
-    "cua": ["quicksand-cua"],
     "kernel": ["quicksand-kernel"],
     "dev": [
         "quicksand-image-tools",
         "quicksand-kernel",
     ],
+}
+
+# Larger (>100 MB) environments that moved from Python wheels to GHCR OCI images.
+RETIRED_OCI_ALIASES: dict[str, str] = {
+    "alpine-desktop": "ghcr.io/microsoft/quicksand/alpine-desktop",
+    "ubuntu-desktop": "ghcr.io/microsoft/quicksand/ubuntu-desktop",
+    "agent": "ghcr.io/microsoft/quicksand/agent",
+    "cua": "ghcr.io/microsoft/quicksand/cua",
 }
 
 
@@ -55,8 +60,15 @@ def _expand_requirement(raw: str) -> list[Requirement]:
     ``dev`` → two Requirements (one per package in the alias).
     """
     req = Requirement(raw)
-    mapped = ALIASES.get(req.name, [req.name])
-    if mapped == [req.name]:
+    canonical = canonicalize_name(req.name)
+    if canonical in RETIRED_OCI_ALIASES:
+        oci_ref = RETIRED_OCI_ALIASES[canonical]
+        raise ValueError(
+            f"'{req.name}' is no longer distributed as a Python wheel. "
+            f'Use it directly as an OCI image without installing: Sandbox(image="{oci_ref}")'
+        )
+    mapped = ALIASES.get(canonical)
+    if mapped is None:
         return [req]
     out: list[Requirement] = []
     for pkg in mapped:
@@ -133,7 +145,12 @@ def register(subparsers: argparse._SubParsersAction) -> None:
 
 def cmd(args: argparse.Namespace) -> int:
     """Install packages from the quicksand simple index."""
-    return _install_packages(_collect(args.requirements))
+    try:
+        requirements = _collect(args.requirements)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return _install_packages(requirements)
 
 
 # ── Implementation ────────────────────────────────────────────────────

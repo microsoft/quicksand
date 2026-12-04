@@ -44,15 +44,10 @@ executable-bit changes are ignored.
 
 ### File locking on CIFS mounts
 
-The bundled SMB server does not implement server-side byte-range locks. Quicksand
-mounts its shares with `nobrl`, allowing `flock` and SQLite to use local locking
-inside the guest instead.
-
-These locks coordinate processes using the same mount in one sandbox. They do
-not coordinate with host processes, other sandboxes, or independent mounts of
-the same host directory. Do not concurrently access a writable SQLite database
-from those locations. The optional native SMB backend retains server-side
-locking.
+File locks (`flock`, SQLite) on a CIFS mount coordinate processes inside that
+sandbox only. They do not coordinate with host processes, other sandboxes, or
+separate mounts of the same host directory, so avoid concurrent writes to a
+shared SQLite database from both the host and the guest.
 
 ## Dynamic hot-mounts
 
@@ -130,4 +125,4 @@ sb = Sandbox(
 | Works with `NONE` | No | Yes |
 | Works with `MOUNTS_ONLY` / `FULL` | Yes | Yes |
 | Platforms | macOS, Linux, Windows | macOS, Linux |
-| Protocol | Network (SMB3) | Virtual device |
+| Mechanism | Network file share | Virtual device |

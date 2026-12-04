@@ -1,6 +1,6 @@
 # Network and Isolation
 
-*See [Under the Hood: Network and Isolation](../under-the-hood/07-network-and-isolation.md) for how these modes translate to QEMU's SLIRP networking and `restrict=on`.*
+*See [Under the Hood: Network and Isolation](../under-the-hood/07-network-and-isolation.md) for how network isolation and port forwarding work at the QEMU level.*
 
 All examples below assume:
 ```python
@@ -108,7 +108,7 @@ The VM provides strong isolation:
 - **Separate kernel.** The guest runs its own Linux kernel. A crash or exploit inside the VM doesn't affect the host.
 - **No shared filesystem** by default. The guest can only see files you explicitly mount.
 - **No network** by default. The guest can't reach the internet or the host network unless you opt in.
-- **No root on host.** The entire VM runs as a normal user process. No Docker daemon, no admin privileges.
+- **No root privileges on host.** The entire VM runs as a normal user process. No Docker daemon, no admin privileges.
 
 The agent can execute arbitrary code inside the VM, including installing packages, modifying system files, and running as root, all without any risk to the host. The point is to give the agent a computer it can't break out of.
 

@@ -4,7 +4,7 @@
 # Ubuntu 24.04 rootfs with Python 3.12, uv, Playwright, Chromium, Xvfb,
 # x11vnc, and noVNC. Booted with quicksand-kernel; /etc/quicksand/boot starts
 # Xvfb, x11vnc, Chromium, and noVNC at VM boot.
-# Note: keep base Ubuntu/Python security pins in sync with quicksand-ubuntu and quicksand-agent.
+# Note: keep base Ubuntu/Python security pins in sync with quicksand-ubuntu and images/agent.
 
 FROM ubuntu:24.04
 
@@ -32,6 +32,8 @@ RUN --mount=type=secret,id=python_indexes \
     && /opt/python/bin/pip install --no-cache-dir \
         'certifi>=2026.10.19' requests 'pyyaml>=6.0' 'ddgs>=9.11.2' 'markitdown[all]>=0.1.5' \
         playwright 'flake8==7.1.1' \
+    && /opt/python/bin/python3 -c \
+        'from pathlib import Path; import playwright; (Path(playwright.__file__).parent / "driver" / "node").unlink()' \
     && rm -rf /root/.cache/pip /root/.cache/uv /tmp/*
 
 RUN find /opt/python/bin -maxdepth 1 \( -type f -o -type l \) -executable \
@@ -41,8 +43,6 @@ RUN find /opt/python/bin -maxdepth 1 \( -type f -o -type l \) -executable \
         > /usr/lib/python3/dist-packages/quicksand-venv.pth \
     && printf 'export VIRTUAL_ENV=/opt/python\nexport PATH=/opt/python/bin:$PATH\n' \
         > /etc/profile.d/python-venv.sh \
-    && /opt/python/bin/python3 -c \
-        'from pathlib import Path; import playwright; (Path(playwright.__file__).parent / "driver" / "node").unlink()' \
     && case "$(uname -m)" in \
         x86_64) arch=x64; checksum=6c172a9ab6718f7b801fb5a7bd486af2ee5e32758086a04b84fcce2aa77095e6 ;; \
         aarch64) arch=arm64; checksum=dbabf7a1cbf947e6059ffad2c27b80041db97dea1e553b62afdee7f13fca336e ;; \
@@ -69,7 +69,7 @@ RUN find /opt/python/bin -maxdepth 1 \( -type f -o -type l \) -executable \
     && rm -rf /opt/playwright/chromium_headless_shell-* \
     && rm -f /usr/lib/*/libvulkan_*.so* /usr/lib/*/libnode.so*
 
-# Staged by the quicksand-image Hatch build hook via browser-ca-distrust (not checked into docker/).
+# Staged at build time by scripts/ci/build_oci_image.py via browser_trust (not checked into images/).
 COPY quicksand-ca-distrust.json /etc/opt/chrome_for_testing/policies/managed/quicksand-ca-distrust.json
 COPY boot /etc/quicksand/boot
 RUN chmod 0644 /etc/opt/chrome_for_testing/policies/managed/quicksand-ca-distrust.json \
@@ -80,3 +80,5 @@ ENV VIRTUAL_ENV=/opt/python \
     PLAYWRIGHT_BROWSERS_PATH=/opt/playwright \
     PLAYWRIGHT_NODEJS_PATH=/opt/playwright-node/bin/node \
     DISPLAY=:0
+
+LABEL io.quicksand.min-disk-size-mb="10240"

@@ -22,7 +22,18 @@ qemu-system-aarch64 ... -L /path/to/share/qemu
 
 The `-L` flag tells QEMU where to find firmware and keymap files. Without it, QEMU falls back to compile-time defaults which may not exist.
 
-If the bundled package isn't installed, Quicksand falls back to system QEMU found on `PATH`.
+If the bundled package isn't installed, Quicksand falls back to system QEMU found on `PATH`. `quick-sandbox` declares `quicksand-qemu` with PEP 508 environment markers so platforms without a bundled wheel (such as Intel macOS) skip it automatically and fall back to system QEMU.
+
+## Shared kernel (`quicksand-kernel`)
+
+`quicksand-kernel` (~15 MB platform wheel, installed automatically with `quick-sandbox` or via `quicksand install kernel`) bundles Alpine's `linux-virt` kernel (~10 MB) and an initramfs (~4 MB) containing:
+
+- `quicksand-init` (PID 1 init and on-demand `modprobe` multi-call binary)
+- The static musl guest agent (`quicksand-guest-agent`)
+- `/sbin/mke2fs` (used by the one-shot `quicksand.mkfs=1` VM for Dockerless OCI ext4 builds)
+- Virtio, `ext4`, `9p`, `cifs`, and desktop display/input kernel modules
+
+Every image — OCI container images, local builds, and shipped rootfs packages — boots with `quicksand-kernel`.
 
 ### Windows ARM64 and interpreter architecture
 
@@ -104,11 +115,11 @@ operating systems. Retag runs only on `RETAG_RUNNERS`; these are the two image b
 - **Acceleration** — requires support in both the host and QEMU build. The table lists the preferred accelerator, not a guarantee that it is available on every host.
 - **Single-architecture wheels** — all current QEMU wheels contain one architecture. Large image wheels also use the term "fat", but that means they carry VM image data rather than being a small PyPI stub.
 
-## `quicksand install ubuntu` (and PyPI vs GitHub Releases)
+## `quicksand install ubuntu` (PyPI wheels vs GHCR OCI images)
 
-Packages whose platform wheels stay under PyPI's 100 MB limit (`quicksand-alpine` ~8 MB, `quicksand-ubuntu` ~48 MB, `quicksand-kernel` ~15 MB, and `quicksand-qemu`) publish platform wheels directly to PyPI. Larger image packages (>100 MB: `quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`, `quicksand-agent`, `quicksand-cua`) publish a small pure-Python stub to PyPI and host their platform wheels on GitHub Releases (`https://microsoft.github.io/quicksand/simple/`).
+All shipped Python packages (`quicksand-alpine` ~8 MB, `quicksand-ubuntu` ~48 MB, `quicksand-kernel` ~15 MB, and `quicksand-qemu`) stay under PyPI's 100 MB limit and publish platform wheels directly to PyPI. Larger (>100 MB) pre-built environments (`alpine-desktop`, `ubuntu-desktop`, `agent`, and `cua`) are published as multi-arch OCI container images at `ghcr.io/microsoft/quicksand/<name>` rather than Python wheels.
 
-All shipped image packages (`quicksand-ubuntu`, `quicksand-alpine`, `quicksand-ubuntu-desktop`, `quicksand-alpine-desktop`, `quicksand-agent`, `quicksand-cua`) are standalone pristine rootfs packages that depend on `quicksand-kernel` for the shared Linux kernel and initramfs:
+Shipped image packages (`quicksand-ubuntu` and `quicksand-alpine`) are standalone pristine rootfs packages that depend on `quicksand-kernel` for the shared Linux kernel and initramfs:
 
 ```
 quicksand_ubuntu/images/arm64/

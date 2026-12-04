@@ -1,0 +1,1046 @@
+"""Build and publish Quicksand's large (>100 MB) multi-arch OCI images to GHCR.
+
+Images that exceed PyPI's 100 MB wheel limit live under ``images/<name>/`` and
+are published as multi-arch (``linux/amd64``, ``linux/arm64``) OCI images at
+``ghcr.io/microsoft/quicksand/<name>``.
+
+Subcommands:
+    build         Build a single-arch image (push-by-digest for CI or --load locally).
+    merge         Combine per-arch digests into a multi-arch OCI manifest list.
+    resolve-plan  Extract OCI version/stability/tags from a uvr release plan JSON.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import dataclasses
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, TypedDict
+
+from packaging.version import InvalidVersion, Version
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_REGISTRY = "ghcr.io/microsoft/quicksand"
+REPO_SOURCE_URL = "https://github.com/microsoft/quicksand"
+
+_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_OCI_TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+REQUIRED_ARCHES: tuple[str, ...] = ("amd64", "arm64")
+_PYTHON_INDEX_VARIABLES = (
+    "PIP_INDEX_URL",
+    "PIP_EXTRA_INDEX_URL",
+    "UV_DEFAULT_INDEX",
+    "UV_INDEX",
+    "UV_INDEX_URL",
+    "UV_EXTRA_INDEX_URL",
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class OciImageSpec:
+    """Build specification for a GHCR-published Quicksand OCI image."""
+
+    name: str
+    context_dir: str
+    description: str
+    browser_ca_distrust: str | None = None
+    forward_python_indexes: bool = False
+
+
+OCI_IMAGES: dict[str, OciImageSpec] = {
+    "alpine-desktop": OciImageSpec(
+        name="alpine-desktop",
+        context_dir="images/alpine-desktop",
+        description="Minimal Alpine Linux 3.23 desktop VM (Xfce4 + Chromium) for Quicksand",
+        browser_ca_distrust="chromium",
+    ),
+    "ubuntu-desktop": OciImageSpec(
+        name="ubuntu-desktop",
+        context_dir="images/ubuntu-desktop",
+        description="Ubuntu 24.04 desktop VM (Xfce4 + Firefox ESR) for Quicksand",
+        browser_ca_distrust="firefox",
+    ),
+    "agent": OciImageSpec(
+        name="agent",
+        context_dir="images/agent",
+        description="Ubuntu 24.04 Python 3.12 agent VM for Quicksand",
+        forward_python_indexes=True,
+    ),
+    "cua": OciImageSpec(
+        name="cua",
+        context_dir="images/cua",
+        description=(
+            "Ubuntu 24.04 browser automation (CUA) VM with Playwright and Chromium for Quicksand"
+        ),
+        browser_ca_distrust="chromium",
+        forward_python_indexes=True,
+    ),
+}
+
+
+def _extra_context_files(spec: OciImageSpec) -> dict[str, bytes]:
+    """Return generated build-context files (browser CA distrust policies) for *spec*."""
+    if spec.browser_ca_distrust is None:
+        return {}
+    from quicksand_image_tools.browser_trust import (
+        chromium_ca_distrust_files,
+        firefox_ca_distrust_files,
+    )
+
+    if spec.browser_ca_distrust == "chromium":
+        return chromium_ca_distrust_files()
+    if spec.browser_ca_distrust == "firefox":
+        return firefox_ca_distrust_files()
+    raise ValueError(f"Unsupported browser_ca_distrust value: {spec.browser_ca_distrust!r}")
+
+
+def stage_context(name: str, dest: Path, *, repo_root: Path = REPO_ROOT) -> Path:
+    """Copy ``images/<name>/`` and any generated policy files into *dest*."""
+    spec = OCI_IMAGES[name]
+    src = repo_root / spec.context_dir
+    if not (src / "Dockerfile").is_file():
+        raise FileNotFoundError(f"Dockerfile not found at {src / 'Dockerfile'}")
+
+    shutil.copytree(src, dest, dirs_exist_ok=True)
+    # Normalize CRLF -> LF on guest boot hooks so a Windows checkout cannot
+    # break the Linux `#!/bin/sh` shebang inside the image.
+    boot_hook = dest / "boot"
+    if boot_hook.is_file():
+        raw = boot_hook.read_bytes()
+        normalized = raw.replace(b"\r\n", b"\n")
+        if normalized != raw:
+            boot_hook.write_bytes(normalized)
+        boot_hook.chmod(0o755)
+    for rel_path, content in _extra_context_files(spec).items():
+        target = dest / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+    return dest
+
+
+def _split_named_index_token(tok: str) -> tuple[str, str]:
+    """Split an optional ``name=url`` uv index token into ``(name, url)``."""
+    if "=" in tok:
+        prefix, rest = tok.split("=", 1)
+        if "://" not in prefix and "://" in rest:
+            return prefix, rest
+    return "", tok
+
+
+def _credential_variants(value: str | None) -> list[str]:
+    """Return raw, decoded, and pip-normalized variants of a URL credential."""
+    from urllib.parse import quote, unquote
+
+    if not value:
+        return []
+    decoded = unquote(value)
+    # pip's redact_auth_from_url re-quotes userinfo with safe="/" (rendering %2F as /
+    # and uppercasing hex escapes like %2b -> %2B).
+    candidates = [
+        value,
+        decoded,
+        quote(decoded, safe="/"),
+        quote(decoded, safe=""),
+    ]
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in candidates:
+        if item and item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
+
+
+def _python_index_redactions(
+    env: dict[str, str] | None = None,
+) -> tuple[list[tuple[str, str]], list[re.Pattern[str]]]:
+    """Return literal secret replacements and host-scoped userinfo patterns."""
+    from urllib.parse import unquote, urlsplit
+
+    source = os.environ if env is None else env
+    pairs: list[tuple[str, str]] = []
+    host_ports: set[str] = set()
+    generic_segments = {
+        "simple",
+        "pypi",
+        "packages",
+        "python",
+        "legacy",
+        "upload",
+        "repository",
+        "artifactory",
+        "api",
+        "v1",
+        "v2",
+        "files",
+        "public",
+        "private",
+    }
+    for name in _PYTHON_INDEX_VARIABLES:
+        raw = source.get(name, "").strip()
+        if not raw:
+            continue
+        for tok in raw.split():
+            _, url = _split_named_index_token(tok)
+            parsed = urlsplit(url)
+            if not parsed.scheme:
+                continue
+            host = parsed.hostname or ""
+            try:
+                port = f":{parsed.port}" if parsed.port else ""
+            except ValueError:
+                port = ""
+            if host:
+                host_ports.add(f"{host}{port}")
+            host_only = f"{parsed.scheme}://{host}{port}/<redacted>"
+            pairs.append((url, host_only))
+            if url.endswith("/"):
+                pairs.append((url.rstrip("/"), host_only))
+            raw_path = parsed.path or ""
+            stripped_path = raw_path.strip("/")
+            if stripped_path and stripped_path not in ("simple", "pypi", "packages"):
+                pairs.append((raw_path, "/<redacted>"))
+                if raw_path.endswith("/"):
+                    pairs.append((raw_path.rstrip("/"), "/<redacted>"))
+                for seg in stripped_path.split("/"):
+                    for candidate in (seg, unquote(seg)):
+                        if len(candidate) >= 8 and candidate.lower() not in generic_segments:
+                            pairs.append((candidate, "<redacted>"))
+            if parsed.username is not None or parsed.password is not None or parsed.query:
+                if parsed.query:
+                    pairs.append((f"?{parsed.query}", "?<redacted>"))
+                for raw_pw in _credential_variants(parsed.password):
+                    pairs.append((f":{raw_pw}@", ":<redacted>@"))
+                    if len(raw_pw) >= 8:
+                        pairs.append((raw_pw, "<redacted>"))
+                for raw_user in _credential_variants(parsed.username):
+                    pairs.append((f"//{raw_user}:", "//<redacted>:"))
+                    pairs.append((f"{raw_user}@", "<redacted>@"))
+                    if len(raw_user) >= 8:
+                        pairs.append((raw_user, "<redacted>"))
+    pairs.sort(key=lambda item: len(item[0]), reverse=True)
+    host_patterns = [
+        re.compile(rf"(?i)(https?://)[^\s\"'<>]+@({re.escape(hp)})(?=[/:?\s\"'<>]|$)")
+        for hp in sorted(host_ports, key=lambda h: len(h), reverse=True)
+    ]
+    return pairs, host_patterns
+
+
+_URL_USERINFO_RE = re.compile(r"(?i)(https?://)[^\s/@\"'<>]+@")
+
+
+def _redact_text(
+    text: str,
+    redactions: list[tuple[str, str]],
+    host_patterns: list[re.Pattern[str]] | tuple[re.Pattern[str], ...] = (),
+) -> str:
+    for secret_val, replacement in redactions:
+        text = text.replace(secret_val, replacement)
+    for pattern in host_patterns:
+        text = pattern.sub(r"\1<redacted>@\2", text)
+    if redactions or host_patterns:
+        # Also strip any HTTP(S) URL userinfo (e.g. when pip/uv re-encodes
+        # percent-encoded usernames like %2b -> %2B in banner output).
+        text = _URL_USERINFO_RE.sub(r"\1<redacted>@", text)
+    return text
+
+
+def write_python_index_secret(tmpdir: Path) -> Path | None:
+    """Write configured host Python index variables to a 0600 BuildKit secret file."""
+    lines = [
+        f"export {var}={shlex.quote(os.environ[var])}"
+        for var in _PYTHON_INDEX_VARIABLES
+        if os.environ.get(var)
+    ]
+    if not lines:
+        return None
+    secret_path = tmpdir / "python_indexes.env"
+    secret_path.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+    secret_path.chmod(0o600)
+    return secret_path
+
+
+def build_image_oci(
+    *,
+    name: str,
+    platform: str,
+    registry: str = DEFAULT_REGISTRY,
+    push_by_digest: bool = False,
+    digest_file: Path | None = None,
+    load: bool = False,
+    tags: list[str] | None = None,
+    revision: str | None = None,
+    version: str | None = None,
+    repo_root: Path = REPO_ROOT,
+) -> str | None:
+    """Build a single-platform OCI image via ``docker buildx build``.
+
+    Returns the pushed manifest digest when *push_by_digest* is True.
+    """
+    if name not in OCI_IMAGES:
+        raise ValueError(f"Unknown OCI image {name!r}; expected one of {sorted(OCI_IMAGES)}")
+    if push_by_digest and load:
+        raise ValueError("Cannot pass both --push-by-digest and --load")
+
+    spec = OCI_IMAGES[name]
+    image_repo = f"{registry.strip().rstrip('/').lower()}/{name}"
+
+    with tempfile.TemporaryDirectory(prefix=f"quicksand-oci-{name}-") as tmp:
+        tmp_path = Path(tmp)
+        ctx_dir = tmp_path / "context"
+        stage_context(name, ctx_dir, repo_root=repo_root)
+
+        cmd = [
+            "docker",
+            "buildx",
+            "build",
+            "--platform",
+            platform,
+            "--label",
+            f"org.opencontainers.image.source={REPO_SOURCE_URL}",
+            "--label",
+            f"org.opencontainers.image.description={spec.description}",
+            "--label",
+            "org.opencontainers.image.licenses=MIT",
+            "--label",
+            f"org.opencontainers.image.title=quicksand/{name}",
+        ]
+        if revision:
+            cmd.extend(["--label", f"org.opencontainers.image.revision={revision}"])
+        if version:
+            cmd.extend(["--label", f"org.opencontainers.image.version={version}"])
+
+        redactions: list[tuple[str, str]] = []
+        host_patterns: list[re.Pattern[str]] = []
+        if spec.forward_python_indexes:
+            # BuildKit excludes --secret contents from layer cache keys; always
+            # disable layer caching for images mounting python_indexes so
+            # switching mirrors (or back to defaults) never reuses a stale layer.
+            cmd.append("--no-cache")
+            secret_path = write_python_index_secret(tmp_path)
+            if secret_path is not None:
+                cmd.extend(["--secret", f"id=python_indexes,src={secret_path}"])
+                redactions, host_patterns = _python_index_redactions()
+
+        metadata_file = tmp_path / "metadata.json"
+        if push_by_digest:
+            cmd.extend(
+                [
+                    "--output",
+                    f"type=image,name={image_repo},push-by-digest=true,name-canonical=true,push=true",
+                    "--metadata-file",
+                    str(metadata_file),
+                ]
+            )
+        else:
+            for tag in tags or ["local"]:
+                cmd.extend(["-t", f"{image_repo}:{tag}"])
+            if load:
+                cmd.append("--load")
+
+        cmd.append(str(ctx_dir))
+        print(f"Building {image_repo} ({platform})...", flush=True)
+        if redactions or host_patterns:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+            )
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                print(_redact_text(line.rstrip("\r\n"), redactions, host_patterns), flush=True)
+            returncode = proc.wait()
+        else:
+            returncode = subprocess.run(cmd, check=False).returncode
+        if returncode != 0:
+            raise RuntimeError(
+                f"Docker buildx build failed for {image_repo} ({platform}) "
+                f"with exit code {returncode}"
+            )
+
+        if not push_by_digest:
+            return None
+
+        metadata = json.loads(metadata_file.read_text(encoding="utf-8"))
+        digest = metadata.get("containerimage.digest", "").strip()
+        if not _DIGEST_RE.match(digest):
+            raise RuntimeError(f"Unexpected containerimage.digest in buildx metadata: {digest!r}")
+        if digest_file is not None:
+            digest_file.parent.mkdir(parents=True, exist_ok=True)
+            digest_file.write_text(f"{digest}\n", encoding="utf-8")
+        return digest
+
+
+def _validate_oci_tag(tag: str) -> str:
+    """Ensure *tag* is a valid single-line OCI tag safe for registry and GITHUB_OUTPUT."""
+    if not _OCI_TAG_RE.match(tag):
+        raise ValueError(f"Invalid OCI tag {tag!r}")
+    return tag
+
+
+def collect_image_digests(
+    *,
+    name: str,
+    digest_dir: Path,
+    required_arches: tuple[str, ...] = REQUIRED_ARCHES,
+) -> list[str]:
+    """Read and validate the required per-architecture digests for *name*."""
+    if name not in OCI_IMAGES:
+        raise ValueError(f"Unknown OCI image {name!r}; expected one of {sorted(OCI_IMAGES)}")
+
+    digests: list[str] = []
+    seen: set[str] = set()
+    for arch in required_arches:
+        path = digest_dir / f"{name}-{arch}.digest"
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing {arch} digest file for {name}: {path}")
+        digest = path.read_text(encoding="utf-8").strip()
+        if not _DIGEST_RE.match(digest):
+            raise ValueError(f"Invalid digest {digest!r} in {path}")
+        if digest in seen:
+            raise ValueError(f"Duplicate digest {digest!r} across architectures for {name}")
+        seen.add(digest)
+        digests.append(digest)
+    return digests
+
+
+def merge_image_digests(
+    *,
+    names: list[str],
+    digest_dir: Path,
+    tags: list[str],
+    registry: str = DEFAULT_REGISTRY,
+    required_arches: tuple[str, ...] = REQUIRED_ARCHES,
+) -> list[str]:
+    """Assemble multi-arch OCI manifest lists on *registry* for *names*.
+
+    Validates all required per-arch digests and tags for every requested image
+    before publishing any manifest tag, preventing partial updates.
+    """
+    if not names:
+        raise ValueError("At least one image name is required for merge")
+    if not tags:
+        raise ValueError("At least one tag is required for merge")
+    validated_tags = [_validate_oci_tag(t) for t in tags]
+
+    base_registry = registry.strip().rstrip("/").lower()
+    planned: list[tuple[str, list[str]]] = []
+    for name in names:
+        digests = collect_image_digests(
+            name=name,
+            digest_dir=digest_dir,
+            required_arches=required_arches,
+        )
+        image_repo = f"{base_registry}/{name}"
+        planned.append((image_repo, [f"{image_repo}@{d}" for d in digests]))
+
+    published: list[str] = []
+    for image_repo, sources in planned:
+        cmd = ["docker", "buildx", "imagetools", "create"]
+        for tag in validated_tags:
+            cmd.extend(["-t", f"{image_repo}:{tag}"])
+        cmd.extend(sources)
+
+        print(f"Running: {' '.join(shlex.quote(arg) for arg in cmd)}", flush=True)
+        subprocess.run(cmd, check=True)
+        published.extend(f"{image_repo}:{tag}" for tag in validated_tags)
+    return published
+
+
+class ReleasePlanResolution(TypedDict):
+    version: str
+    sha_tag: str
+    is_stable: bool
+    tags: list[str]
+    images: list[str]
+
+
+def _extract_release_version(rel: Any) -> str:
+    """Extract and validate the PEP 440 release version string from a uvr Release entry."""
+    if not isinstance(rel, dict):
+        raise ValueError(f"Malformed release entry in plan: {rel!r}")
+    name = rel.get("name")
+    rv = rel.get("release_version")
+    if isinstance(rv, dict):
+        raw = rv.get("raw")
+    elif isinstance(rv, str):
+        raw = rv
+    else:
+        raise ValueError(f"Release entry for {name!r} is missing 'release_version.raw': {rel!r}")
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"Empty release_version for {name!r}: {rel!r}")
+    ver_str = raw.strip()
+    try:
+        Version(ver_str)
+    except InvalidVersion as exc:
+        raise ValueError(f"Invalid PEP 440 version {ver_str!r} for {name!r}") from exc
+    return ver_str
+
+
+def resolve_release_plan(
+    plan: dict,
+    *,
+    git_sha: str,
+) -> ReleasePlanResolution:
+    """Derive OCI image version, stability flag, and tags from a uvr release plan."""
+    releases = plan.get("releases") or []
+    if not isinstance(releases, list):
+        raise ValueError(f"Plan 'releases' must be a list, got {type(releases).__name__}")
+
+    sha_clean = git_sha.strip()
+    if sha_clean and not _GIT_SHA_RE.match(sha_clean):
+        raise ValueError(f"Invalid git SHA {git_sha!r}")
+    sha_tag = _validate_oci_tag(f"sha-{sha_clean[:7].lower()}") if sha_clean else ""
+
+    quick_sandbox_version: str | None = None
+    is_stable = True
+    for rel in releases:
+        ver_str = _extract_release_version(rel)
+        parsed = Version(ver_str)
+        if parsed.is_prerelease or parsed.is_devrelease:
+            is_stable = False
+        if rel.get("name") == "quick-sandbox":
+            quick_sandbox_version = _validate_oci_tag(str(parsed))
+
+    tags: list[str] = []
+    if quick_sandbox_version:
+        tags.append(quick_sandbox_version)
+    if sha_tag and sha_tag not in tags:
+        tags.append(sha_tag)
+    if is_stable:
+        tags.append("latest")
+    for tag in tags:
+        _validate_oci_tag(tag)
+
+    version = _validate_oci_tag(quick_sandbox_version or sha_tag or "latest")
+    return {
+        "version": version,
+        "sha_tag": sha_tag,
+        "is_stable": is_stable,
+        "tags": tags,
+        "images": sorted(OCI_IMAGES),
+    }
+
+
+def _cmd_build(args: argparse.Namespace) -> int:
+    digest = build_image_oci(
+        name=args.name,
+        platform=args.platform,
+        registry=args.registry,
+        push_by_digest=args.push_by_digest,
+        digest_file=Path(args.digest_file) if args.digest_file else None,
+        load=args.load,
+        tags=args.tag,
+        revision=args.revision,
+        version=args.version,
+    )
+    if digest:
+        print(f"Pushed {args.name} ({args.platform}): {digest}")
+    return 0
+
+
+def _cmd_merge(args: argparse.Namespace) -> int:
+    names = sorted(OCI_IMAGES) if args.all else list(args.name)
+    published = merge_image_digests(
+        names=names,
+        digest_dir=Path(args.digest_dir),
+        tags=args.tag,
+        registry=args.registry,
+    )
+    for ref in published:
+        print(f"Published {ref}")
+    return 0
+
+
+_MANIFEST_ACCEPT = ", ".join(
+    (
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+        "application/vnd.oci.image.manifest.v1+json",
+        "application/vnd.docker.distribution.manifest.v2+json",
+    )
+)
+
+
+def _url_origin(url: str) -> tuple[str, str, int]:
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port
+    if port is None:
+        port = 443 if scheme == "https" else 80 if scheme == "http" else 0
+    return scheme, host, port
+
+
+class _SameOriginAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip ``Authorization`` across origins and reject HTTPS downgrades."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        old_origin = _url_origin(req.full_url)
+        new_origin = _url_origin(newurl)
+        if old_origin[0] == "https" and new_origin[0] != "https":
+            raise urllib.error.HTTPError(
+                newurl,
+                code,
+                "Refusing HTTPS-to-HTTP redirect",
+                headers,
+                fp,
+            )
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and new_origin != old_origin:
+            for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                for key in [k for k in hdr_map if k.lower() == "authorization"]:
+                    del hdr_map[key]
+        return new_req
+
+
+_HTTP_OPENER = urllib.request.build_opener(_SameOriginAuthRedirectHandler())
+
+
+def _urlopen(req: str | urllib.request.Request, *, timeout: float = 30.0) -> Any:
+    return _HTTP_OPENER.open(req, timeout=timeout)
+
+
+def verify_public_images(
+    *,
+    names: list[str],
+    tag: str,
+    registry: str = DEFAULT_REGISTRY,
+    timeout: float = 30.0,
+) -> list[str]:
+    """Verify each image/tag is anonymously pullable from GHCR (public visibility)."""
+    _validate_oci_tag(tag)
+    reg_clean = registry.strip().rstrip("/").lower()
+    if "/" not in reg_clean:
+        raise ValueError(f"Expected '<host>/<namespace>' registry, got {registry!r}")
+    host, namespace = reg_clean.split("/", 1)
+    verified: list[str] = []
+    failed: list[str] = []
+    for name in names:
+        if name not in OCI_IMAGES:
+            raise ValueError(f"Unknown OCI image {name!r}; expected one of {sorted(OCI_IMAGES)}")
+        repo = f"{namespace}/{name}"
+        ref = f"{host}/{repo}:{tag}"
+        token_url = f"https://{host}/token?" + urllib.parse.urlencode(
+            {"service": host, "scope": f"repository:{repo}:pull"}
+        )
+        try:
+            with _urlopen(token_url, timeout=timeout) as resp:
+                token_data = json.loads(resp.read().decode("utf-8"))
+            token = token_data.get("token") or token_data.get("access_token")
+            if not isinstance(token, str) or not token:
+                raise RuntimeError("empty anonymous bearer token")
+            manifest_url = f"https://{host}/v2/{repo}/manifests/{urllib.parse.quote(tag, safe='')}"
+            req = urllib.request.Request(
+                manifest_url,
+                method="HEAD",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": _MANIFEST_ACCEPT,
+                },
+            )
+            with _urlopen(req, timeout=timeout) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"HTTP {resp.status}")
+            verified.append(ref)
+        except (urllib.error.HTTPError, urllib.error.URLError, RuntimeError, ValueError) as exc:
+            failed.append(f"{ref} ({exc})")
+    if failed:
+        joined = "; ".join(failed)
+        raise RuntimeError(
+            "Anonymous GHCR pull check failed — ensure every GHCR package is set to Public "
+            f"visibility in GitHub Package Settings: {joined}"
+        )
+    return verified
+
+
+def resolve_dispatch_tags(
+    *,
+    git_sha: str,
+    extra_tags: list[str] | None = None,
+    push_latest: bool = False,
+) -> ReleasePlanResolution:
+    """Resolve and validate OCI tags for standalone ``oci-images.yml`` dispatches."""
+    sha_clean = git_sha.strip()
+    if not _GIT_SHA_RE.match(sha_clean):
+        raise ValueError(f"Invalid git SHA {git_sha!r}")
+    sha_tag = _validate_oci_tag(f"sha-{sha_clean[:7].lower()}")
+
+    tags: list[str] = [sha_tag]
+    for raw in extra_tags or []:
+        tag = _validate_oci_tag(raw.strip())
+        lowered = tag.lower()
+        if lowered == "latest" or lowered.startswith("sha-"):
+            raise ValueError(
+                f"Reserved tag {tag!r} cannot be passed via extra_tags "
+                "(use push_latest for 'latest'; 'sha-*' tags are generated automatically)"
+            )
+        try:
+            Version(tag)
+        except InvalidVersion:
+            pass
+        else:
+            raise ValueError(
+                f"Release-version tag {tag!r} is reserved for release.yml and cannot be passed "
+                "via extra_tags"
+            )
+        if tag not in tags:
+            tags.append(tag)
+    if push_latest and "latest" not in tags:
+        tags.append("latest")
+
+    return {
+        "version": sha_tag,
+        "sha_tag": sha_tag,
+        "is_stable": push_latest,
+        "tags": tags,
+        "images": sorted(OCI_IMAGES),
+    }
+
+
+def _get_published_latest_revisions(
+    *,
+    registry: str = DEFAULT_REGISTRY,
+    auth_user: str | None = None,
+    auth_credential: str | None = None,
+    timeout: float = 30.0,
+) -> tuple[set[str], list[str]]:
+    """Query GHCR for the ``org.opencontainers.image.revision`` currently serving ``:latest``.
+
+    Returns ``(revisions, unverified_images)`` across all published Quicksand
+    OCI images. Images whose ``:latest`` tag does not yet exist (HTTP 404) are
+    skipped (bootstrap). If an image's ``:latest`` tag exists (HTTP 200) but its
+    runnable platform manifests have no valid ``org.opencontainers.image.revision``
+    label, that image is reported in ``unverified_images`` so callers refuse to
+    overwrite ``:latest`` without proving ancestry.
+    """
+    host, _, namespace = registry.strip().rstrip("/").partition("/")
+    if not host or not namespace:
+        raise ValueError(f"Invalid OCI registry {registry!r}; expected '<host>/<namespace>'")
+
+    token_headers: dict[str, str] = {}
+    if auth_user and auth_credential:
+        encoded = base64.b64encode(f"{auth_user}:{auth_credential}".encode()).decode("ascii")
+        token_headers["Authorization"] = f"Basic {encoded}"
+
+    revisions: set[str] = set()
+    unverified: list[str] = []
+    for name in sorted(OCI_IMAGES):
+        repo = f"{namespace}/{name}".lower()
+        token_url = (
+            f"https://{host}/token?service={urllib.parse.quote(host, safe='')}"
+            f"&scope={urllib.parse.quote(f'repository:{repo}:pull', safe='')}"
+        )
+        token_req = urllib.request.Request(token_url, headers=token_headers)
+        with _urlopen(token_req, timeout=timeout) as resp:
+            token_data = json.loads(resp.read().decode("utf-8"))
+        bearer = token_data.get("token") or token_data.get("access_token")
+        if not isinstance(bearer, str) or not bearer:
+            raise RuntimeError(f"Failed to acquire registry pull token for {host}/{repo}")
+
+        auth_headers = {
+            "Authorization": f"Bearer {bearer}",
+            "Accept": _MANIFEST_ACCEPT,
+        }
+        manifest_url = f"https://{host}/v2/{repo}/manifests/latest"
+        try:
+            with _urlopen(
+                urllib.request.Request(manifest_url, headers=auth_headers), timeout=timeout
+            ) as resp:
+                manifest = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue
+            raise RuntimeError(f"Failed to inspect {host}/{repo}:latest (HTTP {exc.code})") from exc
+
+        leaf_manifests: list[dict[str, Any]] = []
+        image_verified = True
+        if isinstance(manifest.get("manifests"), list):
+            runnable = [
+                entry
+                for entry in manifest["manifests"]
+                if isinstance(entry, dict)
+                and (entry.get("platform") or {}).get("os") == "linux"
+                and (entry.get("platform") or {}).get("architecture") in REQUIRED_ARCHES
+            ]
+            if not runnable:
+                image_verified = False
+            for entry in runnable:
+                sub_digest = entry.get("digest", "")
+                if not _DIGEST_RE.match(sub_digest):
+                    image_verified = False
+                    break
+                quoted_sub = urllib.parse.quote(sub_digest, safe=":")
+                sub_url = f"https://{host}/v2/{repo}/manifests/{quoted_sub}"
+                with _urlopen(
+                    urllib.request.Request(sub_url, headers=auth_headers), timeout=timeout
+                ) as resp:
+                    leaf_manifests.append(json.loads(resp.read().decode("utf-8")))
+        else:
+            leaf_manifests.append(manifest)
+
+        image_revs: set[str] = set()
+        if image_verified:
+            for leaf in leaf_manifests:
+                config_digest = (leaf.get("config") or {}).get("digest", "")
+                if not _DIGEST_RE.match(config_digest):
+                    image_verified = False
+                    break
+                quoted_cfg = urllib.parse.quote(config_digest, safe=":")
+                blob_url = f"https://{host}/v2/{repo}/blobs/{quoted_cfg}"
+                with _urlopen(
+                    urllib.request.Request(blob_url, headers={"Authorization": f"Bearer {bearer}"}),
+                    timeout=timeout,
+                ) as resp:
+                    config = json.loads(resp.read().decode("utf-8"))
+                labels = (config.get("config") or {}).get("Labels") or {}
+                rev = str(labels.get("org.opencontainers.image.revision") or "").strip().lower()
+                if not _GIT_SHA_RE.match(rev):
+                    image_verified = False
+                    break
+                image_revs.add(rev)
+
+        if not image_verified or not image_revs:
+            unverified.append(f"{host}/{repo}:latest")
+        else:
+            revisions.update(image_revs)
+
+    return revisions, unverified
+
+
+def filter_stale_latest_tags(
+    *,
+    tags: list[str],
+    sha_tag: str,
+    repo_root: Path = REPO_ROOT,
+    registry: str | None = None,
+    auth_user: str | None = None,
+    auth_credential: str | None = None,
+) -> tuple[list[str], bool]:
+    """Prevent an older or diverged build from rolling ``latest`` backwards.
+
+    1. When *registry* is provided, inspects the revision currently serving
+       ``:latest`` on GHCR across runnable platform manifests and verifies it
+       is an ancestor of ``HEAD`` (``git merge-base --is-ancestor <rev> HEAD``).
+       If an existing ``:latest`` tag's revision cannot be established, ``latest``
+       is stripped rather than overwritten blindly.
+    2. Also checks ``git tag --contains HEAD --list oci-images/sha-*`` as
+       defense in depth against newer descendant markers.
+
+    If either check fails, strips ``latest`` from *tags* and returns
+    ``(filtered_tags, False)``.
+    """
+    _validate_oci_tag(sha_tag)
+    if "latest" not in tags:
+        return list(tags), False
+
+    head_sha = (
+        subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        .stdout.strip()
+        .lower()
+    )
+
+    if registry:
+        published_revs, unverified = _get_published_latest_revisions(
+            registry=registry,
+            auth_user=auth_user,
+            auth_credential=auth_credential,
+        )
+        if unverified:
+            filtered = [t for t in tags if t != "latest"]
+            return filtered, False
+        for rev in sorted(published_revs):
+            if rev == head_sha:
+                continue
+            anc = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", rev, "HEAD"],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if anc.returncode != 0:
+                filtered = [t for t in tags if t != "latest"]
+                return filtered, False
+
+    own_marker = f"oci-images/{sha_tag}"
+    proc = subprocess.run(
+        ["git", "tag", "--contains", "HEAD", "--list", "oci-images/sha-*"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    newer_markers = [
+        t.strip() for t in proc.stdout.splitlines() if t.strip() and t.strip() != own_marker
+    ]
+    if newer_markers:
+        filtered = [t for t in tags if t != "latest"]
+        return filtered, False
+    return list(tags), True
+
+
+def _cmd_filter_tags(args: argparse.Namespace) -> int:
+    tags = str(args.tags or "").split()
+    filtered, promote = filter_stale_latest_tags(
+        tags=tags,
+        sha_tag=args.sha_tag,
+        repo_root=Path(args.repo_root),
+        registry=args.registry,
+        auth_user=os.environ.get("GHCR_ACTOR") or None,
+        auth_credential=os.environ.get("GHCR_TOKEN") or None,
+    )
+    if "latest" in tags and not promote:
+        print(
+            "Existing :latest revision or oci-images/sha-* marker is newer or diverged from HEAD; "
+            f"publishing without 'latest': {filtered}",
+            file=sys.stderr,
+        )
+    if args.github_output:
+        with Path(args.github_output).open("a", encoding="utf-8") as fh:
+            fh.write(f"tags={' '.join(filtered)}\n")
+            fh.write(f"promote={'true' if promote else 'false'}\n")
+    else:
+        print(json.dumps({"tags": filtered, "promote": promote}, indent=2))
+    return 0
+
+
+def _cmd_verify_public(args: argparse.Namespace) -> int:
+    names = sorted(OCI_IMAGES) if args.all else list(args.name)
+    verified = verify_public_images(
+        names=names,
+        tag=args.tag,
+        registry=args.registry,
+    )
+    for ref in verified:
+        print(f"Verified public pull: {ref}")
+    return 0
+
+
+def _write_github_output(out_path: Path, resolved: ReleasePlanResolution) -> None:
+    with out_path.open("a", encoding="utf-8") as fh:
+        fh.write(f"version={resolved['version']}\n")
+        fh.write(f"sha_tag={resolved['sha_tag']}\n")
+        fh.write(f"is_stable={'true' if resolved['is_stable'] else 'false'}\n")
+        fh.write(f"tags={' '.join(resolved['tags'])}\n")
+        fh.write(f"images_json={json.dumps(resolved['images'])}\n")
+
+
+def _cmd_resolve_plan(args: argparse.Namespace) -> int:
+    raw_plan = args.plan_json if args.plan_json is not None else os.environ.get("UVR_PLAN", "{}")
+    plan = json.loads(raw_plan)
+    sha = args.sha if args.sha is not None else os.environ.get("GITHUB_SHA", "")
+    resolved = resolve_release_plan(plan, git_sha=sha)
+
+    if args.github_output:
+        _write_github_output(Path(args.github_output), resolved)
+    else:
+        print(json.dumps(resolved, indent=2))
+    return 0
+
+
+def _cmd_resolve_dispatch(args: argparse.Namespace) -> int:
+    sha = args.sha if args.sha is not None else os.environ.get("GITHUB_SHA", "")
+    extra = str(args.extra_tags or "").split()
+    resolved = resolve_dispatch_tags(
+        git_sha=sha,
+        extra_tags=extra,
+        push_latest=args.push_latest,
+    )
+    if args.github_output:
+        _write_github_output(Path(args.github_output), resolved)
+    else:
+        print(json.dumps(resolved, indent=2))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Build and publish Quicksand GHCR OCI images.")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    p_build = subparsers.add_parser("build", help="Build a single-platform OCI image")
+    p_build.add_argument("--name", required=True, choices=sorted(OCI_IMAGES))
+    p_build.add_argument("--platform", required=True, help="Target platform (e.g. linux/amd64)")
+    p_build.add_argument("--registry", default=DEFAULT_REGISTRY)
+    p_build.add_argument("--push-by-digest", action="store_true")
+    p_build.add_argument("--digest-file", help="Path to write the pushed manifest digest")
+    p_build.add_argument("--load", action="store_true", help="Load into local Docker daemon")
+    p_build.add_argument("--tag", action="append", help="Tag for non-digest builds")
+    p_build.add_argument("--revision", help="Git commit SHA for OCI revision label")
+    p_build.add_argument("--version", help="Version string for OCI version label")
+    p_build.set_defaults(func=_cmd_build)
+
+    p_merge = subparsers.add_parser("merge", help="Merge per-arch digests into a multi-arch index")
+    merge_target = p_merge.add_mutually_exclusive_group(required=True)
+    merge_target.add_argument("--name", action="append", choices=sorted(OCI_IMAGES))
+    merge_target.add_argument(
+        "--all", action="store_true", help="Validate and merge all OCI images"
+    )
+    p_merge.add_argument("--digest-dir", required=True)
+    p_merge.add_argument("--tag", action="append", required=True)
+    p_merge.add_argument("--registry", default=DEFAULT_REGISTRY)
+    p_merge.set_defaults(func=_cmd_merge)
+
+    p_plan = subparsers.add_parser("resolve-plan", help="Resolve OCI release tags from UVR_PLAN")
+    p_plan.add_argument("--plan-json", default=None)
+    p_plan.add_argument("--sha", default=None)
+    p_plan.add_argument("--github-output", default=None)
+    p_plan.set_defaults(func=_cmd_resolve_plan)
+
+    p_dispatch = subparsers.add_parser(
+        "resolve-dispatch", help="Resolve OCI tags for standalone workflow_dispatch runs"
+    )
+    p_dispatch.add_argument("--sha", default=None)
+    p_dispatch.add_argument("--extra-tags", default="")
+    p_dispatch.add_argument("--push-latest", action="store_true")
+    p_dispatch.add_argument("--github-output", default=None)
+    p_dispatch.set_defaults(func=_cmd_resolve_dispatch)
+
+    p_verify = subparsers.add_parser(
+        "verify-public", help="Verify published GHCR images are anonymously pullable"
+    )
+    verify_target = p_verify.add_mutually_exclusive_group(required=True)
+    verify_target.add_argument("--name", action="append", choices=sorted(OCI_IMAGES))
+    verify_target.add_argument("--all", action="store_true", help="Verify all published OCI images")
+    p_verify.add_argument("--tag", required=True)
+    p_verify.add_argument("--registry", default=DEFAULT_REGISTRY)
+    p_verify.set_defaults(func=_cmd_verify_public)
+
+    p_filter = subparsers.add_parser(
+        "filter-tags",
+        help="Drop 'latest' if a newer or diverged commit is already serving :latest",
+    )
+    p_filter.add_argument("--sha-tag", required=True)
+    p_filter.add_argument("--tags", required=True)
+    p_filter.add_argument("--registry", default=None)
+    p_filter.add_argument("--repo-root", default=str(REPO_ROOT))
+    p_filter.add_argument("--github-output", default=None)
+    p_filter.set_defaults(func=_cmd_filter_tags)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

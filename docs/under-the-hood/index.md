@@ -44,7 +44,7 @@ LLMs are trained on data from real computers, including shell sessions, package 
 | Requirement | Why |
 |-------------|-----|
 | **Strong isolation** | Agents execute arbitrary code. Containers provide some isolation via namespaces, but they share the host kernel. A VM runs its own kernel behind a hypervisor — a stronger boundary. |
-| **Save and restore** | Agents checkpoint before risky operations and roll back on failure. Ideally fast, reliable, and without root. |
+| **Save and restore** | Agents checkpoint before risky operations and roll back on failure. Ideally fast, reliable, and without root privileges. |
 | **Cross-platform** | Agents run on developer machines — macOS, Linux, Windows. A Linux-only solution limits adoption. |
 | **No system dependencies** | Fewer moving parts means easier setup. Ideally no Docker daemon, no cloud API keys, no admin privileges. |
 | **Full OS** | A complete Linux environment — `apt install`, browsers, GUIs — so agents can use the tools they're familiar with. |
@@ -55,15 +55,15 @@ Containers are the natural starting point, but they have trade-offs in this cont
 
 ### Why QEMU?
 
-VMs address the above trade-offs well, but most VM tools have their own limitations. Firecracker is fast but Linux-only and needs root. Apple's Virtualization.framework is macOS-only. Cloud VMs need network and API keys. WSL2 requires admin to enable and can't be bundled.
+VMs address the above trade-offs well, but most VM tools have their own limitations. Firecracker is fast but Linux-only and needs root privileges. Apple's Virtualization.framework is macOS-only. Cloud VMs need network and API keys. WSL2 requires admin to enable and can't be bundled.
 
 QEMU is larger than minimal single-OS VMMs (~15–44 MB wheel download depending on platform), but it's the only tool that works everywhere, supports checkpointing, runs as a normal user, and can be bundled into a pip package.
 
 | | QEMU | Firecracker | vfkit | Cloud VMs | Containers |
 |---|---|---|---|---|---|
 | macOS + Linux + Windows | Yes | Linux-only | macOS-only | Yes | Linux-native* |
-| Checkpointing | Yes | No | macOS 14+ | Varies | Fragile, needs root |
-| No root required | Yes | No | Yes | N/A | Needs daemon or rootless setup |
+| Checkpointing | Yes | No | macOS 14+ | Varies | Fragile, needs root privileges |
+| No root privileges required | Yes | No | Yes | N/A | Needs daemon or rootless setup |
 | Bundleable (`pip install`) | Yes | No | No | No | No |
 | Offline / local | Yes | Yes | Yes | No | Yes |
 
@@ -75,7 +75,7 @@ QEMU is larger than minimal single-OS VMMs (~15–44 MB wheel download depending
 
 ## Package Structure
 
-The project is a monorepo with 14 packages:
+The project is a monorepo with 9 Python packages plus 4 GHCR OCI images under `images/`:
 
 ```
 packages/
@@ -84,17 +84,17 @@ packages/
 ├── quicksand-kernel/               # Kernel + initramfs for unmodified container images
 ├── quicksand-smb/                  # Pure-Python SMB3 server for host-guest mounts
 ├── quicksand/                      # User-facing wrapper (re-exports core + images)
-├── contrib/                        # Image packages
+├── contrib/                        # Offline PyPI image packages (<100 MB)
 │   ├── quicksand-ubuntu/           # Bundled Ubuntu 24.04 image
-│   ├── quicksand-alpine/           # Bundled Alpine 3.23 image
-│   ├── quicksand-ubuntu-desktop/   # Ubuntu 24.04 + Xfce4 desktop image
-│   ├── quicksand-alpine-desktop/   # Alpine 3.23 + Xfce4 desktop image
-│   ├── quicksand-agent/            # Ubuntu + Python 3.12, uv, build tools
-│   └── quicksand-cua/              # Agent Sandbox + Playwright, Chromium
+│   └── quicksand-alpine/           # Bundled Alpine 3.23 image
 └── dev/                            # Dev/build/release packages
     ├── quicksand-build-tools/      # Shared build utilities for binary bundling
-    ├── quicksand-image-tools/      # Build & scaffold pristine VM images from Dockerfiles
-    └── quicksand-gh-runners/       # GitHub Actions self-hosted runner config
+    └── quicksand-image-tools/      # Build & scaffold pristine VM images from Dockerfiles
+images/                             # Multi-arch (>100 MB) OCI images published to GHCR
+├── alpine-desktop/                 # Alpine 3.23 + Xfce4 desktop image
+├── ubuntu-desktop/                 # Ubuntu 24.04 + Xfce4 desktop image
+├── agent/                          # Ubuntu + Python 3.12, uv, build tools
+└── cua/                            # Browser automation + Playwright, Chromium
 ```
 
 **quicksand-core** — fundamental implementation. `Sandbox` class, host platform detection (`host/`), QEMU-specific subsystems (`qemu/`), and general utilities (`utils/`). No hard dependency on `quicksand-qemu`. QEMU binaries are located at runtime via `quicksand_qemu.get_bin_dir()` with a fallback to system QEMU.
@@ -105,13 +105,13 @@ packages/
 
 **quicksand-build-tools** — shared build-time utilities for bundling native binaries into platform-specific wheels. Used by quicksand-qemu build hooks. Provides `BinaryBundler` with platform-specific logic for copying shared libraries, rewriting paths (install_name_tool on macOS, patchelf on Linux), and codesigning.
 
-**quicksand** — user-facing package that re-exports from core and conditionally from image packages. The `quicksand install` CLI downloads and installs extras from GitHub releases: `quicksand install ubuntu`, `quicksand install alpine-desktop`, etc.
+**quicksand** — user-facing package that re-exports from core and conditionally from image packages. The `quicksand install` CLI installs optional packages (`quicksand install ubuntu`, `quicksand install alpine`, etc.).
 
-**quicksand-ubuntu / quicksand-alpine** — optional packages bundling pre-built headless VM images. Each provides `<Distro>Sandbox` (a `Sandbox` subclass that accepts `**kwargs`).
+**quicksand-ubuntu / quicksand-alpine** — optional packages bundling pre-built headless VM images (<100 MB wheels on PyPI). Each provides `<Distro>Sandbox` (a `Sandbox` subclass that accepts `**kwargs`).
 
 **quicksand-kernel**: Alpine's `linux-virt` kernel plus an initramfs holding `quicksand-init`, the static guest agent, `/sbin/mke2fs` (for Dockerless OCI ext4 creation via `quicksand.mkfs=1`), and the virtio (including GPU/input for desktops), ext4, 9p, and cifs modules (with on-demand `modprobe`). Shared boot path for all OCI container images, local images built with `quicksand dev build-image`, and shipped pristine image packages, so any container image can run without an embedded kernel, init system, or agent.
 
-**quicksand-ubuntu-desktop / quicksand-alpine-desktop** — optional packages bundling pristine desktop VM images with Xorg + Xfce4 started via `/etc/quicksand/boot` (booted with `quicksand-kernel`), enabling GUI input (keyboard, mouse) and screenshot capture.
+**images/ (GHCR OCI images)** — multi-arch (`linux/amd64`, `linux/arm64`) container images for larger (>100 MB) environments (`alpine-desktop`, `ubuntu-desktop`, `agent`, `cua`) published at `ghcr.io/microsoft/quicksand/<name>`. Desktop images launch Xorg + Xfce4 via `/etc/quicksand/boot` when `enable_display=True`.
 
 **quicksand-image-tools** — build tools: the `quicksand-image-tools` CLI and the quicksand guest agent Rust source.
 
@@ -293,7 +293,7 @@ QMP is used for both VM control and input injection:
 
 | QMP Command | Method | Purpose |
 |-------------|--------|---------|
-| `blockdev-snapshot-sync` | `_CheckpointMixin.save()` | Hot checkpointing — pivot to new overlay |
+| `blockdev-snapshot-sync` | `_SaveMixin.save()` | Hot save — pivot to new overlay |
 | `savevm` / `loadvm` | `checkpoint()` / `revert()` | In-session RAM+disk snapshots |
 | `send-key` | `type_text()`, `press_key()` | Keyboard input injection |
 | `input-send-event` | `mouse_move()`, `mouse_click()` | Mouse input injection (absolute coordinates) |
@@ -318,7 +318,7 @@ Cross-platform SMB file sharing. `SMBServer` is the abstract base class. `Quicks
 
 ---
 
-## Guest Agent (`packages/dev/quicksand-image-tools/quicksand-guest-agent/`)
+## Guest Agent (`packages/dev/quicksand-image-tools/quicksand_image_tools/quicksand-guest-agent/`)
 
 Minimal Rust binary running inside the VM (alongside `src/bin/quicksand-init.rs` for pristine container images):
 - Virtio-serial JSON-RPC listener (primary) and Axum HTTP server fallback (~1MB static binary)
@@ -477,11 +477,11 @@ Headless mode (`enable_display=False`):
 
 Desktop mode (`enable_display=True`):
 ```
--device virtio-gpu              # paravirtualized GPU
+-device virtio-gpu-pci          # paravirtualized GPU (virtio-vga on x86_64)
 -device virtio-keyboard-pci     # paravirtualized keyboard
 -device usb-ehci                # USB controller
 -device usb-tablet              # USB tablet for absolute mouse positioning
--vnc 127.0.0.1:{port}          # VNC server on localhost
+-display vnc=127.0.0.1:{display} # VNC server on localhost (port = 5900 + display)
 ```
 
 ### Desktop Image Variants
@@ -499,17 +499,16 @@ Both start Xfce4 directly as the `quicksand` user (no display manager), use Mesa
 
 ### Installing Images
 
-Images under PyPI's 100 MB limit (`quicksand-alpine`, `quicksand-ubuntu`, `quicksand-kernel`, `quicksand-qemu`) publish platform wheels directly to PyPI. Larger image packages (>100 MB: desktops, `quicksand-agent`, `quicksand-cua`) publish small stubs to PyPI and host their platform wheels on GitHub Releases (`https://microsoft.github.io/quicksand/simple/`). `quicksand install` installs any component:
+All shipped Python packages (`quicksand-alpine`, `quicksand-ubuntu`, `quicksand-kernel`, `quicksand-qemu`) fit under PyPI's 100 MB limit and publish platform wheels directly to PyPI:
 ```bash
 quicksand install qemu            # bundled QEMU binaries
 quicksand install kernel          # shared kernel + initramfs (unlocks OCI container images)
 quicksand install ubuntu          # Ubuntu 24.04 headless (~48 MB wheel)
 quicksand install alpine          # Alpine 3.23 headless (~8 MB wheel)
-quicksand install alpine-desktop  # Alpine 3.23 + Xfce4
-quicksand install ubuntu-desktop  # Ubuntu 24.04 + Xfce4
-# QEMU + kernel + all images + dev tools
-quicksand install qemu kernel ubuntu alpine ubuntu-desktop alpine-desktop agent cua dev
+quicksand install dev             # quicksand-image-tools + quicksand-kernel
 ```
+
+Larger (>100 MB) pre-built environments (`alpine-desktop`, `ubuntu-desktop`, `agent`, `cua`) are published to GHCR at `ghcr.io/microsoft/quicksand/<name>` and require no Python package installation.
 
 Each image package provides:
 - `<Distro>Sandbox` — Sandbox subclass with pre-configured defaults (accepts `**kwargs`)
@@ -584,11 +583,11 @@ Quicksand runs headless by default. `-nographic` alone still emulates VGA hardwa
 
 Desktop mode (`enable_display=True`):
 ```
--device virtio-gpu                   # paravirtualized GPU
--device virtio-keyboard-pci         # paravirtualized keyboard
--device usb-ehci                    # USB 2.0 controller
--device usb-tablet                  # absolute-position mouse
--vnc 127.0.0.1:{vnc_port}          # VNC server on localhost
+-device virtio-gpu-pci               # paravirtualized GPU (virtio-vga on x86_64)
+-device virtio-keyboard-pci          # paravirtualized keyboard
+-device usb-ehci                     # USB 2.0 controller
+-device usb-tablet                   # absolute-position mouse
+-display vnc=127.0.0.1:{display}     # VNC server on localhost (port = 5900 + display)
 ```
 
 virtio-gpu provides a paravirtualized display. The usb-tablet provides absolute mouse positioning (0-32767 range), which avoids the complexity of relative mouse acceleration. VNC is bound to localhost only for security.
@@ -606,11 +605,12 @@ Direct kernel boot skips BIOS, UEFI, and the bootloader (GRUB etc.), cutting boo
 ### Networking
 
 ```
--nic user,model=virtio,restrict={on|off},hostfwd=tcp:127.0.0.1:{port}-:{port}
--global virtio-net-pci.romfile=   # disable PXE boot ROM (saves ~100-200ms)
+-netdev user,id=net0,restrict={on|off},hostfwd=tcp:127.0.0.1:{port}-:{port}
+-device virtio-net-{pci|device},netdev=net0
+-global virtio-net-pci.romfile=   # disable PXE boot ROM on x86_64 (saves ~100-200ms)
 ```
 
-User-mode networking (SLIRP) requires no root or admin privileges. The guest gets a private IP (`10.0.2.15`), and QEMU acts as a NAT router. `restrict=on` (`NetworkMode.MOUNTS_ONLY`, default) blocks guest-initiated outbound connections, but guestfwd tunnels allow the guest to reach the host SMB server for mounts. `restrict=off` (`NetworkMode.FULL`) enables full bidirectional access including internet. `NetworkMode.NONE` omits the NIC entirely.
+User-mode networking (SLIRP) requires no root privileges. The guest gets a private IP (`10.0.2.15`), and QEMU acts as a NAT router. `restrict=on` (`NetworkMode.MOUNTS_ONLY`, default) blocks guest-initiated outbound connections, but guestfwd tunnels allow the guest to reach the host SMB server for mounts. `restrict=off` (`NetworkMode.FULL`) enables full bidirectional access including internet. `NetworkMode.NONE` passes `-nic none` and omits the NIC entirely.
 
 Port forwarding (`hostfwd`) enables host→guest communication for the agent API.
 
@@ -629,7 +629,7 @@ Starts the QMP server on a random free port alongside QEMU. TCP transport is use
 | Linux x86_64 + KVM | q35 | io_uring | Yes |
 | Linux ARM64 + KVM | virt | io_uring | Yes |
 | macOS (HVF) | q35/virt | threads | Yes |
-| Windows (WHPX) | q35 | threads | Yes |
+| Windows (WHPX) | q35/virt | threads | Yes |
 | Any + TCG | q35/virt | varies | Yes |
 
 ---
@@ -683,7 +683,7 @@ Starts the QMP server on a random free port alongside QEMU. TCP transport is use
 | `quicksand_core/qemu/pypi.py` | On-demand `pypi://` wheel fetching, SHA-256 verification, and cache |
 | `quicksand_core/qemu/save.py` | `SaveWriter`, `SaveManifest` |
 | `quicksand_core/qemu/image_resolver.py` | Image resolution (OCI, `pypi://`, saves, local images, entry points) |
-| `packages/dev/quicksand-image-tools/quicksand-guest-agent/` | Rust guest agent source |
+| `packages/dev/quicksand-image-tools/quicksand_image_tools/quicksand-guest-agent/` | Rust guest agent source |
 
 ---
 
