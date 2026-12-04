@@ -175,9 +175,10 @@ class _ConfigBackedSMBServer(SMBServer):
             self._config_path = None
 
     def add_share(self, host_path: str | os.PathLike[str], readonly: bool = False) -> str:
-        host_path_str = os.fspath(host_path)
+        resolved_path = Path(os.fspath(host_path)).resolve()
+        host_path_str = str(resolved_path)
         share_name = f"QUICKSAND_{secrets.token_hex(8)}"
-        Path(host_path_str).mkdir(parents=True, exist_ok=True)
+        resolved_path.mkdir(parents=True, exist_ok=True)
         with self._lock:
             shares = {
                 **self._shares,

@@ -7691,3 +7691,313 @@ func TestRound21Hardening(t *testing.T) {
 		}
 	})
 }
+
+func TestRound22Hardening(t *testing.T) {
+	// 1. Pipelined HTTP requests with HTTPResponseHeaderTimeout == 0 still detect
+	//    guest TCP RST promptly via Peek(Buffered()+1), preserve healthy pipelined
+	//    requests intact, and fall back to a bounded timer if guestBR fills completely.
+	t.Run("PipelinedHTTPGuestResetReclaimsUpstreamAndPreservesHealthyPipeline", func(t *testing.T) {
+		upLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen upstream: %v", err)
+		}
+		defer upLn.Close()
+
+		reqReceived := make(chan string, 8)
+		upClosed := make(chan struct{}, 4)
+		go func() {
+			for {
+				c, aerr := upLn.Accept()
+				if aerr != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					br := bufio.NewReader(conn)
+					for {
+						req, rerr := http.ReadRequest(br)
+						if rerr != nil {
+							select {
+							case upClosed <- struct{}{}:
+							default:
+							}
+							return
+						}
+						reqReceived <- req.URL.Path
+						switch req.URL.Path {
+						case "/silent", "/full-silent":
+							// Silent origin: wait until proxy closes upstream.
+							var b [1]byte
+							_, _ = conn.Read(b[:])
+							select {
+							case upClosed <- struct{}{}:
+							default:
+							}
+							return
+						case "/one":
+							_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")
+						case "/two":
+							_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\ntwo")
+							return
+						}
+					}
+				}(c)
+			}
+		}()
+
+		inspectTrue := true
+		pol, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "deny",
+			InspectSNI:    &inspectTrue,
+			Egress:        []EgressRule{{Action: "allow", Domains: []string{"pipe.example"}, Ports: []int{80}}},
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		res := &stubResolver{records: map[string][]net.IP{"pipe.example": {net.IPv4(93, 184, 216, 34)}}}
+		h := NewEgressHandler(pol, NewFakeIPPool(), res, nil, EgressOptions{
+			HTTPResponseHeaderTimeout: 0,
+			ResponseBodyIdleTimeout:   200 * time.Millisecond,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "tcp", upLn.Addr().String())
+			},
+		})
+		defer h.CloseAll()
+
+		tcpPair := func() (client *net.TCPConn, server net.Conn) {
+			t.Helper()
+			ln, lerr := net.Listen("tcp", "127.0.0.1:0")
+			if lerr != nil {
+				t.Fatalf("listen pair: %v", lerr)
+			}
+			defer ln.Close()
+			srvCh := make(chan net.Conn, 1)
+			go func() {
+				c, _ := ln.Accept()
+				srvCh <- c
+			}()
+			c, derr := net.Dial("tcp", ln.Addr().String())
+			if derr != nil {
+				t.Fatalf("dial pair: %v", derr)
+			}
+			return c.(*net.TCPConn), <-srvCh
+		}
+
+		// (a) Pipelined GET /silent + GET /next in one write, then guest TCP RST.
+		gc1, gs1 := tcpPair()
+		done1 := make(chan struct{})
+		go func() {
+			defer close(done1)
+			h.proxyInspectedHTTP(gs1, "pipe.example", netip.Addr{}, 80, "allow")
+		}()
+		_, _ = io.WriteString(gc1,
+			"GET /silent HTTP/1.1\r\nHost: pipe.example\r\n\r\n"+
+				"GET /next HTTP/1.1\r\nHost: pipe.example\r\n\r\n",
+		)
+		select {
+		case p := <-reqReceived:
+			if p != "/silent" {
+				t.Fatalf("got path %q, want /silent", p)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("upstream did not receive pipelined GET /silent")
+		}
+		_ = gc1.SetLinger(0)
+		_ = gc1.Close()
+
+		select {
+		case <-upClosed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("upstream was not closed after guest TCP RST with pipelined buffered bytes")
+		}
+		select {
+		case <-done1:
+		case <-time.After(2 * time.Second):
+			t.Fatal("proxyInspectedHTTP did not exit after guest TCP RST with pipelined bytes")
+		}
+
+		// (b) Healthy pipelined GET /one + GET /two in one write still delivers both responses.
+		gc2, gs2 := tcpPair()
+		done2 := make(chan struct{})
+		go func() {
+			defer close(done2)
+			h.proxyInspectedHTTP(gs2, "pipe.example", netip.Addr{}, 80, "allow")
+		}()
+		_, _ = io.WriteString(gc2,
+			"GET /one HTTP/1.1\r\nHost: pipe.example\r\n\r\n"+
+				"GET /two HTTP/1.1\r\nHost: pipe.example\r\nConnection: close\r\n\r\n",
+		)
+		_ = gc2.SetReadDeadline(time.Now().Add(2 * time.Second))
+		allResp, rerr := io.ReadAll(gc2)
+		_ = gc2.Close()
+		if rerr != nil {
+			t.Fatalf("read pipelined responses: %v", rerr)
+		}
+		if !strings.Contains(string(allResp), "\r\n\r\none") || !strings.Contains(string(allResp), "\r\n\r\ntwo") {
+			t.Fatalf("pipelined responses corrupted: %q", string(allResp))
+		}
+		select {
+		case <-done2:
+		case <-time.After(2 * time.Second):
+			t.Fatal("proxyInspectedHTTP did not exit after healthy pipelined responses")
+		}
+		// Drain the two path notifications from (b).
+		for i := 0; i < 2; i++ {
+			<-reqReceived
+		}
+
+		// (c) >4 KiB pipelined data fills guestBR completely -> watcher degrades to
+		//     bounded fallback timer (ResponseBodyIdleTimeout = 200ms) rather than hanging.
+		gc3, gs3 := tcpPair()
+		done3 := make(chan struct{})
+		go func() {
+			defer close(done3)
+			h.proxyInspectedHTTP(gs3, "pipe.example", netip.Addr{}, 80, "allow")
+		}()
+		bigPipeline := "GET /full-silent HTTP/1.1\r\nHost: pipe.example\r\n\r\n" +
+			"GET /" + strings.Repeat("a", 5000) + " HTTP/1.1\r\nHost: pipe.example\r\n\r\n"
+		_, _ = io.WriteString(gc3, bigPipeline)
+		select {
+		case p := <-reqReceived:
+			if p != "/full-silent" {
+				t.Fatalf("got path %q, want /full-silent", p)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("upstream did not receive /full-silent")
+		}
+		_ = gc3.SetLinger(0)
+		_ = gc3.Close()
+
+		select {
+		case <-done3:
+		case <-time.After(2 * time.Second):
+			t.Fatal("proxyInspectedHTTP hung when guestBR filled with >4KiB pipelined bytes")
+		}
+	})
+
+	// 2. Server-assigned instance_id fences DELETE /ingress/{id} so a delayed
+	//    DELETE from before retry+re-add cannot close a replacement listener with
+	//    the same ID at the same policy generation.
+	t.Run("IngressDeleteInstanceIDFencesReplacementListener", func(t *testing.T) {
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r22-inst-token",
+			Policy:        PolicyConfig{Generation: 1, DefaultEgress: "deny"},
+		}, EngineOptions{SkipQemuLink: true})
+		if err != nil {
+			t.Fatalf("StartEngine: %v", err)
+		}
+		defer eng.Close()
+
+		client := &http.Client{Timeout: 3 * time.Second}
+		doReq := func(method, path string, payload any) (int, []byte) {
+			t.Helper()
+			var body io.Reader
+			if payload != nil {
+				b, merr := json.Marshal(payload)
+				if merr != nil {
+					t.Fatalf("marshal: %v", merr)
+				}
+				body = bytes.NewReader(b)
+			}
+			req, rerr := http.NewRequest(method, "http://"+eng.Control.Addr()+path, body)
+			if rerr != nil {
+				t.Fatalf("NewRequest: %v", rerr)
+			}
+			req.Header.Set("Authorization", "Bearer r22-inst-token")
+			if payload != nil {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			resp, derr := client.Do(req)
+			if derr != nil {
+				t.Fatalf("%s %s: %v", method, path, derr)
+			}
+			defer resp.Body.Close()
+			rb, _ := io.ReadAll(resp.Body)
+			return resp.StatusCode, rb
+		}
+
+		// Client-forged instance_id on POST must be rejected.
+		status, _ := doReq(http.MethodPost, "/ingress", map[string]any{
+			"id":           "web",
+			"instance_id":  "forged-1",
+			"host_address": "127.0.0.1",
+			"host_port":    0,
+			"guest_port":   8000,
+			"protocol":     "tcp",
+		})
+		if status != http.StatusBadRequest {
+			t.Fatalf("forged instance_id POST status=%d, want 400", status)
+		}
+
+		// Create first "web" listener and verify non-empty server-assigned instance_id.
+		status, body := doReq(http.MethodPost, "/ingress", map[string]any{
+			"id":           "web",
+			"host_address": "127.0.0.1",
+			"host_port":    0,
+			"guest_port":   8000,
+			"protocol":     "tcp",
+		})
+		if status != http.StatusCreated {
+			t.Fatalf("first POST status=%d body=%s, want 201", status, body)
+		}
+		var first IngressSpec
+		if err := json.Unmarshal(body, &first); err != nil {
+			t.Fatalf("unmarshal first: %v", err)
+		}
+		if first.InstanceID == "" {
+			t.Fatalf("expected non-empty instance_id on first listener: %+v", first)
+		}
+
+		// Retry DELETE with first.InstanceID succeeds.
+		status, _ = doReq(http.MethodDelete, "/ingress/web?policy_generation=1&instance_id="+first.InstanceID, nil)
+		if status != http.StatusOK {
+			t.Fatalf("first DELETE status=%d, want 200", status)
+		}
+
+		// Re-add "web" at the SAME policy generation -> must receive a distinct instance_id.
+		status, body = doReq(http.MethodPost, "/ingress", map[string]any{
+			"id":           "web",
+			"host_address": "127.0.0.1",
+			"host_port":    0,
+			"guest_port":   8001,
+			"protocol":     "tcp",
+		})
+		if status != http.StatusCreated {
+			t.Fatalf("second POST status=%d body=%s, want 201", status, body)
+		}
+		var second IngressSpec
+		if err := json.Unmarshal(body, &second); err != nil {
+			t.Fatalf("unmarshal second: %v", err)
+		}
+		if second.InstanceID == "" || second.InstanceID == first.InstanceID {
+			t.Fatalf("expected distinct instance_id on replacement: first=%q second=%q", first.InstanceID, second.InstanceID)
+		}
+
+		// Delayed original DELETE carrying first.InstanceID must NOT close replacement listener.
+		status, _ = doReq(http.MethodDelete, "/ingress/web?policy_generation=1&instance_id="+first.InstanceID, nil)
+		if status != http.StatusNotFound {
+			t.Fatalf("stale instance_id DELETE status=%d, want 404", status)
+		}
+		live := eng.Ingress.List()
+		if len(live) != 1 || live[0].InstanceID != second.InstanceID || live[0].GuestPort != 8001 {
+			t.Fatalf("replacement listener was unexpectedly affected: %+v", live)
+		}
+
+		// Invalid instance_id query param is rejected with 400.
+		status, _ = doReq(http.MethodDelete, "/ingress/web?instance_id=bad%20token", nil)
+		if status != http.StatusBadRequest {
+			t.Fatalf("invalid instance_id DELETE status=%d, want 400", status)
+		}
+
+		// Matching second.InstanceID removes the replacement cleanly.
+		status, _ = doReq(http.MethodDelete, "/ingress/web?policy_generation=1&instance_id="+second.InstanceID, nil)
+		if status != http.StatusOK {
+			t.Fatalf("matching second DELETE status=%d, want 200", status)
+		}
+		if len(eng.Ingress.List()) != 0 {
+			t.Fatalf("expected 0 active listeners after matching DELETE, got %+v", eng.Ingress.List())
+		}
+	})
+}

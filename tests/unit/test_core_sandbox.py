@@ -838,7 +838,6 @@ class TestPlatformFixes:
             loop.call_later(0.02, release_step.set)
             await sb.stop()
 
-        caller_cancelling = -1
         with (
             patch.object(sb, "_resolve_image"),
             patch.object(sb, "_detect_accelerator"),
@@ -945,3 +944,58 @@ class TestPlatformFixes:
         assert sb._boot_task is None
         assert sb._stop_task is None
         assert not stale_dir.exists()
+
+    @pytest.mark.asyncio
+    async def test_start_cancellation_after_boot_succeeds_tears_down_sandbox(self, tmp_path: Path):
+        """Cancelling start() right as boot_task succeeds tears down the VM instead of leaking."""
+        import asyncio
+
+        sb = Sandbox(image="alpine")
+        work_dir = tmp_path / "booted-run"
+        work_dir.mkdir()
+        cleanup_calls = 0
+
+        async def _fake_start_impl() -> None:
+            sb._temp_dir = work_dir
+            sb._is_running = True
+
+        async def _fake_cleanup() -> None:
+            nonlocal cleanup_calls
+            cleanup_calls += 1
+            sb._is_running = False
+            sb._temp_dir = None
+
+        orig_shield = asyncio.shield
+
+        def _cancel_caller_after_boot_resolves(arg):
+            shielded = orig_shield(arg)
+            if isinstance(arg, asyncio.Task) and arg is sb._boot_task:
+                caller = asyncio.current_task()
+                assert caller is not None
+
+                def _on_boot_ready(_fut: asyncio.Future[object]) -> None:
+                    # Cancel the caller right after boot_task resolves, before
+                    # await asyncio.shield(boot_task) resumes inside start().
+                    caller.cancel()
+
+                arg.add_done_callback(_on_boot_ready)
+            return shielded
+
+        with (
+            patch.object(sb, "_start_impl", side_effect=_fake_start_impl),
+            patch.object(sb, "_cleanup", side_effect=_fake_cleanup),
+            patch(
+                "quicksand_core.sandbox._sandbox.asyncio.shield",
+                side_effect=_cancel_caller_after_boot_resolves,
+            ),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            async with sb:
+                pytest.fail("body must not execute when start() is cancelled")
+
+        assert cleanup_calls == 1
+        assert sb._is_running is False
+        assert sb._starting is False
+        assert sb._boot_task is None
+        assert sb._stop_task is None
+        assert sb._temp_dir is None

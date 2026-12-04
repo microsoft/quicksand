@@ -115,6 +115,7 @@ type GuestForward struct {
 // IngressSpec exposes a guest port on a host bind address with optional source CIDR filtering.
 type IngressSpec struct {
 	ID               string   `json:"id,omitempty"`
+	InstanceID       string   `json:"instance_id,omitempty"` // server-assigned monotonic token fencing ordinary DELETEs
 	HostAddr         string   `json:"host_address"`
 	HostPort         uint16   `json:"host_port"`
 	GuestAddr        string   `json:"guest_address,omitempty"` // defaults to GuestIP

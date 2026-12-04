@@ -44,21 +44,30 @@ var ErrIngressIDExists = errors.New("ingress rule id already exists")
 // that was already fenced by a compensating removal.
 var ErrIngressOperationCanceled = errors.New("ingress add operation was canceled")
 
-// ValidateOperationID validates an optional client-supplied operation_id fencing token.
-func ValidateOperationID(opID string) error {
-	if opID == "" {
+func validateIngressToken(field, val string) error {
+	if val == "" {
 		return nil
 	}
-	if len(opID) > maxIngressOperationIDLen {
-		return fmt.Errorf("invalid operation_id: length %d exceeds maximum %d", len(opID), maxIngressOperationIDLen)
+	if len(val) > maxIngressOperationIDLen {
+		return fmt.Errorf("invalid %s: length %d exceeds maximum %d", field, len(val), maxIngressOperationIDLen)
 	}
-	for i := 0; i < len(opID); i++ {
-		b := opID[i]
+	for i := 0; i < len(val); i++ {
+		b := val[i]
 		if b < 0x21 || b > 0x7e {
-			return fmt.Errorf("invalid operation_id %q: must contain printable non-whitespace ASCII", opID)
+			return fmt.Errorf("invalid %s %q: must contain printable non-whitespace ASCII", field, val)
 		}
 	}
 	return nil
+}
+
+// ValidateOperationID validates an optional client-supplied operation_id fencing token.
+func ValidateOperationID(opID string) error {
+	return validateIngressToken("operation_id", opID)
+}
+
+// ValidateInstanceID validates an optional server-assigned instance_id fencing token.
+func ValidateInstanceID(instanceID string) error {
+	return validateIngressToken("instance_id", instanceID)
 }
 
 type pendingIngress struct {
@@ -256,6 +265,9 @@ func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec,
 	spec.PolicyGeneration = 0
 	opID := spec.OperationID
 	spec.OperationID = ""
+	if spec.InstanceID != "" {
+		return IngressSpec{}, errors.New("instance_id is server-assigned")
+	}
 	if err := ValidateOperationID(opID); err != nil {
 		return IngressSpec{}, err
 	}
@@ -314,6 +326,7 @@ func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec,
 	}
 
 	spec.ID = id
+	spec.InstanceID = strconv.FormatUint(tok, 10)
 	spec.Protocol = proto
 	spec.HostAddr = parsedHost.String()
 	spec.GuestAddr = guestIP.String()
@@ -418,27 +431,33 @@ func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec,
 // Remove stops the ingress listener with the given id and closes all of its active
 // connections/sessions. Rejects reserved "_quicksand_" internal rules.
 func (m *IngressManager) Remove(id string) error {
-	return m.RemoveWithOptions(id, 0, "", false)
+	return m.RemoveWithOptions(id, 0, "", false, "")
 }
 
 // RemoveWithGeneration stops the ingress listener with the given id, optionally
 // fencing removal on expectedGen (when > 0) so a stale policy-managed DELETE
 // cannot remove a listener owned by a newer policy generation.
 func (m *IngressManager) RemoveWithGeneration(id string, expectedGen uint64) error {
-	return m.RemoveWithOptions(id, expectedGen, "", false)
+	return m.RemoveWithOptions(id, expectedGen, "", false, "")
 }
 
 // RemoveWithOptions stops the ingress listener with the given id, optionally
-// fencing removal on expectedGen (> 0) and recording opID in the canceled-op
-// set so a delayed POST /ingress that has not yet reserved m.pending[id] is
-// rejected without binding a port. When matchOpOnly is true, only a pending or
-// published listener created by opID is removed (leaving any pre-existing rule
-// with the same id untouched).
-func (m *IngressManager) RemoveWithOptions(id string, expectedGen uint64, opID string, matchOpOnly bool) error {
+// fencing removal on expectedGen (> 0), expectedInstanceID (when non-empty),
+// and recording opID in the canceled-op set so a delayed POST /ingress that
+// has not yet reserved m.pending[id] is rejected without binding a port.
+// When expectedInstanceID is non-empty, only a published listener carrying
+// that exact server-assigned instance_id is removed (leaving any replacement
+// listener or unrelated pending add for the same id untouched). When
+// matchOpOnly is true, only a pending or published listener created by opID
+// is removed.
+func (m *IngressManager) RemoveWithOptions(id string, expectedGen uint64, opID string, matchOpOnly bool, expectedInstanceID string) error {
 	if strings.HasPrefix(id, InternalIngressPrefix) {
 		return fmt.Errorf("%w: %s", ErrReservedIngressID, id)
 	}
 	if err := ValidateOperationID(opID); err != nil {
+		return err
+	}
+	if err := ValidateInstanceID(expectedInstanceID); err != nil {
 		return err
 	}
 	if matchOpOnly && opID == "" {
@@ -451,15 +470,26 @@ func (m *IngressManager) RemoveWithOptions(id string, expectedGen uint64, opID s
 		if opID != "" {
 			m.recordCanceledOpLocked(opID)
 		}
-		// Fence any matching in-flight add() for this ID so it cannot publish
-		// after this removal completes (even when not yet in m.rules).
-		if p, inFlight := m.pending[id]; inFlight && (!matchOpOnly || p.opID == opID) {
-			delete(m.pending, id)
-		}
-		if cur, exists := m.rules[id]; exists && (!matchOpOnly || cur.opID == opID) {
-			entry = cur
-			ok = true
-			delete(m.rules, id)
+		if expectedInstanceID != "" {
+			// Instance-scoped DELETE targets a specific published listener
+			// instance and must never cancel an unrelated pending add or close
+			// a replacement listener that reused the same id.
+			if cur, exists := m.rules[id]; exists && cur.spec.InstanceID == expectedInstanceID && (!matchOpOnly || cur.opID == opID) {
+				entry = cur
+				ok = true
+				delete(m.rules, id)
+			}
+		} else {
+			// Fence any matching in-flight add() for this ID so it cannot publish
+			// after this removal completes (even when not yet in m.rules).
+			if p, inFlight := m.pending[id]; inFlight && (!matchOpOnly || p.opID == opID) {
+				delete(m.pending, id)
+			}
+			if cur, exists := m.rules[id]; exists && (!matchOpOnly || cur.opID == opID) {
+				entry = cur
+				ok = true
+				delete(m.rules, id)
+			}
 		}
 		m.mu.Unlock()
 	}

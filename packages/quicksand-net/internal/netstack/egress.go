@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -173,6 +174,8 @@ type EgressHandler struct {
 	nat64CacheTTL  time.Duration
 	nat64Known     bool
 	nat64Inflight  *nat64ProbeCall
+
+	lastGuestFwdErrLog atomic.Int64
 }
 
 // EgressOptions configures resource limits and dial overrides for EgressHandler.
@@ -720,15 +723,18 @@ func (h *EgressHandler) proxyGuestForward(r *tcp.ForwarderRequest, fwd GuestForw
 		// completing guest connect().
 		var upstream net.Conn
 		var err error
+		var target string
 		fwdCtx, fwdCancel := context.WithTimeout(h.baseCtx, h.upstreamDialTimeout)
 		if strings.HasPrefix(fwd.HostAddr, "unix:") {
+			target = fwd.HostAddr
 			upstream, err = h.dialCtx(fwdCtx, "unix", strings.TrimPrefix(fwd.HostAddr, "unix:"))
 		} else {
-			target := net.JoinHostPort(fwd.HostAddr, strconv.Itoa(int(fwd.HostPort)))
+			target = net.JoinHostPort(fwd.HostAddr, strconv.Itoa(int(fwd.HostPort)))
 			upstream, err = h.dialCtx(fwdCtx, "tcp", target)
 		}
 		fwdCancel()
 		if err != nil {
+			h.logGuestFwdDialErr(fwd.GuestIP, fwd.GuestPort, target, err)
 			return
 		}
 		defer upstream.Close()
@@ -743,6 +749,17 @@ func (h *EgressHandler) proxyGuestForward(r *tcp.ForwarderRequest, fwd GuestForw
 		defer guestConn.Close()
 		spliceBidirectional(guestConn, upstream)
 	}()
+}
+
+func (h *EgressHandler) logGuestFwdDialErr(guestIP string, guestPort uint16, target string, err error) {
+	now := time.Now().UnixNano()
+	prev := h.lastGuestFwdErrLog.Load()
+	if prev != 0 && now-prev < int64(time.Second) {
+		return
+	}
+	if h.lastGuestFwdErrLog.CompareAndSwap(prev, now) {
+		log.Printf("quicksand-net: guest forward %s:%d -> %s dial failed: %v", guestIP, guestPort, target, err)
+	}
 }
 
 func (h *EgressHandler) proxyDirectTCP(
@@ -1858,11 +1875,18 @@ func (h *EgressHandler) proxyInspectedHTTP(
 		var stopPeek atomic.Bool
 		var peekDone chan struct{}
 		guestAbortCh := make(chan struct{}, 1)
+		watcherDegradedCh := make(chan struct{}, 1)
 
 		// When no request upload is reading guestBR, watch for immediate guest TCP
 		// resets (RST) both while waiting for the first final response headers and
 		// while streaming the response body, without treating a legitimate half-close
 		// (FIN/EOF) or pipelined next request as a disconnect.
+		//
+		// Always peek past any already-buffered pipelined request bytes
+		// (guestBR.Buffered()+1) so Peek blocks on guestConn.Read instead of
+		// returning immediately from buffered data. If guestBR fills up with
+		// pipelined bytes (leaving no room to probe guestConn without consuming the
+		// stream), signal watcherDegradedCh so the header wait arms a bounded timer.
 		startGuestResetWatcher := func() {
 			if peekDone != nil {
 				return
@@ -1870,14 +1894,36 @@ func (h *EgressHandler) proxyInspectedHTTP(
 			peekDone = make(chan struct{})
 			go func() {
 				defer close(peekDone)
-				_, perr := guestBR.Peek(1)
-				if perr != nil && !stopPeek.Load() && !errors.Is(perr, io.EOF) && !isNetTimeout(perr) {
+				for !stopPeek.Load() {
+					want := guestBR.Buffered() + 1
+					if want > guestBR.Size() {
+						select {
+						case watcherDegradedCh <- struct{}{}:
+						default:
+						}
+						return
+					}
+					_, perr := guestBR.Peek(want)
+					if perr == nil {
+						continue
+					}
+					if stopPeek.Load() || isNetTimeout(perr) || errors.Is(perr, io.EOF) {
+						return
+					}
+					if errors.Is(perr, bufio.ErrBufferFull) {
+						select {
+						case watcherDegradedCh <- struct{}{}:
+						default:
+						}
+						return
+					}
 					guestAborted.Store(true)
 					_ = upstream.Close()
 					select {
 					case guestAbortCh <- struct{}{}:
 					default:
 					}
+					return
 				}
 			}()
 		}
@@ -1966,6 +2012,16 @@ func (h *EgressHandler) proxyInspectedHTTP(
 			case <-guestAbortCh:
 				abortConn()
 				return
+			case <-watcherDegradedCh:
+				watcherDegradedCh = nil
+				if respTimer == nil {
+					fallback := h.responseBodyIdleTimeout
+					if fallback <= 0 {
+						fallback = httpKeepAliveTimeout
+					}
+					respTimer = time.NewTimer(fallback)
+					respTimeoutCh = respTimer.C
+				}
 			case <-respTimeoutCh:
 				abortConn()
 				return

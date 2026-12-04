@@ -296,7 +296,12 @@ func (c *ControlServer) handleIngressByID(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
-	if err := c.ingress.RemoveWithOptions(id, expectedGen, opID, matchOpOnly); err != nil {
+	instanceID := query.Get("instance_id")
+	if err := ValidateInstanceID(instanceID); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := c.ingress.RemoveWithOptions(id, expectedGen, opID, matchOpOnly, instanceID); err != nil {
 		status := http.StatusNotFound
 		switch {
 		case errors.Is(err, ErrReservedIngressID):

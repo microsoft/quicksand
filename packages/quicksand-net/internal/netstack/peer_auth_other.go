@@ -7,7 +7,10 @@ import (
 	"net"
 )
 
-func verifyQemuPeer(conn net.Conn, _ int) error {
+func verifyQemuPeer(conn net.Conn, expectedParentPID int) error {
+	if expectedParentPID > 0 {
+		return fmt.Errorf("peer process verification is not supported on this platform (expected parent pid %d)", expectedParentPID)
+	}
 	switch c := conn.(type) {
 	case *net.UnixConn:
 		return nil

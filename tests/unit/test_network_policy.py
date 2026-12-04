@@ -1626,7 +1626,7 @@ class TestRound6Hardening:
             assert exc_info.value.status_code == 409
             assert {b.id for b in await stack.list_ingress()} == {"web"}
 
-            # 3. Verify normal remove_ingress passes the current policy_generation query param.
+            # 3. Verify normal remove_ingress passes both policy_generation and instance_id.
             seen_paths: list[str] = []
             orig_request = stack._request
 
@@ -1639,7 +1639,10 @@ class TestRound6Hardening:
             monkeypatch.setattr(stack, "_request", _spy_request)
             current_gen = await stack.get_policy_generation()
             await stack.remove_ingress("web")
-            assert f"DELETE /ingress/web?policy_generation={current_gen}" in seen_paths
+            assert any(
+                p.startswith(f"DELETE /ingress/web?policy_generation={current_gen}&instance_id=")
+                for p in seen_paths
+            ), seen_paths
             assert await stack.list_ingress() == []
         finally:
             stack.stop()
@@ -3297,3 +3300,179 @@ class TestRound6Hardening:
             assert await stack.list_ingress() == []
         finally:
             stack.stop()
+
+    @pytest.mark.asyncio
+    async def test_add_ingress_explicit_id_cancelled_during_recovery_retains_pending_removal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Explicit-ID add_ingress cancelled during transport recovery retains op_id rollback."""
+        import asyncio
+
+        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "explicit-cancel")
+        stack._control_addr = "127.0.0.1:1"
+        stack._committed_policy_generation = 1
+
+        list_entered = asyncio.Event()
+        delete_paths: list[str] = []
+
+        async def _fake_request(
+            method: str, path: str, *, json_body: dict[str, object] | None = None
+        ):
+            if method == "POST" and path == "/ingress":
+                raise TimeoutError("lost response after server committed")
+            if method == "GET" and path == "/ingress":
+                list_entered.set()
+                await asyncio.sleep(10)
+            if method == "DELETE":
+                delete_paths.append(path)
+                return {"status": "removed"}
+            return {"ingress": []}
+
+        monkeypatch.setattr(stack, "_request", _fake_request)
+
+        task = asyncio.create_task(
+            stack.add_ingress(IngressRule(id="web", guest_port=8000, host_port=0))
+        )
+        await list_entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # Cancellation during _list_all_ingress() must leave ("web", op_id) queued.
+        assert stack.pending_ingress_removals == frozenset({"web"})
+
+        # Next operation reconciles via operation_id + match_operation=1 and clears pending state.
+        async def _reconcile_request(
+            method: str, path: str, *, json_body: dict[str, object] | None = None
+        ):
+            if method == "DELETE":
+                delete_paths.append(path)
+                return {"status": "removed"}
+            if method == "GET" and path == "/ingress":
+                return {"ingress": []}
+            return {}
+
+        monkeypatch.setattr(stack, "_request", _reconcile_request)
+        assert await stack.list_ingress() == []
+        assert stack.pending_ingress_removals == frozenset()
+        assert len(delete_paths) == 1
+        assert delete_paths[0].startswith("/ingress/web?operation_id=op-")
+        assert delete_paths[0].endswith("&match_operation=1")
+
+    @pytest.mark.asyncio
+    async def test_live_sidecar_delayed_delete_fenced_by_instance_id_on_id_reuse(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Delayed DELETE after retry + ID reuse at same generation cannot close replacement."""
+        from quicksand_core.host.netstack import _NetStackHTTPError
+        from quicksand_net import get_binary_path
+
+        try:
+            binary = get_binary_path()
+        except FileNotFoundError:
+            if os.environ.get("QUICKSAND_NET_REQUIRE_LIVE") == "1":
+                raise
+            pytest.skip("quicksand-net binary not built in this environment")
+
+        # Start with a boot-time "web" listener to also verify readiness populates instance_id.
+        stack = HostNetStack(
+            NetworkPolicy([IngressRule(id="web", guest_port=8000, host_port=0)]),
+            tmp_path / "inst-fence",
+            binary_path=binary,
+        )
+        stack.start()
+        try:
+            real_request = stack._request
+            delayed_delete_paths: list[str] = []
+
+            async def _drop_first_delete(
+                method: str, path: str, *, json_body: dict[str, object] | None = None
+            ):
+                if (
+                    method == "DELETE"
+                    and path.startswith("/ingress/web")
+                    and not delayed_delete_paths
+                ):
+                    delayed_delete_paths.append(path)
+                    raise TimeoutError("DELETE /ingress/web delayed in flight")
+                return await real_request(method, path, json_body=json_body)
+
+            monkeypatch.setattr(stack, "_request", _drop_first_delete)
+
+            # 1. First remove_ingress("web") times out while carrying boot listener's instance_id.
+            with pytest.raises(TimeoutError, match="delayed in flight"):
+                await stack.remove_ingress("web")
+            assert len(delayed_delete_paths) == 1
+            assert "&instance_id=" in delayed_delete_paths[0]
+
+            # 2. Retry removes the original listener cleanly, and add_ingress reuses id="web"
+            #    at the exact same policy generation.
+            monkeypatch.setattr(stack, "_request", real_request)
+            await stack.remove_ingress("web")
+            replacement = await stack.add_ingress(
+                IngressRule(id="web", guest_port=8001, host_port=0)
+            )
+            assert replacement.id == "web"
+            assert replacement.guest_port == 8001
+
+            # 3. Replay the delayed first DELETE directly against the live sidecar:
+            #    must return 404 and leave the replacement "web" listener intact.
+            with pytest.raises(_NetStackHTTPError) as exc_info:
+                await real_request("DELETE", delayed_delete_paths[0])
+            assert exc_info.value.status_code == 404
+            live = await stack.list_ingress()
+            assert len(live) == 1
+            assert live[0].id == "web"
+            assert live[0].host_port == replacement.host_port
+            assert live[0].guest_port == 8001
+        finally:
+            stack.stop()
+
+    @pytest.mark.asyncio
+    async def test_unscoped_timed_out_delete_blocks_same_generation_id_reuse(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Timed-out unscoped DELETE blocks reusing the ID until generation advances."""
+        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "unscoped-del")
+        stack._control_addr = "127.0.0.1:1"
+        stack._committed_policy_generation = 1
+        gen = [1]
+
+        async def _fake_request(
+            method: str, path: str, *, json_body: dict[str, object] | None = None
+        ):
+            if method == "DELETE" and path.startswith("/ingress/ghost"):
+                raise TimeoutError("unscoped DELETE timed out")
+            if method == "GET" and path == "/policy":
+                return {"generation": gen[0]}
+            if method == "PUT" and path == "/policy":
+                assert json_body is not None
+                raw_gen = json_body["generation"]
+                assert isinstance(raw_gen, int)
+                gen[0] = raw_gen
+                return {"status": "updated", "generation": gen[0]}
+            if method == "POST" and path == "/ingress":
+                return {
+                    "id": "ghost",
+                    "instance_id": "9",
+                    "host_address": "127.0.0.1",
+                    "host_port": 18888,
+                    "guest_address": "10.0.2.15",
+                    "guest_port": 8080,
+                    "protocol": "tcp",
+                }
+            return {"ingress": []}
+
+        monkeypatch.setattr(stack, "_request", _fake_request)
+
+        with pytest.raises(TimeoutError, match="unscoped DELETE timed out"):
+            await stack.remove_ingress("ghost")
+
+        # Same generation: reusing "ghost" must be refused until generation advances.
+        with pytest.raises(RuntimeError, match="unscoped DELETE may still be in flight"):
+            await stack.add_ingress(IngressRule(id="ghost", guest_port=8080, host_port=0))
+
+        # Advancing policy generation fences the delayed DELETE and allows reuse.
+        await stack.update_policy(NetworkPolicy.MOUNTS_ONLY)
+        binding = await stack.add_ingress(IngressRule(id="ghost", guest_port=8080, host_port=0))
+        assert binding.id == "ghost"

@@ -288,6 +288,14 @@ class HostNetStack:
         # Tracks listener IDs -> operation_id whose compensating DELETE after a
         # cancelled/failed add_ingress() has not yet been confirmed by the sidecar.
         self._pending_ingress_removals: dict[str, str] = {}
+        # Maps live ingress rule_id -> server-assigned monotonic instance_id so
+        # ordinary DELETEs target only a specific listener instance and a delayed
+        # DELETE cannot close a replacement listener that reuses the same ID.
+        self._ingress_instance_ids: dict[str, str] = {}
+        # Tracks rule IDs that had an unacknowledged DELETE sent without an
+        # instance_id fence as rule_id -> policy_generation used on DELETE;
+        # blocks reusing rule_id at the same generation until generation advances.
+        self._uncertain_unscoped_delete_gens: dict[str, int] = {}
         self._committed_policy_generation: int = 0
         self._attempted_policy_generation: int = 0
         self._pending_policies: dict[int, NetworkPolicy] = {}
@@ -382,6 +390,7 @@ class HostNetStack:
             try:
                 await self._request("DELETE", self._rollback_ingress_path(rid, op_id))
                 self._pending_ingress_removals.pop(rid, None)
+                self._ingress_instance_ids.pop(rid, None)
             except _NetStackHTTPError as exc:
                 if exc.status_code == 404:
                     self._pending_ingress_removals.pop(rid, None)
@@ -530,6 +539,9 @@ class HostNetStack:
                     raise RuntimeError("HostNetStack was stopped during startup")
                 if network == "unix" and self._socket_path is not None:
                     self._socket_owned = True
+                raw_ingress = ready.get("ingress")
+                if isinstance(raw_ingress, list):
+                    self._record_ingress_instance_ids(raw_ingress, replace=True)
                 self._endpoint = NetStackEndpoint(network=network, address=addr)
                 self._control_addr = ctrl
                 needs_cleanup = False
@@ -796,6 +808,24 @@ class HostNetStack:
         # PUT /policy may still commit afterwards.
         for gen in [g for g in self._pending_policies if g <= observed]:
             del self._pending_policies[gen]
+        for rid, del_gen in list(self._uncertain_unscoped_delete_gens.items()):
+            if observed > del_gen:
+                del self._uncertain_unscoped_delete_gens[rid]
+
+    def _record_ingress_instance_ids(self, items: list[Any], *, replace: bool = False) -> None:
+        """Record server-assigned listener instance IDs from sidecar JSON payloads."""
+        extracted: dict[str, str] = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            rid = item.get("id")
+            inst_id = item.get("instance_id")
+            if isinstance(rid, str) and rid and isinstance(inst_id, str) and inst_id:
+                extracted[rid] = inst_id
+        if replace:
+            self._ingress_instance_ids = extracted
+        else:
+            self._ingress_instance_ids.update(extracted)
 
     async def _reconcile_pending_policy(self) -> None:
         """Reconcile local policy state after an unacknowledged ``PUT /policy``."""
@@ -918,6 +948,8 @@ class HostNetStack:
         """Return all active sidecar listeners, including internal bindings."""
         data = await self._request("GET", "/ingress")
         items = data.get("ingress", []) if isinstance(data, dict) else []
+        if isinstance(items, list):
+            self._record_ingress_instance_ids(items, replace=True)
         return [IngressBinding.model_validate(item) for item in items]
 
     async def update_policy(self, policy: NetworkPolicy) -> None:
@@ -1134,14 +1166,26 @@ class HostNetStack:
                         self._uncertain_ingress_ops[old_id] = _UncertainIngressOp(
                             "absent", next_gen
                         )
+                        inst_id = self._ingress_instance_ids.get(old_id, "")
+                        del_params = [f"policy_generation={next_gen}"]
+                        if inst_id:
+                            del_params.append(f"instance_id={urllib.parse.quote(inst_id, safe='')}")
                         try:
                             await self._request(
                                 "DELETE",
-                                f"/ingress/{encoded}?policy_generation={next_gen}",
+                                f"/ingress/{encoded}?{'&'.join(del_params)}",
                             )
                         except _NetStackHTTPError:
                             self._uncertain_ingress_ops.pop(old_id, None)
                             raise
+                        except BaseException:
+                            if not inst_id:
+                                self._uncertain_unscoped_delete_gens[old_id] = max(
+                                    self._uncertain_unscoped_delete_gens.get(old_id, 0), next_gen
+                                )
+                            raise
+                        if inst_id and self._ingress_instance_ids.get(old_id) == inst_id:
+                            del self._ingress_instance_ids[old_id]
                         self._uncertain_ingress_ops.pop(old_id, None)
                         live_by_id.pop(old_id, None)
                         self._policy_ingress.pop(old_id, None)
@@ -1176,7 +1220,7 @@ class HostNetStack:
                         )
                         self._warn_open_ingress(new_rule, new_id)
                         try:
-                            await self._request(
+                            created_data = await self._request(
                                 "POST",
                                 "/ingress",
                                 json_body=_serialize_ingress(
@@ -1189,6 +1233,7 @@ class HostNetStack:
                             self._managed_policy_ids.discard(new_id)
                             self._uncertain_ingress_ops.pop(new_id, None)
                             raise
+                        self._record_ingress_instance_ids([created_data])
                         self._uncertain_ingress_ops.pop(new_id, None)
                         self._policy_ingress[new_id] = new_rule
                     # Preserve declaration order in _policy_ingress.
@@ -1228,21 +1273,34 @@ class HostNetStack:
                 await self._reconcile_pending_removals()
             generated_id = not rule.id
             effective_id = rule.id or f"ing-{secrets.token_hex(6)}"
+            del_gen = self._uncertain_unscoped_delete_gens.get(effective_id)
+            if del_gen is not None:
+                if self._committed_policy_generation <= del_gen and self._control_addr is not None:
+                    observed = await self.get_policy_generation()
+                    self._apply_observed_generation(observed)
+                    del_gen = self._uncertain_unscoped_delete_gens.get(effective_id)
+                if del_gen is not None:
+                    raise RuntimeError(
+                        f"Cannot reuse ingress rule id {effective_id!r} while an unscoped "
+                        "DELETE may still be in flight at the current policy generation; "
+                        "call update_policy() to advance the policy generation first."
+                    )
             op_id = f"op-{secrets.token_hex(8)}"
             self._warn_open_ingress(rule, effective_id)
             rollback_path = self._rollback_ingress_path(effective_id, op_id)
             payload = _serialize_ingress(rule, rule_id=effective_id, operation_id=op_id)
             binding: IngressBinding | None = None
-            # Track pending rollback before issuing POST: because rollback DELETE
-            # passes operation_id + match_operation=1, it fences delayed unreserved
-            # POSTs and deletes only a listener created by this operation without
-            # ever touching a pre-existing caller binding with the same explicit ID.
-            if generated_id:
-                self._pending_ingress_removals[effective_id] = op_id
+            # Track pending rollback unconditionally before issuing POST: because
+            # rollback DELETE passes operation_id + match_operation=1, it fences
+            # delayed unreserved POSTs and deletes only a listener created by this
+            # operation without ever touching a pre-existing caller binding with
+            # the same explicit ID — even if cancelled during exception recovery.
+            self._pending_ingress_removals[effective_id] = op_id
             post_task = asyncio.ensure_future(self._request("POST", "/ingress", json_body=payload))
             try:
                 data = await asyncio.shield(post_task)
                 binding = IngressBinding.model_validate(data)
+                self._record_ingress_instance_ids([data])
                 self._pending_ingress_removals.pop(effective_id, None)
             except asyncio.CancelledError:
                 # Shield POST to its definitive outcome so we know whether we
@@ -1270,8 +1328,10 @@ class HostNetStack:
                         with contextlib.suppress(BaseException):
                             await asyncio.shield(del_task)
                     del_exc: BaseException | None = None
+                    deleted_by_rollback = False
                     try:
                         del_task.result()
+                        deleted_by_rollback = True
                     except _NetStackHTTPError as exc:
                         if exc.status_code != 404:
                             del_exc = exc
@@ -1279,6 +1339,8 @@ class HostNetStack:
                         del_exc = exc
                     if del_exc is None:
                         self._pending_ingress_removals.pop(effective_id, None)
+                        if deleted_by_rollback:
+                            self._ingress_instance_ids.pop(effective_id, None)
                     else:
                         self._pending_ingress_removals[effective_id] = op_id
                         logger.error(
@@ -1317,8 +1379,10 @@ class HostNetStack:
                     # to fence any unreserved/pending POST for op_id and remove a
                     # listener created by op_id without touching a pre-existing rule.
                     del_exc: BaseException | None = None
+                    deleted_by_rollback = False
                     try:
                         await self._request("DELETE", rollback_path)
+                        deleted_by_rollback = True
                     except _NetStackHTTPError as derr:
                         if derr.status_code != 404:
                             del_exc = derr
@@ -1326,6 +1390,8 @@ class HostNetStack:
                         del_exc = derr
                     if del_exc is None:
                         self._pending_ingress_removals.pop(effective_id, None)
+                        if deleted_by_rollback:
+                            self._ingress_instance_ids.pop(effective_id, None)
                     else:
                         self._pending_ingress_removals[effective_id] = op_id
                     if live_match is None:
@@ -1352,6 +1418,7 @@ class HostNetStack:
         is_extra: bool,
         keep_ownership_tombstone: bool = False,
         observed_gen: int = 0,
+        expected_instance_id: str = "",
     ) -> None:
         """Remove a listener from local cached snapshots after confirmed deletion/absence.
 
@@ -1378,6 +1445,11 @@ class HostNetStack:
             self._policy = _with_ingress(self._policy, tuple(self._policy_ingress.values()))
         self._pending_ingress_removals.pop(rule_id, None)
         self._uncertain_extra_removals.pop(rule_id, None)
+        if (
+            not expected_instance_id
+            or self._ingress_instance_ids.get(rule_id) == expected_instance_id
+        ):
+            self._ingress_instance_ids.pop(rule_id, None)
 
     async def remove_ingress(self, rule_id: str) -> None:
         """Close and remove an active ingress listener by ID."""
@@ -1394,12 +1466,15 @@ class HostNetStack:
                 self._apply_observed_generation(gen)
             is_extra = any(r.id == rule_id for r in self._extra_ingress)
             pending_op_id = self._pending_ingress_removals.get(rule_id)
+            inst_id = "" if pending_op_id else self._ingress_instance_ids.get(rule_id, "")
             for attempt in range(3):
                 params: list[str] = []
                 if gen > 0:
                     params.append(f"policy_generation={gen}")
                 if pending_op_id:
                     params.append(f"operation_id={urllib.parse.quote(pending_op_id, safe='')}")
+                if inst_id:
+                    params.append(f"instance_id={urllib.parse.quote(inst_id, safe='')}")
                 path = f"/ingress/{encoded}?{'&'.join(params)}" if params else f"/ingress/{encoded}"
                 try:
                     await self._request("DELETE", path)
@@ -1425,9 +1500,14 @@ class HostNetStack:
                             is_extra=is_extra,
                             keep_ownership_tombstone=True,
                             observed_gen=gen,
+                            expected_instance_id=inst_id,
                         )
                     raise
                 except BaseException:
+                    if not inst_id:
+                        self._uncertain_unscoped_delete_gens[rule_id] = max(
+                            self._uncertain_unscoped_delete_gens.get(rule_id, 0), gen
+                        )
                     if is_extra:
                         self._uncertain_extra_removals[rule_id] = max(
                             self._uncertain_extra_removals.get(rule_id, 0), gen
@@ -1447,7 +1527,9 @@ class HostNetStack:
                                 "absent", gen
                             )
                     raise
-            self._clear_local_ingress_state(rule_id, is_extra=is_extra, observed_gen=gen)
+            self._clear_local_ingress_state(
+                rule_id, is_extra=is_extra, observed_gen=gen, expected_instance_id=inst_id
+            )
 
     async def list_ingress(self) -> list[IngressBinding]:
         """Return active user-facing ingress listeners."""

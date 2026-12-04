@@ -247,15 +247,26 @@ class Sandbox(
             ):
                 raise RuntimeError("Sandbox was stopped during start()") from None
             # Caller itself was cancelled: cancel the boot task and wait for its
-            # cleanup to complete before propagating CancelledError.
+            # cleanup to complete before propagating CancelledError. If boot_task
+            # already succeeded before cancellation arrived, tear down the running
+            # sandbox before raising so __aenter__ never leaks a live VM.
             self._launch_cancelled.set()
             if not boot_task.done():
                 boot_task.cancel()
             while not boot_task.done():
                 with contextlib.suppress(BaseException):
                     await asyncio.shield(boot_task)
-            with contextlib.suppress(BaseException):
-                boot_task.exception()
+            boot_succeeded = not boot_task.cancelled() and boot_task.exception() is None
+            if self._boot_task is boot_task:
+                self._boot_task = None
+            self._starting = False
+            if boot_succeeded or self._stop_task is not None or self._has_active_resources():
+                stop_task = self._start_stop_task(auto_save=False)
+                while not stop_task.done():
+                    with contextlib.suppress(BaseException):
+                        await asyncio.shield(stop_task)
+                with contextlib.suppress(BaseException):
+                    stop_task.exception()
             raise
         finally:
             if boot_task.done():

@@ -1924,3 +1924,39 @@ class TestInProcessHardening:
 
         assert registered_fds == [1500]
         mock_read.assert_called_once_with(1500, 256)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX Unix SMB subprocess test")
+    def test_unix_server_add_share_resolves_relative_host_path(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Relative Mount/add_share paths resolve in the caller cwd, not child socket_dir."""
+        import json
+
+        caller_dir = tmp_path / "caller-workspace"
+        caller_dir.mkdir()
+        (caller_dir / "sentinel.txt").write_text("from-caller")
+        monkeypatch.chdir(caller_dir)
+
+        srv = QuicksandSMBUnixServer()
+        srv.start()
+        try:
+            dot_share = srv.add_share(".", readonly=True)
+            sub_share = srv.add_share("./nested/sub", readonly=False)
+
+            assert srv._config_path is not None
+            raw_cfg = json.loads(srv._config_path.read_text(encoding="utf-8"))
+            shares_cfg = raw_cfg["shares"]
+            dot_resolved = str(caller_dir.resolve())
+            sub_resolved = str((caller_dir / "nested" / "sub").resolve())
+
+            assert shares_cfg[dot_share]["host_path"] == dot_resolved
+            assert shares_cfg[sub_share]["host_path"] == sub_resolved
+            assert srv._socket_dir is not None
+            assert shares_cfg[dot_share]["host_path"] != str(srv._socket_dir.resolve())
+            assert (caller_dir / "nested" / "sub").is_dir()
+
+            shares_by_name = {s["share_name"]: s["host_path"] for s in srv.list_shares()}
+            assert shares_by_name[dot_share] == dot_resolved
+            assert shares_by_name[sub_share] == sub_resolved
+        finally:
+            srv.stop()
