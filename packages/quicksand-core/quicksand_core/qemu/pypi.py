@@ -400,7 +400,11 @@ def _is_cached_pypi_dir_ready(image_dir: Path, *, expected_arch: str) -> bool:
         manifest = LocalImageManifest.model_validate(data)
     except (OSError, ValueError, ValidationError):
         return False
-    return manifest.arch == expected_arch
+    return (
+        manifest.version == LOCAL_IMAGE_VERSION
+        and manifest.arch == expected_arch
+        and manifest.kernel == QUICKSAND_KERNEL
+    )
 
 
 def _latest_pointer_path(cache_root: Path, package: str, target_arch: str) -> Path:

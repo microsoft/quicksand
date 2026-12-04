@@ -652,11 +652,25 @@ class TestImageResolverPypi:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         class _KeyErrorDist:
-            version = "1.0.0"
-
             @property
             def name(self) -> str:
                 raise KeyError("Name")
+
+            @property
+            def version(self) -> str:
+                raise KeyError("Version")
+
+        class _MissingVersionDist:
+            name = "quicksand-alpine"
+
+            @property
+            def version(self) -> str:
+                raise KeyError("Version")
+
+        class _MissingMetadataDist:
+            @property
+            def name(self) -> str:
+                raise FileNotFoundError("METADATA")
 
         broken_eps = [
             SimpleNamespace(
@@ -669,13 +683,26 @@ class TestImageResolverPypi:
                 dist=_KeyErrorDist(),
                 load=lambda: None,
             ),
+            SimpleNamespace(
+                name="other-missing-metadata",
+                dist=_MissingMetadataDist(),
+                load=lambda: None,
+            ),
+            SimpleNamespace(
+                name="alpine-missing-ver",
+                dist=_MissingVersionDist(),
+                load=lambda: None,
+            ),
         ]
         monkeypatch.setattr(
             "quicksand_core.qemu.image_resolver.entry_points",
             lambda group="": broken_eps if group == "quicksand.images" else [],
         )
-        assert ImageResolver._resolve_package_by_name("quicksand-alpine") is None
-        assert ImageResolver._resolve_installed_pypi_package("quicksand-alpine") is None
+        assert ImageResolver._resolve_package_by_name("quicksand-ubuntu") is None
+        assert (
+            ImageResolver._resolve_installed_pypi_package("quicksand-alpine", version="1.0.0")
+            is None
+        )
 
     def test_installed_pypi_load_file_not_found_propagates(
         self, monkeypatch: pytest.MonkeyPatch
@@ -707,13 +734,31 @@ class TestImageResolverPypi:
         (bad_version_dir / ".complete").write_text("", encoding="utf-8")
         (bad_version_dir / "image.qcow2").write_bytes(b"q")
 
-        # Non-object manifest JSON must be rejected.
-        (bad_version_dir / "manifest.json").write_text("[]", encoding="utf-8")
-        assert _is_cached_pypi_dir_ready(bad_version_dir, expected_arch="arm64") is False
-
-        # Schema-incomplete manifest JSON must also be rejected.
-        (bad_version_dir / "manifest.json").write_text('{"arch": "arm64"}', encoding="utf-8")
-        assert _is_cached_pypi_dir_ready(bad_version_dir, expected_arch="arm64") is False
+        # Non-object, schema-incomplete, wrong-version, and missing-kernel manifests
+        # must all be rejected.
+        for bad_manifest in (
+            "[]",
+            json.dumps({"arch": "arm64"}),
+            json.dumps(
+                {
+                    "version": 2,
+                    "name": "quicksand-alpine",
+                    "source": "pypi://quicksand-alpine",
+                    "arch": "arm64",
+                    "kernel": "quicksand-kernel",
+                }
+            ),
+            json.dumps(
+                {
+                    "version": 1,
+                    "name": "quicksand-alpine",
+                    "source": "pypi://quicksand-alpine",
+                    "arch": "arm64",
+                }
+            ),
+        ):
+            (bad_version_dir / "manifest.json").write_text(bad_manifest, encoding="utf-8")
+            assert _is_cached_pypi_dir_ready(bad_version_dir, expected_arch="arm64") is False
 
         def _offline(request: httpx.Request) -> httpx.Response:
             raise httpx.ConnectError("offline")

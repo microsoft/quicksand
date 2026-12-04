@@ -1073,16 +1073,16 @@ class ImageResolver:
     # =================================================================
 
     @staticmethod
-    def _entry_point_dist_name(ep: EntryPoint) -> str | None:
-        """Safely read an entry point's distribution name (tolerates missing metadata)."""
+    def _entry_point_dist_attr(ep: EntryPoint, attr: str) -> str | None:
+        """Safely read a string metadata attribute from an entry point's distribution."""
         dist = getattr(ep, "dist", None)
         if dist is None:
             return None
         try:
-            name = getattr(dist, "name", None)
-        except KeyError:
+            value = getattr(dist, attr, None)
+        except (KeyError, FileNotFoundError):
             return None
-        return name if isinstance(name, str) else None
+        return value if isinstance(value, str) else None
 
     @classmethod
     def _matching_package_entry_points(
@@ -1098,7 +1098,7 @@ class ImageResolver:
             dist_matches = [
                 ep
                 for ep in all_eps
-                if (dist_name := cls._entry_point_dist_name(ep)) is not None
+                if (dist_name := cls._entry_point_dist_attr(ep, "name")) is not None
                 and _normalize_package_name(dist_name) == normalized
             ]
             if len(dist_matches) == 1:
@@ -1148,11 +1148,10 @@ class ImageResolver:
 
         matches = []
         for ep in entry_points(group="quicksand.images"):
-            dist_name = cls._entry_point_dist_name(ep)
+            dist_name = cls._entry_point_dist_attr(ep, "name")
             if dist_name is None or _normalize_package_name(dist_name) != package:
                 continue
-            dist = getattr(ep, "dist", None)
-            if version is not None and (dist is None or dist.version != version):
+            if version is not None and cls._entry_point_dist_attr(ep, "version") != version:
                 continue
             matches.append(ep)
 
