@@ -7,6 +7,8 @@ import (
 	"net"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 type windowsHostResolver struct {
@@ -45,28 +47,31 @@ const (
 	dnsInfoNoRecords       = syscall.Errno(9501)
 )
 
-func (r *windowsHostResolver) LookupTXTSegments(ctx context.Context, name string) ([][]string, error) {
+func (r *windowsHostResolver) LookupWireNonAddress(ctx context.Context, name string, qtype dnsmessage.Type) (*wireDNSAnswer, error) {
+	if qtype != dnsmessage.TypeTXT {
+		return nil, errWireUnsupportedType
+	}
 	sem := r.txtSem
 	if sem == nil {
 		sem = defaultWindowsResolver.txtSem
 	}
-	return runBoundedBlockingCall(ctx, sem, func() ([][]string, error) {
+	return runBoundedBlockingCall(ctx, sem, func() (*wireDNSAnswer, error) {
 		var rec *syscall.DNSRecord
 		err := syscall.DnsQuery(name, syscall.DNS_TYPE_TEXT, 0, nil, &rec, nil)
 		if err != nil {
 			if errno, ok := err.(syscall.Errno); ok {
 				if errno == dnsInfoNoRecords {
-					return nil, nil
+					return &wireDNSAnswer{RCode: dnsmessage.RCodeSuccess}, nil
 				}
 				if errno == dnsErrorRCodeNameError {
-					return nil, &net.DNSError{Err: err.Error(), Name: name, IsNotFound: true}
+					return nil, &wireNXDOMAINError{name: name}
 				}
 			}
 			return nil, &net.DNSError{Err: err.Error(), Name: name}
 		}
 		defer syscall.DnsRecordListFree(rec, 1)
 
-		var out [][]string
+		ans := &wireDNSAnswer{RCode: dnsmessage.RCodeSuccess}
 		for p := rec; p != nil; p = p.Next {
 			// Only include Answer-section TXT records (DNSREC_ANSWER == 1).
 			if p.Type != syscall.DNS_TYPE_TEXT || p.Dw&0x3 != 1 {
@@ -75,7 +80,8 @@ func (r *windowsHostResolver) LookupTXTSegments(ctx context.Context, name string
 			d := (*syscall.DNSTXTData)(unsafe.Pointer(&p.Data[0]))
 			count := int(d.StringCount)
 			if count <= 0 {
-				out = append(out, []string{""})
+				ans.TXT = append(ans.TXT, []string{""})
+				ans.TXTTTL = append(ans.TXTTTL, p.Ttl)
 				continue
 			}
 			segs := make([]string, 0, count)
@@ -85,8 +91,17 @@ func (r *windowsHostResolver) LookupTXTSegments(ctx context.Context, name string
 				strPtr := *(**uint16)(unsafe.Add(base, i*ptrSize))
 				segs = append(segs, utf16PtrToString(strPtr))
 			}
-			out = append(out, segs)
+			ans.TXT = append(ans.TXT, segs)
+			ans.TXTTTL = append(ans.TXTTTL, p.Ttl)
 		}
-		return out, nil
+		return ans, nil
 	})
+}
+
+func (r *windowsHostResolver) LookupTXTSegments(ctx context.Context, name string) ([][]string, error) {
+	ans, err := r.LookupWireNonAddress(ctx, name, dnsmessage.TypeTXT)
+	if err != nil {
+		return nil, err
+	}
+	return ans.TXT, nil
 }

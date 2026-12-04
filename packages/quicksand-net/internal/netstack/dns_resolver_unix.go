@@ -23,11 +23,15 @@ func defaultHostResolver() HostResolver {
 	return defaultUnixResolver
 }
 
-func (r *unixHostResolver) LookupTXTSegments(ctx context.Context, name string) ([][]string, error) {
+func (r *unixHostResolver) LookupWireNonAddress(ctx context.Context, name string, qtype dnsmessage.Type) (*wireDNSAnswer, error) {
 	servers := readResolvConfServers(r.resolvConfPath)
-	ans, err := queryWireDNS(ctx, func(string) ([]string, error) {
+	return queryWireDNS(ctx, func(string) ([]string, error) {
 		return servers, nil
-	}, name, dnsmessage.TypeTXT)
+	}, name, qtype)
+}
+
+func (r *unixHostResolver) LookupTXTSegments(ctx context.Context, name string) ([][]string, error) {
+	ans, err := r.LookupWireNonAddress(ctx, name, dnsmessage.TypeTXT)
 	if err != nil {
 		return nil, err
 	}

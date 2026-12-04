@@ -5515,8 +5515,8 @@ func TestRound14Hardening(t *testing.T) {
 		if elapsed > 380*time.Millisecond {
 			t.Fatalf("dialDomainSafe exceeded shared deadline: elapsed=%v attempts=%d", elapsed, attempts.Load())
 		}
-		if attempts.Load() >= 8 {
-			t.Fatalf("expected shared deadline to stop before dialing all 8 candidates, got %d attempts", attempts.Load())
+		if attempts.Load() < 8 {
+			t.Fatalf("expected non-starving candidate budget to give all 8 candidates a turn within shared deadline, got %d attempts", attempts.Load())
 		}
 		if strings.Contains(reason, "revoked") {
 			t.Fatalf("expected dial failure reason, not policy revocation: %q", reason)
@@ -6065,5 +6065,569 @@ func TestRound15Hardening(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 		t.Fatalf("expected denied UDP dial-failed audit event, got events: %+v", eng.Policy.Events())
+	})
+}
+
+type r16WireResolver struct {
+	stubResolver
+	wireFn func(ctx context.Context, name string, qtype dnsmessage.Type) (*wireDNSAnswer, error)
+}
+
+func (r *r16WireResolver) LookupTXT(context.Context, string) ([]string, error) {
+	return nil, errors.New("unexpected fallback LookupTXT")
+}
+func (r *r16WireResolver) LookupMX(context.Context, string) ([]*net.MX, error) {
+	return nil, errors.New("unexpected fallback LookupMX")
+}
+func (r *r16WireResolver) LookupSRV(context.Context, string, string, string) (string, []*net.SRV, error) {
+	return "", nil, errors.New("unexpected fallback LookupSRV")
+}
+func (r *r16WireResolver) LookupNS(context.Context, string) ([]*net.NS, error) {
+	return nil, errors.New("unexpected fallback LookupNS")
+}
+func (r *r16WireResolver) LookupCNAME(context.Context, string) (string, error) {
+	return "", errors.New("unexpected fallback LookupCNAME")
+}
+func (r *r16WireResolver) LookupAddr(context.Context, string) ([]string, error) {
+	return nil, errors.New("unexpected fallback LookupAddr")
+}
+func (r *r16WireResolver) LookupWireNonAddress(ctx context.Context, name string, qtype dnsmessage.Type) (*wireDNSAnswer, error) {
+	return r.wireFn(ctx, name, qtype)
+}
+
+type r16FlakyListener struct {
+	mu          sync.Mutex
+	failures    int
+	accepted    bool
+	connToServe net.Conn
+	closed      bool
+	closedCh    chan struct{}
+}
+
+func (l *r16FlakyListener) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	if l.failures > 0 {
+		l.failures--
+		l.mu.Unlock()
+		return nil, errors.New("transient EMFILE accept error")
+	}
+	if !l.accepted && l.connToServe != nil {
+		l.accepted = true
+		c := l.connToServe
+		l.mu.Unlock()
+		return c, nil
+	}
+	ch := l.closedCh
+	l.mu.Unlock()
+	<-ch
+	return nil, net.ErrClosed
+}
+
+func (l *r16FlakyListener) Close() error {
+	l.mu.Lock()
+	if !l.closed {
+		l.closed = true
+		close(l.closedCh)
+	}
+	l.mu.Unlock()
+	return nil
+}
+
+func (l *r16FlakyListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1} }
+
+func TestRound16Hardening(t *testing.T) {
+	t.Run("fake_ip_ptr_allowed_under_restricted_policy_and_non_in_class_notimp", func(t *testing.T) {
+		var hostCalls atomic.Int32
+		res := &r11FuncResolver{
+			lookup: func(_ context.Context, host string) ([]net.IPAddr, error) {
+				hostCalls.Add(1)
+				if normalizeDomain(host) == "allowed.example" {
+					return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+				}
+				return nil, &net.DNSError{Name: host, IsNotFound: true}
+			},
+		}
+		pol, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "deny",
+			Egress: []EgressRule{
+				{Action: "allow", Domains: []string{"allowed.example"}, Ports: []int{443}, Protocol: "tcp"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		fakeIPs := NewFakeIPPool()
+		srv := &DNSServer{policy: pol, fakeIPs: fakeIPs, resolver: res}
+		fakeIP, err := fakeIPs.Allocate("allowed.example")
+		if err != nil {
+			t.Fatalf("Allocate: %v", err)
+		}
+		oct := fakeIP.As4()
+		ptrQName := fmt.Sprintf("%d.%d.%d.%d.in-addr.arpa.", oct[3], oct[2], oct[1], oct[0])
+
+		// 1. Fake-IP PTR works even under restricted policy without calling host DNS.
+		qName, _ := dnsmessage.NewName(ptrQName)
+		b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x1601, RecursionDesired: true})
+		_ = b.StartQuestions()
+		_ = b.Question(dnsmessage.Question{Name: qName, Type: dnsmessage.TypePTR, Class: dnsmessage.ClassINET})
+		rawReq, _ := b.Finish()
+
+		rawResp, err := srv.handleQuery(context.Background(), rawReq, 512)
+		if err != nil {
+			t.Fatalf("handleQuery PTR: %v", err)
+		}
+		var p dnsmessage.Parser
+		hdr, err := p.Start(rawResp)
+		if err != nil || hdr.RCode != dnsmessage.RCodeSuccess {
+			t.Fatalf("expected NOERROR for fake-IP PTR under restricted policy, got rcode=%v err=%v", hdr.RCode, err)
+		}
+		_ = p.SkipAllQuestions()
+		ah, err := p.AnswerHeader()
+		if err != nil || ah.Type != dnsmessage.TypePTR {
+			t.Fatalf("expected PTR answer, got ah=%+v err=%v", ah, err)
+		}
+		ptrRes, err := p.PTRResource()
+		if err != nil || normalizeDomain(ptrRes.PTR.String()) != "allowed.example" {
+			t.Fatalf("expected allowed.example PTR, got %+v err=%v", ptrRes, err)
+		}
+		if hostCalls.Load() != 0 {
+			t.Fatalf("expected 0 host DNS calls for fake-IP PTR, got %d", hostCalls.Load())
+		}
+
+		// 2. Non-IN class (CHAOS) returns NOTIMP without calling host DNS.
+		chaosName, _ := dnsmessage.NewName("version.bind.")
+		cb := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x1602, RecursionDesired: true})
+		_ = cb.StartQuestions()
+		_ = cb.Question(dnsmessage.Question{Name: chaosName, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassCHAOS})
+		chaosReq, _ := cb.Finish()
+		chaosResp, err := srv.handleQuery(context.Background(), chaosReq, 512)
+		if err != nil {
+			t.Fatalf("handleQuery CHAOS: %v", err)
+		}
+		var cp dnsmessage.Parser
+		chdr, err := cp.Start(chaosResp)
+		if err != nil || chdr.RCode != dnsmessage.RCodeNotImplemented {
+			t.Fatalf("expected NOTIMP for CHAOS query, got rcode=%v err=%v", chdr.RCode, err)
+		}
+		if hostCalls.Load() != 0 {
+			t.Fatalf("expected 0 host DNS calls for CHAOS query, got %d", hostCalls.Load())
+		}
+	})
+
+	t.Run("nat64_singleflight_and_fail_closed_on_transient_error", func(t *testing.T) {
+		pol, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  boolPtr(true),
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		var probes atomic.Int32
+		probeStarted := make(chan struct{}, 2)
+		releaseProbe := make(chan struct{})
+		res := &r11FuncResolver{
+			lookup: func(ctx context.Context, host string) ([]net.IPAddr, error) {
+				switch normalizeDomain(host) {
+				case "ipv4only.arpa":
+					probes.Add(1)
+					select {
+					case probeStarted <- struct{}{}:
+					default:
+					}
+					select {
+					case <-releaseProbe:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+					return nil, &net.DNSError{Err: "temporary resolver outage", Name: host, IsTemporary: true}
+				case "v6only.example":
+					return []net.IPAddr{{IP: net.ParseIP("2001:db8:64::a00:1")}}, nil
+				case "dual.example":
+					return []net.IPAddr{
+						{IP: net.ParseIP("2001:db8:64::a00:1")},
+						{IP: net.ParseIP("93.184.216.34")},
+					}, nil
+				default:
+					return nil, &net.DNSError{Name: host, IsNotFound: true}
+				}
+			},
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer ln.Close()
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				_ = c.Close()
+			}
+		}()
+
+		h := NewEgressHandler(pol, NewFakeIPPool(), res, nil, EgressOptions{
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, network, ln.Addr().String())
+			},
+		})
+		defer h.CloseAll()
+
+		// Launch two concurrent IPv6 probes: singleflight must run only ONE lookup,
+		// and a cancelled waiter must return immediately without blocking on the slow probe.
+		cancelCtx, cancelWaiter := context.WithCancel(context.Background())
+		waiterDone := make(chan bool, 1)
+		go func() {
+			_, known := h.probeNAT64Prefixes(cancelCtx, []netip.Addr{netip.MustParseAddr("2001:db8:64::1")})
+			waiterDone <- known
+		}()
+		<-probeStarted
+		// Second waiter joins the same inflight probe while first is cancelled.
+		waiter2Done := make(chan bool, 1)
+		go func() {
+			_, known := h.probeNAT64Prefixes(context.Background(), []netip.Addr{netip.MustParseAddr("2001:db8:64::2")})
+			waiter2Done <- known
+		}()
+		time.Sleep(15 * time.Millisecond)
+		cancelWaiter()
+		select {
+		case known := <-waiterDone:
+			if known {
+				t.Fatalf("cancelled waiter should see known=false")
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatalf("cancelled NAT64 waiter blocked on inflight probe")
+		}
+		close(releaseProbe)
+		if known := <-waiter2Done; known {
+			t.Fatalf("transient ipv4only.arpa failure should return known=false")
+		}
+		if probes.Load() != 1 {
+			t.Fatalf("expected singleflight to coalesce probes to 1, got %d", probes.Load())
+		}
+
+		// With NAT64 discovery inconclusive, IPv6-only domain must fail closed...
+		flow6 := &activeFlow{proto: "tcp", domain: "v6only.example", dstPort: 8080}
+		if conn, _, reason, derr := h.dialDomainSafe(context.Background(), flow6, "tcp", "v6only.example", 8080, false, ""); conn != nil || derr == nil || !strings.Contains(reason, "NAT64") {
+			if conn != nil {
+				_ = conn.Close()
+			}
+			t.Fatalf("expected NAT64 fail-closed for IPv6-only domain, got conn=%v reason=%q err=%v", conn, reason, derr)
+		}
+
+		// ...while a dual-stack domain skips the unclassified IPv6 candidate and succeeds on IPv4!
+		flowDual := &activeFlow{proto: "tcp", domain: "dual.example", dstPort: 8080}
+		conn, ip, _, derr := h.dialDomainSafe(context.Background(), flowDual, "tcp", "dual.example", 8080, false, "")
+		if derr != nil || conn == nil || ip != netip.MustParseAddr("93.184.216.34") {
+			if conn != nil {
+				_ = conn.Close()
+			}
+			t.Fatalf("expected dual-stack domain to succeed on IPv4 while skipping unclassified IPv6, got ip=%v err=%v", ip, derr)
+		}
+		_ = conn.Close()
+	})
+
+	t.Run("twenty_candidates_and_family_interleaving_no_starvation", func(t *testing.T) {
+		pol, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "deny",
+			Egress: []EgressRule{
+				{Action: "allow", Domains: []string{"many.example"}, Ports: []int{443}, Protocol: "tcp"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		ips := make([]net.IP, 0, 20)
+		for i := 1; i <= 20; i++ {
+			ips = append(ips, net.IPv4(93, 184, 216, byte(i)))
+		}
+		res := &stubResolver{records: map[string][]net.IP{"many.example": ips}}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer ln.Close()
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				_ = c.Close()
+			}
+		}()
+
+		h := NewEgressHandler(pol, NewFakeIPPool(), res, nil, EgressOptions{
+			UpstreamDialTimeout: 500 * time.Millisecond,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if strings.HasPrefix(addr, "93.184.216.20:") {
+					var d net.Dialer
+					return d.DialContext(ctx, network, ln.Addr().String())
+				}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		})
+		defer h.CloseAll()
+
+		flow := &activeFlow{proto: "tcp", domain: "many.example", dstPort: 443, inspected: true, l7Host: "many.example"}
+		conn, ip, reason, derr := h.dialDomainSafe(context.Background(), flow, "tcp", "many.example", 443, true, "many.example")
+		if derr != nil || conn == nil || ip != netip.MustParseAddr("93.184.216.20") {
+			if conn != nil {
+				_ = conn.Close()
+			}
+			t.Fatalf("expected 20th candidate to succeed without starvation, got ip=%v reason=%q err=%v", ip, reason, derr)
+		}
+		_ = conn.Close()
+
+		// Verify family interleaving puts IPv4 right after the first IPv6 candidate.
+		mixed := []dialCandidate{
+			{ip: netip.MustParseAddr("2001:db8::1")},
+			{ip: netip.MustParseAddr("2001:db8::2")},
+			{ip: netip.MustParseAddr("2001:db8::3")},
+			{ip: netip.MustParseAddr("93.184.216.1")},
+		}
+		got := interleaveAddressFamilies(mixed)
+		if got[0].ip != netip.MustParseAddr("2001:db8::1") || got[1].ip != netip.MustParseAddr("93.184.216.1") {
+			t.Fatalf("expected interleaved [v6, v4, v6, v6], got %+v", got)
+		}
+	})
+
+	t.Run("direct_ip_dials_honor_upstream_dial_timeout", func(t *testing.T) {
+		var observedDeadline atomic.Bool
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r16-direct-timeout",
+			Policy: PolicyConfig{
+				DefaultEgress: "deny",
+				Egress: []EgressRule{
+					{Action: "allow", CIDRs: []string{"198.51.100.0/24"}, Protocol: "tcp", Ports: []int{9000}},
+				},
+			},
+		}, EngineOptions{
+			SkipQemuLink: true,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				if _, ok := ctx.Deadline(); ok {
+					observedDeadline.Store(true)
+				}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		})
+		if err != nil {
+			t.Fatalf("StartEngine: %v", err)
+		}
+		defer eng.Close()
+		eng.Egress.upstreamDialTimeout = 80 * time.Millisecond
+
+		gs, cleanup := buildMockGuestStack(t, eng.ChEP)
+		defer cleanup()
+
+		start := time.Now()
+		c, err := gonet.DialTCP(gs, tcpip.FullAddress{
+			NIC:  1,
+			Addr: tcpip.AddrFrom4([4]byte{198, 51, 100, 9}),
+			Port: 9000,
+		}, ipv4.ProtocolNumber)
+		elapsed := time.Since(start)
+		if err == nil {
+			_ = c.Close()
+			t.Fatalf("expected direct-IP dial to time out")
+		}
+		if !observedDeadline.Load() {
+			t.Fatalf("expected direct-IP dial context to carry an explicit deadline")
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("direct-IP dial took %v instead of ~80ms", elapsed)
+		}
+	})
+
+	t.Run("tcp_idle_timeout_tears_down_silent_splice_and_preserves_one_way_stream", func(t *testing.T) {
+		// Silent connection closes after idle timeout.
+		a1, a2 := net.Pipe()
+		b1, b2 := net.Pipe()
+		defer a2.Close()
+		defer b2.Close()
+
+		done := make(chan struct{})
+		go func() {
+			spliceBidirectionalWithIdle(a1, b1, 80*time.Millisecond)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(1 * time.Second):
+			t.Fatalf("silent TCP splice did not close after idle timeout")
+		}
+
+		// Active one-way stream stays open across multiple idle intervals.
+		c1, c2 := net.Pipe()
+		d1, d2 := net.Pipe()
+		defer c2.Close()
+		defer d2.Close()
+
+		done2 := make(chan struct{})
+		go func() {
+			spliceBidirectionalWithIdle(c1, d1, 80*time.Millisecond)
+			close(done2)
+		}()
+		buf := make([]byte, 4)
+		for i := 0; i < 4; i++ {
+			time.Sleep(35 * time.Millisecond)
+			if _, err := c2.Write([]byte("ping")); err != nil {
+				t.Fatalf("one-way write %d failed prematurely: %v", i, err)
+			}
+			if _, err := io.ReadFull(d2, buf); err != nil {
+				t.Fatalf("one-way read %d failed prematurely: %v", i, err)
+			}
+		}
+		_ = c2.Close()
+		_ = d2.Close()
+		select {
+		case <-done2:
+		case <-time.After(1 * time.Second):
+			t.Fatalf("one-way splice did not exit after peer close")
+		}
+	})
+
+	t.Run("wire_non_address_preserves_ttl_and_nxdomain", func(t *testing.T) {
+		pol, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  boolPtr(false),
+			InspectSNI:    boolPtr(false),
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		res := &r16WireResolver{
+			wireFn: func(_ context.Context, name string, qtype dnsmessage.Type) (*wireDNSAnswer, error) {
+				if normalizeDomain(name) == "missing.example" {
+					return nil, &wireNXDOMAINError{name: name}
+				}
+				return &wireDNSAnswer{
+					RCode:  dnsmessage.RCodeSuccess,
+					TXT:    [][]string{{"v=spf1", " ~all"}},
+					TXTTTL: []uint32{42},
+				}, nil
+			},
+		}
+		srv := &DNSServer{policy: pol, fakeIPs: NewFakeIPPool(), resolver: res}
+
+		// 1. Upstream TTL=42 preserved verbatim.
+		txtName, _ := dnsmessage.NewName("txt.example.")
+		b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x1603, RecursionDesired: true})
+		_ = b.StartQuestions()
+		_ = b.Question(dnsmessage.Question{Name: txtName, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET})
+		req, _ := b.Finish()
+		resp, err := srv.handleQuery(context.Background(), req, 512)
+		if err != nil {
+			t.Fatalf("handleQuery TXT: %v", err)
+		}
+		var p dnsmessage.Parser
+		hdr, err := p.Start(resp)
+		if err != nil || hdr.RCode != dnsmessage.RCodeSuccess {
+			t.Fatalf("expected NOERROR, got %v err=%v", hdr.RCode, err)
+		}
+		_ = p.SkipAllQuestions()
+		ah, err := p.AnswerHeader()
+		if err != nil || ah.TTL != 42 {
+			t.Fatalf("expected upstream TTL=42, got TTL=%d err=%v", ah.TTL, err)
+		}
+
+		// 2. Explicit wire NXDOMAIN preserved as RCodeNameError.
+		nxName, _ := dnsmessage.NewName("missing.example.")
+		nb := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x1604, RecursionDesired: true})
+		_ = nb.StartQuestions()
+		_ = nb.Question(dnsmessage.Question{Name: nxName, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET})
+		nxReq, _ := nb.Finish()
+		nxResp, err := srv.handleQuery(context.Background(), nxReq, 512)
+		if err != nil {
+			t.Fatalf("handleQuery NXDOMAIN: %v", err)
+		}
+		var np dnsmessage.Parser
+		nhdr, err := np.Start(nxResp)
+		if err != nil || nhdr.RCode != dnsmessage.RCodeNameError {
+			t.Fatalf("expected NXDOMAIN, got %v err=%v", nhdr.RCode, err)
+		}
+	})
+
+	t.Run("qemu_link_retries_transient_accept_errors", func(t *testing.T) {
+		serverEnd, clientEnd := net.Pipe()
+		defer clientEnd.Close()
+		flaky := &r16FlakyListener{
+			failures:    2,
+			connToServe: serverEnd,
+			closedCh:    make(chan struct{}),
+		}
+		chEP := channel.New(16, DefaultMTU+header.EthernetMinimumSize, tcpip.LinkAddress([]byte{0x02, 0, 0, 0, 0, 1}))
+		defer chEP.Close()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		link := &QemuStreamLink{
+			listener:     flaky,
+			chEP:         chEP,
+			peerVerifier: func(net.Conn, int) error { return nil },
+			peerReady:    make(chan struct{}),
+		}
+		link.wg.Add(1)
+		done := make(chan struct{})
+		go func() {
+			link.acceptLoop(ctx)
+			close(done)
+		}()
+		// Close clientEnd once accepted so Run() terminates cleanly.
+		_ = clientEnd.SetWriteDeadline(time.Now().Add(time.Second))
+		// Write a minimal 0-length frame or close after accept succeeds.
+		time.Sleep(50 * time.Millisecond)
+		_ = clientEnd.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("QemuLink did not recover from transient Accept errors")
+		}
+		flaky.mu.Lock()
+		accepted := flaky.accepted
+		flaky.mu.Unlock()
+		if !accepted {
+			t.Fatalf("expected QemuLink to accept connection after transient Accept errors")
+		}
+	})
+
+	t.Run("duplicate_ingress_id_returns_409_conflict", func(t *testing.T) {
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r16-dup-ing",
+			Policy:        PolicyConfig{DefaultEgress: "deny"},
+		}, EngineOptions{SkipQemuLink: true})
+		if err != nil {
+			t.Fatalf("StartEngine: %v", err)
+		}
+		defer eng.Close()
+
+		body := `{"id":"dup-web","protocol":"tcp","host_address":"127.0.0.1","host_port":0,"guest_port":8000,"allow_from":["127.0.0.1/32"]}`
+		doPost := func() int {
+			req, _ := http.NewRequest(http.MethodPost, "http://"+eng.Control.Addr()+"/ingress", strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer r16-dup-ing")
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("POST /ingress: %v", err)
+			}
+			_ = resp.Body.Close()
+			return resp.StatusCode
+		}
+		if code := doPost(); code != http.StatusCreated {
+			t.Fatalf("first POST expected 201, got %d", code)
+		}
+		if code := doPost(); code != http.StatusConflict {
+			t.Fatalf("duplicate POST expected 409 Conflict, got %d", code)
+		}
 	})
 }

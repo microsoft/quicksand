@@ -326,16 +326,19 @@ class QuicksandSMBServer(_ConfigBackedSMBServer):
 
 
 class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
-    """Pure-Python SMB3 server running as a persistent loopback TCP listener.
+    """Pure-Python SMB3 server listening on an ephemeral loopback TCP port.
 
-    Used on Windows, where QEMU's guestfwd ``cmd:`` does not work and the
-    native ``New-SmbShare`` path requires Administrator. Binds
-    ``127.0.0.1:<random>`` and serves each accepted connection on its own
-    daemon thread via ``quicksand_smb.serve_socket``. The guest reaches it
-    through QEMU's slirp gateway (``10.0.2.2:<port>``) in FULL mode or through
-    a QEMU socket chardev (``guestfwd=tcp:10.0.2.100:445-tcp:127.0.0.1:<port>``)
-    in MOUNTS_ONLY mode, so no host port is exposed beyond loopback and no
-    privileges are required.
+    Runs in-process in a daemon thread pool inside the host Python process
+    (sharing the host interpreter's memory/FD space rather than spawning a
+    separate OS process per connection). Concurrency and file-descriptor
+    usage are explicitly bounded via ``max_connections`` and ``max_open_fds``
+    (``OpenFileBudget``), and ``quicksand-net`` further caps concurrent SMB
+    guest-forward streams so a misbehaving guest cannot exhaust host threads
+    or descriptors.
+
+    Used on Windows with ``quicksand-net`` (``10.0.2.100:445 -> 127.0.0.1:<port>``)
+    so no host port is exposed beyond loopback and no Administrator rights are
+    required.
     """
 
     MAX_CONNECTIONS = 64
@@ -345,11 +348,13 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
         *,
         max_connections: int = MAX_CONNECTIONS,
         max_open_fds: int | None = None,
+        exclude_ports: set[int] | frozenset[int] | None = None,
     ) -> None:
         super().__init__()
         self._port_value = 0
         self._max_connections = max_connections
         self._max_open_fds = max_open_fds
+        self._exclude_ports = frozenset(exclude_ports or ())
         self._fd_budget: OpenFileBudget | None = None
         self._server_sock: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
@@ -368,12 +373,32 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
         return None
 
     def _bind_server_socket(self) -> socket.socket:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("127.0.0.1", 0))
-        sock.listen(8)
-        self._port_value = sock.getsockname()[1]
-        return sock
+        held: list[socket.socket] = []
+        try:
+            for _ in range(64):
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    sock.bind(("127.0.0.1", 0))
+                    port = sock.getsockname()[1]
+                    if port in self._exclude_ports:
+                        held.append(sock)
+                        continue
+                    sock.listen(8)
+                    self._port_value = port
+                    return sock
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        sock.close()
+                    raise
+            raise RuntimeError(
+                f"Failed to bind SMB TCP listener outside excluded ports "
+                f"{sorted(self._exclude_ports)}"
+            )
+        finally:
+            for s in held:
+                with contextlib.suppress(OSError):
+                    s.close()
 
     def _configure_client_socket(self, conn: socket.socket) -> None:
         # SMB is request/response with small frames; disable Nagle so the
@@ -536,16 +561,18 @@ class QuicksandSMBUnixServer(QuicksandSMBTCPServer):
         # Use /tmp when available so sun_path stays well under macOS's 104-byte SUN_LEN.
         short_base = "/tmp" if Path("/tmp").is_dir() else None
         sock_dir = Path(tempfile.mkdtemp(prefix="qs-smb-", dir=short_base))
-        os.chmod(sock_dir, 0o700)
         sock_path = sock_dir / "s.sock"
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock: socket.socket | None = None
         try:
+            os.chmod(sock_dir, 0o700)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.bind(str(sock_path))
             os.chmod(sock_path, 0o600)
             sock.listen(8)
         except Exception:
-            with contextlib.suppress(OSError):
-                sock.close()
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.close()
             shutil.rmtree(sock_dir, ignore_errors=True)
             raise
         self._socket_dir = sock_dir
@@ -573,7 +600,11 @@ class QuicksandSMBUnixServer(QuicksandSMBTCPServer):
         )
 
 
-def create_smb_server(*, for_netstack: bool = False) -> SMBServer:
+def create_smb_server(
+    *,
+    for_netstack: bool = False,
+    exclude_ports: set[int] | frozenset[int] | None = None,
+) -> SMBServer:
     """Factory: returns the appropriate SMBServer for the current platform.
 
     - Windows: returns the pure-Python ``QuicksandSMBTCPServer`` (loopback TCP
@@ -583,8 +614,9 @@ def create_smb_server(*, for_netstack: bool = False) -> SMBServer:
       ``for_netstack=True`` (relayed via ``10.0.2.100:445 -> 127.0.0.1:445``)
       and legacy modes.
     - macOS/Linux with ``for_netstack=True``: returns ``QuicksandSMBUnixServer``
-      (private Unix domain socket, zero host TCP ports), relayed by
-      ``quicksand-net``'s SMB guest forward.
+      (in-process threaded SMB3 server over a private mode-0600 Unix domain
+      socket, zero host TCP ports), relayed by ``quicksand-net``'s SMB guest
+      forward.
     - macOS/Linux with ``for_netstack=False``: returns ``QuicksandSMBServer``
       spawned per connection by QEMU guestfwd (no TCP port).
     """
@@ -600,7 +632,7 @@ def create_smb_server(*, for_netstack: bool = False) -> SMBServer:
 
                     username = _getpass.getuser()
             return WindowsSMBServer(username, password)
-        return QuicksandSMBTCPServer()
+        return QuicksandSMBTCPServer(exclude_ports=exclude_ports)
 
     if for_netstack:
         return QuicksandSMBUnixServer()

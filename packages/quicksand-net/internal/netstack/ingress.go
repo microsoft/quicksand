@@ -33,6 +33,9 @@ var ErrReservedIngressID = errors.New("reserved internal ingress rule id")
 // ErrIngressNotFound is returned when removing an ingress rule ID that does not exist.
 var ErrIngressNotFound = errors.New("ingress rule not found")
 
+// ErrIngressIDExists is returned when adding an ingress rule with an ID already registered or pending.
+var ErrIngressIDExists = errors.New("ingress rule id already exists")
+
 type activeIngress struct {
 	spec      IngressSpec
 	allowFrom []netip.Prefix
@@ -94,6 +97,7 @@ type IngressManager struct {
 
 	maxTCPConns    int
 	maxUDPSessions int
+	tcpIdleTimeout time.Duration
 
 	mu      sync.Mutex
 	closed  bool
@@ -112,6 +116,7 @@ func NewIngressManager(s *stack.Stack, nicID tcpip.NICID, guestIP netip.Addr, po
 		policy:         policy,
 		maxTCPConns:    DefaultMaxIngressTCPConns,
 		maxUDPSessions: DefaultMaxIngressUDPSessions,
+		tcpIdleTimeout: defaultTCPIdleTimeout,
 		rules:          make(map[string]*activeIngress),
 		pending:        make(map[string]uint64),
 	}
@@ -229,11 +234,11 @@ func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec,
 	} else {
 		if _, exists := m.rules[id]; exists {
 			m.mu.Unlock()
-			return IngressSpec{}, fmt.Errorf("ingress rule id %q already exists", id)
+			return IngressSpec{}, fmt.Errorf("%w: %q", ErrIngressIDExists, id)
 		}
 		if _, inFlight := m.pending[id]; inFlight {
 			m.mu.Unlock()
-			return IngressSpec{}, fmt.Errorf("ingress rule id %q already exists", id)
+			return IngressSpec{}, fmt.Errorf("%w: %q", ErrIngressIDExists, id)
 		}
 	}
 	m.pending[id] = tok
@@ -540,7 +545,11 @@ func (m *IngressManager) serveTCP(
 				entry.untrackConn(guestConn)
 				_ = guestConn.Close()
 			}()
-			spliceBidirectional(c, guestConn)
+			idleTimeout := m.tcpIdleTimeout
+			if strings.HasPrefix(entry.spec.ID, InternalIngressPrefix) {
+				idleTimeout = 0
+			}
+			spliceBidirectionalWithIdle(c, guestConn, idleTimeout)
 		}(clientConn)
 	}
 }

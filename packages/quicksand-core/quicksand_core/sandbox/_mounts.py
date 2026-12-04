@@ -7,7 +7,8 @@ Boot-time mounts support two protocols:
 - ``9p``: virtio-9p device configured at QEMU startup. No network required;
   works with ``NetworkPolicy.NONE``. Init-time only (not hot-pluggable).
 
-The SMB server is lazily started only when CIFS mounts are present.
+The SMB server is started at boot whenever an enabled ``NetworkPolicy`` is active
+so both boot-time and runtime hot-pluggable ``mount()`` calls work seamlessly.
 """
 
 from __future__ import annotations
@@ -72,10 +73,10 @@ class _MountMixin(_SandboxProtocol):
             return False, str(msg)
         return True, ""
 
-    def _ensure_smb_server(self) -> SMBServer:
-        """Lazily start the SMB server on first mount."""
+    def _ensure_smb_server(self, *, exclude_ports: set[int] | None = None) -> SMBServer:
+        """Start the per-sandbox SMB server if not already running."""
         if self._smb_server is None:
-            self._smb_server = create_smb_server(for_netstack=True)
+            self._smb_server = create_smb_server(for_netstack=True, exclude_ports=exclude_ports)
             self._smb_server.start()
         return self._smb_server
 

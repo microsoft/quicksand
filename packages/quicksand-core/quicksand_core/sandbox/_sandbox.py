@@ -125,6 +125,7 @@ class Sandbox(
         self._overlay_manager: OverlayManager | None = None
         self._runtime_info = None
         self._boot_timing: BootTiming | None = None
+        self._starting: bool = False
 
     @property
     def is_running(self) -> bool:
@@ -157,9 +158,10 @@ class Sandbox(
 
     async def start(self) -> None:
         """Start the sandbox VM."""
-        if self.is_running:
-            raise RuntimeError("Sandbox is already running")
+        if self.is_running or self._starting:
+            raise RuntimeError("Sandbox is already running or starting")
 
+        self._starting = True
         timing = BootTiming()
         self._launch_cancelled.clear()
 
@@ -236,6 +238,8 @@ class Sandbox(
         except BaseException:
             await self._cleanup()
             raise
+        finally:
+            self._starting = False
 
     async def _wait_for_shipped_desktop(
         self, timeout: float | None = None, *, check_boot_hook: bool = False

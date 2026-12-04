@@ -200,7 +200,7 @@ def _collect_go_licenses(
 
 
 def _parse_macos_binary_info(binary: Path) -> tuple[str, tuple[int, int]]:
-    """Inspect a macOS Mach-O binary for its architecture and minimum OS version."""
+    """Inspect a macOS Mach-O binary (thin or universal2) for arch and minimum OS version."""
     archs = (
         subprocess.run(
             ["lipo", "-archs", str(binary)],
@@ -211,33 +211,43 @@ def _parse_macos_binary_info(binary: Path) -> tuple[str, tuple[int, int]]:
         .stdout.strip()
         .split()
     )
-    if len(archs) != 1 or archs[0] not in ("arm64", "x86_64"):
+    arch_set = set(archs)
+    if arch_set == {"arm64", "x86_64"}:
+        wheel_arch = "universal2"
+    elif len(archs) == 1 and archs[0] in ("arm64", "x86_64"):
+        wheel_arch = archs[0]
+    else:
         raise RuntimeError(f"Unexpected Mach-O architectures for {binary}: {archs!r}")
-    arch = archs[0]
 
-    otool_out = subprocess.run(
-        ["otool", "-l", str(binary)],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-
-    minos_match = re.search(
-        r"cmd LC_BUILD_VERSION\b.*?\bminos\s+(\d+)\.(\d+)",
-        otool_out,
-        re.DOTALL,
-    )
-    if not minos_match:
+    eff_minos: tuple[int, int] | None = None
+    for slice_arch in archs:
+        otool_out = subprocess.run(
+            ["otool", "-l", "-arch", slice_arch, str(binary)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
         minos_match = re.search(
-            r"cmd LC_VERSION_MIN_MACOSX\b.*?\bversion\s+(\d+)\.(\d+)",
+            r"cmd LC_BUILD_VERSION\b.*?\bminos\s+(\d+)\.(\d+)",
             otool_out,
             re.DOTALL,
         )
-    if not minos_match:
-        raise RuntimeError(
-            f"Could not determine macOS deployment target (LC_BUILD_VERSION minos) from {binary}"
-        )
-    return arch, (int(minos_match.group(1)), int(minos_match.group(2)))
+        if not minos_match:
+            minos_match = re.search(
+                r"cmd LC_VERSION_MIN_MACOSX\b.*?\bversion\s+(\d+)\.(\d+)",
+                otool_out,
+                re.DOTALL,
+            )
+        if not minos_match:
+            raise RuntimeError(
+                f"Could not determine macOS deployment target (LC_BUILD_VERSION minos) "
+                f"for slice {slice_arch} of {binary}"
+            )
+        slice_minos = (int(minos_match.group(1)), int(minos_match.group(2)))
+        eff_minos = slice_minos if eff_minos is None else max(eff_minos, slice_minos)
+
+    assert eff_minos is not None
+    return wheel_arch, eff_minos
 
 
 def _adjust_macos_wheel_tag(binary: Path, build_data: dict) -> None:
@@ -345,21 +355,55 @@ class CustomBuildHook(BuildHookInterface):
             "GOARCH": goarch,
             "GOTOOLCHAIN": "auto",
         }
-        self.app.display_info(f"Building {binary_name} ({goos}/{goarch}, CGO_ENABLED=0)...")
-        subprocess.run(
-            [
-                go_bin,
-                "build",
-                "-trimpath",
-                "-ldflags=-s -w",
-                "-o",
-                str(dest),
-                "./cmd/quicksand-net",
-            ],
-            cwd=root,
-            env=env,
-            check=True,
-        )
+        if goos == "darwin":
+            # Build a universal2 Mach-O binary combining darwin/arm64 and
+            # darwin/amd64 so both Apple Silicon and Intel macOS hosts are
+            # supported from a single macOS release wheel.
+            arm64_slice = bin_dir / f".{binary_name}.arm64"
+            amd64_slice = bin_dir / f".{binary_name}.amd64"
+            try:
+                for slice_arch, slice_path in (("arm64", arm64_slice), ("amd64", amd64_slice)):
+                    self.app.display_info(
+                        f"Building {binary_name} (darwin/{slice_arch}, CGO_ENABLED=0)..."
+                    )
+                    subprocess.run(
+                        [
+                            go_bin,
+                            "build",
+                            "-trimpath",
+                            "-ldflags=-s -w",
+                            "-o",
+                            str(slice_path),
+                            "./cmd/quicksand-net",
+                        ],
+                        cwd=root,
+                        env={**env, "GOARCH": slice_arch},
+                        check=True,
+                    )
+                subprocess.run(
+                    ["lipo", "-create", "-output", str(dest), str(arm64_slice), str(amd64_slice)],
+                    check=True,
+                )
+            finally:
+                for slice_path in (arm64_slice, amd64_slice):
+                    if slice_path.exists():
+                        slice_path.unlink()
+        else:
+            self.app.display_info(f"Building {binary_name} ({goos}/{goarch}, CGO_ENABLED=0)...")
+            subprocess.run(
+                [
+                    go_bin,
+                    "build",
+                    "-trimpath",
+                    "-ldflags=-s -w",
+                    "-o",
+                    str(dest),
+                    "./cmd/quicksand-net",
+                ],
+                cwd=root,
+                env=env,
+                check=True,
+            )
 
         self.app.display_info("Collecting third-party Go licenses...")
         _collect_go_licenses(go_bin, root, licenses_dir, env)

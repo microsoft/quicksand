@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import socket
 import struct
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -1275,3 +1276,210 @@ class TestInProcessHardening:
         with patch.object(resource, "getrlimit", return_value=(256, 4096)):
             assert _default_max_open_fds() == 128
             assert _default_server_max_open_fds() == 64
+
+    def test_tcp_server_honors_exclude_ports(self):
+        """QuicksandSMBTCPServer skips excluded ephemeral ports during bind."""
+        # Bind a dummy probe just to grab a concrete port number, then close and exclude it,
+        # and stub getsockname on the first attempt to return the excluded port.
+        srv = QuicksandSMBTCPServer(exclude_ports={44444})
+        real_socket = socket.socket
+        attempts = [0]
+
+        class _ProxySock:
+            def __init__(self, inner: socket.socket, fake_port: int | None) -> None:
+                self._inner = inner
+                self._fake_port = fake_port
+
+            def setsockopt(self, *args, **kwargs):
+                return self._inner.setsockopt(*args, **kwargs)
+
+            def bind(self, addr):
+                return self._inner.bind(addr)
+
+            def getsockname(self):
+                host, port = self._inner.getsockname()
+                return (host, self._fake_port if self._fake_port is not None else port)
+
+            def listen(self, *args):
+                return self._inner.listen(*args)
+
+            def close(self):
+                return self._inner.close()
+
+        def _make_sock(*args, **kwargs):
+            attempts[0] += 1
+            inner = real_socket(*args, **kwargs)
+            return _ProxySock(inner, 44444 if attempts[0] == 1 else None)
+
+        with patch("quicksand_core.host.smb.socket.socket", side_effect=_make_sock):
+            sock = srv._bind_server_socket()
+        try:
+            assert attempts[0] == 2
+            assert srv.port != 44444
+            assert srv.port > 0
+        finally:
+            sock.close()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="AF_UNIX test")
+    def test_unix_server_cleans_up_temp_dir_on_chmod_failure(self, tmp_path):
+        """QuicksandSMBUnixServer removes its mkdtemp dir if chmod/socket fails."""
+        created_dir = tmp_path / "qs-smb-fail"
+        created_dir.mkdir()
+        srv = QuicksandSMBUnixServer()
+        with (
+            patch("quicksand_core.host.smb.tempfile.mkdtemp", return_value=str(created_dir)),
+            patch("quicksand_core.host.smb.os.chmod", side_effect=OSError("chmod failed")),
+            pytest.raises(OSError, match="chmod failed"),
+        ):
+            srv._bind_server_socket()
+        assert not created_dir.exists()
+
+    def test_handle_write_access_enforced_across_create_write_and_set_info(self, tmp_path):
+        """Read-only handles on writable shares cannot write, truncate, or gain write on rename."""
+        from quicksand_smb._files import (
+            DELETE,
+            FILE_OPEN,
+            FILE_OVERWRITE,
+            FILE_OVERWRITE_IF,
+            FILE_READ_DATA,
+            FILE_SUPERSEDE,
+            HandleManager,
+            OpenFileBudget,
+            handle_create,
+            handle_write,
+        )
+        from quicksand_smb._protocol import SMBRequest, parse_header
+        from quicksand_smb._query import (
+            FILE_ALLOCATION_INFORMATION,
+            FILE_END_OF_FILE_INFORMATION,
+            FILE_RENAME_INFORMATION,
+            SMB2_0_INFO_FILE,
+            handle_set_info,
+        )
+        from quicksand_smb._status import STATUS_ACCESS_DENIED, STATUS_SUCCESS
+
+        target = tmp_path / "data.txt"
+        target.write_bytes(b"hello world")
+        hm = HandleManager(fd_budget=OpenFileBudget(limit=8))
+        shares = {"SHARE": {"host_path": str(tmp_path), "readonly": False}}
+        tree_map = {1: "SHARE"}
+
+        def _create(name: str, access: int, disp: int) -> bytes:
+            nb = name.encode("utf-16-le")
+            hdr = _smb_header(Command.CREATE)
+            body = (
+                struct.pack(
+                    "<HBBIqQIIIIIHHII",
+                    57,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    access,
+                    0,
+                    7,
+                    disp,
+                    0,
+                    64 + 56,
+                    len(nb),
+                    0,
+                    0,
+                )
+                + nb
+            )
+            return handle_create(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                tmp_path,
+                False,
+                hm,
+                1,
+            )
+
+        def _write(fid: bytes, data: bytes) -> int:
+            hdr = _smb_header(Command.WRITE)
+            body = (
+                struct.pack(
+                    "<HHIQ16sIIHHI",
+                    49,
+                    64 + 48,
+                    len(data),
+                    0,
+                    fid,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+                + data
+            )
+            resp = handle_write(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body), hm
+            )
+            return struct.unpack_from("<I", resp, 8)[0]
+
+        def _set_info(fid: bytes, info_class: int, buf: bytes) -> int:
+            hdr = _smb_header(Command.SET_INFO)
+            body = (
+                struct.pack(
+                    "<HBBIHHII",
+                    33,
+                    SMB2_0_INFO_FILE,
+                    info_class,
+                    len(buf),
+                    64 + 32,
+                    0,
+                    0,
+                    0,
+                )[:16]
+                + fid
+                + buf
+            )
+            resp = handle_set_info(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                hm,
+                shares,
+                tree_map,
+            )
+            return struct.unpack_from("<I", resp, 8)[0]
+
+        try:
+            # 1. FILE_OVERWRITE / FILE_OVERWRITE_IF / FILE_SUPERSEDE without write/DELETE denied.
+            for disp in (FILE_OVERWRITE, FILE_OVERWRITE_IF, FILE_SUPERSEDE):
+                r = _create("data.txt", FILE_READ_DATA, disp)
+                assert struct.unpack_from("<I", r, 8)[0] == STATUS_ACCESS_DENIED
+            assert target.read_bytes() == b"hello world"
+
+            # 2. Read-only handle (FILE_READ_DATA | DELETE) rejects WRITE, EOF, ALLOCATION.
+            r_ro = _create("data.txt", FILE_READ_DATA | DELETE, FILE_OPEN)
+            assert struct.unpack_from("<I", r_ro, 8)[0] == STATUS_SUCCESS
+            fid_ro = r_ro[64 + 64 : 64 + 80]
+
+            assert _write(fid_ro, b"X") == STATUS_ACCESS_DENIED
+            assert _set_info(fid_ro, FILE_END_OF_FILE_INFORMATION, struct.pack("<Q", 0)) == (
+                STATUS_ACCESS_DENIED
+            )
+            assert _set_info(fid_ro, FILE_ALLOCATION_INFORMATION, struct.pack("<Q", 0)) == (
+                STATUS_ACCESS_DENIED
+            )
+            assert target.read_bytes() == b"hello world"
+
+            # 3. Renaming a read-only handle must keep it read-only (no O_RDWR escalation).
+            new_name_b = "renamed.txt".encode("utf-16-le")
+            rename_buf = struct.pack("<B7xQI", 1, 0, len(new_name_b)) + new_name_b
+            assert _set_info(fid_ro, FILE_RENAME_INFORMATION, rename_buf) == STATUS_SUCCESS
+            assert (tmp_path / "renamed.txt").read_bytes() == b"hello world"
+            assert _write(fid_ro, b"Y") == STATUS_ACCESS_DENIED
+            assert (tmp_path / "renamed.txt").read_bytes() == b"hello world"
+
+            # 4. FILE_SUPERSEDE with DELETE-only truncates, then drops fd back to O_RDONLY.
+            r_sup = _create("renamed.txt", DELETE, FILE_SUPERSEDE)
+            assert struct.unpack_from("<I", r_sup, 8)[0] == STATUS_SUCCESS
+            fid_sup = r_sup[64 + 64 : 64 + 80]
+            assert (tmp_path / "renamed.txt").read_bytes() == b""
+            assert _write(fid_sup, b"Z") == STATUS_ACCESS_DENIED
+            assert (tmp_path / "renamed.txt").read_bytes() == b""
+        finally:
+            hm.close_all()
+        assert hm.fd_budget.in_use == 0

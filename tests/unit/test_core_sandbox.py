@@ -523,3 +523,35 @@ class TestPlatformFixes:
             await sb._wait_for_guest_agent()
 
         mock_http_cls.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_concurrent_sandbox_start_rejected_synchronously(self):
+        """Overlapping Sandbox.start() calls fail fast before the first await completes."""
+        import asyncio
+        import threading
+
+        sb = Sandbox(image="alpine")
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _slow_resolve_image() -> None:
+            entered.set()
+            release.wait(timeout=5.0)
+            raise RuntimeError("abort start")
+
+        with (
+            patch.object(sb, "_resolve_image", side_effect=_slow_resolve_image),
+            patch.object(sb, "_cleanup", new_callable=AsyncMock),
+        ):
+            t1 = asyncio.create_task(sb.start())
+            await asyncio.to_thread(entered.wait, 5.0)
+            assert sb._starting is True
+
+            with pytest.raises(RuntimeError, match="already running or starting"):
+                await sb.start()
+
+            release.set()
+            with pytest.raises(RuntimeError, match="abort start"):
+                await t1
+
+        assert sb._starting is False

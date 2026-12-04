@@ -73,18 +73,40 @@ func (r *darwinHostResolver) serversForDomain(ctx context.Context, domain string
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	if err == nil && len(resolvers) > 0 {
-		srvs, scoped, serr := selectScutilResolvers(resolvers, domain)
-		if scoped {
-			// Matched a domain-scoped macOS resolver (VPN split-DNS or mDNS):
-			// fail closed on error; never leak queries to /etc/resolv.conf.
-			return srvs, serr
-		}
-		if len(srvs) > 0 {
-			return srvs, nil
+	if err != nil {
+		// Fail closed when scutil --dns fails: falling back to /etc/resolv.conf
+		// could bypass macOS domain-scoped VPN split-DNS or mDNS resolvers.
+		return nil, &net.DNSError{
+			Err:         "scutil --dns failed: " + err.Error(),
+			Name:        domain,
+			IsTemporary: true,
 		}
 	}
+	if len(resolvers) == 0 {
+		return nil, &net.DNSError{
+			Err:         "scutil --dns returned no resolvers",
+			Name:        domain,
+			IsTemporary: true,
+		}
+	}
+	srvs, scoped, serr := selectScutilResolvers(resolvers, domain)
+	if scoped {
+		// Matched a domain-scoped macOS resolver (VPN split-DNS or mDNS):
+		// fail closed on error; never leak queries to /etc/resolv.conf.
+		return srvs, serr
+	}
+	if len(srvs) > 0 {
+		return srvs, nil
+	}
+	// A valid scutil table proved no domain-scoped resolver matched this name,
+	// and had no unscoped nameservers; /etc/resolv.conf is safe as fallback.
 	return readResolvConfServers(r.resolvConfPath), nil
+}
+
+func (r *darwinHostResolver) LookupWireNonAddress(ctx context.Context, name string, qtype dnsmessage.Type) (*wireDNSAnswer, error) {
+	return queryWireDNS(ctx, func(dom string) ([]string, error) {
+		return r.serversForDomain(ctx, dom)
+	}, name, qtype)
 }
 
 func (r *darwinHostResolver) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {

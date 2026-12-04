@@ -32,6 +32,7 @@ import httpx
 
 from .._types import (
     NO_WINDOW_CREATIONFLAGS,
+    EgressRule,
     IngressBinding,
     IngressRule,
     NetworkConstants,
@@ -192,9 +193,53 @@ def _resolve_netstack_binary() -> Path:
     return get_binary_path()
 
 
+@dataclass(frozen=True)
+class _UncertainIngressOp:
+    """Unacknowledged policy-managed ingress mutation awaiting reconciliation."""
+
+    expected: Literal["present", "absent", "fenced"]
+    policy_generation: int
+    requested_rule: IngressRule | None = None
+
+
 def _with_ingress(policy: NetworkPolicy, ingress_rules: tuple[IngressRule, ...]) -> NetworkPolicy:
-    """Return a copy of *policy* preserving its egress rules and replacing its ingress rules."""
-    return policy.model_copy(update={"rules": (*policy.egress, *ingress_rules)})
+    """Return a copy of *policy* replacing ingress rules while preserving mixed rule order.
+
+    Existing ingress slots keep their original positions relative to egress rules
+    when a matching rule remains; removed slots are omitted and newly added
+    ingress rules are appended in declaration order.
+    """
+    remaining = list(ingress_rules)
+    new_rules: list[EgressRule | IngressRule] = []
+    for rule in policy.rules:
+        if isinstance(rule, IngressRule):
+            matched_idx: int | None = None
+            if rule.id:
+                for idx, cand in enumerate(remaining):
+                    if cand.id == rule.id:
+                        matched_idx = idx
+                        break
+            if matched_idx is None:
+                for idx, cand in enumerate(remaining):
+                    if cand == rule:
+                        matched_idx = idx
+                        break
+            if matched_idx is None and not rule.id:
+                for idx, cand in enumerate(remaining):
+                    if (
+                        not cand.id
+                        and cand.guest_port == rule.guest_port
+                        and cand.protocol == rule.protocol
+                        and cand.host_address == rule.host_address
+                    ):
+                        matched_idx = idx
+                        break
+            if matched_idx is not None:
+                new_rules.append(remaining.pop(matched_idx))
+        else:
+            new_rules.append(rule)
+    new_rules.extend(remaining)
+    return policy.model_copy(update={"rules": tuple(new_rules)})
 
 
 class HostNetStack:
@@ -232,9 +277,8 @@ class HostNetStack:
         self._managed_policy_ids: set[str] = set()
         self._extra_ingress_dirty = False
         # Tracks unacknowledged policy-managed ingress mutations as
-        # rule_id -> (expected_state, policy_generation) where expected_state is
-        # "present", "absent", or "fenced" (requiring observed_gen > op_gen).
-        self._uncertain_ingress_ops: dict[str, tuple[str, int]] = {}
+        # rule_id -> _UncertainIngressOp(expected, policy_generation, requested_rule).
+        self._uncertain_ingress_ops: dict[str, _UncertainIngressOp] = {}
         self._committed_policy_generation: int = 0
         self._attempted_policy_generation: int = 0
         self._pending_policies: dict[int, NetworkPolicy] = {}
@@ -464,9 +508,8 @@ class HostNetStack:
                 raise RuntimeError("HostNetStack was stopped during startup")
             self._config_thread = config_thread
             self._ready_thread = ready_thread
-
-        config_thread.start()
-        ready_thread.start()
+            config_thread.start()
+            ready_thread.start()
 
         ready_thread.join(timeout=max(0.0, deadline - time.monotonic()))
         if ready_thread.is_alive():
@@ -519,7 +562,11 @@ class HostNetStack:
         if not self._log_path.is_file():
             return "(empty)"
         try:
-            data = self._log_path.read_bytes()[-max_bytes:]
+            with self._log_path.open("rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - max_bytes))
+                data = f.read(max_bytes)
             return data.decode("utf-8", errors="replace").strip() or "(empty)"
         except OSError:
             return "(unreadable)"
@@ -545,12 +592,13 @@ class HostNetStack:
             self._control_addr = None
 
         if proc is not None:
-            # Close stdin before terminate() ONLY when the startup config writer is
-            # not actively writing (closing a BufferedWriter while another thread is
-            # blocked in write() would deadlock on its internal lock). Otherwise
-            # terminate/kill the child first so broken pipes wake both startup threads.
+            # Close stdin before terminate() ONLY when no startup config writer
+            # thread is registered (closing a BufferedWriter while another thread
+            # may hold or acquire its internal lock can deadlock). When
+            # config_thread is present, terminate/kill the child first so broken
+            # pipes wake both startup threads before joining and closing pipes.
             stdin_closed = False
-            if proc.stdin is not None and (config_thread is None or not config_thread.is_alive()):
+            if proc.stdin is not None and config_thread is None:
                 with contextlib.suppress(OSError):
                     proc.stdin.close()
                 stdin_closed = True
@@ -700,22 +748,38 @@ class HostNetStack:
         for rid, prev in self._policy_ingress.items():
             live = live_by_id.get(rid)
             if live is not None:
-                reconciled[rid] = (
-                    prev if _binding_matches_rule(live, prev) else _rule_from_binding(live)
-                )
+                op = self._uncertain_ingress_ops.get(rid)
+                if _binding_matches_rule(live, prev):
+                    reconciled[rid] = prev
+                elif (
+                    op is not None
+                    and op.requested_rule is not None
+                    and _binding_matches_rule(live, op.requested_rule)
+                ):
+                    reconciled[rid] = op.requested_rule
+                else:
+                    reconciled[rid] = _rule_from_binding(live)
         for rid in sorted(self._managed_policy_ids):
             if rid in reconciled:
                 continue
             live = live_by_id.get(rid)
             if live is not None:
-                reconciled[rid] = _rule_from_binding(live)
+                op = self._uncertain_ingress_ops.get(rid)
+                if (
+                    op is not None
+                    and op.requested_rule is not None
+                    and _binding_matches_rule(live, op.requested_rule)
+                ):
+                    reconciled[rid] = op.requested_rule
+                else:
+                    reconciled[rid] = _rule_from_binding(live)
         self._policy_ingress = reconciled
 
-        for rid, (expected, op_gen) in list(self._uncertain_ingress_ops.items()):
+        for rid, op in list(self._uncertain_ingress_ops.items()):
             if (
-                (op_gen > 0 and observed_gen > op_gen)
-                or (expected == "present" and rid in live_by_id)
-                or (expected == "absent" and rid not in live_by_id)
+                (op.policy_generation > 0 and observed_gen > op.policy_generation)
+                or (op.expected == "present" and rid in live_by_id)
+                or (op.expected == "absent" and rid not in live_by_id)
             ):
                 del self._uncertain_ingress_ops[rid]
 
@@ -934,7 +998,9 @@ class HostNetStack:
                             self._policy_ingress[old_id] = target_rule
                             continue
                         encoded = urllib.parse.quote(old_id, safe="")
-                        self._uncertain_ingress_ops[old_id] = ("absent", next_gen)
+                        self._uncertain_ingress_ops[old_id] = _UncertainIngressOp(
+                            "absent", next_gen
+                        )
                         try:
                             await self._request(
                                 "DELETE",
@@ -972,7 +1038,9 @@ class HostNetStack:
                         # ownership immediately so a later dynamic add_ingress(new_id) is
                         # never mistakenly deleted by policy reconciliation.
                         self._managed_policy_ids.add(new_id)
-                        self._uncertain_ingress_ops[new_id] = ("present", next_gen)
+                        self._uncertain_ingress_ops[new_id] = _UncertainIngressOp(
+                            "present", next_gen, requested_rule=new_rule
+                        )
                         try:
                             await self._request(
                                 "POST",
@@ -1014,10 +1082,48 @@ class HostNetStack:
             self._policy = policy
 
     async def add_ingress(self, rule: IngressRule) -> IngressBinding:
-        """Open a new host-to-guest ingress listener dynamically."""
+        """Open a new host-to-guest ingress listener dynamically.
+
+        Assigns a deterministic client-owned ID before ``POST /ingress`` when
+        ``rule.id`` is empty so a transport timeout or dropped response can be
+        reconciled via ``GET /ingress`` without leaking an orphaned listener.
+        """
         async with self._control_lock:
-            data = await self._request("POST", "/ingress", json_body=_serialize_ingress(rule))
-            binding = IngressBinding.model_validate(data)
+            generated_id = not rule.id
+            effective_id = rule.id or f"ing-{secrets.token_hex(6)}"
+            payload = _serialize_ingress(rule, rule_id=effective_id)
+            binding: IngressBinding | None = None
+            try:
+                data = await self._request("POST", "/ingress", json_body=payload)
+                binding = IngressBinding.model_validate(data)
+            except _NetStackHTTPError:
+                raise
+            except Exception as exc:
+                # Transport/timeout error: probe live bindings to see whether the
+                # sidecar committed our request before the response was lost.
+                encoded = urllib.parse.quote(effective_id, safe="")
+                try:
+                    all_live = await self._list_all_ingress()
+                except Exception:
+                    raise RuntimeError(
+                        f"add_ingress({effective_id!r}) status unknown after transport error: {exc}"
+                    ) from exc
+                live_match = next((b for b in all_live if b.id == effective_id), None)
+                if live_match is not None and generated_id:
+                    binding = live_match
+                elif live_match is None:
+                    # Listener is not published; send best-effort DELETE to fence
+                    # any still-pending bind under effective_id in the sidecar.
+                    with contextlib.suppress(Exception):
+                        await self._request("DELETE", f"/ingress/{encoded}")
+                    raise
+                else:
+                    raise RuntimeError(
+                        f"add_ingress({effective_id!r}) failed with ambiguous transport error "
+                        f"while a binding with that ID exists on the sidecar: {exc}"
+                    ) from exc
+
+            assert binding is not None
             # Dynamic add_ingress() succeeded — guarantee it is treated as
             # caller-managed even if a previous cancelled update_policy() left
             # the same ID in _managed_policy_ids.
@@ -1048,8 +1154,8 @@ class HostNetStack:
         if not (
             keep_ownership_tombstone
             and pending_op is not None
-            and pending_op[0] in ("present", "fenced")
-            and (pending_op[1] <= 0 or observed_gen <= pending_op[1])
+            and pending_op.expected in ("present", "fenced")
+            and (pending_op.policy_generation <= 0 or observed_gen <= pending_op.policy_generation)
         ):
             self._uncertain_ingress_ops.pop(rule_id, None)
         if not keep_ownership_tombstone:
@@ -1110,12 +1216,16 @@ class HostNetStack:
                         existing = self._uncertain_ingress_ops.get(rule_id)
                         if (
                             existing is not None
-                            and existing[0] in ("present", "fenced")
-                            and existing[1] == gen
+                            and existing.expected in ("present", "fenced")
+                            and existing.policy_generation == gen
                         ):
-                            self._uncertain_ingress_ops[rule_id] = ("fenced", gen)
+                            self._uncertain_ingress_ops[rule_id] = _UncertainIngressOp(
+                                "fenced", gen, requested_rule=existing.requested_rule
+                            )
                         else:
-                            self._uncertain_ingress_ops[rule_id] = ("absent", gen)
+                            self._uncertain_ingress_ops[rule_id] = _UncertainIngressOp(
+                                "absent", gen
+                            )
                     raise
             self._clear_local_ingress_state(rule_id, is_extra=is_extra, observed_gen=gen)
 

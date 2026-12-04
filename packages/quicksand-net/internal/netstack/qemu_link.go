@@ -189,15 +189,32 @@ func (l *QemuStreamLink) acceptLoop(ctx context.Context) {
 		}
 	}
 	rejected := 0
+	var acceptDelay time.Duration
 	for {
 		conn, err := l.listener.Accept()
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
-			log.Printf("quicksand-net: qemu accept error: %v", err)
-			return
+			if acceptDelay == 0 {
+				acceptDelay = 5 * time.Millisecond
+			} else if acceptDelay < time.Second {
+				acceptDelay *= 2
+				if acceptDelay > time.Second {
+					acceptDelay = time.Second
+				}
+			}
+			log.Printf("quicksand-net: qemu transient accept error (retrying in %v): %v", acceptDelay, err)
+			timer := time.NewTimer(acceptDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			continue
 		}
+		acceptDelay = 0
 
 		if err := l.peerVerifier(conn, expectedPID); err != nil {
 			_ = conn.Close()

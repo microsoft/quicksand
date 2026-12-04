@@ -14,12 +14,14 @@ from __future__ import annotations
 import platform
 import re
 import sys
+import sysconfig
 from collections.abc import Iterable
 from pathlib import Path
 
 _MACOSX_TAG_RE = re.compile(r"^macosx_(\d+)_(\d+)_(arm64|x86_64|universal2)$")
 _MANYLINUX_TAG_RE = re.compile(r"^(?:manylinux_(\d+)_(\d+)|manylinux2014)_(x86_64|aarch64)$")
 _MUSLLINUX_TAG_RE = re.compile(r"^musllinux_(\d+)_(\d+)_(x86_64|aarch64)$")
+_PY_TAG_RE = re.compile(r"^(py|cp)(\d)(\d*)$")
 
 
 def _parse_wheel_filename(filename: str) -> tuple[str, str, str, str] | None:
@@ -72,6 +74,56 @@ def _host_linux_libc() -> tuple[str, tuple[int, int] | None]:
     return lib.lower(), _parse_version_tuple(ver) if ver else None
 
 
+def _fallback_py_abi_matches(
+    py: str,
+    abi: str,
+    *,
+    py_version: tuple[int, int] | None = None,
+    impl_name: str | None = None,
+    gil_disabled: bool | None = None,
+) -> bool:
+    """Fallback PEP 425 interpreter/ABI check when ``packaging`` is unavailable."""
+    major, minor = (
+        (sys.version_info.major, sys.version_info.minor) if py_version is None else py_version
+    )
+    impl = sys.implementation.name if impl_name is None else impl_name
+    free_threaded = (
+        bool(sysconfig.get_config_var("Py_GIL_DISABLED")) if gil_disabled is None else gil_disabled
+    )
+    cur_cp_abi = f"cp{major}{minor}{'t' if free_threaded else ''}"
+
+    for p in py.split("."):
+        m = _PY_TAG_RE.match(p)
+        if not m:
+            continue
+        prefix, tag_major_s, tag_minor_s = m.group(1), m.group(2), m.group(3)
+        tag_major = int(tag_major_s)
+        if tag_major != major:
+            continue
+        tag_minor = int(tag_minor_s) if tag_minor_s else None
+
+        for a in abi.split("."):
+            if a == "none":
+                if (prefix == "py" and (tag_minor is None or tag_minor <= minor)) or (
+                    prefix == "cp"
+                    and impl == "cpython"
+                    and (tag_minor is None or tag_minor == minor)
+                ):
+                    return True
+            elif a == "abi3":
+                if (
+                    prefix == "cp"
+                    and impl == "cpython"
+                    and major == 3
+                    and not free_threaded
+                    and (tag_minor is None or tag_minor <= minor)
+                ):
+                    return True
+            elif a == cur_cp_abi and prefix == "cp" and impl == "cpython" and tag_minor == minor:
+                return True
+    return False
+
+
 def _fallback_platform_matches(
     plat: str,
     *,
@@ -90,7 +142,10 @@ def _fallback_platform_matches(
                 continue
             tag_ver = (int(m.group(1)), int(m.group(2)))
             arch = m.group(3)
-            if arch != machine and arch != "universal2":
+            if arch == "universal2":
+                if machine not in ("arm64", "x86_64"):
+                    continue
+            elif arch != machine:
                 continue
             if darwin_version is not None and tag_ver > darwin_version:
                 continue
@@ -131,6 +186,9 @@ def _wheel_is_compatible(
     machine: str | None = None,
     darwin_version: tuple[int, int] | None = None,
     linux_libc: tuple[str, tuple[int, int] | None] | None = None,
+    py_version: tuple[int, int] | None = None,
+    impl_name: str | None = None,
+    gil_disabled: bool | None = None,
 ) -> bool:
     """Return True iff the wheel matches at least one tag supported by this interpreter."""
     if supported_tags is not None:
@@ -138,6 +196,14 @@ def _wheel_is_compatible(
             supported_tags if isinstance(supported_tags, frozenset) else frozenset(supported_tags)
         )
         return not _expand_wheel_tags(py, abi, plat).isdisjoint(supported)
+    if not _fallback_py_abi_matches(
+        py,
+        abi,
+        py_version=py_version,
+        impl_name=impl_name,
+        gil_disabled=gil_disabled,
+    ):
+        return False
     sys_name = platform.system() if system is None else system
     mach_name = platform.machine() if machine is None else machine
     d_ver = (

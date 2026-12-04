@@ -835,6 +835,8 @@ def _handle_set_file_info(
         return STATUS_SUCCESS
 
     elif info_class == FILE_END_OF_FILE_INFORMATION:
+        if not info.can_write:
+            return STATUS_ACCESS_DENIED
         if len(data) < 8:
             return STATUS_INVALID_PARAMETER
         new_size = struct.unpack_from("<Q", data)[0]
@@ -846,6 +848,8 @@ def _handle_set_file_info(
         return STATUS_SUCCESS
 
     elif info_class == FILE_ALLOCATION_INFORMATION:
+        if not info.can_write:
+            return STATUS_ACCESS_DENIED
         # Can treat same as end-of-file for our purposes
         if len(data) < 8:
             return STATUS_INVALID_PARAMETER
@@ -877,6 +881,7 @@ def _handle_set_file_info(
 
         old_path = info.path
         had_fd = info.fd >= 0
+        reopen_flags = os.O_RDWR if info.can_write else os.O_RDONLY
         try:
             if new_path.exists() and not replace_if_exists:
                 from ._status import STATUS_OBJECT_NAME_COLLISION
@@ -891,14 +896,13 @@ def _handle_set_file_info(
             info.path = new_path
 
             if had_fd and not info.is_dir:
-                flags = os.O_RDONLY if info.readonly else os.O_RDWR
-                info.fd = _reopen_regular_fd(str(new_path), flags)
+                info.fd = _reopen_regular_fd(str(new_path), reopen_flags)
         except OSError:
             if had_fd and info.fd == -1 and not info.is_dir and old_path.exists():
                 try:
                     info.fd = _reopen_regular_fd(
                         str(old_path),
-                        os.O_RDONLY if info.readonly else os.O_RDWR,
+                        reopen_flags,
                     )
                 except OSError:
                     info.fd = -1

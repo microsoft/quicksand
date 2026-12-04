@@ -235,7 +235,7 @@ func (c *ControlServer) handleIngress(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case errors.Is(err, ErrReservedIngressID):
 				status = http.StatusForbidden
-			case errors.Is(err, ErrStalePolicyGeneration):
+			case errors.Is(err, ErrStalePolicyGeneration), errors.Is(err, ErrIngressIDExists):
 				status = http.StatusConflict
 			}
 			writeJSONError(w, status, err.Error())

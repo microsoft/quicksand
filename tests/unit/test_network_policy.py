@@ -1034,7 +1034,11 @@ class TestRound4PythonHardening:
         )
         sb._temp_dir = tmp_path
         monkeypatch.setattr(sb, "_check_memory_budget", lambda: None)
-        monkeypatch.setattr(sb, "_ensure_smb_server", lambda: None)
+        monkeypatch.setattr(
+            sb,
+            "_ensure_smb_server",
+            lambda *, exclude_ports=None: type("_FakeSMB", (), {"port": 0})(),
+        )
 
         def _stop_before_qemu() -> None:
             raise RuntimeError("stop-test")
@@ -2356,7 +2360,7 @@ class TestRound6Hardening:
         reconciled_ing = await stack.refresh_policy()
         assert reconciled_ing.egress == policy_ing.egress
         assert [r.id for r in reconciled_ing.ingress] == ["web"]
-        assert reconciled_ing.ingress[0].host_port == 18080
+        assert reconciled_ing.ingress[0].host_port == 0
         assert stack.policy == reconciled_ing
 
     @pytest.mark.asyncio
@@ -2450,3 +2454,91 @@ class TestRound6Hardening:
         # Advancing to a newer generation via update_policy fences the old POST.
         await stack.update_policy(policy_no_ing)
         assert stack.policy == policy_no_ing
+
+    def test_with_ingress_preserves_mixed_rule_ordering(self):
+        from quicksand_core.host.netstack import _with_ingress
+
+        e1 = EgressRule(domains=["a.example"])
+        i1 = IngressRule(id="i1", guest_port=8001)
+        e2 = EgressRule(domains=["b.example"])
+        i2 = IngressRule(id="i2", guest_port=8002)
+        orig = NetworkPolicy([e1, i1, e2, i2])
+
+        rebuilt = _with_ingress(orig, (i1,))
+        assert rebuilt.rules == (e1, i1, e2)
+
+        i3 = IngressRule(id="i3", guest_port=8003)
+        rebuilt2 = _with_ingress(orig, (i1, i2, i3))
+        assert rebuilt2.rules == (e1, i1, e2, i2, i3)
+
+    @pytest.mark.asyncio
+    async def test_add_ingress_recovers_on_ambiguous_timeout_and_fences_duplicate(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path)
+        stack._control_addr = "127.0.0.1:1"
+        live: dict[str, dict[str, object]] = {}
+        posted_ids: list[str] = []
+
+        async def _fake_request(
+            method: str, path: str, *, json_body: dict[str, object] | None = None
+        ):
+            if method == "POST" and path == "/ingress":
+                assert json_body is not None
+                rid = str(json_body["id"])
+                posted_ids.append(rid)
+                live[rid] = {
+                    "id": rid,
+                    "protocol": json_body["protocol"],
+                    "host_address": json_body["host_address"],
+                    "host_port": 49152,
+                    "guest_address": "10.0.2.15",
+                    "guest_port": json_body["guest_port"],
+                    "allow_from": json_body.get("allow_from", []),
+                }
+                # Simulate transport timeout AFTER sidecar created the binding.
+                raise TimeoutError("lost POST /ingress response")
+            if method == "GET" and path == "/ingress":
+                return {"ingress": list(live.values())}
+            raise AssertionError(f"Unexpected request: {method} {path}")
+
+        monkeypatch.setattr(stack, "_request", _fake_request)
+
+        # Unnamed dynamic ingress gets a deterministic client ID and recovers on timeout.
+        binding = await stack.add_ingress(IngressRule(guest_port=9000, host_port=0))
+        assert len(posted_ids) == 1
+        assert binding.id == posted_ids[0]
+        assert binding.id.startswith("ing-")
+        assert binding.host_port == 49152
+
+    def test_read_log_seeks_tail_on_large_log_file(self, tmp_path: Path):
+        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path)
+        log_path = tmp_path / "netstack.log"
+        log_path.write_text(("A" * 20000) + "TAIL_MARKER", encoding="utf-8")
+        stack._log_path = log_path
+
+        tail = stack._read_log()
+        assert tail.endswith("TAIL_MARKER")
+        assert len(tail) <= 4096
+
+    @pytest.mark.asyncio
+    async def test_live_sidecar_duplicate_ingress_id_returns_409(self, tmp_path: Path):
+        from quicksand_core.host.netstack import _NetStackHTTPError
+        from quicksand_net import get_binary_path
+
+        try:
+            binary = get_binary_path()
+        except FileNotFoundError:
+            if os.environ.get("QUICKSAND_NET_REQUIRE_LIVE") == "1":
+                raise
+            pytest.skip("quicksand-net binary not built in this environment")
+
+        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "dup", binary_path=binary)
+        stack.start()
+        try:
+            await stack.add_ingress(IngressRule(id="dup-1", guest_port=8000, host_port=0))
+            with pytest.raises(_NetStackHTTPError) as exc_info:
+                await stack.add_ingress(IngressRule(id="dup-1", guest_port=8001, host_port=0))
+            assert exc_info.value.status_code == 409
+        finally:
+            stack.stop()

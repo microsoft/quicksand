@@ -214,15 +214,50 @@ func readResolvConfServers(path string) []string {
 	return srvs
 }
 
+// errWireUnsupportedType lets a WireDNSResolver opt in for only a subset of
+// record types (e.g. Windows DnsQuery TXT) and fall back to ExtendedHostResolver.
+var errWireUnsupportedType = errors.New("wire DNS lookup unsupported for record type")
+
+// wireNXDOMAINError marks an authoritative wire-protocol RCodeNameError
+// (NXDOMAIN), distinct from NOERROR with zero records (NODATA). It unwraps to
+// *net.DNSError{IsNotFound: true} so callers expecting standard net.Resolver
+// error semantics continue working identically.
+type wireNXDOMAINError struct {
+	name string
+}
+
+func (e *wireNXDOMAINError) Error() string {
+	return fmt.Sprintf("lookup %s: no such host", e.name)
+}
+
+func (e *wireNXDOMAINError) Unwrap() error {
+	return &net.DNSError{Err: "no such host", Name: e.name, IsNotFound: true}
+}
+
 type wireDNSAnswer struct {
 	RCode         dnsmessage.RCode
 	TXT           [][]string
+	TXTTTL        []uint32
 	MX            []*net.MX
+	MXTTL         []uint32
 	SRV           []*net.SRV
+	SRVTTL        []uint32
 	NS            []*net.NS
+	NSTTL         []uint32
 	PTR           []string
+	PTRTTL        []uint32
 	CNAME         string // first CNAME target matching qname (with trailing dot), if any
+	CNAMETTL      uint32
 	TerminalCNAME string // final CNAME target reached in the answer chain, if any
+	CNAMEChainTTL uint32 // minimum TTL along CNAME chain (used to bound records after CNAME hops)
+	HasCNAMEChain bool
+}
+
+func clampTTLWithCNAME(ttl uint32, chainTTL uint32, hasChain bool) uint32 {
+	if hasChain && chainTTL < ttl {
+		return chainTTL
+	}
+	return ttl
 }
 
 func (a *wireDNSAnswer) count(qtype dnsmessage.Type) int {
@@ -316,25 +351,34 @@ func parseWireAnswer(raw []byte, expectedID uint16, fqdn string, qtype dnsmessag
 	type txtItem struct {
 		owner string
 		segs  []string
+		ttl   uint32
 	}
 	type mxItem struct {
 		owner string
 		rec   *net.MX
+		ttl   uint32
 	}
 	type srvItem struct {
 		owner string
 		rec   *net.SRV
+		ttl   uint32
 	}
 	type nsItem struct {
 		owner string
 		rec   *net.NS
+		ttl   uint32
 	}
 	type ptrItem struct {
 		owner string
 		host  string
+		ttl   uint32
+	}
+	type cnameItem struct {
+		target string
+		ttl    uint32
 	}
 
-	cnames := make(map[string]string)
+	cnames := make(map[string]cnameItem)
 	var rawTXT []txtItem
 	var rawMX []mxItem
 	var rawSRV []srvItem
@@ -357,7 +401,7 @@ func parseWireAnswer(raw []byte, expectedID uint16, fqdn string, qtype dnsmessag
 				return nil, false, err
 			}
 			if _, exists := cnames[owner]; !exists {
-				cnames[owner] = r.CNAME.String()
+				cnames[owner] = cnameItem{target: r.CNAME.String(), ttl: rh.TTL}
 			}
 		case dnsmessage.TypeTXT:
 			r, err := p.TXTResource()
@@ -366,13 +410,13 @@ func parseWireAnswer(raw []byte, expectedID uint16, fqdn string, qtype dnsmessag
 			}
 			segs := make([]string, len(r.TXT))
 			copy(segs, r.TXT)
-			rawTXT = append(rawTXT, txtItem{owner: owner, segs: segs})
+			rawTXT = append(rawTXT, txtItem{owner: owner, segs: segs, ttl: rh.TTL})
 		case dnsmessage.TypeMX:
 			r, err := p.MXResource()
 			if err != nil {
 				return nil, false, err
 			}
-			rawMX = append(rawMX, mxItem{owner: owner, rec: &net.MX{Host: r.MX.String(), Pref: r.Pref}})
+			rawMX = append(rawMX, mxItem{owner: owner, rec: &net.MX{Host: r.MX.String(), Pref: r.Pref}, ttl: rh.TTL})
 		case dnsmessage.TypeSRV:
 			r, err := p.SRVResource()
 			if err != nil {
@@ -383,19 +427,19 @@ func parseWireAnswer(raw []byte, expectedID uint16, fqdn string, qtype dnsmessag
 				Port:     r.Port,
 				Priority: r.Priority,
 				Weight:   r.Weight,
-			}})
+			}, ttl: rh.TTL})
 		case dnsmessage.TypeNS:
 			r, err := p.NSResource()
 			if err != nil {
 				return nil, false, err
 			}
-			rawNS = append(rawNS, nsItem{owner: owner, rec: &net.NS{Host: r.NS.String()}})
+			rawNS = append(rawNS, nsItem{owner: owner, rec: &net.NS{Host: r.NS.String()}, ttl: rh.TTL})
 		case dnsmessage.TypePTR:
 			r, err := p.PTRResource()
 			if err != nil {
 				return nil, false, err
 			}
-			rawPTR = append(rawPTR, ptrItem{owner: owner, host: r.PTR.String()})
+			rawPTR = append(rawPTR, ptrItem{owner: owner, host: r.PTR.String(), ttl: rh.TTL})
 		default:
 			if err := p.SkipAnswer(); err != nil {
 				return nil, false, err
@@ -404,48 +448,58 @@ func parseWireAnswer(raw []byte, expectedID uint16, fqdn string, qtype dnsmessag
 	}
 
 	if directCNAME, ok := cnames[wantDomain]; ok {
-		ans.CNAME = directCNAME
+		ans.CNAME = directCNAME.target
+		ans.CNAMETTL = directCNAME.ttl
 	}
 
 	validOwners := map[string]struct{}{wantDomain: {}}
 	cur := wantDomain
 	for hop := 0; hop < 16; hop++ {
-		nextRaw, ok := cnames[cur]
+		nextItem, ok := cnames[cur]
 		if !ok {
 			break
 		}
-		nextNorm := normalizeDomain(nextRaw)
+		if !ans.HasCNAMEChain || nextItem.ttl < ans.CNAMEChainTTL {
+			ans.CNAMEChainTTL = nextItem.ttl
+			ans.HasCNAMEChain = true
+		}
+		nextNorm := normalizeDomain(nextItem.target)
 		if _, seen := validOwners[nextNorm]; seen {
 			break
 		}
 		validOwners[nextNorm] = struct{}{}
-		ans.TerminalCNAME = nextRaw
+		ans.TerminalCNAME = nextItem.target
 		cur = nextNorm
 	}
 
 	for _, item := range rawTXT {
 		if _, ok := validOwners[item.owner]; ok {
 			ans.TXT = append(ans.TXT, item.segs)
+			ans.TXTTTL = append(ans.TXTTTL, clampTTLWithCNAME(item.ttl, ans.CNAMEChainTTL, ans.HasCNAMEChain))
 		}
 	}
 	for _, item := range rawMX {
 		if _, ok := validOwners[item.owner]; ok {
 			ans.MX = append(ans.MX, item.rec)
+			ans.MXTTL = append(ans.MXTTL, clampTTLWithCNAME(item.ttl, ans.CNAMEChainTTL, ans.HasCNAMEChain))
 		}
 	}
 	for _, item := range rawSRV {
 		if _, ok := validOwners[item.owner]; ok {
 			ans.SRV = append(ans.SRV, item.rec)
+			ans.SRVTTL = append(ans.SRVTTL, clampTTLWithCNAME(item.ttl, ans.CNAMEChainTTL, ans.HasCNAMEChain))
 		}
 	}
 	for _, item := range rawNS {
 		if _, ok := validOwners[item.owner]; ok {
 			ans.NS = append(ans.NS, item.rec)
+			ans.NSTTL = append(ans.NSTTL, clampTTLWithCNAME(item.ttl, ans.CNAMEChainTTL, ans.HasCNAMEChain))
 		}
 	}
 	for _, item := range rawPTR {
 		if _, ok := validOwners[item.owner]; ok {
 			ans.PTR = append(ans.PTR, item.host)
+			ans.PTRTTL = append(ans.PTRTTL, clampTTLWithCNAME(item.ttl, ans.CNAMEChainTTL, ans.HasCNAMEChain))
 		}
 	}
 
@@ -560,6 +614,8 @@ func queryWireDNS(
 ) (*wireDNSAnswer, error) {
 	curFQDN := toFQDNOrRoot(name)
 	visited := map[string]struct{}{normalizeDomain(curFQDN): {}}
+	var hopMinTTL uint32
+	hasHopCNAME := false
 
 	for hop := 0; hop <= maxWireCNAMEHops; hop++ {
 		if ctx.Err() != nil {
@@ -598,7 +654,7 @@ func queryWireDNS(
 				continue
 			}
 			if ans.RCode == dnsmessage.RCodeNameError {
-				return nil, &net.DNSError{Err: "no such host", Name: name, IsNotFound: true}
+				return nil, &wireNXDOMAINError{name: name}
 			}
 			if ans.RCode == dnsmessage.RCodeSuccess {
 				hopAns = ans
@@ -613,11 +669,32 @@ func queryWireDNS(
 			return nil, lastErr
 		}
 		if qtype != dnsmessage.TypeCNAME && hopAns.count(qtype) == 0 && hopAns.TerminalCNAME != "" {
+			if hopAns.HasCNAMEChain && (!hasHopCNAME || hopAns.CNAMEChainTTL < hopMinTTL) {
+				hopMinTTL = hopAns.CNAMEChainTTL
+				hasHopCNAME = true
+			}
 			nextNorm := normalizeDomain(hopAns.TerminalCNAME)
 			if _, seen := visited[nextNorm]; !seen {
 				visited[nextNorm] = struct{}{}
 				curFQDN = toFQDNOrRoot(nextNorm)
 				continue
+			}
+		}
+		if hasHopCNAME {
+			for i := range hopAns.TXTTTL {
+				hopAns.TXTTTL[i] = clampTTLWithCNAME(hopAns.TXTTTL[i], hopMinTTL, true)
+			}
+			for i := range hopAns.MXTTL {
+				hopAns.MXTTL[i] = clampTTLWithCNAME(hopAns.MXTTL[i], hopMinTTL, true)
+			}
+			for i := range hopAns.SRVTTL {
+				hopAns.SRVTTL[i] = clampTTLWithCNAME(hopAns.SRVTTL[i], hopMinTTL, true)
+			}
+			for i := range hopAns.NSTTL {
+				hopAns.NSTTL[i] = clampTTLWithCNAME(hopAns.NSTTL[i], hopMinTTL, true)
+			}
+			for i := range hopAns.PTRTTL {
+				hopAns.PTRTTL[i] = clampTTLWithCNAME(hopAns.PTRTTL[i], hopMinTTL, true)
 			}
 		}
 		if hop > 0 && hopAns.TerminalCNAME == "" {

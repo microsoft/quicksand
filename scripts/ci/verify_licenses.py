@@ -163,11 +163,13 @@ def verify_net_wheel(wheel_path: Path) -> bool:
                 print(f"  OK: Quicksand MIT license present ({dist_info_licenses[0]})")
 
         required_subpaths = ("/licenses/go/LICENSE", "/licenses/gvisor.dev_gvisor/LICENSE")
+        go_licenses_ok = True
         for req in required_subpaths:
             if not any(n.endswith(req) for n in license_files):
                 print(f"  FAIL: Missing required license file matching *{req}")
+                go_licenses_ok = False
                 ok = False
-        if ok:
+        if go_licenses_ok:
             print("  OK: Required Go and gVisor license files present")
 
         sources_files = [n for n in license_files if n.endswith("SOURCES.md")]

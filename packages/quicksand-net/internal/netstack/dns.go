@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -42,6 +43,13 @@ type ExtendedHostResolver interface {
 // of concatenating them into a single string.
 type RawTXTResolver interface {
 	LookupTXTSegments(ctx context.Context, name string) ([][]string, error)
+}
+
+// WireDNSResolver is optionally implemented by a HostResolver that queries
+// upstream DNS over the wire, exposing per-record upstream TTLs and explicit
+// wire NXDOMAIN responses for non-address records.
+type WireDNSResolver interface {
+	LookupWireNonAddress(ctx context.Context, name string, qtype dnsmessage.Type) (*wireDNSAnswer, error)
 }
 
 const (
@@ -257,6 +265,47 @@ func (d *DNSServer) handleQuery(ctx context.Context, raw []byte, maxUDPBytes int
 	if auditTarget == "" && rawName == "." {
 		auditTarget = "."
 	}
+
+	// Only ClassINET (IN) queries are supported; reject CHAOS/HESIOD/etc.
+	// before policy/host DNS dispatch to prevent non-IN probes leaking to host DNS.
+	if q.Class != dnsmessage.ClassINET {
+		d.policy.RecordEvent(NetworkEvent{
+			Direction: "dns",
+			Protocol:  q.Type.String(),
+			Target:    auditTarget,
+			Port:      53,
+			Allowed:   false,
+			Reason:    fmt.Sprintf("unsupported DNS class %s", q.Class),
+		})
+		return buildDNSResponse(hdr, q, dnsmessage.RCodeNotImplemented, netip.Addr{})
+	}
+
+	// Handle reverse lookups for synthetic Fake-IPs (198.18.0.0/15) locally
+	// from the per-sandbox mapping before egress policy evaluation: these never
+	// touch host DNS and should work under restricted allowlists/MOUNTS_ONLY.
+	if q.Type == dnsmessage.TypePTR {
+		if ipStr, ok := parseReverseDNSName(domain); ok {
+			if ip, perr := netip.ParseAddr(ipStr); perr == nil && IsFakeIP(ip) {
+				d.policy.RecordEvent(NetworkEvent{
+					Direction: "dns",
+					Protocol:  q.Type.String(),
+					Target:    auditTarget,
+					Port:      53,
+					Allowed:   true,
+					Reason:    "local fake-IP reverse lookup",
+				})
+				resp, err := buildFakeIPPTRResponse(hdr, q, d.fakeIPs, ip)
+				if err != nil {
+					return nil, err
+				}
+				if maxUDPBytes > 0 && len(resp) > maxUDPBytes {
+					return buildTruncatedDNSResponse(hdr, q)
+				}
+				return resp, nil
+			}
+		}
+	}
+
 	dec := d.policy.EvaluateDNS(domain)
 	d.policy.RecordEvent(NetworkEvent{
 		Direction: "dns",
@@ -281,23 +330,6 @@ func (d *DNSServer) handleQuery(ctx context.Context, raw []byte, maxUDPBytes int
 	// policies to prevent DNS tunneling/exfiltration, and forwarded via the
 	// host resolver under unrestricted policies such as NetworkPolicy.FULL.
 	if q.Type != dnsmessage.TypeA {
-		// Handle reverse lookups for synthetic Fake-IPs (198.18.0.0/15) locally
-		// from the per-sandbox mapping rather than querying the host DNS for a
-		// synthetic benchmarking address (never forwards to host DNS).
-		if q.Type == dnsmessage.TypePTR {
-			if ipStr, ok := parseReverseDNSName(domain); ok {
-				if ip, perr := netip.ParseAddr(ipStr); perr == nil && IsFakeIP(ip) {
-					resp, err := buildFakeIPPTRResponse(hdr, q, d.fakeIPs, ip)
-					if err != nil {
-						return nil, err
-					}
-					if maxUDPBytes > 0 && len(resp) > maxUDPBytes {
-						return buildTruncatedDNSResponse(hdr, q)
-					}
-					return resp, nil
-				}
-			}
-		}
 		if !d.policy.AllowNonAddressDNS() {
 			return buildDNSResponse(hdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
 		}
@@ -353,11 +385,15 @@ func resolveNonAddressDNS(
 	defer cancel()
 
 	mapLookupErr := func(err error) ([]byte, error) {
+		// Authoritative wire NXDOMAIN is preserved verbatim so guests observe
+		// nonexistent names accurately. Native net.Resolver IsNotFound conflates
+		// NXDOMAIN and NODATA, so we map it conservatively to empty NOERROR.
+		var nxErr *wireNXDOMAINError
+		if errors.As(err, &nxErr) {
+			return buildDNSResponse(reqHdr, q, dnsmessage.RCodeNameError, netip.Addr{})
+		}
 		var dnsErr *net.DNSError
 		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
-			// Return empty NOERROR (NODATA) rather than NXDOMAIN so a missing
-			// optional record type (e.g. TXT alongside SRV/A) never poisons
-			// negative caches for an existing domain.
 			return buildDNSResponse(reqHdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
 		}
 		return buildDNSResponse(reqHdr, q, dnsmessage.RCodeServerFailure, netip.Addr{})
@@ -385,12 +421,129 @@ func resolveNonAddressDNS(
 		return &b, nil
 	}
 
-	rrHdr := func(t dnsmessage.Type) dnsmessage.ResourceHeader {
+	// Native net.Resolver APIs do not expose upstream record TTLs; use TTL=0
+	// so guests do not cache non-address answers longer than authoritative TTLs.
+	// WireDNSResolver implementations supply exact per-record upstream TTLs.
+	rrHdrTTL := func(t dnsmessage.Type, ttl uint32) dnsmessage.ResourceHeader {
 		return dnsmessage.ResourceHeader{
 			Name:  q.Name,
 			Type:  t,
 			Class: dnsmessage.ClassINET,
-			TTL:   FakeIPDNSTTLSeconds,
+			TTL:   ttl,
+		}
+	}
+	rrHdr := func(t dnsmessage.Type) dnsmessage.ResourceHeader {
+		return rrHdrTTL(t, 0)
+	}
+	ttlAt := func(ttls []uint32, i int) uint32 {
+		if i < len(ttls) {
+			return ttls[i]
+		}
+		return 0
+	}
+
+	// Prefer direct wire queries when supported so upstream TTLs and explicit
+	// NXDOMAIN responses are preserved faithfully for non-address records.
+	if wireRes, ok := ext.(WireDNSResolver); ok {
+		switch q.Type {
+		case dnsmessage.TypeTXT, dnsmessage.TypeMX, dnsmessage.TypeSRV, dnsmessage.TypeNS, dnsmessage.TypeCNAME, dnsmessage.TypePTR:
+			if q.Type == dnsmessage.TypePTR {
+				if _, valid := parseReverseDNSName(domain); !valid {
+					return buildDNSResponse(reqHdr, q, dnsmessage.RCodeNameError, netip.Addr{})
+				}
+			}
+			ans, err := wireRes.LookupWireNonAddress(lookupCtx, fqdn, q.Type)
+			if err == nil && ans != nil {
+				b, err := startBuilder()
+				if err != nil {
+					return nil, err
+				}
+				switch q.Type {
+				case dnsmessage.TypeTXT:
+					for i, segs := range ans.TXT {
+						if err := b.TXTResource(rrHdrTTL(dnsmessage.TypeTXT, ttlAt(ans.TXTTTL, i)), dnsmessage.TXTResource{
+							TXT: normalizeTXTSegments(segs),
+						}); err != nil {
+							return nil, err
+						}
+					}
+				case dnsmessage.TypeMX:
+					for i, rec := range ans.MX {
+						if rec == nil {
+							continue
+						}
+						mxName, err := toDNSName(rec.Host)
+						if err != nil {
+							continue
+						}
+						if err := b.MXResource(rrHdrTTL(dnsmessage.TypeMX, ttlAt(ans.MXTTL, i)), dnsmessage.MXResource{
+							Pref: rec.Pref,
+							MX:   mxName,
+						}); err != nil {
+							return nil, err
+						}
+					}
+				case dnsmessage.TypeSRV:
+					for i, rec := range ans.SRV {
+						if rec == nil {
+							continue
+						}
+						targetName, err := toDNSName(rec.Target)
+						if err != nil {
+							continue
+						}
+						if err := b.SRVResource(rrHdrTTL(dnsmessage.TypeSRV, ttlAt(ans.SRVTTL, i)), dnsmessage.SRVResource{
+							Priority: rec.Priority,
+							Weight:   rec.Weight,
+							Port:     rec.Port,
+							Target:   targetName,
+						}); err != nil {
+							return nil, err
+						}
+					}
+				case dnsmessage.TypeNS:
+					for i, rec := range ans.NS {
+						if rec == nil {
+							continue
+						}
+						nsName, err := toDNSName(rec.Host)
+						if err != nil {
+							continue
+						}
+						if err := b.NSResource(rrHdrTTL(dnsmessage.TypeNS, ttlAt(ans.NSTTL, i)), dnsmessage.NSResource{
+							NS: nsName,
+						}); err != nil {
+							return nil, err
+						}
+					}
+				case dnsmessage.TypeCNAME:
+					if ans.CNAME != "" && normalizeDomain(ans.CNAME) != domain {
+						if cn, err := toDNSName(ans.CNAME); err == nil {
+							if err := b.CNAMEResource(rrHdrTTL(dnsmessage.TypeCNAME, ans.CNAMETTL), dnsmessage.CNAMEResource{
+								CNAME: cn,
+							}); err != nil {
+								return nil, err
+							}
+						}
+					}
+				case dnsmessage.TypePTR:
+					for i, name := range ans.PTR {
+						ptrName, err := toDNSName(name)
+						if err != nil {
+							continue
+						}
+						if err := b.PTRResource(rrHdrTTL(dnsmessage.TypePTR, ttlAt(ans.PTRTTL, i)), dnsmessage.PTRResource{
+							PTR: ptrName,
+						}); err != nil {
+							return nil, err
+						}
+					}
+				}
+				return b.Finish()
+			}
+			if err != nil && !errors.Is(err, errWireUnsupportedType) {
+				return mapLookupErr(err)
+			}
 		}
 	}
 

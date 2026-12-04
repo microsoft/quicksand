@@ -159,7 +159,9 @@ class _LifecycleMixin(_SandboxProtocol):
         # choosing internal QEMU/VNC/QMP ports so all static and ephemeral
         # ingress listeners are already bound in the kernel.
         if self.config.network.enabled:
-            self._ensure_smb_server()
+            smb = self._ensure_smb_server(exclude_ports=reserved_tcp_ports)
+            if smb.port > 0:
+                reserved_tcp_ports.add(smb.port)
             if self.config.host_dns_proxy is True:
                 logger.warning(
                     "host_dns_proxy=True is superseded by quicksand-net, which resolves DNS "

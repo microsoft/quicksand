@@ -244,6 +244,7 @@ class HandleInfo:
     is_dir: bool
     tree_id: int
     readonly: bool
+    can_write: bool = False
     delete_on_close: bool = False
     dir_scan_started: bool = False
     dir_dot_idx: int = 0
@@ -442,6 +443,16 @@ def handle_create(
     ):
         return build_error_response(req.header, STATUS_ACCESS_DENIED)
 
+    can_write = (not share_readonly) and bool(
+        desired_access & (_FD_WRITE_ACCESS_MASK | MAXIMUM_ALLOWED)
+    )
+    if create_disposition in (FILE_OVERWRITE, FILE_OVERWRITE_IF) and not can_write:
+        return build_error_response(req.header, STATUS_ACCESS_DENIED)
+    if create_disposition == FILE_SUPERSEDE and not (
+        can_write or (not share_readonly and bool(desired_access & DELETE))
+    ):
+        return build_error_response(req.header, STATUS_ACCESS_DENIED)
+
     try:
         target_st: os.stat_result | None = os.stat(str(target))
     except FileNotFoundError:
@@ -529,7 +540,7 @@ def handle_create(
                 FILE_SUPERSEDE,
             )
             flags = os.O_RDONLY
-            if not share_readonly and ((desired_access & _FD_WRITE_ACCESS_MASK) or needs_truncate):
+            if can_write or (not share_readonly and needs_truncate):
                 flags = os.O_RDWR
             if create_disposition == FILE_CREATE:
                 flags |= os.O_CREAT | os.O_EXCL
@@ -590,6 +601,22 @@ def handle_create(
                     return build_error_response(req.header, STATUS_ACCESS_DENIED)
                 except OSError:
                     return build_error_response(req.header, STATUS_NO_SUCH_FILE)
+                if not can_write:
+                    # FILE_SUPERSEDE with DELETE-only access truncated the file;
+                    # drop write access on the stored OS descriptor.
+                    try:
+                        ro_fd = _reopen_regular_fd(str(target), os.O_RDONLY)
+                    except PermissionError:
+                        return build_error_response(req.header, STATUS_ACCESS_DENIED)
+                    except OSError:
+                        return build_error_response(req.header, STATUS_NO_SUCH_FILE)
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                    fd = ro_fd
+                    try:
+                        fd_st = os.fstat(fd)
+                    except OSError:
+                        return build_error_response(req.header, STATUS_ACCESS_DENIED)
 
             is_dir = False
             st = fd_st
@@ -600,6 +627,7 @@ def handle_create(
             is_dir=is_dir,
             tree_id=tree_id,
             readonly=share_readonly,
+            can_write=can_write,
             delete_on_close=delete_on_close,
         )
         file_id = handles.allocate(handle_info)
@@ -805,7 +833,7 @@ def handle_write(req: SMBRequest, handles: HandleManager) -> bytes:
     if info.is_dir:
         return build_error_response(req.header, STATUS_FILE_IS_A_DIRECTORY)
 
-    if info.readonly:
+    if info.readonly or not info.can_write:
         return build_error_response(req.header, STATUS_ACCESS_DENIED)
 
     if length > MAX_WRITE_SIZE:

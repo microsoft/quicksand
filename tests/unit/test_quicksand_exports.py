@@ -121,23 +121,26 @@ class TestQuickSandboxPackaging:
         core_net_marker = core_by_name["quicksand-net"].marker
         assert core_net_marker is not None
 
-        supported = [
+        supported_both = [
             ("darwin", "arm64"),
             ("linux", "x86_64"),
             ("linux", "aarch64"),
             ("win32", "AMD64"),
             ("win32", "ARM64"),
         ]
-        unsupported = [
-            ("darwin", "x86_64"),
+        unsupported_both = [
             ("linux", "riscv64"),
             ("win32", "x86"),
         ]
-        for plat, mach in supported:
+        for plat, mach in supported_both:
             assert qemu_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
             assert net_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
             assert core_net_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
-        for plat, mach in unsupported:
+        # Intel macOS is supported by quicksand-net's universal2 wheel (QEMU remains arm64-only).
+        assert not qemu_marker.evaluate({"sys_platform": "darwin", "platform_machine": "x86_64"})
+        assert net_marker.evaluate({"sys_platform": "darwin", "platform_machine": "x86_64"})
+        assert core_net_marker.evaluate({"sys_platform": "darwin", "platform_machine": "x86_64"})
+        for plat, mach in unsupported_both:
             assert not qemu_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
             assert not net_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
             assert not core_net_marker.evaluate({"sys_platform": plat, "platform_machine": mach})
@@ -295,3 +298,60 @@ class TestQuickSandboxPackaging:
         assert sorted(p.name for p in glibc_deps.glob("*.whl")) == [
             "pkg_musl-1.0.0-py3-none-any.whl",
         ]
+
+        # No-packaging fallback must validate py/abi tags and universal2 host arch.
+        assert fp._wheel_is_compatible(
+            "py3",
+            "none",
+            "macosx_12_0_universal2",
+            system="Darwin",
+            machine="x86_64",
+            darwin_version=(15, 0),
+            py_version=(3, 13),
+            impl_name="cpython",
+            gil_disabled=False,
+        )
+        assert not fp._wheel_is_compatible(
+            "py3",
+            "none",
+            "macosx_12_0_universal2",
+            system="Darwin",
+            machine="ppc64",
+            darwin_version=(15, 0),
+            py_version=(3, 13),
+            impl_name="cpython",
+            gil_disabled=False,
+        )
+        assert not fp._wheel_is_compatible(
+            "cp311",
+            "cp311",
+            "macosx_12_0_arm64",
+            system="Darwin",
+            machine="arm64",
+            darwin_version=(15, 0),
+            py_version=(3, 13),
+            impl_name="cpython",
+            gil_disabled=False,
+        )
+        assert fp._wheel_is_compatible(
+            "cp39",
+            "abi3",
+            "macosx_12_0_arm64",
+            system="Darwin",
+            machine="arm64",
+            darwin_version=(15, 0),
+            py_version=(3, 13),
+            impl_name="cpython",
+            gil_disabled=False,
+        )
+        assert fp._wheel_is_compatible(
+            "cp313",
+            "cp313",
+            "macosx_12_0_arm64",
+            system="Darwin",
+            machine="arm64",
+            darwin_version=(15, 0),
+            py_version=(3, 13),
+            impl_name="cpython",
+            gil_disabled=False,
+        )

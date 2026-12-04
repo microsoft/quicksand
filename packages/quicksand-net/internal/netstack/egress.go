@@ -29,6 +29,8 @@ import (
 const (
 	udpPollInterval             = 5 * time.Second
 	defaultUDPIdleTimeout       = 30 * time.Second
+	tcpIdlePollInterval         = 15 * time.Second
+	defaultTCPIdleTimeout       = 5 * time.Minute
 	httpKeepAliveTimeout        = 60 * time.Second
 	httpRequestBodyIdleTimeout  = 30 * time.Second
 	httpResponseHeaderTimeout   = 30 * time.Second
@@ -39,8 +41,14 @@ const (
 	maxHTTPInterimResponses     = 8
 	nat64ProbeTimeout           = 2 * time.Second
 	nat64ProbeSuccessTTL        = 5 * time.Minute
-	nat64ProbeErrTTL            = 30 * time.Second
+	nat64ProbeErrTTL            = 10 * time.Second
 )
+
+type nat64ProbeCall struct {
+	done    chan struct{}
+	changed bool
+	known   bool
+}
 
 // DialContextFunc dials an upstream network address (injectable in tests).
 type DialContextFunc func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -142,6 +150,7 @@ type EgressHandler struct {
 	guestForwards           map[guestFwdKey]GuestForward
 	dialCtx                 DialContextFunc
 	upstreamDialTimeout     time.Duration
+	tcpIdleTimeout          time.Duration
 	expectContinueTimeout   time.Duration
 	requestBodyIdleTimeout  time.Duration
 	responseBodyIdleTimeout time.Duration
@@ -161,6 +170,8 @@ type EgressHandler struct {
 	nat64Mu        sync.Mutex
 	nat64LastProbe time.Time
 	nat64CacheTTL  time.Duration
+	nat64Known     bool
+	nat64Inflight  *nat64ProbeCall
 }
 
 // EgressOptions configures resource limits and dial overrides for EgressHandler.
@@ -172,6 +183,7 @@ type EgressOptions struct {
 	GuestSubnet             netip.Prefix
 	DialContext             DialContextFunc
 	UpstreamDialTimeout     time.Duration
+	TCPIdleTimeout          time.Duration
 	ExpectContinueTimeout   time.Duration
 	RequestBodyIdleTimeout  time.Duration
 	ResponseBodyIdleTimeout time.Duration
@@ -221,6 +233,10 @@ func NewEgressHandler(
 	if upstreamDialTimeout <= 0 {
 		upstreamDialTimeout = defaultUpstreamDialTimeout
 	}
+	tcpIdleTimeout := opt.TCPIdleTimeout
+	if tcpIdleTimeout <= 0 {
+		tcpIdleTimeout = defaultTCPIdleTimeout
+	}
 	guestSubnet := opt.GuestSubnet
 	if !guestSubnet.IsValid() {
 		if defaultIP, err := netip.ParseAddr(DefaultGuestIP); err == nil {
@@ -250,6 +266,7 @@ func NewEgressHandler(
 		guestForwards:           fwdMap,
 		dialCtx:                 dialFn,
 		upstreamDialTimeout:     upstreamDialTimeout,
+		tcpIdleTimeout:          tcpIdleTimeout,
 		expectContinueTimeout:   expectTimeout,
 		requestBodyIdleTimeout:  reqBodyIdleTimeout,
 		responseBodyIdleTimeout: bodyIdleTimeout,
@@ -282,8 +299,11 @@ func needsNAT64Probe(ip netip.Addr) bool {
 // global, ULA, and RFC 8215 local-use prefixes) so translated private and
 // host-loopback IPv6 addresses are classified accurately even under
 // block_private=false (e.g. NetworkPolicy.FULL).
-// Returns true if the effective set of discovered NAT64 prefixes changed.
-func (h *EgressHandler) probeNAT64Prefixes(ctx context.Context, candidates []netip.Addr) bool {
+// Uses lock-free singleflight so slow host DNS never blocks nat64Mu or unrelated
+// flows, and returns (changed, known) where known=false indicates inconclusive
+// discovery (transient failure/timeout/cancellation) so callers can fail closed
+// on IPv6 candidates requiring NAT64 classification.
+func (h *EgressHandler) probeNAT64Prefixes(ctx context.Context, candidates []netip.Addr) (changed bool, known bool) {
 	needsProbe := false
 	for _, ip := range candidates {
 		if needsNAT64Probe(ip) {
@@ -292,49 +312,79 @@ func (h *EgressHandler) probeNAT64Prefixes(ctx context.Context, candidates []net
 		}
 	}
 	if !needsProbe {
-		return false
+		return false, true
 	}
 
 	h.nat64Mu.Lock()
-	defer h.nat64Mu.Unlock()
 	if !h.nat64LastProbe.IsZero() && time.Since(h.nat64LastProbe) < h.nat64CacheTTL {
-		return false
+		cachedKnown := h.nat64Known
+		h.nat64Mu.Unlock()
+		return false, cachedKnown
+	}
+	call := h.nat64Inflight
+	if call == nil {
+		call = &nat64ProbeCall{done: make(chan struct{})}
+		h.nat64Inflight = call
+		h.nat64Mu.Unlock()
+
+		go func() {
+			probeCtx, cancel := context.WithTimeout(h.baseCtx, nat64ProbeTimeout)
+			probeAddrs, err := h.resolver.LookupIPAddr(probeCtx, "ipv4only.arpa.")
+			cancel()
+
+			var chg, ok bool
+			if err == nil {
+				chg = h.policy.SetDiscoveredNAT64Prefixes(DiscoverRFC7050Prefixes(probeAddrs))
+				ok = true
+			} else {
+				var dnsErr *net.DNSError
+				if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+					chg = h.policy.SetDiscoveredNAT64Prefixes(nil)
+					ok = true
+				}
+			}
+
+			h.nat64Mu.Lock()
+			if h.baseCtx.Err() == nil {
+				h.nat64LastProbe = time.Now()
+				h.nat64Known = ok
+				if ok {
+					h.nat64CacheTTL = nat64ProbeSuccessTTL
+				} else {
+					h.nat64CacheTTL = nat64ProbeErrTTL
+				}
+			}
+			call.changed = chg
+			call.known = ok
+			if h.nat64Inflight == call {
+				h.nat64Inflight = nil
+			}
+			close(call.done)
+			h.nat64Mu.Unlock()
+		}()
+	} else {
+		h.nat64Mu.Unlock()
 	}
 
-	probeCtx, cancel := context.WithTimeout(ctx, nat64ProbeTimeout)
-	defer cancel()
-	probeAddrs, err := h.resolver.LookupIPAddr(probeCtx, "ipv4only.arpa.")
-	if err != nil {
-		if ctx.Err() != nil {
-			return false
-		}
-		var dnsErr *net.DNSError
-		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
-			changed := h.policy.SetDiscoveredNAT64Prefixes(nil)
-			h.nat64LastProbe = time.Now()
-			h.nat64CacheTTL = nat64ProbeSuccessTTL
-			return changed
-		}
-		h.nat64LastProbe = time.Now()
-		h.nat64CacheTTL = nat64ProbeErrTTL
-		return false
+	select {
+	case <-call.done:
+		return call.changed, call.known
+	case <-ctx.Done():
+		return false, false
 	}
-
-	changed := h.policy.SetDiscoveredNAT64Prefixes(DiscoverRFC7050Prefixes(probeAddrs))
-	h.nat64LastProbe = time.Now()
-	h.nat64CacheTTL = nat64ProbeSuccessTTL
-	return changed
 }
 
-// ensureNAT64Discovery probes RFC 7050 (ipv4only.arpa.) when block_private is
-// enabled and DNS returned at least one global IPv6 address that is not already
-// classified as private by built-in prefixes, so DNS64/NAT64 deployments using
-// a network-specific prefix (RFC 6052) cannot bypass block_private. When newly
-// learned prefixes change classification, existing active flows are re-evaluated.
-func (h *EgressHandler) ensureNAT64Discovery(ctx context.Context, candidates []netip.Addr) {
-	if h.probeNAT64Prefixes(ctx, candidates) {
-		h.revokeDisallowedWithoutProbe()
+// ensureNAT64Discovery probes RFC 7050 (ipv4only.arpa.) when candidates include
+// IPv6 addresses that could embed IPv4 via a network-specific NAT64 prefix
+// (RFC 6052). When newly learned prefixes change classification, existing active
+// flows are re-evaluated. Returns true when NAT64 state is known (including a
+// confirmed negative lookup), or false when discovery was inconclusive.
+func (h *EgressHandler) ensureNAT64Discovery(ctx context.Context, candidates []netip.Addr) bool {
+	changed, known := h.probeNAT64Prefixes(ctx, candidates)
+	if changed {
+		h.revokeDisallowedWithoutProbe(true)
 	}
+	return known
 }
 
 func (h *EgressHandler) registerFlow(f *activeFlow) func() {
@@ -443,13 +493,14 @@ func (h *EgressHandler) RevokeDisallowed() {
 		}
 	}
 	h.flowsMu.Unlock()
+	nat64Known := true
 	if len(ipv6Candidates) > 0 {
-		h.probeNAT64Prefixes(h.baseCtx, ipv6Candidates)
+		_, nat64Known = h.probeNAT64Prefixes(h.baseCtx, ipv6Candidates)
 	}
-	h.revokeDisallowedWithoutProbe()
+	h.revokeDisallowedWithoutProbe(nat64Known)
 }
 
-func (h *EgressHandler) revokeDisallowedWithoutProbe() {
+func (h *EgressHandler) revokeDisallowedWithoutProbe(nat64Known bool) {
 	h.flowsMu.Lock()
 	snapshot := make([]*activeFlow, 0, len(h.activeFlows))
 	for _, f := range h.activeFlows {
@@ -458,6 +509,13 @@ func (h *EgressHandler) revokeDisallowedWithoutProbe() {
 	h.flowsMu.Unlock()
 
 	for _, f := range snapshot {
+		if !nat64Known {
+			_, dstIP := f.getState()
+			if needsNAT64Probe(dstIP) {
+				f.closeFlow()
+				continue
+			}
+		}
 		if !h.isFlowAllowed(f) {
 			f.closeFlow()
 		}
@@ -570,7 +628,6 @@ func (h *EgressHandler) HandleTCP(r *tcp.ForwarderRequest) {
 			r.Complete(true)
 			return
 		}
-		policyVer := h.policy.Version()
 		dec := h.policy.EvaluateDomain(domain, "tcp", dstPort)
 		if !dec.Allowed && !dec.HasEarlierCIDRAllow {
 			releaseLease()
@@ -586,12 +643,11 @@ func (h *EgressHandler) HandleTCP(r *tcp.ForwarderRequest) {
 			r.Complete(true)
 			return
 		}
-		h.proxyDomainTCP(r, domain, dstPort, dec, policyVer, releaseLease, releaseSem)
+		h.proxyDomainTCP(r, domain, dstPort, dec, releaseLease, releaseSem)
 		return
 	}
 
 	// 3. Direct raw-IP connection (bypassed DNS).
-	policyVer := h.policy.Version()
 	dec := h.policy.EvaluateIP(dstIP, "tcp", dstPort)
 	if !dec.Allowed {
 		releaseSem()
@@ -626,7 +682,7 @@ func (h *EgressHandler) HandleTCP(r *tcp.ForwarderRequest) {
 		return
 	}
 
-	h.proxyDirectTCP(r, dstIP, dstPort, dec.Reason, requireL7, policyVer, releaseSem)
+	h.proxyDirectTCP(r, dstIP, dstPort, dec.Reason, requireL7, releaseSem)
 }
 
 func acceptGuestTCP(r *tcp.ForwarderRequest, complete func(bool)) (*gonet.TCPConn, bool) {
@@ -657,12 +713,14 @@ func (h *EgressHandler) proxyGuestForward(r *tcp.ForwarderRequest, fwd GuestForw
 		// completing guest connect().
 		var upstream net.Conn
 		var err error
+		fwdCtx, fwdCancel := context.WithTimeout(h.baseCtx, h.upstreamDialTimeout)
 		if strings.HasPrefix(fwd.HostAddr, "unix:") {
-			upstream, err = h.dialCtx(h.baseCtx, "unix", strings.TrimPrefix(fwd.HostAddr, "unix:"))
+			upstream, err = h.dialCtx(fwdCtx, "unix", strings.TrimPrefix(fwd.HostAddr, "unix:"))
 		} else {
 			target := net.JoinHostPort(fwd.HostAddr, strconv.Itoa(int(fwd.HostPort)))
-			upstream, err = h.dialCtx(h.baseCtx, "tcp", target)
+			upstream, err = h.dialCtx(fwdCtx, "tcp", target)
 		}
+		fwdCancel()
 		if err != nil {
 			return
 		}
@@ -686,7 +744,6 @@ func (h *EgressHandler) proxyDirectTCP(
 	dstPort uint16,
 	allowReason string,
 	requireL7 bool,
-	_ uint64,
 	releaseSem func(),
 ) {
 	go func() {
@@ -730,7 +787,9 @@ func (h *EgressHandler) proxyDirectTCP(
 				return
 			}
 
-			upstream, err := h.dialCtx(dialCtx, "tcp", target)
+			attemptCtx, cancelAttempt := context.WithTimeout(dialCtx, h.upstreamDialTimeout)
+			upstream, err := h.dialCtx(attemptCtx, "tcp", target)
+			cancelAttempt()
 			if err != nil {
 				reason := fmt.Sprintf("dial failed: %v", err)
 				if dialCtx.Err() != nil {
@@ -785,7 +844,7 @@ func (h *EgressHandler) proxyDirectTCP(
 				Allowed:   true,
 				Reason:    allowReason,
 			})
-			spliceBidirectional(guestConn, upstream)
+			spliceBidirectionalWithIdle(guestConn, upstream, h.tcpIdleTimeout)
 			return
 		}
 
@@ -862,7 +921,9 @@ func (h *EgressHandler) proxyDirectTCP(
 			return
 		}
 
-		upstream, err := h.dialCtx(dialCtx, "tcp", target)
+		attemptCtx, cancelAttempt := context.WithTimeout(dialCtx, h.upstreamDialTimeout)
+		upstream, err := h.dialCtx(attemptCtx, "tcp", target)
+		cancelAttempt()
 		if err != nil {
 			reason := fmt.Sprintf("dial failed: %v", err)
 			if dialCtx.Err() != nil {
@@ -900,7 +961,7 @@ func (h *EgressHandler) proxyDirectTCP(
 			Allowed:   true,
 			Reason:    allowReason,
 		})
-		spliceBidirectional(clientReader, upstream)
+		spliceBidirectionalWithIdle(clientReader, upstream, h.tcpIdleTimeout)
 	}()
 }
 
@@ -909,7 +970,6 @@ func (h *EgressHandler) proxyDomainTCP(
 	domain string,
 	port uint16,
 	dec Decision,
-	_ uint64,
 	releaseLease func(),
 	releaseSem func(),
 ) {
@@ -1009,7 +1069,7 @@ func (h *EgressHandler) proxyDomainTCP(
 				Allowed:   true,
 				Reason:    dec.Reason,
 			})
-			spliceBidirectional(guestConn, upstream)
+			spliceBidirectionalWithIdle(guestConn, upstream, h.tcpIdleTimeout)
 			return
 		}
 
@@ -1143,7 +1203,7 @@ func (h *EgressHandler) proxyDomainTCP(
 			Allowed:   true,
 			Reason:    dec.Reason,
 		})
-		spliceBidirectional(clientReader, upstream)
+		spliceBidirectionalWithIdle(clientReader, upstream, h.tcpIdleTimeout)
 	}()
 }
 
@@ -1220,7 +1280,7 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 
 	attemptCtx, cancelAttempt := context.WithTimeout(dialCtx, h.upstreamDialTimeout)
 	defer cancelAttempt()
-	h.ensureNAT64Discovery(attemptCtx, resolvedAddrs)
+	nat64Known := h.ensureNAT64Discovery(attemptCtx, resolvedAddrs)
 	if dialCtx.Err() != nil {
 		h.policy.RecordEvent(NetworkEvent{
 			Direction: "egress",
@@ -1237,6 +1297,10 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 	hasDomainCandidate := false
 	var blockedReason string
 	for _, cand := range resolvedCandidates {
+		if !nat64Known && needsNAT64Probe(cand.ip) {
+			blockedReason = "NAT64 prefix discovery failed (ipv4only.arpa.)"
+			continue
+		}
 		if h.isGuestSubnetCandidate(cand.ip) {
 			blockedReason = "resolved IP falls inside reserved guest virtual subnet"
 			continue
@@ -1252,6 +1316,7 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 			hasDomainCandidate = true
 		}
 	}
+	cidrCandidates = interleaveAddressFamilies(cidrCandidates)
 
 	var lastDialErr error
 	portStr := strconv.Itoa(int(port))
@@ -1271,7 +1336,10 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 			lastDialErr = attemptCtx.Err()
 			break
 		}
-		h.ensureNAT64Discovery(attemptCtx, []netip.Addr{cand.ip})
+		if !h.ensureNAT64Discovery(attemptCtx, []netip.Addr{cand.ip}) && needsNAT64Probe(cand.ip) {
+			blockedReason = "NAT64 prefix discovery failed (ipv4only.arpa.)"
+			continue
+		}
 		if dialCtx.Err() != nil {
 			h.policy.RecordEvent(NetworkEvent{
 				Direction: "egress",
@@ -1312,7 +1380,7 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 			})
 			return true
 		}
-		candCtx, cancelCand := candidateDialContext(attemptCtx, h.upstreamDialTimeout, len(cidrCandidates)-idx)
+		candCtx, cancelCand := candidateDialContext(attemptCtx, len(cidrCandidates)-idx)
 		upstream, derr := h.dialCtx(candCtx, "tcp", net.JoinHostPort(cand.dialHost(), portStr))
 		cancelCand()
 		if derr != nil {
@@ -1370,7 +1438,7 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 			Allowed:   true,
 			Reason:    liveDec.Reason,
 		})
-		spliceBidirectional(guestConn, upstream)
+		spliceBidirectionalWithIdle(guestConn, upstream, h.tcpIdleTimeout)
 		return true
 	}
 
@@ -1543,7 +1611,9 @@ func (h *EgressHandler) proxyInspectedHTTP(
 	} else {
 		resolvedIP = directIP
 		dialTarget := net.JoinHostPort(directIP.String(), strconv.Itoa(int(dstPort)))
-		upstream, err = h.dialCtx(dialCtx, "tcp", dialTarget)
+		attemptCtx, cancelAttempt := context.WithTimeout(dialCtx, h.upstreamDialTimeout)
+		upstream, err = h.dialCtx(attemptCtx, "tcp", dialTarget)
+		cancelAttempt()
 		if err != nil {
 			reason := fmt.Sprintf("dial failed: %v", err)
 			if dialCtx.Err() != nil {
@@ -2433,7 +2503,9 @@ func (h *EgressHandler) HandleUDP(r *udp.ForwarderRequest) bool {
 			}
 		} else {
 			resolvedIP = dstIP
-			upstream, err = h.dialCtx(dialCtx, "udp", targetAddr)
+			attemptCtx, cancelAttempt := context.WithTimeout(dialCtx, h.upstreamDialTimeout)
+			upstream, err = h.dialCtx(attemptCtx, "udp", targetAddr)
+			cancelAttempt()
 			if err != nil {
 				denyReason := fmt.Sprintf("dial failed: %v", err)
 				if dialCtx.Err() != nil {
@@ -2489,12 +2561,50 @@ func (c dialCandidate) dialHost() string {
 	return c.ip.String()
 }
 
+// interleaveAddressFamilies reorders candidates so IPv4 and IPv6 addresses
+// alternate (preserving relative order within each family and starting with
+// candidates[0]'s family) so a long block of unreachable addresses in one
+// family cannot starve reachable candidates in the other family.
+func interleaveAddressFamilies(candidates []dialCandidate) []dialCandidate {
+	if len(candidates) <= 2 {
+		return candidates
+	}
+	var v4, v6 []dialCandidate
+	for _, c := range candidates {
+		if c.ip.Is4() {
+			v4 = append(v4, c)
+		} else {
+			v6 = append(v6, c)
+		}
+	}
+	if len(v4) == 0 || len(v6) == 0 {
+		return candidates
+	}
+	first, second := v4, v6
+	if !candidates[0].ip.Is4() {
+		first, second = v6, v4
+	}
+	out := make([]dialCandidate, 0, len(candidates))
+	i, j := 0, 0
+	for i < len(first) || j < len(second) {
+		if i < len(first) {
+			out = append(out, first[i])
+			i++
+		}
+		if j < len(second) {
+			out = append(out, second[j])
+			j++
+		}
+	}
+	return out
+}
+
 // candidateDialContext derives a per-candidate sub-deadline within attemptCtx
-// so stalled initial addresses cannot starve subsequent permitted candidates,
-// while preserving a realistic per-attempt floor when many A/AAAA records exist.
+// by evenly dividing remaining budget across remaining candidates, ensuring
+// stalled initial addresses never starve tail candidates even when DNS returns
+// many A/AAAA records while fast failures return unused budget to later ones.
 func candidateDialContext(
 	attemptCtx context.Context,
-	totalBudget time.Duration,
 	remaining int,
 ) (context.Context, context.CancelFunc) {
 	if remaining <= 1 {
@@ -2509,12 +2619,8 @@ func candidateDialContext(
 		return attemptCtx, func() {}
 	}
 	share := rem / time.Duration(remaining)
-	minShare := time.Second
-	if third := totalBudget / 3; third > 0 && third < minShare {
-		minShare = third
-	}
-	if share < minShare {
-		share = minShare
+	if share <= 0 {
+		share = time.Millisecond
 	}
 	if share >= rem {
 		return attemptCtx, func() {}
@@ -2570,12 +2676,15 @@ func (h *EgressHandler) dialDomainSafe(
 
 	attemptCtx, cancelAttempt := context.WithTimeout(ctx, h.upstreamDialTimeout)
 	defer cancelAttempt()
-	h.ensureNAT64Discovery(attemptCtx, candidateIPs)
+	nat64Known := h.ensureNAT64Discovery(attemptCtx, candidateIPs)
 	if ctx.Err() != nil {
 		return nil, netip.Addr{}, "revoked by concurrent policy update", ctx.Err()
 	}
 
-	checkCandidate := func(ip netip.Addr) (Decision, string, bool) {
+	checkCandidate := func(ip netip.Addr, knownNAT64 bool) (Decision, string, bool) {
+		if !knownNAT64 && needsNAT64Probe(ip) {
+			return Decision{}, "NAT64 prefix discovery failed (ipv4only.arpa.)", false
+		}
 		if h.isGuestSubnetCandidate(ip) {
 			return Decision{}, "resolved IP falls inside reserved guest virtual subnet", false
 		}
@@ -2599,12 +2708,13 @@ func (h *EgressHandler) dialDomainSafe(
 	var blockedReason string
 	permitted := make([]dialCandidate, 0, len(candidates))
 	for _, cand := range candidates {
-		if _, reason, ok := checkCandidate(cand.ip); ok {
+		if _, reason, ok := checkCandidate(cand.ip, nat64Known); ok {
 			permitted = append(permitted, cand)
 		} else {
 			blockedReason = reason
 		}
 	}
+	permitted = interleaveAddressFamilies(permitted)
 
 	var lastErr error
 	attempted := false
@@ -2617,7 +2727,7 @@ func (h *EgressHandler) dialDomainSafe(
 			lastErr = attemptCtx.Err()
 			break
 		}
-		h.ensureNAT64Discovery(attemptCtx, []netip.Addr{cand.ip})
+		candNAT64Known := h.ensureNAT64Discovery(attemptCtx, []netip.Addr{cand.ip})
 		if ctx.Err() != nil {
 			return nil, netip.Addr{}, "revoked by concurrent policy update", ctx.Err()
 		}
@@ -2625,7 +2735,7 @@ func (h *EgressHandler) dialDomainSafe(
 			lastErr = attemptCtx.Err()
 			break
 		}
-		dec, reason, ok := checkCandidate(cand.ip)
+		dec, reason, ok := checkCandidate(cand.ip, candNAT64Known)
 		if !ok {
 			blockedReason = reason
 			continue
@@ -2638,7 +2748,7 @@ func (h *EgressHandler) dialDomainSafe(
 			return nil, netip.Addr{}, "revoked by concurrent policy update", errors.New("revoked by concurrent policy update")
 		}
 		attempted = true
-		candCtx, cancelCand := candidateDialContext(attemptCtx, h.upstreamDialTimeout, len(permitted)-idx)
+		candCtx, cancelCand := candidateDialContext(attemptCtx, len(permitted)-idx)
 		conn, err := h.dialCtx(candCtx, network, net.JoinHostPort(cand.dialHost(), portStr))
 		cancelCand()
 		if err == nil {
@@ -2686,20 +2796,79 @@ func tcpipAddrToNetip(addr tcpip.Address) (netip.Addr, bool) {
 }
 
 func spliceBidirectional(a, b net.Conn) {
+	spliceBidirectionalWithIdle(a, b, 0)
+}
+
+// spliceBidirectionalWithIdle relays TCP streams between a and b. When
+// idleTimeout > 0, closes both endpoints if BOTH directions have been silent
+// for idleTimeout (preserving active one-way and half-closed streams).
+func spliceBidirectionalWithIdle(a, b net.Conn, idleTimeout time.Duration) {
+	if idleTimeout <= 0 {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		copyHalf := func(dst, src net.Conn) {
+			defer wg.Done()
+			_, err := io.Copy(dst, src)
+			if err != nil {
+				_ = a.Close()
+				_ = b.Close()
+				return
+			}
+			if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+				_ = cw.CloseWrite()
+			} else {
+				_ = dst.Close()
+			}
+		}
+		go copyHalf(a, b)
+		go copyHalf(b, a)
+		wg.Wait()
+		return
+	}
+
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+	poll := tcpIdlePollInterval
+	if idleTimeout < poll {
+		poll = idleTimeout
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 	copyHalf := func(dst, src net.Conn) {
 		defer wg.Done()
-		_, err := io.Copy(dst, src)
-		if err != nil {
-			_ = a.Close()
-			_ = b.Close()
-			return
-		}
-		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		} else {
-			_ = dst.Close()
+		buf := make([]byte, 32*1024)
+		for {
+			_ = src.SetReadDeadline(time.Now().Add(poll))
+			n, err := src.Read(buf)
+			if n > 0 {
+				lastActivity.Store(time.Now().UnixNano())
+				if _, werr := dst.Write(buf[:n]); werr != nil {
+					_ = a.Close()
+					_ = b.Close()
+					return
+				}
+			}
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					_ = src.SetReadDeadline(time.Time{})
+					if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+						_ = cw.CloseWrite()
+					} else {
+						_ = dst.Close()
+					}
+					return
+				}
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					last := time.Unix(0, lastActivity.Load())
+					if time.Since(last) < idleTimeout {
+						continue
+					}
+				}
+				_ = a.Close()
+				_ = b.Close()
+				return
+			}
 		}
 	}
 	go copyHalf(a, b)
