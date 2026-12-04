@@ -235,6 +235,44 @@ jobs:
           uv pip install --python .venv-net-int --no-deps \
             ./packages/quicksand-core ./packages/quicksand \
             quicksand-qemu quicksand-kernel quicksand-alpine
+          # Bridge pre-0.11.1 PyPI quicksand-alpine wheels to the workspace's
+          # PackagedImageProvider / images/<arch>/image.qcow2 layout (no-op once
+          # quicksand-alpine >= 0.11.1 is published).
+          uv run --no-project --python .venv-net-int python - <<'PY'
+          import hashlib, importlib, json, platform, shutil
+          from pathlib import Path
+          import quicksand_alpine
+
+          try:
+              quicksand_alpine.image.resolve()
+          except Exception:
+              pkg_dir = Path(quicksand_alpine.__file__).parent
+              images_dir = pkg_dir / "images"
+              arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "amd64"
+              arch_dir = images_dir / arch
+              arch_dir.mkdir(parents=True, exist_ok=True)
+              dst_qcow2 = arch_dir / "image.qcow2"
+              if not dst_qcow2.is_file():
+                  legacy = sorted(images_dir.glob(f"*-{arch}.qcow2"))
+                  assert legacy, f"No legacy {arch} qcow2 found in {images_dir}"
+                  shutil.copy2(legacy[0], dst_qcow2)
+              dst_manifest = arch_dir / "manifest.json"
+              if not dst_manifest.is_file():
+                  legacy_manifest = images_dir / f"manifest-{arch}.json"
+                  if legacy_manifest.is_file():
+                      shutil.copy2(legacy_manifest, dst_manifest)
+                  else:
+                      with dst_qcow2.open("rb") as f:
+                          sha = hashlib.file_digest(f, "sha256").hexdigest()
+                      dst_manifest.write_text(json.dumps({"arch": arch, "image_sha256": sha, "config": {}}))
+              shutil.copy2(
+                  Path("packages/contrib/quicksand-alpine/quicksand_alpine/__init__.py"),
+                  pkg_dir / "__init__.py",
+              )
+              importlib.reload(quicksand_alpine)
+              resolved = quicksand_alpine.image.resolve()
+              print(f"Bridged legacy PyPI quicksand-alpine -> {resolved.chain[0]}")
+          PY
       - name: Run network policy and guest-forward VM integration tests
         run: |
           uv run --no-project --python .venv-net-int pytest \
