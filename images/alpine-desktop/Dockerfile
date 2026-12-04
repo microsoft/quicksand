@@ -37,7 +37,8 @@ COPY xorg.conf /etc/X11/xorg.conf
 COPY boot /etc/quicksand/boot
 RUN chown -R quicksand:quicksand /home/quicksand/.config \
     && chmod 0644 /etc/chromium/policies/managed/quicksand-ca-distrust.json /etc/X11/xorg.conf \
-    && chmod 0755 /etc/quicksand/boot
+    && chmod 0755 /etc/quicksand/boot \
+    && touch /etc/quicksand/desktop-readiness
 
 ENV LIBGL_ALWAYS_SOFTWARE=1 \
     DISPLAY=:0 \

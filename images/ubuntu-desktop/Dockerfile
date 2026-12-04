@@ -59,7 +59,8 @@ COPY boot /etc/quicksand/boot
 RUN chmod 0644 /usr/lib/firefox-esr/quicksand-ca-distrust.cfg \
         /usr/lib/firefox-esr/defaults/pref/quicksand-ca-distrust.js \
         /etc/X11/xorg.conf \
-    && chmod 0755 /etc/quicksand/boot
+    && chmod 0755 /etc/quicksand/boot \
+    && touch /etc/quicksand/desktop-readiness
 
 ENV LIBGL_ALWAYS_SOFTWARE=1 \
     DISPLAY=:0 \

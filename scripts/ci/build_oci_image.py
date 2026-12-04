@@ -13,6 +13,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import base64
 import dataclasses
 import json
 import os
@@ -217,7 +218,7 @@ def build_image_oci(
                 cmd.append("--load")
 
         cmd.append(str(ctx_dir))
-        print(f"Running: {' '.join(shlex.quote(arg) for arg in cmd)}", flush=True)
+        print(f"Building {image_repo} ({platform})...", flush=True)
         subprocess.run(cmd, check=True)
 
         if not push_by_digest:
@@ -521,21 +522,144 @@ def resolve_dispatch_tags(
     }
 
 
+def _get_published_latest_revisions(
+    *,
+    registry: str = DEFAULT_REGISTRY,
+    auth_user: str | None = None,
+    auth_credential: str | None = None,
+    timeout: float = 30.0,
+) -> set[str]:
+    """Query GHCR for the ``org.opencontainers.image.revision`` currently serving ``:latest``.
+
+    Returns the set of Git commit SHAs currently pointed to by ``:latest`` across
+    all published Quicksand OCI images. Images whose ``:latest`` tag does not yet
+    exist (HTTP 404) are skipped; unexpected registry or auth errors raise so we
+    fail closed rather than silently overwriting ``:latest``.
+    """
+    host, _, namespace = registry.strip().rstrip("/").partition("/")
+    if not host or not namespace:
+        raise ValueError(f"Invalid OCI registry {registry!r}; expected '<host>/<namespace>'")
+
+    token_headers: dict[str, str] = {}
+    if auth_user and auth_credential:
+        encoded = base64.b64encode(f"{auth_user}:{auth_credential}".encode()).decode("ascii")
+        token_headers["Authorization"] = f"Basic {encoded}"
+
+    revisions: set[str] = set()
+    for name in sorted(OCI_IMAGES):
+        repo = f"{namespace}/{name}".lower()
+        token_url = (
+            f"https://{host}/token?service={urllib.parse.quote(host, safe='')}"
+            f"&scope={urllib.parse.quote(f'repository:{repo}:pull', safe='')}"
+        )
+        token_req = urllib.request.Request(token_url, headers=token_headers)
+        with urllib.request.urlopen(token_req, timeout=timeout) as resp:
+            token_data = json.loads(resp.read().decode("utf-8"))
+        bearer = token_data.get("token") or token_data.get("access_token")
+        if not isinstance(bearer, str) or not bearer:
+            raise RuntimeError(f"Failed to acquire registry pull token for {host}/{repo}")
+
+        auth_headers = {
+            "Authorization": f"Bearer {bearer}",
+            "Accept": _MANIFEST_ACCEPT,
+        }
+        manifest_url = f"https://{host}/v2/{repo}/manifests/latest"
+        try:
+            with urllib.request.urlopen(
+                urllib.request.Request(manifest_url, headers=auth_headers), timeout=timeout
+            ) as resp:
+                manifest = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue
+            raise RuntimeError(f"Failed to inspect {host}/{repo}:latest (HTTP {exc.code})") from exc
+
+        if isinstance(manifest.get("manifests"), list) and manifest["manifests"]:
+            sub_digest = manifest["manifests"][0].get("digest", "")
+            if not _DIGEST_RE.match(sub_digest):
+                raise RuntimeError(f"Unexpected child manifest digest for {host}/{repo}:latest")
+            quoted_sub = urllib.parse.quote(sub_digest, safe="")
+            sub_url = f"https://{host}/v2/{repo}/manifests/{quoted_sub}"
+            with urllib.request.urlopen(
+                urllib.request.Request(sub_url, headers=auth_headers), timeout=timeout
+            ) as resp:
+                manifest = json.loads(resp.read().decode("utf-8"))
+
+        config_digest = (manifest.get("config") or {}).get("digest", "")
+        if not _DIGEST_RE.match(config_digest):
+            continue
+        blob_url = f"https://{host}/v2/{repo}/blobs/{urllib.parse.quote(config_digest, safe='')}"
+        with urllib.request.urlopen(
+            urllib.request.Request(blob_url, headers={"Authorization": f"Bearer {bearer}"}),
+            timeout=timeout,
+        ) as resp:
+            config = json.loads(resp.read().decode("utf-8"))
+        labels = (config.get("config") or {}).get("Labels") or {}
+        rev = str(labels.get("org.opencontainers.image.revision") or "").strip().lower()
+        if _GIT_SHA_RE.match(rev):
+            revisions.add(rev)
+
+    return revisions
+
+
 def filter_stale_latest_tags(
     *,
     tags: list[str],
     sha_tag: str,
     repo_root: Path = REPO_ROOT,
+    registry: str | None = None,
+    auth_user: str | None = None,
+    auth_credential: str | None = None,
 ) -> tuple[list[str], bool]:
-    """Prevent an older build from rolling ``latest`` backwards past a newer commit.
+    """Prevent an older or diverged build from rolling ``latest`` backwards.
 
-    Checks whether any existing ``oci-images/sha-*`` tag other than
-    ``oci-images/<sha_tag>`` is a descendant of ``HEAD`` (via
-    ``git tag --contains HEAD``). If so, strips ``latest`` from *tags* and
-    returns ``(filtered_tags, False)`` so the caller skips promoting ``latest``
-    and skips recording a promotion marker.
+    1. When *registry* is provided, inspects the revision currently serving
+       ``:latest`` on GHCR and verifies it is an ancestor of ``HEAD``
+       (``git merge-base --is-ancestor <rev> HEAD``). This catches both older
+       runs on the same branch AND diverged maintenance/release branches or
+       prior publishes whose Git marker tag failed to push.
+    2. Also checks ``git tag --contains HEAD --list oci-images/sha-*`` as
+       defense in depth against newer descendant markers.
+
+    If either check fails, strips ``latest`` from *tags* and returns
+    ``(filtered_tags, False)``.
     """
     _validate_oci_tag(sha_tag)
+    if "latest" not in tags:
+        return list(tags), False
+
+    head_sha = (
+        subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        .stdout.strip()
+        .lower()
+    )
+
+    if registry:
+        published_revs = _get_published_latest_revisions(
+            registry=registry,
+            auth_user=auth_user,
+            auth_credential=auth_credential,
+        )
+        for rev in sorted(published_revs):
+            if rev == head_sha:
+                continue
+            anc = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", rev, "HEAD"],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if anc.returncode != 0:
+                filtered = [t for t in tags if t != "latest"]
+                return filtered, False
+
     own_marker = f"oci-images/{sha_tag}"
     proc = subprocess.run(
         ["git", "tag", "--contains", "HEAD", "--list", "oci-images/sha-*"],
@@ -559,10 +683,13 @@ def _cmd_filter_tags(args: argparse.Namespace) -> int:
         tags=tags,
         sha_tag=args.sha_tag,
         repo_root=Path(args.repo_root),
+        registry=args.registry,
+        auth_user=os.environ.get("GHCR_ACTOR") or None,
+        auth_credential=os.environ.get("GHCR_TOKEN") or None,
     )
-    if not promote:
+    if "latest" in tags and not promote:
         print(
-            f"Newer oci-images/sha-* marker already contains HEAD; "
+            "Existing :latest revision or oci-images/sha-* marker is newer or diverged from HEAD; "
             f"publishing without 'latest': {filtered}",
             file=sys.stderr,
         )
@@ -677,10 +804,12 @@ def main(argv: list[str] | None = None) -> int:
     p_verify.set_defaults(func=_cmd_verify_public)
 
     p_filter = subparsers.add_parser(
-        "filter-tags", help="Drop 'latest' if a newer descendant commit was already published"
+        "filter-tags",
+        help="Drop 'latest' if a newer or diverged commit is already serving :latest",
     )
     p_filter.add_argument("--sha-tag", required=True)
     p_filter.add_argument("--tags", required=True)
+    p_filter.add_argument("--registry", default=None)
     p_filter.add_argument("--repo-root", default=str(REPO_ROOT))
     p_filter.add_argument("--github-output", default=None)
     p_filter.set_defaults(func=_cmd_filter_tags)

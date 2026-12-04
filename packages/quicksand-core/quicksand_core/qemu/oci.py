@@ -82,6 +82,7 @@ _MANIFEST_ACCEPT = ", ".join(
 _INDEX_MEDIA_TYPES = frozenset({_MEDIA_OCI_INDEX, _MEDIA_DOCKER_LIST})
 
 _COMPLETE_MARKER = ".complete"
+_OCI_CONVERTER_VERSION = "2"
 _MIN_DISK_BYTES = 256 * 1024 * 1024  # 256 MiB virtual sparse ext4
 _DISK_ALIGN_BYTES = 64 * 1024 * 1024  # round up to 64 MiB increments
 _DISK_HEADROOM_FACTOR = 1.45
@@ -900,10 +901,6 @@ def _clone_tarinfo(src: tarfile.TarInfo, new_name: str) -> tarfile.TarInfo:
     info.gname = src.gname
     info.devmajor = src.devmajor
     info.devminor = src.devminor
-    if src.pax_headers:
-        cap = src.pax_headers.get("SCHILY.xattr.security.capability")
-        if cap is not None:
-            info.pax_headers = {"SCHILY.xattr.security.capability": cap}
     return info
 
 
@@ -1152,14 +1149,27 @@ def _write_tag_pointer(tag_ptr: Path, canonical_ref: str, target_arch: str, dige
         raise
 
 
-def _is_cached_image_ready(image_dir: Path, *, expected_arch: str | None = None) -> bool:
+def _is_cached_image_ready(
+    image_dir: Path,
+    *,
+    expected_arch: str | None = None,
+    allow_legacy: bool = False,
+) -> bool:
+    marker_path = image_dir / _COMPLETE_MARKER
     manifest_path = image_dir / FilePatterns.MANIFEST
     if not (
-        (image_dir / _COMPLETE_MARKER).is_file()
+        marker_path.is_file()
         and manifest_path.is_file()
         and (image_dir / FilePatterns.LOCAL_IMAGE_QCOW2).is_file()
     ):
         return False
+    if not allow_legacy:
+        try:
+            marker_val = marker_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return False
+        if marker_val != _OCI_CONVERTER_VERSION:
+            return False
     if expected_arch is None:
         return True
     try:
@@ -1226,7 +1236,9 @@ def pull_oci_image(
                     cached_digest = saved.get("digest")
                     if isinstance(cached_digest, str):
                         fallback_dir = _image_cache_dir(root, cached_digest)
-                        if _is_cached_image_ready(fallback_dir, expected_arch=target_arch):
+                        if _is_cached_image_ready(
+                            fallback_dir, expected_arch=target_arch, allow_legacy=True
+                        ):
                             logger.warning(
                                 "Registry unreachable for %s (%s); using cached image %s",
                                 ref,
@@ -1335,9 +1347,11 @@ def pull_oci_image(
             local_manifest.model_dump_json(indent=2),
             encoding="utf-8",
         )
-        (tmp_dir / _COMPLETE_MARKER).write_text("ok\n", encoding="utf-8")
+        (tmp_dir / _COMPLETE_MARKER).write_text(f"{_OCI_CONVERTER_VERSION}\n", encoding="utf-8")
 
-        if force and cached_dir.exists():
+        if cached_dir.exists() and (
+            force or not _is_cached_image_ready(cached_dir, expected_arch=target_arch)
+        ):
             stale = (
                 cached_dir.parent / f".stale-{cached_dir.name}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
             )

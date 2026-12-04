@@ -217,25 +217,22 @@ class Sandbox(
         """Wait until the guest Xfce desktop session on :0 is ready."""
         budget = float(self.boot_timeout) if timeout is None else float(timeout)
         if check_boot_hook:
-            # Probe first with pure POSIX sh (no external tools like grep) via
-            # argv execution so missing /bin/sh (distroless/scratch) or
-            # non-desktop images skip cleanly without masking real agent
-            # timeouts or execution errors during the readiness wait.
+            # Shipped desktop images opt in via /etc/quicksand/desktop-readiness
+            # alongside /etc/quicksand/boot so custom display-enabled images
+            # (or hooks that merely clean up /run/quicksand/desktop-ready) are
+            # never forced into an unrelated readiness wait.
             probe = await self.execute(
                 [
                     "/bin/sh",
                     "-c",
-                    "[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ] || exit 1; "
-                    'while IFS= read -r line || [ -n "$line" ]; do '
-                    'case "$line" in */run/quicksand/desktop-ready*) exit 0;; esac; '
-                    "done < /etc/quicksand/boot; exit 1",
+                    "[ -f /etc/quicksand/desktop-readiness ] && [ -x /etc/quicksand/boot ]",
                 ],
                 timeout=min(30.0, max(10.0, budget)),
             )
             if probe.exit_code == 1:
                 logger.debug(
                     "Skipped desktop readiness wait "
-                    "(/etc/quicksand/boot does not signal desktop-ready)"
+                    "(image does not declare /etc/quicksand/desktop-readiness)"
                 )
                 return
             if probe.exit_code == -1 and _is_missing_shell_error(probe.stderr):

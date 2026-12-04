@@ -24,6 +24,7 @@ env:
 concurrency:
   group: oci-images-${{ github.ref }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   plan-oci:
@@ -135,11 +136,15 @@ jobs:
     - id: guard
       name: Guard against stale latest rollback
       env:
+        GHCR_TOKEN: ${{ github.token }}
+        GHCR_ACTOR: ${{ github.actor }}
+        OCI_REGISTRY: ghcr.io/${{ github.repository }}
         OCI_SHA_TAG: ${{ needs.plan-oci.outputs.sha_tag }}
         OCI_TAGS: ${{ needs.plan-oci.outputs.tags }}
       run: |
-        git fetch --tags origin
+        git fetch --tags --prune origin
         uv run --no-project --with packaging python scripts/ci/build_oci_image.py filter-tags \
+          --registry "$OCI_REGISTRY" \
           --sha-tag "$OCI_SHA_TAG" \
           --tags "$OCI_TAGS" \
           --github-output "$GITHUB_OUTPUT"

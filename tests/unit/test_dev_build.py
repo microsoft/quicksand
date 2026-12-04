@@ -2210,6 +2210,15 @@ def test_scaffold_excludes_generated_disks_from_sdist_and_wheels(tmp_path, monke
         for n in sdist_names
     )
 
+    monkeypatch.setenv("QUICKSAND_PURE_WHEEL", "1")
+    pure_whl = next(WheelBuilder(str(dest)).build(directory=str(tmp_path / "pure")))
+    assert "py3-none-any.whl" in pure_whl
+    with zipfile.ZipFile(pure_whl) as zf:
+        pure_names = zf.namelist()
+    assert not any("/docker/" in n or "/images/" in n for n in pure_names)
+
+    monkeypatch.delenv("QUICKSAND_PURE_WHEEL")
+
     def _fake_build(dockerfile, *, output_path, manifest_path, snapshot_dir, **kwargs):
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_bytes(b"fresh-disk")
@@ -3039,8 +3048,7 @@ async def test_sandbox_start_guards_shipped_desktop_wait_for_restored_save(tmp_p
     probe_cmd, wait_cmd = seen_cmds
     assert isinstance(probe_cmd, list) and probe_cmd[:2] == ["/bin/sh", "-c"]
     probe_script = str(probe_cmd[2])
-    assert "[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ]" in probe_script
-    assert "/run/quicksand/desktop-ready" in probe_script
+    assert "[ -f /etc/quicksand/desktop-readiness ] && [ -x /etc/quicksand/boot ]" in probe_script
     assert "grep" not in probe_script
     assert isinstance(wait_cmd, str)
     assert "while [ ! -f /run/quicksand/desktop-ready ]" in wait_cmd

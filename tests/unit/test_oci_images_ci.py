@@ -291,25 +291,72 @@ def test_resolve_dispatch_tags_validates_tags():
 
 def test_filter_stale_latest_tags_prevents_rollback():
     tags = ["0.16.0", "sha-aaa1111", "latest"]
+    head_sha = "a" * 40
+    older_sha = "1" * 40
+    diverged_sha = "2" * 40
 
-    # Only our own marker or no descendant markers -> allow latest promotion.
-    own_only = subprocess.CompletedProcess(["git"], 0, stdout="oci-images/sha-aaa1111\n", stderr="")
-    with patch.object(build_oci_image.subprocess, "run", return_value=own_only):
+    def _run_factory(*, ancestor_ok: bool = True, tag_stdout: str = "oci-images/sha-aaa1111\n"):
+        def _fake_run(cmd, **kwargs):
+            if cmd[:2] == ["git", "rev-parse"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{head_sha}\n", stderr="")
+            if cmd[:2] == ["git", "merge-base"]:
+                rc = 0 if ancestor_ok else 1
+                return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=tag_stdout, stderr="")
+
+        return _fake_run
+
+    # Only our own marker + older ancestor serving :latest -> allow promotion.
+    with (
+        patch.object(build_oci_image.subprocess, "run", side_effect=_run_factory(ancestor_ok=True)),
+        patch.object(build_oci_image, "_get_published_latest_revisions", return_value={older_sha}),
+    ):
         out_tags, promote = build_oci_image.filter_stale_latest_tags(
-            tags=tags, sha_tag="sha-aaa1111"
+            tags=tags, sha_tag="sha-aaa1111", registry="ghcr.io/microsoft/quicksand"
         )
     assert out_tags == tags
     assert promote is True
 
-    # A newer descendant commit already has an oci-images/sha-* tag -> strip latest.
-    newer = subprocess.CompletedProcess(
-        ["git"], 0, stdout="oci-images/sha-bbb2222\noci-images/sha-aaa1111\n", stderr=""
-    )
-    with patch.object(build_oci_image.subprocess, "run", return_value=newer):
+    # Diverged or newer commit currently serving :latest -> strip latest even without Git marker.
+    with (
+        patch.object(
+            build_oci_image.subprocess, "run", side_effect=_run_factory(ancestor_ok=False)
+        ),
+        patch.object(
+            build_oci_image, "_get_published_latest_revisions", return_value={diverged_sha}
+        ),
+    ):
         out_tags, promote = build_oci_image.filter_stale_latest_tags(
-            tags=tags, sha_tag="sha-aaa1111"
+            tags=tags, sha_tag="sha-aaa1111", registry="ghcr.io/microsoft/quicksand"
         )
     assert out_tags == ["0.16.0", "sha-aaa1111"]
+    assert promote is False
+
+    # A newer descendant commit already has an oci-images/sha-* tag -> strip latest.
+    with (
+        patch.object(
+            build_oci_image.subprocess,
+            "run",
+            side_effect=_run_factory(
+                ancestor_ok=True,
+                tag_stdout="oci-images/sha-bbb2222\noci-images/sha-aaa1111\n",
+            ),
+        ),
+        patch.object(build_oci_image, "_get_published_latest_revisions", return_value=set()),
+    ):
+        out_tags, promote = build_oci_image.filter_stale_latest_tags(
+            tags=tags, sha_tag="sha-aaa1111", registry="ghcr.io/microsoft/quicksand"
+        )
+    assert out_tags == ["0.16.0", "sha-aaa1111"]
+    assert promote is False
+
+    # Non-latest publishes return promote=False without touching registry.
+    out_tags, promote = build_oci_image.filter_stale_latest_tags(
+        tags=["0.16.0a1", "sha-aaa1111"],
+        sha_tag="sha-aaa1111",
+        registry="ghcr.io/microsoft/quicksand",
+    )
+    assert out_tags == ["0.16.0a1", "sha-aaa1111"]
     assert promote is False
 
 
@@ -441,18 +488,39 @@ def test_oci_min_disk_size_label_is_applied_and_capped():
     assert huge == 256 * 1024 * 1024 * 1024
 
 
-def test_oci_clone_tarinfo_preserves_security_capability_xattr():
-    import tarfile
+def test_oci_cache_readiness_invalidates_legacy_converter_marker(tmp_path):
+    from quicksand_core.qemu.oci import (
+        _COMPLETE_MARKER,
+        _OCI_CONVERTER_VERSION,
+        _is_cached_image_ready,
+    )
 
-    from quicksand_core.qemu.oci import _clone_tarinfo
+    img_dir = tmp_path / "cached"
+    img_dir.mkdir()
+    (img_dir / "image.qcow2").write_bytes(b"qcow2")
+    (img_dir / "manifest.json").write_text('{"arch": "amd64"}', encoding="utf-8")
+    (img_dir / _COMPLETE_MARKER).write_text("ok\n", encoding="utf-8")
 
-    src = tarfile.TarInfo(name="usr/bin/ping")
-    src.pax_headers = {
-        "SCHILY.xattr.security.capability": "\x01\x00\x00\x02",
-        "SCHILY.xattr.user.ignored": "val",
-    }
-    cloned = _clone_tarinfo(src, "usr/bin/ping")
-    assert cloned.pax_headers == {"SCHILY.xattr.security.capability": "\x01\x00\x00\x02"}
+    # Legacy ("ok") converted disk must trigger online rebuild while remaining usable offline.
+    assert _is_cached_image_ready(img_dir, expected_arch="amd64") is False
+    assert _is_cached_image_ready(img_dir, expected_arch="amd64", allow_legacy=True) is True
+
+    (img_dir / _COMPLETE_MARKER).write_text(f"{_OCI_CONVERTER_VERSION}\n", encoding="utf-8")
+    assert _is_cached_image_ready(img_dir, expected_arch="amd64") is True
+    assert _is_cached_image_ready(img_dir, expected_arch="arm64") is False
+
+
+def test_desktop_dockerfiles_opt_in_to_desktop_readiness():
+    for name in ("alpine-desktop", "ubuntu-desktop"):
+        text = (
+            build_oci_image.REPO_ROOT / build_oci_image.OCI_IMAGES[name].context_dir / "Dockerfile"
+        ).read_text(encoding="utf-8")
+        assert "/etc/quicksand/desktop-readiness" in text
+    for name in ("agent", "cua"):
+        text = (
+            build_oci_image.REPO_ROOT / build_oci_image.OCI_IMAGES[name].context_dir / "Dockerfile"
+        ).read_text(encoding="utf-8")
+        assert "/etc/quicksand/desktop-readiness" not in text
 
 
 @pytest.mark.parametrize(
