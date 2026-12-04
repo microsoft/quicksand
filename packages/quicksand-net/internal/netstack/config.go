@@ -1,6 +1,7 @@
 package netstack
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -44,6 +45,42 @@ type Config struct {
 	Policy                PolicyConfig   `json:"policy"`
 	GuestForwards         []GuestForward `json:"guest_forwards,omitempty"`
 	Ingress               []IngressSpec  `json:"ingress,omitempty"`
+
+	// rawPolicyBytes records the wire byte length of the JSON "policy" object
+	// when Config is decoded from JSON so startup enforces the same wire-size
+	// ceiling as PUT /policy even when the caller serializes empty slices.
+	rawPolicyBytes int
+}
+
+// UnmarshalJSON decodes Config strictly while measuring the exact wire byte
+// length of the nested "policy" object against MaxPolicyJSONBytes so startup
+// configuration and live PUT /policy updates enforce the same limit.
+func (c *Config) UnmarshalJSON(data []byte) error {
+	type configAlias Config
+	raw := struct {
+		*configAlias
+		Policy json.RawMessage `json:"policy"`
+	}{
+		configAlias: (*configAlias)(c),
+	}
+	if err := DecodeStrictJSON(bytes.NewReader(data), &raw); err != nil {
+		return err
+	}
+	trimmed := bytes.TrimSpace(raw.Policy)
+	c.rawPolicyBytes = len(trimmed)
+	if len(trimmed) > MaxPolicyJSONBytes {
+		return fmt.Errorf("policy exceeds maximum size of %d bytes (%d bytes)", MaxPolicyJSONBytes, len(trimmed))
+	}
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		c.Policy = PolicyConfig{}
+		return nil
+	}
+	var policy PolicyConfig
+	if err := DecodeStrictJSON(bytes.NewReader(trimmed), &policy); err != nil {
+		return err
+	}
+	c.Policy = policy
+	return nil
 }
 
 // PolicyConfig describes egress enforcement rules and toggles.

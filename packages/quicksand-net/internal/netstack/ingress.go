@@ -127,6 +127,26 @@ func (m *IngressManager) AddInternal(spec IngressSpec) (IngressSpec, error) {
 	return m.add(spec, true)
 }
 
+// nextAutoID generates the next collision-free automatic ingress ID ("ing-N"),
+// skipping any active, in-flight, or caller-excluded IDs.
+func (m *IngressManager) nextAutoID(exclude map[string]struct{}) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for {
+		candidate := fmt.Sprintf("ing-%d", m.nextID.Add(1))
+		if _, skip := exclude[candidate]; skip {
+			continue
+		}
+		if _, exists := m.rules[candidate]; exists {
+			continue
+		}
+		if _, inFlight := m.pending[candidate]; inFlight {
+			continue
+		}
+		return candidate
+	}
+}
+
 func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec, error) {
 	if err := ValidateIngressID(spec.ID, allowInternal); err != nil {
 		if strings.HasPrefix(spec.ID, InternalIngressPrefix) && !allowInternal {

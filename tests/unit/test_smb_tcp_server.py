@@ -278,12 +278,13 @@ class TestInProcessHardening:
         target.write_bytes(b"hello")
         budget = OpenFileBudget(limit=4)
         assert budget.acquire()
-        fd = os.open(str(target), os.O_RDONLY)
         handles = HandleManager(fd_budget=budget)
-        fid = handles.allocate(
-            HandleInfo(fd=fd, path=target, is_dir=False, tree_id=1, readonly=True)
-        )
+        fd = os.open(str(target), os.O_RDONLY)
         try:
+            fid = handles.allocate(
+                HandleInfo(fd=fd, path=target, is_dir=False, tree_id=1, readonly=True)
+            )
+            fd = -1
             hdr_bytes = _smb_header(Command.READ)
             # READ body: StructSize(49), Pad(1), Flags(1), Len(4), Offset(8), FileId(16), ...
             body = struct.pack(
@@ -306,6 +307,8 @@ class TestInProcessHardening:
             mock_pread.assert_not_called()
             assert struct.unpack_from("<I", resp, 8)[0] == STATUS_INVALID_PARAMETER
         finally:
+            if fd >= 0:
+                os.close(fd)
             handles.close_all()
         assert budget.in_use == 0
 
@@ -425,3 +428,445 @@ class TestInProcessHardening:
             s_client.close()
             s_server.close()
             srv.stop()
+
+    def test_compound_response_budget_rejects_excess_reads_before_pread(self, tmp_path):
+        """Compound responses stay within max_response_size and stop invoking _pread."""
+        import quicksand_smb._files as smb_files
+        from quicksand_smb import _serve_loop
+        from quicksand_smb._config import ShareConfig, SMBConfig
+        from quicksand_smb._files import FILE_OPEN
+        from quicksand_smb._protocol import split_compound
+        from quicksand_smb._status import STATUS_INSUFFICIENT_RESOURCES, STATUS_SUCCESS
+
+        data_file = tmp_path / "big.bin"
+        data_file.write_bytes(b"A" * (64 * 1024))
+
+        config = SMBConfig(shares={"SHARE": ShareConfig(host_path=str(tmp_path), readonly=True)})
+
+        # Frame 1: TREE_CONNECT to SHARE
+        unc_bytes = r"\\10.0.2.100\SHARE".encode("utf-16-le")
+        tc_frame = (
+            _smb_header(Command.TREE_CONNECT)
+            + struct.pack("<HHHH", 9, 0, 64 + 8, len(unc_bytes))
+            + unc_bytes
+        )
+
+        # Frame 2: CREATE big.bin on tree_id=1
+        name_bytes = "big.bin".encode("utf-16-le")
+        create_hdr = struct.pack(
+            "<4sHHIHHIIQIIQ16s",
+            SMB2_MAGIC,
+            64,
+            0,
+            0,
+            Command.CREATE,
+            1,
+            0,
+            0,
+            2,
+            0,
+            1,
+            1,
+            b"\x00" * 16,
+        )
+        create_body = (
+            struct.pack(
+                "<HBBIqQIIIIIHHII",
+                57,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0x80000000,
+                0,
+                7,
+                FILE_OPEN,
+                0,
+                64 + 56,
+                len(name_bytes),
+                0,
+                0,
+            )
+            + name_bytes
+        )
+        create_frame = create_hdr + create_body
+
+        def _make_read_msg(file_id: bytes, msg_id: int, length: int, *, next_cmd: int) -> bytes:
+            hdr = struct.pack(
+                "<4sHHIHHIIQIIQ16s",
+                SMB2_MAGIC,
+                64,
+                0,
+                0,
+                Command.READ,
+                1,
+                0,
+                next_cmd,
+                msg_id,
+                0,
+                1,
+                1,
+                b"\x00" * 16,
+            )
+            body = (
+                struct.pack("<HBBIQ", 49, 0, 0, length, 0)
+                + file_id
+                + struct.pack("<IIIHH", 0, 0, 0, 0, 0)
+            )
+            msg = hdr + body
+            if next_cmd:
+                pad = (8 - (len(msg) % 8)) % 8
+                msg += b"\x00" * pad
+            return msg
+
+        responses: list[bytes] = []
+        stage = 0
+
+        def _read_next() -> bytes:
+            nonlocal stage
+            stage += 1
+            if stage == 1:
+                return tc_frame
+            if stage == 2:
+                return create_frame
+            if stage == 3:
+                create_resp = responses[-1]
+                assert struct.unpack_from("<I", create_resp, 8)[0] == STATUS_SUCCESS
+                fid = create_resp[64 + 64 : 64 + 80]
+                sample_len = len(_make_read_msg(fid, 10, 65536, next_cmd=128))
+                # 8 x 64 KiB READs in one compound against a 192 KiB response ceiling.
+                return b"".join(
+                    _make_read_msg(fid, 10 + i, 65536, next_cmd=sample_len if i < 7 else 0)
+                    for i in range(8)
+                )
+            raise EOFError
+
+        pread_calls = 0
+        orig_pread = smb_files._pread
+
+        def _counting_pread(fd: int, size: int, offset: int) -> bytes:
+            nonlocal pread_calls
+            pread_calls += 1
+            return orig_pread(fd, size, offset)
+
+        max_resp = 192 * 1024
+        with patch.object(smb_files, "_pread", side_effect=_counting_pread):
+            _serve_loop(_read_next, responses.append, config, max_response_size=max_resp)
+
+        assert len(responses) == 3
+        compound_resp = responses[2]
+        assert len(compound_resp) <= max_resp
+        sub_resps = split_compound(compound_resp)
+        assert len(sub_resps) == 8
+        statuses = [struct.unpack_from("<I", r, 8)[0] for r in sub_resps]
+        assert statuses[:2] == [STATUS_SUCCESS, STATUS_SUCCESS]
+        assert all(s == STATUS_INSUFFICIENT_RESOURCES for s in statuses[2:])
+        assert pread_calls == 2
+
+        # Malformed NextCommand (< 64) must raise ValueError in split_compound.
+        bad_hdr = struct.pack(
+            "<4sHHIHHIIQIIQ16s",
+            SMB2_MAGIC,
+            64,
+            0,
+            0,
+            Command.ECHO,
+            1,
+            0,
+            8,  # Invalid: smaller than 64-byte SMB2 header
+            1,
+            0,
+            0,
+            0,
+            b"\x00" * 16,
+        )
+        with pytest.raises(ValueError, match="NextCommand"):
+            split_compound(bad_hdr + b"\x00" * 8)
+
+    def test_directory_enumeration_streams_and_releases_fd_budget(self, tmp_path):
+        """QUERY_DIRECTORY streams os.scandir in O(1) memory and tracks fd_budget."""
+        from quicksand_smb._files import (
+            FILE_OPEN,
+            HandleManager,
+            OpenFileBudget,
+            handle_close,
+            handle_create,
+        )
+        from quicksand_smb._protocol import SMBRequest, parse_header
+        from quicksand_smb._query import (
+            FILE_BOTH_DIRECTORY_INFORMATION,
+            SMB2_RESTART_SCANS,
+            handle_query_directory,
+        )
+        from quicksand_smb._status import (
+            STATUS_NO_MORE_FILES,
+            STATUS_SUCCESS,
+            STATUS_TOO_MANY_OPENED_FILES,
+        )
+
+        expected_files = {f"entry_{i:03d}.txt" for i in range(40)}
+        for name in expected_files:
+            (tmp_path / name).write_text("x")
+
+        budget = OpenFileBudget(limit=2)
+        hm = HandleManager(fd_budget=budget)
+        shares = {"SHARE": {"host_path": str(tmp_path), "readonly": True}}
+        tree_map = {1: "SHARE"}
+
+        def _open_dir() -> bytes:
+            hdr = _smb_header(Command.CREATE)
+            body = struct.pack(
+                "<HBBIqQIIIIIHHII",
+                57,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0x80000000,
+                0,
+                7,
+                FILE_OPEN,
+                0,
+                64 + 56,
+                0,
+                0,
+                0,
+            )
+            resp = handle_create(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                tmp_path,
+                True,
+                hm,
+                tree_id=1,
+            )
+            assert struct.unpack_from("<I", resp, 8)[0] == STATUS_SUCCESS
+            return resp[64 + 64 : 64 + 80]
+
+        def _query_page(fid: bytes, *, flags: int = 0, out_len: int = 512) -> tuple[int, list[str]]:
+            pattern = "*".encode("utf-16-le")
+            hdr = _smb_header(Command.QUERY_DIRECTORY)
+            body = (
+                struct.pack("<HBBI", 33, FILE_BOTH_DIRECTORY_INFORMATION, flags, 0)
+                + fid
+                + struct.pack("<HHI", 64 + 32, len(pattern), out_len)
+                + pattern
+            )
+            resp = handle_query_directory(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                hm,
+                shares,
+                tree_map,
+            )
+            status = struct.unpack_from("<I", resp, 8)[0]
+            if status != STATUS_SUCCESS:
+                return status, []
+            buf_off, buf_len = struct.unpack_from("<HI", resp, 64 + 2)
+            buf = resp[buf_off : buf_off + buf_len]
+            names: list[str] = []
+            off = 0
+            while off < len(buf):
+                next_off = struct.unpack_from("<I", buf, off)[0]
+                name_len = struct.unpack_from("<I", buf, off + 60)[0]
+                names.append(buf[off + 94 : off + 94 + name_len].decode("utf-16-le"))
+                if next_off == 0:
+                    break
+                off += next_off
+            return status, names
+
+        try:
+            fid = _open_dir()
+            info = hm.get(fid)
+            assert info is not None
+            assert not hasattr(info, "dir_entries")
+
+            seen: list[str] = []
+            pages = 0
+            while True:
+                status, page_names = _query_page(fid, out_len=512)
+                if status == STATUS_NO_MORE_FILES:
+                    break
+                assert status == STATUS_SUCCESS
+                pages += 1
+                seen.extend(page_names)
+                if pages == 1:
+                    # Mid-scan iterator holds exactly one fd_budget slot.
+                    assert info.dir_iter is not None
+                    assert budget.in_use == 1
+
+            assert pages > 2
+            assert set(seen) == expected_files | {".", ".."}
+            assert len(seen) == len(expected_files) + 2
+            # Exhausting the iterator releases the fd_budget slot immediately.
+            assert info.dir_iter is None
+            assert budget.in_use == 0
+
+            # Restarting mid-scan replaces the iterator without leaking a budget slot.
+            status, _ = _query_page(fid, flags=SMB2_RESTART_SCANS, out_len=512)
+            assert status == STATUS_SUCCESS
+            assert budget.in_use == 1
+            status, _ = _query_page(fid, flags=SMB2_RESTART_SCANS, out_len=512)
+            assert status == STATUS_SUCCESS
+            assert budget.in_use == 1
+
+            # When budget is full, opening a new scandir iterator fails cleanly.
+            fid2 = _open_dir()
+            status, _ = _query_page(fid2, out_len=512)
+            assert status == STATUS_SUCCESS
+            assert budget.in_use == 2
+
+            fid3 = _open_dir()
+            status, _ = _query_page(fid3, out_len=512)
+            assert status == STATUS_TOO_MANY_OPENED_FILES
+            assert budget.in_use == 2
+
+            # Closing an active directory handle releases its scandir iterator and budget slot.
+            close_hdr = _smb_header(Command.CLOSE)
+            close_body = struct.pack("<HHI", 24, 0, 0) + fid
+            handle_close(
+                SMBRequest(
+                    header=parse_header(close_hdr), payload=close_body, raw=close_hdr + close_body
+                ),
+                hm,
+            )
+            assert budget.in_use == 1
+        finally:
+            hm.close_all()
+        assert budget.in_use == 0
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFOs unavailable")
+    def test_fifo_create_rejected_without_blocking(self, tmp_path):
+        """Opening a FIFO in a mounted directory fails fast without hanging or leaking fd_budget."""
+        from quicksand_smb._files import (
+            FILE_OPEN,
+            FILE_OVERWRITE,
+            FILE_SUPERSEDE,
+            HandleManager,
+            OpenFileBudget,
+            handle_create,
+        )
+        from quicksand_smb._protocol import SMBRequest, parse_header
+        from quicksand_smb._status import STATUS_ACCESS_DENIED
+
+        fifo_path = tmp_path / "trap.fifo"
+        os.mkfifo(fifo_path)
+        reg_file = tmp_path / "decoy.txt"
+        reg_file.write_text("ok")
+
+        budget = OpenFileBudget(limit=4)
+        hm = HandleManager(fd_budget=budget)
+
+        def _make_create(name: str, disposition: int) -> SMBRequest:
+            name_bytes = name.encode("utf-16-le")
+            hdr = _smb_header(Command.CREATE)
+            body = (
+                struct.pack(
+                    "<HBBIqQIIIIIHHII",
+                    57,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0xC0000000,
+                    0,
+                    7,
+                    disposition,
+                    0,
+                    64 + 56,
+                    len(name_bytes),
+                    0,
+                    0,
+                )
+                + name_bytes
+            )
+            return SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body)
+
+        try:
+            for disp in (FILE_OPEN, FILE_OVERWRITE, FILE_SUPERSEDE):
+                resp = handle_create(
+                    _make_create("trap.fifo", disp), tmp_path, False, hm, tree_id=1
+                )
+                assert struct.unpack_from("<I", resp, 8)[0] == STATUS_ACCESS_DENIED
+                assert budget.in_use == 0
+
+            # Simulate TOCTOU where stat() sees a regular file but os.open() hits the FIFO:
+            # O_NONBLOCK + fstat() must still reject it immediately without hanging.
+            reg_stat = os.stat(reg_file)
+            with patch("quicksand_smb._files.os.stat", return_value=reg_stat):
+                resp = handle_create(
+                    _make_create("trap.fifo", FILE_OPEN), tmp_path, False, hm, tree_id=1
+                )
+                assert struct.unpack_from("<I", resp, 8)[0] == STATUS_ACCESS_DENIED
+                assert budget.in_use == 0
+        finally:
+            hm.close_all()
+        assert budget.in_use == 0
+
+    def test_session_tree_table_bounded(self, tmp_path):
+        """Per-session tree_map enforces max_trees across share and IPC$ connects."""
+        from quicksand_smb import SMBSession, _dispatch
+        from quicksand_smb._config import ShareConfig, SMBConfig
+        from quicksand_smb._protocol import SMBRequest, parse_header
+        from quicksand_smb._status import STATUS_INSUFFICIENT_RESOURCES, STATUS_SUCCESS
+
+        config = SMBConfig(shares={"SHARE": ShareConfig(host_path=str(tmp_path), readonly=True)})
+        session = SMBSession(config=config, max_trees=3)
+
+        def _tree_connect(unc: str) -> tuple[int, int]:
+            path_bytes = unc.encode("utf-16-le")
+            hdr = _smb_header(Command.TREE_CONNECT)
+            body = struct.pack("<HHHH", 9, 0, 64 + 8, len(path_bytes)) + path_bytes
+            req = SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body)
+            resp = _dispatch(session, req)
+            status = struct.unpack_from("<I", resp, 8)[0]
+            tree_id = struct.unpack_from("<I", resp, 36)[0]
+            return status, tree_id
+
+        try:
+            s1, _ = _tree_connect(r"\\10.0.2.100\IPC$")
+            s2, tid2 = _tree_connect(r"\\10.0.2.100\SHARE")
+            s3, _ = _tree_connect(r"\\10.0.2.100\SHARE")
+            assert (s1, s2, s3) == (STATUS_SUCCESS, STATUS_SUCCESS, STATUS_SUCCESS)
+            assert len(session.tree_map) == 3
+
+            # Fourth tree connect hits max_trees (both share and IPC$).
+            s4, _ = _tree_connect(r"\\10.0.2.100\SHARE")
+            s5, _ = _tree_connect(r"\\10.0.2.100\IPC$")
+            assert s4 == STATUS_INSUFFICIENT_RESOURCES
+            assert s5 == STATUS_INSUFFICIENT_RESOURCES
+            assert len(session.tree_map) == 3
+
+            # Disconnecting one tree frees a slot.
+            disc_hdr = struct.pack(
+                "<4sHHIHHIIQIIQ16s",
+                SMB2_MAGIC,
+                64,
+                0,
+                0,
+                Command.TREE_DISCONNECT,
+                1,
+                0,
+                0,
+                99,
+                0,
+                tid2,
+                1,
+                b"\x00" * 16,
+            )
+            disc_body = struct.pack("<HH", 4, 0)
+            disc_resp = _dispatch(
+                session,
+                SMBRequest(
+                    header=parse_header(disc_hdr), payload=disc_body, raw=disc_hdr + disc_body
+                ),
+            )
+            assert struct.unpack_from("<I", disc_resp, 8)[0] == STATUS_SUCCESS
+            assert len(session.tree_map) == 2
+
+            s6, _ = _tree_connect(r"\\10.0.2.100\SHARE")
+            assert s6 == STATUS_SUCCESS
+            assert len(session.tree_map) == 3
+        finally:
+            session.handles.close_all()

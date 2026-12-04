@@ -4974,3 +4974,206 @@ func TestRound11Hardening(t *testing.T) {
 		}
 	})
 }
+
+func TestRound12Hardening(t *testing.T) {
+	// 1. Startup Config.UnmarshalJSON measures the raw wire policy JSON bytes so
+	//    it matches PUT /policy even when Python emits explicit empty lists
+	//    ("cidrs":[], "ports":[]) that Go's json.Marshal(PolicyConfig) omits.
+	t.Run("ConfigUnmarshalMatchesWirePolicySizeLimit", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString(`{"control_listen":"tcp:127.0.0.1:0","control_token":"r12-size","policy":{"generation":1,"default_egress":"deny","egress":[`)
+		for i := 0; i < 64000; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			fmt.Fprintf(&sb, `{"action":"allow","domains":["d%05d.ex"],"cidrs":[],"ports":[],"protocol":"tcp"}`, i)
+		}
+		sb.WriteString(`]}}`)
+		rawJSON := []byte(sb.String())
+
+		// Verify the test payload genuinely crosses MaxPolicyJSONBytes on the wire
+		// while Go's omitempty re-marshal stays under MaxPolicyJSONBytes.
+		var rawProbe struct {
+			Policy json.RawMessage `json:"policy"`
+		}
+		if err := json.Unmarshal(rawJSON, &rawProbe); err != nil {
+			t.Fatalf("probe raw policy: %v", err)
+		}
+		var pol PolicyConfig
+		if err := json.Unmarshal(rawProbe.Policy, &pol); err != nil {
+			t.Fatalf("probe unmarshal policy: %v", err)
+		}
+		remarshaled, err := json.Marshal(pol)
+		if err != nil {
+			t.Fatalf("probe remarshal policy: %v", err)
+		}
+		if len(rawProbe.Policy) <= MaxPolicyJSONBytes {
+			t.Fatalf("expected wire policy > %d bytes, got %d", MaxPolicyJSONBytes, len(rawProbe.Policy))
+		}
+		if len(remarshaled) >= MaxPolicyJSONBytes {
+			t.Fatalf("expected omitempty remarshaled policy < %d bytes, got %d", MaxPolicyJSONBytes, len(remarshaled))
+		}
+
+		var cfg Config
+		err = DecodeStrictJSON(bytes.NewReader(rawJSON), &cfg)
+		if err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Fatalf("expected wire-size rejection in Config.UnmarshalJSON, got %v", err)
+		}
+
+		// Unknown fields at top level and inside policy must still be strictly rejected.
+		var badTop Config
+		if err := DecodeStrictJSON(strings.NewReader(`{"unknown_top":1,"policy":{}}`), &badTop); err == nil {
+			t.Fatal("expected unknown top-level config field to be rejected")
+		}
+		var badNested Config
+		if err := DecodeStrictJSON(strings.NewReader(`{"policy":{"unknown_policy_field":1}}`), &badNested); err == nil {
+			t.Fatal("expected unknown nested policy field to be rejected")
+		}
+	})
+
+	// 2. StartEngine binds fixed-port ingress rules before ephemeral (host_port=0)
+	//    rules while preserving deterministic declaration-order auto IDs.
+	t.Run("StartEngineBindsFixedIngressBeforeEphemeralPreservingIDs", func(t *testing.T) {
+		probe, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("reserve free port: %v", err)
+		}
+		fixedPort := uint16(probe.Addr().(*net.TCPAddr).Port)
+		_ = probe.Close()
+
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r12-ingress-order",
+			Policy: PolicyConfig{
+				DefaultEgress: "deny",
+			},
+			Ingress: []IngressSpec{
+				{HostAddr: "127.0.0.1", HostPort: 0, GuestPort: 8001},
+				{HostAddr: "127.0.0.1", HostPort: fixedPort, GuestPort: 8002},
+				{ID: "ing-1", HostAddr: "127.0.0.1", HostPort: 0, GuestPort: 8003},
+			},
+		}, EngineOptions{SkipQemuLink: true})
+		if err != nil {
+			t.Fatalf("StartEngine fixed+ephemeral ingress: %v", err)
+		}
+		defer eng.Close()
+
+		byID := make(map[string]IngressSpec)
+		for _, r := range eng.Ingress.List() {
+			byID[r.ID] = r
+		}
+		if len(byID) != 3 {
+			t.Fatalf("expected 3 ingress bindings, got %+v", byID)
+		}
+		if byID["ing-2"].GuestPort != 8001 || byID["ing-2"].HostPort == 0 {
+			t.Fatalf("expected first unnamed ephemeral rule to get id ing-2, got %+v", byID["ing-2"])
+		}
+		if byID["ing-3"].GuestPort != 8002 || byID["ing-3"].HostPort != fixedPort {
+			t.Fatalf("expected second unnamed fixed rule to get id ing-3 on port %d, got %+v", fixedPort, byID["ing-3"])
+		}
+		if byID["ing-1"].GuestPort != 8003 || byID["ing-1"].HostPort == 0 {
+			t.Fatalf("expected explicit ing-1 rule to bind guest port 8003, got %+v", byID["ing-1"])
+		}
+	})
+
+	// 3. Egress CloseAll cancels h.baseCtx-derived dial contexts for inspected HTTP
+	//    and UDP flows instead of leaving context.Background() dials hanging.
+	t.Run("CloseAllCancelsInspectedHTTPAndUDPDials", func(t *testing.T) {
+		httpDialStarted := make(chan struct{}, 1)
+		httpDialCanceled := make(chan struct{}, 1)
+		udpDialStarted := make(chan struct{}, 1)
+		udpDialCanceled := make(chan struct{}, 1)
+
+		inspectTrue := true
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r12-cancel",
+			Policy: PolicyConfig{
+				DefaultEgress: "deny",
+				InspectSNI:    &inspectTrue,
+				Egress: []EgressRule{
+					{Action: "allow", Domains: []string{"hang.example"}, Ports: []int{80}, Protocol: "tcp"},
+					{Action: "allow", CIDRs: []string{"1.1.1.1/32"}, Ports: []int{9999}, Protocol: "udp"},
+				},
+			},
+		}, EngineOptions{
+			SkipQemuLink: true,
+			Resolver: &stubResolver{records: map[string][]net.IP{
+				"hang.example": {net.ParseIP("93.184.216.34")},
+			}},
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				if network == "tcp" {
+					select {
+					case httpDialStarted <- struct{}{}:
+					default:
+					}
+					<-ctx.Done()
+					select {
+					case httpDialCanceled <- struct{}{}:
+					default:
+					}
+					return nil, ctx.Err()
+				}
+				select {
+				case udpDialStarted <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				select {
+				case udpDialCanceled <- struct{}{}:
+				default:
+				}
+				return nil, ctx.Err()
+			},
+		})
+		if err != nil {
+			t.Fatalf("StartEngine cancel test: %v", err)
+		}
+		defer eng.Close()
+
+		gs, cleanup := buildMockGuestStack(t, eng.ChEP)
+		defer cleanup()
+
+		rc, ips := queryGuestDNS(t, gs, "hang.example", dnsmessage.TypeA)
+		if rc != dnsmessage.RCodeSuccess || len(ips) != 1 {
+			t.Fatalf("DNS hang.example: %v", rc)
+		}
+		cHTTP, err := gonet.DialTCP(gs, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ips[0].As4()), Port: 80}, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("dial inspected HTTP: %v", err)
+		}
+		defer cHTTP.Close()
+		_, _ = io.WriteString(cHTTP, "GET / HTTP/1.1\r\nHost: hang.example\r\n\r\n")
+
+		cUDP, err := gonet.DialUDP(gs, nil, &tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{1, 1, 1, 1}), Port: 9999}, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("dial UDP: %v", err)
+		}
+		defer cUDP.Close()
+		_, _ = cUDP.Write([]byte("hi"))
+
+		select {
+		case <-httpDialStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for inspected HTTP dial to start")
+		}
+		select {
+		case <-udpDialStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for UDP dial to start")
+		}
+
+		eng.Egress.CloseAll()
+
+		select {
+		case <-httpDialCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("inspected HTTP dial context was not canceled by CloseAll")
+		}
+		select {
+		case <-udpDialCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("UDP dial context was not canceled by CloseAll")
+		}
+	})
+}

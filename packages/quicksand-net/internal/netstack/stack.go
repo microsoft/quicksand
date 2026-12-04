@@ -63,6 +63,9 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 		return nil, fmt.Errorf("invalid dns_ip %q", cfg.DNSIP)
 	}
 
+	if cfg.rawPolicyBytes > MaxPolicyJSONBytes {
+		return nil, fmt.Errorf("policy exceeds maximum size of %d bytes (%d bytes)", MaxPolicyJSONBytes, cfg.rawPolicyBytes)
+	}
 	if err := ValidatePolicyJSONSize(cfg.Policy); err != nil {
 		return nil, err
 	}
@@ -191,10 +194,41 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 
 	// Ingress manager (initial rules, including internal _quicksand_* channels, + dynamic runtime updates).
 	eng.Ingress = NewIngressManager(s, nicID, guestIP, policy)
-	for i, spec := range cfg.Ingress {
-		if _, err := eng.Ingress.AddInternal(spec); err != nil {
-			eng.Close()
-			return nil, fmt.Errorf("ingress[%d]: %w", i, err)
+	if len(cfg.Ingress) > 0 {
+		// Pre-assign auto-generated IDs in declaration order so fixed-first
+		// binding preserves deterministic IDs, then bind fixed host ports
+		// before ephemeral (host_port == 0) ones so an OS-assigned ephemeral
+		// port cannot claim a fixed port requested by a later rule.
+		specs := make([]IngressSpec, len(cfg.Ingress))
+		copy(specs, cfg.Ingress)
+		declaredIDs := make(map[string]struct{}, len(specs))
+		for _, spec := range specs {
+			if spec.ID != "" {
+				declaredIDs[spec.ID] = struct{}{}
+			}
+		}
+		for i := range specs {
+			if specs[i].ID == "" {
+				specs[i].ID = eng.Ingress.nextAutoID(declaredIDs)
+				declaredIDs[specs[i].ID] = struct{}{}
+			}
+		}
+		order := make([]int, 0, len(specs))
+		for i, spec := range specs {
+			if spec.HostPort != 0 {
+				order = append(order, i)
+			}
+		}
+		for i, spec := range specs {
+			if spec.HostPort == 0 {
+				order = append(order, i)
+			}
+		}
+		for _, i := range order {
+			if _, err := eng.Ingress.AddInternal(specs[i]); err != nil {
+				eng.Close()
+				return nil, fmt.Errorf("ingress[%d]: %w", i, err)
+			}
 		}
 	}
 

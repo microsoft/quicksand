@@ -28,11 +28,18 @@ SMB2_HEADER_SIZE = 64
 # Default credits to grant per response
 DEFAULT_CREDITS = 256
 
-# Maximum NetBIOS-framed SMB message size accepted from a peer (4 MiB).
-# Well above MAX_WRITE_SIZE (1 MiB) + headers/compound frames and strictly
-# below the 24-bit Direct TCP transport limit (16 MiB - 1), preventing a
-# guest from triggering unbounded allocations in an in-process host server.
+# Maximum NetBIOS-framed SMB message size accepted from a peer or materialized
+# as a (potentially compound) response (4 MiB). Well above MAX_READ_SIZE /
+# MAX_WRITE_SIZE (1 MiB) + headers/compound frames and strictly below the 24-bit
+# Direct TCP transport limit (16 MiB - 1), preventing a guest from triggering
+# unbounded allocations in an in-process host server.
 MAX_FRAME_SIZE = 4 * 1024 * 1024
+MAX_RESPONSE_FRAME_SIZE = MAX_FRAME_SIZE
+_NETBIOS_MAX_FRAME_SIZE = 0x00FFFFFF
+
+# Exact byte length of build_error_response() (64-byte header + 8-byte body,
+# already 8-byte aligned for compound responses).
+ERROR_RESPONSE_SIZE = SMB2_HEADER_SIZE + 8
 
 # Read frames in bounded chunks so declaring a large length without sending
 # data does not pre-allocate a multi-megabyte buffer per call.
@@ -121,6 +128,8 @@ def read_frame(max_frame_size: int = MAX_FRAME_SIZE) -> bytes:
 
 def write_frame(data: bytes) -> None:
     """Write one NetBIOS-framed SMB message to stdout."""
+    if len(data) > _NETBIOS_MAX_FRAME_SIZE:
+        raise ValueError(f"SMB response frame length {len(data)} exceeds NetBIOS limit")
     header = struct.pack(">I", len(data))
     os.write(_stdout_fd, header + data)
 
@@ -157,6 +166,8 @@ def read_frame_from_sock(sock: socket.socket, max_frame_size: int = MAX_FRAME_SI
 
 def write_frame_to_sock(sock: socket.socket, data: bytes) -> None:
     """Write one NetBIOS-framed SMB message to *sock*."""
+    if len(data) > _NETBIOS_MAX_FRAME_SIZE:
+        raise ValueError(f"SMB response frame length {len(data)} exceeds NetBIOS limit")
     header = struct.pack(">I", len(data))
     sock.sendall(header + data)
 
@@ -262,11 +273,16 @@ def split_compound(data: bytes) -> list[bytes]:
     offset = 0
     while offset < len(data):
         if offset + SMB2_HEADER_SIZE > len(data):
-            break
+            raise ValueError("Truncated SMB2 message in compound frame")
         next_command = struct.unpack_from("<I", data, offset + 20)[0]  # NextCommand at offset 20
         if next_command == 0:
             messages.append(data[offset:])
             break
+        if next_command < SMB2_HEADER_SIZE or offset + next_command > len(data):
+            raise ValueError(
+                f"Invalid SMB2 NextCommand offset {next_command} at offset {offset} "
+                f"(frame length {len(data)})"
+            )
         messages.append(data[offset : offset + next_command])
         offset += next_command
     return messages

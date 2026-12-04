@@ -853,8 +853,15 @@ class HostNetStack:
                         if old_id not in desired:
                             self._managed_policy_ids.discard(old_id)
 
-                    # Add new or modified policy-managed ingress rules.
-                    for new_id, new_rule in desired.items():
+                    # Add new or modified policy-managed ingress rules, binding
+                    # fixed host ports before ephemeral (host_port == 0) ones so
+                    # an OS-assigned ephemeral port cannot claim a fixed port
+                    # requested later in the same update.
+                    ordered_desired = sorted(
+                        desired.items(),
+                        key=lambda item: item[1].host_port == 0,
+                    )
+                    for new_id, new_rule in ordered_desired:
                         if self._policy_ingress.get(new_id) == new_rule and new_id in live_by_id:
                             continue
                         if new_id in live_by_id and new_id not in self._managed_policy_ids:
@@ -883,7 +890,22 @@ class HostNetStack:
                             self._managed_policy_ids.discard(new_id)
                             raise
                         self._policy_ingress[new_id] = new_rule
+                    # Preserve declaration order in _policy_ingress.
+                    self._policy_ingress = {
+                        rid: self._policy_ingress[rid]
+                        for rid in desired
+                        if rid in self._policy_ingress
+                    }
                 except BaseException:
+                    reordered = {
+                        rid: self._policy_ingress[rid]
+                        for rid in desired
+                        if rid in self._policy_ingress
+                    }
+                    for rid, rule in self._policy_ingress.items():
+                        if rid not in reordered:
+                            reordered[rid] = rule
+                    self._policy_ingress = reordered
                     self._policy = _with_ingress(policy, tuple(self._policy_ingress.values()))
                     raise
 

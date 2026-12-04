@@ -41,9 +41,18 @@ from ._files import (
     handle_write,
 )
 from ._ioctl import handle_ioctl
-from ._negotiate import NegotiateState, handle_negotiate, handle_session_setup
+from ._negotiate import (
+    MAX_READ_SIZE,
+    MAX_TRANSACT_SIZE,
+    NegotiateState,
+    handle_negotiate,
+    handle_session_setup,
+)
 from ._protocol import (
+    ERROR_RESPONSE_SIZE,
     MAX_FRAME_SIZE,
+    MAX_RESPONSE_FRAME_SIZE,
+    SMB2_HEADER_SIZE,
     Command,
     SMBRequest,
     _init_io,
@@ -58,6 +67,7 @@ from ._protocol import (
 from ._query import handle_query_directory, handle_query_info, handle_set_info
 from ._status import (
     STATUS_ACCESS_DENIED,
+    STATUS_INSUFFICIENT_RESOURCES,
     STATUS_INVALID_HANDLE,
     STATUS_INVALID_PARAMETER,
     STATUS_NETWORK_NAME_DELETED,
@@ -65,6 +75,8 @@ from ._status import (
     STATUS_SUCCESS,
 )
 from ._tree import handle_tree_connect, handle_tree_disconnect
+
+DEFAULT_MAX_TREES_PER_SESSION = 256
 
 try:
     from importlib.metadata import version as _get_version
@@ -98,6 +110,7 @@ class SMBSession:
     next_tree_id: int = 1
     tree_map: dict[int, str] = field(default_factory=dict)  # tree_id → share_name
     tree_grants: dict[int, ShareConfig] = field(default_factory=dict)
+    max_trees: int = DEFAULT_MAX_TREES_PER_SESSION
     handles: HandleManager = field(default_factory=HandleManager)
 
     def reload_config(self) -> None:
@@ -188,6 +201,8 @@ def _dispatch_authorized(session: SMBSession, req: SMBRequest) -> bytes:
         return build_response_header(req.header, STATUS_SUCCESS, len(body)) + body
 
     elif cmd == Command.TREE_CONNECT:
+        if len(session.tree_map) >= session.max_trees:
+            return build_error_response(req.header, STATUS_INSUFFICIENT_RESOURCES)
         response, tree_id = handle_tree_connect(
             req, session.shares_dict, session.tree_map, session.next_tree_id
         )
@@ -250,12 +265,37 @@ def _dispatch_authorized(session: SMBSession, req: SMBRequest) -> bytes:
         return build_error_response(req.header, STATUS_NOT_IMPLEMENTED)
 
 
+def _max_expected_response_size(req: SMBRequest, *, pad_to_8: bool) -> int | None:
+    """Return the upper-bound wire size for large or stateful SMB commands, or None."""
+    cmd = req.header.command
+    if cmd == Command.READ and len(req.payload) >= 8:
+        read_len = struct.unpack_from("<I", req.payload, 4)[0]
+        if read_len > MAX_READ_SIZE:
+            # Let handle_read return STATUS_INVALID_PARAMETER without reading.
+            return None
+        size = SMB2_HEADER_SIZE + 16 + read_len
+    elif cmd == Command.QUERY_DIRECTORY and len(req.payload) >= 32:
+        out_len = min(struct.unpack_from("<I", req.payload, 28)[0], MAX_TRANSACT_SIZE)
+        size = SMB2_HEADER_SIZE + 8 + out_len
+    elif cmd == Command.QUERY_INFO and len(req.payload) >= 16:
+        out_len = min(struct.unpack_from("<I", req.payload, 12)[0], MAX_TRANSACT_SIZE)
+        size = SMB2_HEADER_SIZE + 8 + out_len
+    elif cmd == Command.CREATE:
+        size = SMB2_HEADER_SIZE + 88
+    elif cmd == Command.TREE_CONNECT:
+        size = SMB2_HEADER_SIZE + 16
+    else:
+        return None
+    return ((size + 7) & ~7) if pad_to_8 else size
+
+
 def _serve_loop(
     read_frame_fn: Callable[[], bytes],
     write_frame_fn: Callable[[bytes], None],
     config: SMBConfig,
     config_path: str | None = None,
     fd_budget: OpenFileBudget | None = None,
+    max_response_size: int = MAX_RESPONSE_FRAME_SIZE,
 ) -> None:
     """Dispatch SMB frames until the transport closes.
 
@@ -289,13 +329,30 @@ def _serve_loop(
                 # but vers=default might. Log and continue.
                 continue
 
-            # Handle compound requests
-            messages = split_compound(raw)
+            # Handle compound requests with an aggregate response size budget so
+            # a compound of many READ/QUERY commands cannot exceed the transport
+            # frame limit or allocate unbounded memory in the host process.
+            try:
+                messages = split_compound(raw)
+            except ValueError as exc:
+                logger.warning("Closing SMB connection after invalid compound frame: %s", exc)
+                break
 
-            responses: list[bytes] = []
+            if len(messages) * ERROR_RESPONSE_SIZE > max_response_size:
+                logger.warning(
+                    "Closing SMB connection after over-budget compound (%d commands)",
+                    len(messages),
+                )
+                break
+
+            response_buf = bytearray()
+            last_resp_offset: int | None = None
+            last_resp_unpadded_end = 0
             last_file_id: bytes = b"\x00" * 16
             last_tree_id: int = 0
-            for msg_data in messages:
+            for idx, msg_data in enumerate(messages):
+                remaining = len(messages) - 1 - idx
+                avail = max_response_size - len(response_buf) - remaining * ERROR_RESPONSE_SIZE
                 try:
                     req = parse_request(msg_data)
 
@@ -313,8 +370,14 @@ def _serve_loop(
                                 raw=req.raw,
                             )
 
-                    resp = _dispatch(session, req)
-                    responses.append(resp)
+                    expected_max = _max_expected_response_size(req, pad_to_8=remaining > 0)
+                    if expected_max is not None and expected_max > avail:
+                        resp = build_error_response(req.header, STATUS_INSUFFICIENT_RESOURCES)
+                    else:
+                        resp = _dispatch(session, req)
+                        wire_len = ((len(resp) + 7) & ~7) if remaining > 0 else len(resp)
+                        if wire_len > avail:
+                            resp = build_error_response(req.header, STATUS_INSUFFICIENT_RESOURCES)
 
                     # Track FileId from CREATE responses for compound chains
                     if req.header.command == Command.CREATE and len(resp) >= 64 + 82:
@@ -330,27 +393,26 @@ def _serve_loop(
                         hdr = parse_header(msg_data)
                         from ._status import STATUS_UNSUCCESSFUL
 
-                        responses.append(build_error_response(hdr, STATUS_UNSUCCESSFUL))
+                        resp = build_error_response(hdr, STATUS_UNSUCCESSFUL)
                     except Exception:
+                        if last_resp_offset is not None:
+                            del response_buf[last_resp_unpadded_end:]
+                            struct.pack_into("<I", response_buf, last_resp_offset + 20, 0)
                         break
 
-            # Write compound response
-            if len(responses) == 1:
-                write_frame_fn(responses[0])
-            elif responses:
-                # Chain responses: set NextCommand in headers
-                parts = []
-                for i, resp in enumerate(responses):
-                    if i < len(responses) - 1:
-                        # Pad to 8-byte alignment and set NextCommand
-                        padded_len = (len(resp) + 7) & ~7
-                        resp = resp.ljust(padded_len, b"\x00")
-                        # NextCommand is at offset 20 in SMB2 header
-                        ba = bytearray(resp)
-                        struct.pack_into("<I", ba, 20, padded_len)
-                        resp = bytes(ba)
-                    parts.append(resp)
-                write_frame_fn(b"".join(parts))
+                resp_offset = len(response_buf)
+                response_buf.extend(resp)
+                last_resp_offset = resp_offset
+                last_resp_unpadded_end = len(response_buf)
+                if remaining > 0:
+                    pad = (-len(resp)) & 7
+                    if pad:
+                        response_buf.extend(b"\x00" * pad)
+                    # NextCommand is at offset 20 in SMB2 header
+                    struct.pack_into("<I", response_buf, resp_offset + 20, len(resp) + pad)
+
+            if response_buf:
+                write_frame_fn(bytes(response_buf))
     finally:
         # Cleanup
         session.close()
@@ -384,4 +446,5 @@ def serve_socket(
         config,
         config_path,
         fd_budget=fd_budget,
+        max_response_size=max_frame_size,
     )

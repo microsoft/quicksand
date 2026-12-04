@@ -12,11 +12,20 @@ import contextlib
 import errno
 import logging
 import os
+import stat as stat_mod
 import struct
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
+
+try:
+    import fcntl as _fcntl_mod
+
+    _fcntl: Any = _fcntl_mod
+except ImportError:
+    _fcntl = None
 
 from ._negotiate import MAX_READ_SIZE, MAX_WRITE_SIZE
 from ._protocol import SMBRequest, build_error_response, build_response_header
@@ -61,6 +70,9 @@ else:
 # Open in binary mode on Windows so the OS does no CRLF/EOF translation;
 # os.O_BINARY does not exist on POSIX (where all I/O is already binary).
 _O_BINARY = getattr(os, "O_BINARY", 0)
+# Open non-blocking on POSIX so a concurrent TOCTOU swap to a FIFO cannot block
+# the host SMB thread holding config_lock.
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
 
 # CreateDisposition values
@@ -148,7 +160,8 @@ def _default_max_open_fds() -> int:
             # Reserve at least 75% of the process soft limit for host application I/O.
             return min(_DEFAULT_MAX_OPEN_FDS_CAP, max(_MIN_OPEN_FDS_BUDGET, soft // 4))
     except (ImportError, OSError, ValueError):
-        pass
+        # RLIMIT_NOFILE is unavailable on Windows or restricted platforms; fall back to default cap.
+        return _DEFAULT_MAX_OPEN_FDS_CAP
     return _DEFAULT_MAX_OPEN_FDS_CAP
 
 
@@ -195,9 +208,11 @@ class HandleInfo:
     tree_id: int
     readonly: bool
     delete_on_close: bool = False
-    dir_entries: list | None = None  # cached entry names for QUERY_DIRECTORY
-    dir_offset: int = 0
-    _scandir_cache: dict | None = None  # name → DirEntry cache for QUERY_DIRECTORY
+    dir_scan_started: bool = False
+    dir_dot_idx: int = 0
+    dir_iter: Any = None  # streaming os.ScandirIterator bounded by HandleManager.fd_budget
+    dir_pending: Any = None  # single peeked os.DirEntry that did not fit on prior page
+    dir_exhausted: bool = False
 
 
 @dataclass
@@ -223,8 +238,24 @@ class HandleManager:
     def remove(self, file_id: bytes) -> HandleInfo | None:
         return self.handles.pop(file_id, None)
 
+    def close_dir_iter(self, info: HandleInfo) -> None:
+        """Close *info*'s streaming directory iterator (if any) and return its budget slot."""
+        it = info.dir_iter
+        info.dir_iter = None
+        info.dir_pending = None
+        if it is not None:
+            try:
+                it.close()
+            except OSError as exc:
+                logging.getLogger("quicksand.smb").warning(
+                    "Cannot close SMB directory iterator: %s", exc
+                )
+            finally:
+                self.fd_budget.release()
+
     def close_fd(self, info: HandleInfo) -> None:
-        """Close *info*'s OS file descriptor (if any) and return its budget slot."""
+        """Close *info*'s OS file descriptor / directory iterator and return budget slots."""
+        self.close_dir_iter(info)
         if info.fd >= 0:
             fd = info.fd
             info.fd = -1
@@ -242,6 +273,24 @@ class HandleManager:
                 continue
             del self.handles[file_id]
             self.close_fd(info)
+
+
+def _reopen_regular_fd(path: str, flags: int) -> int:
+    """Open an existing regular file non-blockingly and verify it is S_ISREG."""
+    fd = os.open(path, flags | _O_BINARY | _O_NONBLOCK)
+    try:
+        fd_st = os.fstat(fd)
+        if not stat_mod.S_ISREG(fd_st.st_mode):
+            raise OSError(errno.EACCES, "not a regular file")
+        if _O_NONBLOCK and _fcntl is not None:
+            with contextlib.suppress(OSError):
+                cur_flags = _fcntl.fcntl(fd, _fcntl.F_GETFL)
+                _fcntl.fcntl(fd, _fcntl.F_SETFL, cur_flags & ~_O_NONBLOCK)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+    return fd
 
 
 def _resolve_path(share_root: Path, filename: str) -> Path | None:
@@ -355,8 +404,23 @@ def handle_create(
     ):
         return build_error_response(req.header, STATUS_ACCESS_DENIED)
 
-    target_exists = target.exists()
-    target_is_dir = target.is_dir() if target_exists else False
+    try:
+        target_st: os.stat_result | None = os.stat(str(target))
+    except FileNotFoundError:
+        target_st = None
+    except PermissionError:
+        return build_error_response(req.header, STATUS_ACCESS_DENIED)
+    except OSError as exc:
+        if exc.errno == errno.ENOTDIR:
+            return build_error_response(req.header, STATUS_OBJECT_PATH_NOT_FOUND)
+        return build_error_response(req.header, STATUS_NO_SUCH_FILE)
+
+    target_exists = target_st is not None
+    target_is_dir = stat_mod.S_ISDIR(target_st.st_mode) if target_st is not None else False
+    if target_st is not None and not target_is_dir and not stat_mod.S_ISREG(target_st.st_mode):
+        # Reject FIFOs, device nodes, sockets, and other special files before
+        # any disposition side effects so a mounted FIFO cannot hang the server.
+        return build_error_response(req.header, STATUS_ACCESS_DENIED)
 
     if share_readonly and create_disposition == FILE_OPEN_IF and not target_exists:
         return build_error_response(req.header, STATUS_ACCESS_DENIED)
@@ -371,85 +435,123 @@ def handle_create(
     if len(handles.handles) >= handles.max_handles:
         return build_error_response(req.header, STATUS_TOO_MANY_OPENED_FILES)
 
+    # Check existence preconditions before acquiring FD slots or mutating disk.
+    if create_disposition in (FILE_OPEN, FILE_OVERWRITE) and not target_exists:
+        return build_error_response(req.header, STATUS_OBJECT_NAME_NOT_FOUND)
+    if create_disposition == FILE_CREATE and target_exists:
+        return build_error_response(req.header, STATUS_OBJECT_NAME_COLLISION)
+
+    want_dir = target_is_dir or (
+        not target_exists
+        and is_dir_request
+        and create_disposition in (FILE_CREATE, FILE_OPEN_IF, FILE_SUPERSEDE)
+    )
+
     # Reserve an aggregate FD budget slot before creating or opening a regular
     # file so a guest cannot create files or exhaust host RLIMIT_NOFILE.
+    fd = -1
     fd_reserved = False
-    if not is_dir_request and not target_is_dir:
+    if not want_dir:
         if not handles.fd_budget.acquire():
             return build_error_response(req.header, STATUS_TOO_MANY_OPENED_FILES)
         fd_reserved = True
 
     try:
-        # Handle CreateDisposition
         action = FILE_OPENED
-        try:
-            if create_disposition == FILE_OPEN:
-                if not target_exists:
-                    return build_error_response(req.header, STATUS_OBJECT_NAME_NOT_FOUND)
-            elif create_disposition == FILE_CREATE:
-                if target_exists:
-                    return build_error_response(req.header, STATUS_OBJECT_NAME_COLLISION)
-                if is_dir_request:
-                    target.mkdir(parents=False, exist_ok=False)
-                else:
-                    target.touch(exist_ok=False)
-                action = FILE_CREATED
-            elif create_disposition == FILE_OPEN_IF:
-                if not target_exists:
-                    if is_dir_request:
-                        target.mkdir(parents=False, exist_ok=True)
-                    else:
-                        target.touch(exist_ok=True)
-                    action = FILE_CREATED
-            elif create_disposition in (FILE_OVERWRITE, FILE_OVERWRITE_IF):
-                if not target_exists:
-                    if create_disposition == FILE_OVERWRITE:
-                        return build_error_response(req.header, STATUS_OBJECT_NAME_NOT_FOUND)
-                    target.touch(exist_ok=True)
-                    action = FILE_CREATED
-                else:
-                    if not target_is_dir:
-                        target.write_bytes(b"")  # truncate
-                    action = FILE_OVERWRITTEN
-            elif create_disposition == FILE_SUPERSEDE:
-                if target_exists and not target_is_dir:
-                    target.write_bytes(b"")
-                elif not target_exists:
-                    if is_dir_request:
-                        target.mkdir(parents=False, exist_ok=True)
-                    else:
-                        target.touch(exist_ok=True)
-                action = FILE_CREATED if not target_exists else FILE_OVERWRITTEN
-        except PermissionError:
-            return build_error_response(req.header, STATUS_ACCESS_DENIED)
-        except FileNotFoundError:
-            return build_error_response(req.header, STATUS_OBJECT_PATH_NOT_FOUND)
-        except OSError as exc:
-            if exc.errno in (errno.EMFILE, errno.ENFILE):
-                return build_error_response(req.header, STATUS_TOO_MANY_OPENED_FILES)
-            return build_error_response(req.header, STATUS_NO_SUCH_FILE)
-
-        # Open file descriptor
-        fd = -1
-        is_dir = target.is_dir()
-        if not is_dir:
-            if not fd_reserved:
-                if not handles.fd_budget.acquire():
-                    return build_error_response(req.header, STATUS_TOO_MANY_OPENED_FILES)
-                fd_reserved = True
-            flags = os.O_RDONLY
-            if not share_readonly and (desired_access & _FD_WRITE_ACCESS_MASK):
-                flags = os.O_RDWR
+        st: os.stat_result | None = None
+        if want_dir:
             try:
-                fd = os.open(str(target), flags | _O_BINARY)
+                if not target_exists:
+                    if create_disposition == FILE_CREATE:
+                        target.mkdir(parents=False, exist_ok=False)
+                    else:
+                        target.mkdir(parents=False, exist_ok=True)
+                    action = FILE_CREATED
+                elif create_disposition in (FILE_OVERWRITE, FILE_OVERWRITE_IF, FILE_SUPERSEDE):
+                    action = FILE_OVERWRITTEN
             except PermissionError:
                 return build_error_response(req.header, STATUS_ACCESS_DENIED)
+            except FileExistsError:
+                return build_error_response(req.header, STATUS_OBJECT_NAME_COLLISION)
             except FileNotFoundError:
-                return build_error_response(req.header, STATUS_OBJECT_NAME_NOT_FOUND)
+                return build_error_response(req.header, STATUS_OBJECT_PATH_NOT_FOUND)
             except OSError as exc:
                 if exc.errno in (errno.EMFILE, errno.ENFILE):
                     return build_error_response(req.header, STATUS_TOO_MANY_OPENED_FILES)
                 return build_error_response(req.header, STATUS_NO_SUCH_FILE)
+            is_dir = True
+            try:
+                st = target.stat()
+            except OSError:
+                st = None
+        else:
+            needs_truncate = create_disposition in (
+                FILE_OVERWRITE,
+                FILE_OVERWRITE_IF,
+                FILE_SUPERSEDE,
+            )
+            flags = os.O_RDONLY
+            if not share_readonly and ((desired_access & _FD_WRITE_ACCESS_MASK) or needs_truncate):
+                flags = os.O_RDWR
+            if create_disposition == FILE_CREATE:
+                flags |= os.O_CREAT | os.O_EXCL
+                action = FILE_CREATED
+            elif create_disposition in (FILE_OPEN_IF, FILE_OVERWRITE_IF, FILE_SUPERSEDE):
+                flags |= os.O_CREAT
+                if not target_exists:
+                    action = FILE_CREATED
+                elif needs_truncate:
+                    action = FILE_OVERWRITTEN
+            elif create_disposition == FILE_OVERWRITE:
+                action = FILE_OVERWRITTEN
+
+            try:
+                # Open with O_NONBLOCK on POSIX so a concurrent TOCTOU swap to a
+                # FIFO cannot block the host SMB thread holding config_lock.
+                fd = os.open(str(target), flags | _O_BINARY | _O_NONBLOCK, 0o666)
+            except PermissionError:
+                return build_error_response(req.header, STATUS_ACCESS_DENIED)
+            except FileExistsError:
+                return build_error_response(req.header, STATUS_OBJECT_NAME_COLLISION)
+            except FileNotFoundError:
+                if create_disposition in (FILE_OPEN, FILE_OVERWRITE):
+                    return build_error_response(req.header, STATUS_OBJECT_NAME_NOT_FOUND)
+                return build_error_response(req.header, STATUS_OBJECT_PATH_NOT_FOUND)
+            except IsADirectoryError:
+                return build_error_response(req.header, STATUS_FILE_IS_A_DIRECTORY)
+            except OSError as exc:
+                if exc.errno in (errno.EMFILE, errno.ENFILE):
+                    return build_error_response(req.header, STATUS_TOO_MANY_OPENED_FILES)
+                if exc.errno == errno.ENXIO:
+                    return build_error_response(req.header, STATUS_ACCESS_DENIED)
+                return build_error_response(req.header, STATUS_NO_SUCH_FILE)
+
+            try:
+                fd_st = os.fstat(fd)
+            except OSError:
+                return build_error_response(req.header, STATUS_ACCESS_DENIED)
+
+            if not stat_mod.S_ISREG(fd_st.st_mode):
+                if stat_mod.S_ISDIR(fd_st.st_mode):
+                    return build_error_response(req.header, STATUS_FILE_IS_A_DIRECTORY)
+                return build_error_response(req.header, STATUS_ACCESS_DENIED)
+
+            if _O_NONBLOCK and _fcntl is not None:
+                with contextlib.suppress(OSError):
+                    cur_flags = _fcntl.fcntl(fd, _fcntl.F_GETFL)
+                    _fcntl.fcntl(fd, _fcntl.F_SETFL, cur_flags & ~_O_NONBLOCK)
+
+            if needs_truncate:
+                try:
+                    os.ftruncate(fd, 0)
+                    fd_st = os.fstat(fd)
+                except PermissionError:
+                    return build_error_response(req.header, STATUS_ACCESS_DENIED)
+                except OSError:
+                    return build_error_response(req.header, STATUS_NO_SUCH_FILE)
+
+            is_dir = False
+            st = fd_st
 
         handle_info = HandleInfo(
             fd=fd,
@@ -460,18 +562,15 @@ def handle_create(
             delete_on_close=delete_on_close,
         )
         file_id = handles.allocate(handle_info)
-        if fd >= 0:
-            # Slot ownership transferred to HandleInfo / HandleManager.
-            fd_reserved = False
+        # Descriptor and budget-slot ownership transferred to HandleInfo / HandleManager.
+        fd = -1
+        fd_reserved = False
     finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
         if fd_reserved:
             handles.fd_budget.release()
-
-    # Stat for response
-    try:
-        st = target.stat()
-    except OSError:
-        st = None
 
     creation_time = _filetime(st.st_ctime) if st else _filetime_now()
     last_access_time = _filetime(st.st_atime) if st else _filetime_now()

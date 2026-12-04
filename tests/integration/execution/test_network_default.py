@@ -54,10 +54,11 @@ class TestNetworkDefault:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            # 1. Under default MOUNTS_ONLY, raw TCP egress to a non-private RFC 5737
-            # address is rejected and recorded as a denied egress audit event.
+            # 1. Under default MOUNTS_ONLY, raw TCP egress to a public IP outside
+            # privatePrefixes is rejected by the default egress deny policy (not
+            # block_private) and recorded as a denied egress audit event.
             tcp_res = await shared_sandbox.execute(
-                f"{_FETCH} fetch http://192.0.2.1:80/", timeout=10.0
+                f"{_FETCH} fetch http://1.1.1.1:80/", timeout=10.0
             )
             assert tcp_res.exit_code != 0
 
@@ -72,11 +73,12 @@ class TestNetworkDefault:
             assert any(
                 e.direction == "egress"
                 and e.protocol == "tcp"
-                and e.target == "192.0.2.1"
+                and e.target == "1.1.1.1"
                 and e.port == 80
                 and not e.allowed
+                and e.reason == "default egress deny"
                 for e in events
-            ), f"expected denied TCP egress audit event for 192.0.2.1:80, got {events}"
+            ), f"expected default egress deny audit event for 1.1.1.1:80, got {events}"
             assert any(
                 e.direction == "dns" and e.target == "localhost" and not e.allowed for e in events
             ), f"expected denied DNS audit event for localhost, got {events}"

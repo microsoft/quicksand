@@ -2145,3 +2145,123 @@ class TestRound6Hardening:
         ep1 = find_free_port()
         ep2 = find_free_port(exclude={ep1})
         assert ep2 != ep1
+
+    @pytest.mark.asyncio
+    async def test_update_policy_binds_fixed_ingress_before_ephemeral(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Fixed host_port rules POST before host_port=0 while keeping declaration IDs/order."""
+        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path)
+        stack._build_config()
+        stack._control_addr = "127.0.0.1:1"
+
+        posted_order: list[tuple[str, int, int]] = []
+
+        async def fake_request(
+            method: str, path: str, *, json_body: dict | None = None, timeout: float = 10.0
+        ):
+            if method == "PUT" and path == "/policy":
+                assert json_body is not None
+                return {"status": "updated", "generation": json_body["generation"]}
+            if method == "GET" and path == "/ingress":
+                return {"ingress": []}
+            if method == "POST" and path == "/ingress":
+                assert json_body is not None
+                posted_order.append(
+                    (json_body["id"], json_body["host_port"], json_body["guest_port"])
+                )
+                return {
+                    "id": json_body["id"],
+                    "protocol": json_body["protocol"],
+                    "host_address": json_body["host_address"],
+                    "host_port": json_body["host_port"] or (45000 + json_body["guest_port"]),
+                    "guest_address": "10.0.2.15",
+                    "guest_port": json_body["guest_port"],
+                    "allow_from": json_body.get("allow_from", []),
+                }
+            raise AssertionError(f"Unexpected call: {method} {path}")
+
+        monkeypatch.setattr(stack, "_request", fake_request)
+
+        new_policy = NetworkPolicy(
+            [
+                IngressRule(guest_port=8001, host_port=0),
+                IngressRule(guest_port=8002, host_port=18082),
+                IngressRule(id="custom", guest_port=8003, host_port=0),
+                IngressRule(id="fixed-named", guest_port=8004, host_port=18084),
+            ]
+        )
+        await stack.update_policy(new_policy)
+
+        # Fixed-port rules must POST before ephemeral (host_port=0) rules.
+        assert posted_order == [
+            ("policy-ing-2", 18082, 8002),
+            ("fixed-named", 18084, 8004),
+            ("policy-ing-1", 0, 8001),
+            ("custom", 0, 8003),
+        ]
+        # Stored policy order and auto-assigned IDs preserve original declaration order.
+        assert list(stack._policy_ingress.keys()) == [
+            "policy-ing-1",
+            "policy-ing-2",
+            "custom",
+            "fixed-named",
+        ]
+        assert [r.guest_port for r in stack.policy.ingress] == [8001, 8002, 8003, 8004]
+
+    @pytest.mark.asyncio
+    async def test_live_sidecar_policy_size_limit_matches_between_startup_and_update(
+        self, tmp_path: Path
+    ):
+        """Python->sidecar startup and PUT /policy agree on the 4 MiB wire-byte policy limit."""
+        import json
+
+        from quicksand_core.host.netstack import _NetStackHTTPError, _serialize_policy
+        from quicksand_net import get_binary_path
+
+        try:
+            binary = get_binary_path()
+        except FileNotFoundError:
+            if os.environ.get("QUICKSAND_NET_REQUIRE_LIVE") == "1":
+                raise
+            pytest.skip("quicksand-net binary not built in this environment")
+
+        # Each EgressRule serialized by Python includes explicit empty cidrs/ports lists,
+        # making wire JSON > 4 MiB while Go's omitempty marshal stays ~3.2 MiB.
+        over_policy = NetworkPolicy(
+            [
+                EgressRule(domains=[f"d{i:05d}.ex"], protocol=NetworkProtocol.TCP)
+                for i in range(55000)
+            ]
+        )
+        over_wire_bytes = len(
+            json.dumps(_serialize_policy(over_policy), separators=(",", ":")).encode("utf-8")
+        )
+        assert over_wire_bytes > 4 * 1024 * 1024
+
+        bad_stack = HostNetStack(over_policy, tmp_path / "over", binary_path=binary)
+        with pytest.raises(RuntimeError, match=r"exited|exceeds maximum size"):
+            bad_stack.start()
+        assert bad_stack._proc is None
+
+        # A policy under 4 MiB on the wire must succeed at BOTH startup and update_policy().
+        under_policy = NetworkPolicy(
+            [
+                EgressRule(domains=[f"d{i:05d}.ex"], protocol=NetworkProtocol.TCP)
+                for i in range(40000)
+            ]
+        )
+        under_wire_bytes = len(
+            json.dumps(_serialize_policy(under_policy), separators=(",", ":")).encode("utf-8")
+        )
+        assert 2 * 1024 * 1024 < under_wire_bytes < 4 * 1024 * 1024
+
+        good_stack = HostNetStack(under_policy, tmp_path / "under", binary_path=binary)
+        try:
+            good_stack.start()
+            await good_stack.update_policy(under_policy)
+            with pytest.raises(_NetStackHTTPError) as exc_info:
+                await good_stack.update_policy(over_policy)
+            assert exc_info.value.status_code == 413
+        finally:
+            good_stack.stop()

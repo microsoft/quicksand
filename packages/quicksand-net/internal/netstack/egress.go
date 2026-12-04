@@ -1417,7 +1417,7 @@ func (h *EgressHandler) proxyInspectedHTTP(
 		return
 	}
 
-	dialCtx, dialCancel := context.WithCancel(context.Background())
+	dialCtx, dialCancel := context.WithCancel(h.baseCtx)
 	defer dialCancel()
 
 	flow := &activeFlow{
@@ -2303,7 +2303,7 @@ func (h *EgressHandler) HandleUDP(r *udp.ForwarderRequest) bool {
 		}
 		defer guestConn.Close()
 
-		dialCtx, dialCancel := context.WithCancel(context.Background())
+		dialCtx, dialCancel := context.WithCancel(h.baseCtx)
 		defer dialCancel()
 
 		var initialIP netip.Addr
