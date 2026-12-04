@@ -1,6 +1,6 @@
 [project]
 name = "quicksand-cua"
-version = "0.4.1"
+version = "0.4.2.dev0"
 description = "Pre-built browser automation (CUA) VM image for quicksand"
 readme = "README.md"
 requires-python = ">=3.11"
