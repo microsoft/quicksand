@@ -47,9 +47,8 @@ const (
 )
 
 type nat64ProbeCall struct {
-	done    chan struct{}
-	changed bool
-	known   bool
+	done  chan struct{}
+	known bool
 }
 
 // DialContextFunc dials an upstream network address (injectable in tests).
@@ -322,10 +321,11 @@ func needsNAT64Probe(ip netip.Addr) bool {
 // host-loopback IPv6 addresses are classified accurately even under
 // block_private=false (e.g. NetworkPolicy.FULL).
 // Uses lock-free singleflight so slow host DNS never blocks nat64Mu or unrelated
-// flows, and returns (changed, known) where known=false indicates inconclusive
-// discovery (transient failure/timeout/cancellation) so callers can fail closed
-// on IPv6 candidates requiring NAT64 classification.
-func (h *EgressHandler) probeNAT64Prefixes(ctx context.Context, candidates []netip.Addr) (changed bool, known bool) {
+// flows, revalidating active flows once in the publishing goroutine whenever
+// newly learned prefixes change policy classification. Returns known=false on
+// inconclusive discovery (transient failure/timeout/cancellation) so callers can
+// fail closed on IPv6 candidates requiring NAT64 classification.
+func (h *EgressHandler) probeNAT64Prefixes(ctx context.Context, candidates []netip.Addr) (known bool) {
 	needsProbe := false
 	for _, ip := range candidates {
 		if needsNAT64Probe(ip) {
@@ -334,14 +334,14 @@ func (h *EgressHandler) probeNAT64Prefixes(ctx context.Context, candidates []net
 		}
 	}
 	if !needsProbe {
-		return false, true
+		return true
 	}
 
 	h.nat64Mu.Lock()
 	if !h.nat64LastProbe.IsZero() && time.Since(h.nat64LastProbe) < h.nat64CacheTTL {
 		cachedKnown := h.nat64Known
 		h.nat64Mu.Unlock()
-		return false, cachedKnown
+		return cachedKnown
 	}
 	call := h.nat64Inflight
 	if call == nil {
@@ -376,13 +376,19 @@ func (h *EgressHandler) probeNAT64Prefixes(ctx context.Context, candidates []net
 					h.nat64CacheTTL = nat64ProbeErrTTL
 				}
 			}
-			call.changed = chg
 			call.known = ok
 			if h.nat64Inflight == call {
 				h.nat64Inflight = nil
 			}
-			close(call.done)
 			h.nat64Mu.Unlock()
+
+			// Revalidate active flows once in the publishing goroutine so newly
+			// discovered prefixes take effect even if every caller cancelled
+			// before the probe completed.
+			if chg && h.baseCtx.Err() == nil {
+				h.revokeDisallowedWithoutProbe(true)
+			}
+			close(call.done)
 		}()
 	} else {
 		h.nat64Mu.Unlock()
@@ -390,23 +396,20 @@ func (h *EgressHandler) probeNAT64Prefixes(ctx context.Context, candidates []net
 
 	select {
 	case <-call.done:
-		return call.changed, call.known
+		return call.known
 	case <-ctx.Done():
-		return false, false
+		return false
 	}
 }
 
 // ensureNAT64Discovery probes RFC 7050 (ipv4only.arpa.) when candidates include
 // IPv6 addresses that could embed IPv4 via a network-specific NAT64 prefix
-// (RFC 6052). When newly learned prefixes change classification, existing active
-// flows are re-evaluated. Returns true when NAT64 state is known (including a
-// confirmed negative lookup), or false when discovery was inconclusive.
+// (RFC 6052). When newly learned prefixes change classification, the publishing
+// probe goroutine re-evaluates existing active flows before publishing completion.
+// Returns true when NAT64 state is known (including a confirmed negative lookup),
+// or false when discovery was inconclusive.
 func (h *EgressHandler) ensureNAT64Discovery(ctx context.Context, candidates []netip.Addr) bool {
-	changed, known := h.probeNAT64Prefixes(ctx, candidates)
-	if changed {
-		h.revokeDisallowedWithoutProbe(true)
-	}
-	return known
+	return h.probeNAT64Prefixes(ctx, candidates)
 }
 
 func (h *EgressHandler) registerFlow(f *activeFlow) func() {
@@ -517,7 +520,7 @@ func (h *EgressHandler) RevokeDisallowed() {
 	h.flowsMu.Unlock()
 	nat64Known := true
 	if len(ipv6Candidates) > 0 {
-		_, nat64Known = h.probeNAT64Prefixes(h.baseCtx, ipv6Candidates)
+		nat64Known = h.probeNAT64Prefixes(h.baseCtx, ipv6Candidates)
 	}
 	h.revokeDisallowedWithoutProbe(nat64Known)
 }
@@ -3195,8 +3198,8 @@ func spliceBidirectionalWithIdle(a, b net.Conn, idleTimeout time.Duration) {
 		return
 	}
 
-	var lastActivity atomic.Int64
-	lastActivity.Store(time.Now().UnixNano())
+	start := time.Now()
+	var lastActivity atomic.Int64 // monotonic nanoseconds elapsed since start
 
 	done := make(chan struct{})
 	var watchWG sync.WaitGroup
@@ -3210,7 +3213,10 @@ func spliceBidirectionalWithIdle(a, b net.Conn, idleTimeout time.Duration) {
 			case <-done:
 				return
 			case <-timer.C:
-				elapsed := time.Since(time.Unix(0, lastActivity.Load()))
+				elapsed := time.Since(start) - time.Duration(lastActivity.Load())
+				if elapsed < 0 {
+					elapsed = 0
+				}
 				if elapsed >= idleTimeout {
 					_ = a.Close()
 					_ = b.Close()
@@ -3229,10 +3235,10 @@ func spliceBidirectionalWithIdle(a, b net.Conn, idleTimeout time.Duration) {
 		for {
 			n, err := src.Read(buf)
 			if n > 0 {
-				lastActivity.Store(time.Now().UnixNano())
+				lastActivity.Store(int64(time.Since(start)))
 				nw, werr := dst.Write(buf[:n])
 				if nw > 0 {
-					lastActivity.Store(time.Now().UnixNano())
+					lastActivity.Store(int64(time.Since(start)))
 				}
 				if werr != nil || nw != n {
 					_ = a.Close()
@@ -3265,8 +3271,8 @@ func spliceBidirectionalWithIdle(a, b net.Conn, idleTimeout time.Duration) {
 // proxyUDPFlow relays datagrams bidirectionally and expires the flow ONLY after
 // BOTH directions have been silent for idleTimeout (preserving active one-way flows).
 func proxyUDPFlow(guest, upstream net.Conn, idleTimeout time.Duration) {
-	var lastActivity atomic.Int64
-	lastActivity.Store(time.Now().UnixNano())
+	start := time.Now()
+	var lastActivity atomic.Int64 // monotonic nanoseconds elapsed since start
 
 	poll := udpPollInterval
 	if idleTimeout < poll {
@@ -3283,15 +3289,14 @@ func proxyUDPFlow(guest, upstream net.Conn, idleTimeout time.Duration) {
 			n, err := src.Read(buf)
 			if err != nil {
 				if ne, ok := err.(net.Error); ok && ne.Timeout() {
-					last := time.Unix(0, lastActivity.Load())
-					if time.Since(last) < idleTimeout {
+					if time.Since(start)-time.Duration(lastActivity.Load()) < idleTimeout {
 						continue
 					}
 				}
 				_ = dst.Close()
 				return
 			}
-			lastActivity.Store(time.Now().UnixNano())
+			lastActivity.Store(int64(time.Since(start)))
 			if _, err := dst.Write(buf[:n]); err != nil {
 				_ = src.Close()
 				return

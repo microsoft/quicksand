@@ -483,7 +483,10 @@ func parseWireAnswer(raw []byte, expectedID uint16, fqdn string, qtype dnsmessag
 		return nil, false, err
 	}
 	wantDomain := normalizeDomain(fqdn)
-	if normalizeDomain(q.Name.String()) != wantDomain || q.Type != qtype {
+	if normalizeDomain(q.Name.String()) != wantDomain || q.Type != qtype || q.Class != dnsmessage.ClassINET {
+		return nil, false, errors.New("dns response question mismatch")
+	}
+	if _, nextErr := p.Question(); !errors.Is(nextErr, dnsmessage.ErrSectionDone) {
 		return nil, false, errors.New("dns response question mismatch")
 	}
 	if hdr.Truncated {
@@ -492,9 +495,6 @@ func parseWireAnswer(raw []byte, expectedID uint16, fqdn string, qtype dnsmessag
 	ans := &wireDNSAnswer{RCode: hdr.RCode}
 	if hdr.RCode != dnsmessage.RCodeSuccess {
 		return ans, false, nil
-	}
-	if err := p.SkipAllQuestions(); err != nil {
-		return nil, false, err
 	}
 
 	type txtItem struct {
@@ -541,6 +541,12 @@ func parseWireAnswer(raw []byte, expectedID uint16, fqdn string, qtype dnsmessag
 		}
 		if err != nil {
 			return nil, false, err
+		}
+		if rh.Class != dnsmessage.ClassINET {
+			if err := p.SkipAnswer(); err != nil {
+				return nil, false, err
+			}
+			continue
 		}
 		owner := normalizeDomain(rh.Name.String())
 		switch rh.Type {

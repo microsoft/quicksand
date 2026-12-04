@@ -13,7 +13,16 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-const scutilCacheTTL = 5 * time.Second
+const (
+	scutilCacheTTL       = 5 * time.Second
+	scutilRefreshTimeout = 5 * time.Second
+)
+
+type scutilRefreshCall struct {
+	done  chan struct{}
+	table []scutilResolver
+	err   error
+}
 
 type darwinHostResolver struct {
 	base           *net.Resolver
@@ -23,6 +32,7 @@ type darwinHostResolver struct {
 	mu          sync.Mutex
 	cachedAt    time.Time
 	cachedTable []scutilResolver
+	inflight    *scutilRefreshCall
 }
 
 var defaultDarwinResolver = &darwinHostResolver{
@@ -42,27 +52,55 @@ func defaultHostResolver() HostResolver {
 }
 
 func (r *darwinHostResolver) loadResolvers(ctx context.Context) ([]scutilResolver, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
 	r.mu.Lock()
 	if len(r.cachedTable) > 0 && time.Since(r.cachedAt) < scutilCacheTTL {
 		tbl := r.cachedTable
 		r.mu.Unlock()
 		return tbl, nil
 	}
-	r.mu.Unlock()
+	call := r.inflight
+	if call == nil {
+		call = &scutilRefreshCall{done: make(chan struct{})}
+		r.inflight = call
+		r.mu.Unlock()
 
-	raw, err := r.scutilFn(ctx)
-	if err != nil {
-		return nil, err
+		go func() {
+			refreshCtx, cancel := context.WithTimeout(context.Background(), scutilRefreshTimeout)
+			raw, err := r.scutilFn(refreshCtx)
+			cancel()
+
+			var parsed []scutilResolver
+			if err == nil {
+				parsed = parseScutilDNS(raw)
+			}
+
+			r.mu.Lock()
+			if err == nil && len(parsed) > 0 {
+				r.cachedTable = parsed
+				r.cachedAt = time.Now()
+			}
+			call.table = parsed
+			call.err = err
+			if r.inflight == call {
+				r.inflight = nil
+			}
+			close(call.done)
+			r.mu.Unlock()
+		}()
+	} else {
+		r.mu.Unlock()
 	}
-	parsed := parseScutilDNS(raw)
-	if len(parsed) == 0 {
-		return nil, nil
+
+	select {
+	case <-call.done:
+		return call.table, call.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	r.mu.Lock()
-	r.cachedTable = parsed
-	r.cachedAt = time.Now()
-	r.mu.Unlock()
-	return parsed, nil
 }
 
 func (r *darwinHostResolver) serversForDomain(ctx context.Context, domain string) ([]string, error) {

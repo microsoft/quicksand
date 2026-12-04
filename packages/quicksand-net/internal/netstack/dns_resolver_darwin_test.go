@@ -8,7 +8,10 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestDarwinHostResolverScutilFailClosed(t *testing.T) {
@@ -52,4 +55,84 @@ func TestDarwinHostResolverScutilFailClosed(t *testing.T) {
 			t.Fatalf("expected temporary *net.DNSError, got %T %v", err, err)
 		}
 	})
+}
+
+func TestDarwinHostResolverCoalescesConcurrentRefreshes(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+
+	r := &darwinHostResolver{
+		base:           net.DefaultResolver,
+		resolvConfPath: filepath.Join(t.TempDir(), "resolv.conf"),
+		scutilFn: func(ctx context.Context) (string, error) {
+			if calls.Add(1) == 1 {
+				close(started)
+			}
+			select {
+			case <-release:
+				return "resolver #1\n  nameserver[0] : 1.1.1.1\n", nil
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		},
+	}
+
+	// Launch a waiter that cancels mid-refresh and 7 waiters that wait for completion.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancelledErr := make(chan error, 1)
+	go func() {
+		_, err := r.loadResolvers(cancelCtx)
+		cancelledErr <- err
+	}()
+	<-started
+
+	const concurrentWaiters = 7
+	var wg sync.WaitGroup
+	errs := make(chan error, concurrentWaiters)
+	counts := make(chan int, concurrentWaiters)
+	for i := 0; i < concurrentWaiters; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tbl, err := r.loadResolvers(context.Background())
+			if err != nil {
+				errs <- err
+				return
+			}
+			counts <- len(tbl)
+		}()
+	}
+
+	// Cancelling one waiter must return context.Canceled without killing the shared refresh.
+	time.Sleep(15 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-cancelledErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled for cancelled waiter, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("cancelled waiter blocked on inflight scutil refresh")
+	}
+
+	close(release)
+	wg.Wait()
+	close(errs)
+	close(counts)
+
+	for err := range errs {
+		t.Fatalf("waiter failed after shared refresh: %v", err)
+	}
+	if len(counts) != concurrentWaiters {
+		t.Fatalf("expected %d successful waiters, got %d", concurrentWaiters, len(counts))
+	}
+	for n := range counts {
+		if n != 1 {
+			t.Fatalf("expected 1 parsed resolver, got %d", n)
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected concurrent refreshes to coalesce into 1 scutil call, got %d", got)
+	}
 }

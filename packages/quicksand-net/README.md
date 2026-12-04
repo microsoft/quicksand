@@ -17,5 +17,5 @@ pip install 'git+https://github.com/microsoft/quicksand.git#subdirectory=package
 ```bash
 cd packages/quicksand-net
 go test -race ./...
-CGO_ENABLED=0 go build -o quicksand_net/bin/quicksand-net ./cmd/quicksand-net
+python -c "import quicksand_net; quicksand_net.build_binary()"
 ```

@@ -605,13 +605,14 @@ Direct kernel boot skips BIOS, UEFI, and the bootloader (GRUB etc.), cutting boo
 ### Networking
 
 ```
--nic user,model=virtio,restrict={on|off},hostfwd=tcp:127.0.0.1:{port}-:{port}
--global virtio-net-pci.romfile=   # disable PXE boot ROM (saves ~100-200ms)
+-netdev stream,id=net0,addr.type=unix,addr.path={netstack_socket}   # or addr.type=inet,addr.host=127.0.0.1,addr.port={port} on Windows
+-device virtio-net-pci,netdev=net0                                   # virtio-net-device on ARM64 virt
+-global virtio-net-pci.romfile=                                      # disable PXE boot ROM on x86_64 (saves ~100-200ms)
 ```
 
 User-mode networking (`quicksand-net`, attached over QEMU `-netdev stream`) requires no root or admin privileges. The guest gets a private IP (`10.0.2.15`), and `quicksand-net` acts as the virtual router and policy engine. `NetworkPolicy.MOUNTS_ONLY` (default) blocks guest-initiated outbound connections while keeping the host SMB mount tunnel and configured `Forward` tunnels open. `NetworkPolicy.FULL` enables unrestricted outbound access, custom `NetworkPolicy([...])` enforces ordered egress/ingress rules, and `NetworkPolicy.NONE` omits the NIC entirely.
 
-Port forwarding (`hostfwd`) enables host→guest communication for the agent API.
+For host→guest HTTP agent fallback (when virtio-serial is not used), `quicksand-net` opens a loopback-only internal ingress listener forwarding to the guest agent port.
 
 ### QMP
 

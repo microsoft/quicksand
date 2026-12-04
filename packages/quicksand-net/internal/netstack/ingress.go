@@ -692,7 +692,8 @@ func (m *IngressManager) serveUDP(
 	}
 	type udpSession struct {
 		guestConn    *gonet.UDPConn
-		lastActivity atomic.Int64
+		start        time.Time
+		lastActivity atomic.Int64 // monotonic nanoseconds elapsed since start
 	}
 	var mu sync.Mutex
 	sessions := make(map[string]*udpSession)
@@ -777,8 +778,7 @@ func (m *IngressManager) serveUDP(
 				mu.Unlock()
 				return
 			}
-			sess = &udpSession{guestConn: gc}
-			sess.lastActivity.Store(time.Now().UnixNano())
+			sess = &udpSession{guestConn: gc, start: time.Now()}
 			sessions[key] = sess
 			m.policy.RecordEvent(NetworkEvent{
 				Direction: "ingress",
@@ -806,8 +806,7 @@ func (m *IngressManager) serveUDP(
 					if err != nil {
 						if ne, ok := err.(net.Error); ok && ne.Timeout() {
 							mu.Lock()
-							last := time.Unix(0, s.lastActivity.Load())
-							if time.Since(last) < defaultUDPIdleTimeout {
+							if time.Since(s.start)-time.Duration(s.lastActivity.Load()) < defaultUDPIdleTimeout {
 								mu.Unlock()
 								continue
 							}
@@ -819,12 +818,12 @@ func (m *IngressManager) serveUDP(
 						}
 						return
 					}
-					s.lastActivity.Store(time.Now().UnixNano())
+					s.lastActivity.Store(int64(time.Since(s.start)))
 					_, _ = pc.WriteTo(rbuf[:rn], peer)
 				}
 			}(key, peerAddr, sess)
 		} else {
-			sess.lastActivity.Store(time.Now().UnixNano())
+			sess.lastActivity.Store(int64(time.Since(sess.start)))
 		}
 		gc := sess.guestConn
 		mu.Unlock()

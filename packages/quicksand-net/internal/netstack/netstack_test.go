@@ -6284,14 +6284,14 @@ func TestRound16Hardening(t *testing.T) {
 		cancelCtx, cancelWaiter := context.WithCancel(context.Background())
 		waiterDone := make(chan bool, 1)
 		go func() {
-			_, known := h.probeNAT64Prefixes(cancelCtx, []netip.Addr{netip.MustParseAddr("2001:db8:64::1")})
+			known := h.probeNAT64Prefixes(cancelCtx, []netip.Addr{netip.MustParseAddr("2001:db8:64::1")})
 			waiterDone <- known
 		}()
 		<-probeStarted
 		// Second waiter joins the same inflight probe while first is cancelled.
 		waiter2Done := make(chan bool, 1)
 		go func() {
-			_, known := h.probeNAT64Prefixes(context.Background(), []netip.Addr{netip.MustParseAddr("2001:db8:64::2")})
+			known := h.probeNAT64Prefixes(context.Background(), []netip.Addr{netip.MustParseAddr("2001:db8:64::2")})
 			waiter2Done <- known
 		}()
 		time.Sleep(15 * time.Millisecond)
@@ -9213,6 +9213,191 @@ func TestRound26Hardening(t *testing.T) {
 			if _, err := parseCIDROrIP(bad); err == nil {
 				t.Fatalf("parseCIDROrIP(%q) unexpectedly succeeded", bad)
 			}
+		}
+	})
+}
+
+func TestRound27Hardening(t *testing.T) {
+	// 1. NAT64 singleflight probe completing AFTER all waiters cancel must still
+	//    revoke existing active flows that become private/disallowed under the
+	//    newly discovered prefix.
+	t.Run("NAT64ProbeRevokesActiveFlowAfterAllWaitersCancel", func(t *testing.T) {
+		pol, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  boolPtr(true),
+			InspectSNI:    boolPtr(false),
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+
+		probeStarted := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		var lookupCalls atomic.Int32
+		res := &r11FuncResolver{
+			lookup: func(_ context.Context, host string) ([]net.IPAddr, error) {
+				if host == "ipv4only.arpa." {
+					if lookupCalls.Add(1) == 1 {
+						close(probeStarted)
+					}
+					<-releaseProbe
+					return []net.IPAddr{
+						{IP: net.ParseIP("2001:db8:64::c000:aa")}, // 192.0.0.170
+						{IP: net.ParseIP("2001:db8:64::c000:ab")}, // 192.0.0.171
+					}, nil
+				}
+				return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+			},
+		}
+
+		h := NewEgressHandler(pol, NewFakeIPPool(), res, nil)
+		defer h.CloseAll()
+
+		// Simulate an active TCP flow to 2001:db8:64::a00:1 (embeds 10.0.0.1 once
+		// 2001:db8:64::/96 is discovered), initially allowed before discovery.
+		clientPipe, serverPipe := net.Pipe()
+		defer serverPipe.Close()
+		f := &activeFlow{
+			proto:     "tcp",
+			dstPort:   443,
+			dstIP:     netip.MustParseAddr("2001:db8:64::a00:1"),
+			guestConn: clientPipe,
+		}
+		unregister := h.registerFlow(f)
+		defer unregister()
+
+		// Start the sole waiter, wait for the probe to launch, then cancel the waiter.
+		waitCtx, cancelWait := context.WithCancel(context.Background())
+		waiterDone := make(chan bool, 1)
+		go func() {
+			waiterDone <- h.ensureNAT64Discovery(waitCtx, []netip.Addr{netip.MustParseAddr("2001:db8:64::1")})
+		}()
+		<-probeStarted
+		cancelWait()
+		if known := <-waiterDone; known {
+			t.Fatalf("expected cancelled waiter to observe known=false")
+		}
+
+		// Now let the background probe complete with zero active waiters.
+		close(releaseProbe)
+
+		// Active flow must be closed promptly by the publishing goroutine.
+		closedCh := make(chan error, 1)
+		go func() {
+			var b [1]byte
+			_, rerr := serverPipe.Read(b[:])
+			closedCh <- rerr
+		}()
+		select {
+		case rerr := <-closedCh:
+			if rerr == nil {
+				t.Fatalf("expected active NAT64-private flow to be closed after probe completion")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("active NAT64-private flow was NOT revoked after background probe completed with zero waiters")
+		}
+
+		// Subsequent cache hit must observe known=true without firing another lookup.
+		if !h.ensureNAT64Discovery(context.Background(), []netip.Addr{netip.MustParseAddr("2001:db8:64::2")}) {
+			t.Fatalf("expected cached NAT64 discovery to return known=true")
+		}
+		if got := lookupCalls.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 ipv4only.arpa. lookup, got %d", got)
+		}
+	})
+
+	// 2. parseWireAnswer must validate Question.Class == ClassINET (and single
+	//    question) before TC/RCODE handling, and skip non-ClassINET answer RRs.
+	t.Run("ParseWireAnswerValidatesQuestionClassAndSkipsNonINAnswers", func(t *testing.T) {
+		qName, _ := dnsmessage.NewName("txt.example.")
+
+		// (a) Non-IN question class rejected even when TC=1 or RCode=NXDOMAIN.
+		for _, tc := range []struct {
+			name      string
+			truncated bool
+			rcode     dnsmessage.RCode
+		}{
+			{"class_chaos_noerror", false, dnsmessage.RCodeSuccess},
+			{"class_chaos_truncated", true, dnsmessage.RCodeSuccess},
+			{"class_chaos_nxdomain", false, dnsmessage.RCodeNameError},
+		} {
+			b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+				ID:        0x2701,
+				Response:  true,
+				Truncated: tc.truncated,
+				RCode:     tc.rcode,
+			})
+			_ = b.StartQuestions()
+			_ = b.Question(dnsmessage.Question{Name: qName, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassCHAOS})
+			raw, _ := b.Finish()
+			if _, _, err := parseWireAnswer(raw, 0x2701, "txt.example.", dnsmessage.TypeTXT); err == nil {
+				t.Fatalf("%s: expected error for non-IN question class", tc.name)
+			}
+		}
+
+		// (b) Multi-question upstream reply rejected.
+		bMulti := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x2702, Response: true})
+		_ = bMulti.StartQuestions()
+		_ = bMulti.Question(dnsmessage.Question{Name: qName, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET})
+		_ = bMulti.Question(dnsmessage.Question{Name: qName, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET})
+		rawMulti, _ := bMulti.Finish()
+		if _, _, err := parseWireAnswer(rawMulti, 0x2702, "txt.example.", dnsmessage.TypeTXT); err == nil {
+			t.Fatalf("expected error for multi-question upstream DNS response")
+		}
+
+		// (c) Non-IN answer record skipped while IN answer record is kept.
+		bAns := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x2703, Response: true})
+		_ = bAns.StartQuestions()
+		_ = bAns.Question(dnsmessage.Question{Name: qName, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET})
+		_ = bAns.StartAnswers()
+		_ = bAns.TXTResource(
+			dnsmessage.ResourceHeader{Name: qName, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassCHAOS, TTL: 60},
+			dnsmessage.TXTResource{TXT: []string{"wrong-chaos"}},
+		)
+		_ = bAns.TXTResource(
+			dnsmessage.ResourceHeader{Name: qName, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET, TTL: 60},
+			dnsmessage.TXTResource{TXT: []string{"right-inet"}},
+		)
+		rawAns, _ := bAns.Finish()
+		ans, truncated, err := parseWireAnswer(rawAns, 0x2703, "txt.example.", dnsmessage.TypeTXT)
+		if err != nil || truncated {
+			t.Fatalf("parseWireAnswer mixed-class answers: truncated=%v err=%v", truncated, err)
+		}
+		if len(ans.TXT) != 1 || len(ans.TXT[0]) != 1 || ans.TXT[0][0] != "right-inet" {
+			t.Fatalf("expected only IN TXT record [right-inet], got %+v", ans.TXT)
+		}
+	})
+
+	// 3. Monotonic idle timers keep active flows alive and expire silent flows.
+	t.Run("MonotonicIdleTimersExpireSilentConnections", func(t *testing.T) {
+		a1, a2 := net.Pipe()
+		b1, b2 := net.Pipe()
+		defer a1.Close()
+		defer b2.Close()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			spliceBidirectionalWithIdle(a2, b1, 120*time.Millisecond)
+		}()
+
+		// Keep the flow alive past the idle timeout with periodic traffic.
+		for i := 0; i < 3; i++ {
+			time.Sleep(60 * time.Millisecond)
+			if _, err := a1.Write([]byte("ping")); err != nil {
+				t.Fatalf("write %d failed prematurely: %v", i, err)
+			}
+			buf := make([]byte, 4)
+			if _, err := io.ReadFull(b2, buf); err != nil {
+				t.Fatalf("read %d failed prematurely: %v", i, err)
+			}
+		}
+
+		// Now stay silent and verify the idle watcher closes the splice.
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("spliceBidirectionalWithIdle did not expire after silence")
 		}
 	})
 }

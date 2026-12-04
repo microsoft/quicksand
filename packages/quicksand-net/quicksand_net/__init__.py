@@ -50,8 +50,8 @@ def get_binary_path() -> Path:
         f"quicksand-net binary not found at {bundled}. "
         "Install with `pip install quick-sandbox` (or `quicksand-net`), "
         "set QUICKSAND_NET_BIN to an explicit executable path, "
-        "or build locally from packages/quicksand-net with "
-        "`CGO_ENABLED=0 go build -o quicksand_net/bin/quicksand-net ./cmd/quicksand-net`."
+        "or build locally with "
+        '`python -c "import quicksand_net; quicksand_net.build_binary()"`.'
     )
 
 
