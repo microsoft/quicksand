@@ -738,7 +738,7 @@ async def test_legacy_desktop_wheel_and_save_readiness_behavior(tmp_path, monkey
     probe = save_cmds[0]
     assert isinstance(probe, list) and probe[:2] == ["/bin/sh", "-c"]
     assert "/etc/quicksand/desktop-readiness" not in str(probe[2])
-    assert "*touch*/run/quicksand/desktop-ready*" in str(probe[2])
+    assert "touch /run/quicksand/desktop-ready" in str(probe[2])
 
     # 3. Direct call from a legacy wheel wrapper (check_boot_hook=True, default
     # allow_legacy_save_hook) derives allow_legacy_save_hook from self._image.is_save.
@@ -746,7 +746,7 @@ async def test_legacy_desktop_wheel_and_save_readiness_behavior(tmp_path, monkey
     await save_sb._wait_for_shipped_desktop(30.0, check_boot_hook=True)
     assert len(save_cmds) == 2
     save_probe = save_cmds[0]
-    assert isinstance(save_probe, list) and "*touch*/run/quicksand/desktop-ready*" in str(
+    assert isinstance(save_probe, list) and "touch /run/quicksand/desktop-ready" in str(
         save_probe[2]
     )
 
@@ -765,25 +765,34 @@ async def test_legacy_desktop_wheel_and_save_readiness_behavior(tmp_path, monkey
     fresh_probe = fresh_cmds[0]
     assert isinstance(fresh_probe, list)
     assert "/etc/quicksand/desktop-readiness" in str(fresh_probe[2])
-    assert "*touch*/run/quicksand/desktop-ready*" in str(fresh_probe[2])
+    assert "touch /run/quicksand/desktop-ready" in str(fresh_probe[2])
 
-    # 5. Execute the real probe logic in /bin/sh when available: keeping the opt-in
-    # marker while replacing the boot hook with a no-op must return exit_code=1.
+    # 5. Execute the real probe logic in /bin/sh when available: disabled/replaced
+    # hooks (no-op, commented-out touch, or renamed target) must return exit_code=1.
     if Path("/bin/sh").exists():
         etc_dir = tmp_path / "etc-quicksand"
         etc_dir.mkdir()
         marker = etc_dir / "desktop-readiness"
         hook = etc_dir / "boot"
         marker.write_text("1\n", encoding="utf-8")
-        hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        hook.chmod(0o755)
 
-        for script in (str(save_probe[2]), str(fresh_probe[2])):
-            localized = script.replace("/etc/quicksand/desktop-readiness", str(marker)).replace(
-                "/etc/quicksand/boot", str(hook)
-            )
-            rc = subprocess.run(["/bin/sh", "-c", localized], check=False).returncode
-            assert rc == 1
+        for bad_hook in (
+            "#!/bin/sh\nexit 0\n",
+            "#!/bin/sh\n# touch /run/quicksand/desktop-ready\n",
+            "#!/bin/sh\n  # mkdir -p /run/quicksand && touch /run/quicksand/desktop-ready\n",
+            "#!/bin/sh\ntouch /run/quicksand/desktop-ready.old\n",
+            "#!/bin/sh\nrm -f /run/quicksand/desktop-ready\n",
+            "#!/bin/sh\necho 'touch /run/quicksand/desktop-ready'\n",
+            '#!/bin/sh\necho "touch /run/quicksand/desktop-ready"\n',
+        ):
+            hook.write_text(bad_hook, encoding="utf-8")
+            hook.chmod(0o755)
+            for script in (str(save_probe[2]), str(fresh_probe[2])):
+                localized = script.replace("/etc/quicksand/desktop-readiness", str(marker)).replace(
+                    "/etc/quicksand/boot", str(hook)
+                )
+                rc = subprocess.run(["/bin/sh", "-c", localized], check=False).returncode
+                assert rc == 1, f"Unexpected match for {bad_hook!r}"
 
         hook.write_text(
             "#!/bin/sh\nmkdir -p /run/quicksand && touch /run/quicksand/desktop-ready\n",

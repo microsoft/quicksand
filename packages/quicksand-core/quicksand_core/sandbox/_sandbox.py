@@ -245,7 +245,11 @@ class Sandbox(
             probe_script = (
                 f"{prefix}[ -f /etc/quicksand/boot ] && [ -x /etc/quicksand/boot ] || exit 1; "
                 'while IFS= read -r line || [ -n "$line" ]; do '
-                'case "$line" in *touch*/run/quicksand/desktop-ready*) exit 0;; esac; '
+                'code="${line%%#*}"; '
+                'case " $code " in '
+                '*[\\ \\\t\\;\\&\\|]"touch /run/quicksand/desktop-ready"[\\ \\\t\\;\\&\\|]*) '
+                "exit 0;; "
+                "esac; "
                 "done < /etc/quicksand/boot; exit 1"
             )
             probe = await self.execute(
