@@ -140,12 +140,39 @@ def _split_named_index_token(tok: str) -> tuple[str, str]:
     return "", tok
 
 
-def _python_index_redactions(env: dict[str, str] | None = None) -> list[tuple[str, str]]:
-    """Return ``(secret_text, replacement)`` pairs to scrub forwarded index URLs from logs."""
+def _credential_variants(value: str | None) -> list[str]:
+    """Return raw, decoded, and pip-normalized variants of a URL credential."""
+    from urllib.parse import quote, unquote
+
+    if not value:
+        return []
+    decoded = unquote(value)
+    # pip's redact_auth_from_url re-quotes userinfo with safe="/" (rendering %2F as /
+    # and uppercasing hex escapes like %2b -> %2B).
+    candidates = [
+        value,
+        decoded,
+        quote(decoded, safe="/"),
+        quote(decoded, safe=""),
+    ]
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in candidates:
+        if item and item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
+
+
+def _python_index_redactions(
+    env: dict[str, str] | None = None,
+) -> tuple[list[tuple[str, str]], list[re.Pattern[str]]]:
+    """Return literal secret replacements and host-scoped userinfo patterns."""
     from urllib.parse import unquote, urlsplit
 
     source = os.environ if env is None else env
     pairs: list[tuple[str, str]] = []
+    host_ports: set[str] = set()
     generic_segments = {
         "simple",
         "pypi",
@@ -176,6 +203,8 @@ def _python_index_redactions(env: dict[str, str] | None = None) -> list[tuple[st
                 port = f":{parsed.port}" if parsed.port else ""
             except ValueError:
                 port = ""
+            if host:
+                host_ports.add(f"{host}{port}")
             host_only = f"{parsed.scheme}://{host}{port}/<redacted>"
             pairs.append((url, host_only))
             if url.endswith("/"):
@@ -193,34 +222,36 @@ def _python_index_redactions(env: dict[str, str] | None = None) -> list[tuple[st
             if parsed.username is not None or parsed.password is not None or parsed.query:
                 if parsed.query:
                     pairs.append((f"?{parsed.query}", "?<redacted>"))
-                for raw_pw in (
-                    parsed.password,
-                    unquote(parsed.password) if parsed.password else None,
-                ):
-                    if raw_pw:
-                        pairs.append((f":{raw_pw}@", ":<redacted>@"))
-                        if len(raw_pw) >= 8:
-                            pairs.append((raw_pw, "<redacted>"))
-                for raw_user in (
-                    parsed.username,
-                    unquote(parsed.username) if parsed.username else None,
-                ):
-                    if raw_user:
-                        pairs.append((f"//{raw_user}:", "//<redacted>:"))
-                        pairs.append((f"{raw_user}@", "<redacted>@"))
-                        if len(raw_user) >= 8:
-                            pairs.append((raw_user, "<redacted>"))
+                for raw_pw in _credential_variants(parsed.password):
+                    pairs.append((f":{raw_pw}@", ":<redacted>@"))
+                    if len(raw_pw) >= 8:
+                        pairs.append((raw_pw, "<redacted>"))
+                for raw_user in _credential_variants(parsed.username):
+                    pairs.append((f"//{raw_user}:", "//<redacted>:"))
+                    pairs.append((f"{raw_user}@", "<redacted>@"))
+                    if len(raw_user) >= 8:
+                        pairs.append((raw_user, "<redacted>"))
     pairs.sort(key=lambda item: len(item[0]), reverse=True)
-    return pairs
+    host_patterns = [
+        re.compile(rf"(?i)(https?://)[^\s\"'<>]+@({re.escape(hp)})(?=[/:?\s\"'<>]|$)")
+        for hp in sorted(host_ports, key=lambda h: len(h), reverse=True)
+    ]
+    return pairs, host_patterns
 
 
 _URL_USERINFO_RE = re.compile(r"(?i)(https?://)[^\s/@\"'<>]+@")
 
 
-def _redact_text(text: str, redactions: list[tuple[str, str]]) -> str:
+def _redact_text(
+    text: str,
+    redactions: list[tuple[str, str]],
+    host_patterns: list[re.Pattern[str]] | tuple[re.Pattern[str], ...] = (),
+) -> str:
     for secret_val, replacement in redactions:
         text = text.replace(secret_val, replacement)
-    if redactions:
+    for pattern in host_patterns:
+        text = pattern.sub(r"\1<redacted>@\2", text)
+    if redactions or host_patterns:
         # Also strip any HTTP(S) URL userinfo (e.g. when pip/uv re-encodes
         # percent-encoded usernames like %2b -> %2B in banner output).
         text = _URL_USERINFO_RE.sub(r"\1<redacted>@", text)
@@ -293,6 +324,7 @@ def build_image_oci(
             cmd.extend(["--label", f"org.opencontainers.image.version={version}"])
 
         redactions: list[tuple[str, str]] = []
+        host_patterns: list[re.Pattern[str]] = []
         if spec.forward_python_indexes:
             # BuildKit excludes --secret contents from layer cache keys; always
             # disable layer caching for images mounting python_indexes so
@@ -301,7 +333,7 @@ def build_image_oci(
             secret_path = write_python_index_secret(tmp_path)
             if secret_path is not None:
                 cmd.extend(["--secret", f"id=python_indexes,src={secret_path}"])
-                redactions = _python_index_redactions()
+                redactions, host_patterns = _python_index_redactions()
 
         metadata_file = tmp_path / "metadata.json"
         if push_by_digest:
@@ -321,7 +353,7 @@ def build_image_oci(
 
         cmd.append(str(ctx_dir))
         print(f"Building {image_repo} ({platform})...", flush=True)
-        if redactions:
+        if redactions or host_patterns:
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -331,7 +363,7 @@ def build_image_oci(
             )
             assert proc.stdout is not None
             for line in proc.stdout:
-                print(_redact_text(line.rstrip("\r\n"), redactions), flush=True)
+                print(_redact_text(line.rstrip("\r\n"), redactions, host_patterns), flush=True)
             returncode = proc.wait()
         else:
             returncode = subprocess.run(cmd, check=False).returncode

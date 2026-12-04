@@ -536,6 +536,19 @@ def test_release_workflow_skip_to_build_oci_preserves_release_and_publish():
     assert "build_matrix" in wheel_check[0]["run"] or "BUILD_MATRIX" in wheel_check[0]["run"]
     assert "wheels-" in wheel_check[0]["run"]
 
+    # Verify-licenses downloads from reuse_run when build is skipped and verifies planned wheels.
+    verify_steps = workflow["jobs"]["verify-licenses"]["steps"]
+    reused_dl = [s for s in verify_steps if s.get("name") == "Download wheels from reused run"]
+    assert len(reused_dl) == 1
+    assert "needs.build.result == 'skipped'" in reused_dl[0]["if"]
+    assert "reuse_run" in reused_dl[0]["with"]["run-id"]
+    check_step = [
+        s for s in verify_steps if s.get("name") == "Verify planned wheels and GPL licenses"
+    ]
+    assert len(check_step) == 1
+    assert "verify_licenses.py" in check_step[0]["run"]
+    assert "Missing built wheels" in check_step[0]["run"]
+
 
 def test_verify_public_images_checks_anonymous_manifest_access():
     import email.message
@@ -966,7 +979,7 @@ def test_build_image_oci_disables_cache_and_redacts_python_index_logs(
     """Agent/CUA builds pass --no-cache and scrub forwarded index credentials from build logs."""
     monkeypatch.setenv(
         "PIP_INDEX_URL",
-        "https://sample%2breader:SECRETPASS88@private.example/TOKENPATH77/simple/",
+        "https://sample%2Fname%2bpart:SECRETPASS88@private.example/TOKENPATH77/simple/",
     )
     captured_cmd: list[str] = []
 
@@ -975,9 +988,9 @@ def test_build_image_oci_disables_cache_and_redacts_python_index_logs(
             captured_cmd.extend(cmd)
             self.stdout = iter(
                 [
-                    # Pip re-encodes %2b -> %2B and masks only password when username is a token.
-                    "Looking in indexes: https://sample%2Breader:****@private.example/TOKENPATH77/simple/\n",
-                    "Looking in indexes: https://sample%2Breader@private.example/simple/\n",
+                    # pip renders %2F as / and uppercases %2b -> %2B while masking only password.
+                    "Looking in indexes: https://sample/name%2Bpart:****@private.example/TOKENPATH77/simple/\n",
+                    "Looking in indexes: https://sample/name%2Bpart@private.example/simple/\n",
                     "Downloading https://private.example/TOKENPATH77/pkg.whl\n",
                 ]
             )
@@ -991,8 +1004,8 @@ def test_build_image_oci_disables_cache_and_redacts_python_index_logs(
     assert "--no-cache" in captured_cmd
     assert any(arg.startswith("id=python_indexes,src=") for arg in captured_cmd)
     out = capsys.readouterr().out
-    assert "sample%2Breader" not in out
-    assert "sample%2breader" not in out
+    assert "sample/name%2Bpart" not in out
+    assert "sample%2Fname%2bpart" not in out
     assert "SECRETPASS88" not in out
     assert "TOKENPATH77" not in out
     assert "<redacted>" in out
@@ -1310,26 +1323,33 @@ def test_pull_oci_image_legacy_v1_digest_survives_registry_404(tmp_path):
     )
     (v1_dir / oci._COMPLETE_MARKER).write_text("1\n", encoding="utf-8")
 
-    def _404_handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(404, request=request)
+    for status_code in (404, 429, 503):
 
-    with httpx.Client(transport=httpx.MockTransport(_404_handler)) as client:
-        recovered = oci.pull_oci_image(
-            f"ghcr.io/microsoft/quicksand/agent@{platform_digest}",
-            arch="amd64",
-            cache_root=tmp_path,
-            http_client=client,
-        )
-        assert recovered == v1_dir
+        def _err_handler(request: httpx.Request, code: int = status_code) -> httpx.Response:
+            return httpx.Response(code, request=request)
 
-        # Mutable tags returning 404 still fail with OciImageNotFoundError.
-        with pytest.raises(oci.OciImageNotFoundError):
-            oci.pull_oci_image(
-                "ghcr.io/microsoft/quicksand/agent:nonexistent",
+        with httpx.Client(transport=httpx.MockTransport(_err_handler)) as client:
+            recovered = oci.pull_oci_image(
+                f"ghcr.io/microsoft/quicksand/agent@{platform_digest}",
                 arch="amd64",
                 cache_root=tmp_path,
                 http_client=client,
             )
+            assert recovered == v1_dir
+
+    # Mutable tags returning 404 still fail with OciImageNotFoundError.
+    with (
+        httpx.Client(
+            transport=httpx.MockTransport(lambda req: httpx.Response(404, request=req))
+        ) as client,
+        pytest.raises(oci.OciImageNotFoundError),
+    ):
+        oci.pull_oci_image(
+            "ghcr.io/microsoft/quicksand/agent:nonexistent",
+            arch="amd64",
+            cache_root=tmp_path,
+            http_client=client,
+        )
 
 
 def test_pull_oci_image_traverses_platform_neutral_nested_index(tmp_path):
@@ -1473,6 +1493,71 @@ def test_pull_oci_image_traverses_platform_neutral_nested_index(tmp_path):
         )
     sibling_key = f"docker://ghcr.io/microsoft/quicksand/agent@{arm64_inner_digest}"
     assert not oci._tag_pointer_path(tmp_path, sibling_key, "amd64").exists()
+
+    # A deep non-matching sibling branch hitting _MAX_INDEX_DEPTH must not mask a
+    # valid shallow sibling branch.
+    deep_chain: dict[str, tuple[bytes, str]] = {}
+    prev_digest = arm64_inner_digest
+    prev_size = len(arm64_inner)
+    for _ in range(oci._MAX_INDEX_DEPTH + 1):
+        node = json.dumps(
+            {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "manifests": [
+                    {
+                        "mediaType": "application/vnd.oci.image.index.v1+json",
+                        "digest": prev_digest,
+                        "size": prev_size,
+                    }
+                ],
+            }
+        ).encode()
+        prev_digest = "sha256:" + hashlib.sha256(node).hexdigest()
+        prev_size = len(node)
+        deep_chain[prev_digest] = (node, "application/vnd.oci.image.index.v1+json")
+
+    deep_then_shallow = json.dumps(
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "digest": prev_digest,
+                    "size": prev_size,
+                },
+                {
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "digest": amd64_inner_digest,
+                    "size": len(amd64_inner),
+                },
+            ],
+        }
+    ).encode()
+    by_ref_deep = {
+        **by_ref,
+        **deep_chain,
+        "deep-sibling": (deep_then_shallow, "application/vnd.oci.image.index.v1+json"),
+    }
+
+    def _deep_handler(request: httpx.Request) -> httpx.Response:
+        ref_part = request.url.path.rsplit("/manifests/", 1)[-1]
+        if ref_part in by_ref_deep:
+            body, ctype = by_ref_deep[ref_part]
+            return httpx.Response(200, content=body, headers={"Content-Type": ctype})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(_deep_handler)) as deep_client:
+        assert (
+            oci.pull_oci_image(
+                "ghcr.io/microsoft/quicksand/agent:deep-sibling",
+                arch="amd64",
+                cache_root=tmp_path,
+                http_client=deep_client,
+            )
+            == child_dir
+        )
 
 
 def test_desktop_dockerfiles_opt_in_to_desktop_readiness():

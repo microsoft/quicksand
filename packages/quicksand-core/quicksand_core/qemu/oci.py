@@ -75,6 +75,10 @@ class _NoMatchingPlatformError(RuntimeError):
     """Internal error raised when an OCI index branch has no matching platform."""
 
 
+class _IndexDepthExceededError(_NoMatchingPlatformError):
+    """Internal error raised when an OCI index branch exceeds ``_MAX_INDEX_DEPTH``."""
+
+
 _MEDIA_OCI_INDEX = "application/vnd.oci.image.index.v1+json"
 _MEDIA_DOCKER_LIST = "application/vnd.docker.distribution.manifest.list.v2+json"
 _MEDIA_OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
@@ -554,7 +558,7 @@ class _OciRegistryClient:
 
         if doc_media in _INDEX_MEDIA_TYPES or "manifests" in doc:
             if _depth >= _MAX_INDEX_DEPTH:
-                raise RuntimeError(
+                raise _IndexDepthExceededError(
                     f"OCI image index nesting exceeded {_MAX_INDEX_DEPTH} levels "
                     f"for {repository}:{reference}"
                 )
@@ -579,6 +583,7 @@ class _OciRegistryClient:
             # Traverse platform-neutral nested OCI index descriptors (valid per
             # OCI Image Index spec when an outer index references inner indexes
             # without repeating platform metadata on the outer descriptor).
+            depth_error: _IndexDepthExceededError | None = None
             for entry in manifests:
                 if entry.get("mediaType") not in _INDEX_MEDIA_TYPES:
                     continue
@@ -599,11 +604,18 @@ class _OciRegistryClient:
                         _index_digests=branch_digests,
                         _depth=_depth + 1,
                     )
+                except _IndexDepthExceededError as exc:
+                    if depth_error is None:
+                        depth_error = exc
+                    continue
                 except _NoMatchingPlatformError:
                     continue
                 if _index_digests is not None:
                     _index_digests.extend(branch_digests)
                 return leaf_doc, leaf_digest
+
+            if depth_error is not None:
+                raise depth_error
 
             available = sorted(
                 {
@@ -1422,18 +1434,23 @@ def pull_oci_image(
             raise RuntimeError(f"Failed to fetch OCI manifest for {ref}: {e}") from e
         except httpx.HTTPStatusError as e:
             status = e.response.status_code
+            # Preserve exact digest-pinned v1 cache entries across upgrades even if
+            # the registry GC'd the manifest (404) or is transiently unavailable (429/5xx).
+            if (
+                not force
+                and parsed.digest is not None
+                and (status == 404 or status == 429 or status >= 500)
+            ):
+                legacy_cached = _find_legacy_digest_cache()
+                if legacy_cached is not None:
+                    logger.warning(
+                        "Registry returned HTTP %d for %s; using legacy cached image %s",
+                        status,
+                        ref,
+                        legacy_cached,
+                    )
+                    return legacy_cached
             if status == 404:
-                # Preserve exact digest-pinned v1 cache entries across upgrades even
-                # if the remote registry later garbage-collected that manifest.
-                if not force and parsed.digest is not None:
-                    legacy_cached = _find_legacy_digest_cache()
-                    if legacy_cached is not None:
-                        logger.warning(
-                            "Registry returned HTTP 404 for %s; using legacy cached image %s",
-                            ref,
-                            legacy_cached,
-                        )
-                        return legacy_cached
                 raise OciImageNotFoundError(
                     f"OCI image not found for {ref}: HTTP 404",
                     status_code=404,

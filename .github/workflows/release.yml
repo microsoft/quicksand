@@ -168,15 +168,54 @@ jobs:
     - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       with:
         enable-cache: false
-    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+    - name: Download wheels from current run
+      if: ${{ needs.build.result == 'success' }}
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         pattern: wheels-*
         path: dist/
         merge-multiple: true
-    - run: |
+    - name: Download wheels from reused run
+      if: ${{ needs.build.result == 'skipped' }}
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: wheels-*
+        path: dist/
+        merge-multiple: true
+        run-id: ${{ fromJSON(inputs.plan).reuse_run }}
+        github-token: ${{ github.token }}
+    - name: Verify planned wheels and GPL licenses
+      env:
+        UVR_PLAN: ${{ inputs.plan }}
+      run: |
+        shopt -s nullglob
+        wheels=(dist/*.whl)
+        if [ "${#wheels[@]}" -eq 0 ]; then
+          echo "::error::No built wheels found in dist/ for license verification."
+          exit 1
+        fi
+        python3 - <<'PY'
+        import json, os
+        from pathlib import Path
+
+        plan = json.loads(os.environ["UVR_PLAN"])
+        dist = Path("dist")
+        missing = []
+        for rel in plan.get("releases", []):
+            name = rel["name"].replace("-", "_")
+            raw_ver = rel["release_version"]
+            ver = raw_ver["raw"] if isinstance(raw_ver, dict) else str(raw_ver)
+            if not list(dist.glob(f"{name}-{ver}-*.whl")):
+                missing.append(f"{rel['name']}=={ver}")
+        if missing:
+            raise SystemExit(
+                "::error::Missing built wheels for planned releases: "
+                + ", ".join(missing)
+            )
+        PY
         uv venv --seed --clear
         source .venv/bin/activate
-        python scripts/ci/verify_licenses.py dist/*.whl
+        python scripts/ci/verify_licenses.py "${wheels[@]}"
 
   # # --------------------------------------------------------------------------
   # # Test (integration tests — boot VMs from built wheels)
