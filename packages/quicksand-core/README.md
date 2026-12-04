@@ -43,15 +43,11 @@ from quicksand_core import (
     # Save and image config support
     SaveManifest,
     ImageConfig,
-    # Dockerless OCI (docker://) and portable .qsi archives
+    # Dockerless OCI (docker://)
     OciImageRef,
     is_oci_ref,
     parse_oci_ref,
     pull_oci_image,
-    pack_qsi,
-    unpack_qsi,
-    inspect_qsi,
-    is_qsi_path,
     # Image resolution
     ResolvedImage,
     # Runtime management
@@ -91,7 +87,6 @@ asyncio.run(main())
 ## Features
 
 - **Zero-Docker OCI booting (`docker://`)**: Pulls OCI images directly over HTTPS from Docker Hub, GHCR, MCR, ECR, etc., merges layers in Python, and builds an ext4 rootfs via an ephemeral `quicksand-kernel` VM
-- **Portable `.qsi` archives**: Pack, inspect, and boot single-file `.qsi` images with content-addressed caching
 - **Real VM isolation**: Hypervisor-level isolation (KVM, HVF, WHPX)
 - **Cross-platform**: Linux, macOS, Windows
 - **Streaming commands**: Incremental stdin and output, with backpressure, EOF, and cancellation; direct argv execution for shell-less/distroless images
@@ -103,8 +98,8 @@ asyncio.run(main())
   - io_uring disk AIO (~50% lower latency on Linux)
   - IOThreads for better concurrent disk I/O (all platforms)
 
-All images booted with `quicksand-kernel` (including `docker://` OCI images, `.qsi`
-archives, and current packaged images) automatically include streaming stdin,
+All images booted with `quicksand-kernel` (including `docker://` OCI images
+and current packaged images) automatically include streaming stdin,
 guest-user APIs, argv execution, and native mount/resize syscalls.
 
 ## For Most Users

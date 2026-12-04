@@ -73,40 +73,12 @@ def main() -> int:
         "-o",
         "--output",
         type=Path,
-        help="Output path: .qsi portable archive, or raw qcow2 path (without --name)",
-    )
-    build_parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Overwrite an existing -o/--output .qsi file",
+        help="Raw mode only (without --name): destination qcow2 path",
     )
     build_parser.add_argument(
         "--cache-dir",
         type=Path,
         help="Raw mode only: directory for cached images",
-    )
-
-    # export-image command
-    export_parser = subparsers.add_parser(
-        "export-image",
-        help="Export a local image to a portable single-file .qsi archive",
-    )
-    export_parser.add_argument(
-        "image",
-        metavar="IMAGE",
-        help="Local image name or path to a local image directory",
-    )
-    export_parser.add_argument(
-        "-o",
-        "--output",
-        type=Path,
-        required=True,
-        help="Destination .qsi file path",
-    )
-    export_parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Overwrite an existing output .qsi file",
     )
 
     # package subcommand
@@ -143,8 +115,6 @@ def main() -> int:
 
     if args.command == "build-image":
         return cmd_build_image(args)
-    if args.command == "export-image":
-        return cmd_export_image(args)
     if args.command == "package" and args.package_command == "init":
         return cmd_package_init(args)
 
@@ -154,19 +124,16 @@ def main() -> int:
 def cmd_build_image(args: argparse.Namespace) -> int:
     """Handle the build-image command.
 
-    With ``--name`` or ``-o *.qsi``, any Docker image or Dockerfile is exported
-    unmodified into a local pristine image and/or packed into a portable ``.qsi``
-    archive. Without either, SOURCE must be a Dockerfile and the raw qcow2 is
-    written to ``-o``/``--output``.
+    With ``--name``, any Docker image or Dockerfile is exported unmodified into
+    a local pristine image. Without ``--name``, SOURCE must be a Dockerfile and
+    the raw qcow2 is written to ``-o``/``--output``.
     """
-    from quicksand_core.qemu.qsi import is_qsi_path
-
-    if args.name or (args.output is not None and is_qsi_path(args.output)):
+    if args.name:
         return cmd_build_image_named(args)
 
     if getattr(args, "workspace", None) is not None:
         print(
-            "Error: --workspace requires --name or -o <file.qsi>",
+            "Error: --workspace requires --name",
             file=sys.stderr,
         )
         return 1
@@ -175,7 +142,7 @@ def cmd_build_image(args: argparse.Namespace) -> int:
     if not dockerfile.is_file():
         print(
             f"Error: Dockerfile not found: {dockerfile}\n"
-            f"To build from a Docker image reference, pass --name or -o <file.qsi>:\n"
+            f"To build from a Docker image reference, pass --name:\n"
             f"  quicksand-image-tools build-image {args.source} --name <name>",
             file=sys.stderr,
         )
@@ -197,122 +164,32 @@ def cmd_build_image(args: argparse.Namespace) -> int:
 
 
 def cmd_build_image_named(args: argparse.Namespace) -> int:
-    """Build SOURCE into the local image store as ``--name`` and/or pack ``-o *.qsi``."""
-    import re
-    import tempfile
-
-    from quicksand_core.qemu.qsi import is_qsi_path, pack_qsi
-
+    """Build SOURCE into the local image store as ``--name``."""
     from .from_docker import build_image_from_docker
 
     if args.cache_dir:
-        print("Error: --cache-dir cannot be combined with --name or .qsi output", file=sys.stderr)
+        print("Error: --cache-dir cannot be combined with --name", file=sys.stderr)
         return 1
-    if args.output is not None and not is_qsi_path(args.output):
-        print(
-            "Error: -o/--output must end with '.qsi' when combined with --name",
-            file=sys.stderr,
-        )
-        return 1
-
-    overwrite = bool(getattr(args, "force", False))
     if args.output is not None:
-        if args.output.is_symlink():
-            print(
-                f"Error: Refusing to overwrite symlink output path: {args.output}", file=sys.stderr
-            )
-            return 1
-        if args.output.is_dir():
-            print(f"Error: Output path is a directory, not a file: {args.output}", file=sys.stderr)
-            return 1
-        if args.output.exists() and not overwrite:
-            print(
-                f"Error: Output file already exists: {args.output} (pass --force to replace)",
-                file=sys.stderr,
-            )
-            return 1
+        print("Error: -o/--output cannot be combined with --name", file=sys.stderr)
+        return 1
 
     try:
-        if args.name:
-            image_dir = build_image_from_docker(
-                args.source,
-                args.name,
-                workspace=args.workspace,
-                platform=args.platform,
-                rebuild=args.rebuild,
-            )
-            if args.output is not None:
-                qsi_path = pack_qsi(image_dir, args.output, overwrite=overwrite)
-                print(f"Built image '{args.name}' at {image_dir}")
-                print(f"Packed portable image: {qsi_path}")
-                print("Launch it with:")
-                print(f"  quicksand run {qsi_path}")
-                print(f'  Sandbox(image="{qsi_path}")')
-                return 0
-            print(f"Built image '{args.name}' at {image_dir}")
-            print("Launch it with:")
-            print(f"  quicksand run {args.name}")
-            print(f'  Sandbox(image="{args.name}")')
-            return 0
-
-        assert args.output is not None
-        stem = re.sub(r"[^A-Za-z0-9._-]+", "-", args.output.stem).strip(".-_")
-        derived_name = stem[:64] if stem and stem[0].isalnum() else "image"
-        with tempfile.TemporaryDirectory(prefix="quicksand-qsi-build-") as tmpdir:
-            image_dir = build_image_from_docker(
-                args.source,
-                derived_name,
-                workspace=Path(tmpdir),
-                platform=args.platform,
-                rebuild=args.rebuild,
-            )
-            qsi_path = pack_qsi(image_dir, args.output, overwrite=overwrite)
+        image_dir = build_image_from_docker(
+            args.source,
+            args.name,
+            workspace=args.workspace,
+            platform=args.platform,
+            rebuild=args.rebuild,
+        )
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
 
-    print(f"Built portable image: {qsi_path}")
+    print(f"Built image '{args.name}' at {image_dir}")
     print("Launch it with:")
-    print(f"  quicksand run {qsi_path}")
-    print(f'  Sandbox(image="{qsi_path}")')
-    return 0
-
-
-def cmd_export_image(args: argparse.Namespace) -> int:
-    """Export an existing local image to a portable ``.qsi`` archive."""
-    from quicksand_core.qemu.image_resolver import find_local_image_dir, is_local_image_dir
-    from quicksand_core.qemu.qsi import is_qsi_path, pack_qsi
-
-    if not is_qsi_path(args.output):
-        print(f"Error: Output path must end with '.qsi': {args.output}", file=sys.stderr)
-        return 1
-
-    explicit = Path(args.image)
-    is_path_like = (
-        explicit.is_absolute()
-        or "/" in args.image
-        or "\\" in args.image
-        or args.image in (".", "..")
-    )
-    if is_local_image_dir(explicit):
-        image_dir = explicit
-    elif is_path_like:
-        print(f"Error: Local image directory not found or incomplete: {explicit}", file=sys.stderr)
-        return 1
-    else:
-        found = find_local_image_dir(args.image)
-        if found is None:
-            print(f"Error: Local image not found: {args.image!r}", file=sys.stderr)
-            return 1
-        image_dir = found
-
-    try:
-        qsi_path = pack_qsi(image_dir, args.output, overwrite=args.force)
-    except Exception as e:
-        print(f"Error: {e}", file=sys.stderr)
-        return 1
-
-    print(f"Exported '{args.image}' -> {qsi_path}")
+    print(f"  quicksand run {args.name}")
+    print(f'  Sandbox(image="{args.name}")')
     return 0
 
 

@@ -921,9 +921,8 @@ class SandboxConfig(BaseModel):
     """Configuration for a sandbox VM.
 
     ``image`` is a string resolved at start time: a ``docker://...`` OCI
-    reference, a portable ``.qsi`` archive path, a packaged/local image name
-    (``"ubuntu"``, ``"alpine"``), a save name (``"my-save"``), or a filesystem
-    path.
+    reference, a packaged/local image name (``"ubuntu"``, ``"alpine"``), a save
+    name (``"my-save"``), or a filesystem path.
 
     Frozen after construction — never mutated.
     """
