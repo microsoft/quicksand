@@ -1065,17 +1065,30 @@ class ImageResolver:
     def _resolve_package_by_name(
         cls, name: str, *, arch: str | None = None
     ) -> ResolvedImage | None:
-        """Look up a packaged base image by entry-point name."""
+        """Look up a packaged base image by entry-point name or distribution name."""
+        from .pypi import _normalize_package_name
+
+        all_eps = list(entry_points(group="quicksand.images"))
+        candidates = [ep for ep in all_eps if ep.name == name]
+        if not candidates:
+            normalized = _normalize_package_name(name)
+            dist_matches = [
+                ep
+                for ep in all_eps
+                if (dist := getattr(ep, "dist", None)) is not None
+                and _normalize_package_name(dist.name) == normalized
+            ]
+            if len(dist_matches) == 1:
+                candidates = dist_matches
+
         last_error: RuntimeError | FileNotFoundError | ValueError | None = None
-        for ep in entry_points(group="quicksand.images"):
-            if ep.name != name:
-                continue
+        for ep in candidates:
             try:
                 provider = ep.load()
                 result = provider.resolve(arch=arch)
-                if result.name != name or result.source != "package":
-                    result = dataclasses.replace(result, name=name, source="package")
-                logger.info("Resolved base image via entry point: %s", name)
+                if result.name != ep.name or result.source != "package":
+                    result = dataclasses.replace(result, name=ep.name, source="package")
+                logger.info("Resolved base image via entry point: %s", ep.name)
                 return result
             except (RuntimeError, FileNotFoundError, ValueError) as exc:
                 # Preserve actionable resolution errors (e.g. missing quicksand-kernel,
@@ -1099,7 +1112,7 @@ class ImageResolver:
         from .pypi import _normalize_package_name
 
         for ep in entry_points(group="quicksand.images"):
-            dist = ep.dist
+            dist = getattr(ep, "dist", None)
             if dist is None or _normalize_package_name(dist.name) != package:
                 continue
             if version is not None and dist.version != version:

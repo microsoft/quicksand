@@ -495,3 +495,81 @@ class TestImageResolverPypi:
 
         resolved = ImageResolver().resolve("pypi://quicksand-alpine")
         assert resolved.chain == [cache_dir / FilePatterns.LOCAL_IMAGE_QCOW2]
+
+    def test_bare_distribution_name_matches_installed_entry_point(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from quicksand_core.qemu.image_resolver import ResolvedImage
+
+        disk = tmp_path / "installed.qcow2"
+        disk.write_bytes(_make_standalone_qcow2())
+        kernel = tmp_path / "quicksand.kernel"
+        kernel.write_bytes(b"kernel")
+
+        fake_ep = SimpleNamespace(
+            name="alpine",
+            dist=SimpleNamespace(name="quicksand-alpine", version="0.11.1"),
+            load=lambda: SimpleNamespace(
+                resolve=lambda arch=None: ResolvedImage(
+                    name="alpine", chain=[disk], kernel=kernel, source="package"
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver.entry_points",
+            lambda group="": [fake_ep] if group == "quicksand.images" else [],
+        )
+        monkeypatch.setattr(
+            "quicksand_core.qemu.oci.pull_oci_image",
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                AssertionError("should resolve installed package without hitting OCI")
+            ),
+        )
+
+        # Both entry-point name and distribution name resolve offline
+        r1 = ImageResolver().resolve("alpine")
+        r2 = ImageResolver().resolve("quicksand-alpine")
+        r3 = ImageResolver().resolve("quicksand_alpine")
+        assert r1.chain == [disk]
+        assert r2.chain == [disk]
+        assert r3.chain == [disk]
+        assert r2.name == "alpine"
+        assert r2.source == "package"
+
+    def test_bare_distribution_name_ignored_when_multiple_entry_points(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from quicksand_core.qemu.image_resolver import ResolvedImage
+
+        disk = tmp_path / "installed.qcow2"
+        disk.write_bytes(_make_standalone_qcow2())
+        kernel = tmp_path / "quicksand.kernel"
+        kernel.write_bytes(b"kernel")
+
+        eps = [
+            SimpleNamespace(
+                name="first",
+                dist=SimpleNamespace(name="multi-pkg", version="1.0.0"),
+                load=lambda: SimpleNamespace(
+                    resolve=lambda arch=None: ResolvedImage(
+                        name="first", chain=[disk], kernel=kernel, source="package"
+                    )
+                ),
+            ),
+            SimpleNamespace(
+                name="second",
+                dist=SimpleNamespace(name="multi-pkg", version="1.0.0"),
+                load=lambda: SimpleNamespace(
+                    resolve=lambda arch=None: ResolvedImage(
+                        name="second", chain=[disk], kernel=kernel, source="package"
+                    )
+                ),
+            ),
+        ]
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver.entry_points",
+            lambda group="": eps if group == "quicksand.images" else [],
+        )
+
+        assert ImageResolver._resolve_package_by_name("multi-pkg") is None
+        assert ImageResolver._resolve_package_by_name("first") is not None
