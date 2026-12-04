@@ -47,7 +47,6 @@ from quicksand_core import (
     NetworkMode,
     OciImageRef,
     PlatformConfig,
-    PortForward,
     RuntimeInfo,
     Sandbox,
     SandboxConfig,
@@ -119,7 +118,6 @@ __all__ = [  # noqa: RUF022
     "Forward",
     "Host",
     "Guest",
-    "PortForward",
     "ExecuteResult",
     # Boot timing
     "BootTiming",

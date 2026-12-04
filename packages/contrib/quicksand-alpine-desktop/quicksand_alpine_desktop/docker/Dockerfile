@@ -10,7 +10,6 @@ RUN apk add --no-cache \
         curl \
         'ca-certificates>=20261020-r0' \
         sudo \
-        e2fsprogs-extra \
         xorg-server xf86-video-modesetting xf86-input-libinput xauth xprop \
         xfce4-session xfce4-panel xfce4-terminal xfce4-settings \
         xfwm4 xfdesktop thunar xfce4-appfinder \

@@ -12,7 +12,6 @@ ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update --error-on=any && apt-get install -y --no-install-recommends \
         iproute2 iputils-ping \
         sudo curl ca-certificates \
-        cifs-utils e2fsprogs \
         python3 build-essential \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge 20260816ubuntu0.24.04.1 \
     && useradd -m -s /bin/bash -G sudo quicksand \

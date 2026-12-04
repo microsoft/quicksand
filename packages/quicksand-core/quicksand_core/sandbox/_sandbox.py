@@ -198,12 +198,9 @@ class Sandbox(
                 self.config.enable_display
                 and self._image is not None
                 and self._image.source == "package"
-                and self._image.pristine
                 and self._image.name in {"ubuntu-desktop", "alpine-desktop"}
             ):
-                await self._wait_for_shipped_desktop(
-                    check_boot_hook=self._image.base_chain_len is not None
-                )
+                await self._wait_for_shipped_desktop(check_boot_hook=self._image.is_save)
             timing.post_boot_s = round(time.perf_counter() - t, 4)
 
             self._boot_timing = timing

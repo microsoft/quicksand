@@ -55,7 +55,7 @@ async with Sandbox(image="ubuntu", memory="2G", cpus=4) as sb:
 
 The Ubuntu 24.04 image includes:
 - Bash and `apt` package manager
-- `curl`, `ca-certificates`, `sudo`, `iproute2`, `iputils-ping`, `cifs-utils`, and `e2fsprogs`
+- `curl`, `ca-certificates`, `iproute2`, and `iputils-ping`
 - Booted via `quicksand-kernel` (`quicksand-init` + guest agent)
 
 ## Package Size

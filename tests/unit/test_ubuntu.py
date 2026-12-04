@@ -10,27 +10,27 @@ from quicksand_ubuntu import UbuntuSandbox
 
 
 class TestUbuntuImageProvider:
-    """Tests for the _UbuntuImageProvider.resolve() method."""
+    """Tests for the quicksand_ubuntu.image PackagedImageProvider."""
 
     def test_resolve_raises_when_no_image(self, tmp_path, monkeypatch):
         """Test that resolve raises FileNotFoundError when image is not built."""
-        from quicksand_ubuntu import _UbuntuImageProvider
+        from quicksand_core import PackagedImageProvider
 
         monkeypatch.setenv("QUICKSAND_AUTO_INSTALL", "0")
-        monkeypatch.setattr("quicksand_ubuntu._IMAGES_DIR", tmp_path)
-        provider = _UbuntuImageProvider()
+        provider = PackagedImageProvider("ubuntu", "quicksand-ubuntu", tmp_path)
         with pytest.raises(FileNotFoundError):
             provider.resolve(arch="x86_64")
 
     def test_resolve_returns_resolved_image(self):
         """Test that resolve returns a ResolvedImage with correct fields."""
+        from quicksand_core import ImageProvider, PackagedImageProvider
         from quicksand_core._types import ResolvedImage
-        from quicksand_ubuntu import _UbuntuImageProvider
+        from quicksand_ubuntu import image
 
-        provider = _UbuntuImageProvider()
-        # This will raise if no image is installed, so we test the type
+        assert isinstance(image, PackagedImageProvider)
+        assert isinstance(image, ImageProvider)
         try:
-            result = provider.resolve()
+            result = image.resolve()
             assert isinstance(result, ResolvedImage)
             assert result.name == "ubuntu"
             assert result.chain is not None and len(result.chain) > 0

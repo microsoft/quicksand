@@ -19,14 +19,13 @@ class TestSaveLoad:
     @pytest.mark.asyncio
     async def test_save_load_cycle(self, real_image, real_kernel, tmp_dir):
         """Test full save and load cycle."""
-        # Use /home/quicksand since /tmp is cleared on boot by systemd
         async with Sandbox(image="ubuntu") as sb:
-            await sb.execute("echo 'save test' > /home/quicksand/marker.txt")
+            await sb.execute("echo 'save test' > /root/marker.txt")
             await sb.save("my-save", workspace=tmp_dir)
 
         loaded = Sandbox(image=str(tmp_dir / "my-save"))
         async with loaded:
-            result = await loaded.execute("cat /home/quicksand/marker.txt")
+            result = await loaded.execute("cat /root/marker.txt")
             assert result.exit_code == 0
             assert "save test" in result.stdout
 
@@ -96,23 +95,22 @@ class TestSaveLoad:
     @pytest.mark.asyncio
     async def test_multiple_saves(self, real_image, real_kernel, tmp_dir):
         """Test creating and loading multiple saves."""
-        # Use /home/quicksand since /tmp is cleared on boot by systemd
         async with Sandbox(image="ubuntu") as sb:
-            await sb.execute("echo 'state1' > /home/quicksand/state.txt")
+            await sb.execute("echo 'state1' > /root/state.txt")
             await sb.save("save1", workspace=tmp_dir)
 
         async with Sandbox(image="ubuntu") as sb:
-            await sb.execute("echo 'state2' > /home/quicksand/state.txt")
+            await sb.execute("echo 'state2' > /root/state.txt")
             await sb.save("save2", workspace=tmp_dir)
 
         loaded1 = Sandbox(image=str(tmp_dir / "save1"))
         async with loaded1:
-            result = await loaded1.execute("cat /home/quicksand/state.txt")
+            result = await loaded1.execute("cat /root/state.txt")
             assert "state1" in result.stdout
 
         loaded2 = Sandbox(image=str(tmp_dir / "save2"))
         async with loaded2:
-            result = await loaded2.execute("cat /home/quicksand/state.txt")
+            result = await loaded2.execute("cat /root/state.txt")
             assert "state2" in result.stdout
 
     @skip_no_qemu
@@ -121,7 +119,7 @@ class TestSaveLoad:
         """Test that data persists across load -> write -> save (same name) -> load."""
         # First save: create a file on rootfs
         async with Sandbox(image="ubuntu") as sb:
-            await sb.execute("echo 'round1' > /home/quicksand/persist.txt")
+            await sb.execute("echo 'round1' > /root/persist.txt")
             await sb.save("reusable", workspace=tmp_dir)
 
         # Load, write more, save again to the same name
@@ -131,15 +129,15 @@ class TestSaveLoad:
             workspace=tmp_dir,
         )
         async with loaded:
-            result = await loaded.execute("cat /home/quicksand/persist.txt")
+            result = await loaded.execute("cat /root/persist.txt")
             assert "round1" in result.stdout
-            await loaded.execute("echo 'round2' >> /home/quicksand/persist.txt")
+            await loaded.execute("echo 'round2' >> /root/persist.txt")
         # stop() auto-saves to tmp_dir/reusable (overwrites existing)
 
         # Load the re-saved directory -- both rounds should be present
         loaded2 = Sandbox(image=str(tmp_dir / "reusable"))
         async with loaded2:
-            result = await loaded2.execute("cat /home/quicksand/persist.txt")
+            result = await loaded2.execute("cat /root/persist.txt")
             assert "round1" in result.stdout
             assert "round2" in result.stdout
 
@@ -148,20 +146,20 @@ class TestSaveLoad:
     async def test_multi_save_in_session(self, real_image, real_kernel, tmp_dir):
         """Test two save() calls on the same running sandbox produce valid saves."""
         async with Sandbox(image="ubuntu") as sb:
-            await sb.execute("echo 'first' > /home/quicksand/state.txt")
+            await sb.execute("echo 'first' > /root/state.txt")
             await sb.save("snap-a", workspace=tmp_dir)
 
-            await sb.execute("echo 'second' >> /home/quicksand/state.txt")
+            await sb.execute("echo 'second' >> /root/state.txt")
             await sb.save("snap-b", workspace=tmp_dir)
 
         loaded_a = Sandbox(image=str(tmp_dir / "snap-a"))
         async with loaded_a:
-            result = await loaded_a.execute("cat /home/quicksand/state.txt")
+            result = await loaded_a.execute("cat /root/state.txt")
             assert "first" in result.stdout
             assert "second" not in result.stdout
 
         loaded_b = Sandbox(image=str(tmp_dir / "snap-b"))
         async with loaded_b:
-            result = await loaded_b.execute("cat /home/quicksand/state.txt")
+            result = await loaded_b.execute("cat /root/state.txt")
             assert "first" in result.stdout
             assert "second" in result.stdout

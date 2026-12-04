@@ -9,7 +9,6 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict
 
 from .._types import (
-    AgentCapability,
     AgentErrorBody,
     ExecuteParams,
     ExecuteResponseResult,
@@ -19,7 +18,6 @@ from .._types import (
     StdinSource,
     Timeouts,
 )
-from ._capabilities import agent_supports
 from ._protocol import _SandboxProtocol
 
 
@@ -51,8 +49,7 @@ class _ExecutionMixin(_SandboxProtocol):
             command: A shell command line, run as ``<shell> -c <command>``, or
                      a list of program and arguments run directly with no
                      shell (``["python3", "-c", "print(1)"]``). The list form
-                     works in images without ``/bin/sh`` and requires a guest
-                     agent that advertises the ``argv`` capability.
+                     works in images without ``/bin/sh``.
             timeout: Maximum execution time in seconds.
             cwd: Working directory for the command.
             shell: Shell to use for a command string (default: /bin/sh).
@@ -74,13 +71,10 @@ class _ExecutionMixin(_SandboxProtocol):
                   ``create_user`` and calling ``.execute()`` on it.
             stdin: Input bytes, a UTF-8 string, or an async iterable of byte
                    chunks. Iterable exhaustion closes stdin. Input is consumed
-                   incrementally and stops when the command exits. Requires
-                   an image with a stdin-capable guest agent.
+                   incrementally and stops when the command exits.
             env: Extra environment variables for the command. Merged over the
                  source Docker image's ``ENV`` for images built with
-                 ``quicksand dev build-image``. Requires a guest agent with the
-                 ``env`` capability; image defaults are skipped silently on
-                 older agents, explicit values raise.
+                 ``quicksand dev build-image``.
 
         Image defaults: for images built from a Docker image, ``cwd`` falls
         back to the image's ``WORKDIR`` (unless ``user`` is given) and the
@@ -100,15 +94,7 @@ class _ExecutionMixin(_SandboxProtocol):
             merged_env.update(image_config.env)
         if env:
             merged_env.update(env)
-        send_env: dict[str, str] | None = None
-        if merged_env:
-            if agent_supports(self._agent_client, AgentCapability.ENV):
-                send_env = merged_env
-            elif env:
-                raise RuntimeError(
-                    "This image's guest agent does not support execute(env=...); "
-                    "rebuild the image with a current agent."
-                )
+        send_env: dict[str, str] | None = merged_env or None
 
         if isinstance(command, str):
             params = ExecuteParams(
@@ -124,11 +110,6 @@ class _ExecutionMixin(_SandboxProtocol):
             argv = [str(a) for a in command]
             if not argv:
                 raise ValueError("execute() argv must contain at least the program to run")
-            if not agent_supports(self._agent_client, AgentCapability.ARGV):
-                raise RuntimeError(
-                    "This image's guest agent does not support argv execution; "
-                    "pass a command string, or rebuild the image with a current agent."
-                )
             params = ExecuteParams(
                 command="",
                 timeout=timeout,

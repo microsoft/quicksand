@@ -161,7 +161,7 @@ All configuration is passed as keyword arguments to `Sandbox(...)`:
 | `memory` | Memory allocation (e.g., `"512M"`, `"2G"`) |
 | `cpus` | Number of virtual CPUs |
 | `mounts` | List of `Mount` for boot-time host directory sharing |
-| `port_forwards` | List of `Forward(src, dst)` objects. `Forward(Host(port), Guest(port))` exposes a guest port on the host; `Forward(Guest(port), Host(port))` exposes a host service inside the guest. `PortForward(host, guest)` is a deprecated alias for the first form. |
+| `port_forwards` | List of `Forward(src, dst)` objects. `Forward(Host(port), Guest(port))` exposes a guest port on the host; `Forward(Guest(port), Host(port))` exposes a host service inside the guest. |
 | `save` | Auto-save name on stop (on `Sandbox.__init__`, not `SandboxConfig`) |
 | `workspace` | Workspace root for saves and local images (default: current working directory; on `Sandbox.__init__`, not `SandboxConfig`) |
 | `network_mode` | `NetworkMode` enum: `NONE`, `MOUNTS_ONLY` (default), `FULL` |
@@ -434,13 +434,13 @@ Saves are the only persistence mechanism. There are no persistent overlay direct
 ### Save Format (v7)
 
 A directory at `.quicksand/sandboxes/<name>/` containing:
-- `manifest.json`: version (7), `config` (`SandboxConfig`), `arch`, `base_sha256`, `base_layer_sha256s`, `base_source`, `base_path`, overlay chain list
+- `manifest.json`: version (7), `config` (`SandboxConfig`), `arch`, `base_sha256`, `base_source`, `base_path`, overlay chain list
 - `overlays/0.qcow2` — bottom overlay (backed by the base image)
 - `overlays/1.qcow2`, `overlays/2.qcow2`, ... — subsequent overlays in the chain (each backed by the previous)
 
-The overlay chain is stored bottom-to-top. `overlays/0.qcow2` is backed by the base image, and each subsequent overlay is backed by the previous one. Only session-local overlays are stored. On restore, base layer SHA-256 digests are verified and backing file paths are fixed via `qemu-img rebase -u`. Legacy saves created against older pre-pristine images cannot be loaded onto current pristine base images and are rejected on restore.
+The overlay chain is stored bottom-to-top. `overlays/0.qcow2` is backed by the base image, and each subsequent overlay is backed by the previous one. Only session-local overlays are stored. On restore, the base image SHA-256 digest is verified and backing file paths are fixed via `qemu-img rebase -u`.
 
-`save()` returns a `SaveManifest` with fields: `version`, `config` (`SandboxConfig`), `arch`, `base_sha256`, `base_layer_sha256s`, `base_source`, `base_path`.
+`save()` returns a `SaveManifest` with fields: `version`, `config` (`SandboxConfig`), `arch`, `base_sha256`, `base_source`, `base_path`.
 
 ---
 

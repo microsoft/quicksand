@@ -22,7 +22,6 @@ packages = ["quicksand_alpine"]
 [tool.uv.sources]
 quicksand-core = { workspace = true }
 quicksand-kernel = { workspace = true }
-quicksand-qemu = { workspace = true }
 
 [project.entry-points."quicksand.images"]
 alpine = "quicksand_alpine:image"

@@ -20,7 +20,6 @@ from unittest.mock import patch
 
 import pytest
 from quicksand_core.host.smb import QuicksandSMBServer, QuicksandSMBTCPServer
-from quicksand_core.sandbox import ExecuteResult
 from quicksand_smb import SMBConfig, SMBSession, _dispatch, _serve_loop
 from quicksand_smb._files import _filetime, _pwrite
 from quicksand_smb._protocol import (
@@ -235,7 +234,7 @@ def _wire_client(server) -> Iterator[Client]:
 async def test_unmount_revokes_each_operation_first(smb_server, smb_session, tmp_path, operation):
     """Every operation must notice revocation without a preceding TREE_CONNECT/CREATE."""
     send = _dispatch_client(smb_session)
-    sandbox = _MockSandbox(lambda *_: ExecuteResult(stdout="", stderr="", exit_code=0), [])
+    sandbox = _MockSandbox()
     sandbox._smb_server = smb_server
     revoked_dir, live_dir = tmp_path / "revoked", tmp_path / "live"
     mount = await sandbox.mount(str(revoked_dir), "/mnt/revoked")
@@ -280,7 +279,7 @@ async def test_unmount_revokes_each_operation_first(smb_server, smb_session, tmp
 @pytest.mark.parametrize("smb_server", [QuicksandSMBServer, QuicksandSMBTCPServer], indirect=True)
 @pytest.mark.parametrize("readonly", [False, True])
 async def test_held_wire_sessions_after_unmount(smb_server, tmp_path, readonly):
-    sandbox = _MockSandbox(lambda *_: ExecuteResult(stdout="", stderr="", exit_code=0), [])
+    sandbox = _MockSandbox()
     sandbox._smb_server = smb_server
     revoked, live = tmp_path / "revoked", tmp_path / "live"
     mount = await sandbox.mount(str(revoked), "/mnt/revoked", readonly=readonly)

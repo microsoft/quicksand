@@ -29,7 +29,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Unpack
 
-from quicksand_core import ResolvedImage, Sandbox, resolve_packaged_image
+from quicksand_core import PackagedImageProvider, Sandbox
 from quicksand_core._types import SandboxConfigParams
 
 try:
@@ -41,30 +41,10 @@ except Exception:
 
 DISTRO_VERSION = "24.04"
 
-_PACKAGE_DIR = Path(__file__).parent
-_IMAGES_DIR = _PACKAGE_DIR / "images"
-_DOCKER_DIR = _PACKAGE_DIR / "docker"
-
-
-class _UbuntuImageProvider:
-    """ImageProvider for the bundled Ubuntu pristine image."""
-
-    name = "ubuntu"
-    type = "pristine"
-    images_dir = _IMAGES_DIR
-
-    def resolve(self, arch: str | None = None) -> ResolvedImage:
-        return resolve_packaged_image(
-            self.name,
-            "quicksand-ubuntu",
-            _IMAGES_DIR,
-            arch=arch,
-            require_manifest=True,
-        )
-
+_IMAGES_DIR = Path(__file__).parent / "images"
 
 # Module-level instance — registered as quicksand.images entry point
-image = _UbuntuImageProvider()
+image = PackagedImageProvider("ubuntu", "quicksand-ubuntu", _IMAGES_DIR)
 
 
 class UbuntuSandbox(Sandbox):

@@ -46,7 +46,7 @@ async def test_flock_excludes_another_process_and_releases(shared_sandbox):
 @pytest_asyncio.fixture(scope="module")
 async def sqlite_sandbox(shared_sandbox):
     result = await shared_sandbox.execute(
-        "command -v sqlite3 || (sudo apt-get update -qq && sudo apt-get install -y -qq sqlite3)",
+        "command -v sqlite3 || (apt-get update -qq && apt-get install -y -qq sqlite3)",
         timeout=180,
     )
     assert result.exit_code == 0, result.stderr or result.stdout

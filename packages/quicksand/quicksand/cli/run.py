@@ -120,30 +120,24 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
-_SAVE_EXTS = (".tar.gz", ".tar")
-
-
 def _resolve_save_name(name: str) -> Path | None:
-    """Resolve a save name to an existing save path.
+    """Resolve a save name to an existing save directory.
 
     Precedence:
-    1. Literal path (if contains / or has a save extension)
-    2. Directory, .tar.gz, .tar in project-local sandboxes
-    3. Directory, .tar.gz, .tar in user-global sandboxes
+    1. Literal path (if contains /)
+    2. Directory in project-local sandboxes
+    3. Directory in user-global sandboxes
 
     Returns None if not found.
     """
-    if "/" in name or "\\" in name or any(name.endswith(ext) for ext in _SAVE_EXTS):
+    if "/" in name or "\\" in name:
         p = Path(name)
         return p if p.exists() else None
 
-    # Directory first, then .tar.gz, then legacy .tar
-    suffixes = ["", *_SAVE_EXTS]
     for base_dir in [Path.cwd() / ".quicksand" / "sandboxes", GLOBAL_SAVES_DIR]:
-        for suffix in suffixes:
-            candidate = base_dir / f"{name}{suffix}"
-            if candidate.exists():
-                return candidate
+        candidate = base_dir / name
+        if candidate.exists():
+            return candidate
 
     return None
 
@@ -153,7 +147,7 @@ def _save_output_path(name: str) -> Path:
 
     Literal paths are used as-is. Plain names go to ~/.quicksand/sandboxes/<name>/.
     """
-    if "/" in name or "\\" in name or any(name.endswith(ext) for ext in _SAVE_EXTS):
+    if "/" in name or "\\" in name:
         return Path(name)
     return GLOBAL_SAVES_DIR / name
 

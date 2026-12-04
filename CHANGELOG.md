@@ -6,12 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+- **quicksand-core:** Added `PackagedImageProvider`, eliminating boilerplate `ImageProvider` subclasses across all 6 shipped image packages and `quicksand dev scaffold`.
+
 ### Changed
 - **quicksand-image-tools / image packages:** Added a reusable `quicksand-image` Hatchling build hook plugin (`[tool.hatch.build.hooks.quicksand-image]`), removing per-package `hatch_build.py` files and manual wheel/sdist `exclude` lists across all 6 shipped image packages and `quicksand dev scaffold`.
-- **quicksand-core / image packages:** Standardized packaged wheel image paths onto `images/<arch>/image.qcow2` and `images/<arch>/manifest.json` (matching the local/OCI directory format, with backwards-compatible fallback in `resolve_packaged_image()` for legacy wheel filenames).
+- **quicksand-core / image packages:** Standardized packaged wheel image paths strictly on `images/<arch>/image.qcow2` and `images/<arch>/manifest.json` (matching the local/OCI directory format).
+- **image packages:** Removed unused `e2fsprogs`/`e2fsprogs-extra` and `cifs-utils` from all base/desktop Dockerfiles, removed the unused `quicksand` user and `sudo` from non-desktop `quicksand-alpine` and `quicksand-ubuntu` images, and removed stale contrib `CHANGELOG.md` files and `.gitattributes` entries.
 
 ### Removed
 - **Breaking:** Removed portable single-file `.qsi` image archives (`pack_qsi`, `unpack_qsi`, `inspect_qsi`, `is_qsi_path`, `quicksand dev export-image`, `quicksand-image-tools export-image`, and the `.qsi` `-o`/`--force` flags on `build-image`). Use OCI registries (`docker://...`) or packaged image wheels for sharing images.
+- **Breaking:** Removed pre-`quicksand-kernel` legacy paths and deprecated APIs: `PortForward` (use `Forward(Host(...), Guest(...))`), `BaseImageInfo`, `ImageProvider.type`, `ResolvedImage.pristine` / `base_chain_len` / `verified_base_digests`, `SaveManifest.base_layer_sha256s`, `LocalImageManifest.provision_hash`, non-`quicksand-kernel` local image support, shell fallbacks for mounts/resize/sync/argv/env, flat wheel image filename fallbacks, legacy `.tar`/`.tar.gz` save archives, and multi-layer base-chain overlay verification.
 
 ## [quick-sandbox v0.14.0, quicksand-core v0.15.0, quicksand-kernel v0.1.0, quicksand-image-tools v0.7.0, quicksand-alpine v0.11.0, quicksand-ubuntu v0.11.0, quicksand-alpine-desktop v0.10.0, quicksand-ubuntu-desktop v0.10.0, quicksand-agent v0.5.0, quicksand-cua v0.4.0] - 2026-12-03
 
