@@ -85,7 +85,7 @@ async with Sandbox(image="docker://gcr.io/distroless/python3-debian12") as sb:
     print(result.stdout)
 ```
 
-See the [Docker & OCI Images guide](docs/user-guide/docker-images.md) for custom Dockerfiles, `.qsi` image export, and registry auth.
+See the [Docker & OCI Images guide](docs/user-guide/docker-images.md) for custom Dockerfiles and registry auth.
 
 ### Pre-built images & running commands
 
@@ -192,7 +192,7 @@ Here are the main `Sandbox` configuration options:
 
 ```python
 Sandbox(
-    # docker:// OCI ref, .qsi path, local/packaged image name, or save name
+    # docker:// OCI ref, local/packaged image name, or save name
     image="docker://python:3.12-slim",
     # Guest RAM (default: "512M")
     memory="2G",

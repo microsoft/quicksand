@@ -60,9 +60,9 @@ QUICKSAND_STDIN_TEST_IMAGE=/path/to/updated-save \
   uv run pytest tests/integration/execution/test_stdin.py -v
 ```
 
-## Pristine kernel, OCI, `.qsi`, and Docker image integration
+## Pristine kernel, OCI, and Docker image integration
 
-- `tests/integration/kernel/` (`test_kernel_boot.py`, `test_native_ops.py`, `test_desktop_boot.py`, `test_qsi_boot.py`, `test_dockerless_oci.py`) exercises booting unmodified container images (Alpine, distroless, desktops, `.qsi` archives, and Dockerless `docker://` OCI pulls) with `quicksand-kernel`, verifying `quicksand-init`, on-demand `modprobe`, argv execution, `quicksand.mkfs=1`, and native `mount`/`resize_fs`/`sync`/`fstrim` RPCs.
+- `tests/integration/kernel/` (`test_kernel_boot.py`, `test_native_ops.py`, `test_desktop_boot.py`, `test_dockerless_oci.py`) exercises booting unmodified container images (Alpine, distroless, desktops, and Dockerless `docker://` OCI pulls) with `quicksand-kernel`, verifying `quicksand-init`, on-demand `modprobe`, argv execution, `quicksand.mkfs=1`, and native `mount`/`resize_fs`/`sync`/`fstrim` RPCs.
 - `tests/integration/dev/test_from_docker.py` tests `quicksand dev build-image` end-to-end against Docker.
-- Unit tests for OCI pulling (`tests/unit/test_oci.py`) and `.qsi` archives (`tests/unit/test_qsi.py`) run under `uv run poe test:unit` with no QEMU or Docker required.
+- Unit tests for OCI pulling (`tests/unit/test_oci.py`) run under `uv run poe test:unit` with no QEMU or Docker required.
 - Rust unit tests for `quicksand-guest-agent` and `quicksand-init` live in `packages/dev/quicksand-image-tools/quicksand_image_tools/quicksand-guest-agent/` and run via `cargo test --bins` (or inside `rust:alpine` via Docker).

@@ -109,7 +109,7 @@ packages/
 
 **quicksand-ubuntu / quicksand-alpine** — optional packages bundling pre-built headless VM images. Each provides `<Distro>Sandbox` (a `Sandbox` subclass that accepts `**kwargs`).
 
-**quicksand-kernel**: Alpine's `linux-virt` kernel plus an initramfs holding `quicksand-init`, the static guest agent, `/sbin/mke2fs` (for Dockerless `docker://` OCI ext4 creation via `quicksand.mkfs=1`), and the virtio (including GPU/input for desktops), ext4, 9p, and cifs modules (with on-demand `modprobe`). Shared boot path for all `docker://` OCI images, `.qsi` archives, local images built with `quicksand dev build-image`, and shipped pristine image packages, so any container image can run without an embedded kernel, init system, or agent.
+**quicksand-kernel**: Alpine's `linux-virt` kernel plus an initramfs holding `quicksand-init`, the static guest agent, `/sbin/mke2fs` (for Dockerless `docker://` OCI ext4 creation via `quicksand.mkfs=1`), and the virtio (including GPU/input for desktops), ext4, 9p, and cifs modules (with on-demand `modprobe`). Shared boot path for all `docker://` OCI images, local images built with `quicksand dev build-image`, and shipped pristine image packages, so any container image can run without an embedded kernel, init system, or agent.
 
 **quicksand-ubuntu-desktop / quicksand-alpine-desktop** — optional packages bundling pristine desktop VM images with Xorg + Xfce4 started via `/etc/quicksand/boot` (booted with `quicksand-kernel`), enabling GUI input (keyboard, mouse) and screenshot capture.
 
@@ -156,7 +156,7 @@ All configuration is passed as keyword arguments to `Sandbox(...)`:
 
 | Kwarg | Description |
 |-------|-------------|
-| `image` | Required image reference (resolved in order: `docker://...` OCI ref, explicit path including `.qsi` archive, save dir, local image in `.quicksand/images/` or `~/.quicksand/images/`, then `quicksand.images` entry points) |
+| `image` | Required image reference (resolved in order: `docker://...` OCI ref, explicit path to a save dir or local image dir, local save/image in `.quicksand/` or `~/.quicksand/`, then `quicksand.images` entry points) |
 | `arch` | Target architecture (e.g., `"amd64"`, `"arm64"`). Auto-detected if `None`. Forces TCG emulation when cross-arch. |
 | `memory` | Memory allocation (e.g., `"512M"`, `"2G"`) |
 | `cpus` | Number of virtual CPUs |
@@ -204,9 +204,8 @@ quicksand_core/
 │   ├── overlay.py          # OverlayManager — qcow2 overlay operations
 │   ├── qmp.py              # QMPClient — TCP JSON-RPC for snapshots, input, display
 │   ├── oci.py              # Dockerless docker:// OCI pull, whiteout merge, quicksand.mkfs=1 ext4 builder
-│   ├── qsi.py              # Portable .qsi archive pack/unpack/inspect
 │   ├── save.py             # SaveWriter, SaveManifest
-│   └── image_resolver.py   # Image resolution (docker://, .qsi, saves, local images, entry points)
+│   └── image_resolver.py   # Image resolution (docker://, saves, local images, entry points)
 ├── sandbox/                # Sandbox orchestration (mixin architecture)
 │   ├── _sandbox.py         # Sandbox class (composes all mixins)
 │   ├── _lifecycle.py       # _LifecycleMixin — start, stop, boot sequence
@@ -527,9 +526,9 @@ ubuntu = "quicksand_ubuntu:image"
 
 Image resolution uses these entry points to discover installed packages dynamically. Each provider implements `ImageProvider` (`typing.Protocol`) and returns a `ResolvedImage` (with `name`, `chain`, `kernel`, `initrd`, `guest_arch`, `pristine`, `config`).
 
-### OCI Registry Images & Exported Archives
+### OCI Registry Images
 
-Container images can also be pulled directly from OCI registries over HTTPS without Docker (converted to ext4 via a one-shot `quicksand.mkfs=1` VM), or exported into single-file `.qsi` archives (uncompressed `ZIP_STORED` ZIP64 archives containing `manifest.json`, `image.qcow2`, and optional `image.kernel`/`image.initrd`). See [Docker & OCI Images: Under the Hood](docker-images.md) for the full pipeline and cache layout (`~/.quicksand/cache/oci/` and `~/.quicksand/cache/qsi/`).
+Container images can also be pulled directly from OCI registries over HTTPS without Docker and converted to ext4 via a one-shot `quicksand.mkfs=1` VM. See [Docker & OCI Images: Under the Hood](docker-images.md) for the full pipeline and cache layout (`~/.quicksand/cache/oci/`).
 
 ---
 
@@ -682,9 +681,8 @@ Starts the QMP server on a random free port alongside QEMU. TCP transport is use
 | `quicksand_core/qemu/overlay.py` | `OverlayManager` — qcow2 overlay creation and chain management |
 | `quicksand_core/qemu/qmp.py` | `QMPClient` — TCP QMP for snapshots, input, and display |
 | `quicksand_core/qemu/oci.py` | Dockerless `docker://` OCI pull, layer whiteout merger, `quicksand.mkfs=1` ext4 builder |
-| `quicksand_core/qemu/qsi.py` | Portable `.qsi` archive packing, unpacking, and inspection |
 | `quicksand_core/qemu/save.py` | `SaveWriter`, `SaveManifest` |
-| `quicksand_core/qemu/image_resolver.py` | Image resolution (`docker://`, `.qsi`, saves, local images, entry points) |
+| `quicksand_core/qemu/image_resolver.py` | Image resolution (`docker://`, saves, local images, entry points) |
 | `packages/dev/quicksand-image-tools/quicksand-guest-agent/` | Rust guest agent source |
 
 ---

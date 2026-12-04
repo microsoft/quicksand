@@ -1,8 +1,8 @@
 # Quicksand Image Tools
 
-This package provides development tools for building custom VM images from Dockerfiles, exporting portable `.qsi` archives, and scaffolding publishable image packages for the [quicksand](https://github.com/microsoft/quicksand) agent harness.
+This package provides development tools for building custom VM images from Dockerfiles and scaffolding publishable image packages for the [quicksand](https://github.com/microsoft/quicksand) agent harness.
 
-> **Just want to boot an existing registry image?** You don't need this package or Docker. Install `quick-sandbox` and pass `Sandbox(image="docker://python:3.12-slim")` directly to pull and boot OCI images without Docker. Use `quicksand-image-tools` when building from a custom `Dockerfile`, exporting `.qsi` archives, or authoring an image package.
+> **Just want to boot an existing registry image?** You don't need this package or Docker. Install `quick-sandbox` and pass `Sandbox(image="docker://python:3.12-slim")` directly to pull and boot OCI images without Docker. Use `quicksand-image-tools` when building from a custom `Dockerfile` or authoring an image package.
 
 ## Installation
 
@@ -69,35 +69,6 @@ Each stored image is a directory:
 └── image.qcow2       # root filesystem
 ```
 
-## Portable single-file `.qsi` images
-
-You can package any local image into a single `.qsi` archive to share with teammates, store in CI artifacts, or boot directly without registering it in a store:
-
-```bash
-# Build straight to a portable .qsi file
-quicksand dev build-image python:3.12 -o python312.qsi
-
-# Or export an existing local image
-quicksand dev export-image py312 -o python312.qsi
-```
-
-Launch a `.qsi` file directly from Python or the CLI:
-
-```python
-from quicksand import Sandbox, inspect_qsi, pack_qsi
-
-manifest = inspect_qsi("python312.qsi")
-
-async with Sandbox(image="python312.qsi") as sb:
-    result = await sb.execute("python --version")
-```
-
-```bash
-quicksand run ./python312.qsi
-```
-
-A `.qsi` file is an uncompressed (`ZIP_STORED`) ZIP archive containing `manifest.json`, `image.qcow2`, and optional `image.kernel` / `image.initrd`. On first boot it is verified and unpacked once into `~/.quicksand/cache/qsi/<sha256>/`, so repeat boots are instant and `save()` / restore work across macOS, Linux, and Windows (stop any sandboxes using it and remove `~/.quicksand/cache/qsi` to reclaim cache space).
-
 ## Scaffold an image package
 
 To author a publishable image package, scaffold a starter package:
@@ -140,14 +111,6 @@ asyncio.run(main())
 ### `quicksand-image-tools build-image <source> --name <name> [--platform P] [--rebuild] [--workspace DIR]`
 
 Convert a Docker image reference or a Dockerfile into a local pristine quicksand image. Also available as `quicksand dev build-image`.
-
-### `quicksand-image-tools build-image <source> -o <file.qsi> [--name <name>] [--force] [--platform P] [--rebuild] [--workspace DIR]`
-
-Build a Docker image reference or Dockerfile directly into a portable single-file `.qsi` archive. Also available as `quicksand dev build-image <source> -o <file.qsi>`.
-
-### `quicksand-image-tools export-image <name-or-dir> -o <file.qsi> [--force]`
-
-Export an existing local image (by name or directory path) into a portable single-file `.qsi` archive. Also available as `quicksand dev export-image`.
 
 ### `quicksand-image-tools build-image <dockerfile> [-o output.qcow2] [--cache-dir dir] [--platform P]`
 

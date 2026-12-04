@@ -124,15 +124,14 @@ glibc 2.38 or newer; use a compatible system QEMU on older Linux distributions.
 
 To run existing registry images, you only need `quick-sandbox`. No Docker daemon and no root required.
 
-To build from a local `Dockerfile` (or export an image to a single-file `.qsi` archive), install the `dev` extra (which requires Docker on the host):
+To build from a local `Dockerfile`, install the `dev` extra (which requires Docker on the host):
 
 ```bash
 pip install 'quick-sandbox[dev]'
 quicksand dev build-image ./Dockerfile --name my-tool
-quicksand dev build-image ./Dockerfile -o app.qsi
 ```
 
-See [Docker & OCI Images](docker-images.md) for the full guide covering registry images, custom Dockerfiles, `.qsi` export, and registry authentication.
+See [Docker & OCI Images](docker-images.md) for the full guide covering registry images, custom Dockerfiles, and registry authentication.
 
 ## Using system QEMU (opt out of bundled QEMU)
 

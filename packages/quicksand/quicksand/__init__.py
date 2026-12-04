@@ -60,15 +60,11 @@ from quicksand_core import (
     get_machine_type,
     get_platform_config,
     get_runtime,
-    inspect_qsi,
     install_qemu,
     is_oci_ref,
-    is_qsi_path,
     is_runtime_available,
-    pack_qsi,
     parse_oci_ref,
     pull_oci_image,
-    unpack_qsi,
 )
 
 from quicksand.cli.install import install
@@ -129,11 +125,6 @@ __all__ = [  # noqa: RUF022
     "BootTiming",
     # Save
     "SaveManifest",
-    # Portable .qsi images
-    "pack_qsi",
-    "unpack_qsi",
-    "inspect_qsi",
-    "is_qsi_path",
     # Dockerless OCI images
     "OciImageRef",
     "is_oci_ref",

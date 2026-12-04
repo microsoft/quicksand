@@ -1,6 +1,6 @@
 # Docker & OCI Images: Under the Hood
 
-How Quicksand pulls OCI container images without Docker, converts layers into ext4 disk images via a one-shot VM, caches `.qsi` archives, and resolves image references.
+How Quicksand pulls OCI container images without Docker, converts layers into ext4 disk images via a one-shot VM, and resolves image references.
 
 ## Why Container Images Boot Unmodified
 
@@ -17,7 +17,7 @@ Traditional VM tools bake a Linux kernel, initramfs, `systemd`/OpenRC, and an ag
 ┌───────────────────────────▼──────────────────────────────┐
 │  Pristine rootfs (image.qcow2, ext4)                     │
 │  • Unmodified container filesystem (OCI, Dockerfile,     │
-│    .qsi, or packaged quicksand-* wheel)                  │
+│    or packaged quicksand-* wheel)                        │
 │  • No kernel, no init system, no agent required          │
 └──────────────────────────────────────────────────────────┘
 ```
@@ -82,21 +82,6 @@ Because this runs under native hardware acceleration (`HVF`/`KVM`/`WHPX`), forma
 - Digest-pinned refs (`@sha256:...`) hit `images/<digest>/` directly with zero network calls.
 - Tag refs check the manifest digest with the registry and fall back to the recorded digest in `tags/` on network errors.
 
-## Portable `.qsi` Archives
-
-Implemented in `packages/quicksand-core/quicksand_core/qemu/qsi.py`:
-
-A `.qsi` file is an uncompressed (`ZIP_STORED`, ZIP64) archive containing a strict allowlist of flat top-level files:
-
-| Member | Required | Description |
-|--------|----------|-------------|
-| `manifest.json` | Yes | Validated `LocalImageManifest` (schema version, arch, `ImageConfig`) |
-| `image.qcow2` | Yes | Pristine ext4 root disk |
-| `image.kernel` | No | Optional custom kernel (omitted when using `quicksand-kernel`) |
-| `image.initrd` | No | Optional custom initrd (omitted when using `quicksand-kernel`) |
-
-`unpack_qsi()` validates every member before extraction (rejecting subdirectories, symlinks/non-regular modes, duplicate members, compressed entries, and manifests exceeding size or version caps), computes the archive's SHA-256, and unpacks atomically into `~/.quicksand/cache/qsi/<sha256>/`. Subsequent runs reuse the cached directory without re-extracting.
-
 ## Image Resolution Order
 
 When `Sandbox(image=...)` resolves an image in `packages/quicksand-core/quicksand_core/qemu/image_resolver.py`, it checks sources in this order:
@@ -104,7 +89,7 @@ When `Sandbox(image=...)` resolves an image in `packages/quicksand-core/quicksan
 | Priority | Form / Location | Description |
 |----------|----------------|-------------|
 | 0 | `docker://...` | Pulls/reuses OCI image via `pull_oci_image()` under `~/.quicksand/cache/oci/` |
-| 1 | Existing path on disk | `.qsi` archive, save directory, or local image directory |
+| 1 | Existing path on disk | Save directory or local image directory |
 | 2 | `$CWD/.quicksand/sandboxes/<name>/` | Workspace-local saved sandbox |
 | 3 | `~/.quicksand/sandboxes/<name>/` | Global saved sandbox |
 | 4 | `$CWD/.quicksand/images/<name>/` | Workspace-local built image |

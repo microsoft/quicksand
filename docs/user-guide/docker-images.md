@@ -118,40 +118,6 @@ quicksand run my-app
 
 Local images are stored in `~/.quicksand/images/<name>/` (or `<workspace>/.quicksand/images/<name>/` with `--workspace`). List or remove them with `quicksand list` and `quicksand clean <name>`.
 
-## Portable Single-File Archives (`.qsi`)
-
-To share a built image across machines, commit it as a release artifact, or ship it into CI without a registry or Python wheel, bundle it into a single-file `.qsi` archive:
-
-```bash
-# Build directly to a .qsi file
-quicksand dev build-image ./Dockerfile -o app.qsi
-
-# Or export an existing local image
-quicksand dev export-image my-app -o app.qsi
-```
-
-Pass the `.qsi` file path directly to `Sandbox` or `quicksand run`:
-
-```python
-async with Sandbox(image="./app.qsi") as sb:
-    result = await sb.execute("python3 --version")
-```
-
-```bash
-quicksand run ./app.qsi
-```
-
-On first boot, Quicksand validates and unpacks the archive once into `~/.quicksand/cache/qsi/<sha256>/`, then boots from that cached copy with copy-on-write overlays.
-
-Python helpers are also exported for packaging and inspection:
-
-```python
-from quicksand import inspect_qsi, is_qsi_path, pack_qsi, unpack_qsi
-
-manifest = inspect_qsi("./app.qsi")
-print(manifest.name, manifest.arch, manifest.config.env)
-```
-
 ## Distributing Images as Python Packages
 
 To publish a reusable image as a pip-installable package discovered automatically via entry points, scaffold one with:
