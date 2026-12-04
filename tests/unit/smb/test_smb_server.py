@@ -703,7 +703,12 @@ class TestDirectoryOperations:
         assert _get_status(_tree_connect(session, "SHARE")) == STATUS_SUCCESS
         return session
 
-    def _open_dir(self, session: SMBSession, path: str = "") -> bytes:
+    def _open_dir(
+        self,
+        session: SMBSession,
+        path: str = "",
+        access: int = 0x81,  # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
+    ) -> bytes:
         """Open a directory handle."""
         name_bytes = path.encode("utf-16-le")
         name_offset = 64 + 56
@@ -715,7 +720,7 @@ class TestDirectoryOperations:
             0,
             0,
             0,
-            0x80,  # DesiredAccess: FILE_READ_ATTRIBUTES
+            access,  # DesiredAccess
             0x10,  # FileAttributes: DIRECTORY
             0x07,  # ShareAccess
             0x01,  # CreateDisposition: FILE_OPEN

@@ -2956,16 +2956,249 @@ class TestInProcessHardening:
                 r_erofs_attr = _create("renamed-doc.txt", FILE_WRITE_ATTRIBUTES | MAXIMUM_ALLOWED)
                 assert struct.unpack_from("<I", r_erofs_attr, 8)[0] == STATUS_ACCESS_DENIED
 
-            # 6. MAXIMUM_ALLOWED O_WRONLY fallback clears FILE_READ_DATA from FileAccessInformation.
+            # 6. MAXIMUM_ALLOWED O_WRONLY fallback clears FILE_READ_DATA and FILE_EXECUTE,
+            # and refuses to downgrade when FILE_EXECUTE was explicitly requested.
+            from quicksand_smb._files import FILE_EXECUTE
+
             with patch("quicksand_smb._files.os.open", side_effect=_deny_read_open):
                 r_wo = _create("renamed-doc.txt", MAXIMUM_ALLOWED)
                 assert struct.unpack_from("<I", r_wo, 8)[0] == STATUS_SUCCESS
                 fid_wo = r_wo[64 + 64 : 64 + 80]
                 wo_mask = _query_access(fid_wo, FILE_ACCESS_INFORMATION)
                 assert wo_mask == _query_access(fid_wo, FILE_ALL_INFORMATION)
-                assert not (wo_mask & FILE_READ_DATA)
+                assert not (wo_mask & (FILE_READ_DATA | FILE_EXECUTE))
                 assert wo_mask & FILE_WRITE_DATA
                 _close(fid_wo)
+
+                r_exec_denied = _create("renamed-doc.txt", MAXIMUM_ALLOWED | FILE_EXECUTE)
+                assert struct.unpack_from("<I", r_exec_denied, 8)[0] == STATUS_ACCESS_DENIED
+        finally:
+            hm.close_all()
+        assert hm.fd_budget.in_use == 0
+
+    def test_execute_only_read_and_directory_list_right_enforced(self, tmp_path):
+        """MS-SMB2: READ allows FILE_EXECUTE; QUERY_DIRECTORY requires FILE_LIST_DIRECTORY."""
+        import struct
+
+        from quicksand_smb._files import (
+            FILE_DIRECTORY_FILE,
+            FILE_EXECUTE,
+            FILE_LIST_DIRECTORY,
+            FILE_OPEN,
+            FILE_READ_ATTRIBUTES,
+            FILE_READ_DATA,
+            FILE_WRITE_DATA,
+            GENERIC_EXECUTE,
+            HandleManager,
+            OpenFileBudget,
+            handle_close,
+            handle_create,
+            handle_read,
+            handle_write,
+        )
+        from quicksand_smb._protocol import Command, SMBRequest, parse_header
+        from quicksand_smb._query import (
+            FILE_ACCESS_INFORMATION,
+            FILE_ALL_INFORMATION,
+            SMB2_0_INFO_FILE,
+            handle_query_directory,
+            handle_query_info,
+        )
+        from quicksand_smb._status import STATUS_ACCESS_DENIED, STATUS_SUCCESS
+
+        share = tmp_path / "share"
+        share.mkdir()
+        (share / "prog.bin").write_bytes(b"ELF-payload")
+        sub = share / "subdir"
+        sub.mkdir()
+        (sub / "child.txt").write_bytes(b"child")
+
+        hm = HandleManager(fd_budget=OpenFileBudget(limit=16))
+        shares = {"QUICKSAND0": {"host_path": str(share), "readonly": False}}
+        tree_map = {1: "QUICKSAND0"}
+
+        def _smb_header(cmd: int) -> bytes:
+            return struct.pack(
+                "<4sHHIHHIIQIIQ16s",
+                b"\xfeSMB",
+                64,
+                0,
+                0,
+                cmd,
+                0,
+                0,
+                0,
+                1,
+                0,
+                1,
+                1,
+                b"\x00" * 16,
+            )
+
+        def _create(name: str, access: int, create_options: int = 0) -> bytes:
+            name_b = name.encode("utf-16-le")
+            hdr = _smb_header(Command.CREATE)
+            body = (
+                struct.pack(
+                    "<HBBIqQIIIIIHHII",
+                    57,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    access,
+                    0,
+                    7,
+                    FILE_OPEN,
+                    create_options,
+                    64 + 56,
+                    len(name_b),
+                    0,
+                    0,
+                )
+                + name_b
+            )
+            return handle_create(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                share,
+                False,
+                hm,
+                1,
+            )
+
+        def _read(fid: bytes, length: int = 64) -> tuple[int, bytes]:
+            hdr = _smb_header(Command.READ)
+            body = struct.pack("<HBBIQ16sIIIHH", 49, 0, 0, length, 0, fid, 0, 0, 0, 0, 0)
+            resp = handle_read(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                hm,
+            )
+            status = struct.unpack_from("<I", resp, 8)[0]
+            if status != STATUS_SUCCESS:
+                return status, b""
+            data_off = resp[64 + 2]
+            data_len = struct.unpack_from("<I", resp, 64 + 4)[0]
+            return status, resp[data_off : data_off + data_len]
+
+        def _write(fid: bytes, data: bytes) -> int:
+            hdr = _smb_header(Command.WRITE)
+            body = (
+                struct.pack("<HHIQ16sIIHHI", 49, 64 + 48, len(data), 0, fid, 0, 0, 0, 0, 0) + data
+            )
+            resp = handle_write(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                hm,
+            )
+            return struct.unpack_from("<I", resp, 8)[0]
+
+        def _query_access(fid: bytes, info_class: int) -> int:
+            hdr = _smb_header(Command.QUERY_INFO)
+            body = struct.pack(
+                "<HBBIIIHHI16s",
+                41,
+                SMB2_0_INFO_FILE,
+                info_class,
+                4096,
+                0,
+                0,
+                0,
+                0,
+                0,
+                fid,
+            )
+            resp = handle_query_info(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                hm,
+                shares,
+                tree_map,
+            )
+            assert struct.unpack_from("<I", resp, 8)[0] == STATUS_SUCCESS
+            out_off = struct.unpack_from("<H", resp, 64 + 2)[0]
+            out_len = struct.unpack_from("<I", resp, 64 + 4)[0]
+            buf = resp[out_off : out_off + out_len]
+            if info_class == FILE_ACCESS_INFORMATION:
+                return struct.unpack_from("<I", buf, 0)[0]
+            return struct.unpack_from("<I", buf, 76)[0]
+
+        def _query_dir(fid: bytes) -> bytes:
+            pattern = "*".encode("utf-16-le")
+            hdr = _smb_header(Command.QUERY_DIRECTORY)
+            body = struct.pack("<HBBI16sHHI", 33, 3, 0, 0, fid, 64 + 32, len(pattern), 65536)
+            return handle_query_directory(
+                SMBRequest(
+                    header=parse_header(hdr),
+                    payload=body + pattern,
+                    raw=hdr + body + pattern,
+                ),
+                hm,
+                shares,
+                tree_map,
+            )
+
+        def _close(fid: bytes) -> None:
+            hdr = _smb_header(Command.CLOSE)
+            body = struct.pack("<HHI16s", 24, 0, 0, fid)
+            handle_close(SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body), hm)
+
+        try:
+            # 1. FILE_EXECUTE and GENERIC_EXECUTE allow READ without granting FILE_READ_DATA.
+            for access in (FILE_EXECUTE, GENERIC_EXECUTE):
+                r_exec = _create("prog.bin", access)
+                assert struct.unpack_from("<I", r_exec, 8)[0] == STATUS_SUCCESS
+                fid_exec = r_exec[64 + 64 : 64 + 80]
+                status, data = _read(fid_exec)
+                assert status == STATUS_SUCCESS
+                assert data == b"ELF-payload"
+                mask = _query_access(fid_exec, FILE_ACCESS_INFORMATION)
+                assert mask == _query_access(fid_exec, FILE_ALL_INFORMATION)
+                assert mask & FILE_EXECUTE
+                assert not (mask & FILE_READ_DATA)
+                _close(fid_exec)
+
+            # 2. FILE_EXECUTE | FILE_WRITE_DATA retains an O_RDWR fd for both READ and WRITE.
+            r_exw = _create("prog.bin", FILE_EXECUTE | FILE_WRITE_DATA)
+            assert struct.unpack_from("<I", r_exw, 8)[0] == STATUS_SUCCESS
+            fid_exw = r_exw[64 + 64 : 64 + 80]
+            assert _read(fid_exw) == (STATUS_SUCCESS, b"ELF-payload")
+            assert _write(fid_exw, b"NEW") == STATUS_SUCCESS
+            assert _read(fid_exw) == (STATUS_SUCCESS, b"NEW-payload")
+            exw_mask = _query_access(fid_exw, FILE_ACCESS_INFORMATION)
+            assert exw_mask & FILE_EXECUTE
+            assert exw_mask & FILE_WRITE_DATA
+            assert not (exw_mask & FILE_READ_DATA)
+            _close(fid_exw)
+
+            # 3. Write-only and metadata-only file handles still fail READ with ACCESS_DENIED.
+            for denied_access in (FILE_WRITE_DATA, FILE_READ_ATTRIBUTES):
+                r_no_read = _create("prog.bin", denied_access)
+                assert struct.unpack_from("<I", r_no_read, 8)[0] == STATUS_SUCCESS
+                fid_no_read = r_no_read[64 + 64 : 64 + 80]
+                assert _read(fid_no_read) == (STATUS_ACCESS_DENIED, b"")
+                _close(fid_no_read)
+
+            # 4. QUERY_DIRECTORY denies handles lacking FILE_LIST_DIRECTORY before os.scandir.
+            for denied_dir_access in (FILE_READ_ATTRIBUTES, FILE_EXECUTE):
+                r_dir = _create("subdir", denied_dir_access, create_options=FILE_DIRECTORY_FILE)
+                assert struct.unpack_from("<I", r_dir, 8)[0] == STATUS_SUCCESS
+                fid_dir = r_dir[64 + 64 : 64 + 80]
+                with patch(
+                    "quicksand_smb._query.os.scandir",
+                    side_effect=AssertionError("os.scandir must not run without list right"),
+                ):
+                    q_resp = _query_dir(fid_dir)
+                assert struct.unpack_from("<I", q_resp, 8)[0] == STATUS_ACCESS_DENIED
+                assert hm.fd_budget.in_use == 0
+                _close(fid_dir)
+
+            # 5. Directory handle granted FILE_LIST_DIRECTORY enumerates normally.
+            r_list = _create("subdir", FILE_LIST_DIRECTORY, create_options=FILE_DIRECTORY_FILE)
+            assert struct.unpack_from("<I", r_list, 8)[0] == STATUS_SUCCESS
+            fid_list = r_list[64 + 64 : 64 + 80]
+            q_ok = _query_dir(fid_list)
+            assert struct.unpack_from("<I", q_ok, 8)[0] == STATUS_SUCCESS
+            assert struct.unpack_from("<I", q_ok, 64 + 4)[0] > 0
+            _close(fid_list)
         finally:
             hm.close_all()
         assert hm.fd_budget.in_use == 0

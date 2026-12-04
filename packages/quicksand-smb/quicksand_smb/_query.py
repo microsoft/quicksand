@@ -17,6 +17,7 @@ from pathlib import Path
 from ._files import (
     FILE_ATTRIBUTE_ARCHIVE,
     FILE_ATTRIBUTE_DIRECTORY,
+    FILE_LIST_DIRECTORY,
     HandleInfo,
     HandleManager,
     _filetime,
@@ -615,6 +616,10 @@ def handle_query_directory(
     if not info.is_dir:
         return build_error_response(req.header, STATUS_INVALID_PARAMETER)
 
+    # MS-SMB2 §3.3.5.18: directory enumeration requires FILE_LIST_DIRECTORY.
+    if not (info.access_mask & FILE_LIST_DIRECTORY):
+        return build_error_response(req.header, STATUS_ACCESS_DENIED)
+
     # Parse search pattern
     pattern_start = name_offset - 64
     if pattern_start >= 0 and name_length > 0 and pattern_start + name_length <= len(payload):
@@ -895,10 +900,11 @@ def _handle_set_file_info(
         # POSIX keeps open file descriptors attached to the inode across rename;
         # only Windows requires closing and reopening the handle around os.rename.
         close_for_rename = had_fd and sys.platform == "win32"
+        needs_read_fd = info.can_read or info.can_execute
         if info.can_write:
-            reopen_flags = os.O_RDWR if info.can_read else os.O_WRONLY
+            reopen_flags = os.O_RDWR if needs_read_fd else os.O_WRONLY
         elif info.can_append:
-            reopen_flags = (os.O_RDWR if info.can_read else os.O_WRONLY) | os.O_APPEND
+            reopen_flags = (os.O_RDWR if needs_read_fd else os.O_WRONLY) | os.O_APPEND
         else:
             reopen_flags = os.O_RDONLY
         try:

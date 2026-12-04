@@ -121,46 +121,42 @@ class TestQuickSandboxPackaging:
         assert "0.2.0" not in core_by_name["quicksand-net"].specifier
         core_net_marker = core_by_name["quicksand-net"].marker
         assert core_net_marker is not None
+        # Avoid platform_release ordering comparisons: packaging 22-25 (pip 24.1-25.3)
+        # evaluates every clause without short-circuiting and raises InvalidVersion on
+        # Linux kernel strings (e.g. "5.15.0-105-generic") and Windows Server ("2022Server").
+        for marker in (qemu_marker, net_marker, core_net_marker):
+            assert "platform_release" not in str(marker)
 
         supported_both = [
             ("darwin", "arm64", "22.0.0"),
             ("darwin", "arm64", "24.6.0"),
-            ("linux", "x86_64", "6.8.0-45-generic"),
+            ("linux", "x86_64", "5.15.0-105-generic"),
+            ("linux", "x86_64", "6.8.0-1017-azure"),
+            ("linux", "x86_64", "5.15.153.1-microsoft-standard-WSL2"),
             ("linux", "aarch64", "6.8.0"),
             ("win32", "AMD64", "10"),
+            ("win32", "AMD64", "2022Server"),
             ("win32", "ARM64", "11"),
         ]
         unsupported_both = [
-            ("linux", "riscv64", "6.8.0"),
-            ("win32", "x86", "10"),
+            ("linux", "riscv64", "6.8.0-1017-generic"),
+            ("win32", "x86", "2022Server"),
         ]
         for plat, mach, rel in supported_both:
             env = {"sys_platform": plat, "platform_machine": mach, "platform_release": rel}
             assert qemu_marker.evaluate(env)
             assert net_marker.evaluate(env)
             assert core_net_marker.evaluate(env)
-        # Intel macOS 13+ (Darwin 22+) is supported by quicksand-net's universal2 wheel
+        # Intel macOS is supported by quicksand-net's macosx_13_0_universal2 wheel
         # (quicksand-qemu remains arm64-only).
-        for rel in ("22.0.0", "24.6.0"):
-            env_intel = {
-                "sys_platform": "darwin",
-                "platform_machine": "x86_64",
-                "platform_release": rel,
-            }
-            assert not qemu_marker.evaluate(env_intel)
-            assert net_marker.evaluate(env_intel)
-            assert core_net_marker.evaluate(env_intel)
-        # macOS 12 and earlier (Darwin < 22) cannot install the macosx_13_0_universal2 wheel,
-        # so both manifests omit quicksand-net to keep NetworkPolicy.NONE installs working.
-        for mach in ("arm64", "x86_64"):
-            for rel in ("20.6.0", "21.6.0"):
-                env_old_mac = {
-                    "sys_platform": "darwin",
-                    "platform_machine": mach,
-                    "platform_release": rel,
-                }
-                assert not net_marker.evaluate(env_old_mac)
-                assert not core_net_marker.evaluate(env_old_mac)
+        env_intel = {
+            "sys_platform": "darwin",
+            "platform_machine": "x86_64",
+            "platform_release": "24.6.0",
+        }
+        assert not qemu_marker.evaluate(env_intel)
+        assert net_marker.evaluate(env_intel)
+        assert core_net_marker.evaluate(env_intel)
         for plat, mach, rel in unsupported_both:
             env = {"sys_platform": plat, "platform_machine": mach, "platform_release": rel}
             assert not qemu_marker.evaluate(env)

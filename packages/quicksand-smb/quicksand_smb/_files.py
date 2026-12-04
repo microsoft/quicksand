@@ -97,6 +97,7 @@ FILE_ATTRIBUTE_NORMAL = 0x00000080
 
 # DesiredAccess flags (simplified)
 FILE_READ_DATA = 0x00000001
+FILE_LIST_DIRECTORY = FILE_READ_DATA  # 0x00000001 (MS-SMB2 directory access mask)
 FILE_WRITE_DATA = 0x00000002
 FILE_APPEND_DATA = 0x00000004
 FILE_READ_EA = 0x00000008
@@ -131,6 +132,7 @@ FILE_GENERIC_EXECUTE = READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_EXECUTE | SYNC
 FILE_ALL_ACCESS = 0x001F01FF
 
 _READ_ACCESS_MASK = FILE_READ_DATA | GENERIC_READ | GENERIC_ALL
+_EXECUTE_ACCESS_MASK = FILE_EXECUTE | GENERIC_EXECUTE | GENERIC_ALL
 _ARBITRARY_WRITE_ACCESS_MASK = FILE_WRITE_DATA | GENERIC_WRITE | GENERIC_ALL
 _FD_WRITE_ACCESS_MASK = _ARBITRARY_WRITE_ACCESS_MASK | FILE_APPEND_DATA
 _WRITE_ACCESS_MASK = (
@@ -266,6 +268,7 @@ class HandleInfo:
     tree_id: int
     readonly: bool
     can_read: bool = True
+    can_execute: bool = False
     can_write: bool = False
     can_append: bool = False
     can_delete: bool = False
@@ -406,6 +409,7 @@ def _effective_access_mask(
     *,
     readonly: bool,
     can_read: bool,
+    can_execute: bool,
     can_write: bool,
     can_append: bool,
     can_delete: bool,
@@ -426,6 +430,8 @@ def _effective_access_mask(
         mask &= ~(_WRITE_ACCESS_MASK & FILE_ALL_ACCESS)
     if not can_read:
         mask &= ~FILE_READ_DATA
+    if not can_execute:
+        mask &= ~FILE_EXECUTE
     if not can_write:
         mask &= ~(FILE_WRITE_DATA | FILE_WRITE_EA | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER)
     if not can_append:
@@ -506,6 +512,7 @@ def handle_create(
         return build_error_response(req.header, STATUS_ACCESS_DENIED)
 
     explicit_read = bool(desired_access & _READ_ACCESS_MASK)
+    explicit_execute = bool(desired_access & _EXECUTE_ACCESS_MASK)
     explicit_write = bool(desired_access & _ARBITRARY_WRITE_ACCESS_MASK)
     explicit_append = bool(desired_access & FILE_APPEND_DATA)
     explicit_delete = bool(desired_access & (DELETE | GENERIC_ALL))
@@ -517,6 +524,7 @@ def handle_create(
         not share_readonly and has_max_allowed and not explicit_write and not explicit_append
     )
     can_read = explicit_read or has_max_allowed
+    can_execute = explicit_execute or has_max_allowed
     can_write = (not share_readonly) and (explicit_write or has_max_allowed)
     can_append = (not share_readonly) and (explicit_append or can_write)
     can_delete = (not share_readonly) and (explicit_delete or has_max_allowed)
@@ -614,9 +622,10 @@ def handle_create(
                 FILE_OVERWRITE_IF,
                 FILE_SUPERSEDE,
             )
+            needs_read_fd = can_read or can_execute
             needs_write_fd = can_write or can_append or (not share_readonly and needs_truncate)
             if needs_write_fd:
-                access_flags = os.O_RDWR if can_read else os.O_WRONLY
+                access_flags = os.O_RDWR if needs_read_fd else os.O_WRONLY
                 if can_append and not can_write:
                     access_flags |= os.O_APPEND
             else:
@@ -669,6 +678,7 @@ def handle_create(
                     try:
                         fd = os.open(str(target), os.O_RDONLY | _O_BINARY | _O_NONBLOCK)
                         can_read = True
+                        can_execute = True
                         can_write = False
                         can_append = False
                         can_delete = explicit_delete if perm_denied else False
@@ -686,10 +696,11 @@ def handle_create(
                             errno.EACCES,
                             errno.EPERM,
                         )
-                        if ro_perm_denied and not explicit_read:
+                        if ro_perm_denied and not explicit_read and not explicit_execute:
                             try:
                                 fd = os.open(str(target), os.O_WRONLY | _O_BINARY | _O_NONBLOCK)
                                 can_read = False
+                                can_execute = False
                                 can_write = True
                                 can_append = True
                                 can_delete = True
@@ -717,7 +728,13 @@ def handle_create(
                             return build_error_response(req.header, STATUS_ACCESS_DENIED)
                         else:
                             return build_error_response(req.header, STATUS_NO_SUCH_FILE)
-                elif not share_readonly and has_max_allowed and not explicit_read and perm_denied:
+                elif (
+                    not share_readonly
+                    and has_max_allowed
+                    and not explicit_read
+                    and not explicit_execute
+                    and perm_denied
+                ):
                     # MAXIMUM_ALLOWED (including with explicit write/append or a
                     # mutating disposition) tried O_RDWR first; fall back to
                     # O_WRONLY on write-only host files (e.g. mode 0200).
@@ -728,6 +745,7 @@ def handle_create(
                             0o666,
                         )
                         can_read = False
+                        can_execute = False
                     except PermissionError:
                         return build_error_response(req.header, STATUS_ACCESS_DENIED)
                     except FileExistsError:
@@ -802,6 +820,7 @@ def handle_create(
             desired_access,
             readonly=share_readonly,
             can_read=can_read,
+            can_execute=can_execute,
             can_write=can_write,
             can_append=can_append,
             can_delete=can_delete,
@@ -814,6 +833,7 @@ def handle_create(
             tree_id=tree_id,
             readonly=share_readonly,
             can_read=can_read,
+            can_execute=can_execute,
             can_write=can_write,
             can_append=can_append,
             can_delete=can_delete,
@@ -971,7 +991,8 @@ def handle_read(req: SMBRequest, handles: HandleManager) -> bytes:
     if info.is_dir:
         return build_error_response(req.header, STATUS_FILE_IS_A_DIRECTORY)
 
-    if info.fd < 0 or not info.can_read:
+    # MS-SMB2 §3.3.5.12: READ is permitted when granted FILE_READ_DATA or FILE_EXECUTE.
+    if info.fd < 0 or not (info.can_read or info.can_execute):
         return build_error_response(req.header, STATUS_ACCESS_DENIED)
 
     if length > MAX_READ_SIZE:

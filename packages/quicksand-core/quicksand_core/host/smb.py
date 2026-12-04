@@ -1,13 +1,16 @@
 """SMB file sharing for host-guest directory mounting.
 
 Provides a base class and platform-specific implementations:
-- QuicksandSMBServer: Pure-Python SMB3 server via QEMU guestfwd (macOS/Linux)
+- QuicksandSMBUnixServer: Pure-Python SMB3 server in a per-sandbox child
+  subprocess over a private Unix domain socket (macOS/Linux default)
 - QuicksandSMBTCPServer: Pure-Python SMB3 server as a loopback TCP listener
   (Windows default; no Administrator required)
 - WindowsSMBServer: Windows native SMB via PowerShell (opt-in via
   QUICKSAND_WINDOWS_NATIVE_SMB=1)
+- QuicksandSMBServer: Legacy inetd/stdio SMB3 server via QEMU guestfwd
 
-All mounts (boot-time and dynamic) use CIFS over QEMU slirp networking.
+All CIFS mounts (boot-time and dynamic) are relayed through quicksand-net
+(10.0.2.100:445).
 """
 
 from __future__ import annotations
@@ -67,7 +70,7 @@ class SMBServer(ABC):
     """Base class for SMB file sharing servers.
 
     Implementations expose host directories as SMB shares that the guest
-    mounts via CIFS over QEMU's slirp gateway (10.0.2.2).
+    mounts via CIFS relayed through quicksand-net (10.0.2.100:445).
     """
 
     @abstractmethod
@@ -532,7 +535,7 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
             super().stop()
 
     def get_guestfwd_cmd(self) -> None:
-        # Reached directly via the slirp gateway or quicksand-net guest_forward.
+        # Reached via the quicksand-net internal SMB guest forward (10.0.2.100:445).
         return None
 
     def _accept_loop(self, sock: socket.socket, gen: _SMBServerGeneration | None = None) -> None:
