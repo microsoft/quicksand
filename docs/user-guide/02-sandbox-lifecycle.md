@@ -21,7 +21,7 @@ All configuration is passed as keyword arguments to `Sandbox(...)`:
 
 ```python
 sb = Sandbox(
-    image="docker://python:3.12-slim",  # docker:// ref, image name, or save name
+    image="python:3.12-slim",    # OCI ref, pypi:// package, image name, or save name
     arch=None,                   # Guest architecture: "amd64" or "arm64" (default: host)
     memory="2G",                 # RAM (default: "512M")
     cpus=4,                      # CPU cores (default: 1)
@@ -44,11 +44,12 @@ sb = Sandbox(
 )
 ```
 
-Most fields have sensible defaults. The minimal call is `Sandbox(image="docker://alpine:3.23")` or `Sandbox(image="ubuntu")`.
+Most fields have sensible defaults. The minimal call is `Sandbox(image="alpine:3.23")` or `Sandbox(image="ubuntu")`.
 
 `image` accepts any of:
-- A `docker://...` OCI reference (e.g. `"docker://python:3.12-slim"`, pulled without Docker)
-- A packaged image name (`"alpine"`, `"ubuntu"`, `"alpine-desktop"`, `"ubuntu-desktop"`, `"quicksand-agent"`, `"quicksand-cua"`)
+- An OCI reference (`"python:3.12-slim"`, `"ghcr.io/org/app:v1"`, or explicit `"oci://..."`), pulled without Docker
+- A PyPI image package (`"pypi://quicksand-alpine"`, optionally pinned with `==0.11.1`)
+- An installed image name (`"alpine"`, `"ubuntu"`, ...)
 - A local built image name (`quicksand dev build-image ... --name my-app`)
 - A saved sandbox name or path (e.g. `"my-env"`)
 

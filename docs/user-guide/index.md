@@ -4,7 +4,7 @@ Quicksand lets you boot any OCI or Docker container image in a real hardware-iso
 
 The key capabilities:
 
-- **Run any container image in a real VM.** Pull and boot unmodified images from Docker Hub, GHCR, MCR, ECR, or any OCI registry, including distroless or `scratch` images. No Docker daemon and no root privileges required.
+- **Run any container image.** Boot unmodified Docker or OCI images, even distroless, with no Docker daemon or root.
 - **Run commands.** Execute shell or direct argv commands and get stdout/stderr/exit code.
 - **Share files.** Mount host directories into the VM, at boot or on the fly.
 - **Save and rollback.** Checkpoint before risky operations, revert on failure, save progress to disk.
@@ -17,7 +17,7 @@ Everything starts from a `Sandbox`:
 from quicksand import Sandbox
 
 # Boot any OCI container image directly (no Docker daemon or root required)
-async with Sandbox(image="docker://python:3.12-slim") as sb:
+async with Sandbox(image="python:3.12-slim") as sb:
     result = await sb.execute("python3 --version")
     print(result.stdout)
 ```

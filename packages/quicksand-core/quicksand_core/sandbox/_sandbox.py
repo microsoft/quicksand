@@ -47,14 +47,15 @@ class Sandbox(
     """
     Manages a single VM sandbox.
 
-    ``image`` accepts a ``docker://...`` OCI reference (pulled without Docker),
-    a packaged image name (``"alpine"``, ``"ubuntu"``, etc.), a local built
-    image name, or a save name/path.
+    ``image`` accepts an OCI reference (``"python:3.12-slim"``,
+    ``"ghcr.io/org/app:v1"``, ``"docker://..."``, ``"oci://..."``), a PyPI
+    image package (``"pypi://quicksand-alpine"``), an installed or local built
+    image name (``"alpine"``, ``"ubuntu"``), or a save name/path.
 
     Start modes:
 
     - Ephemeral (default): temporary overlay, discarded on stop.
-        Sandbox(image="docker://python:3.12-slim")
+        Sandbox(image="python:3.12-slim")
         Sandbox(image="ubuntu")
 
     - Named: saves to .quicksand/sandboxes/<name>/ on stop.
