@@ -426,6 +426,8 @@ class _OciRegistryClient:
             try:
                 resp.raise_for_status()
             except httpx.HTTPStatusError as e:
+                if e.response.status_code == 429 or e.response.status_code >= 500:
+                    raise
                 raise RuntimeError(
                     f"OCI registry authentication failed at {realm} "
                     f"(HTTP {e.response.status_code}); check credentials in ~/.docker/config.json"
@@ -563,27 +565,10 @@ class _OciRegistryClient:
                     f"for {repository}:{reference}"
                 )
             manifests = doc.get("manifests") or []
-            chosen = _select_platform_manifest(manifests, target_arch)
-            if chosen is not None:
-                sub_digest = chosen["digest"]
-                if not _DIGEST_RE.match(sub_digest):
-                    raise RuntimeError(f"Unsupported platform manifest digest: {sub_digest!r}")
-                branch_digests: list[str] = [manifest_digest]
-                leaf_doc, leaf_digest = self.fetch_manifest(
-                    repository,
-                    sub_digest,
-                    target_arch=target_arch,
-                    _index_digests=branch_digests,
-                    _depth=_depth + 1,
-                )
-                if _index_digests is not None:
-                    _index_digests.extend(branch_digests)
-                return leaf_doc, leaf_digest
-
-            # Traverse platform-neutral nested OCI index descriptors (valid per
-            # OCI Image Index spec when an outer index references inner indexes
-            # without repeating platform metadata on the outer descriptor).
-            depth_error: _IndexDepthExceededError | None = None
+            # Try explicitly matching platform descriptors in priority order first,
+            # then platform-neutral nested OCI index descriptors (valid per OCI
+            # Image Index spec when outer indexes omit platform metadata).
+            candidates: list[dict[str, Any]] = _select_platform_manifests(manifests, target_arch)
             for entry in manifests:
                 if entry.get("mediaType") not in _INDEX_MEDIA_TYPES:
                     continue
@@ -592,10 +577,14 @@ class _OciRegistryClient:
                 annotations = entry.get("annotations") or {}
                 if annotations.get("vnd.docker.reference.type") == "attestation-manifest":
                     continue
+                candidates.append(entry)
+
+            depth_error: _IndexDepthExceededError | None = None
+            for entry in candidates:
                 sub_digest = entry.get("digest", "")
                 if not _DIGEST_RE.match(sub_digest):
                     raise RuntimeError(f"Unsupported platform manifest digest: {sub_digest!r}")
-                branch_digests = [manifest_digest]
+                branch_digests: list[str] = [manifest_digest]
                 try:
                     leaf_doc, leaf_digest = self.fetch_manifest(
                         repository,
@@ -671,11 +660,11 @@ class _OciRegistryClient:
             raise
 
 
-def _select_platform_manifest(
+def _select_platform_manifests(
     manifests: list[dict[str, Any]],
     target_arch: str,
-) -> dict[str, Any] | None:
-    """Pick the best ``linux/<target_arch>`` entry from an OCI index / manifest list."""
+) -> list[dict[str, Any]]:
+    """Return all ``linux/<target_arch>`` entries in preference order."""
     candidates: list[dict[str, Any]] = []
     for entry in manifests:
         platform = entry.get("platform") or {}
@@ -690,15 +679,25 @@ def _select_platform_manifest(
             continue
         candidates.append(entry)
 
-    if not candidates:
-        return None
     if target_arch == "arm64":
         # Prefer v8 or unspecified variant over exotic variants.
-        for c in candidates:
-            variant = (c.get("platform") or {}).get("variant", "")
-            if variant in ("", "v8"):
-                return c
-    return candidates[0]
+        preferred = [
+            c for c in candidates if (c.get("platform") or {}).get("variant", "") in ("", "v8")
+        ]
+        others = [
+            c for c in candidates if (c.get("platform") or {}).get("variant", "") not in ("", "v8")
+        ]
+        return preferred + others
+    return candidates
+
+
+def _select_platform_manifest(
+    manifests: list[dict[str, Any]],
+    target_arch: str,
+) -> dict[str, Any] | None:
+    """Pick the best ``linux/<target_arch>`` entry from an OCI index / manifest list."""
+    candidates = _select_platform_manifests(manifests, target_arch)
+    return candidates[0] if candidates else None
 
 
 def parse_oci_image_config(raw_config: dict[str, Any]) -> ImageConfig:
@@ -1478,34 +1477,61 @@ def pull_oci_image(
 
         logger.info("Pulling OCI image %s (%s)...", ref, target_arch)
 
-        # Download and validate image config blob (including OS/architecture for
-        # single-platform leaf manifests).
-        config_desc = manifest["config"]
-        config_path = client.download_blob(parsed.repository, config_desc["digest"], blobs_dir)
-        raw_config = json.loads(config_path.read_text(encoding="utf-8"))
-        cfg_os = raw_config.get("os")
-        if isinstance(cfg_os, str) and cfg_os and cfg_os.lower() != "linux":
-            raise RuntimeError(
-                f"OCI image {ref} targets OS {cfg_os!r}, but Quicksand requires 'linux'"
-            )
-        cfg_arch = raw_config.get("architecture")
-        if isinstance(cfg_arch, str) and cfg_arch:
-            actual_arch = _normalize_target_arch(cfg_arch)
-            if actual_arch != target_arch:
-                raise RuntimeError(
-                    f"OCI image {ref} is built for linux/{actual_arch}, "
-                    f"but linux/{target_arch} was requested"
-                )
-        image_config = parse_oci_image_config(raw_config)
-        label_min_disk_bytes = _parse_min_disk_size_bytes(raw_config)
+        # Download and validate image config blob and layer blobs. If an exact
+        # digest-pinned image already has a complete legacy v1 disk on disk,
+        # preserve it on transient/404 blob download failures too.
+        def _legacy_fallback_for_blob_error(exc: Exception) -> Path | None:
+            if force or parsed.digest is None:
+                return None
+            if isinstance(exc, httpx.HTTPStatusError):
+                code = exc.response.status_code
+                if not (code == 404 or code == 429 or code >= 500):
+                    return None
+            elif not isinstance(exc, httpx.TransportError):
+                return None
+            legacy_leaf = _legacy_image_cache_dir(root, manifest_digest)
+            if _is_cached_image_ready(legacy_leaf, expected_arch=target_arch, allow_legacy=True):
+                return legacy_leaf
+            return _find_legacy_digest_cache()
 
-        # Download layer blobs (content-addressed, shared across images).
-        layer_files: list[tuple[Path, str]] = []
-        for layer_desc in manifest.get("layers") or []:
-            layer_digest = layer_desc["digest"]
-            layer_media = layer_desc.get("mediaType", "")
-            blob_path = client.download_blob(parsed.repository, layer_digest, blobs_dir)
-            layer_files.append((blob_path, layer_media))
+        try:
+            config_desc = manifest["config"]
+            config_path = client.download_blob(parsed.repository, config_desc["digest"], blobs_dir)
+            raw_config = json.loads(config_path.read_text(encoding="utf-8"))
+            cfg_os = raw_config.get("os")
+            if isinstance(cfg_os, str) and cfg_os and cfg_os.lower() != "linux":
+                raise RuntimeError(
+                    f"OCI image {ref} targets OS {cfg_os!r}, but Quicksand requires 'linux'"
+                )
+            cfg_arch = raw_config.get("architecture")
+            if isinstance(cfg_arch, str) and cfg_arch:
+                actual_arch = _normalize_target_arch(cfg_arch)
+                if actual_arch != target_arch:
+                    raise RuntimeError(
+                        f"OCI image {ref} is built for linux/{actual_arch}, "
+                        f"but linux/{target_arch} was requested"
+                    )
+            image_config = parse_oci_image_config(raw_config)
+            label_min_disk_bytes = _parse_min_disk_size_bytes(raw_config)
+
+            # Download layer blobs (content-addressed, shared across images).
+            layer_files: list[tuple[Path, str]] = []
+            for layer_desc in manifest.get("layers") or []:
+                layer_digest = layer_desc["digest"]
+                layer_media = layer_desc.get("mediaType", "")
+                blob_path = client.download_blob(parsed.repository, layer_digest, blobs_dir)
+                layer_files.append((blob_path, layer_media))
+        except (httpx.TransportError, httpx.HTTPStatusError) as e:
+            legacy_cached = _legacy_fallback_for_blob_error(e)
+            if legacy_cached is not None:
+                logger.warning(
+                    "Blob download failed for %s (%s); using legacy cached image %s",
+                    ref,
+                    e,
+                    legacy_cached,
+                )
+                return legacy_cached
+            raise
 
     # Merge layers into a single POSIX tar and build ext4 qcow2 via mkfs VM.
     _mkdir_private(cached_dir.parent, parents=True, exist_ok=True)

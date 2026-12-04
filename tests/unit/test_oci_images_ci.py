@@ -1337,6 +1337,78 @@ def test_pull_oci_image_legacy_v1_digest_survives_registry_404(tmp_path):
             )
             assert recovered == v1_dir
 
+    # Bearer token endpoint returning transient 429/503 also falls back to legacy v1 cache.
+    for token_code in (429, 503):
+
+        def _bearer_outage(request: httpx.Request, code: int = token_code) -> httpx.Response:
+            if request.url.path == "/token":
+                return httpx.Response(code, request=request)
+            return httpx.Response(
+                401,
+                headers={
+                    "WWW-Authenticate": (
+                        'Bearer realm="https://ghcr.io/token",service="ghcr.io",'
+                        'scope="repository:microsoft/quicksand/agent:pull"'
+                    )
+                },
+                request=request,
+            )
+
+        with httpx.Client(transport=httpx.MockTransport(_bearer_outage)) as client:
+            recovered = oci.pull_oci_image(
+                f"ghcr.io/microsoft/quicksand/agent@{platform_digest}",
+                arch="amd64",
+                cache_root=tmp_path,
+                http_client=client,
+            )
+            assert recovered == v1_dir
+
+    # Manifest HTTP 200 followed by config blob 404/429/503 also falls back to legacy v1 cache.
+    leaf_body = json.dumps(
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": "sha256:" + "f" * 64,
+                "size": 2,
+            },
+            "layers": [],
+        }
+    ).encode()
+    leaf_digest = "sha256:" + hashlib.sha256(leaf_body).hexdigest()
+    v1_leaf_dir = oci._legacy_image_cache_dir(tmp_path, leaf_digest)
+    v1_leaf_dir.mkdir(parents=True)
+    (v1_leaf_dir / "image.qcow2").write_bytes(b"qcow2")
+    (v1_leaf_dir / "manifest.json").write_text(
+        (v1_dir / "manifest.json")
+        .read_text(encoding="utf-8")
+        .replace(platform_digest, leaf_digest),
+        encoding="utf-8",
+    )
+    (v1_leaf_dir / oci._COMPLETE_MARKER).write_text("1\n", encoding="utf-8")
+
+    for blob_code in (404, 429, 503):
+
+        def _blob_fail(request: httpx.Request, code: int = blob_code) -> httpx.Response:
+            if f"/manifests/{leaf_digest}" in request.url.path:
+                return httpx.Response(
+                    200,
+                    content=leaf_body,
+                    headers={"Content-Type": "application/vnd.oci.image.manifest.v1+json"},
+                    request=request,
+                )
+            return httpx.Response(code, request=request)
+
+        with httpx.Client(transport=httpx.MockTransport(_blob_fail)) as client:
+            recovered = oci.pull_oci_image(
+                f"ghcr.io/microsoft/quicksand/agent@{leaf_digest}",
+                arch="amd64",
+                cache_root=tmp_path,
+                http_client=client,
+            )
+            assert recovered == v1_leaf_dir
+
     # Mutable tags returning 404 still fail with OciImageNotFoundError.
     with (
         httpx.Client(
@@ -1555,6 +1627,51 @@ def test_pull_oci_image_traverses_platform_neutral_nested_index(tmp_path):
                 arch="amd64",
                 cache_root=tmp_path,
                 http_client=deep_client,
+            )
+            == child_dir
+        )
+
+    # Platform-labelled deep linux/amd64 index followed by a shallow linux/amd64 leaf
+    # also falls through to the valid shallow sibling.
+    labelled_deep_then_shallow = json.dumps(
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "digest": prev_digest,
+                    "size": prev_size,
+                    "platform": {"os": "linux", "architecture": "amd64"},
+                },
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": amd64_leaf_digest,
+                    "size": len(amd64_leaf),
+                    "platform": {"os": "linux", "architecture": "amd64"},
+                },
+            ],
+        }
+    ).encode()
+    by_ref_labelled = {
+        **by_ref_deep,
+        "labelled-deep": (labelled_deep_then_shallow, "application/vnd.oci.image.index.v1+json"),
+    }
+
+    def _labelled_handler(request: httpx.Request) -> httpx.Response:
+        ref_part = request.url.path.rsplit("/manifests/", 1)[-1]
+        if ref_part in by_ref_labelled:
+            body, ctype = by_ref_labelled[ref_part]
+            return httpx.Response(200, content=body, headers={"Content-Type": ctype})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(_labelled_handler)) as labelled_client:
+        assert (
+            oci.pull_oci_image(
+                "ghcr.io/microsoft/quicksand/agent:labelled-deep",
+                arch="amd64",
+                cache_root=tmp_path,
+                http_client=labelled_client,
             )
             == child_dir
         )
