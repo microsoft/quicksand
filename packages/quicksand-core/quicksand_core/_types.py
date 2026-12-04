@@ -468,7 +468,10 @@ class NetworkPolicy(BaseModel):
     inspect_sni: bool = True
     """Verify TLS ClientHello SNI on port 443 and HTTP/1.x Host headers on
     port 80 match the resolved domain to prevent domain fronting, and block
-    UDP/QUIC on ports 80 and 443 while enabled."""
+    UDP/QUIC on ports 80 and 443 for flows that rely on domain authorization.
+    Flows allowed by a matching CIDR rule (including mixed domain/CIDR allow
+    rules) bypass L7 domain inspection; add an explicit UDP deny rule if UDP
+    must also be blocked for CIDR-allowed destinations."""
 
     @overload
     def __init__(
