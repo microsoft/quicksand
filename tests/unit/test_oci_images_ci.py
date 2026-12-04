@@ -513,17 +513,28 @@ def test_release_workflow_skip_to_build_oci_preserves_release_and_publish():
     workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
     job_names = list(workflow["jobs"].keys())
     assert job_names.index("plan-oci") < job_names.index("build-oci")
-    assert job_names.index("build-oci") < job_names.index("release")
-    assert job_names.index("release") < job_names.index("publish-oci")
-    assert job_names.index("publish-oci") < job_names.index("publish")
+    assert job_names.index("build-oci") < job_names.index("publish-oci")
+    assert job_names.index("publish-oci") < job_names.index("release")
+    assert job_names.index("release") < job_names.index("publish")
     assert job_names.index("publish") < job_names.index("bump")
 
-    # Resuming at build-oci skips only jobs declared before build-oci.
-    skipped = set(job_names[: job_names.index("build-oci")])
-    assert "release" not in skipped
-    assert "publish" not in skipped
-    assert "publish-oci" not in skipped
-    assert "bump" not in skipped
+    # Resuming at build-oci or publish-oci keeps release, publish, and bump intact,
+    # and release runs after publish-oci so a GHCR failure creates no git tags.
+    for target in ("build-oci", "publish-oci"):
+        skipped = set(job_names[: job_names.index(target)])
+        assert "release" not in skipped
+        assert "publish" not in skipped
+        assert "publish-oci" not in skipped
+        assert "bump" not in skipped
+
+    # Validate checks reused wheel matrix completeness before release when build is skipped.
+    validate_steps = workflow["jobs"]["validate"]["steps"]
+    wheel_check = [
+        s for s in validate_steps if s.get("name") == "Verify reused run has all wheel artifacts"
+    ]
+    assert len(wheel_check) == 1
+    assert "build_matrix" in wheel_check[0]["run"] or "BUILD_MATRIX" in wheel_check[0]["run"]
+    assert "wheels-" in wheel_check[0]["run"]
 
 
 def test_verify_public_images_checks_anonymous_manifest_access():
@@ -955,7 +966,7 @@ def test_build_image_oci_disables_cache_and_redacts_python_index_logs(
     """Agent/CUA builds pass --no-cache and scrub forwarded index credentials from build logs."""
     monkeypatch.setenv(
         "PIP_INDEX_URL",
-        "https://TOKENUSER99:SECRETPASS88@private.example/TOKENPATH77/simple/",
+        "https://sample%2breader:SECRETPASS88@private.example/TOKENPATH77/simple/",
     )
     captured_cmd: list[str] = []
 
@@ -964,7 +975,9 @@ def test_build_image_oci_disables_cache_and_redacts_python_index_logs(
             captured_cmd.extend(cmd)
             self.stdout = iter(
                 [
-                    "Looking in indexes: https://TOKENUSER99:****@private.example/TOKENPATH77/simple/\n",
+                    # Pip re-encodes %2b -> %2B and masks only password when username is a token.
+                    "Looking in indexes: https://sample%2Breader:****@private.example/TOKENPATH77/simple/\n",
+                    "Looking in indexes: https://sample%2Breader@private.example/simple/\n",
                     "Downloading https://private.example/TOKENPATH77/pkg.whl\n",
                 ]
             )
@@ -978,7 +991,8 @@ def test_build_image_oci_disables_cache_and_redacts_python_index_logs(
     assert "--no-cache" in captured_cmd
     assert any(arg.startswith("id=python_indexes,src=") for arg in captured_cmd)
     out = capsys.readouterr().out
-    assert "TOKENUSER99" not in out
+    assert "sample%2Breader" not in out
+    assert "sample%2breader" not in out
     assert "SECRETPASS88" not in out
     assert "TOKENPATH77" not in out
     assert "<redacted>" in out
@@ -1001,7 +1015,7 @@ def test_build_image_oci_disables_cache_and_redacts_python_index_logs(
 
 
 def test_release_workflow_publish_waits_for_publish_oci():
-    """PyPI publish job must wait for publish-oci unless publish-oci is intentionally skipped."""
+    """Both release and publish jobs wait for publish-oci unless publish-oci is skipped."""
     import yaml
 
     wf = yaml.safe_load(
@@ -1009,11 +1023,13 @@ def test_release_workflow_publish_waits_for_publish_oci():
             encoding="utf-8"
         )
     )
-    publish_job = wf["jobs"]["publish"]
-    assert "publish-oci" in publish_job["needs"]
-    cond = publish_job["if"]
-    assert "needs.publish-oci.result == 'success'" in cond
-    assert "contains(fromJSON(inputs.plan).skip, 'publish-oci')" in cond
+    assert "release" not in wf["jobs"]["publish-oci"]["needs"]
+    for job_name in ("release", "publish"):
+        job = wf["jobs"][job_name]
+        assert "publish-oci" in job["needs"]
+        cond = job["if"]
+        assert "needs.publish-oci.result == 'success'" in cond
+        assert "contains(fromJSON(inputs.plan).skip, 'publish-oci')" in cond
 
 
 def test_is_legacy_desktop_base_ignores_oci_display_name_spoofing(tmp_path):
@@ -1266,6 +1282,197 @@ def test_pull_oci_image_multi_arch_index_digest_zero_network_on_warm_cache(tmp_p
         pytest.raises(RuntimeError, match="Failed to fetch OCI manifest"),
     ):
         oci.pull_oci_image(ref, arch="amd64", cache_root=bad_root, http_client=offline_client)
+
+
+def test_pull_oci_image_legacy_v1_digest_survives_registry_404(tmp_path):
+    """Upgrading to v2 cache does not strand a complete v1 digest-pinned image on HTTP 404."""
+    import httpx
+    from quicksand_core.qemu import oci
+
+    platform_digest = "sha256:" + "a" * 64
+    v1_dir = oci._legacy_image_cache_dir(tmp_path, platform_digest)
+    v1_dir.mkdir(parents=True)
+    (v1_dir / "image.qcow2").write_bytes(b"qcow2")
+    (v1_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "name": "agent",
+                "arch": "amd64",
+                "kernel": "quicksand-kernel",
+                "kernel_version": "0.1.0",
+                "source": f"ghcr.io/microsoft/quicksand/agent@{platform_digest}",
+                "digest": platform_digest,
+                "created": "2026-01-01T00:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (v1_dir / oci._COMPLETE_MARKER).write_text("1\n", encoding="utf-8")
+
+    def _404_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(_404_handler)) as client:
+        recovered = oci.pull_oci_image(
+            f"ghcr.io/microsoft/quicksand/agent@{platform_digest}",
+            arch="amd64",
+            cache_root=tmp_path,
+            http_client=client,
+        )
+        assert recovered == v1_dir
+
+        # Mutable tags returning 404 still fail with OciImageNotFoundError.
+        with pytest.raises(oci.OciImageNotFoundError):
+            oci.pull_oci_image(
+                "ghcr.io/microsoft/quicksand/agent:nonexistent",
+                arch="amd64",
+                cache_root=tmp_path,
+                http_client=client,
+            )
+
+
+def test_pull_oci_image_traverses_platform_neutral_nested_index(tmp_path):
+    """Outer OCI indexes with platform-neutral inner indexes resolve and cache the winning chain."""
+    import httpx
+    from quicksand_core.qemu import oci
+
+    amd64_leaf = json.dumps(
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": "sha256:" + "2" * 64,
+                "size": 2,
+            },
+            "layers": [],
+        }
+    ).encode()
+    amd64_leaf_digest = "sha256:" + hashlib.sha256(amd64_leaf).hexdigest()
+
+    arm64_inner = json.dumps(
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": "sha256:" + "3" * 64,
+                    "size": 10,
+                    "platform": {"os": "linux", "architecture": "arm64"},
+                }
+            ],
+        }
+    ).encode()
+    arm64_inner_digest = "sha256:" + hashlib.sha256(arm64_inner).hexdigest()
+
+    amd64_inner = json.dumps(
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": amd64_leaf_digest,
+                    "size": len(amd64_leaf),
+                    "platform": {"os": "linux", "architecture": "amd64"},
+                }
+            ],
+        }
+    ).encode()
+    amd64_inner_digest = "sha256:" + hashlib.sha256(amd64_inner).hexdigest()
+
+    outer_index = json.dumps(
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "digest": arm64_inner_digest,
+                    "size": len(arm64_inner),
+                },
+                {
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "digest": amd64_inner_digest,
+                    "size": len(amd64_inner),
+                },
+            ],
+        }
+    ).encode()
+    outer_digest = "sha256:" + hashlib.sha256(outer_index).hexdigest()
+
+    child_dir = oci._image_cache_dir(tmp_path, amd64_leaf_digest)
+    child_dir.mkdir(parents=True)
+    (child_dir / "image.qcow2").write_bytes(b"qcow2")
+    (child_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "name": "agent",
+                "arch": "amd64",
+                "kernel": "quicksand-kernel",
+                "kernel_version": "0.1.0",
+                "source": "ghcr.io/microsoft/quicksand/agent:nested",
+                "digest": amd64_leaf_digest,
+                "created": "2026-01-01T00:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (child_dir / oci._COMPLETE_MARKER).write_text(
+        f"{oci._OCI_CONVERTER_VERSION}\n", encoding="utf-8"
+    )
+
+    by_ref = {
+        "nested": (outer_index, "application/vnd.oci.image.index.v1+json"),
+        arm64_inner_digest: (arm64_inner, "application/vnd.oci.image.index.v1+json"),
+        amd64_inner_digest: (amd64_inner, "application/vnd.oci.image.index.v1+json"),
+        amd64_leaf_digest: (amd64_leaf, "application/vnd.oci.image.manifest.v1+json"),
+    }
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        ref_part = request.url.path.rsplit("/manifests/", 1)[-1]
+        if ref_part in by_ref:
+            body, ctype = by_ref[ref_part]
+            return httpx.Response(200, content=body, headers={"Content-Type": ctype})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as client:
+        resolved = oci.pull_oci_image(
+            "ghcr.io/microsoft/quicksand/agent:nested",
+            arch="amd64",
+            cache_root=tmp_path,
+            http_client=client,
+        )
+    assert resolved == child_dir
+
+    # Winning outer + inner index pointers resolve offline; non-matching sibling does NOT.
+    def _fail_handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"Unexpected HTTP call: {request.url}")
+
+    with httpx.Client(transport=httpx.MockTransport(_fail_handler)) as fail_client:
+        assert (
+            oci.pull_oci_image(
+                f"ghcr.io/microsoft/quicksand/agent@{outer_digest}",
+                arch="amd64",
+                cache_root=tmp_path,
+                http_client=fail_client,
+            )
+            == child_dir
+        )
+        assert (
+            oci.pull_oci_image(
+                f"ghcr.io/microsoft/quicksand/agent@{amd64_inner_digest}",
+                arch="amd64",
+                cache_root=tmp_path,
+                http_client=fail_client,
+            )
+            == child_dir
+        )
+    sibling_key = f"docker://ghcr.io/microsoft/quicksand/agent@{arm64_inner_digest}"
+    assert not oci._tag_pointer_path(tmp_path, sibling_key, "amd64").exists()
 
 
 def test_desktop_dockerfiles_opt_in_to_desktop_readiness():

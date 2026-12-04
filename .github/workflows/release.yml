@@ -57,6 +57,30 @@ jobs:
           echo "::error::Reused run $REUSE_RUN built $reused_sha, expected $GITHUB_SHA."
           exit 1
         fi
+    - name: Verify reused run has all wheel artifacts
+      if: ${{ contains(fromJSON(inputs.plan).skip, 'build') && !contains(fromJSON(inputs.plan).skip, 'release') && fromJSON(inputs.plan).reuse_releases != true }}
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REUSE_RUN: ${{ fromJSON(inputs.plan).reuse_run }}
+        BUILD_MATRIX: ${{ toJSON(fromJSON(inputs.plan).build_matrix) }}
+      run: |
+        if [ -z "$REUSE_RUN" ]; then
+          echo "::error::build was skipped without reuse_run; cannot locate built wheel artifacts."
+          exit 1
+        fi
+        artifacts=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${REUSE_RUN}/artifacts" \
+          --jq '.artifacts[] | select(.expired == false) | .name')
+        missing=()
+        while IFS= read -r expected; do
+          [ -z "$expected" ] && continue
+          if ! printf '%s\n' "$artifacts" | grep -Fxq "$expected"; then
+            missing+=("$expected")
+          fi
+        done < <(python3 -c 'import json, os; [print("wheels-" + "-".join(r)) for r in json.loads(os.environ["BUILD_MATRIX"])]')
+        if [ "${#missing[@]}" -gt 0 ]; then
+          echo "::error::Reused run $REUSE_RUN is missing unexpired wheel artifacts: ${missing[*]}"
+          exit 1
+        fi
 
   # --------------------------------------------------------------------------
   # Check (lint, format, types, unit tests)
@@ -316,44 +340,10 @@ jobs:
         if-no-files-found: error
 
   # --------------------------------------------------------------------------
-  # Release — create per-package GitHub releases
-  # --------------------------------------------------------------------------
-  release:
-    needs: [build, verify-licenses, plan-oci, build-oci]
-    runs-on: ubuntu-latest
-    if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'release') }}
-    steps:
-    - id: checkout
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        fetch-depth: 0
-    - id: setup-uv
-      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-      with:
-        enable-cache: false
-        python-version: ${{ fromJSON(inputs.plan).python_version }}
-    - name: Configure git identity
-      run: |
-        git config user.name "github-actions[bot]"
-        git config user.email "github-actions[bot]@users.noreply.github.com"
-    - id: release
-      name: Tag and publish releases
-      env:
-        GH_TOKEN: ${{ github.token }}
-        UVR_PLAN: ${{ inputs.plan }}
-        RUN_ID: ${{ fromJSON(inputs.plan).reuse_run || github.run_id }}
-      run: |
-        uv venv --seed --clear
-        source .venv/bin/activate
-        uv sync
-        git restore uv.lock
-        uvr jobs release
-
-  # --------------------------------------------------------------------------
-  # GHCR OCI Images — publish multi-arch manifests (before PyPI publish)
+  # GHCR OCI Images — publish multi-arch manifests (before GitHub release/PyPI)
   # --------------------------------------------------------------------------
   publish-oci:
-    needs: [validate, check, build, verify-licenses, release, plan-oci, build-oci]
+    needs: [validate, check, build, verify-licenses, plan-oci, build-oci]
     if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'publish-oci') }}
     runs-on: ubuntu-24.04
     concurrency:
@@ -459,6 +449,40 @@ jobs:
           git tag "$marker" HEAD
           git push origin "refs/tags/${marker}"
         fi
+
+  # --------------------------------------------------------------------------
+  # Release — create per-package GitHub releases (after GHCR publish & verify)
+  # --------------------------------------------------------------------------
+  release:
+    needs: [build, verify-licenses, plan-oci, build-oci, publish-oci]
+    runs-on: ubuntu-latest
+    if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'release') && (needs.publish-oci.result == 'success' || (needs.publish-oci.result == 'skipped' && contains(fromJSON(inputs.plan).skip, 'publish-oci'))) }}
+    steps:
+    - id: checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+    - id: setup-uv
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      with:
+        enable-cache: false
+        python-version: ${{ fromJSON(inputs.plan).python_version }}
+    - name: Configure git identity
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+    - id: release
+      name: Tag and publish releases
+      env:
+        GH_TOKEN: ${{ github.token }}
+        UVR_PLAN: ${{ inputs.plan }}
+        RUN_ID: ${{ fromJSON(inputs.plan).reuse_run || github.run_id }}
+      run: |
+        uv venv --seed --clear
+        source .venv/bin/activate
+        uv sync
+        git restore uv.lock
+        uvr jobs release
 
   # --------------------------------------------------------------------------
   # Publish — upload wheels to PyPI (after GHCR OCI images are published & verified)

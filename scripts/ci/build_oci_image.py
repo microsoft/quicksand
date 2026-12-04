@@ -214,9 +214,16 @@ def _python_index_redactions(env: dict[str, str] | None = None) -> list[tuple[st
     return pairs
 
 
+_URL_USERINFO_RE = re.compile(r"(?i)(https?://)[^\s/@\"'<>]+@")
+
+
 def _redact_text(text: str, redactions: list[tuple[str, str]]) -> str:
     for secret_val, replacement in redactions:
         text = text.replace(secret_val, replacement)
+    if redactions:
+        # Also strip any HTTP(S) URL userinfo (e.g. when pip/uv re-encodes
+        # percent-encoded usernames like %2b -> %2B in banner output).
+        text = _URL_USERINFO_RE.sub(r"\1<redacted>@", text)
     return text
 
 

@@ -71,6 +71,10 @@ class OciImageNotFoundError(RuntimeError):
         self.status_code = status_code
 
 
+class _NoMatchingPlatformError(RuntimeError):
+    """Internal error raised when an OCI index branch has no matching platform."""
+
+
 _MEDIA_OCI_INDEX = "application/vnd.oci.image.index.v1+json"
 _MEDIA_DOCKER_LIST = "application/vnd.docker.distribution.manifest.list.v2+json"
 _MEDIA_OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
@@ -91,6 +95,7 @@ _MIN_DISK_SIZE_LABEL = "io.quicksand.min-disk-size-mb"
 _MAX_LABEL_MIN_DISK_BYTES = 256 * 1024 * 1024 * 1024  # 256 GiB cap on label-requested size
 _MKFS_TIMEOUT_SECS = 180
 _MAX_REDIRECTS = 10
+_MAX_INDEX_DEPTH = 4
 _DEFAULT_MAX_OCI_ENTRIES = 500_000
 _DEFAULT_MAX_OCI_BYTES = 16 * 1024 * 1024 * 1024  # 16 GiB uncompressed cap
 
@@ -515,11 +520,13 @@ class _OciRegistryClient:
         *,
         target_arch: str,
         _index_digests: list[str] | None = None,
+        _depth: int = 0,
     ) -> tuple[dict[str, Any], str]:
         """Fetch and resolve an OCI/Docker manifest for *target_arch*.
 
         Returns ``(manifest_dict, platform_manifest_digest)``. Any multi-arch
-        OCI index digests traversed are appended to *_index_digests* if given.
+        OCI index digests traversed on the winning path are appended to
+        *_index_digests* if given.
         """
         url = f"{self._base_url()}/v2/{repository}/manifests/{reference}"
         resp = self._request_with_auth(url, headers={"Accept": _MANIFEST_ACCEPT})
@@ -546,29 +553,68 @@ class _OciRegistryClient:
         doc_media = doc.get("mediaType") or media_type
 
         if doc_media in _INDEX_MEDIA_TYPES or "manifests" in doc:
-            if _index_digests is not None:
-                _index_digests.append(manifest_digest)
-            chosen = _select_platform_manifest(doc.get("manifests") or [], target_arch)
-            if chosen is None:
-                available = sorted(
-                    {
-                        f"{(m.get('platform') or {}).get('os', '?')}/"
-                        f"{(m.get('platform') or {}).get('architecture', '?')}"
-                        for m in (doc.get("manifests") or [])
-                    }
-                )
+            if _depth >= _MAX_INDEX_DEPTH:
                 raise RuntimeError(
-                    f"Image {repository}:{reference} has no linux/{target_arch} manifest "
-                    f"(available: {', '.join(available) or 'none'})"
+                    f"OCI image index nesting exceeded {_MAX_INDEX_DEPTH} levels "
+                    f"for {repository}:{reference}"
                 )
-            sub_digest = chosen["digest"]
-            if not _DIGEST_RE.match(sub_digest):
-                raise RuntimeError(f"Unsupported platform manifest digest: {sub_digest!r}")
-            return self.fetch_manifest(
-                repository,
-                sub_digest,
-                target_arch=target_arch,
-                _index_digests=_index_digests,
+            manifests = doc.get("manifests") or []
+            chosen = _select_platform_manifest(manifests, target_arch)
+            if chosen is not None:
+                sub_digest = chosen["digest"]
+                if not _DIGEST_RE.match(sub_digest):
+                    raise RuntimeError(f"Unsupported platform manifest digest: {sub_digest!r}")
+                branch_digests: list[str] = [manifest_digest]
+                leaf_doc, leaf_digest = self.fetch_manifest(
+                    repository,
+                    sub_digest,
+                    target_arch=target_arch,
+                    _index_digests=branch_digests,
+                    _depth=_depth + 1,
+                )
+                if _index_digests is not None:
+                    _index_digests.extend(branch_digests)
+                return leaf_doc, leaf_digest
+
+            # Traverse platform-neutral nested OCI index descriptors (valid per
+            # OCI Image Index spec when an outer index references inner indexes
+            # without repeating platform metadata on the outer descriptor).
+            for entry in manifests:
+                if entry.get("mediaType") not in _INDEX_MEDIA_TYPES:
+                    continue
+                if entry.get("platform"):
+                    continue
+                annotations = entry.get("annotations") or {}
+                if annotations.get("vnd.docker.reference.type") == "attestation-manifest":
+                    continue
+                sub_digest = entry.get("digest", "")
+                if not _DIGEST_RE.match(sub_digest):
+                    raise RuntimeError(f"Unsupported platform manifest digest: {sub_digest!r}")
+                branch_digests = [manifest_digest]
+                try:
+                    leaf_doc, leaf_digest = self.fetch_manifest(
+                        repository,
+                        sub_digest,
+                        target_arch=target_arch,
+                        _index_digests=branch_digests,
+                        _depth=_depth + 1,
+                    )
+                except _NoMatchingPlatformError:
+                    continue
+                if _index_digests is not None:
+                    _index_digests.extend(branch_digests)
+                return leaf_doc, leaf_digest
+
+            available = sorted(
+                {
+                    f"{(m.get('platform') or {}).get('os', '?')}/"
+                    f"{(m.get('platform') or {}).get('architecture', '?')}"
+                    for m in manifests
+                }
+            )
+            raise _NoMatchingPlatformError(
+                f"Image {repository}:{reference} has no linux/{target_arch} manifest "
+                f"(available: {', '.join(available) or 'none'})"
             )
 
         if "config" not in doc or "layers" not in doc:
@@ -1302,6 +1348,26 @@ def pull_oci_image(
                 idx_ptr = _tag_pointer_path(root, idx_key, target_arch)
                 _write_tag_pointer(idx_ptr, idx_key, target_arch, digest)
 
+    def _find_legacy_digest_cache() -> Path | None:
+        if parsed.digest is None:
+            return None
+        legacy_direct = _legacy_image_cache_dir(root, parsed.digest)
+        if _is_cached_image_ready(legacy_direct, expected_arch=target_arch, allow_legacy=True):
+            return legacy_direct
+        for ptr_path, expected_ref in pointer_candidates:
+            cached_digest = _read_tag_pointer(
+                ptr_path, expected_ref=expected_ref, expected_arch=target_arch
+            )
+            if cached_digest is None:
+                continue
+            legacy_indexed = _legacy_image_cache_dir(root, cached_digest)
+            if _is_cached_image_ready(legacy_indexed, expected_arch=target_arch, allow_legacy=True):
+                if ptr_path != tag_ptr:
+                    with contextlib.suppress(OSError):
+                        _write_tag_pointer(tag_ptr, pointer_key, target_arch, cached_digest)
+                return legacy_indexed
+        return None
+
     with _OciRegistryClient(parsed.registry, client=http_client, scheme=scheme) as client:
         try:
             manifest, manifest_digest = client.fetch_manifest(
@@ -1357,6 +1423,17 @@ def pull_oci_image(
         except httpx.HTTPStatusError as e:
             status = e.response.status_code
             if status == 404:
+                # Preserve exact digest-pinned v1 cache entries across upgrades even
+                # if the remote registry later garbage-collected that manifest.
+                if not force and parsed.digest is not None:
+                    legacy_cached = _find_legacy_digest_cache()
+                    if legacy_cached is not None:
+                        logger.warning(
+                            "Registry returned HTTP 404 for %s; using legacy cached image %s",
+                            ref,
+                            legacy_cached,
+                        )
+                        return legacy_cached
                 raise OciImageNotFoundError(
                     f"OCI image not found for {ref}: HTTP 404",
                     status_code=404,
