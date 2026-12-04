@@ -75,40 +75,78 @@ class TestParseOciRef:
         assert r1.digest is None
         assert r1.display_name == "alpine-latest"
 
-        r2 = parse_oci_ref("docker://docker.io/python:3.12-slim")
+        # Schemeless and oci:// produce the exact same canonical cache key
+        for alias in ("alpine", "oci://alpine"):
+            parsed = parse_oci_ref(alias)
+            assert parsed.canonical == r1.canonical
+            assert parsed.registry == r1.registry
+            assert parsed.repository == r1.repository
+            assert parsed.tag == r1.tag
+            assert parsed.digest == r1.digest
+        assert (
+            parse_oci_ref("alpine:3.23").canonical == parse_oci_ref("oci://alpine:3.23").canonical
+        )
+        assert (
+            parse_oci_ref("alpine:3.23").canonical
+            == parse_oci_ref("docker://alpine:3.23").canonical
+        )
+
+        r2 = parse_oci_ref("docker.io/python:3.12-slim")
         assert r2.registry == "registry-1.docker.io"
         assert r2.repository == "library/python"
         assert r2.tag == "3.12-slim"
 
-        r3 = parse_oci_ref("docker://myorg/myrepo:v2")
+        r3 = parse_oci_ref("myorg/myrepo:v2")
         assert r3.registry == "registry-1.docker.io"
         assert r3.repository == "myorg/myrepo"
         assert r3.tag == "v2"
 
+        assert is_oci_ref("docker://alpine")
+        assert is_oci_ref("oci://ghcr.io/org/app:v1")
+        assert not is_oci_ref("alpine:3.23")
+        assert not is_oci_ref("pypi://quicksand-alpine")
+
     def test_custom_registry_and_digest(self) -> None:
         digest = "sha256:" + "a" * 64
-        r = parse_oci_ref(f"docker://ghcr.io/microsoft/app:1.0@{digest}")
+        r = parse_oci_ref(f"ghcr.io/microsoft/app:1.0@{digest}")
         assert r.registry == "ghcr.io"
         assert r.repository == "microsoft/app"
         assert r.tag == "1.0"
         assert r.digest == digest
         assert r.reference == digest
 
-        local = parse_oci_ref("docker://localhost:5000/test/img:dev")
+        local = parse_oci_ref("oci://localhost:5000/test/img:dev")
         assert local.registry == "localhost:5000"
         assert local.repository == "test/img"
         assert local.tag == "dev"
 
+        # Uppercase registry hostnames normalize cleanly
+        assert (
+            parse_oci_ref("DOCKER.IO/alpine:3.23").canonical
+            == "docker://registry-1.docker.io/library/alpine:3.23"
+        )
+        assert parse_oci_ref("LOCALHOST/app:v1").canonical == "docker://localhost/app:v1"
+        assert parse_oci_ref("GHCR.IO/org/app:v1").canonical == "docker://ghcr.io/org/app:v1"
+
     def test_rejects_invalid_refs(self) -> None:
-        assert not is_oci_ref("alpine:3.23")
-        with pytest.raises(ValueError, match="docker://"):
-            parse_oci_ref("alpine:3.23")
-        with pytest.raises(ValueError, match="Empty"):
-            parse_oci_ref("docker://   ")
-        with pytest.raises(ValueError, match="digest"):
-            parse_oci_ref("docker://alpine@md5:1234")
-        with pytest.raises(ValueError, match="repository"):
-            parse_oci_ref("docker://ghcr.io/a/../b:v1")
+        for bad in (
+            "",
+            "docker://   ",
+            "oci://",
+            "pypi://quicksand-alpine",
+            "https://ghcr.io/org/app",
+            "./local-save",
+            "../local-save",
+            "/tmp/local-save",
+            "~/local-save",
+            "C:\\Users\\img",
+            "alpine:bad tag",
+            "MyOrg/UpperCase:v1",
+            "docker://alpine@md5:1234",
+            "docker://ghcr.io/a/../b:v1",
+        ):
+            with pytest.raises(ValueError):
+                parse_oci_ref(bad)
 
 
 class TestMergeOciLayers:

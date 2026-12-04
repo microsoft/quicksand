@@ -1,16 +1,22 @@
-"""Image resolution — unified lookup for OCI refs, base images, local images, and saves.
+"""Image resolution — unified lookup for OCI refs, PyPI packages, local images, and saves.
 
 Resolution order for string image references:
 
-0. ``docker://...`` OCI registry reference — pulled without Docker via
-   :mod:`quicksand_core.qemu.oci` and cached under ``~/.quicksand/cache/oci/``
-1. Explicit path (file or directory on disk) — load as save or local image
+0. Explicit scheme:
+   - ``docker://...`` or ``oci://...`` — pull directly from an OCI registry via
+     :mod:`quicksand_core.qemu.oci` into ``~/.quicksand/cache/oci/``
+   - ``pypi://<package>[==<version>]`` — use the installed entry point when
+     matching, otherwise download and cache the wheel via
+     :mod:`quicksand_core.qemu.pypi` into ``~/.quicksand/cache/pypi/``
+1. Explicit filesystem path (file or directory on disk) — load as save or local image
 2. ``$CWD/.quicksand/sandboxes/{name}/`` — local save
 3. ``~/.quicksand/sandboxes/{name}/`` — global save
 4. ``$CWD/.quicksand/images/{name}/`` — local image (built from Docker)
 5. ``~/.quicksand/images/{name}/`` — global image (built from Docker)
-6. Entry points (``quicksand.images`` group) — base image packages
-7. Error
+6. Entry points (``quicksand.images`` group) — installed image packages
+7. Schemeless OCI registry fallback (e.g. ``python:3.12-slim``,
+   ``ghcr.io/org/app:v1``, or bare ``alpine`` -> Docker Hub ``library/alpine:latest``)
+8. Error
 """
 
 from __future__ import annotations
@@ -263,7 +269,7 @@ class PackagedImageProvider:
         self.images_dir = images_dir
         self.require_manifest = require_manifest
 
-    def resolve(self, arch: str | None = None) -> ResolvedImage:
+    def resolve(self, arch: str | None = None, *, allow_auto_install: bool = True) -> ResolvedImage:
         """Resolve the bundled image for *arch* (defaults to host arch)."""
         return resolve_packaged_image(
             self.name,
@@ -271,6 +277,7 @@ class PackagedImageProvider:
             self.images_dir,
             arch=arch,
             require_manifest=self.require_manifest,
+            allow_auto_install=allow_auto_install,
         )
 
 
@@ -281,6 +288,7 @@ def resolve_packaged_image(
     *,
     arch: str | None = None,
     require_manifest: bool = False,
+    allow_auto_install: bool = True,
 ) -> ResolvedImage:
     """Resolve a packaged rootfs image at ``images/<arch>/image.qcow2``.
 
@@ -311,7 +319,7 @@ def resolve_packaged_image(
         return sorted(found)
 
     available = _list_available()
-    if image_path is None and not available and resolved_arch == host_arch:
+    if allow_auto_install and image_path is None and not available and resolved_arch == host_arch:
         from .._auto_install import auto_install_images
 
         if auto_install_images(package_name, images_dir):
@@ -497,9 +505,30 @@ def _verify_manifest_digests(candidate: ResolvedImage, manifest: SaveManifest) -
     return err
 
 
-def _is_explicit_path(image: str) -> bool:
-    """True when *image* specifies a filesystem path rather than a bare store name."""
-    return image in (".", "..") or "/" in image or "\\" in image or Path(image).is_absolute()
+def _is_filesystem_path(image: str) -> bool:
+    """True when *image* is unambiguously a local filesystem path (never an OCI ref)."""
+    if not image:
+        return False
+    if image in (".", ".."):
+        return True
+    if image.startswith(("./", "../", "/", "~", ".\\", "..\\", "\\")):
+        return True
+    if "\\" in image:
+        return True
+    if len(image) >= 3 and image[0].isalpha() and image[1] == ":" and image[2] in ("/", "\\"):
+        return True
+    return Path(image).is_absolute()
+
+
+def _is_bare_store_name(image: str) -> bool:
+    """True when *image* can match a single-segment save, local image, or entry point."""
+    return (
+        bool(image)
+        and not _is_filesystem_path(image)
+        and "/" not in image
+        and ":" not in image
+        and "@" not in image
+    )
 
 
 def local_image_search_dirs() -> list[Path]:
@@ -572,24 +601,46 @@ class ImageResolver:
         """Resolve an image reference to concrete paths.
 
         Args:
-            image: Image name (``"ubuntu"``), ``docker://...`` OCI reference,
-                local image name, save name, or filesystem path.
+            image: OCI reference (``"python:3.12-slim"``, ``"ghcr.io/org/app:v1"``,
+                ``"docker://..."``, ``"oci://..."``), PyPI image package
+                (``"pypi://quicksand-alpine"``), installed/local image name
+                (``"ubuntu"``), save name, or filesystem path.
             arch: Force a specific image architecture (e.g. ``"amd64"``).
                   When set, the sandbox will use TCG emulation if the host
                   architecture differs.
         """
-        # 0. Direct OCI registry reference (docker://...) — pulled & converted
-        #    without Docker into ~/.quicksand/cache/oci/images/<digest>/.
-        if image.startswith("docker://"):
-            from .oci import pull_oci_image
+        from .oci import OciImageNotFoundError, is_oci_ref, parse_oci_ref, pull_oci_image
+        from .pypi import is_pypi_ref, parse_pypi_ref, pull_pypi_image
 
+        # 0a. Explicit OCI scheme (docker:// or oci://) — always pulls from the
+        #     registry, bypassing local saves, local images, and packages.
+        if is_oci_ref(image):
             logger.info("Resolving OCI image without Docker: %s", image)
             cached_dir = pull_oci_image(image, arch=arch)
             return self._resolve_local_image(cached_dir, arch=arch)
 
+        # 0b. Explicit PyPI scheme (pypi://<pkg>[==<ver>]) — uses the installed
+        #     package when matching, otherwise downloads and caches the wheel
+        #     without mutating the active Python environment.
+        if is_pypi_ref(image):
+            parsed_pypi = parse_pypi_ref(image)
+            installed = self._resolve_installed_pypi_package(
+                parsed_pypi.package, version=parsed_pypi.version, arch=arch
+            )
+            if installed is not None:
+                if arch is not None:
+                    host_arch = _detect_architecture()
+                    image_arch = Architecture.from_str(arch).image_arch
+                    if image_arch != host_arch.image_arch:
+                        installed = dataclasses.replace(installed, guest_arch=image_arch)
+                return installed
+            logger.info("Resolving PyPI image wheel: %s", image)
+            cached_dir = pull_pypi_image(image, arch=arch)
+            return self._resolve_local_image(cached_dir, arch=arch)
+
         # 1. Explicit filesystem path (save or local image) always takes
-        #    priority over named stores, and path-like arguments never fall
-        #    through to named save/image/package lookups.
+        #    priority over named stores, and unambiguous filesystem paths never
+        #    fall through to named stores or OCI registries.
         explicit = Path(image)
         if explicit.is_file() and explicit.name.endswith((".tar.gz", ".tar")):
             raise RuntimeError(
@@ -606,7 +657,7 @@ class ImageResolver:
                 logger.info("Found local image directory: %s", explicit)
                 return self._resolve_local_image(explicit, arch=arch)
 
-        if not _is_explicit_path(image):
+        if _is_bare_store_name(image):
             # 2-3. Named saves: workspace store, global store
             save_dir = self._find_save_dir(image)
             if save_dir is not None:
@@ -644,13 +695,45 @@ class ImageResolver:
                         result = dataclasses.replace(result, guest_arch=image_arch)
                 return result
 
-        # 7. Fail
+        # 7. Schemeless OCI fallback (e.g. "python:3.12-slim", "ghcr.io/org/app:v1",
+        #    or bare "alpine" -> Docker Hub library/alpine:latest). Explicit
+        #    filesystem paths and invalid OCI refs never hit the network.
+        if not _is_filesystem_path(image):
+            try:
+                parsed_oci = parse_oci_ref(image)
+            except ValueError:
+                parsed_oci = None
+            if parsed_oci is not None:
+                logger.info("Resolving OCI image without Docker: %s", image)
+                try:
+                    cached_dir = pull_oci_image(image, arch=arch)
+                except OciImageNotFoundError as exc:
+                    auth_hint = (
+                        " (HTTP 401; if this is a private registry image, configure credentials "
+                        "in ~/.docker/config.json)"
+                        if exc.status_code == 401
+                        else ""
+                    )
+                    raise RuntimeError(
+                        f"Image not found: '{image}'\n"
+                        f"Not a save, a local image, an installed image package, or an OCI "
+                        f"registry image ({parsed_oci.registry}/{parsed_oci.repository}:"
+                        f"{parsed_oci.reference}){auth_hint}.\n"
+                        f"Install a packaged image with:  quicksand install {image}\n"
+                        f"Or build one from a Dockerfile with:\n"
+                        f"  quicksand dev build-image <Dockerfile> --name {image}"
+                    ) from exc
+                return self._resolve_local_image(cached_dir, arch=arch)
+
+        # 8. Fail
         raise RuntimeError(
             f"Image not found: '{image}'\n"
             f"Not a save, a local image, or an installed image package.\n"
-            f"Install a packaged image with:  quicksand install {image}\n"
-            f"Or build one from a Docker image or Dockerfile with:\n"
-            f"  quicksand dev build-image <docker-tag-or-Dockerfile> --name {image}"
+            f"Pass an OCI reference (e.g. python:3.12-slim or ghcr.io/org/app:v1),\n"
+            f"a PyPI package (e.g. pypi://quicksand-alpine),\n"
+            f"install a packaged image with:  quicksand install {image}\n"
+            f"or build one from a Dockerfile with:\n"
+            f"  quicksand dev build-image <Dockerfile> --name {image}"
         )
 
     # =================================================================
@@ -887,7 +970,7 @@ class ImageResolver:
         if is_local_image_dir(explicit):
             logger.info("Found local image directory: %s", explicit)
             return explicit
-        if _is_explicit_path(image):
+        if not _is_bare_store_name(image):
             return None
         found = find_local_image_dir(image)
         if found is not None:
@@ -1006,6 +1089,39 @@ class ImageResolver:
                 continue
         if last_error is not None:
             raise last_error
+        return None
+
+    @classmethod
+    def _resolve_installed_pypi_package(
+        cls, package: str, *, version: str | None = None, arch: str | None = None
+    ) -> ResolvedImage | None:
+        """Look up an already-installed ``quicksand.images`` provider by PyPI distribution name."""
+        from .pypi import _normalize_package_name
+
+        for ep in entry_points(group="quicksand.images"):
+            dist = ep.dist
+            if dist is None or _normalize_package_name(dist.name) != package:
+                continue
+            if version is not None and dist.version != version:
+                continue
+            try:
+                provider = ep.load()
+                if isinstance(provider, PackagedImageProvider):
+                    result = provider.resolve(arch=arch, allow_auto_install=False)
+                else:
+                    result = provider.resolve(arch=arch)
+                if result.name != ep.name or result.source != "package":
+                    result = dataclasses.replace(result, name=ep.name, source="package")
+                logger.info("Resolved pypi://%s via installed entry point: %s", package, ep.name)
+                return result
+            except Exception:
+                logger.debug(
+                    "Installed package %s could not resolve arch=%s; falling back to PyPI cache",
+                    package,
+                    arch,
+                    exc_info=True,
+                )
+                return None
         return None
 
     @classmethod

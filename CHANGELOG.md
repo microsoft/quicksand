@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ## [Unreleased]
 
 ### Added
+- **quicksand-core / quick-sandbox:** Improved OCI and PyPI image ergonomics:
+  - Schemeless OCI references (`Sandbox(image="python:3.12-slim")`, `Sandbox(image="ghcr.io/org/app:v1")`, `Sandbox(image="alpine")`) now resolve automatically against OCI registries when no local save, local image, or installed package matches (unambiguous filesystem paths like `./foo` or `/abs/path` never fall back to OCI).
+  - Added the `oci://` scheme alongside `docker://` to explicitly force OCI registry resolution and bypass local stores.
+  - Added the `pypi://<package>[==<version>]` scheme (`PypiImageRef`, `is_pypi_ref`, `parse_pypi_ref`, `pull_pypi_image`) to boot packaged PyPI images on demand (using an already-installed matching package first, or downloading and caching the wheel into `~/.quicksand/cache/pypi/` without modifying the active Python environment).
 - **quicksand-core:** Added `PackagedImageProvider`, eliminating boilerplate `ImageProvider` subclasses across all 6 shipped image packages and `quicksand dev scaffold`.
 
 ### Changed

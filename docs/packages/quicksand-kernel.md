@@ -58,7 +58,7 @@ The build is a three-stage Dockerfile under `quicksand_kernel/docker/`. Stage 1 
 
 ## Status
 
-This package is the shared boot path for all shipped and local pristine images (`quicksand dev build-image <source> --name <name>`) as well as Dockerless OCI images (`Sandbox(image="docker://alpine:3.23")`). For `docker://` references, `quicksand-core` pulls OCI layers directly over HTTPS, merges whiteouts in Python, and boots this initramfs once with `quicksand.mkfs=1` to format and populate an ext4 `image.qcow2` via the bundled `/sbin/mke2fs` without needing Docker on the host. The guest agent in the initramfs mounts shares, grows the root filesystem, and syncs through syscalls, and runs argv commands without a shell, so a pristine image needs no tooling at all.
+This package is the shared boot path for all shipped and local pristine images (`quicksand dev build-image <source> --name <name>`) as well as Dockerless OCI images (`Sandbox(image="alpine:3.23")`). For OCI references, `quicksand-core` pulls OCI layers directly over HTTPS, merges whiteouts in Python, and boots this initramfs once with `quicksand.mkfs=1` to format and populate an ext4 `image.qcow2` via the bundled `/sbin/mke2fs` without needing Docker on the host. The guest agent in the initramfs mounts shares, grows the root filesystem, and syncs through syscalls, and runs argv commands without a shell, so a pristine image needs no tooling at all.
 
 ## License
 

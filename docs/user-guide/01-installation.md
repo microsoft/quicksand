@@ -54,12 +54,12 @@ That's enough to start using Quicksand:
 from quicksand import Sandbox
 
 # Boot any OCI registry image without Docker
-async with Sandbox(image="docker://python:3.12-slim") as sb:
+async with Sandbox(image="python:3.12-slim") as sb:
     result = await sb.execute("python3 --version")
     print(result.stdout)
 
-# Or boot an offline pre-built base image
-async with Sandbox(image="ubuntu") as sb:
+# Or boot a pre-built PyPI image on demand (or pre-installed)
+async with Sandbox(image="pypi://quicksand-alpine") as sb:
     result = await sb.execute("echo hello")
     print(result.stdout)
 ```
@@ -99,7 +99,7 @@ import asyncio
 from quicksand import Sandbox
 
 async def main():
-    async with Sandbox(image="docker://alpine:3.23") as sb:
+    async with Sandbox(image="alpine:3.23") as sb:
         result = await sb.execute("uname -a")
         print(result.stdout)
 

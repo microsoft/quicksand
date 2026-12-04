@@ -12,14 +12,14 @@ Install Quicksand directly from PyPI (bundled QEMU and `quicksand-kernel` are in
 pip install quick-sandbox
 ```
 
-Prefix an OCI image reference with `docker://` when passing it to `Sandbox` or `quicksand run`:
+Pass any OCI image reference directly to `Sandbox` or `quicksand run` (no `docker://` prefix needed):
 
 ```python
 import asyncio
 from quicksand import Sandbox
 
 async def main():
-    async with Sandbox(image="docker://python:3.12-slim") as sb:
+    async with Sandbox(image="python:3.12-slim") as sb:
         result = await sb.execute("python3 --version")
         print(result.stdout)  # Python 3.12.x
 
@@ -29,7 +29,7 @@ asyncio.run(main())
 Or launch an interactive shell from the CLI:
 
 ```bash
-quicksand run docker://alpine:3.23
+quicksand run alpine:3.23
 ```
 
 ### What happens on boot
@@ -45,16 +45,19 @@ Subsequent launches reuse the cached disk with copy-on-write overlays. For `pyth
 
 ### Supported references
 
-| Reference | Registry & Repository |
-|-----------|-----------------------|
-| `docker://alpine:3.23` | Docker Hub `library/alpine:3.23` |
-| `docker://python:3.12-slim` | Docker Hub `library/python:3.12-slim` |
-| `docker://ghcr.io/org/app:v1` | GitHub Container Registry |
-| `docker://mcr.microsoft.com/dotnet/runtime:8.0` | Microsoft Container Registry |
-| `docker://alpine@sha256:...` | Digest-pinned (zero network calls once cached) |
+| Reference | Source |
+|-----------|--------|
+| `alpine:3.23` | Docker Hub `library/alpine:3.23` |
+| `python:3.12-slim` | Docker Hub `library/python:3.12-slim` |
+| `ghcr.io/org/app:v1` | GitHub Container Registry |
+| `mcr.microsoft.com/dotnet/runtime:8.0` | Microsoft Container Registry |
+| `alpine@sha256:...` | Digest-pinned (zero network calls once cached) |
+| `oci://alpine` / `docker://alpine` | Explicit OCI scheme (bypasses any local save, local image, or installed package named `alpine`) |
+| `pypi://quicksand-alpine` | Pre-built PyPI image package (uses installed package if matching, otherwise downloads and caches the wheel in `~/.quicksand/cache/pypi/` without modifying your virtualenv) |
+| `pypi://quicksand-alpine==0.11.1` | Version-pinned PyPI image package |
 
 ::: tip Offline and deterministic runs
-Pinning a manifest digest (`docker://alpine@sha256:...`) skips registry checks completely once the image is in `~/.quicksand/cache/oci/`. For tag references, if the registry cannot be reached, Quicksand falls back to the last cached digest for that tag.
+Pinning a manifest digest (`alpine@sha256:...`) skips registry checks completely once the image is in `~/.quicksand/cache/oci/`. For tag references, if the registry cannot be reached, Quicksand falls back to the last cached digest for that tag. Similarly, `pypi://` refs with an exact version pin (`==`) hit `~/.quicksand/cache/pypi/` offline once cached.
 :::
 
 ### Private registries
@@ -67,7 +70,7 @@ Container images do not need a shell, init system, `sudo`, or guest utilities:
 
 - **Direct argv execution**: pass a `list[str]` to `execute()` to run binaries directly without `/bin/sh`:
   ```python
-  async with Sandbox(image="docker://gcr.io/distroless/python3-debian12") as sb:
+  async with Sandbox(image="gcr.io/distroless/python3-debian12") as sb:
       result = await sb.execute(["/usr/bin/python3", "-c", "print(2 + 2)"])
       print(result.stdout)  # 4
   ```
@@ -76,15 +79,16 @@ Container images do not need a shell, init system, `sudo`, or guest utilities:
 
 ### Pre-pulling from Python
 
-To pull and cache an OCI image ahead of time (or inspect parsed references), use the helpers exported from `quicksand`:
+To pull and cache an OCI or PyPI image ahead of time (or inspect parsed references), use the helpers exported from `quicksand`:
 
 ```python
-from quicksand import is_oci_ref, parse_oci_ref, pull_oci_image
+from quicksand import parse_oci_ref, pull_oci_image, parse_pypi_ref, pull_pypi_image
 
-ref = parse_oci_ref("docker://python:3.12-slim")
+ref = parse_oci_ref("python:3.12-slim")
 print(ref.registry, ref.repository, ref.tag)
 
-image_dir = pull_oci_image("docker://python:3.12-slim")
+image_dir = pull_oci_image("python:3.12-slim")
+pypi_dir = pull_pypi_image("pypi://quicksand-alpine")
 ```
 
 ## Build from a Local Dockerfile
@@ -118,9 +122,21 @@ quicksand run my-app
 
 Local images are stored in `~/.quicksand/images/<name>/` (or `<workspace>/.quicksand/images/<name>/` with `--workspace`). List or remove them with `quicksand list` and `quicksand clean <name>`.
 
-## Distributing Images as Python Packages
+## OCI Registry vs. PyPI Image Package
 
-To publish a reusable image as a pip-installable package discovered automatically via entry points, scaffold one with:
+In most cases, **using an OCI container image directly is the best default**:
+
+- **Use an OCI / Docker image directly** (`Sandbox(image="python:3.12-slim")`, `Sandbox(image="ghcr.io/org/app:v1")`) when:
+  - Your image already lives on Docker Hub, GHCR, MCR, ECR, or a private container registry.
+  - The image is large (>100 MB, such as browsers, desktop stacks, or ML toolchains) — PyPI enforces a 100 MB wheel size limit.
+  - You want zero Python packaging overhead and standard container CI / registry auth.
+
+- **Package a Dockerfile as a PyPI wheel** (`pip install my-image` or `Sandbox(image="pypi://my-image")`) when:
+  - **Instant, offline-ready first boot:** The wheel bundles the pre-built ext4 `image.qcow2`, skipping OCI layer downloads and first-boot `mke2fs` conversion completely.
+  - **Lock the VM image inside `pyproject.toml` / `uv.lock`:** A Python library, agent, or benchmark can declare its exact VM environment as a normal Python dependency with no container registry to operate or authenticate against.
+  - **Ship a custom Python API alongside the image:** A wheel can bundle a tailored `Sandbox` subclass (like `AlpineDesktopSandbox`, `AgentSandbox`, or `CuaSandbox`) with custom helpers and defaults versioned in lockstep with the VM disk.
+
+To scaffold a publishable image package:
 
 ```bash
 quicksand dev scaffold quicksand-mylinux --from ubuntu:24.04

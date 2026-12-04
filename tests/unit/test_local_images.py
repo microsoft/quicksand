@@ -213,9 +213,57 @@ class TestResolverLocalImages:
         assert resolved.chain[-1] == save_dir / FilePatterns.OVERLAYS_DIR / "0.qcow2"
         assert resolved.chain[0] == image_dir / "image.qcow2"
 
-    def test_unknown_image_error_mentions_build_image(self, home, workspace):
+    def test_unknown_image_error_mentions_build_image(self, home, workspace, monkeypatch):
+        from quicksand_core.qemu.oci import OciImageNotFoundError
+
+        def _not_found(ref, **kwargs):
+            raise OciImageNotFoundError(f"not found: {ref}")
+
+        monkeypatch.setattr("quicksand_core.qemu.oci.pull_oci_image", _not_found)
         with pytest.raises(RuntimeError, match="quicksand dev build-image"):
             ImageResolver().resolve("does-not-exist")
+
+    def test_explicit_filesystem_path_never_falls_back_to_oci(self, home, workspace, monkeypatch):
+        def _boom(*args, **kwargs):
+            raise AssertionError("pull_oci_image should not be called for filesystem paths")
+
+        monkeypatch.setattr("quicksand_core.qemu.oci.pull_oci_image", _boom)
+        for path_ref in ("./missing-save", "../missing-save", "/nonexistent/path", "~/missing"):
+            with pytest.raises(RuntimeError, match="Image not found"):
+                ImageResolver().resolve(path_ref)
+
+    def test_schemeless_and_explicit_oci_resolution_precedence(
+        self, home, workspace, fake_kernel, monkeypatch
+    ):
+        local_dir = _write_local_image(home, "alpine")
+        oci_dir = _write_local_image(home, "oci-cached")
+        calls: list[str] = []
+
+        def _fake_pull(ref, **kwargs):
+            calls.append(ref)
+            return oci_dir
+
+        monkeypatch.setattr("quicksand_core.qemu.oci.pull_oci_image", _fake_pull)
+
+        # Bare name prefers local image before falling back to OCI
+        resolved_local = ImageResolver().resolve("alpine")
+        assert resolved_local.chain == [local_dir / "image.qcow2"]
+        assert calls == []
+
+        # Explicit oci:// and docker:// bypass local stores
+        resolved_oci = ImageResolver().resolve("oci://alpine")
+        assert resolved_oci.chain == [oci_dir / "image.qcow2"]
+        assert calls == ["oci://alpine"]
+
+        # Tagged or namespaced schemeless ref goes straight to OCI
+        resolved_tag = ImageResolver().resolve("python:3.12-slim")
+        assert resolved_tag.chain == [oci_dir / "image.qcow2"]
+        assert calls == ["oci://alpine", "python:3.12-slim"]
+
+        # Unmatched bare name falls back to OCI (Docker Hub library/<name>:latest)
+        resolved_bare = ImageResolver().resolve("busybox")
+        assert resolved_bare.chain == [oci_dir / "image.qcow2"]
+        assert calls == ["oci://alpine", "python:3.12-slim", "busybox"]
 
 
 class TestKernelProviderResolution:

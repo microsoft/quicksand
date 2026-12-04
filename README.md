@@ -57,14 +57,14 @@ pip install quicksand-core quicksand-kernel
 
 ### Boot any container image without Docker or root
 
-Boot any container image from Docker Hub, GHCR, or any OCI registry:
+Boot any container image from Docker Hub, GHCR, or any OCI registry directly (no `docker://` prefix required; `oci://` and `docker://` are also accepted to bypass local names):
 
 ```python
 import asyncio
 from quicksand import Sandbox
 
 async def main():
-    async with Sandbox(image="docker://python:3.12-slim") as sb:
+    async with Sandbox(image="python:3.12-slim") as sb:
         result = await sb.execute("python3 --version")
         print(result.stdout)
 
@@ -74,18 +74,25 @@ asyncio.run(main())
 Or open an interactive shell from the terminal:
 
 ```bash
-quicksand run docker://alpine:3.23
+quicksand run alpine:3.23
 ```
 
 Distroless and `scratch` images without `/bin/sh` work too by passing an argument list to `execute()`:
 
 ```python
-async with Sandbox(image="docker://gcr.io/distroless/python3-debian12") as sb:
+async with Sandbox(image="gcr.io/distroless/python3-debian12") as sb:
     result = await sb.execute(["/usr/bin/python3", "-c", "print('hi')"])
     print(result.stdout)
 ```
 
-See the [Docker & OCI Images guide](docs/user-guide/docker-images.md) for custom Dockerfiles and registry auth.
+You can also boot pre-built PyPI image packages on demand with `pypi://` (cached under `~/.quicksand/cache/pypi/` without modifying your virtualenv):
+
+```python
+async with Sandbox(image="pypi://quicksand-alpine") as sb:
+    result = await sb.execute("cat /etc/os-release")
+```
+
+See the [Docker & OCI Images guide](docs/user-guide/docker-images.md) for custom Dockerfiles, registry auth, and when to use OCI images directly vs. PyPI image packages.
 
 ### Pre-built images & running commands
 
@@ -192,8 +199,8 @@ Here are the main `Sandbox` configuration options:
 
 ```python
 Sandbox(
-    # docker:// OCI ref, local/packaged image name, or save name
-    image="docker://python:3.12-slim",
+    # OCI ref (python:3.12-slim, oci://..., docker://...), pypi:// package, local/installed image, or save name
+    image="python:3.12-slim",
     # Guest RAM (default: "512M")
     memory="2G",
     # Virtual CPU cores (default: 1)

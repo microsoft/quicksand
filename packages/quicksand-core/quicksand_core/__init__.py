@@ -45,7 +45,13 @@ from .qemu.arch import (
 )
 from .qemu.image_resolver import PackagedImageProvider, resolve_packaged_image
 from .qemu.installer import ensure_runtime, install_qemu
-from .qemu.oci import OciImageRef, is_oci_ref, parse_oci_ref, pull_oci_image
+from .qemu.oci import (
+    OciImageNotFoundError,
+    OciImageRef,
+    is_oci_ref,
+    parse_oci_ref,
+    pull_oci_image,
+)
 from .qemu.platform import (
     PlatformConfig,
     RuntimeInfo,
@@ -56,6 +62,7 @@ from .qemu.platform import (
     get_runtime,
     is_runtime_available,
 )
+from .qemu.pypi import PypiImageRef, is_pypi_ref, parse_pypi_ref, pull_pypi_image
 from .sandbox import ExecuteResult, Sandbox, SandboxConfig, SandboxConfigParams, SandboxUser
 
 __all__ = [  # noqa: RUF022
@@ -78,10 +85,16 @@ __all__ = [  # noqa: RUF022
     # Save
     "SaveManifest",
     # Dockerless OCI images
+    "OciImageNotFoundError",
     "OciImageRef",
     "is_oci_ref",
     "parse_oci_ref",
     "pull_oci_image",
+    # PyPI image wheels
+    "PypiImageRef",
+    "is_pypi_ref",
+    "parse_pypi_ref",
+    "pull_pypi_image",
     # Runtime management
     "get_runtime",
     "RuntimeInfo",

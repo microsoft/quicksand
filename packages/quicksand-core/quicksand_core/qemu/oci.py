@@ -49,12 +49,27 @@ from .platform import get_platform_config_for_arch, get_runtime
 logger = logging.getLogger("quicksand.oci")
 
 OCI_REF_PREFIX = "docker://"
+OCI_REF_PREFIXES = ("docker://", "oci://")
 
 _DOCKER_HUB_REGISTRY = "registry-1.docker.io"
 _DOCKER_HUB_ALIASES = frozenset({"docker.io", "index.docker.io", _DOCKER_HUB_REGISTRY})
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_REGISTRY_RE = re.compile(
+    r"^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::([0-9]{1,5}))?$"
+)
+_REPO_SEGMENT_RE = re.compile(r"^[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*$")
+_TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _WWW_AUTH_PARAM_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_-]*)="((?:\\.|[^"\\])*)"')
+
+
+class OciImageNotFoundError(RuntimeError):
+    """Raised when an OCI registry reports an image or manifest is not found."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
 
 _MEDIA_OCI_INDEX = "application/vnd.oci.image.index.v1+json"
 _MEDIA_DOCKER_LIST = "application/vnd.docker.distribution.manifest.list.v2+json"
@@ -83,8 +98,8 @@ _DEFAULT_MAX_OCI_BYTES = 16 * 1024 * 1024 * 1024  # 16 GiB uncompressed cap
 
 
 def is_oci_ref(image: str) -> bool:
-    """Return True if *image* is a ``docker://...`` OCI image reference."""
-    return image.startswith(OCI_REF_PREFIX)
+    """Return True if *image* has an explicit OCI scheme (``docker://`` or ``oci://``)."""
+    return image.startswith(OCI_REF_PREFIXES)
 
 
 def default_oci_cache_dir() -> Path:
@@ -132,20 +147,36 @@ class OciImageRef:
 
 
 def parse_oci_ref(ref: str) -> OciImageRef:
-    """Parse a ``docker://...`` image reference into registry, repo, tag, digest.
+    """Parse an OCI image reference into registry, repo, tag, and digest.
 
-    Follows Docker / OCI canonicalization rules:
+    Accepts schemeless refs as well as explicit ``docker://`` and ``oci://``
+    prefixes, following Docker / OCI canonicalization rules:
 
-    - ``docker://alpine:3.23`` -> ``registry-1.docker.io``, ``library/alpine``, ``3.23``
-    - ``docker://alpine`` -> ``registry-1.docker.io``, ``library/alpine``, ``latest``
-    - ``docker://ghcr.io/org/app:v1`` -> ``ghcr.io``, ``org/app``, ``v1``
-    - ``docker://localhost:5000/img@sha256:...`` -> ``localhost:5000``, ``img``, digest
+    - ``alpine:3.23`` / ``docker://alpine:3.23`` -> ``registry-1.docker.io``, ``library/alpine``,
+      ``3.23``
+    - ``alpine`` -> ``registry-1.docker.io``, ``library/alpine``, ``latest``
+    - ``ghcr.io/org/app:v1`` / ``oci://ghcr.io/org/app:v1`` -> ``ghcr.io``, ``org/app``, ``v1``
+    - ``localhost:5000/img@sha256:...`` -> ``localhost:5000``, ``img``, digest
     """
-    if not is_oci_ref(ref):
-        raise ValueError(f"Expected a '{OCI_REF_PREFIX}' image reference, got {ref!r}")
-    body = ref[len(OCI_REF_PREFIX) :].strip()
+    body = ref
+    for prefix in OCI_REF_PREFIXES:
+        if body.startswith(prefix):
+            body = body[len(prefix) :]
+            break
+    body = body.strip()
     if not body:
         raise ValueError(f"Empty OCI image reference: {ref!r}")
+    if "://" in body:
+        raise ValueError(f"Unsupported scheme in OCI image reference: {ref!r}")
+    if any(ch.isspace() for ch in body):
+        raise ValueError(f"Whitespace is not allowed in OCI image reference: {ref!r}")
+    if (
+        body in (".", "..")
+        or body.startswith(("./", "../", "/", "~", "\\"))
+        or "\\" in body
+        or (len(body) >= 3 and body[0].isalpha() and body[1] == ":" and body[2] in ("/", "\\"))
+    ):
+        raise ValueError(f"Filesystem path is not an OCI image reference: {ref!r}")
 
     digest: str | None = None
     if "@" in body:
@@ -160,8 +191,14 @@ def parse_oci_ref(ref: str) -> OciImageRef:
     # registry hostname if it contains '.', ':', or equals 'localhost'.
     if "/" in body:
         first, rest = body.split("/", 1)
-        if "." in first or ":" in first or first == "localhost":
-            registry = first
+        if "." in first or ":" in first or first.lower() == "localhost":
+            reg_match = _REGISTRY_RE.match(first)
+            if not reg_match:
+                raise ValueError(f"Invalid registry in OCI image reference: {ref!r}")
+            port_str = reg_match.group(1)
+            if port_str is not None and not (1 <= int(port_str) <= 65535):
+                raise ValueError(f"Invalid registry port in OCI image reference: {ref!r}")
+            registry = first.lower()
             repo_and_tag = rest
         else:
             registry = _DOCKER_HUB_REGISTRY
@@ -176,15 +213,17 @@ def parse_oci_ref(ref: str) -> OciImageRef:
     tag: str | None = None
     if ":" in repo_and_tag:
         repository, tag = repo_and_tag.rsplit(":", 1)
-        if not tag or "/" in tag:
+        if not tag or "/" in tag or not _TAG_RE.match(tag):
             raise ValueError(f"Invalid tag in OCI image reference: {ref!r}")
     else:
         repository = repo_and_tag
         if digest is None:
             tag = "latest"
 
-    repository = repository.strip("/")
-    if not repository or ".." in repository.split("/"):
+    if not repository or repository.startswith("/") or repository.endswith("/"):
+        raise ValueError(f"Invalid repository in OCI image reference: {ref!r}")
+    segments = repository.split("/")
+    if any(not _REPO_SEGMENT_RE.match(seg) for seg in segments):
         raise ValueError(f"Invalid repository in OCI image reference: {ref!r}")
 
     if registry == _DOCKER_HUB_REGISTRY and "/" not in repository:
@@ -372,7 +411,13 @@ class _OciRegistryClient:
             inherit_client_auth=False,
         )
         try:
-            resp.raise_for_status()
+            try:
+                resp.raise_for_status()
+            except httpx.HTTPStatusError as e:
+                raise RuntimeError(
+                    f"OCI registry authentication failed at {realm} "
+                    f"(HTTP {e.response.status_code}); check credentials in ~/.docker/config.json"
+                ) from e
             payload = resp.json()
         finally:
             resp.close()
@@ -1097,7 +1142,7 @@ def pull_oci_image(
     http_client: httpx.Client | None = None,
     scheme: str | None = None,
 ) -> Path:
-    """Pull a ``docker://...`` OCI image without Docker and return its cached image dir.
+    """Pull an OCI image without Docker and return its cached image dir.
 
     The returned directory is a standard Quicksand local image directory
     (``manifest.json`` + ``image.qcow2``) cached under
@@ -1105,8 +1150,8 @@ def pull_oci_image(
     ``save()``/``restore()`` are instant.
 
     Args:
-        ref: OCI image reference starting with ``docker://`` (for example
-            ``"docker://alpine:3.23"`` or ``"docker://ghcr.io/org/app:v1"``).
+        ref: OCI image reference, either schemeless (``"alpine:3.23"``,
+            ``"ghcr.io/org/app:v1"``) or prefixed with ``docker://`` / ``oci://``.
         arch: Target guest architecture (``"amd64"`` or ``"arm64"``). Defaults
             to the host architecture.
         cache_root: Override cache directory (defaults to
@@ -1159,6 +1204,24 @@ def pull_oci_image(
                         tag_ptr,
                         cache_err,
                     )
+            raise RuntimeError(f"Failed to fetch OCI manifest for {ref}: {e}") from e
+        except httpx.HTTPStatusError as e:
+            status = e.response.status_code
+            if status == 404:
+                raise OciImageNotFoundError(
+                    f"OCI image not found for {ref}: HTTP 404",
+                    status_code=404,
+                ) from e
+            if status == 401:
+                if client._basic_auth is not None:
+                    raise RuntimeError(
+                        f"OCI registry authentication failed for {ref} (HTTP 401); "
+                        "check credentials in ~/.docker/config.json"
+                    ) from e
+                raise OciImageNotFoundError(
+                    f"OCI image not found or requires authentication for {ref}: HTTP 401",
+                    status_code=401,
+                ) from e
             raise RuntimeError(f"Failed to fetch OCI manifest for {ref}: {e}") from e
         except httpx.HTTPError as e:
             raise RuntimeError(f"Failed to fetch OCI manifest for {ref}: {e}") from e

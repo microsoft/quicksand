@@ -30,7 +30,7 @@ Implemented in `packages/quicksand-core/quicksand_core/qemu/oci.py`:
 
 ```mermaid
 flowchart LR
-    A["docker://python:3.12-slim"] --> B["OCI Distribution v2\n(httpx + Bearer auth)"]
+    A["python:3.12-slim"] --> B["OCI Distribution v2\n(httpx + Bearer auth)"]
     B --> C["Verify SHA-256 blobs\nin cache/oci/blobs/"]
     C --> D["Pure-Python layer\nmerger + whiteouts"]
     D --> E["One-shot VM\n(quicksand.mkfs=1)"]
@@ -39,7 +39,7 @@ flowchart LR
 
 ### 1. Registry fetch and authentication
 
-- `parse_oci_ref()` normalizes shorthand names following Docker rules (`docker://alpine:3.23` → `registry-1.docker.io/library/alpine:3.23`).
+- `parse_oci_ref()` accepts schemeless refs (`alpine:3.23`, `ghcr.io/org/app:v1`) as well as explicit `oci://` and `docker://` prefixes, normalizing shorthand names following Docker rules (`alpine:3.23` → `registry-1.docker.io/library/alpine:3.23`). All three forms share the same canonical cache key.
 - Requests OCI image indexes (`application/vnd.oci.image.index.v1+json`) and Docker manifest lists (`application/vnd.docker.distribution.manifest.list.v2+json`), selecting the matching `linux/amd64` or `linux/arm64` manifest.
 - Handles `WWW-Authenticate: Bearer` token exchange automatically, including optional basic auth from `~/.docker/config.json` (or `$DOCKER_CONFIG/config.json`).
 - Verifies every downloaded config and layer blob against its declared SHA-256 digest before moving it atomically into `~/.quicksand/cache/oci/blobs/sha256/`.
@@ -82,16 +82,22 @@ Because this runs under native hardware acceleration (`HVF`/`KVM`/`WHPX`), forma
 - Digest-pinned refs (`@sha256:...`) hit `images/<digest>/` directly with zero network calls.
 - Tag refs check the manifest digest with the registry and fall back to the recorded digest in `tags/` on network errors.
 
+## PyPI Image Cache (`pypi://`)
+
+Implemented in `packages/quicksand-core/quicksand_core/qemu/pypi.py`. When a caller passes `pypi://<package>[==<version>]`, Quicksand first checks whether a matching `quicksand.images` entry point is already installed in the active Python environment. If not (or if a different version or architecture is requested), `pull_pypi_image()` queries PEP 503 simple indexes (`PYPI_INDEX_URL`, `QUICKSAND_INDEX_URL`, or `QUICKSAND_PYPI_INDEX_URL`), prefers platform/arch-specific wheels over `any` stubs, verifies `#sha256=` and `image_sha256` digests, checks that `image.qcow2` is standalone (no backing file), and extracts it into `~/.quicksand/cache/pypi/<package>/<version>/<arch>/` without mutating the virtualenv.
+
 ## Image Resolution Order
 
 When `Sandbox(image=...)` resolves an image in `packages/quicksand-core/quicksand_core/qemu/image_resolver.py`, it checks sources in this order:
 
 | Priority | Form / Location | Description |
 |----------|----------------|-------------|
-| 0 | `docker://...` | Pulls/reuses OCI image via `pull_oci_image()` under `~/.quicksand/cache/oci/` |
-| 1 | Existing path on disk | Save directory or local image directory |
+| 0a | `docker://...` or `oci://...` | Pulls/reuses OCI image via `pull_oci_image()` under `~/.quicksand/cache/oci/` (bypasses local stores) |
+| 0b | `pypi://<pkg>[==<ver>]` | Uses installed entry point when matching, otherwise caches wheel via `pull_pypi_image()` under `~/.quicksand/cache/pypi/` |
+| 1 | Existing path on disk | Save directory or local image directory (unambiguous paths like `./foo` or `/abs/path` never fall back to OCI) |
 | 2 | `$CWD/.quicksand/sandboxes/<name>/` | Workspace-local saved sandbox |
 | 3 | `~/.quicksand/sandboxes/<name>/` | Global saved sandbox |
 | 4 | `$CWD/.quicksand/images/<name>/` | Workspace-local built image |
 | 5 | `~/.quicksand/images/<name>/` | Global built image (`quicksand dev build-image`) |
 | 6 | `quicksand.images` entry points | Installed Python image packages (`quicksand-alpine`, `quicksand-ubuntu`, etc.) |
+| 7 | Schemeless OCI fallback | Pulls from OCI registry (`python:3.12-slim`, `ghcr.io/org/app:v1`, or bare `alpine` → Docker Hub `library/alpine:latest`) |

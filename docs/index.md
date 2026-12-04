@@ -54,7 +54,7 @@ from quicksand import Sandbox, Mount
 async def main():
     # Pulls python:3.12-slim over HTTPS and boots it as an isolated Linux VM
     async with Sandbox(
-        image="docker://python:3.12-slim",
+        image="python:3.12-slim",
         mounts=[Mount(".", "/mnt/workspace")],  # Share your project into the VM
     ) as sb:
         result = await sb.execute("python3 --version && ls /mnt/workspace")

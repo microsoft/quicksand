@@ -43,11 +43,17 @@ from quicksand_core import (
     # Save and image config support
     SaveManifest,
     ImageConfig,
-    # Dockerless OCI (docker://)
+    # Dockerless OCI images
+    OciImageNotFoundError,
     OciImageRef,
     is_oci_ref,
     parse_oci_ref,
     pull_oci_image,
+    # PyPI image wheels
+    PypiImageRef,
+    is_pypi_ref,
+    parse_pypi_ref,
+    pull_pypi_image,
     # Image resolution
     ResolvedImage,
     # Runtime management
@@ -77,7 +83,7 @@ from quicksand_core import Sandbox
 
 async def main():
     # Boot any OCI registry image without Docker (requires quicksand-kernel)
-    async with Sandbox(image="docker://python:3.12-slim", memory="1G", cpus=2) as sb:
+    async with Sandbox(image="python:3.12-slim", memory="1G", cpus=2) as sb:
         result = await sb.execute("python3 --version")
         print(result.stdout)
 
@@ -86,7 +92,8 @@ asyncio.run(main())
 
 ## Features
 
-- **Zero-Docker OCI booting (`docker://`)**: Pulls OCI images directly over HTTPS from Docker Hub, GHCR, MCR, ECR, etc., merges layers in Python, and builds an ext4 rootfs via an ephemeral `quicksand-kernel` VM
+- **Zero-Docker OCI booting**: Pulls OCI images (`python:3.12-slim`, `ghcr.io/org/app:v1`, `oci://...`, `docker://...`) directly over HTTPS from Docker Hub, GHCR, MCR, ECR, etc., merges layers in Python, and builds an ext4 rootfs via an ephemeral `quicksand-kernel` VM
+- **On-demand PyPI image wheels (`pypi://`)**: Resolves `pypi://<package>[==<version>]` via installed packages or downloads and caches the wheel under `~/.quicksand/cache/pypi/` without modifying your virtualenv
 - **Real VM isolation**: Hypervisor-level isolation (KVM, HVF, WHPX)
 - **Cross-platform**: Linux, macOS, Windows
 - **Streaming commands**: Incremental stdin and output, with backpressure, EOF, and cancellation; direct argv execution for shell-less/distroless images
@@ -98,7 +105,7 @@ asyncio.run(main())
   - io_uring disk AIO (~50% lower latency on Linux)
   - IOThreads for better concurrent disk I/O (all platforms)
 
-All images booted with `quicksand-kernel` (including `docker://` OCI images
+All images booted with `quicksand-kernel` (including OCI images
 and current packaged images) automatically include streaming stdin,
 guest-user APIs, argv execution, and native mount/resize syscalls.
 

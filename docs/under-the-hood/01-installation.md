@@ -127,4 +127,4 @@ qemu-system-aarch64 \
 
 The `-drive` never points directly at the base qcow2. Quicksand creates a copy-on-write overlay on top of it (see [Save and Rollback](05-save-and-rollback.md)), so the base image is never modified.
 
-For `docker://` OCI images, Quicksand caches built pristine images under `~/.quicksand/cache/oci/` (see [Docker & OCI Images: Under the Hood](docker-images.md)).
+For OCI images, Quicksand caches built pristine images under `~/.quicksand/cache/oci/`; for `pypi://` image packages, wheels are cached under `~/.quicksand/cache/pypi/` (see [Docker & OCI Images: Under the Hood](docker-images.md)).

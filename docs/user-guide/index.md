@@ -17,7 +17,7 @@ Everything starts from a `Sandbox`:
 from quicksand import Sandbox
 
 # Boot any OCI container image directly (no Docker daemon or root required)
-async with Sandbox(image="docker://python:3.12-slim") as sb:
+async with Sandbox(image="python:3.12-slim") as sb:
     result = await sb.execute("python3 --version")
     print(result.stdout)
 ```
