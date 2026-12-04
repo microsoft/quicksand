@@ -10401,5 +10401,62 @@ func TestRound37QemuUnixSocketIdentityAndIngressGuestAddress(t *testing.T) {
 			t.Fatalf("expected canonical guest_address 10.0.2.20, got %q", okSpec.GuestAddr)
 		}
 	})
-}
 
+	t.Run("EngineReservesConfiguredGuestForwardAliasesOnly", func(t *testing.T) {
+		// Boot-time ingress targeting a configured guest-forward IP fails startup.
+		if _, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r38-boot-token",
+			Policy:        PolicyConfig{DefaultEgress: "deny"},
+			GuestForwards: []GuestForward{
+				{GuestIP: "10.0.2.101", GuestPort: 8081, HostAddr: "127.0.0.1", HostPort: 8082},
+			},
+			Ingress: []IngressSpec{
+				{ID: "bad-boot", HostAddr: "127.0.0.1", HostPort: 0, GuestAddr: "10.0.2.101", GuestPort: 8080, Protocol: "tcp"},
+			},
+		}, EngineOptions{SkipQemuLink: true}); err == nil {
+			t.Fatal("expected StartEngine to reject boot-time ingress targeting configured guest-forward IP 10.0.2.101")
+		}
+
+		// Live ingress rejects configured guest-forward IP 10.0.2.101, while allowing
+		// unconfigured alias 10.0.2.102.
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r38-live-token",
+			Policy:        PolicyConfig{DefaultEgress: "deny"},
+			GuestForwards: []GuestForward{
+				{GuestIP: "10.0.2.101", GuestPort: 8081, HostAddr: "127.0.0.1", HostPort: 8082},
+			},
+		}, EngineOptions{SkipQemuLink: true})
+		if err != nil {
+			t.Fatalf("StartEngine: %v", err)
+		}
+		defer eng.Close()
+
+		if _, err := eng.Ingress.Add(IngressSpec{
+			ID:        "bad-live",
+			HostAddr:  "127.0.0.1",
+			HostPort:  0,
+			GuestAddr: "10.0.2.101",
+			GuestPort: 8080,
+			Protocol:  "tcp",
+		}); err == nil {
+			t.Fatal("expected live Ingress.Add to reject configured guest-forward IP 10.0.2.101")
+		}
+
+		okSpec, err := eng.Ingress.Add(IngressSpec{
+			ID:        "ok-unclaimed",
+			HostAddr:  "127.0.0.1",
+			HostPort:  0,
+			GuestAddr: "10.0.2.102",
+			GuestPort: 8080,
+			Protocol:  "tcp",
+		})
+		if err != nil {
+			t.Fatalf("expected unconfigured alias 10.0.2.102 to succeed, got %v", err)
+		}
+		if okSpec.GuestAddr != "10.0.2.102" {
+			t.Fatalf("expected guest_address 10.0.2.102, got %q", okSpec.GuestAddr)
+		}
+	})
+}

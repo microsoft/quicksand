@@ -11,6 +11,7 @@ Usage:
 
 from __future__ import annotations
 
+import contextlib
 import platform
 import re
 import struct
@@ -131,14 +132,14 @@ def _detect_musl_libc(
     if not interp or "musl" not in Path(interp).name.lower():
         return None
     version: tuple[int, int] | None = None
-    try:
+    # Executing the musl loader can fail in restricted environments; returning
+    # ("musl", None) intentionally falls back to unversioned musllinux matching.
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
         proc = subprocess.run([interp], capture_output=True, text=True, timeout=5, check=False)
         for stream in (proc.stderr, proc.stdout):
             if m := _MUSL_VERSION_RE.search(stream or ""):
                 version = (int(m.group(1)), int(m.group(2)))
                 break
-    except (OSError, subprocess.SubprocessError):
-        pass
     return "musl", version
 
 

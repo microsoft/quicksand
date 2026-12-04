@@ -15,7 +15,6 @@ import json
 import logging
 import os
 import secrets
-import shutil
 import stat
 import subprocess
 import sys
@@ -744,8 +743,11 @@ class HostNetStack:
                 if stat.S_ISSOCK(st.st_mode) and (st.st_dev, st.st_ino) == socket_identity:
                     socket_path.unlink()
 
+        # Remove the fallback socket directory only if it is now empty so any
+        # replaced socket or unexpected file inside it is never deleted.
         if socket_temp_dir is not None:
-            shutil.rmtree(socket_temp_dir, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                socket_temp_dir.rmdir()
 
     # ------------------------------------------------------------------
     # Control API client

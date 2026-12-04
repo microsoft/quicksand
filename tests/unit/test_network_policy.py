@@ -3622,6 +3622,35 @@ class TestRound6Hardening:
         ):
             with pytest.raises(ValidationError):
                 IngressRule(guest_port=8000, guest_address=bad)
+            with pytest.raises(ValueError, match=r"Guest\.address"):
+                Forward(Host(8080), Guest(port=80, address=bad))
+
+        # Forward(Host, Guest) canonicalizes valid guest addresses too.
+        fwd_ok = Forward(Host(8080), Guest(80, " 10.0.2.20 "))
+        assert fwd_ok.guest.address == "10.0.2.20"
+
+        # SandboxConfig rejects ingress or host_forwards targeting a configured
+        # guest-forward alias (sidecar-owned), while allowing unconfigured aliases.
+        with pytest.raises(ValidationError, match=r"10\.0\.2\.101"):
+            SandboxConfig(
+                image="alpine",
+                port_forwards=[Forward(Guest(8081), Host(8082))],
+                network=NetworkPolicy([IngressRule(guest_address="10.0.2.101", guest_port=8080)]),
+            )
+        with pytest.raises(ValidationError, match=r"10\.0\.2\.101"):
+            SandboxConfig(
+                image="alpine",
+                port_forwards=[
+                    Forward(Guest(8081), Host(8082)),
+                    Forward(Host(18080), Guest(8080, "10.0.2.101")),
+                ],
+            )
+        # Without a guest-forward claiming 10.0.2.101, targeting 10.0.2.101 is allowed.
+        cfg_unclaimed = SandboxConfig(
+            image="alpine",
+            network=NetworkPolicy([IngressRule(guest_address="10.0.2.101", guest_port=8080)]),
+        )
+        assert cfg_unclaimed.network.ingress[0].guest_address == "10.0.2.101"
 
     @pytest.mark.skipif(
         sys.platform == "win32", reason="AF_UNIX unlink semantics differ on Windows"
@@ -3634,8 +3663,11 @@ class TestRound6Hardening:
         with tempfile.TemporaryDirectory(prefix="qs-ns-") as short_dir:
             sdir = Path(short_dir)
 
-            # (a) Unreplaced socket with matching (st_dev, st_ino) IS unlinked on stop().
-            owned_sock = sdir / "owned.sock"
+            # (a) Unreplaced socket with matching (st_dev, st_ino) IS unlinked on stop(),
+            #     and an empty fallback _socket_temp_dir IS removed via rmdir().
+            owned_dir = sdir / "owned-dir"
+            owned_dir.mkdir()
+            owned_sock = owned_dir / "n.sock"
             s1 = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
             try:
                 s1.bind(str(owned_sock))
@@ -3643,13 +3675,18 @@ class TestRound6Hardening:
                 stack1 = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path)
                 stack1._socket_path = owned_sock
                 stack1._socket_identity = (st1.st_dev, st1.st_ino)
+                stack1._socket_temp_dir = owned_dir
                 stack1.stop()
                 assert not owned_sock.exists()
+                assert not owned_dir.exists()
             finally:
                 s1.close()
 
-            # (b) Socket path replaced with a new Unix socket (different inode) is preserved.
-            replaced_sock = sdir / "replaced.sock"
+            # (b) Socket path replaced with a new Unix socket (different inode) is preserved
+            #     even when _socket_temp_dir is set (non-recursive rmdir leaves non-empty dir).
+            replaced_dir = sdir / "replaced-dir"
+            replaced_dir.mkdir()
+            replaced_sock = replaced_dir / "n.sock"
             s2 = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
             s3 = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
             try:
@@ -3663,7 +3700,9 @@ class TestRound6Hardening:
                 stack2 = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path)
                 stack2._socket_path = replaced_sock
                 stack2._socket_identity = (st2.st_dev, st2.st_ino)
+                stack2._socket_temp_dir = replaced_dir
                 stack2.stop()
+                assert replaced_dir.exists()
                 assert replaced_sock.exists()
                 st_after = os.lstat(replaced_sock)
                 assert (st_after.st_dev, st_after.st_ino) == (st3.st_dev, st3.st_ino)

@@ -379,26 +379,7 @@ class IngressRule(BaseModel):
     def _validate_guest_address(cls, v: str | None) -> str | None:
         if v is None:
             return None
-        addr = ipaddress.IPv4Address(v.strip())
-        network = ipaddress.IPv4Network(
-            f"{NetworkConstants.QEMU_SLIRP_GATEWAY}/{NetworkConstants.QEMU_SLIRP_NETMASK}",
-            strict=False,
-        )
-        if addr not in network or addr in (network.network_address, network.broadcast_address):
-            raise ValueError(
-                f"IngressRule guest_address must be a host address inside {network}, got {addr}"
-            )
-        canonical = str(addr)
-        reserved = {
-            NetworkConstants.QEMU_SLIRP_GATEWAY: "the virtual gateway",
-            NetworkConstants.QEMU_SLIRP_DNS: "the built-in DNS forwarder",
-            NetworkConstants.GUESTFWD_SMB_IP: "the internal SMB mount tunnel",
-        }
-        if canonical in reserved:
-            raise ValueError(
-                f"IngressRule guest_address {canonical} is reserved for {reserved[canonical]}"
-            )
-        return canonical
+        return _validate_guest_host_address(v, "IngressRule guest_address")
 
     @field_validator("allow_from")
     @classmethod
@@ -877,7 +858,7 @@ class Forward:
     def _validate_host_to_guest(src: Host, dst: Guest) -> None:
         _check_ipv4("Host.address", src.address, "when the host is the source (bind address)")
         if dst.address is not None:
-            _check_ipv4("Guest.address", dst.address, "when the guest is the destination")
+            dst.address = _validate_guest_host_address(dst.address, "Guest.address")
 
     @staticmethod
     def _validate_guest_to_host(src: Guest, dst: Host) -> None:
@@ -914,6 +895,29 @@ def _check_ipv4(name: str, value: str, context: str) -> ipaddress.IPv4Address:
         return ipaddress.IPv4Address(value)
     except ValueError as e:
         raise ValueError(f"{name} must be an IPv4 address {context}, got {value!r}") from e
+
+
+def _validate_guest_host_address(value: str, owner: str) -> str:
+    """Validate and canonicalize a guest destination IPv4 address for ingress/host forwards."""
+    try:
+        addr = ipaddress.IPv4Address(value.strip())
+    except ValueError as e:
+        raise ValueError(f"{owner} must be an IPv4 address, got {value!r}") from e
+    network = ipaddress.IPv4Network(
+        f"{NetworkConstants.QEMU_SLIRP_GATEWAY}/{NetworkConstants.QEMU_SLIRP_NETMASK}",
+        strict=False,
+    )
+    if addr not in network or addr in (network.network_address, network.broadcast_address):
+        raise ValueError(f"{owner} must be a host address inside {network}, got {addr}")
+    canonical = str(addr)
+    reserved = {
+        NetworkConstants.QEMU_SLIRP_GATEWAY: "the virtual gateway",
+        NetworkConstants.QEMU_SLIRP_DNS: "the built-in DNS forwarder",
+        NetworkConstants.GUESTFWD_SMB_IP: "the internal SMB mount tunnel",
+    }
+    if canonical in reserved:
+        raise ValueError(f"{owner} {canonical} is reserved for {reserved[canonical]}")
+    return canonical
 
 
 # =============================================================================
@@ -1552,8 +1556,10 @@ class SandboxConfig(BaseModel):
 
         smb_tunnel = (NetworkConstants.GUESTFWD_SMB_IP, NetworkConstants.GUESTFWD_SMB_PORT)
         seen: set[tuple[str, int]] = set()
+        guest_fwd_ips: set[str] = set()
         for f in guest_forwards:
             assert f.guest.address is not None  # filled in by Forward.__post_init__
+            guest_fwd_ips.add(f.guest.address)
             key = (f.guest.address, f.guest.port)
             if key == smb_tunnel:
                 raise ValueError(
@@ -1566,6 +1572,21 @@ class SandboxConfig(BaseModel):
                     "each guest address/port may be forwarded only once."
                 )
             seen.add(key)
+
+        for f in self.host_forwards:
+            if f.guest.address is not None and f.guest.address in guest_fwd_ips:
+                raise ValueError(
+                    f"Host-to-guest Forward targeting Guest {f.guest.address} conflicts with "
+                    f"Forward(Guest, Host) using {f.guest.address}; that address is owned by "
+                    "the sidecar."
+                )
+        for rule in self.network.ingress:
+            if rule.guest_address is not None and rule.guest_address in guest_fwd_ips:
+                raise ValueError(
+                    f"IngressRule guest_address {rule.guest_address} conflicts with "
+                    f"Forward(Guest, Host) using {rule.guest_address}; that address is owned by "
+                    "the sidecar."
+                )
         return self
 
     @property

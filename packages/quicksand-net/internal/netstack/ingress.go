@@ -203,9 +203,10 @@ func NewIngressManager(s *stack.Stack, nicID tcpip.NICID, guestIP netip.Addr, po
 }
 
 // SetReservedGuestAddrs overrides the stack-owned addresses inside the guest
-// subnet (gateway, DNS, SMB tunnel) that ingress rules may not target.
-func (m *IngressManager) SetReservedGuestAddrs(gatewayIP, dnsIP, smbIP netip.Addr) {
-	reserved := make(map[netip.Addr]string, 3)
+// subnet (gateway, DNS, SMB tunnel, and any configured guest-forward aliases)
+// that ingress rules may not target.
+func (m *IngressManager) SetReservedGuestAddrs(gatewayIP, dnsIP, smbIP netip.Addr, guestForwardIPs ...netip.Addr) {
+	reserved := make(map[netip.Addr]string, 3+len(guestForwardIPs))
 	for _, entry := range []struct {
 		addr   netip.Addr
 		reason string
@@ -216,6 +217,14 @@ func (m *IngressManager) SetReservedGuestAddrs(gatewayIP, dnsIP, smbIP netip.Add
 	} {
 		if entry.addr.Is4() && entry.addr != m.guestIP {
 			reserved[entry.addr] = entry.reason
+		}
+	}
+	for _, raw := range guestForwardIPs {
+		addr := raw.Unmap()
+		if addr.Is4() && addr != m.guestIP {
+			if _, exists := reserved[addr]; !exists {
+				reserved[addr] = "a configured guest forward"
+			}
 		}
 	}
 	m.mu.Lock()
