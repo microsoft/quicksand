@@ -231,7 +231,10 @@ class HostNetStack:
         self._policy_ingress: dict[str, IngressRule] = {}
         self._managed_policy_ids: set[str] = set()
         self._extra_ingress_dirty = False
-        self._uncertain_ingress_ids: set[str] = set()
+        # Tracks unacknowledged policy-managed ingress mutations as
+        # rule_id -> (expected_state, policy_generation) where expected_state is
+        # "present", "absent", or "fenced" (requiring observed_gen > op_gen).
+        self._uncertain_ingress_ops: dict[str, tuple[str, int]] = {}
         self._committed_policy_generation: int = 0
         self._attempted_policy_generation: int = 0
         self._pending_policies: dict[int, NetworkPolicy] = {}
@@ -269,7 +272,7 @@ class HostNetStack:
         ``quicksand-net``; call :meth:`refresh_policy` or :meth:`update_policy`
         to reconcile.
         """
-        if self._pending_policies or self._uncertain_ingress_ids:
+        if self._pending_policies or self._uncertain_ingress_ops:
             raise RuntimeError(
                 "Active network policy is unknown after an unacknowledged update; "
                 "await sb.network.refresh_policy() or sb.network.update(...) to reconcile."
@@ -683,8 +686,16 @@ class HostNetStack:
         committed = await self.get_policy_generation()
         self._apply_observed_generation(committed)
 
-    def _sync_policy_ingress_from_live(self, live_by_id: dict[str, IngressBinding]) -> None:
-        """Align cached policy-managed ingress rules with live sidecar bindings."""
+    def _sync_policy_ingress_from_live(
+        self, live_by_id: dict[str, IngressBinding], *, observed_gen: int
+    ) -> None:
+        """Align cached policy-managed ingress rules with live sidecar bindings.
+
+        Unacknowledged ingress operations stay marked uncertain until either
+        their intended live state is observed or live bindings are read at a
+        strictly newer sidecar policy generation that fences any delayed
+        same-generation mutation.
+        """
         reconciled: dict[str, IngressRule] = {}
         for rid, prev in self._policy_ingress.items():
             live = live_by_id.get(rid)
@@ -699,7 +710,14 @@ class HostNetStack:
             if live is not None:
                 reconciled[rid] = _rule_from_binding(live)
         self._policy_ingress = reconciled
-        self._uncertain_ingress_ids.clear()
+
+        for rid, (expected, op_gen) in list(self._uncertain_ingress_ops.items()):
+            if (
+                (op_gen > 0 and observed_gen > op_gen)
+                or (expected == "present" and rid in live_by_id)
+                or (expected == "absent" and rid not in live_by_id)
+            ):
+                del self._uncertain_ingress_ops[rid]
 
     async def refresh_policy(self) -> NetworkPolicy:
         """Query ``quicksand-net`` and reconcile local policy state (read-only).
@@ -707,19 +725,19 @@ class HostNetStack:
         Reconciles any unacknowledged policy generations via ``GET /policy``
         and refreshes policy-managed ingress bindings via ``GET /ingress``
         without mutating sidecar state. If an unacknowledged update with a
-        higher generation may still be in flight, :attr:`policy` remains
-        uncertain until that generation commits or a new :meth:`update_policy`
-        supersedes it.
+        higher generation or a same-generation ingress mutation may still be
+        in flight, :attr:`policy` remains uncertain until the intended state
+        is observed or a new :meth:`update_policy` fences it.
         """
         async with self._control_lock:
             observed = await self.get_policy_generation()
             self._apply_observed_generation(observed)
-            if self._managed_policy_ids or self._policy_ingress or self._uncertain_ingress_ids:
+            if self._managed_policy_ids or self._policy_ingress or self._uncertain_ingress_ops:
                 all_live = await self._list_all_ingress()
                 live_by_id = {
                     b.id: b for b in all_live if not b.id.startswith(_INTERNAL_INGRESS_PREFIX)
                 }
-                self._sync_policy_ingress_from_live(live_by_id)
+                self._sync_policy_ingress_from_live(live_by_id, observed_gen=observed)
                 self._policy = _with_ingress(self._policy, tuple(self._policy_ingress.values()))
             return self._policy
 
@@ -879,7 +897,7 @@ class HostNetStack:
             self._apply_observed_generation(next_gen)
             self._policy = _with_ingress(policy, tuple(self._policy_ingress.values()))
 
-            if self._managed_policy_ids or desired:
+            if self._managed_policy_ids or desired or self._uncertain_ingress_ops:
                 try:
                     # Re-read live bindings AFTER PUT /policy committed next_gen:
                     # because Go fences policy-managed POST/DELETE mutations under
@@ -892,7 +910,7 @@ class HostNetStack:
                         for b in post_fence_live
                         if not b.id.startswith(_INTERNAL_INGRESS_PREFIX)
                     }
-                    self._sync_policy_ingress_from_live(live_by_id)
+                    self._sync_policy_ingress_from_live(live_by_id, observed_gen=next_gen)
 
                     # Reconcile every managed policy ingress ID against the sidecar's
                     # post-fence live bindings so lost POST/DELETE acknowledgements or
@@ -916,16 +934,16 @@ class HostNetStack:
                             self._policy_ingress[old_id] = target_rule
                             continue
                         encoded = urllib.parse.quote(old_id, safe="")
-                        self._uncertain_ingress_ids.add(old_id)
+                        self._uncertain_ingress_ops[old_id] = ("absent", next_gen)
                         try:
                             await self._request(
                                 "DELETE",
                                 f"/ingress/{encoded}?policy_generation={next_gen}",
                             )
                         except _NetStackHTTPError:
-                            self._uncertain_ingress_ids.discard(old_id)
+                            self._uncertain_ingress_ops.pop(old_id, None)
                             raise
-                        self._uncertain_ingress_ids.discard(old_id)
+                        self._uncertain_ingress_ops.pop(old_id, None)
                         live_by_id.pop(old_id, None)
                         self._policy_ingress.pop(old_id, None)
                         if old_id not in desired:
@@ -954,7 +972,7 @@ class HostNetStack:
                         # ownership immediately so a later dynamic add_ingress(new_id) is
                         # never mistakenly deleted by policy reconciliation.
                         self._managed_policy_ids.add(new_id)
-                        self._uncertain_ingress_ids.add(new_id)
+                        self._uncertain_ingress_ops[new_id] = ("present", next_gen)
                         try:
                             await self._request(
                                 "POST",
@@ -967,9 +985,9 @@ class HostNetStack:
                             )
                         except _NetStackHTTPError:
                             self._managed_policy_ids.discard(new_id)
-                            self._uncertain_ingress_ids.discard(new_id)
+                            self._uncertain_ingress_ops.pop(new_id, None)
                             raise
-                        self._uncertain_ingress_ids.discard(new_id)
+                        self._uncertain_ingress_ops.pop(new_id, None)
                         self._policy_ingress[new_id] = new_rule
                     # Preserve declaration order in _policy_ingress.
                     self._policy_ingress = {
@@ -977,7 +995,7 @@ class HostNetStack:
                         for rid in desired
                         if rid in self._policy_ingress
                     }
-                    self._uncertain_ingress_ids.clear()
+                    self._uncertain_ingress_ops.clear()
                 except BaseException:
                     reordered = {
                         rid: self._policy_ingress[rid]
@@ -991,7 +1009,7 @@ class HostNetStack:
                     self._policy = _with_ingress(policy, tuple(self._policy_ingress.values()))
                     raise
             else:
-                self._uncertain_ingress_ids.clear()
+                self._uncertain_ingress_ops.clear()
 
             self._policy = policy
 
@@ -1004,7 +1022,7 @@ class HostNetStack:
             # caller-managed even if a previous cancelled update_policy() left
             # the same ID in _managed_policy_ids.
             self._managed_policy_ids.discard(binding.id)
-            self._uncertain_ingress_ids.discard(binding.id)
+            self._uncertain_ingress_ops.pop(binding.id, None)
             if self._policy_ingress.pop(binding.id, None) is not None:
                 self._policy = _with_ingress(self._policy, tuple(self._policy_ingress.values()))
             return binding
@@ -1015,6 +1033,7 @@ class HostNetStack:
         *,
         is_extra: bool,
         keep_ownership_tombstone: bool = False,
+        observed_gen: int = 0,
     ) -> None:
         """Remove a listener from local cached snapshots after confirmed deletion/absence.
 
@@ -1025,7 +1044,14 @@ class HostNetStack:
         an orphaned caller-managed listener.
         """
         removed = self._policy_ingress.pop(rule_id, None)
-        self._uncertain_ingress_ids.discard(rule_id)
+        pending_op = self._uncertain_ingress_ops.get(rule_id)
+        if not (
+            keep_ownership_tombstone
+            and pending_op is not None
+            and pending_op[0] in ("present", "fenced")
+            and (pending_op[1] <= 0 or observed_gen <= pending_op[1])
+        ):
+            self._uncertain_ingress_ops.pop(rule_id, None)
         if not keep_ownership_tombstone:
             self._managed_policy_ids.discard(rule_id)
         if is_extra:
@@ -1071,16 +1097,27 @@ class HostNetStack:
                         # _managed_policy_ids until a newer generation confirms absence
                         # or add_ingress() explicitly reclaims the ID.
                         self._clear_local_ingress_state(
-                            rule_id, is_extra=is_extra, keep_ownership_tombstone=True
+                            rule_id,
+                            is_extra=is_extra,
+                            keep_ownership_tombstone=True,
+                            observed_gen=gen,
                         )
                     raise
                 except BaseException:
                     if is_extra:
                         self._extra_ingress_dirty = True
                     if rule_id in self._managed_policy_ids or rule_id in self._policy_ingress:
-                        self._uncertain_ingress_ids.add(rule_id)
+                        existing = self._uncertain_ingress_ops.get(rule_id)
+                        if (
+                            existing is not None
+                            and existing[0] in ("present", "fenced")
+                            and existing[1] == gen
+                        ):
+                            self._uncertain_ingress_ops[rule_id] = ("fenced", gen)
+                        else:
+                            self._uncertain_ingress_ops[rule_id] = ("absent", gen)
                     raise
-            self._clear_local_ingress_state(rule_id, is_extra=is_extra)
+            self._clear_local_ingress_state(rule_id, is_extra=is_extra, observed_gen=gen)
 
     async def list_ingress(self) -> list[IngressBinding]:
         """Return active user-facing ingress listeners."""

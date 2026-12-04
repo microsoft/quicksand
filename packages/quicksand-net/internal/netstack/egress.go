@@ -1202,31 +1202,52 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 		return true
 	}
 
-	var resolvedAddrs []netip.Addr
+	resolvedCandidates := make([]dialCandidate, 0, len(addrs))
+	resolvedAddrs := make([]netip.Addr, 0, len(addrs))
 	for _, a := range addrs {
 		ip, ok := netip.AddrFromSlice(a.IP)
 		if !ok {
 			continue
 		}
-		resolvedAddrs = append(resolvedAddrs, ip.Unmap())
+		ip = ip.Unmap()
+		zone := ""
+		if ip.Is6() {
+			zone = a.Zone
+		}
+		resolvedCandidates = append(resolvedCandidates, dialCandidate{ip: ip, zone: zone})
+		resolvedAddrs = append(resolvedAddrs, ip)
 	}
-	h.ensureNAT64Discovery(dialCtx, resolvedAddrs)
 
-	var cidrCandidates []netip.Addr
+	attemptCtx, cancelAttempt := context.WithTimeout(dialCtx, h.upstreamDialTimeout)
+	defer cancelAttempt()
+	h.ensureNAT64Discovery(attemptCtx, resolvedAddrs)
+	if dialCtx.Err() != nil {
+		h.policy.RecordEvent(NetworkEvent{
+			Direction: "egress",
+			Protocol:  "tcp",
+			Target:    domain,
+			Port:      port,
+			Allowed:   false,
+			Reason:    "revoked by concurrent policy update",
+		})
+		return true
+	}
+
+	var cidrCandidates []dialCandidate
 	hasDomainCandidate := false
 	var blockedReason string
-	for _, ip := range resolvedAddrs {
-		if h.isGuestSubnetCandidate(ip) {
+	for _, cand := range resolvedCandidates {
+		if h.isGuestSubnetCandidate(cand.ip) {
 			blockedReason = "resolved IP falls inside reserved guest virtual subnet"
 			continue
 		}
-		candDec := h.policy.EvaluateDomainAndIP(domain, ip, "tcp", port)
+		candDec := h.policy.EvaluateDomainAndIP(domain, cand.ip, "tcp", port)
 		if !candDec.Allowed {
 			blockedReason = candDec.Reason
 			continue
 		}
 		if candDec.UninspectedCIDRAllow {
-			cidrCandidates = append(cidrCandidates, ip)
+			cidrCandidates = append(cidrCandidates, cand)
 		} else {
 			hasDomainCandidate = true
 		}
@@ -1234,9 +1255,7 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 
 	var lastDialErr error
 	portStr := strconv.Itoa(int(port))
-	attemptCtx, cancelAttempt := context.WithTimeout(dialCtx, h.upstreamDialTimeout)
-	defer cancelAttempt()
-	for _, ip := range cidrCandidates {
+	for idx, cand := range cidrCandidates {
 		if dialCtx.Err() != nil {
 			h.policy.RecordEvent(NetworkEvent{
 				Direction: "egress",
@@ -1252,7 +1271,7 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 			lastDialErr = attemptCtx.Err()
 			break
 		}
-		h.ensureNAT64Discovery(attemptCtx, []netip.Addr{ip})
+		h.ensureNAT64Discovery(attemptCtx, []netip.Addr{cand.ip})
 		if dialCtx.Err() != nil {
 			h.policy.RecordEvent(NetworkEvent{
 				Direction: "egress",
@@ -1268,11 +1287,11 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 			lastDialErr = attemptCtx.Err()
 			break
 		}
-		if h.isGuestSubnetCandidate(ip) {
+		if h.isGuestSubnetCandidate(cand.ip) {
 			blockedReason = "resolved IP falls inside reserved guest virtual subnet"
 			continue
 		}
-		liveDec := h.policy.EvaluateDomainAndIP(domain, ip, "tcp", port)
+		liveDec := h.policy.EvaluateDomainAndIP(domain, cand.ip, "tcp", port)
 		if !liveDec.Allowed || !liveDec.UninspectedCIDRAllow {
 			if liveDec.Allowed {
 				hasDomainCandidate = true
@@ -1281,7 +1300,7 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 			}
 			continue
 		}
-		flow.setDstIP(ip)
+		flow.setDstIP(cand.ip)
 		if !h.isFlowAllowed(flow) || dialCtx.Err() != nil {
 			h.policy.RecordEvent(NetworkEvent{
 				Direction: "egress",
@@ -1293,7 +1312,9 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 			})
 			return true
 		}
-		upstream, derr := h.dialCtx(attemptCtx, "tcp", net.JoinHostPort(ip.String(), portStr))
+		candCtx, cancelCand := candidateDialContext(attemptCtx, h.upstreamDialTimeout, len(cidrCandidates)-idx)
+		upstream, derr := h.dialCtx(candCtx, "tcp", net.JoinHostPort(cand.dialHost(), portStr))
+		cancelCand()
 		if derr != nil {
 			if dialCtx.Err() != nil {
 				h.policy.RecordEvent(NetworkEvent{
@@ -1314,7 +1335,7 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 		}
 		cancelAttempt()
 		defer upstream.Close()
-		if !flow.attachUpstream(upstream, ip) || !h.isFlowAllowed(flow) {
+		if !flow.attachUpstream(upstream, cand.ip) || !h.isFlowAllowed(flow) {
 			h.policy.RecordEvent(NetworkEvent{
 				Direction: "egress",
 				Protocol:  "tcp",
@@ -2373,7 +2394,20 @@ func (h *EgressHandler) HandleUDP(r *udp.ForwarderRequest) bool {
 		unreg := h.registerFlow(flow)
 		defer unreg()
 
+		target := domain
+		if target == "" {
+			target = dstIP.String()
+		}
+
 		if !h.isFlowAllowed(flow) {
+			h.policy.RecordEvent(NetworkEvent{
+				Direction: "egress",
+				Protocol:  "udp",
+				Target:    target,
+				Port:      dstPort,
+				Allowed:   false,
+				Reason:    "revoked by concurrent policy update",
+			})
 			return
 		}
 
@@ -2401,19 +2435,35 @@ func (h *EgressHandler) HandleUDP(r *udp.ForwarderRequest) bool {
 			resolvedIP = dstIP
 			upstream, err = h.dialCtx(dialCtx, "udp", targetAddr)
 			if err != nil {
+				denyReason := fmt.Sprintf("dial failed: %v", err)
+				if dialCtx.Err() != nil {
+					denyReason = "revoked by concurrent policy update"
+				}
+				h.policy.RecordEvent(NetworkEvent{
+					Direction: "egress",
+					Protocol:  "udp",
+					Target:    target,
+					Port:      dstPort,
+					Allowed:   false,
+					Reason:    denyReason,
+				})
 				return
 			}
 		}
 		defer upstream.Close()
 
 		if !flow.attachUpstream(upstream, resolvedIP) || !h.isFlowAllowed(flow) {
+			h.policy.RecordEvent(NetworkEvent{
+				Direction: "egress",
+				Protocol:  "udp",
+				Target:    target,
+				Port:      dstPort,
+				Allowed:   false,
+				Reason:    "revoked by concurrent policy update",
+			})
 			return
 		}
 
-		target := domain
-		if target == "" {
-			target = dstIP.String()
-		}
 		h.policy.RecordEvent(NetworkEvent{
 			Direction: "egress",
 			Protocol:  "udp",
@@ -2425,6 +2475,51 @@ func (h *EgressHandler) HandleUDP(r *udp.ForwarderRequest) bool {
 		proxyUDPFlow(guestConn, upstream, defaultUDPIdleTimeout)
 	}()
 	return true
+}
+
+type dialCandidate struct {
+	ip   netip.Addr // unmapped, unzoned IP for policy/CIDR/NAT64/flow checks
+	zone string     // optional IPv6 interface zone (e.g. "en0") preserved for dialing
+}
+
+func (c dialCandidate) dialHost() string {
+	if c.zone != "" && c.ip.Is6() {
+		return c.ip.WithZone(c.zone).String()
+	}
+	return c.ip.String()
+}
+
+// candidateDialContext derives a per-candidate sub-deadline within attemptCtx
+// so stalled initial addresses cannot starve subsequent permitted candidates,
+// while preserving a realistic per-attempt floor when many A/AAAA records exist.
+func candidateDialContext(
+	attemptCtx context.Context,
+	totalBudget time.Duration,
+	remaining int,
+) (context.Context, context.CancelFunc) {
+	if remaining <= 1 {
+		return attemptCtx, func() {}
+	}
+	dl, ok := attemptCtx.Deadline()
+	if !ok {
+		return attemptCtx, func() {}
+	}
+	rem := time.Until(dl)
+	if rem <= 0 {
+		return attemptCtx, func() {}
+	}
+	share := rem / time.Duration(remaining)
+	minShare := time.Second
+	if third := totalBudget / 3; third > 0 && third < minShare {
+		minShare = third
+	}
+	if share < minShare {
+		share = minShare
+	}
+	if share >= rem {
+		return attemptCtx, func() {}
+	}
+	return context.WithTimeout(attemptCtx, share)
 }
 
 // dialDomainSafe resolves domain via the host resolver (as an absolute FQDN so OS search
@@ -2454,71 +2549,100 @@ func (h *EgressHandler) dialDomainSafe(
 		return nil, netip.Addr{}, "host DNS returned no addresses", fmt.Errorf("no addresses for %s", domain)
 	}
 
-	var candidates []netip.Addr
+	candidates := make([]dialCandidate, 0, len(addrs))
+	candidateIPs := make([]netip.Addr, 0, len(addrs))
 	for _, a := range addrs {
 		ip, ok := netip.AddrFromSlice(a.IP)
 		if !ok {
 			continue
 		}
-		candidates = append(candidates, ip.Unmap())
+		ip = ip.Unmap()
+		zone := ""
+		if ip.Is6() {
+			zone = a.Zone
+		}
+		candidates = append(candidates, dialCandidate{ip: ip, zone: zone})
+		candidateIPs = append(candidateIPs, ip)
 	}
 	if len(candidates) == 0 {
 		return nil, netip.Addr{}, "no allowed upstream IPs", fmt.Errorf("no usable addresses for %s", domain)
 	}
-	h.ensureNAT64Discovery(ctx, candidates)
 
-	var lastErr error
-	var blockedReason string
-	attempted := false
-	portStr := strconv.Itoa(int(port))
 	attemptCtx, cancelAttempt := context.WithTimeout(ctx, h.upstreamDialTimeout)
 	defer cancelAttempt()
-	for _, ip := range candidates {
-		if ctx.Err() != nil {
-			return nil, netip.Addr{}, "revoked by concurrent policy update", ctx.Err()
-		}
-		if attemptCtx.Err() != nil {
-			lastErr = attemptCtx.Err()
-			break
-		}
-		h.ensureNAT64Discovery(attemptCtx, []netip.Addr{ip})
-		if ctx.Err() != nil {
-			return nil, netip.Addr{}, "revoked by concurrent policy update", ctx.Err()
-		}
-		if attemptCtx.Err() != nil {
-			lastErr = attemptCtx.Err()
-			break
-		}
+	h.ensureNAT64Discovery(attemptCtx, candidateIPs)
+	if ctx.Err() != nil {
+		return nil, netip.Addr{}, "revoked by concurrent policy update", ctx.Err()
+	}
+
+	checkCandidate := func(ip netip.Addr) (Decision, string, bool) {
 		if h.isGuestSubnetCandidate(ip) {
-			blockedReason = "resolved IP falls inside reserved guest virtual subnet"
-			continue
+			return Decision{}, "resolved IP falls inside reserved guest virtual subnet", false
 		}
 		dec := h.policy.EvaluateDomainAndIP(domain, ip, network, port)
 		if !dec.Allowed {
-			blockedReason = dec.Reason
-			continue
+			return Decision{}, dec.Reason, false
 		}
 		if h.policy.InspectSNI() && !dec.UninspectedCIDRAllow {
 			if network == "udp" && (port == 443 || port == 80) {
-				blockedReason = "UDP/QUIC on port 80/443 denied while inspect_sni is enabled (use TCP)"
-				continue
+				return Decision{}, "UDP/QUIC on port 80/443 denied while inspect_sni is enabled (use TCP)", false
 			}
 			if network == "tcp" && (port == 443 || port == 80) && (!inspected || l7Host != domain) {
-				blockedReason = "revoked: inspect_sni enabled for uninspected flow"
-				continue
+				return Decision{}, "revoked: inspect_sni enabled for uninspected flow", false
 			}
+		}
+		return dec, "", true
+	}
+
+	// Pre-filter permitted candidates so the shared upstreamDialTimeout budget
+	// is divided only across candidates that are actually eligible to dial.
+	var blockedReason string
+	permitted := make([]dialCandidate, 0, len(candidates))
+	for _, cand := range candidates {
+		if _, reason, ok := checkCandidate(cand.ip); ok {
+			permitted = append(permitted, cand)
+		} else {
+			blockedReason = reason
+		}
+	}
+
+	var lastErr error
+	attempted := false
+	portStr := strconv.Itoa(int(port))
+	for idx, cand := range permitted {
+		if ctx.Err() != nil {
+			return nil, netip.Addr{}, "revoked by concurrent policy update", ctx.Err()
+		}
+		if attemptCtx.Err() != nil {
+			lastErr = attemptCtx.Err()
+			break
+		}
+		h.ensureNAT64Discovery(attemptCtx, []netip.Addr{cand.ip})
+		if ctx.Err() != nil {
+			return nil, netip.Addr{}, "revoked by concurrent policy update", ctx.Err()
+		}
+		if attemptCtx.Err() != nil {
+			lastErr = attemptCtx.Err()
+			break
+		}
+		dec, reason, ok := checkCandidate(cand.ip)
+		if !ok {
+			blockedReason = reason
+			continue
 		}
 		// Publish the candidate IP to the registered flow BEFORE dialing so a
 		// concurrent CIDR-only policy update immediately sees dstIP in isFlowAllowed
 		// and cancels ctx before the TCP handshake completes.
-		flow.setDstIP(ip)
+		flow.setDstIP(cand.ip)
 		if !h.isFlowAllowed(flow) || ctx.Err() != nil {
 			return nil, netip.Addr{}, "revoked by concurrent policy update", errors.New("revoked by concurrent policy update")
 		}
 		attempted = true
-		conn, err := h.dialCtx(attemptCtx, network, net.JoinHostPort(ip.String(), portStr))
+		candCtx, cancelCand := candidateDialContext(attemptCtx, h.upstreamDialTimeout, len(permitted)-idx)
+		conn, err := h.dialCtx(candCtx, network, net.JoinHostPort(cand.dialHost(), portStr))
+		cancelCand()
 		if err == nil {
-			return conn, ip, dec.Reason, nil
+			return conn, cand.ip, dec.Reason, nil
 		}
 		if ctx.Err() != nil {
 			_ = err

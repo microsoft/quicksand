@@ -11,9 +11,13 @@ import (
 
 type windowsHostResolver struct {
 	*net.Resolver
+	txtSem chan struct{}
 }
 
-var defaultWindowsResolver = &windowsHostResolver{Resolver: net.DefaultResolver}
+var defaultWindowsResolver = &windowsHostResolver{
+	Resolver: net.DefaultResolver,
+	txtSem:   make(chan struct{}, DefaultMaxDNSWorkers),
+}
 
 func defaultHostResolver() HostResolver {
 	return defaultWindowsResolver
@@ -42,27 +46,23 @@ const (
 )
 
 func (r *windowsHostResolver) LookupTXTSegments(ctx context.Context, name string) ([][]string, error) {
-	type result struct {
-		txts [][]string
-		err  error
+	sem := r.txtSem
+	if sem == nil {
+		sem = defaultWindowsResolver.txtSem
 	}
-	ch := make(chan result, 1)
-	go func() {
+	return runBoundedBlockingCall(ctx, sem, func() ([][]string, error) {
 		var rec *syscall.DNSRecord
 		err := syscall.DnsQuery(name, syscall.DNS_TYPE_TEXT, 0, nil, &rec, nil)
 		if err != nil {
 			if errno, ok := err.(syscall.Errno); ok {
 				if errno == dnsInfoNoRecords {
-					ch <- result{txts: nil, err: nil}
-					return
+					return nil, nil
 				}
 				if errno == dnsErrorRCodeNameError {
-					ch <- result{err: &net.DNSError{Err: err.Error(), Name: name, IsNotFound: true}}
-					return
+					return nil, &net.DNSError{Err: err.Error(), Name: name, IsNotFound: true}
 				}
 			}
-			ch <- result{err: &net.DNSError{Err: err.Error(), Name: name}}
-			return
+			return nil, &net.DNSError{Err: err.Error(), Name: name}
 		}
 		defer syscall.DnsRecordListFree(rec, 1)
 
@@ -87,13 +87,6 @@ func (r *windowsHostResolver) LookupTXTSegments(ctx context.Context, name string
 			}
 			out = append(out, segs)
 		}
-		ch <- result{txts: out}
-	}()
-
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case res := <-ch:
-		return res.txts, res.err
-	}
+		return out, nil
+	})
 }

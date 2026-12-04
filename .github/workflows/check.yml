@@ -53,6 +53,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: packages/quicksand-net/go.mod
+          cache-dependency-path: packages/quicksand-net/go.sum
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
@@ -179,18 +180,21 @@ jobs:
             CHANGED=$(git diff --name-only "$BASE" "$HEAD")
           elif [ "${{ github.event_name }}" = "push" ]; then
             BEFORE="${{ github.event.before }}"
-            if [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || [ -z "$BEFORE" ]; then
+            if [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || [ -z "$BEFORE" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
               echo "net_changed=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             CHANGED=$(git diff --name-only "$BEFORE" "${{ github.sha }}")
           else
-            echo "net_changed=false" >> "$GITHUB_OUTPUT"
+            # Safe default for workflow_call (e.g. workflow_dispatch / schedule).
+            echo "net_changed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "Changed files:"
           echo "$CHANGED"
-          if echo "$CHANGED" | grep -Eq '^(packages/quicksand-net/|packages/quicksand-smb/|packages/contrib/quicksand-alpine/|packages/quicksand-core/quicksand_core/(host/(netstack|smb)\.py|sandbox/(_network|_lifecycle|_sandbox|_mounts)\.py|qemu/platform\.py|_types\.py)|tests/integration/(conftest\.py|network/|execution/(conftest|test_network_default)\.py)|\.github/workflows/check\.yml$)'; then
+          # Note: for quicksand-alpine, only the Python shim (__init__.py) is overlaid onto the
+          # pinned PyPI rootfs wheel in integration-network-policy.
+          if echo "$CHANGED" | grep -Eq '^(packages/quicksand-net/|packages/quicksand-smb/|packages/quicksand/|packages/contrib/quicksand-alpine/quicksand_alpine/__init__\.py$|packages/quicksand-core/quicksand_core/(__init__\.py|host/(netstack|smb)\.py|sandbox/(__init__|_network|_lifecycle|_sandbox|_mounts)\.py|utils/network\.py|qemu/platform\.py|_types\.py)|tests/integration/(conftest\.py|network/|execution/(conftest|test_network_default)\.py)|\.github/workflows/check\.yml$)'; then
             echo "net_changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "net_changed=false" >> "$GITHUB_OUTPUT"
@@ -212,6 +216,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: packages/quicksand-net/go.mod
+          cache-dependency-path: packages/quicksand-net/go.sum
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
@@ -233,8 +238,21 @@ jobs:
             "certifi>=2026.10.19" "httpx>=0.27,<1.0" "idna>=3.0" "pydantic>=2.0" \
             packaging pytest pytest-asyncio pytest-timeout
           uv pip install --python .venv-net-int --no-deps \
-            ./packages/quicksand-core ./packages/quicksand \
-            quicksand-qemu quicksand-kernel quicksand-alpine
+            ./packages/quicksand-core ./packages/quicksand
+          # Pin exact PyPI versions and SHA-256 wheel hashes for reproducible VM runtime artifacts.
+          cat <<'EOF' > "$RUNNER_TEMP/vm-runtime-deps.txt"
+          quicksand-qemu==0.5.13 \
+              --hash=sha256:df95829e35cf5a2c3fa5aef1f77a8a9137c30f366ca6812a478ff1157e7f5639 \
+              --hash=sha256:1d87ecec1198e01be8bdbf3aa18c862d52575484151fcfb856ad916cc8789a6b
+          quicksand-kernel==0.1.0 \
+              --hash=sha256:f3a8363405fd6401372f799618294fde55ea967cc4caf0814533a96f9675651d \
+              --hash=sha256:b344e3b78d732d663f0423f8df6351c0e17fcc3add588c66f856564bcca625a1
+          quicksand-alpine==0.11.0 \
+              --hash=sha256:274da2564159d00b5c00794d67368bbda745ffbea084b02ca439da287558fdc0 \
+              --hash=sha256:fde596788c24ea9672ecb88ec6bf92b72c34307dc355e0270b8e33f76889669f
+          EOF
+          uv pip install --python .venv-net-int --no-deps --require-hashes \
+            -r "$RUNNER_TEMP/vm-runtime-deps.txt"
           # Bridge pre-0.11.1 PyPI quicksand-alpine wheels to the workspace's
           # PackagedImageProvider / images/<arch>/image.qcow2 layout (no-op once
           # quicksand-alpine >= 0.11.1 is published). Only activates for the

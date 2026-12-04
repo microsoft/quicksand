@@ -5781,3 +5781,289 @@ resolver #1
 		}
 	})
 }
+
+type r15IPAddrResolver struct {
+	addrs map[string][]net.IPAddr
+}
+
+func (r *r15IPAddrResolver) LookupIPAddr(_ context.Context, host string) ([]net.IPAddr, error) {
+	key := normalizeDomain(host)
+	if ips, ok := r.addrs[key]; ok {
+		return ips, nil
+	}
+	return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+}
+
+func TestRound15Hardening(t *testing.T) {
+	t.Run("stalled_initial_candidates_reach_healthy_final_candidate", func(t *testing.T) {
+		pol, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "deny",
+			Egress: []EgressRule{
+				{Action: "allow", Domains: []string{"multi.example"}, Protocol: "tcp", Ports: []int{443}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		res := &r15IPAddrResolver{
+			addrs: map[string][]net.IPAddr{
+				"multi.example": {
+					{IP: net.ParseIP("93.184.216.1")},
+					{IP: net.ParseIP("93.184.216.2")},
+					{IP: net.ParseIP("93.184.216.3")},
+				},
+			},
+		}
+		h := NewEgressHandler(pol, NewFakeIPPool(), res, nil, EgressOptions{
+			UpstreamDialTimeout: 300 * time.Millisecond,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if addr == "93.184.216.3:443" {
+					c1, c2 := net.Pipe()
+					_ = c2.Close()
+					return c1, nil
+				}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		})
+
+		flow := &activeFlow{proto: "tcp", domain: "multi.example", dstPort: 443, inspected: true, l7Host: "multi.example"}
+		start := time.Now()
+		conn, ip, _, err := h.dialDomainSafe(context.Background(), flow, "tcp", "multi.example", 443, true, "multi.example")
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("expected healthy 3rd candidate to succeed, got err=%v after %v", err, elapsed)
+		}
+		defer conn.Close()
+		if ip.String() != "93.184.216.3" {
+			t.Fatalf("expected dialed IP 93.184.216.3, got %s", ip)
+		}
+		if elapsed >= 350*time.Millisecond {
+			t.Fatalf("expected total dial time under shared budget, took %v", elapsed)
+		}
+	})
+
+	t.Run("explicit_cidr_domain_stalled_candidates_reach_healthy_final_candidate", func(t *testing.T) {
+		inspectTrue := true
+		var dialed []string
+		var mu sync.Mutex
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r15-cidr",
+			Policy: PolicyConfig{
+				DefaultEgress: "deny",
+				InspectSNI:    &inspectTrue,
+				Egress: []EgressRule{
+					{Action: "allow", CIDRs: []string{"93.184.216.0/24"}, Protocol: "tcp", Ports: []int{443}},
+					{Action: "allow", Domains: []string{"cidr.example"}, Protocol: "tcp", Ports: []int{443}},
+				},
+			},
+		}, EngineOptions{
+			SkipQemuLink: true,
+			Resolver: &r15IPAddrResolver{
+				addrs: map[string][]net.IPAddr{
+					"cidr.example": {
+						{IP: net.ParseIP("93.184.216.10")},
+						{IP: net.ParseIP("93.184.216.11")},
+						{IP: net.ParseIP("93.184.216.12")},
+					},
+				},
+			},
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				mu.Lock()
+				dialed = append(dialed, addr)
+				mu.Unlock()
+				if addr == "93.184.216.12:443" {
+					c1, c2 := net.Pipe()
+					go func() {
+						defer c2.Close()
+						_, _ = io.WriteString(c2, "ok-cidr")
+					}()
+					return c1, nil
+				}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		})
+		if err != nil {
+			t.Fatalf("StartEngine: %v", err)
+		}
+		defer eng.Close()
+		eng.Egress.upstreamDialTimeout = 300 * time.Millisecond
+
+		gs, cleanup := buildMockGuestStack(t, eng.ChEP)
+		defer cleanup()
+
+		rc, ips := queryGuestDNS(t, gs, "cidr.example", dnsmessage.TypeA)
+		if rc != dnsmessage.RCodeSuccess || len(ips) != 1 {
+			t.Fatalf("DNS cidr.example: rc=%v ips=%v", rc, ips)
+		}
+		c, err := gonet.DialTCP(gs, tcpip.FullAddress{
+			NIC:  1,
+			Addr: tcpip.AddrFrom4(ips[0].As4()),
+			Port: 443,
+		}, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("guest DialTCP cidr.example:443 failed: %v", err)
+		}
+		defer c.Close()
+		got, err := io.ReadAll(c)
+		if err != nil || string(got) != "ok-cidr" {
+			t.Fatalf("expected ok-cidr from healthy 3rd CIDR candidate, got %q err=%v", string(got), err)
+		}
+		mu.Lock()
+		gotDialed := append([]string(nil), dialed...)
+		mu.Unlock()
+		if len(gotDialed) != 3 || gotDialed[2] != "93.184.216.12:443" {
+			t.Fatalf("expected 3 candidate dials ending at 93.184.216.12:443, got %v", gotDialed)
+		}
+	})
+
+	t.Run("preserves_ipv6_zone_for_dial_while_policy_uses_unzoned_ip", func(t *testing.T) {
+		bpFalse := false
+		pol, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "deny",
+			BlockPrivate:  &bpFalse,
+			Egress: []EgressRule{
+				{Action: "allow", Domains: []string{"printer.local"}, CIDRs: []string{"fe80::/10"}, Protocol: "tcp", Ports: []int{8080}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		var dialedAddr string
+		res := &r15IPAddrResolver{
+			addrs: map[string][]net.IPAddr{
+				"printer.local": {{IP: net.ParseIP("fe80::1"), Zone: "en0"}},
+			},
+		}
+		h := NewEgressHandler(pol, NewFakeIPPool(), res, nil, EgressOptions{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				dialedAddr = addr
+				c1, c2 := net.Pipe()
+				_ = c2.Close()
+				return c1, nil
+			},
+		})
+
+		flow := &activeFlow{proto: "tcp", domain: "printer.local", dstPort: 8080}
+		conn, ip, _, err := h.dialDomainSafe(context.Background(), flow, "tcp", "printer.local", 8080, false, "")
+		if err != nil {
+			t.Fatalf("dialDomainSafe failed: %v", err)
+		}
+		defer conn.Close()
+		if dialedAddr != "[fe80::1%en0]:8080" {
+			t.Fatalf("expected dial address with zone [fe80::1%%en0]:8080, got %q", dialedAddr)
+		}
+		if ip.Zone() != "" || ip.String() != "fe80::1" {
+			t.Fatalf("expected unzoned policy IP fe80::1, got %q", ip.String())
+		}
+	})
+
+	t.Run("bounded_blocking_call_holds_permit_until_return", func(t *testing.T) {
+		sem := make(chan struct{}, 1)
+		release := make(chan struct{})
+		started := make(chan struct{})
+
+		ctx1, cancel1 := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel1()
+		_, err := runBoundedBlockingCall(ctx1, sem, func() (string, error) {
+			close(started)
+			<-release
+			return "late", nil
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded on timed-out blocking call, got %v", err)
+		}
+		<-started
+
+		// Permit must remain occupied while the blocking call is still running.
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel2()
+		ranSecond := false
+		_, err = runBoundedBlockingCall(ctx2, sem, func() (string, error) {
+			ranSecond = true
+			return "second", nil
+		})
+		if !errors.Is(err, context.DeadlineExceeded) || ranSecond {
+			t.Fatalf("expected second call to block on permit until first finishes: err=%v ran=%v", err, ranSecond)
+		}
+
+		// Once the first call returns, the permit is released and a new call succeeds.
+		close(release)
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			ctx3, cancel3 := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			val, err3 := runBoundedBlockingCall(ctx3, sem, func() (string, error) {
+				return "ok", nil
+			})
+			cancel3()
+			if err3 == nil && val == "ok" {
+				return
+			}
+		}
+		t.Fatalf("permit was not released after blocking call returned")
+	})
+
+	t.Run("udp_direct_ip_dial_failure_records_audit_event", func(t *testing.T) {
+		dialDone := make(chan struct{}, 1)
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r15-udp",
+			Policy: PolicyConfig{
+				DefaultEgress: "deny",
+				Egress: []EgressRule{
+					{Action: "allow", CIDRs: []string{"198.51.100.0/24"}, Protocol: "udp", Ports: []int{5353}},
+				},
+			},
+		}, EngineOptions{
+			SkipQemuLink: true,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				defer func() {
+					select {
+					case dialDone <- struct{}{}:
+					default:
+					}
+				}()
+				return nil, errors.New("simulated udp dial failure")
+			},
+		})
+		if err != nil {
+			t.Fatalf("StartEngine: %v", err)
+		}
+		defer eng.Close()
+
+		gs, cleanup := buildMockGuestStack(t, eng.ChEP)
+		defer cleanup()
+
+		uc, err := gonet.DialUDP(gs, nil, &tcpip.FullAddress{
+			NIC:  1,
+			Addr: tcpip.AddrFrom4([4]byte{198, 51, 100, 7}),
+			Port: 5353,
+		}, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("guest DialUDP: %v", err)
+		}
+		defer uc.Close()
+		if _, err := uc.Write([]byte("ping")); err != nil {
+			t.Fatalf("guest UDP Write: %v", err)
+		}
+
+		select {
+		case <-dialDone:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for UDP direct-IP dial attempt")
+		}
+
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			for _, ev := range eng.Policy.Events() {
+				if ev.Protocol == "udp" && ev.Target == "198.51.100.7" && ev.Port == 5353 && !ev.Allowed && strings.Contains(ev.Reason, "dial failed") {
+					return
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("expected denied UDP dial-failed audit event, got events: %+v", eng.Policy.Events())
+	})
+}

@@ -651,3 +651,39 @@ func reverseDNSName(addr string) (string, error) {
 	sb.WriteString("ip6.arpa.")
 	return sb.String(), nil
 }
+
+// runBoundedBlockingCall executes a non-cancellable blocking function (such as
+// Windows syscall.DnsQuery) under a bounded semaphore permit. The permit is
+// acquired respecting ctx cancellation and held until fn actually returns, so
+// timed-out callers cannot pile up unbounded OS threads/goroutines.
+func runBoundedBlockingCall[T any](
+	ctx context.Context,
+	sem chan struct{},
+	fn func() (T, error),
+) (T, error) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	select {
+	case sem <- struct{}{}:
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	}
+	type result struct {
+		val T
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		defer func() { <-sem }()
+		v, err := fn()
+		ch <- result{val: v, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	case res := <-ch:
+		return res.val, res.err
+	}
+}

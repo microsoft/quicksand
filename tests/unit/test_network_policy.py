@@ -2358,3 +2358,95 @@ class TestRound6Hardening:
         assert [r.id for r in reconciled_ing.ingress] == ["web"]
         assert reconciled_ing.ingress[0].host_port == 18080
         assert stack.policy == reconciled_ing
+
+    @pytest.mark.asyncio
+    async def test_refresh_policy_keeps_ingress_uncertain_until_late_post_publishes_or_fenced(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Read-only refresh keeps a timed-out POST uncertain if it has not published yet."""
+        policy_base = NetworkPolicy([EgressRule(domains=["a.example"])])
+        policy_ing = NetworkPolicy(
+            [
+                EgressRule(domains=["a.example"]),
+                IngressRule(id="web", guest_port=8080, host_port=0),
+            ]
+        )
+        policy_no_ing = NetworkPolicy([EgressRule(domains=["b.example"])])
+
+        stack = HostNetStack(policy_base, tmp_path)
+        stack._committed_policy_generation = 1
+        stack._attempted_policy_generation = 1
+
+        sidecar_gen = 1
+        live_ingress: list[dict[str, object]] = []
+        delayed_binding: dict[str, object] | None = None
+        fail_post = True
+
+        async def _fake_request(
+            method: str, path: str, *, json_body: dict[str, object] | None = None
+        ):
+            nonlocal sidecar_gen, delayed_binding
+            if method == "GET" and path == "/policy":
+                return {"generation": sidecar_gen}
+            if method == "GET" and path == "/ingress":
+                return {"ingress": list(live_ingress)}
+            if method == "PUT" and path == "/policy":
+                assert json_body is not None
+                gen_val = json_body["generation"]
+                assert isinstance(gen_val, int)
+                sidecar_gen = gen_val
+                return {"status": "updated", "generation": sidecar_gen}
+            if method == "POST" and path == "/ingress":
+                assert json_body is not None
+                delayed_binding = {
+                    "id": json_body["id"],
+                    "host_address": json_body["host_address"],
+                    "host_port": 18081,
+                    "guest_address": "10.0.2.15",
+                    "guest_port": json_body["guest_port"],
+                    "protocol": json_body["protocol"],
+                    "allow_from": json_body["allow_from"],
+                }
+                if fail_post:
+                    # Simulate POST timing out BEFORE publishing to Go's live map.
+                    raise TimeoutError("POST timed out before publishing")
+                live_ingress.append(delayed_binding)
+                return delayed_binding
+            if method == "DELETE" and path.startswith("/ingress/"):
+                live_ingress.clear()
+                return {"status": "deleted"}
+            raise AssertionError(f"unexpected {method} {path}")
+
+        monkeypatch.setattr(stack, "_request", _fake_request)
+
+        # 1. POST /ingress times out before publishing at gen=2.
+        with pytest.raises(TimeoutError):
+            await stack.update_policy(policy_ing)
+        with pytest.raises(RuntimeError, match="unknown"):
+            _ = stack.policy
+
+        # 2. Read-only refresh observes gen=2 and empty live_ingress; because the
+        #    same-gen POST may still publish afterwards, stack.policy MUST remain unknown.
+        snapshot = await stack.refresh_policy()
+        assert snapshot.ingress == ()
+        with pytest.raises(RuntimeError, match="unknown"):
+            _ = stack.policy
+
+        # 3. Delayed same-gen POST now publishes; subsequent refresh observes it and settles.
+        assert delayed_binding is not None
+        live_ingress.append(delayed_binding)
+        settled = await stack.refresh_policy()
+        assert [r.id for r in settled.ingress] == ["web"]
+        assert stack.policy == settled
+
+        # 4. A timed-out POST that never publishes clears once a newer generation fences it.
+        live_ingress.clear()
+        with pytest.raises(TimeoutError):
+            await stack.update_policy(policy_ing)
+        _ = await stack.refresh_policy()
+        with pytest.raises(RuntimeError, match="unknown"):
+            _ = stack.policy
+
+        # Advancing to a newer generation via update_policy fences the old POST.
+        await stack.update_policy(policy_no_ing)
+        assert stack.policy == policy_no_ing
