@@ -1211,6 +1211,12 @@ def _legacy_image_cache_dir(cache_root: Path, manifest_digest: str) -> Path:
 
 def _tag_pointer_path(cache_root: Path, canonical_ref: str, target_arch: str) -> Path:
     key = hashlib.sha256(f"{canonical_ref}|{target_arch}".encode()).hexdigest()
+    return cache_root / "tags" / f"v{_OCI_CONVERTER_VERSION}" / f"{key}.json"
+
+
+def _legacy_tag_pointer_path(cache_root: Path, canonical_ref: str, target_arch: str) -> Path:
+    """Return the pre-v2 OCI pointer path kept intact for v1 compatibility."""
+    key = hashlib.sha256(f"{canonical_ref}|{target_arch}".encode()).hexdigest()
     return cache_root / "tags" / f"{key}.json"
 
 
@@ -1219,7 +1225,6 @@ def _read_tag_pointer(
     *,
     expected_ref: str,
     expected_arch: str,
-    allow_legacy: bool = False,
 ) -> str | None:
     """Read and validate a cached OCI ref->digest pointer file."""
     if not tag_ptr.is_file():
@@ -1230,8 +1235,6 @@ def _read_tag_pointer(
         logger.debug("Failed to read cached OCI tag pointer %s: %s", tag_ptr, cache_err)
         return None
     if not isinstance(saved, dict):
-        return None
-    if not allow_legacy and saved.get("version") != _OCI_CONVERTER_VERSION:
         return None
     cached_digest = saved.get("digest")
     if (
@@ -1249,7 +1252,6 @@ def _write_tag_pointer(tag_ptr: Path, canonical_ref: str, target_arch: str, dige
     tmp = tag_ptr.parent / f".{tag_ptr.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     payload = json.dumps(
         {
-            "version": _OCI_CONVERTER_VERSION,
             "ref": canonical_ref,
             "arch": target_arch,
             "digest": digest,
@@ -1331,32 +1333,31 @@ def pull_oci_image(
         else parsed.canonical
     )
     tag_ptr = _tag_pointer_path(root, pointer_key, target_arch)
-    pointer_candidates: list[tuple[Path, str]] = [(tag_ptr, pointer_key)]
+    legacy_tag_ptr = _legacy_tag_pointer_path(root, pointer_key, target_arch)
+    fallback_pointer_candidates: list[tuple[Path, str, bool]] = [
+        (tag_ptr, pointer_key, False),
+        (legacy_tag_ptr, pointer_key, True),
+    ]
     if pointer_key != parsed.canonical:
         # Backwards compatibility: v1 keyed tag@digest pointers by parsed.canonical.
-        pointer_candidates.append(
-            (_tag_pointer_path(root, parsed.canonical, target_arch), parsed.canonical)
+        fallback_pointer_candidates.append(
+            (_legacy_tag_pointer_path(root, parsed.canonical, target_arch), parsed.canonical, True)
         )
 
     # Fast path: digest-pinned reference already cached -> zero network calls.
     # Handles both direct platform-manifest digests and immutable multi-arch
-    # OCI index digests via their cached platform-manifest pointer.
+    # OCI index digests via their version-scoped v2 platform-manifest pointer.
     if not force and parsed.digest is not None:
         direct_dir = _image_cache_dir(root, parsed.digest)
         if _is_cached_image_ready(direct_dir, expected_arch=target_arch):
             logger.debug("Using cached digest-pinned OCI image: %s", direct_dir)
             return direct_dir
-        for ptr_path, expected_ref in pointer_candidates:
-            cached_digest = _read_tag_pointer(
-                ptr_path, expected_ref=expected_ref, expected_arch=target_arch
-            )
-            if cached_digest is None:
-                continue
+        cached_digest = _read_tag_pointer(
+            tag_ptr, expected_ref=pointer_key, expected_arch=target_arch
+        )
+        if cached_digest is not None:
             indexed_dir = _image_cache_dir(root, cached_digest)
             if _is_cached_image_ready(indexed_dir, expected_arch=target_arch):
-                if ptr_path != tag_ptr:
-                    with contextlib.suppress(OSError):
-                        _write_tag_pointer(tag_ptr, pointer_key, target_arch, cached_digest)
                 logger.debug(
                     "Using cached digest-pinned OCI index image: %s -> %s",
                     parsed.digest,
@@ -1381,24 +1382,34 @@ def pull_oci_image(
                 idx_ptr = _tag_pointer_path(root, idx_key, target_arch)
                 _write_tag_pointer(idx_ptr, idx_key, target_arch, digest)
 
-    def _find_legacy_digest_cache() -> Path | None:
-        if parsed.digest is None:
-            return None
-        legacy_direct = _legacy_image_cache_dir(root, parsed.digest)
-        if _is_cached_image_ready(legacy_direct, expected_arch=target_arch, allow_legacy=True):
-            return legacy_direct
-        for ptr_path, expected_ref in pointer_candidates:
+    def _find_fallback_cached_image() -> Path | None:
+        if parsed.digest is not None:
+            legacy_direct = _legacy_image_cache_dir(root, parsed.digest)
+            if _is_cached_image_ready(legacy_direct, expected_arch=target_arch, allow_legacy=True):
+                return legacy_direct
+        for ptr_path, expected_ref, is_legacy in fallback_pointer_candidates:
             cached_digest = _read_tag_pointer(
-                ptr_path,
-                expected_ref=expected_ref,
-                expected_arch=target_arch,
-                allow_legacy=True,
+                ptr_path, expected_ref=expected_ref, expected_arch=target_arch
             )
             if cached_digest is None:
                 continue
-            legacy_indexed = _legacy_image_cache_dir(root, cached_digest)
-            if _is_cached_image_ready(legacy_indexed, expected_arch=target_arch, allow_legacy=True):
-                return legacy_indexed
+            for candidate, allow_legacy in (
+                (_image_cache_dir(root, cached_digest), False),
+                (_legacy_image_cache_dir(root, cached_digest), True),
+            ):
+                if _is_cached_image_ready(
+                    candidate,
+                    expected_arch=target_arch,
+                    allow_legacy=allow_legacy,
+                ):
+                    if is_legacy and ptr_path != legacy_tag_ptr and not legacy_tag_ptr.exists():
+                        # Normalize legacy tag@digest -> legacy repo@digest without
+                        # promoting an unverified v1 pointer into v2's tags/v2/ dir.
+                        with contextlib.suppress(OSError):
+                            _write_tag_pointer(
+                                legacy_tag_ptr, pointer_key, target_arch, cached_digest
+                            )
+                    return candidate
         return None
 
     with _OciRegistryClient(parsed.registry, client=http_client, scheme=scheme) as client:
@@ -1413,63 +1424,35 @@ def pull_oci_image(
         except httpx.TransportError as e:
             # Offline resilience: only on transport/network errors, reuse a
             # previously resolved cached image (v2 or legacy v1) if complete.
-            if not force and parsed.digest is not None:
-                legacy_direct = _legacy_image_cache_dir(root, parsed.digest)
-                if _is_cached_image_ready(
-                    legacy_direct, expected_arch=target_arch, allow_legacy=True
-                ):
+            if not force:
+                fallback_cached = _find_fallback_cached_image()
+                if fallback_cached is not None:
                     logger.warning(
-                        "Registry unreachable for %s (%s); using legacy cached image %s",
+                        "Registry unreachable for %s (%s); using cached image %s",
                         ref,
                         e,
-                        parsed.digest,
+                        fallback_cached,
                     )
-                    return legacy_direct
-            if not force:
-                for ptr_path, expected_ref in pointer_candidates:
-                    cached_digest = _read_tag_pointer(
-                        ptr_path,
-                        expected_ref=expected_ref,
-                        expected_arch=target_arch,
-                        allow_legacy=True,
-                    )
-                    if cached_digest is None:
-                        continue
-                    for candidate, allow_legacy in (
-                        (_image_cache_dir(root, cached_digest), False),
-                        (_legacy_image_cache_dir(root, cached_digest), True),
-                    ):
-                        if _is_cached_image_ready(
-                            candidate,
-                            expected_arch=target_arch,
-                            allow_legacy=allow_legacy,
-                        ):
-                            logger.warning(
-                                "Registry unreachable for %s (%s); using cached image %s",
-                                ref,
-                                e,
-                                cached_digest,
-                            )
-                            return candidate
+                    return fallback_cached
             raise RuntimeError(f"Failed to fetch OCI manifest for {ref}: {e}") from e
         except httpx.HTTPStatusError as e:
             status = e.response.status_code
-            # Preserve exact digest-pinned v1 cache entries across upgrades even if
+            # Preserve exact digest-pinned cached images across upgrades even if
             # the registry GC'd the manifest (404) or is transiently unavailable (429/5xx).
             if (
                 not force
                 and parsed.digest is not None
                 and (status == 404 or status == 429 or status >= 500)
             ):
-                legacy_cached = _find_legacy_digest_cache()
-                if legacy_cached is not None:
+                fallback_cached = _find_fallback_cached_image()
+                if fallback_cached is not None:
                     logger.warning(
-                        "Registry returned HTTP %d for %s; using legacy cached image %s",
+                        "Registry returned HTTP %d for %s; using cached image %s",
                         status,
                         ref,
-                        legacy_cached,
+                        fallback_cached,
                     )
-                    return legacy_cached
+                    return fallback_cached
             if status == 404:
                 raise OciImageNotFoundError(
                     f"OCI image not found for {ref}: HTTP 404",
@@ -1498,11 +1481,11 @@ def pull_oci_image(
 
         logger.info("Pulling OCI image %s (%s)...", ref, target_arch)
 
-        # Download and validate image config blob and layer blobs. If an exact
-        # digest-pinned image already has a complete legacy v1 disk on disk,
+        # Download and validate image config blob and layer blobs. If the exact
+        # resolved manifest_digest already has a complete legacy v1 disk on disk,
         # preserve it on transient/404 blob download failures too.
         def _legacy_fallback_for_blob_error(exc: Exception) -> Path | None:
-            if force or parsed.digest is None:
+            if force:
                 return None
             if isinstance(exc, httpx.HTTPStatusError):
                 code = exc.response.status_code

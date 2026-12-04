@@ -1262,7 +1262,7 @@ def test_pull_oci_image_multi_arch_index_digest_zero_network_on_warm_cache(tmp_p
 
     tagged_ref = f"ghcr.io/microsoft/quicksand/agent:v0.15.0@{index_digest}"
     tagged_parsed = oci.parse_oci_ref(tagged_ref)
-    v1_ptr = oci._tag_pointer_path(v1_root, tagged_parsed.canonical, "amd64")
+    v1_ptr = oci._legacy_tag_pointer_path(v1_root, tagged_parsed.canonical, "amd64")
     oci._write_tag_pointer(v1_ptr, tagged_parsed.canonical, "amd64", child_digest)
 
     def _offline_handler(request: httpx.Request) -> httpx.Response:
@@ -1272,7 +1272,16 @@ def test_pull_oci_image_multi_arch_index_digest_zero_network_on_warm_cache(tmp_p
         recovered = oci.pull_oci_image(
             tagged_ref, arch="amd64", cache_root=v1_root, http_client=offline_client
         )
+        # Subsequent bare repo@digest offline pull also succeeds via legacy normalization
+        # without promoting the unverified v1 pointer into v2's tags/v2/ directory.
+        recovered_bare = oci.pull_oci_image(
+            ref, arch="amd64", cache_root=v1_root, http_client=offline_client
+        )
     assert recovered == v1_child_dir
+    assert recovered_bare == v1_child_dir
+    bare_key = f"docker://ghcr.io/microsoft/quicksand/agent@{index_digest}"
+    assert not oci._tag_pointer_path(v1_root, bare_key, "amd64").exists()
+    assert oci._legacy_tag_pointer_path(v1_root, bare_key, "amd64").is_file()
 
     # Tampered/mismatched pointer ref must be rejected on offline fallback too.
     bad_root = tmp_path / "bad-cache"
@@ -1867,9 +1876,10 @@ def test_pull_oci_image_traverses_platform_neutral_nested_index(tmp_path):
             == leaf_a_dir
         )
 
-    # A stale unversioned v1 index pointer (pointing to leaf A) must NOT bypass
+    # A stale legacy v1 index pointer (pointing to leaf A) must NOT bypass
     # v2 resolution on the fast path AND must NOT hijack a blob-503 fallback after
-    # v2 resolved the index to leaf B.
+    # v2 resolved the index to leaf B; v1 pointers also live in tags/ (separate from
+    # tags/v2/) so v1 and v2 clients sharing a cache cannot overwrite each other.
     stale_root = tmp_path / "stale-v1-ptr"
     stale_leaf_a_v2 = oci._image_cache_dir(stale_root, leaf_a_digest)
     stale_leaf_a_v2.mkdir(parents=True)
@@ -1889,13 +1899,8 @@ def test_pull_oci_image_traverses_platform_neutral_nested_index(tmp_path):
     (stale_leaf_a_v1 / oci._COMPLETE_MARKER).write_text("1\n", encoding="utf-8")
 
     stale_key = f"docker://ghcr.io/microsoft/quicksand/agent@{parent_ab_digest}"
-    stale_ptr = oci._tag_pointer_path(stale_root, stale_key, "amd64")
-    stale_ptr.parent.mkdir(parents=True, exist_ok=True)
-    # Write a v1-format pointer (no "version" field) mapping parent_ab -> leaf_a.
-    stale_ptr.write_text(
-        json.dumps({"ref": stale_key, "arch": "amd64", "digest": leaf_a_digest}),
-        encoding="utf-8",
-    )
+    stale_ptr = oci._legacy_tag_pointer_path(stale_root, stale_key, "amd64")
+    oci._write_tag_pointer(stale_ptr, stale_key, "amd64", leaf_a_digest)
 
     def _ab_blob_503(request: httpx.Request) -> httpx.Response:
         if "/manifests/" in request.url.path:
@@ -1911,13 +1916,62 @@ def test_pull_oci_image_traverses_platform_neutral_nested_index(tmp_path):
         httpx.Client(transport=httpx.MockTransport(_ab_blob_503)) as client,
         pytest.raises(httpx.HTTPStatusError),
     ):
-        # Fast path ignores unversioned v1 pointer, v2 resolves parent_ab -> leaf B,
+        # Fast path ignores legacy v1 pointer, v2 resolves parent_ab -> leaf B,
         # leaf B's config blob returns 503, and fallback must NOT return stale leaf A.
         oci.pull_oci_image(
             f"ghcr.io/microsoft/quicksand/agent@{parent_ab_digest}",
             arch="amd64",
             cache_root=stale_root,
             http_client=client,
+        )
+
+    # On a manifest HTTP 503 for a pinned digest, fallback checks v2 disk before v1
+    # without promoting the legacy pointer to tags/v2/.
+    def _manifest_503(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(_manifest_503)) as client:
+        assert (
+            oci.pull_oci_image(
+                f"ghcr.io/microsoft/quicksand/agent@{parent_ab_digest}",
+                arch="amd64",
+                cache_root=stale_root,
+                http_client=client,
+            )
+            == stale_leaf_a_v2
+        )
+    assert not oci._tag_pointer_path(stale_root, stale_key, "amd64").exists()
+
+    # A tag pull that resolves to a leaf digest with an exact legacy v1 disk
+    # recovers that exact disk on a blob HTTP 503.
+    tag_blob_root = tmp_path / "tag-blob-503"
+    tag_blob_v1 = oci._legacy_image_cache_dir(tag_blob_root, leaf_a_digest)
+    tag_blob_v1.mkdir(parents=True)
+    (tag_blob_v1 / "image.qcow2").write_bytes(b"qcow2-a-v1")
+    (tag_blob_v1 / "manifest.json").write_text(
+        (leaf_a_dir / "manifest.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (tag_blob_v1 / oci._COMPLETE_MARKER).write_text("1\n", encoding="utf-8")
+
+    def _tag_blob_503(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/manifests/stable"):
+            return httpx.Response(
+                200,
+                content=leaf_a,
+                headers={"Content-Type": "application/vnd.oci.image.manifest.v1+json"},
+                request=request,
+            )
+        return httpx.Response(503, request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(_tag_blob_503)) as client:
+        assert (
+            oci.pull_oci_image(
+                "ghcr.io/microsoft/quicksand/agent:stable",
+                arch="amd64",
+                cache_root=tag_blob_root,
+                http_client=client,
+            )
+            == tag_blob_v1
         )
 
 
