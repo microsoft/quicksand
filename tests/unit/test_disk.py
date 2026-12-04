@@ -6,17 +6,16 @@ import json
 from unittest.mock import MagicMock, patch
 
 import pytest
-from quicksand_core._types import GuestCommands
+from quicksand_core._types import QuicksandGuestAgentMethod
 from quicksand_core.qemu.overlay import OverlayManager
-from quicksand_core.sandbox import ExecuteResult
 from quicksand_core.sandbox._lifecycle import _LifecycleMixin
 
 
 class _MockSandbox(_LifecycleMixin):
     """Minimal concrete sandbox for testing _LifecycleMixin filesystem expansion."""
 
-    def __init__(self, execute_fn):
-        self._execute_fn = execute_fn
+    def __init__(self, send_fn):
+        self._send_fn = send_fn
         self._qmp_checkpoints: list[str] = []
         self._dynamic_mounts: list = []
 
@@ -59,10 +58,10 @@ class _MockSandbox(_LifecycleMixin):
         stdin=None,
         env=None,
     ):
-        return self._execute_fn(command, timeout)
+        raise NotImplementedError
 
     async def _send_request(self, method, params, timeout=30):
-        raise NotImplementedError
+        return self._send_fn(method, params, timeout)
 
     async def _graceful_shutdown(self):
         raise NotImplementedError
@@ -307,37 +306,24 @@ class TestExpandGuestFilesystem:
     """Tests for _LifecycleMixin._expand_guest_filesystem."""
 
     @pytest.mark.asyncio
-    async def test_expands_partitioned_disk(self):
-        """Test expanding a partitioned disk layout."""
+    async def test_expands_filesystem_via_agent(self):
+        """Sends RESIZE_FS request for / on /dev/vda."""
         calls = []
 
-        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
-            calls.append(cmd)
-            if cmd == GuestCommands.DETECT_DISK_LAYOUT:
-                return ExecuteResult(stdout="partitioned\n", stderr="", exit_code=0)
-            return ExecuteResult(stdout="ok", stderr="", exit_code=0)
+        def mock_send(method, params, timeout):
+            calls.append((method, params))
+            return {"result": {"resized": True}}
 
-        sb = _MockSandbox(mock_execute)
+        sb = _MockSandbox(mock_send)
         await sb._expand_guest_filesystem()
 
-        assert GuestCommands.DETECT_DISK_LAYOUT in calls
-        assert GuestCommands.GROWPART in calls
-        assert GuestCommands.RESIZE_PARTITION in calls
+        assert calls == [
+            (QuicksandGuestAgentMethod.RESIZE_FS, {"mountpoint": "/", "device": "/dev/vda"})
+        ]
 
     @pytest.mark.asyncio
-    async def test_expands_whole_disk(self):
-        """Test expanding a whole-disk filesystem."""
-        calls = []
-
-        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
-            calls.append(cmd)
-            if cmd == GuestCommands.DETECT_DISK_LAYOUT:
-                return ExecuteResult(stdout="whole\n", stderr="", exit_code=0)
-            return ExecuteResult(stdout="ok", stderr="", exit_code=0)
-
-        sb = _MockSandbox(mock_execute)
-        await sb._expand_guest_filesystem()
-
-        assert GuestCommands.DETECT_DISK_LAYOUT in calls
-        assert GuestCommands.RESIZE_WHOLE_DISK in calls
-        assert GuestCommands.GROWPART not in calls
+    async def test_raises_on_resize_error(self):
+        """Raises RuntimeError when the agent reports a resize failure."""
+        sb = _MockSandbox(lambda *_: {"error": {"message": "ioctl failed"}})
+        with pytest.raises(RuntimeError, match="ioctl failed"):
+            await sb._expand_guest_filesystem()

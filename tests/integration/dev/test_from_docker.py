@@ -67,7 +67,7 @@ async def test_build_pristine_and_boot_with_quicksand_kernel(
     assert manifest["config"] is not None
 
     resolved = ImageResolver().resolve(str(image_dir))
-    assert resolved.pristine is True
+    assert resolved.is_save is False
     assert resolved.kernel is not None and resolved.kernel.name.endswith(".kernel")
 
     (tmp_path / "hello.txt").write_text("hello from host\n")

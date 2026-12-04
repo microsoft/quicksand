@@ -211,7 +211,7 @@ async with {class_name}() as sb:
     )
 
     (pkg_dir / "__init__.py").write_text(
-        f'''"""{name}: pre-built pristine VM image for quicksand."""
+        f'''"""{name}: pre-built VM image for quicksand."""
 
 from __future__ import annotations
 
@@ -219,7 +219,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Unpack
 
-from quicksand_core import ResolvedImage, Sandbox, resolve_packaged_image
+from quicksand_core import PackagedImageProvider, Sandbox
 from quicksand_core._types import SandboxConfigParams
 
 try:
@@ -229,24 +229,9 @@ try:
 except Exception:
     __version__ = "0.0.0"
 
-_PACKAGE_DIR = Path(__file__).parent
-_IMAGES_DIR = _PACKAGE_DIR / "images"
+_IMAGES_DIR = Path(__file__).parent / "images"
 
-
-class _{title}ImageProvider:
-    """ImageProvider for the bundled {image_name} pristine image."""
-
-    name = "{image_name}"
-    type = "pristine"
-    images_dir = _IMAGES_DIR
-
-    def resolve(self, arch: str | None = None) -> ResolvedImage:
-        return resolve_packaged_image(
-            self.name, "{name}", _IMAGES_DIR, arch=arch, require_manifest=True
-        )
-
-
-image = _{title}ImageProvider()
+image = PackagedImageProvider("{image_name}", "{name}", _IMAGES_DIR)
 
 
 class {class_name}(Sandbox):

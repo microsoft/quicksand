@@ -1076,9 +1076,6 @@ requires-dist = [
     { name = "quicksand-kernel", editable = "packages/quicksand-kernel" },
 ]
 
-[package.metadata.requires-dev]
-dev = []
-
 [[package]]
 name = "quicksand-build-tools"
 version = "0.6.2.dev0"
@@ -1215,9 +1212,6 @@ requires-dist = [
     { name = "quicksand-core", editable = "packages/quicksand-core" },
     { name = "quicksand-kernel", editable = "packages/quicksand-kernel" },
 ]
-
-[package.metadata.requires-dev]
-dev = []
 
 [[package]]
 name = "requests"

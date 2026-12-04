@@ -10,7 +10,6 @@ import logging
 # Re-export _types as types for external use (internal code uses _types to avoid shadowing stdlib)
 from . import _types as types
 from ._types import (
-    BaseImageInfo,
     BootTiming,
     EgressRule,
     Forward,
@@ -28,7 +27,6 @@ from ._types import (
     NetworkPolicy,
     NetworkProtocol,
     NetworkRule,
-    PortForward,
     QuicksandGuestAgentMethod,
     ResolvedImage,
     RuleAction,
@@ -52,7 +50,7 @@ from .qemu.arch import (
     MachineType,
     X86_64Config,
 )
-from .qemu.image_resolver import resolve_packaged_image
+from .qemu.image_resolver import PackagedImageProvider, resolve_packaged_image
 from .qemu.installer import ensure_runtime, install_qemu
 from .qemu.oci import OciImageRef, is_oci_ref, parse_oci_ref, pull_oci_image
 from .qemu.platform import (
@@ -87,7 +85,6 @@ __all__ = [  # noqa: RUF022
     "Forward",
     "Host",
     "Guest",
-    "PortForward",
     "ExecuteResult",
     "SandboxUser",
     # Boot timing
@@ -128,9 +125,9 @@ __all__ = [  # noqa: RUF022
     "Accelerator",
     "QuicksandGuestAgentMethod",
     "Architecture",
-    "BaseImageInfo",
     "ImageConfig",
     "ImageProvider",
+    "PackagedImageProvider",
     "ResolvedImage",
     "resolve_packaged_image",
     "MachineType",

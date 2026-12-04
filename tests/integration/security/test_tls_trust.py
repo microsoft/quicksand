@@ -50,8 +50,7 @@ def _local_image_files() -> Iterator[None]:
             chain=[path],
             kernel=k.kernel,
             initrd=k.initrd,
-            pristine=True,
-            config=_load_packaged_image_config(path.parent, arch=resolved_arch),
+            config=_load_packaged_image_config(path.parent, arch=resolved_arch, image_path=path),
         )
 
     def _resolve_staged(name: str, *, arch: str | None = None) -> ResolvedImage | None:

@@ -17,7 +17,6 @@ import os
 import re
 import subprocess
 import sys
-import warnings
 from collections.abc import AsyncIterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -874,21 +873,6 @@ def _check_ipv4(name: str, value: str, context: str) -> ipaddress.IPv4Address:
         raise ValueError(f"{name} must be an IPv4 address {context}, got {value!r}") from e
 
 
-def PortForward(host: int, guest: int) -> Forward:
-    """Deprecated. Use ``Forward(Host(host), Guest(guest))``.
-
-    Kept so existing ``PortForward(host=..., guest=...)`` calls keep working.
-    Emits a :class:`DeprecationWarning`.
-    """
-    warnings.warn(
-        "PortForward is deprecated and will be removed in a future release; "
-        "use Forward(Host(port), Guest(port)) instead.",
-        DeprecationWarning,
-        stacklevel=2,
-    )
-    return Forward(Host(host), Guest(guest))
-
-
 # =============================================================================
 # Guest Agent Protocol
 # =============================================================================
@@ -1049,11 +1033,7 @@ class QuicksandGuestAgentMethod(StrEnum):
 
 
 class AgentCapability:
-    """Capability names a guest agent may advertise on authentication.
-
-    The host gates new behavior on these so images with older agents keep
-    working through the shell-command paths.
-    """
+    """Capability names advertised by the guest agent on authentication."""
 
     STDIN_STREAMING = "stdin_streaming"
     ARGV = "argv"  # execute with an argv list, no shell
@@ -1072,13 +1052,9 @@ class AgentCapability:
 class FilePatterns:
     """Standard file extensions and names used by quicksand."""
 
-    KERNEL_SUFFIX = ".kernel"
-    INITRD_SUFFIX = ".initrd"
     OVERLAY = "overlay.qcow2"
     OVERLAYS_DIR = "overlays"
     MANIFEST = "manifest.json"
-    SAVE_EXT = ".tar.gz"
-    SAVE_EXT_LEGACY = ".tar"
     CONSOLE_LOG = "console.log"
     # Local image store: ``.quicksand/images/<name>/`` holds a base disk built
     # from a Docker image or Dockerfile (see ``quicksand dev build-image``).
@@ -1092,10 +1068,6 @@ class KernelParams:
 
     TOKEN = "quicksand_token"
     PORT = "quicksand_port"
-    # SMB mount parameters (Windows)
-    SMB_PORT = "quicksand_smb_port"
-    SMB_MOUNTS = "quicksand_smb_mounts"  # Base64-encoded JSON
-    SMB_GATEWAY = "quicksand_smb_gateway"  # Gateway IP for guest to reach host
 
 
 # =============================================================================
@@ -1156,30 +1128,20 @@ class Timeouts:
 # =============================================================================
 
 
-@dataclass
-class BaseImageInfo:
-    """Build-time metadata for quicksand-image-tools. Not used at runtime."""
-
-    name: str
-    docker_dir: Path
-    version: str
-
-
 @runtime_checkable
 class ImageProvider(Protocol):
     """Protocol for image packages registered as ``quicksand.images`` entry points.
 
-    Image packages export a module-level ``ImageProvider`` instance. The resolver
-    calls :meth:`resolve` and gets back a ``ResolvedImage`` with everything
-    needed to boot.
+    Image packages export a module-level ``ImageProvider`` instance (typically
+    a :class:`PackagedImageProvider`). The resolver calls :meth:`resolve` and
+    gets back a ``ResolvedImage`` with everything needed to boot.
     """
 
     name: str
-    type: Literal["base", "overlay", "pristine"]
     images_dir: Path
 
     def resolve(self, arch: str | None = None) -> ResolvedImage:
-        """Resolve to concrete image paths (and overlay chain if applicable).
+        """Resolve to concrete image paths.
 
         Args:
             arch: Image architecture (``"amd64"`` or ``"arm64"``).
@@ -1205,15 +1167,9 @@ class EnvironmentVariables:
 
 
 class GuestCommands:
-    """Shell commands executed inside the guest VM."""
+    """Default guest command settings."""
 
     SHELL = "/bin/sh"
-    SYNC = "sync"
-    FSTRIM = "fstrim -av 2>/dev/null || true"
-    DETECT_DISK_LAYOUT = "test -b /dev/vda1 && echo partitioned || echo whole"
-    GROWPART = "growpart /dev/vda 1 2>&1 || true"
-    RESIZE_PARTITION = "resize2fs /dev/vda1 2>&1 || xfs_growfs / 2>&1 || true"
-    RESIZE_WHOLE_DISK = "resize2fs /dev/vda 2>&1 || xfs_growfs / 2>&1 || true"
 
 
 # =============================================================================
@@ -1325,11 +1281,10 @@ class ResolvedImage:
 
     ``name`` is the canonical image name (e.g. ``"ubuntu"``).
     ``chain`` is the full disk chain from base image to topmost overlay,
-    where ``chain[0]`` is the root base qcow2 (no backing file) and
-    ``chain[1:]`` are overlay layers in bottom-to-top order.
-    ``guest_arch`` is set when a cross-architecture save is loaded — the
-    resolver detected that the save was created on a different architecture
-    and the sandbox should force TCG emulation.
+    where ``chain[0]`` is the standalone base qcow2 and ``chain[1:]`` are
+    restored save overlay layers in bottom-to-top order.
+    ``guest_arch`` is set when a cross-architecture save or local image is
+    loaded and the sandbox should force TCG emulation.
     """
 
     name: str
@@ -1337,12 +1292,8 @@ class ResolvedImage:
     kernel: Path | None = None
     initrd: Path | None = None
     guest_arch: str | None = None
-    # True when the disk is an unmodified container filesystem booted with the
-    # quicksand-kernel initramfs: the agent runs as root from the initramfs and
-    # the guest has no sudo, so guest commands must not be prefixed with it.
-    pristine: bool = False
-    # Runtime defaults recorded from the source Docker image (local images
-    # only). ``execute`` applies ``env`` and ``workdir`` unless overridden.
+    # Runtime defaults recorded from the source container image. ``execute``
+    # applies ``env`` and ``workdir`` unless overridden.
     config: ImageConfig | None = None
     # Origin of the base image ("local" store / explicit directory vs.
     # "package" entry point). Persisted in saves so restore doesn't confuse
@@ -1352,15 +1303,12 @@ class ResolvedImage:
     # an explicit --workspace path), preserved for save verification and
     # explicit-path restore fallback.
     local_dir: Path | None = None
-    # Number of leading entries in ``chain`` owned by the base image provider
-    # (base disk + any packaged overlays). Remaining entries are restored save
-    # overlays. ``None`` means all entries belong to the base provider.
-    base_chain_len: int | None = None
-    # Stat tuples and portable digests captured when verifying a save's backing
-    # layers so startup can detect a concurrent replacement before QEMU opens
-    # the disk.
+    # True when resolved from a save directory (``chain[1:]`` holds restored
+    # save overlays).
+    is_save: bool = False
+    # Stat tuples captured when verifying the base disk so startup can detect
+    # a concurrent replacement before QEMU opens the disk.
     verified_base_stats: dict[Path, tuple[int, int, int, int]] | None = None
-    verified_base_digests: list[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -1639,7 +1587,6 @@ class SaveManifest(BaseModel):
     config: SandboxConfig
     arch: str | None = None
     base_sha256: str | None = None
-    base_layer_sha256s: list[str] | None = None
     base_source: Literal["local", "package"] | None = None
     base_path: str | None = None
 
@@ -1699,15 +1646,15 @@ class ImageConfig(BaseModel):
 class LocalImageManifest(BaseModel):
     """Manifest stored in a local image directory's ``manifest.json``.
 
-    A local image is a base disk (``image.qcow2`` plus ``image.kernel`` and an
-    optional ``image.initrd``) built from a Docker image or Dockerfile with
-    ``quicksand dev build-image``. It lives under ``.quicksand/images/<name>/``
-    and resolves by ``name`` exactly like an installed base image package.
+    A local image is a standalone ext4 rootfs disk (``image.qcow2``) built from
+    a Docker image, Dockerfile, or OCI registry ref and booted with
+    ``quicksand-kernel``. It lives under ``.quicksand/images/<name>/`` and
+    resolves by ``name`` exactly like an installed image package.
 
     ``source`` is the Docker reference or Dockerfile path the image was built
-    from. ``digest`` is the Docker image ID of that source, used to skip
-    rebuilds when the source has not changed. ``arch`` is the guest
-    architecture (``amd64`` or ``arm64``).
+    from. ``digest`` is the source image ID, used to skip rebuilds when the
+    source has not changed. ``arch`` is the guest architecture (``amd64`` or
+    ``arm64``).
     """
 
     version: int
@@ -1716,12 +1663,6 @@ class LocalImageManifest(BaseModel):
     arch: str | None = None
     digest: str | None = None
     created: str | None = None
-    # ``"quicksand-kernel"`` when the image has no kernel of its own and boots
-    # with the quicksand-kernel package (a pristine container filesystem).
-    # None means ``image.kernel`` and ``image.initrd`` sit in the directory.
     kernel: str | None = None
     kernel_version: str | None = None
-    # Hash of provisioning scripts and guest agent source for provisioned builds
-    # so upgrading quicksand-image-tools triggers a rebuild.
-    provision_hash: str | None = None
     config: ImageConfig | None = None

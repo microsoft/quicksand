@@ -3,34 +3,39 @@
 from __future__ import annotations
 
 import contextlib
-import shlex
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from quicksand_core._types import Mount, MountHandle, MountOptions, NetworkPolicy
+from quicksand_core._types import (
+    Mount,
+    MountHandle,
+    MountOptions,
+    NetworkPolicy,
+    QuicksandGuestAgentMethod,
+)
 from quicksand_core.host.smb import (
     QuicksandSMBServer,
     QuicksandSMBTCPServer,
     SMBServer,
     WindowsSMBServer,
 )
-from quicksand_core.sandbox import ExecuteResult, SandboxConfig
+from quicksand_core.sandbox import SandboxConfig
 from quicksand_core.sandbox._mounts import _MountMixin
 
 
 class _MockSandbox(_MountMixin):
     """Minimal concrete sandbox for testing _MountMixin in isolation."""
 
-    def __init__(self, execute_fn, mounts, *, network=NetworkPolicy.FULL):
+    def __init__(self, send_fn=None, mounts=(), *, network=NetworkPolicy.FULL):
         self.config = SandboxConfig(
             image="ubuntu",
-            mounts=mounts,
+            mounts=list(mounts),
             network=network,
         )
         self._smb_server = None
         self._dynamic_mounts: list[MountHandle] = []
         self._qmp_checkpoints: list[str] = []
-        self._execute_fn = execute_fn
+        self._send_fn = send_fn or (lambda *_: {"result": {}})
 
     # Protocol requirements (flat fields)
     _is_running = True
@@ -69,10 +74,10 @@ class _MockSandbox(_MountMixin):
         stdin=None,
         env=None,
     ):
-        return self._execute_fn(command, timeout)
+        raise NotImplementedError
 
     async def _send_request(self, method, params, timeout=30):
-        raise NotImplementedError
+        return self._send_fn(method, params, timeout)
 
     async def _graceful_shutdown(self):
         raise NotImplementedError
@@ -114,11 +119,11 @@ class TestMountShares:
     @patch("quicksand_core.sandbox._mounts.asyncio.sleep", new_callable=AsyncMock)
     async def test_mounts_single_share(self, mock_sleep, mock_create_server):
         """Test mounting a single share via CIFS."""
-        commands = []
+        calls: list[tuple] = []
 
-        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
-            commands.append(cmd)
-            return ExecuteResult(stdout="", stderr="", exit_code=0)
+        def mock_send(method, params, timeout):
+            calls.append((method, params))
+            return {"result": {}}
 
         mock_server = MagicMock()
         mock_server.add_share.return_value = "QUICKSAND0"
@@ -127,27 +132,29 @@ class TestMountShares:
         mock_create_server.return_value = mock_server
 
         mounts = [Mount(host="/host/data", guest="/mnt/data")]
-        sb = _MockSandbox(mock_execute, mounts)
+        sb = _MockSandbox(mock_send, mounts)
         await sb._mount_shares()
 
-        # Should have called add_share on the SMB server
         mock_server.add_share.assert_called_once_with("/host/data", False)
-        # Should have mkdir + CIFS mount commands
-        assert any("mkdir -p /mnt/data" in c for c in commands)
-        assert any("mount -t cifs" in c and "QUICKSAND0" in c for c in commands)
-        mount_cmd = next(c for c in commands if "mount -t cifs" in c)
-        assert "nobrl" in shlex.split(mount_cmd)[-1].split(",")
+        assert len(calls) == 1
+        method, params = calls[0]
+        assert method == QuicksandGuestAgentMethod.MOUNT
+        assert params["fstype"] == "cifs"
+        assert params["target"] == "/mnt/data"
+        assert params["source"].endswith("/QUICKSAND0")
+        assert params["readonly"] is False
+        assert "nobrl" in params["options"].split(",")
 
     @pytest.mark.asyncio
     @patch("quicksand_core.sandbox._mounts.create_smb_server")
     @patch("quicksand_core.sandbox._mounts.asyncio.sleep", new_callable=AsyncMock)
     async def test_mounts_readonly_share(self, mock_sleep, mock_create_server):
         """Test mounting a readonly share via CIFS."""
-        commands = []
+        calls: list[tuple] = []
 
-        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
-            commands.append(cmd)
-            return ExecuteResult(stdout="", stderr="", exit_code=0)
+        def mock_send(method, params, timeout):
+            calls.append((method, params))
+            return {"result": {}}
 
         mock_server = MagicMock()
         mock_server.add_share.return_value = "QUICKSAND0"
@@ -155,12 +162,11 @@ class TestMountShares:
         mock_create_server.return_value = mock_server
 
         mounts = [Mount(host="/host/data", guest="/mnt/data", readonly=True)]
-        sb = _MockSandbox(mock_execute, mounts)
+        sb = _MockSandbox(mock_send, mounts)
         await sb._mount_shares()
 
         mock_server.add_share.assert_called_once_with("/host/data", True)
-        mount_cmd = next(c for c in commands if "mount -t cifs" in c)
-        assert ",ro" in mount_cmd
+        assert calls[0][1]["readonly"] is True
 
     @pytest.mark.asyncio
     @patch("quicksand_core.sandbox._mounts.create_smb_server")
@@ -169,12 +175,12 @@ class TestMountShares:
         """Test that mount retries on transient failures."""
         attempt = [0]
 
-        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
-            if "mount -t cifs" in cmd:
+        def mock_send(method, params, timeout):
+            if method == QuicksandGuestAgentMethod.MOUNT:
                 attempt[0] += 1
                 if attempt[0] < 3:
-                    return ExecuteResult(stdout="", stderr="mount error", exit_code=1)
-            return ExecuteResult(stdout="", stderr="", exit_code=0)
+                    return {"error": {"message": "mount error"}}
+            return {"result": {}}
 
         mock_server = MagicMock()
         mock_server.add_share.return_value = "QUICKSAND0"
@@ -182,10 +188,10 @@ class TestMountShares:
         mock_create_server.return_value = mock_server
 
         mounts = [Mount(host="/host/data", guest="/mnt/data")]
-        sb = _MockSandbox(mock_execute, mounts)
+        sb = _MockSandbox(mock_send, mounts)
         await sb._mount_shares()
 
-        assert attempt[0] == 3  # Succeeded on third attempt
+        assert attempt[0] == 3
 
     @pytest.mark.asyncio
     @patch("quicksand_core.sandbox._mounts.create_smb_server")
@@ -193,10 +199,10 @@ class TestMountShares:
     async def test_raises_after_max_retries(self, mock_sleep, mock_create_server):
         """Test that mount raises after exhausting retries."""
 
-        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
-            if "mount -t cifs" in cmd:
-                return ExecuteResult(stdout="", stderr="mount error", exit_code=1)
-            return ExecuteResult(stdout="", stderr="", exit_code=0)
+        def mock_send(method, params, timeout):
+            if method == QuicksandGuestAgentMethod.MOUNT:
+                return {"error": {"message": "mount error"}}
+            return {"result": {}}
 
         mock_server = MagicMock()
         mock_server.add_share.return_value = "QUICKSAND0"
@@ -204,7 +210,7 @@ class TestMountShares:
         mock_create_server.return_value = mock_server
 
         mounts = [Mount(host="/host/data", guest="/mnt/data")]
-        sb = _MockSandbox(mock_execute, mounts)
+        sb = _MockSandbox(mock_send, mounts)
 
         with pytest.raises(RuntimeError, match="Failed to mount CIFS share"):
             await sb._mount_shares()
@@ -214,15 +220,16 @@ class TestMountShares:
     @patch("quicksand_core.sandbox._mounts.asyncio.sleep", new_callable=AsyncMock)
     async def test_unmounts_on_failure(self, mock_sleep, mock_create_server):
         """Test that successful mounts are rolled back on failure."""
-        commands = []
+        calls: list[tuple] = []
         share_counter = [0]
 
-        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
-            commands.append(cmd)
-            # Second CIFS mount always fails
-            if "mount -t cifs" in cmd and "QUICKSAND1" in cmd:
-                return ExecuteResult(stdout="", stderr="error", exit_code=1)
-            return ExecuteResult(stdout="", stderr="", exit_code=0)
+        def mock_send(method, params, timeout):
+            calls.append((method, params))
+            if method == QuicksandGuestAgentMethod.MOUNT and params["source"].endswith(
+                "/QUICKSAND1"
+            ):
+                return {"error": {"message": "error"}}
+            return {"result": {}}
 
         mock_server = MagicMock()
         mock_server.credentials = ("guest", "")
@@ -239,25 +246,19 @@ class TestMountShares:
             Mount(host="/host/a", guest="/mnt/a"),
             Mount(host="/host/b", guest="/mnt/b"),
         ]
-        sb = _MockSandbox(mock_execute, mounts)
+        sb = _MockSandbox(mock_send, mounts)
 
         with contextlib.suppress(RuntimeError):
             await sb._mount_shares()
 
-        # First mount should have been unmounted during rollback
-        assert any("umount /mnt/a" in c for c in commands)
-        # SMB share should also be removed
+        assert (QuicksandGuestAgentMethod.UNMOUNT, {"target": "/mnt/a"}) in calls
         mock_server.remove_share.assert_any_call("QUICKSAND0")
 
     @pytest.mark.asyncio
     async def test_raises_without_full_network(self):
         """Test that mounts raise with NetworkPolicy.NONE."""
-
-        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
-            return ExecuteResult(stdout="", stderr="", exit_code=0)
-
         mounts = [Mount(host="/host/data", guest="/mnt/data")]
-        sb = _MockSandbox(mock_execute, mounts, network=NetworkPolicy.NONE)
+        sb = _MockSandbox(mounts=mounts, network=NetworkPolicy.NONE)
 
         with pytest.raises(ValueError, match=r"NetworkPolicy\.NONE"):
             await sb._mount_shares()
@@ -270,11 +271,11 @@ class TestDynamicMount:
     @patch("quicksand_core.sandbox._mounts.create_smb_server")
     async def test_mount_returns_handle(self, mock_create_server):
         """Test that mount() returns a MountHandle."""
-        commands = []
+        calls: list[tuple] = []
 
-        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
-            commands.append(cmd)
-            return ExecuteResult(stdout="", stderr="", exit_code=0)
+        def mock_send(method, params, timeout):
+            calls.append((method, params))
+            return {"result": {}}
 
         mock_server = MagicMock()
         mock_server.add_share.return_value = "QUICKSAND0"
@@ -282,7 +283,7 @@ class TestDynamicMount:
         mock_server.supports_byte_range_locks = False
         mock_create_server.return_value = mock_server
 
-        sb = _MockSandbox(mock_execute, [])
+        sb = _MockSandbox(mock_send)
         handle = await sb.mount("/host/data", "/mnt/data")
 
         assert isinstance(handle, MountHandle)
@@ -290,23 +291,18 @@ class TestDynamicMount:
         assert handle.guest == "/mnt/data"
         assert handle.readonly is False
         assert handle in sb.active_mounts
-        mount_cmd = next(c for c in commands if "mount -t cifs" in c)
-        assert "nobrl" in shlex.split(mount_cmd)[-1].split(",")
+        assert "nobrl" in calls[0][1]["options"].split(",")
 
     @pytest.mark.asyncio
     @patch("quicksand_core.sandbox._mounts.create_smb_server")
     async def test_unmount_removes_handle(self, mock_create_server):
         """Test that unmount() removes the handle from active_mounts."""
-
-        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
-            return ExecuteResult(stdout="", stderr="", exit_code=0)
-
         mock_server = MagicMock()
         mock_server.add_share.return_value = "QUICKSAND0"
         mock_server.credentials = ("guest", "")
         mock_create_server.return_value = mock_server
 
-        sb = _MockSandbox(mock_execute, [])
+        sb = _MockSandbox()
         handle = await sb.mount("/host/data", "/mnt/data")
         await sb.unmount(handle)
 
@@ -316,11 +312,7 @@ class TestDynamicMount:
     @pytest.mark.asyncio
     async def test_mount_raises_with_network_none(self):
         """Test that mount() raises with NetworkPolicy.NONE."""
-
-        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
-            return ExecuteResult(stdout="", stderr="", exit_code=0)
-
-        sb = _MockSandbox(mock_execute, [], network=NetworkPolicy.NONE)
+        sb = _MockSandbox(network=NetworkPolicy.NONE)
 
         with pytest.raises(RuntimeError, match=r"NetworkPolicy\.NONE"):
             await sb.mount("/host/data", "/mnt/data")
@@ -332,22 +324,14 @@ class TestCleanupMounts:
     @pytest.mark.asyncio
     async def test_cleanup_no_smb(self):
         """Test cleanup when no SMB server is running."""
-
-        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
-            return ExecuteResult(stdout="", stderr="", exit_code=0)
-
-        sb = _MockSandbox(mock_execute, [])
+        sb = _MockSandbox()
         errors = await _MountMixin._cleanup_mounts(sb)
         assert errors == []
 
     @pytest.mark.asyncio
     async def test_cleanup_stops_smb_server(self):
         """Test cleanup stops the SMB server."""
-
-        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
-            return ExecuteResult(stdout="", stderr="", exit_code=0)
-
-        sb = _MockSandbox(mock_execute, [])
+        sb = _MockSandbox()
         mock_smb = MagicMock()
         sb._smb_server = mock_smb
 
@@ -359,11 +343,7 @@ class TestCleanupMounts:
     @pytest.mark.asyncio
     async def test_cleanup_returns_errors(self):
         """Test cleanup returns errors from SMB server stop."""
-
-        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
-            return ExecuteResult(stdout="", stderr="", exit_code=0)
-
-        sb = _MockSandbox(mock_execute, [])
+        sb = _MockSandbox()
         mock_smb = MagicMock()
         sb._smb_server = mock_smb
         mock_smb.stop.side_effect = RuntimeError("stop failed")
@@ -385,25 +365,25 @@ class TestCifsLocking:
     @pytest.mark.parametrize("readonly", [False, True])
     @pytest.mark.asyncio
     async def test_local_locks_depend_on_server_capability(self, supports_locks, readonly):
-        commands = []
+        calls: list[tuple] = []
 
-        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
-            commands.append(cmd)
-            return ExecuteResult(stdout="", stderr="", exit_code=0)
+        def mock_send(method, params, timeout):
+            calls.append((method, params))
+            return {"result": {}}
 
         server = MagicMock(spec=SMBServer)
         server.credentials = ("guest", "")
         server.supports_byte_range_locks = supports_locks
         server.get_guestfwd_cmd.return_value = "python -m quicksand_smb"
 
-        sb = _MockSandbox(mock_execute, [])
+        sb = _MockSandbox(mock_send)
         sb._smb_server = server
         await sb._mount_cifs_share("QUICKSAND0", "/mnt/data", readonly)
 
-        mount_cmd = next(c for c in commands if "mount -t cifs" in c)
-        options = shlex.split(mount_cmd)[-1].split(",")
+        _, params = calls[0]
+        options = params["options"].split(",")
         assert ("nobrl" in options) is not supports_locks
-        assert ("ro" in options) is readonly
+        assert params["readonly"] is readonly
 
 
 class TestCifsOpts:
@@ -415,11 +395,7 @@ class TestCifsOpts:
         assert result == "username=myuser,password=mypass,sec=ntlmssp,vers=3.0,nosharesock"
 
     def test_cifs_opts_anonymous(self):
-        """Anonymous access uses sec=none and omits password= entirely.
-
-        The kernel rejects an empty ``password=`` ("Bad value for 'password'")
-        when no mount.cifs helper strips it, as on pristine images.
-        """
+        """Anonymous access uses sec=none and omits password= entirely."""
         result = MountOptions.cifs_opts("guest", "")
         assert result == "username=guest,sec=none,vers=3.0,nosharesock"
         assert "password" not in result
@@ -433,11 +409,11 @@ class TestCifsOpts:
     @pytest.mark.asyncio
     async def test_cifs_always_uses_netstack_gateway_and_nosharesock(self, network):
         """All networked modes mount CIFS via quicksand-net at 10.0.2.100:445 with nosharesock."""
-        commands = []
+        calls: list[tuple] = []
 
-        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
-            commands.append(cmd)
-            return ExecuteResult(stdout="", stderr="", exit_code=0)
+        def mock_send(method, params, timeout):
+            calls.append((method, params))
+            return {"result": {}}
 
         server = MagicMock(spec=SMBServer)
         server.credentials = ("guest", "")
@@ -445,13 +421,12 @@ class TestCifsOpts:
         server.supports_byte_range_locks = False
         server.get_guestfwd_cmd.return_value = None
 
-        sb = _MockSandbox(mock_execute, [], network=network)
+        sb = _MockSandbox(mock_send, network=network)
         sb._smb_server = server
         await sb._mount_cifs_share("QUICKSAND0", "/mnt/data", False)
 
-        mount_cmd = next(c for c in commands if "mount -t cifs" in c)
-        assert "//10.0.2.100/QUICKSAND0" in mount_cmd
-        options = shlex.split(mount_cmd)[-1].split(",")
+        assert calls[0][1]["source"] == "//10.0.2.100/QUICKSAND0"
+        options = calls[0][1]["options"].split(",")
         assert "port=445" in options
         assert "nosharesock" in options
 
@@ -465,60 +440,38 @@ _PATHS_WITH_SPECIAL_CHARS = [
 
 
 class TestSpecialCharsInPath:
-    """Mount/umount commands preserve the guest path verbatim, even when it
-    contains shell-special characters that would otherwise be split or
-    interpreted by the guest shell."""
+    """Native mount/umount RPCs preserve the guest path verbatim."""
 
     @pytest.mark.parametrize("path", _PATHS_WITH_SPECIAL_CHARS)
     @pytest.mark.asyncio
     async def test_cifs_mount_preserves_path(self, path):
-        commands = []
+        calls: list[tuple] = []
 
-        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
-            commands.append(cmd)
-            return ExecuteResult(stdout="", stderr="", exit_code=0)
-
-        mock_server = MagicMock()
-        mock_server.credentials = ("guest", "")
-
-        sb = _MockSandbox(mock_execute, [])
-        sb._smb_server = mock_server
-
-        await sb._mount_cifs_share("QUICKSAND0", path, False)
-
-        mount_cmd = next(c for c in commands if "mount -t cifs" in c)
-        assert path in shlex.split(mount_cmd), mount_cmd
-
-    @pytest.mark.parametrize("path", _PATHS_WITH_SPECIAL_CHARS)
-    @pytest.mark.asyncio
-    async def test_cifs_mkdir_preserves_path(self, path):
-        commands = []
-
-        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
-            commands.append(cmd)
-            return ExecuteResult(stdout="", stderr="", exit_code=0)
+        def mock_send(method, params, timeout):
+            calls.append((method, params))
+            return {"result": {}}
 
         mock_server = MagicMock()
         mock_server.credentials = ("guest", "")
 
-        sb = _MockSandbox(mock_execute, [])
+        sb = _MockSandbox(mock_send)
         sb._smb_server = mock_server
 
         await sb._mount_cifs_share("QUICKSAND0", path, False)
 
-        mkdir_cmd = next(c for c in commands if "mkdir -p" in c)
-        assert path in shlex.split(mkdir_cmd), mkdir_cmd
+        assert calls[0][0] == QuicksandGuestAgentMethod.MOUNT
+        assert calls[0][1]["target"] == path
 
     @pytest.mark.parametrize("path", _PATHS_WITH_SPECIAL_CHARS)
     @pytest.mark.asyncio
     async def test_unmount_preserves_path(self, path):
-        commands = []
+        calls: list[tuple] = []
 
-        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
-            commands.append(cmd)
-            return ExecuteResult(stdout="", stderr="", exit_code=0)
+        def mock_send(method, params, timeout):
+            calls.append((method, params))
+            return {"result": {}}
 
-        sb = _MockSandbox(mock_execute, [])
+        sb = _MockSandbox(mock_send)
         sb._smb_server = MagicMock()
 
         handle = MountHandle(
@@ -529,81 +482,20 @@ class TestSpecialCharsInPath:
         )
         await sb.unmount(handle)
 
-        umount_cmd = next(c for c in commands if "umount" in c)
-        assert path in shlex.split(umount_cmd), umount_cmd
+        assert calls == [(QuicksandGuestAgentMethod.UNMOUNT, {"target": path})]
 
     @pytest.mark.parametrize("path", _PATHS_WITH_SPECIAL_CHARS)
     @pytest.mark.asyncio
     async def test_9p_mount_preserves_path(self, path):
-        commands = []
+        calls: list[tuple] = []
 
-        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
-            commands.append(cmd)
-            return ExecuteResult(stdout="", stderr="", exit_code=0)
+        def mock_send(method, params, timeout):
+            calls.append((method, params))
+            return {"result": {}}
 
-        sb = _MockSandbox(mock_execute, [])
+        sb = _MockSandbox(mock_send)
 
         await sb._mount_9p_share("pb9p0", path, False)
 
-        mount_cmd = next(c for c in commands if "mount -t 9p" in c)
-        assert path in shlex.split(mount_cmd), mount_cmd
-
-
-class TestPristineImagesSkipSudo:
-    """Pristine images (quicksand-kernel) run the agent as root and have no sudo."""
-
-    @pytest.mark.asyncio
-    @patch("quicksand_core.sandbox._mounts.create_smb_server")
-    @patch("quicksand_core.sandbox._mounts.asyncio.sleep", new_callable=AsyncMock)
-    async def test_mount_commands_drop_sudo_for_pristine_image(
-        self, mock_sleep, mock_create_server
-    ):
-        from pathlib import Path
-
-        from quicksand_core._types import ResolvedImage
-
-        commands = []
-
-        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
-            commands.append(cmd)
-            return ExecuteResult(stdout="", stderr="", exit_code=0)
-
-        mock_server = MagicMock()
-        mock_server.add_share.return_value = "QUICKSAND0"
-        mock_server.credentials = ("guest", "")
-        mock_server.supports_byte_range_locks = False
-        mock_server.get_guestfwd_cmd.return_value = "cmd"
-        mock_create_server.return_value = mock_server
-
-        sb = _MockSandbox(mock_execute, [Mount(host="/host/data", guest="/mnt/data")])
-        sb._image = ResolvedImage(name="tiny", chain=[Path("/x.qcow2")], pristine=True)
-        await sb._mount_shares()
-
-        assert commands, "expected mkdir and mount commands"
-        assert all(not c.startswith("sudo ") for c in commands), commands
-        assert any(c.startswith("mkdir -p ") for c in commands)
-        assert any(c.startswith("mount -t cifs ") for c in commands)
-
-    @pytest.mark.asyncio
-    @patch("quicksand_core.sandbox._mounts.create_smb_server")
-    @patch("quicksand_core.sandbox._mounts.asyncio.sleep", new_callable=AsyncMock)
-    async def test_mount_commands_keep_sudo_for_packaged_image(
-        self, mock_sleep, mock_create_server
-    ):
-        commands = []
-
-        def mock_execute(cmd: str, timeout: float) -> ExecuteResult:
-            commands.append(cmd)
-            return ExecuteResult(stdout="", stderr="", exit_code=0)
-
-        mock_server = MagicMock()
-        mock_server.add_share.return_value = "QUICKSAND0"
-        mock_server.credentials = ("guest", "")
-        mock_server.supports_byte_range_locks = False
-        mock_server.get_guestfwd_cmd.return_value = "cmd"
-        mock_create_server.return_value = mock_server
-
-        sb = _MockSandbox(mock_execute, [Mount(host="/host/data", guest="/mnt/data")])
-        await sb._mount_shares()
-
-        assert commands and all(c.startswith("sudo ") for c in commands), commands
+        assert calls[0][0] == QuicksandGuestAgentMethod.MOUNT
+        assert calls[0][1]["target"] == path

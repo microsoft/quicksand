@@ -16,10 +16,8 @@ import asyncio
 import contextlib
 import logging
 import os
-import shlex
 
 from .._types import (
-    AgentCapability,
     MountHandle,
     MountOptions,
     NetworkConstants,
@@ -27,7 +25,6 @@ from .._types import (
     Timeouts,
 )
 from ..host.smb import SMBServer, create_smb_server
-from ._capabilities import agent_supports
 from ._protocol import _SandboxProtocol
 
 logger = logging.getLogger("quicksand.mounts")
@@ -39,22 +36,6 @@ class _MountMixin(_SandboxProtocol):
     Supports both boot-time mounts (from config.mounts) and dynamic
     mounts via mount()/unmount() on a running sandbox.
     """
-
-    @property
-    def _sudo(self) -> str:
-        """``"sudo "`` for packaged images, empty for pristine ones.
-
-        Pristine images (booted with quicksand-kernel) run the agent as root
-        and ship no sudo, so mount commands run bare there.
-        """
-        if self._image is not None and self._image.pristine:
-            return ""
-        return "sudo "
-
-    @property
-    def _native_mounts(self) -> bool:
-        """True when the connected agent mounts via syscalls (no guest binaries)."""
-        return agent_supports(self._agent_client, AgentCapability.MOUNT)
 
     async def _guest_mount(
         self, source: str, target: str, fstype: str, options: str, readonly: bool
@@ -79,21 +60,17 @@ class _MountMixin(_SandboxProtocol):
         return True, "", True
 
     async def _guest_unmount(self, target: str) -> tuple[bool, str]:
-        """Unmount inside the guest, natively when supported, else via umount."""
-        if self._native_mounts:
-            response = await self._send_request(
-                QuicksandGuestAgentMethod.UNMOUNT,
-                {"target": target},
-                timeout=Timeouts.MOUNT_OPERATION,
-            )
-            if "error" in response:
-                return False, str(response["error"].get("message", response["error"]))
-            return True, ""
-        result = await self.execute(
-            f"{self._sudo}umount {shlex.quote(target)}",
+        """Unmount inside the guest through the agent."""
+        response = await self._send_request(
+            QuicksandGuestAgentMethod.UNMOUNT,
+            {"target": target},
             timeout=Timeouts.MOUNT_OPERATION,
         )
-        return result.exit_code == 0, result.stderr or result.stdout
+        if "error" in response:
+            err = response["error"]
+            msg = err.get("message", err) if isinstance(err, dict) else err
+            return False, str(msg)
+        return True, ""
 
     def _ensure_smb_server(self) -> SMBServer:
         """Lazily start the SMB server on first mount."""
@@ -104,39 +81,15 @@ class _MountMixin(_SandboxProtocol):
 
     async def _mount_9p_share(self, tag: str, guest_path: str, readonly: bool) -> None:
         """Mount a virtio-9p share inside the guest."""
-        if self._native_mounts:
-            ok, error, _ = await self._guest_mount(
-                tag, guest_path, "9p", "trans=virtio,version=9p2000.L", readonly
-            )
-            if not ok:
-                raise RuntimeError(f"Failed to mount 9p share {tag} at {guest_path}: {error}")
-            return
-        await self.execute(
-            f"{self._sudo}mkdir -p {shlex.quote(guest_path)}",
-            timeout=Timeouts.MOUNT_OPERATION,
+        ok, error, _ = await self._guest_mount(
+            tag, guest_path, "9p", "trans=virtio,version=9p2000.L", readonly
         )
-        ro_opt = ",ro" if readonly else ""
-        result = await self.execute(
-            f"{self._sudo}mount -t 9p -o trans=virtio,version=9p2000.L{ro_opt}"
-            f" {shlex.quote(tag)} {shlex.quote(guest_path)}",
-            timeout=Timeouts.MOUNT_OPERATION,
-        )
-        if result.exit_code != 0:
-            raise RuntimeError(
-                f"Failed to mount 9p share {tag} at {guest_path}: {result.stderr or result.stdout}"
-            )
+        if not ok:
+            raise RuntimeError(f"Failed to mount 9p share {tag} at {guest_path}: {error}")
 
     async def _mount_cifs_share(self, share_name: str, guest_path: str, readonly: bool) -> None:
         """Mount a single CIFS share inside the guest."""
         assert self._smb_server is not None
-
-        if not self._native_mounts:
-            await self.execute(
-                f"{self._sudo}mkdir -p {shlex.quote(guest_path)}",
-                timeout=Timeouts.MOUNT_OPERATION,
-            )
-
-        ro_opt = ",ro" if readonly else ""
 
         # All networked sandboxes forward guest 10.0.2.100:445 through
         # quicksand-net to the host SMB server (Unix socket on macOS/Linux,
@@ -149,31 +102,16 @@ class _MountMixin(_SandboxProtocol):
         cifs_opts = MountOptions.cifs_opts(username, password, share_socket=False)
         if not self._smb_server.supports_byte_range_locks:
             cifs_opts += ",nobrl"
-        native = self._native_mounts
         source = f"//{gateway}/{share_name}"
-        mount_cmd = (
-            f"{self._sudo}mount -t cifs {shlex.quote(source)}"
-            f" {shlex.quote(guest_path)}"
-            f" -o {shlex.quote(cifs_opts)},port={port}{ro_opt}"
-        )
+        options = f"{cifs_opts},port={port}"
 
         last_error = ""
         for attempt in range(MountOptions.MAX_RETRIES):
-            retryable = True
-            if native:
-                ok, last_error, retryable = await self._guest_mount(
-                    source, guest_path, "cifs", f"{cifs_opts},port={port}", readonly
-                )
-                if ok:
-                    return
-            else:
-                result = await self.execute(mount_cmd, timeout=Timeouts.MOUNT_OPERATION)
-                if result.exit_code == 0:
-                    return
-                last_error = result.stderr or result.stdout
-                # Timeout on a mount command leaves the outcome ambiguous.
-                if result.exit_code == -1 and "timed out" in last_error.lower():
-                    retryable = False
+            ok, last_error, retryable = await self._guest_mount(
+                source, guest_path, "cifs", options, readonly
+            )
+            if ok:
+                return
             if not retryable:
                 break
             if attempt < MountOptions.MAX_RETRIES - 1:

@@ -50,7 +50,7 @@ async with UbuntuDesktopSandbox(memory="4G", cpus=4) as sb:
 - Ubuntu 24.04 with Xorg + Xfce4 desktop (auto-started via `/etc/quicksand/boot`, no login prompt)
 - Firefox ESR browser from Mozilla's signed APT repository
 - Full `apt`/`.deb` ecosystem
-- `bash`, `curl`, `ca-certificates`, `sudo`, `iproute2`, `iputils-ping`, `cifs-utils`, `e2fsprogs`, `udev`
+- `bash`, `curl`, `ca-certificates`, `sudo`, `iproute2`, `iputils-ping`, `udev`
 - Booted via `quicksand-kernel` (`quicksand-init` + guest agent)
 - Software rendering via Mesa (`LIBGL_ALWAYS_SOFTWARE=1`)
 

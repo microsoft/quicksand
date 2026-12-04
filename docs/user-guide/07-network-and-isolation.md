@@ -62,8 +62,6 @@ Host(port=8080, address="0.0.0.0")
 
 `Guest` takes the same forms. Its address is optional too and defaults to the right value for its side of the forward.
 
-> `PortForward(host=..., guest=...)` is a deprecated alias for `Forward(Host(...), Guest(...))`. It still works but emits a `DeprecationWarning`.
-
 ### Host to guest: reach the guest from the host
 
 Expose a service running inside the VM on a host port:

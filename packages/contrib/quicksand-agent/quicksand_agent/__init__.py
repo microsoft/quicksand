@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from quicksand_core import ResolvedImage, resolve_packaged_image
+from quicksand_core import PackagedImageProvider
 
 from .sandbox import AgentSandbox
 
@@ -18,22 +18,8 @@ except Exception:
 PACKAGE_DIR = Path(__file__).parent
 IMAGES_DIR = PACKAGE_DIR / "images"
 
-
-class _AgentSandboxImageProvider:
-    """ImageProvider for the bundled quicksand-agent pristine image."""
-
-    name = "quicksand-agent"
-    type = "pristine"
-    images_dir = IMAGES_DIR
-
-    def resolve(self, arch: str | None = None) -> ResolvedImage:
-        return resolve_packaged_image(
-            self.name, "quicksand-agent", IMAGES_DIR, arch=arch, require_manifest=True
-        )
-
-
 # Module-level instance — registered as quicksand.images entry point
-image = _AgentSandboxImageProvider()
+image = PackagedImageProvider("quicksand-agent", "quicksand-agent", IMAGES_DIR)
 
 
 __all__ = [
