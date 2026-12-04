@@ -384,6 +384,59 @@ def test_quicksand_image_hatch_hook_rejects_invalid_config(tmp_path):
             _make({"forward-python-indexes": "yes"}).initialize("standard", {})
 
 
+def test_quicksand_image_hatch_hook_warns_on_large_wheel(tmp_path):
+    from quicksand_image_tools.hatch_plugin import (
+        _PYPI_WHEEL_SIZE_LIMIT_BYTES,
+        QuicksandImageBuildHook,
+    )
+
+    def _make(target_name: str = "wheel") -> tuple[QuicksandImageBuildHook, MagicMock]:
+        app = MagicMock()
+        build_config = MagicMock()
+        build_config.target_config = {}
+        build_config.default_exclude.return_value = []
+        metadata = MagicMock()
+        metadata.name = "quicksand-demo"
+        hook = QuicksandImageBuildHook(
+            root=str(tmp_path),
+            config={},
+            build_config=build_config,
+            metadata=metadata,
+            directory=str(tmp_path),
+            target_name=target_name,
+            app=app,
+        )
+        return hook, app
+
+    # Just under 100 MiB -> no warning
+    small_whl = tmp_path / "small.whl"
+    small_whl.touch()
+    os.truncate(small_whl, _PYPI_WHEEL_SIZE_LIMIT_BYTES - 1)
+    hook, app = _make("wheel")
+    hook.finalize("standard", {}, str(small_whl))
+    app.display_warning.assert_not_called()
+
+    # Exactly 100 MiB -> warns about PyPI and container registry
+    large_whl = tmp_path / "large.whl"
+    large_whl.touch()
+    os.truncate(large_whl, _PYPI_WHEEL_SIZE_LIMIT_BYTES)
+    hook, app = _make("wheel")
+    hook.finalize("standard", {}, str(large_whl))
+    app.display_warning.assert_called_once()
+    msg = app.display_warning.call_args.args[0]
+    assert "PyPI" in msg
+    assert "container registry" in msg
+
+    # Editable wheel and sdist -> no warning
+    hook, app = _make("wheel")
+    hook.finalize("editable", {}, str(large_whl))
+    app.display_warning.assert_not_called()
+
+    hook, app = _make("sdist")
+    hook.finalize("standard", {}, str(large_whl))
+    app.display_warning.assert_not_called()
+
+
 def test_discover_contrib_packages_finds_all_six_image_packages():
     import uvr_hooks
 

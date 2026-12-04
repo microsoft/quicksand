@@ -27,6 +27,7 @@ from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 from hatchling.plugin import hookimpl
 
 _BROWSER_CA_DISTRUST_VALUES = {"chromium", "firefox"}
+_PYPI_WHEEL_SIZE_LIMIT_BYTES = 100 * 1024 * 1024  # 100 MiB PyPI default file limit
 
 
 def _append_excludes(build_config: Any, patterns: list[str]) -> None:
@@ -173,6 +174,25 @@ class QuicksandImageBuildHook(BuildHookInterface):
         if snap is not None:
             shutil.rmtree(snap, ignore_errors=True)
             self._snapshot_dir = None
+
+        if self.target_name != "wheel" or version == "editable":
+            return
+
+        wheel_path = Path(artifact_path)
+        try:
+            wheel_size = wheel_path.stat().st_size
+        except OSError:
+            return
+
+        if wheel_size >= _PYPI_WHEEL_SIZE_LIMIT_BYTES:
+            size_mb = wheel_size / (1024 * 1024)
+            self.app.display_warning(
+                f"WARNING: Built wheel {wheel_path.name} is {size_mb:.1f} MB "
+                "(>= 100 MB PyPI file size limit) and cannot be published to PyPI "
+                "without a quota increase. For large images, publishing to an OCI "
+                "container registry (e.g. GHCR) and passing the image reference to "
+                "Sandbox(image=...) is the better approach."
+            )
 
 
 @hookimpl
