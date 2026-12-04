@@ -1702,6 +1702,15 @@ func TestRound2IngressCapsAndPeerAuth(t *testing.T) {
 		}
 	}
 
+	// Bind guest UDP port 7002 so the mock guest stack does not reply with
+	// ICMP Port Unreachable and tear down active UDP sessions before the cap
+	// check runs (which raced on slower Windows scheduling).
+	guestUDP, err := gonet.DialUDP(gs, &tcpip.FullAddress{NIC: 1, Port: 7002}, nil, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("guest DialUDP 7002: %v", err)
+	}
+	defer guestUDP.Close()
+
 	udpSpec, err := eng.Ingress.Add(IngressSpec{ID: "cap-udp", Protocol: "udp", HostAddr: "127.0.0.1", GuestPort: 7002})
 	if err != nil {
 		t.Fatalf("Add cap-udp: %v", err)
