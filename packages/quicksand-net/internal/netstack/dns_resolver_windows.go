@@ -54,6 +54,8 @@ func (r *windowsHostResolver) LookupWireNonAddress(ctx context.Context, name str
 		winQType = syscall.DNS_TYPE_TEXT
 	case dnsmessage.TypePTR:
 		winQType = syscall.DNS_TYPE_PTR
+	case dnsmessage.TypeCNAME:
+		winQType = syscall.DNS_TYPE_CNAME
 	default:
 		return nil, errWireUnsupportedType
 	}
@@ -79,8 +81,10 @@ func (r *windowsHostResolver) LookupWireNonAddress(ctx context.Context, name str
 
 		var records []windowsDNSRecord
 		for p := rec; p != nil; p = p.Next {
-			// Only include Answer-section records (DNSREC_ANSWER == 1).
-			if p.Dw&0x3 != 1 {
+			// Include Answer (1) and Question (0) section records (WinDNS marks
+			// locally synthesized records with DnsSectionQuestion) while
+			// excluding Authority (2) and Additional (3) records.
+			if !isWindowsAnswerSection(p.Dw) || (p.Dw&0x3 == winDNSSectionQuestion && p.Length == 0) {
 				continue
 			}
 			owner := utf16PtrToString(p.Name)
@@ -124,10 +128,14 @@ func (r *windowsHostResolver) LookupWireNonAddress(ctx context.Context, name str
 				})
 			}
 		}
-		if qtype == dnsmessage.TypePTR {
+		switch qtype {
+		case dnsmessage.TypePTR:
 			return flattenWindowsPTRRecords(name, records), nil
+		case dnsmessage.TypeCNAME:
+			return flattenWindowsCNAMERecords(name, records), nil
+		default:
+			return flattenWindowsTXTRecords(name, records), nil
 		}
-		return flattenWindowsTXTRecords(name, records), nil
 	})
 }
 

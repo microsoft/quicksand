@@ -382,6 +382,40 @@ func flattenWindowsPTRRecords(qname string, records []windowsDNSRecord) *wireDNS
 	return ans
 }
 
+const (
+	winDNSSectionQuestion = 0
+	winDNSSectionAnswer   = 1
+)
+
+// isWindowsAnswerSection reports whether a Windows DNS_RECORD.Dw flags value
+// belongs to the Answer or Question section. WinDNS marks locally synthesized
+// records (such as hosts-file or local PTR lookups) with DnsSectionQuestion (0)
+// instead of DnsSectionAnswer (1), matching Go's net/lookup_windows.go validRecs.
+func isWindowsAnswerSection(dw uint32) bool {
+	section := dw & 0x3
+	return section == winDNSSectionAnswer || section == winDNSSectionQuestion
+}
+
+// flattenWindowsCNAMERecords extracts the immediate CNAME hop for qname (and
+// its TTL) from a Windows DnsQuery(DNS_TYPE_CNAME) result, matching Unix
+// parseWireAnswer instead of collapsing multi-hop chains via net.Resolver.LookupCNAME.
+func flattenWindowsCNAMERecords(qname string, records []windowsDNSRecord) *wireDNSAnswer {
+	ans := &wireDNSAnswer{RCode: dnsmessage.RCodeSuccess}
+	wantDomain := normalizeDomain(qname)
+	for _, rec := range records {
+		if rec.rtype != winDNSTypeCNAME || rec.cname == "" {
+			continue
+		}
+		if normalizeDomain(rec.name) != wantDomain {
+			continue
+		}
+		ans.CNAME = toFQDNOrRoot(normalizeDomain(rec.cname))
+		ans.CNAMETTL = rec.ttl
+		return ans
+	}
+	return ans
+}
+
 // errWireUnsupportedType lets a WireDNSResolver opt in for only a subset of
 // record types (e.g. Windows DnsQuery TXT) and fall back to ExtendedHostResolver.
 var errWireUnsupportedType = errors.New("wire DNS lookup unsupported for record type")

@@ -169,9 +169,9 @@ def _build_ea_info() -> bytes:
     return struct.pack("<I", 0)
 
 
-def _build_access_info() -> bytes:
-    """FileAccessInformation: granted access mask."""
-    return struct.pack("<I", 0x001F01FF)  # FILE_ALL_ACCESS
+def _build_access_info(info: HandleInfo) -> bytes:
+    """FileAccessInformation: effective granted access mask for this handle."""
+    return struct.pack("<I", info.access_mask)
 
 
 def _build_position_info() -> bytes:
@@ -318,7 +318,7 @@ def _handle_file_info(
     elif info_class == FILE_EA_INFORMATION:
         return _build_ea_info()
     elif info_class == FILE_ACCESS_INFORMATION:
-        return _build_access_info()
+        return _build_access_info(info)
     elif info_class == FILE_POSITION_INFORMATION:
         return _build_position_info()
     elif info_class == FILE_MODE_INFORMATION:
@@ -333,7 +333,7 @@ def _handle_file_info(
         data += _build_standard_info(st, info.is_dir)  # 24
         data += _build_internal_info(st)  # 8
         data += _build_ea_info()  # 4
-        data += _build_access_info()  # 4
+        data += _build_access_info(info)  # 4
         data += _build_position_info()  # 8
         data += _build_mode_info()  # 4
         data += _build_alignment_info()  # 4

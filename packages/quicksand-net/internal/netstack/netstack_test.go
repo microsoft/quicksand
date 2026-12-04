@@ -9853,6 +9853,44 @@ func TestRound28Hardening(t *testing.T) {
 			t.Fatalf("unexpected terminal MX: %+v", a3[1])
 		}
 	})
+
+	t.Run("WindowsCNAMEFirstHopAndSectionFilter", func(t *testing.T) {
+		// Multi-hop CNAME query returns only the immediate hop and its TTL.
+		cnameAns := flattenWindowsCNAMERecords("a.example.com.", []windowsDNSRecord{
+			{name: "b.example.com", rtype: winDNSTypeCNAME, ttl: 30, cname: "c.example.com"},
+			{name: "a.example.com", rtype: winDNSTypeCNAME, ttl: 45, cname: "b.example.com"},
+		})
+		if cnameAns.CNAME != "b.example.com." || cnameAns.CNAMETTL != 45 {
+			t.Fatalf("flattenWindowsCNAMERecords = (%q, %d), want (%q, 45)", cnameAns.CNAME, cnameAns.CNAMETTL, "b.example.com.")
+		}
+
+		// Non-matching owners return an empty answer (NODATA).
+		noMatch := flattenWindowsCNAMERecords("other.example.com.", []windowsDNSRecord{
+			{name: "a.example.com", rtype: winDNSTypeCNAME, ttl: 45, cname: "b.example.com"},
+		})
+		if noMatch.CNAME != "" {
+			t.Fatalf("unexpected CNAME for non-matching owner: %q", noMatch.CNAME)
+		}
+
+		// Accept Answer (1) and Question (0) sections, reject Authority (2) and Additional (3).
+		for _, tc := range []struct {
+			dw   uint32
+			want bool
+		}{
+			{0x0000, true},  // DnsSectionQuestion (locally synthesized WinDNS record)
+			{0x0001, true},  // DnsSectionAnswer
+			{0x0002, false}, // DnsSectionAuthority
+			{0x0003, false}, // DnsSectionAdditional
+			{0x2008, true},  // upper flags + DnsSectionQuestion
+			{0x2009, true},  // upper flags + DnsSectionAnswer
+			{0x200A, false}, // upper flags + DnsSectionAuthority
+			{0x200B, false}, // upper flags + DnsSectionAdditional
+		} {
+			if got := isWindowsAnswerSection(tc.dw); got != tc.want {
+				t.Fatalf("isWindowsAnswerSection(0x%x) = %v, want %v", tc.dw, got, tc.want)
+			}
+		}
+	})
 }
 
 func TestRound29Hardening(t *testing.T) {

@@ -2738,3 +2738,234 @@ class TestInProcessHardening:
         finally:
             hm.close_all()
         assert hm.fd_budget.in_use == 0
+
+    def test_maximum_allowed_preserves_explicit_rights_and_query_info_access_mask(self, tmp_path):
+        """MAXIMUM_ALLOWED fallback keeps explicit rights and QUERY_INFO exposes granted mask."""
+        import errno
+
+        from quicksand_smb._files import (
+            DELETE,
+            FILE_APPEND_DATA,
+            FILE_OPEN,
+            FILE_READ_DATA,
+            FILE_WRITE_ATTRIBUTES,
+            FILE_WRITE_DATA,
+            MAXIMUM_ALLOWED,
+            HandleManager,
+            OpenFileBudget,
+            handle_close,
+            handle_create,
+            handle_write,
+        )
+        from quicksand_smb._protocol import SMBRequest, parse_header
+        from quicksand_smb._query import (
+            FILE_ACCESS_INFORMATION,
+            FILE_ALL_INFORMATION,
+            FILE_BASIC_INFORMATION,
+            FILE_RENAME_INFORMATION,
+            SMB2_0_INFO_FILE,
+            handle_query_info,
+            handle_set_info,
+        )
+        from quicksand_smb._status import STATUS_ACCESS_DENIED, STATUS_SUCCESS
+
+        target = tmp_path / "doc.txt"
+        target.write_bytes(b"hello")
+        hm = HandleManager(fd_budget=OpenFileBudget(limit=8))
+        shares = {"SHARE": {"host_path": str(tmp_path), "readonly": False}}
+        tree_map = {1: "SHARE"}
+        real_open = os.open
+
+        def _deny_write_open(path: str, flags: int, mode: int = 0o777):
+            if flags & (os.O_RDWR | os.O_WRONLY):
+                raise PermissionError(errno.EACCES, "Permission denied", path)
+            return real_open(path, flags, mode)
+
+        def _erofs_write_open(path: str, flags: int, mode: int = 0o777):
+            if flags & (os.O_RDWR | os.O_WRONLY):
+                raise OSError(errno.EROFS, "Read-only file system", path)
+            return real_open(path, flags, mode)
+
+        def _deny_read_open(path: str, flags: int, mode: int = 0o777):
+            accmode = flags & (os.O_WRONLY | os.O_RDWR)
+            if accmode in (os.O_RDWR, os.O_RDONLY):
+                raise PermissionError(errno.EACCES, "Permission denied", path)
+            return real_open(path, flags, mode)
+
+        def _create(name: str, access: int) -> bytes:
+            nb = name.encode("utf-16-le")
+            hdr = _smb_header(Command.CREATE)
+            body = (
+                struct.pack(
+                    "<HBBIqQIIIIIHHII",
+                    57,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    access,
+                    0,
+                    7,
+                    FILE_OPEN,
+                    0,
+                    64 + 56,
+                    len(nb),
+                    0,
+                    0,
+                )
+                + nb
+            )
+            return handle_create(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                tmp_path,
+                False,
+                hm,
+                1,
+            )
+
+        def _query_access(fid: bytes, info_class: int) -> int:
+            hdr = _smb_header(Command.QUERY_INFO)
+            body = struct.pack(
+                "<HBBIHHIII16s",
+                41,
+                SMB2_0_INFO_FILE,
+                info_class,
+                4096,
+                0,
+                0,
+                0,
+                0,
+                0,
+                fid,
+            )
+            resp = handle_query_info(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                hm,
+                shares,
+                tree_map,
+            )
+            assert struct.unpack_from("<I", resp, 8)[0] == STATUS_SUCCESS
+            out_off = struct.unpack_from("<H", resp, 64 + 2)[0]
+            out_len = struct.unpack_from("<I", resp, 64 + 4)[0]
+            buf = resp[out_off : out_off + out_len]
+            if info_class == FILE_ACCESS_INFORMATION:
+                return struct.unpack_from("<I", buf, 0)[0]
+            # FileAllInformation: Basic(40)+Standard(24)+Internal(8)+EA(4)=76
+            return struct.unpack_from("<I", buf, 76)[0]
+
+        def _set_info(fid: bytes, info_class: int, buf: bytes) -> int:
+            hdr = _smb_header(Command.SET_INFO)
+            body = (
+                struct.pack(
+                    "<HBBIHHII",
+                    33,
+                    SMB2_0_INFO_FILE,
+                    info_class,
+                    len(buf),
+                    64 + 32,
+                    0,
+                    0,
+                    0,
+                )[:16]
+                + fid
+                + buf
+            )
+            resp = handle_set_info(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                hm,
+                shares,
+                tree_map,
+            )
+            return struct.unpack_from("<I", resp, 8)[0]
+
+        def _write(fid: bytes, data: bytes) -> int:
+            hdr = _smb_header(Command.WRITE)
+            body = (
+                struct.pack("<HHIQ16sIIHHI", 49, 64 + 48, len(data), 0, fid, 0, 0, 0, 0, 0) + data
+            )
+            resp = handle_write(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                hm,
+            )
+            return struct.unpack_from("<I", resp, 8)[0]
+
+        def _close(fid: bytes) -> None:
+            hdr = _smb_header(Command.CLOSE)
+            body = struct.pack("<HHI16s", 24, 0, 0, fid)
+            handle_close(SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body), hm)
+
+        basic_buf = struct.pack("<QQQQI", 0, 0, 133500000000000000, 0, 0)
+        new_name_b = "renamed-doc.txt".encode("utf-16-le")
+        rename_buf = struct.pack("<B7xQI", 1, 0, len(new_name_b)) + new_name_b
+
+        try:
+            # 1. FILE_READ_DATA-only handle reports exact granted access (no write/delete/attr).
+            r_ro = _create("doc.txt", FILE_READ_DATA)
+            assert struct.unpack_from("<I", r_ro, 8)[0] == STATUS_SUCCESS
+            fid_ro = r_ro[64 + 64 : 64 + 80]
+            assert _query_access(fid_ro, FILE_ACCESS_INFORMATION) == FILE_READ_DATA
+            assert _query_access(fid_ro, FILE_ALL_INFORMATION) == FILE_READ_DATA
+            _close(fid_ro)
+
+            with patch("quicksand_smb._files.os.open", side_effect=_deny_write_open):
+                # 2. Plain MAXIMUM_ALLOWED fallback drops write, delete, and write-attributes.
+                r_max = _create("doc.txt", MAXIMUM_ALLOWED)
+                assert struct.unpack_from("<I", r_max, 8)[0] == STATUS_SUCCESS
+                fid_max = r_max[64 + 64 : 64 + 80]
+                max_mask = _query_access(fid_max, FILE_ACCESS_INFORMATION)
+                assert max_mask == _query_access(fid_max, FILE_ALL_INFORMATION)
+                assert max_mask & FILE_READ_DATA
+                assert not (
+                    max_mask & (FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE | FILE_WRITE_ATTRIBUTES)
+                )
+                _close(fid_max)
+
+                # 3. FILE_WRITE_ATTRIBUTES | MAXIMUM_ALLOWED preserves explicit write-attributes.
+                r_attr = _create("doc.txt", FILE_WRITE_ATTRIBUTES | MAXIMUM_ALLOWED)
+                assert struct.unpack_from("<I", r_attr, 8)[0] == STATUS_SUCCESS
+                fid_attr = r_attr[64 + 64 : 64 + 80]
+                attr_mask = _query_access(fid_attr, FILE_ACCESS_INFORMATION)
+                assert attr_mask == _query_access(fid_attr, FILE_ALL_INFORMATION)
+                assert attr_mask & FILE_WRITE_ATTRIBUTES
+                assert not (attr_mask & (FILE_WRITE_DATA | DELETE))
+                assert _set_info(fid_attr, FILE_BASIC_INFORMATION, basic_buf) == STATUS_SUCCESS
+                assert _set_info(fid_attr, FILE_RENAME_INFORMATION, rename_buf) == (
+                    STATUS_ACCESS_DENIED
+                )
+                assert _write(fid_attr, b"x") == STATUS_ACCESS_DENIED
+                _close(fid_attr)
+
+                # 4. DELETE | MAXIMUM_ALLOWED preserves explicit DELETE on EACCES fallback.
+                r_del = _create("doc.txt", DELETE | MAXIMUM_ALLOWED)
+                assert struct.unpack_from("<I", r_del, 8)[0] == STATUS_SUCCESS
+                fid_del = r_del[64 + 64 : 64 + 80]
+                del_mask = _query_access(fid_del, FILE_ACCESS_INFORMATION)
+                assert del_mask == _query_access(fid_del, FILE_ALL_INFORMATION)
+                assert del_mask & DELETE
+                assert not (del_mask & (FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES))
+                assert _set_info(fid_del, FILE_BASIC_INFORMATION, basic_buf) == STATUS_ACCESS_DENIED
+                assert _write(fid_del, b"x") == STATUS_ACCESS_DENIED
+                assert _set_info(fid_del, FILE_RENAME_INFORMATION, rename_buf) == STATUS_SUCCESS
+                _close(fid_del)
+
+            # 5. On EROFS, explicit DELETE or FILE_WRITE_ATTRIBUTES + MAXIMUM_ALLOWED fails closed.
+            with patch("quicksand_smb._files.os.open", side_effect=_erofs_write_open):
+                r_erofs_del = _create("renamed-doc.txt", DELETE | MAXIMUM_ALLOWED)
+                assert struct.unpack_from("<I", r_erofs_del, 8)[0] == STATUS_ACCESS_DENIED
+                r_erofs_attr = _create("renamed-doc.txt", FILE_WRITE_ATTRIBUTES | MAXIMUM_ALLOWED)
+                assert struct.unpack_from("<I", r_erofs_attr, 8)[0] == STATUS_ACCESS_DENIED
+
+            # 6. MAXIMUM_ALLOWED O_WRONLY fallback clears FILE_READ_DATA from FileAccessInformation.
+            with patch("quicksand_smb._files.os.open", side_effect=_deny_read_open):
+                r_wo = _create("renamed-doc.txt", MAXIMUM_ALLOWED)
+                assert struct.unpack_from("<I", r_wo, 8)[0] == STATUS_SUCCESS
+                fid_wo = r_wo[64 + 64 : 64 + 80]
+                wo_mask = _query_access(fid_wo, FILE_ACCESS_INFORMATION)
+                assert wo_mask == _query_access(fid_wo, FILE_ALL_INFORMATION)
+                assert not (wo_mask & FILE_READ_DATA)
+                assert wo_mask & FILE_WRITE_DATA
+                _close(fid_wo)
+        finally:
+            hm.close_all()
+        assert hm.fd_budget.in_use == 0

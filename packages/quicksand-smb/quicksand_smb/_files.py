@@ -99,17 +99,36 @@ FILE_ATTRIBUTE_NORMAL = 0x00000080
 FILE_READ_DATA = 0x00000001
 FILE_WRITE_DATA = 0x00000002
 FILE_APPEND_DATA = 0x00000004
+FILE_READ_EA = 0x00000008
 FILE_WRITE_EA = 0x00000010
+FILE_EXECUTE = 0x00000020
 FILE_DELETE_CHILD = 0x00000040
 FILE_READ_ATTRIBUTES = 0x00000080
 FILE_WRITE_ATTRIBUTES = 0x00000100
 DELETE = 0x00010000
+READ_CONTROL = 0x00020000
 WRITE_DAC = 0x00040000
 WRITE_OWNER = 0x00080000
+SYNCHRONIZE = 0x00100000
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
+GENERIC_EXECUTE = 0x20000000
 GENERIC_ALL = 0x10000000
 MAXIMUM_ALLOWED = 0x02000000
+
+FILE_GENERIC_READ = (
+    READ_CONTROL | FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_READ_EA | SYNCHRONIZE
+)
+FILE_GENERIC_WRITE = (
+    READ_CONTROL
+    | FILE_WRITE_DATA
+    | FILE_WRITE_ATTRIBUTES
+    | FILE_WRITE_EA
+    | FILE_APPEND_DATA
+    | SYNCHRONIZE
+)
+FILE_GENERIC_EXECUTE = READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_EXECUTE | SYNCHRONIZE
+FILE_ALL_ACCESS = 0x001F01FF
 
 _READ_ACCESS_MASK = FILE_READ_DATA | GENERIC_READ | GENERIC_ALL
 _ARBITRARY_WRITE_ACCESS_MASK = FILE_WRITE_DATA | GENERIC_WRITE | GENERIC_ALL
@@ -251,6 +270,7 @@ class HandleInfo:
     can_append: bool = False
     can_delete: bool = False
     can_write_attributes: bool = False
+    access_mask: int = FILE_ALL_ACCESS
     delete_on_close: bool = False
     dir_scan_started: bool = False
     dir_dot_idx: int = 0
@@ -381,6 +401,42 @@ def _filetime_now() -> int:
     return _filetime(time.time())
 
 
+def _effective_access_mask(
+    desired_access: int,
+    *,
+    readonly: bool,
+    can_read: bool,
+    can_write: bool,
+    can_append: bool,
+    can_delete: bool,
+    can_write_attributes: bool,
+) -> int:
+    """Compute the concrete granted access mask exposed by FileAccessInformation."""
+    mask = desired_access & FILE_ALL_ACCESS
+    if desired_access & (GENERIC_ALL | MAXIMUM_ALLOWED):
+        mask |= FILE_ALL_ACCESS
+    if desired_access & GENERIC_READ:
+        mask |= FILE_GENERIC_READ
+    if desired_access & GENERIC_WRITE:
+        mask |= FILE_GENERIC_WRITE
+    if desired_access & GENERIC_EXECUTE:
+        mask |= FILE_GENERIC_EXECUTE
+
+    if readonly:
+        mask &= ~(_WRITE_ACCESS_MASK & FILE_ALL_ACCESS)
+    if not can_read:
+        mask &= ~FILE_READ_DATA
+    if not can_write:
+        mask &= ~(FILE_WRITE_DATA | FILE_WRITE_EA | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER)
+    if not can_append:
+        mask &= ~FILE_APPEND_DATA
+    if not can_delete:
+        mask &= ~DELETE
+    if not can_write_attributes:
+        mask &= ~FILE_WRITE_ATTRIBUTES
+    return mask
+
+
 def handle_create(
     req: SMBRequest,
     share_root: Path,
@@ -452,6 +508,10 @@ def handle_create(
     explicit_read = bool(desired_access & _READ_ACCESS_MASK)
     explicit_write = bool(desired_access & _ARBITRARY_WRITE_ACCESS_MASK)
     explicit_append = bool(desired_access & FILE_APPEND_DATA)
+    explicit_delete = bool(desired_access & (DELETE | GENERIC_ALL))
+    explicit_write_attributes = bool(
+        desired_access & (FILE_WRITE_ATTRIBUTES | GENERIC_WRITE | GENERIC_ALL)
+    )
     has_max_allowed = bool(desired_access & MAXIMUM_ALLOWED)
     maximum_allowed_only = (
         not share_readonly and has_max_allowed and not explicit_write and not explicit_append
@@ -459,12 +519,8 @@ def handle_create(
     can_read = explicit_read or has_max_allowed
     can_write = (not share_readonly) and (explicit_write or has_max_allowed)
     can_append = (not share_readonly) and (explicit_append or can_write)
-    can_delete = (not share_readonly) and bool(
-        desired_access & (DELETE | GENERIC_ALL | MAXIMUM_ALLOWED)
-    )
-    can_write_attributes = (not share_readonly) and bool(
-        desired_access & (FILE_WRITE_ATTRIBUTES | GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED)
-    )
+    can_delete = (not share_readonly) and (explicit_delete or has_max_allowed)
+    can_write_attributes = (not share_readonly) and (explicit_write_attributes or has_max_allowed)
     if delete_on_close and not can_delete:
         return build_error_response(req.header, STATUS_ACCESS_DENIED)
     if create_disposition in (FILE_OVERWRITE, FILE_OVERWRITE_IF) and not can_write:
@@ -590,23 +646,33 @@ def handle_create(
                     errno.EACCES,
                     errno.EPERM,
                 )
-                if (
+                can_fallback_ro = (
                     maximum_allowed_only
-                    and not delete_on_close
                     and create_disposition in (FILE_OPEN, FILE_OPEN_IF)
-                    and (perm_denied or exc.errno == errno.EROFS)
-                ):
+                    and (
+                        (perm_denied and not (delete_on_close and not explicit_delete))
+                        or (
+                            exc.errno == errno.EROFS
+                            and not delete_on_close
+                            and not explicit_delete
+                            and not explicit_write_attributes
+                        )
+                    )
+                )
+                if can_fallback_ro:
                     # MAXIMUM_ALLOWED grants the highest rights the host permits:
                     # try O_RDONLY first (when a readable file on a writable share
-                    # is not host-writable), then O_WRONLY when no explicit read
-                    # right was requested (e.g. a mode-0200 write-only host file).
+                    # is not host-writable), preserving explicitly requested
+                    # DELETE / FILE_WRITE_ATTRIBUTES on EACCES/EPERM, then try
+                    # O_WRONLY when no explicit read right was requested (e.g. a
+                    # mode-0200 write-only host file).
                     try:
                         fd = os.open(str(target), os.O_RDONLY | _O_BINARY | _O_NONBLOCK)
                         can_read = True
                         can_write = False
                         can_append = False
-                        can_delete = False
-                        can_write_attributes = False
+                        can_delete = explicit_delete if perm_denied else False
+                        can_write_attributes = explicit_write_attributes if perm_denied else False
                     except FileNotFoundError:
                         # Original O_RDWR|O_CREAT failed with permission denied
                         # on a non-existent file (e.g. non-writable directory).
@@ -732,6 +798,15 @@ def handle_create(
             is_dir = False
             st = fd_st
 
+        granted_access = _effective_access_mask(
+            desired_access,
+            readonly=share_readonly,
+            can_read=can_read,
+            can_write=can_write,
+            can_append=can_append,
+            can_delete=can_delete,
+            can_write_attributes=can_write_attributes,
+        )
         handle_info = HandleInfo(
             fd=fd,
             path=target,
@@ -743,6 +818,7 @@ def handle_create(
             can_append=can_append,
             can_delete=can_delete,
             can_write_attributes=can_write_attributes,
+            access_mask=granted_access,
             delete_on_close=delete_on_close,
         )
         file_id = handles.allocate(handle_info)
