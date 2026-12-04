@@ -251,7 +251,7 @@ jobs:
               --hash=sha256:274da2564159d00b5c00794d67368bbda745ffbea084b02ca439da287558fdc0 \
               --hash=sha256:fde596788c24ea9672ecb88ec6bf92b72c34307dc355e0270b8e33f76889669f
           EOF
-          uv pip install --python .venv-net-int --no-deps --require-hashes \
+          uv pip install --no-config --python .venv-net-int --no-deps --require-hashes \
             -r "$RUNNER_TEMP/vm-runtime-deps.txt"
           # Bridge pre-0.11.1 PyPI quicksand-alpine wheels to the workspace's
           # PackagedImageProvider / images/<arch>/image.qcow2 layout (no-op once
