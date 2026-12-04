@@ -1,6 +1,6 @@
 [project]
 name = "quicksand-agent"
-version = "0.5.1.dev0"
+version = "0.5.2.dev0"
 description = "Pre-built Ubuntu Python agent VM image for quicksand"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -8,7 +8,7 @@ license = "MIT"
 dependencies = ["quicksand-core>=0.16.0,<0.17.0", "quicksand-kernel>=0.1.1,<0.2.0"]
 
 [build-system]
-requires = ["hatchling", "quicksand-image-tools>=0.7.1,<0.8.0", "quicksand-core>=0.16.0,<0.17.0"]
+requires = ["hatchling", "quicksand-image-tools>=0.8.0,<0.9.0", "quicksand-core>=0.16.0,<0.17.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
