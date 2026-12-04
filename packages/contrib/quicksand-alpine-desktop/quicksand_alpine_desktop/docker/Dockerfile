@@ -32,7 +32,7 @@ RUN apk add --no-cache \
     && rm -rf /var/cache/apk/* /tmp/* /etc/machine-id /var/lib/dbus/machine-id
 
 COPY xfwm4.xml xfce4-screensaver.xml xfce4-power-manager.xml /home/quicksand/.config/xfce4/xfconf/xfce-perchannel-xml/
-# Staged by hatch_build.py via extra_context_files (not checked into docker/).
+# Staged by the quicksand-image Hatch build hook via browser-ca-distrust (not checked into docker/).
 COPY quicksand-ca-distrust.json /etc/chromium/policies/managed/quicksand-ca-distrust.json
 COPY xorg.conf /etc/X11/xorg.conf
 COPY boot /etc/quicksand/boot

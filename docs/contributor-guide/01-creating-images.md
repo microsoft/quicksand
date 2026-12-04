@@ -1,6 +1,6 @@
 # Creating Images
 
-If you just want to run an existing OCI registry image without building a Dockerfile, pass `image="docker://..."` directly to `Sandbox`. No Docker daemon is required (see [Docker & OCI Images](../user-guide/docker-images.md)). To build a custom local image or portable `.qsi` archive from a Dockerfile, use `quicksand dev build-image` (see [quicksand-image-tools](../packages/quicksand-image-tools.md)). It stores the container filesystem unmodified and boots it with `quicksand-kernel`, so no kernel, init system, or guest agent needs to be added.
+If you just want to run an existing OCI registry image without building a Dockerfile, pass `image="docker://..."` directly to `Sandbox`. No Docker daemon is required (see [Docker & OCI Images](../user-guide/docker-images.md)). To build a custom local image from a Dockerfile, use `quicksand dev build-image` (see [quicksand-image-tools](../packages/quicksand-image-tools.md)). It stores the container filesystem unmodified and boots it with `quicksand-kernel`, so no kernel, init system, or guest agent needs to be added.
 
 This guide covers authoring publishable image packages. All shipped image packages (`quicksand-ubuntu`, `quicksand-alpine`, `quicksand-agent`, `quicksand-cua`, `quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`) are **pristine rootfs packages**: built from a standard `Dockerfile` via `quicksand-image-tools` and booted with the shared `quicksand-kernel` package.
 
@@ -12,7 +12,7 @@ quicksand install dev
 # or: pip install 'quick-sandbox[dev]'
 ```
 
-This gives you the `quicksand dev` CLI with `scaffold`, `build-image`, and `export-image` commands.
+This gives you the `quicksand dev` CLI with `scaffold` and `build-image` commands.
 
 ---
 
@@ -22,7 +22,7 @@ This gives you the `quicksand dev` CLI with `scaffold`, `build-image`, and `expo
 quicksand dev scaffold quicksand-mylinux --from ubuntu:24.04
 ```
 
-This creates `quicksand-mylinux/` with a starter `Dockerfile`, `hatch_build.py`, `__init__.py`, and `pyproject.toml`. Use `--output-dir` to control where the package is created (defaults to `./<name>`).
+This creates `quicksand-mylinux/` with a starter `Dockerfile`, `__init__.py`, and `pyproject.toml`. Use `--output-dir` to control where the package is created (defaults to `./<name>`).
 
 ## Customize the Dockerfile
 
@@ -67,8 +67,7 @@ asyncio.run(main())
 
 - `docker/Dockerfile` is the VM rootfs definition
 - `__init__.py` exports `image` (an `ImageProvider` with `type = "pristine"` calling `resolve_packaged_image(...)`) and `QuicksandMylinuxSandbox` (a thin `Sandbox` subclass accepting `**kwargs`)
-- `pyproject.toml` declares `quicksand-core` and `quicksand-kernel` dependencies and registers the `quicksand.images` entry point
-- `hatch_build.py` builds the qcow2 + `manifest.json` during `uv build`
+- `pyproject.toml` declares `quicksand-core` and `quicksand-kernel` dependencies, registers the `quicksand.images` entry point, and enables `[tool.hatch.build.hooks.quicksand-image]` (provided by `quicksand-image-tools`) to build `images/<arch>/image.qcow2` + `manifest.json` during `uv build`
 
 Reference: `packages/contrib/quicksand-ubuntu/` and `packages/contrib/quicksand-agent/` for complete examples.
 

@@ -20,11 +20,10 @@ import hashlib
 import logging
 import struct
 from importlib.metadata import entry_points
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 
 from .._types import FilePatterns, ImageConfig, LocalImageManifest, ResolvedImage, SaveManifest
 from ..host.arch import Architecture, _detect_architecture
-from .qsi import is_qsi_path, unpack_qsi
 
 logger = logging.getLogger("quicksand.image")
 
@@ -121,6 +120,9 @@ def _find_packaged_qcow2(
             if host_arch is not None and arch != host_arch:
                 return None
         return explicit
+    canonical = images_dir / arch / FilePatterns.LOCAL_IMAGE_QCOW2
+    if canonical.is_file():
+        return canonical
     exact = images_dir / f"{name}-{arch}.qcow2"
     if exact.is_file():
         return exact
@@ -198,9 +200,20 @@ def _load_packaged_image_config(
     import time
 
     candidates: list[Path] = []
-    if arch:
-        candidates.append(images_dir / f"manifest-{arch}.json")
-    candidates.append(images_dir / FilePatterns.MANIFEST)
+    if image_path is not None and image_path.parent != images_dir:
+        # Arch-subdir layout: only read the sibling manifest next to image.qcow2
+        # so a stale root manifest cannot be mixed with a subdirectory disk.
+        candidates.append(image_path.parent / FilePatterns.MANIFEST)
+    elif image_path is not None:
+        # Legacy flat layout: only check root-level manifests next to the disk.
+        if arch:
+            candidates.append(images_dir / f"manifest-{arch}.json")
+        candidates.append(images_dir / FilePatterns.MANIFEST)
+    else:
+        if arch:
+            candidates.append(images_dir / arch / FilePatterns.MANIFEST)
+            candidates.append(images_dir / f"manifest-{arch}.json")
+        candidates.append(images_dir / FilePatterns.MANIFEST)
 
     for attempt in range(2):
         manifest_path = next((p for p in candidates if p.is_file()), None)
@@ -343,11 +356,19 @@ def resolve_packaged_image(
         filename_has_arch=filename_has_arch,
         host_arch=host_arch,
     )
-    available = (
-        [p for p in images_dir.glob("*.qcow2") if not p.name.startswith(".")]
-        if images_dir.exists()
-        else []
-    )
+
+    def _list_available() -> list[Path]:
+        if not images_dir.exists():
+            return []
+        found = [
+            p
+            for pattern in ("*/*.qcow2", "*.qcow2")
+            for p in images_dir.glob(pattern)
+            if not p.name.startswith(".") and not p.parent.name.startswith(".")
+        ]
+        return sorted(found)
+
+    available = _list_available()
     if image_path is None and not available and resolved_arch == host_arch:
         from .._auto_install import auto_install_images
 
@@ -360,15 +381,11 @@ def resolve_packaged_image(
                 filename_has_arch=filename_has_arch,
                 host_arch=host_arch,
             )
-            available = (
-                [p for p in images_dir.glob("*.qcow2") if not p.name.startswith(".")]
-                if images_dir.exists()
-                else []
-            )
+            available = _list_available()
 
     if image_path is None:
         if available:
-            available_str = ", ".join(p.name for p in available)
+            available_str = ", ".join(p.relative_to(images_dir).as_posix() for p in available)
             from ..host.arch import _is_emulated
 
             if _is_emulated():
@@ -607,13 +624,7 @@ def _verify_manifest_digests(candidate: ResolvedImage, manifest: SaveManifest) -
 
 def _is_explicit_path(image: str) -> bool:
     """True when *image* specifies a filesystem path rather than a bare store name."""
-    return (
-        image in (".", "..")
-        or "/" in image
-        or "\\" in image
-        or Path(image).is_absolute()
-        or is_qsi_path(image)
-    )
+    return image in (".", "..") or "/" in image or "\\" in image or Path(image).is_absolute()
 
 
 def local_image_search_dirs() -> list[Path]:
@@ -710,11 +721,6 @@ class ImageResolver:
                 f"Tar save files are no longer supported: {explicit}\n"
                 f"Extract the archive first: tar xzf {explicit}"
             )
-        if explicit.is_file() and is_qsi_path(explicit):
-            logger.info("Found .qsi image archive: %s", explicit)
-            unpacked_dir = unpack_qsi(explicit)
-            resolved = self._resolve_local_image(unpacked_dir, arch=arch)
-            return dataclasses.replace(resolved, local_dir=explicit.resolve())
         if explicit.is_dir():
             if (explicit / FilePatterns.MANIFEST).exists() and (
                 explicit / FilePatterns.OVERLAYS_DIR
@@ -849,7 +855,7 @@ class ImageResolver:
         # cannot silently shadow the packaged backing disk.
         parent_name = manifest.config.image
         parent_resolved, verified_stats, verified_digests, mismatch = self._resolve_save_parent(
-            manifest, arch=image_arch, save_dir=save_dir
+            manifest, arch=image_arch
         )
 
         if parent_resolved is None:
@@ -908,7 +914,7 @@ class ImageResolver:
         )
 
     def _resolve_save_parent(
-        self, manifest: SaveManifest, *, arch: str | None, save_dir: Path | None = None
+        self, manifest: SaveManifest, *, arch: str | None
     ) -> tuple[
         ResolvedImage | None,
         dict[Path, tuple[int, int, int, int]],
@@ -986,57 +992,12 @@ class ImageResolver:
                 resolved_explicit = explicit_path.resolve()
             except OSError:
                 resolved_explicit = explicit_path
-            if resolved_explicit not in tried_dirs:
-                if is_qsi_path(explicit_path) and explicit_path.is_file():
-                    matched = _try_candidate(
-                        lambda p=explicit_path: dataclasses.replace(
-                            self._resolve_local_image(unpack_qsi(p), arch=arch),
-                            local_dir=p.resolve(),
-                        )
-                    )
-                    if matched is not None:
-                        return matched[0], matched[1], matched[2], None
-                elif is_local_image_dir(explicit_path):
-                    matched = _try_candidate(
-                        lambda d=explicit_path: self._resolve_local_image(d, arch=arch)
-                    )
-                    if matched is not None:
-                        return matched[0], matched[1], matched[2], None
-
-            # Portable fallback: if the save and its .qsi archive were moved together,
-            # look for <base_path.name> alongside the save directory (handling Windows
-            # backslash paths if the save was created on Windows and restored on POSIX).
-            if is_qsi_path(manifest.base_path) and save_dir is not None:
-                archive_name = (
-                    PureWindowsPath(manifest.base_path).name
-                    if "\\" in manifest.base_path
-                    else explicit_path.name
+            if resolved_explicit not in tried_dirs and is_local_image_dir(explicit_path):
+                matched = _try_candidate(
+                    lambda d=explicit_path: self._resolve_local_image(d, arch=arch)
                 )
-                sibling_qsi = save_dir.parent / archive_name
-                try:
-                    resolved_sibling = sibling_qsi.resolve()
-                except OSError:
-                    resolved_sibling = sibling_qsi
-                if resolved_sibling not in tried_dirs and sibling_qsi.is_file():
-                    matched = _try_candidate(
-                        lambda p=sibling_qsi: dataclasses.replace(
-                            self._resolve_local_image(unpack_qsi(p), arch=arch),
-                            local_dir=p.resolve(),
-                        )
-                    )
-                    if matched is not None:
-                        return matched[0], matched[1], matched[2], None
-
-        if is_qsi_path(parent_name) and Path(parent_name).is_file():
-            qsi_file = Path(parent_name)
-            matched = _try_candidate(
-                lambda p=qsi_file: dataclasses.replace(
-                    self._resolve_local_image(unpack_qsi(p), arch=arch),
-                    local_dir=p.resolve(),
-                )
-            )
-            if matched is not None:
-                return matched[0], matched[1], matched[2], None
+                if matched is not None:
+                    return matched[0], matched[1], matched[2], None
 
         if manifest.base_source is None:
             matched = _try_candidate(lambda: self._resolve_package_by_name(parent_name, arch=arch))

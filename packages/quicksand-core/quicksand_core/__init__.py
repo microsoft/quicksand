@@ -65,7 +65,6 @@ from .qemu.platform import (
     get_runtime,
     is_runtime_available,
 )
-from .qemu.qsi import inspect_qsi, is_qsi_path, pack_qsi, unpack_qsi
 from .sandbox import (
     ExecuteResult,
     NetworkController,
@@ -95,11 +94,6 @@ __all__ = [  # noqa: RUF022
     "BootTiming",
     # Save
     "SaveManifest",
-    # Portable .qsi images
-    "pack_qsi",
-    "unpack_qsi",
-    "inspect_qsi",
-    "is_qsi_path",
     # Dockerless OCI images
     "OciImageRef",
     "is_oci_ref",

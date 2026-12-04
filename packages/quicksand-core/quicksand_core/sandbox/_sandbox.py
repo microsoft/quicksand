@@ -57,8 +57,8 @@ class Sandbox(
     Manages a single VM sandbox.
 
     ``image`` accepts a ``docker://...`` OCI reference (pulled without Docker),
-    a portable ``.qsi`` archive path, a packaged image name (``"alpine"``,
-    ``"ubuntu"``, etc.), a local built image name, or a save name/path.
+    a packaged image name (``"alpine"``, ``"ubuntu"``, etc.), a local built
+    image name, or a save name/path.
 
     Start modes:
 

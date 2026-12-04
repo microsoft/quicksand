@@ -49,6 +49,7 @@ scripts/rewrite-history.sh
 *.log
 *.zip
 .quicksand/
+.quicksand-wheel-snapshots/
 .uvr/
 
 # Node.js / VitePress

@@ -108,22 +108,19 @@ def _validate_wheel_sizes(dist: Path, *, max_bytes: int = _GITHUB_RELEASE_MAX_SI
 
 
 def _discover_contrib_packages() -> dict[str, str]:
-    """Return ``{dist_name: package_path}`` for contrib packages with custom build hooks."""
+    """Return ``{dist_name: package_path}`` for contrib packages with image build hooks."""
     import tomllib
 
     contrib: dict[str, str] = {}
     for toml_path in sorted(Path("packages/contrib").glob("*/pyproject.toml")):
         with open(toml_path, "rb") as f:
             data = tomllib.load(f)
-        hooks = (
-            data.get("tool", {})
-            .get("hatch", {})
-            .get("build", {})
-            .get("targets", {})
-            .get("wheel", {})
-            .get("hooks", {})
-        )
-        if "custom" in hooks:
+        hatch_build = data.get("tool", {}).get("hatch", {}).get("build", {})
+        global_hooks = hatch_build.get("hooks", {})
+        wheel_hooks = hatch_build.get("targets", {}).get("wheel", {}).get("hooks", {})
+        if any(
+            name in global_hooks or name in wheel_hooks for name in ("quicksand-image", "custom")
+        ):
             dist_name = data["project"]["name"].replace("-", "_")
             contrib[dist_name] = str(toml_path.parent)
     return contrib

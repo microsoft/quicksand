@@ -21,7 +21,7 @@ All configuration is passed as keyword arguments to `Sandbox(...)`:
 
 ```python
 sb = Sandbox(
-    image="docker://python:3.12-slim",  # docker:// ref, .qsi file, image name, or save name
+    image="docker://python:3.12-slim",  # docker:// ref, image name, or save name
     arch=None,                   # Guest architecture: "amd64" or "arm64" (default: host)
     memory="2G",                 # RAM (default: "512M")
     cpus=4,                      # CPU cores (default: 1)
@@ -47,7 +47,6 @@ Most fields have sensible defaults. The minimal call is `Sandbox(image="docker:/
 
 `image` accepts any of:
 - A `docker://...` OCI reference (e.g. `"docker://python:3.12-slim"`, pulled without Docker)
-- A path to a portable `.qsi` archive (e.g. `"./app.qsi"`)
 - A packaged image name (`"alpine"`, `"ubuntu"`, `"alpine-desktop"`, `"ubuntu-desktop"`, `"quicksand-agent"`, `"quicksand-cua"`)
 - A local built image name (`quicksand dev build-image ... --name my-app`)
 - A saved sandbox name or path (e.g. `"my-env"`)

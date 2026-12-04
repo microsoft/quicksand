@@ -1,14 +1,17 @@
 [project]
 name = "quicksand-image-tools"
-version = "0.7.0.dev0"
+version = "0.7.1.dev0"
 description = "Development tools for quicksand - build custom VM images from Dockerfiles"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-dependencies = ["quicksand-core>=0.14.4,<0.15.0"]
+dependencies = ["quicksand-core>=0.15.1,<0.16.0"]
 
 [project.scripts]
 quicksand-image-tools = "quicksand_image_tools.cli:main"
+
+[project.entry-points.hatch]
+quicksand-image = "quicksand_image_tools.hatch_plugin"
 
 [build-system]
 requires = ["hatchling"]

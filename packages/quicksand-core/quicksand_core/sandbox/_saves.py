@@ -18,7 +18,6 @@ import time
 from pathlib import Path
 
 from .._types import FilePatterns, ResolvedImage, SaveManifest
-from ..qemu.qsi import is_qsi_path
 from ._protocol import _SandboxProtocol
 
 logger = logging.getLogger("quicksand.sandbox")
@@ -60,19 +59,12 @@ def _verify_live_base_unchanged(
                 )
 
     if image.local_dir is not None:
-        if is_qsi_path(image.local_dir):
-            if not image.local_dir.is_file():
-                raise RuntimeError(
-                    f"Portable image '{image.name}' ({image.local_dir}) was removed while "
-                    "this sandbox was running; refusing to save an overlay against a missing base."
-                )
-        else:
-            public_qcow2 = image.local_dir / FilePatterns.LOCAL_IMAGE_QCOW2
-            if not public_qcow2.exists() or public_qcow2.resolve() != base.resolve():
-                raise RuntimeError(
-                    f"Local image '{image.name}' ({image.local_dir}) was rebuilt or removed while "
-                    "this sandbox was running; refusing to save an overlay against a replaced base."
-                )
+        public_qcow2 = image.local_dir / FilePatterns.LOCAL_IMAGE_QCOW2
+        if not public_qcow2.exists() or public_qcow2.resolve() != base.resolve():
+            raise RuntimeError(
+                f"Local image '{image.name}' ({image.local_dir}) was rebuilt or removed while "
+                "this sandbox was running; refusing to save an overlay against a replaced base."
+            )
 
 
 class _SaveMixin(_SandboxProtocol):

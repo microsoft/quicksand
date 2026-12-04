@@ -154,9 +154,9 @@ def scaffold(
         upper = f"{major}.{minor + 1}.0" if major == 0 else f"{major + 1}.0.0"
         return f"{dist_name}>={floor},<{upper}"
 
-    core_dep = _compatible_range("quicksand-core", "quicksand-core>=0.14.4,<0.15.0")
+    core_dep = _compatible_range("quicksand-core", "quicksand-core>=0.15.1,<0.16.0")
     kernel_dep = _compatible_range("quicksand-kernel", "quicksand-kernel>=0.1.0,<0.2.0")
-    tools_dep = _compatible_range("quicksand-image-tools", "quicksand-image-tools>=0.7.0,<0.8.0")
+    tools_dep = _compatible_range("quicksand-image-tools", "quicksand-image-tools>=0.7.1,<0.8.0")
 
     (dest / "pyproject.toml").write_text(
         f"""[project]
@@ -179,23 +179,10 @@ requires = [
 ]
 build-backend = "hatchling.build"
 
-[tool.hatch.build.targets.sdist]
-exclude = [
-    "{pkg_under}/images/*.qcow2",
-    "{pkg_under}/images/*.buildhash",
-    "{pkg_under}/images/manifest*.json",
-]
-
 [tool.hatch.build.targets.wheel]
 packages = ["{pkg_under}"]
-exclude = [
-    "{pkg_under}/docker",
-    "{pkg_under}/images/*.qcow2",
-    "{pkg_under}/images/*.buildhash",
-    "{pkg_under}/images/manifest*.json",
-]
 
-[tool.hatch.build.targets.wheel.hooks.custom]
+[tool.hatch.build.hooks.quicksand-image]
 
 [project.entry-points."quicksand.images"]
 {image_name} = "{pkg_under}:image"
@@ -220,62 +207,6 @@ async with {class_name}() as sb:
     print(result.stdout)
 ```
 """,
-        encoding="utf-8",
-    )
-
-    (dest / "hatch_build.py").write_text(
-        f'''"""Hatch build hook for platform-specific {name} VM image wheels."""
-
-from __future__ import annotations
-
-import logging
-import shutil
-from pathlib import Path
-
-from hatchling.builders.hooks.plugin.interface import BuildHookInterface
-
-
-class ImageBuildHook(BuildHookInterface):
-    """Build hook that packages the pristine rootfs image with platform wheel tags."""
-
-    PLUGIN_NAME = "{name}-image"
-
-    def initialize(self, version: str, build_data: dict) -> None:
-        from quicksand_image_tools.build_utils import (
-            get_image_arch,
-            set_platform_wheel_tag,
-            stage_wheel_image,
-        )
-
-        if not set_platform_wheel_tag(build_data, target_name=self.target_name, version=version):
-            return
-
-        arch = get_image_arch()
-        pkg_dir = Path(self.root) / "{pkg_under}"
-        images_dir = pkg_dir / "images"
-        image_path = images_dir / f"{image_name}-{{arch}}.qcow2"
-        manifest_path = images_dir / f"manifest-{{arch}}.json"
-        dockerfile_path = pkg_dir / "docker" / "Dockerfile"
-
-        logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
-        self.app.display_info(f"Ensuring image is up to date: {{image_path.name}}")
-        self._snapshot_dir = stage_wheel_image(
-            build_data,
-            pkg_under="{pkg_under}",
-            dockerfile=dockerfile_path,
-            image_path=image_path,
-            manifest_path=manifest_path,
-            platform=f"linux/{{arch}}",
-            log=logging.getLogger("{name}"),
-        )
-        self.app.display_info(f"Including image: {{image_path}}")
-
-    def finalize(self, version: str, build_data: dict, artifact_path: str) -> None:
-        snap = getattr(self, "_snapshot_dir", None)
-        if snap is not None:
-            shutil.rmtree(snap, ignore_errors=True)
-            self._snapshot_dir = None
-''',
         encoding="utf-8",
     )
 
