@@ -71,10 +71,7 @@ dev = [
     "hatchling",
     "uv-release>=0.40.0",
     "pre-commit>=4.6.0",
-    # macOS-only runtime dep of quicksand-core; installed here so `ty` can
-    # resolve it when type-checking on Linux/Windows CI runners.
-    "dnslib>=0.9.24",
-    # Optional network-policy binary package; installed editably in workspace dev.
+    # Userspace network-policy sidecar package; installed editably in workspace dev.
     "quicksand-net",
     "wheel>=0.47.0",
 ]

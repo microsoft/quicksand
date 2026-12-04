@@ -26,7 +26,6 @@ import (
 )
 
 const (
-	defaultMaxGuestFwdFlows     = 128
 	udpPollInterval             = 5 * time.Second
 	defaultUDPIdleTimeout       = 30 * time.Second
 	httpKeepAliveTimeout        = 60 * time.Second
@@ -98,6 +97,20 @@ func (f *activeFlow) attachUpstream(up io.Closer, ip netip.Addr) bool {
 	return true
 }
 
+// attachGuest binds the accepted guest socket to f.
+// Returns false (and closes gc) if f was already revoked before accept completed.
+func (f *activeFlow) attachGuest(gc io.Closer) bool {
+	f.mu.Lock()
+	if f.revoked {
+		f.mu.Unlock()
+		_ = gc.Close()
+		return false
+	}
+	f.guestConn = gc
+	f.mu.Unlock()
+	return true
+}
+
 func (f *activeFlow) closeFlow() {
 	f.mu.Lock()
 	f.revoked = true
@@ -130,9 +143,13 @@ type EgressHandler struct {
 	requestBodyIdleTimeout  time.Duration
 	responseBodyIdleTimeout time.Duration
 
+	baseCtx    context.Context
+	cancelBase context.CancelFunc
+
 	tcpSem      chan struct{}
 	udpSem      chan struct{}
 	guestFwdSem chan struct{}
+	smbFwdSem   chan struct{}
 
 	flowsMu     sync.Mutex
 	nextFlowID  uint64
@@ -147,6 +164,8 @@ type EgressHandler struct {
 type EgressOptions struct {
 	MaxTCPFlows             int
 	MaxUDPFlows             int
+	MaxGuestFwdFlows        int
+	MaxSMBFwdFlows          int
 	GuestSubnet             netip.Prefix
 	DialContext             DialContextFunc
 	ExpectContinueTimeout   time.Duration
@@ -175,6 +194,12 @@ func NewEgressHandler(
 	}
 	if opt.MaxUDPFlows <= 0 {
 		opt.MaxUDPFlows = DefaultMaxUDPEgressFlows
+	}
+	if opt.MaxGuestFwdFlows <= 0 {
+		opt.MaxGuestFwdFlows = DefaultMaxGuestFwdFlows
+	}
+	if opt.MaxSMBFwdFlows <= 0 {
+		opt.MaxSMBFwdFlows = DefaultMaxSMBFwdFlows
 	}
 	expectTimeout := opt.ExpectContinueTimeout
 	if expectTimeout <= 0 {
@@ -208,6 +233,7 @@ func NewEgressHandler(
 			fwdMap[guestFwdKey{ip: ip.Unmap(), port: f.GuestPort}] = f
 		}
 	}
+	baseCtx, cancelBase := context.WithCancel(context.Background())
 	return &EgressHandler{
 		policy:                  policy,
 		fakeIPs:                 fakeIPs,
@@ -218,20 +244,22 @@ func NewEgressHandler(
 		expectContinueTimeout:   expectTimeout,
 		requestBodyIdleTimeout:  reqBodyIdleTimeout,
 		responseBodyIdleTimeout: bodyIdleTimeout,
+		baseCtx:                 baseCtx,
+		cancelBase:              cancelBase,
 		tcpSem:                  make(chan struct{}, opt.MaxTCPFlows),
 		udpSem:                  make(chan struct{}, opt.MaxUDPFlows),
-		guestFwdSem:             make(chan struct{}, defaultMaxGuestFwdFlows),
+		guestFwdSem:             make(chan struct{}, opt.MaxGuestFwdFlows),
+		smbFwdSem:               make(chan struct{}, opt.MaxSMBFwdFlows),
 		activeFlows:             make(map[uint64]*activeFlow),
 	}
 }
 
-// ensureNAT64Discovery probes RFC 7050 (ipv4only.arpa.) when block_private is
-// enabled and DNS returned at least one global IPv6 address that is not already
-// classified as private by built-in prefixes, so DNS64/NAT64 deployments using
-// a network-specific prefix (RFC 6052) cannot bypass block_private.
-func (h *EgressHandler) ensureNAT64Discovery(ctx context.Context, candidates []netip.Addr) {
+// probeNAT64Prefixes runs RFC 7050 discovery (ipv4only.arpa.) when block_private
+// is enabled and candidates include at least one non-built-in-private IPv6 address.
+// Returns true if the effective set of discovered NAT64 prefixes changed.
+func (h *EgressHandler) probeNAT64Prefixes(ctx context.Context, candidates []netip.Addr) bool {
 	if !h.policy.BlockPrivate() {
-		return
+		return false
 	}
 	needsProbe := false
 	for _, ip := range candidates {
@@ -241,13 +269,13 @@ func (h *EgressHandler) ensureNAT64Discovery(ctx context.Context, candidates []n
 		}
 	}
 	if !needsProbe {
-		return
+		return false
 	}
 
 	h.nat64Mu.Lock()
 	defer h.nat64Mu.Unlock()
 	if !h.nat64LastProbe.IsZero() && time.Since(h.nat64LastProbe) < h.nat64CacheTTL {
-		return
+		return false
 	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, nat64ProbeTimeout)
@@ -255,23 +283,35 @@ func (h *EgressHandler) ensureNAT64Discovery(ctx context.Context, candidates []n
 	probeAddrs, err := h.resolver.LookupIPAddr(probeCtx, "ipv4only.arpa.")
 	if err != nil {
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		var dnsErr *net.DNSError
 		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
-			h.policy.SetDiscoveredNAT64Prefixes(nil)
+			changed := h.policy.SetDiscoveredNAT64Prefixes(nil)
 			h.nat64LastProbe = time.Now()
 			h.nat64CacheTTL = nat64ProbeSuccessTTL
-			return
+			return changed
 		}
 		h.nat64LastProbe = time.Now()
 		h.nat64CacheTTL = nat64ProbeErrTTL
-		return
+		return false
 	}
 
-	h.policy.SetDiscoveredNAT64Prefixes(DiscoverRFC7050Prefixes(probeAddrs))
+	changed := h.policy.SetDiscoveredNAT64Prefixes(DiscoverRFC7050Prefixes(probeAddrs))
 	h.nat64LastProbe = time.Now()
 	h.nat64CacheTTL = nat64ProbeSuccessTTL
+	return changed
+}
+
+// ensureNAT64Discovery probes RFC 7050 (ipv4only.arpa.) when block_private is
+// enabled and DNS returned at least one global IPv6 address that is not already
+// classified as private by built-in prefixes, so DNS64/NAT64 deployments using
+// a network-specific prefix (RFC 6052) cannot bypass block_private. When newly
+// learned prefixes change classification, existing active flows are re-evaluated.
+func (h *EgressHandler) ensureNAT64Discovery(ctx context.Context, candidates []netip.Addr) {
+	if h.probeNAT64Prefixes(ctx, candidates) {
+		h.revokeDisallowedWithoutProbe()
+	}
 }
 
 func (h *EgressHandler) registerFlow(f *activeFlow) func() {
@@ -352,7 +392,28 @@ func (h *EgressHandler) isFlowAllowed(f *activeFlow) bool {
 
 // RevokeDisallowed closes every active or pending-dial egress TCP/UDP flow that is
 // no longer permitted by the active policy (called atomically after policy updates).
+// If block_private is enabled and active IPv6 flows exist, refreshes RFC 7050 NAT64
+// prefix discovery first so translated private IPv6 flows established while
+// block_private was off are revoked immediately.
 func (h *EgressHandler) RevokeDisallowed() {
+	if h.policy.BlockPrivate() {
+		h.flowsMu.Lock()
+		var ipv6Candidates []netip.Addr
+		for _, f := range h.activeFlows {
+			_, dstIP := f.getState()
+			if dstIP.IsValid() && dstIP.Is6() && !IsPrivateAddr(dstIP) {
+				ipv6Candidates = append(ipv6Candidates, dstIP)
+			}
+		}
+		h.flowsMu.Unlock()
+		if len(ipv6Candidates) > 0 {
+			h.probeNAT64Prefixes(h.baseCtx, ipv6Candidates)
+		}
+	}
+	h.revokeDisallowedWithoutProbe()
+}
+
+func (h *EgressHandler) revokeDisallowedWithoutProbe() {
 	h.flowsMu.Lock()
 	snapshot := make([]*activeFlow, 0, len(h.activeFlows))
 	for _, f := range h.activeFlows {
@@ -369,6 +430,7 @@ func (h *EgressHandler) RevokeDisallowed() {
 
 // CloseAll terminates all active and pending egress flows during shutdown.
 func (h *EgressHandler) CloseAll() {
+	h.cancelBase()
 	h.flowsMu.Lock()
 	snapshot := make([]*activeFlow, 0, len(h.activeFlows))
 	for _, f := range h.activeFlows {
@@ -379,6 +441,10 @@ func (h *EgressHandler) CloseAll() {
 	for _, f := range snapshot {
 		f.closeFlow()
 	}
+}
+
+func isInternalSMBForward(fwd GuestForward, dstIP netip.Addr, dstPort uint16) bool {
+	return fwd.Internal || (dstIP.String() == DefaultSMBIP && dstPort == DefaultSMBPort)
 }
 
 // HandleTCP is the gVisor tcp.Forwarder callback for every guest TCP SYN.
@@ -392,11 +458,27 @@ func (h *EgressHandler) HandleTCP(r *tcp.ForwarderRequest) {
 	dstPort := id.LocalPort
 
 	// 1. Internal guest_forward pinhole (SMB 10.0.2.100:445 or Forward(Guest, Host)).
+	// Internal SMB mounts get a dedicated flow semaphore so busy user forwards cannot
+	// starve host-guest filesystem mounts, and capacity drops are audited.
 	if fwd, isFwd := h.guestForwards[guestFwdKey{ip: dstIP, port: dstPort}]; isFwd {
+		sem := h.guestFwdSem
+		limitReason := "guest forward flow limit reached"
+		if isInternalSMBForward(fwd, dstIP, dstPort) {
+			sem = h.smbFwdSem
+			limitReason = "SMB forward flow limit reached"
+		}
 		select {
-		case h.guestFwdSem <- struct{}{}:
-			h.proxyGuestForward(r, fwd)
+		case sem <- struct{}{}:
+			h.proxyGuestForward(r, fwd, func() { <-sem })
 		default:
+			h.policy.RecordEvent(NetworkEvent{
+				Direction: "egress",
+				Protocol:  "tcp",
+				Target:    dstIP.String(),
+				Port:      dstPort,
+				Allowed:   false,
+				Reason:    limitReason,
+			})
 			r.Complete(true)
 		}
 		return
@@ -511,27 +593,39 @@ func (h *EgressHandler) HandleTCP(r *tcp.ForwarderRequest) {
 	h.proxyDirectTCP(r, dstIP, dstPort, dec.Reason, requireL7, policyVer, releaseSem)
 }
 
-func (h *EgressHandler) proxyGuestForward(r *tcp.ForwarderRequest, fwd GuestForward) {
+func acceptGuestTCP(r *tcp.ForwarderRequest, complete func(bool)) (*gonet.TCPConn, bool) {
 	var wq waiter.Queue
 	ep, tcpErr := r.CreateEndpoint(&wq)
 	if tcpErr != nil {
-		<-h.guestFwdSem
-		r.Complete(true)
-		return
+		complete(true)
+		return nil, false
 	}
-	r.Complete(false)
-	guestConn := gonet.NewTCPConn(&wq, ep)
+	complete(false)
+	return gonet.NewTCPConn(&wq, ep), true
+}
 
+func (h *EgressHandler) proxyGuestForward(r *tcp.ForwarderRequest, fwd GuestForward, releaseSem func()) {
 	go func() {
-		defer func() { <-h.guestFwdSem }()
-		defer guestConn.Close()
+		defer releaseSem()
+		completed := false
+		complete := func(reset bool) {
+			if !completed {
+				completed = true
+				r.Complete(reset)
+			}
+		}
+		defer complete(true)
+
+		// Dial the host target BEFORE completing the guest TCP handshake so a
+		// refused/unreachable host service sends TCP RST instead of falsely
+		// completing guest connect().
 		var upstream net.Conn
 		var err error
 		if strings.HasPrefix(fwd.HostAddr, "unix:") {
-			upstream, err = h.dialCtx(context.Background(), "unix", strings.TrimPrefix(fwd.HostAddr, "unix:"))
+			upstream, err = h.dialCtx(h.baseCtx, "unix", strings.TrimPrefix(fwd.HostAddr, "unix:"))
 		} else {
 			target := net.JoinHostPort(fwd.HostAddr, strconv.Itoa(int(fwd.HostPort)))
-			upstream, err = h.dialCtx(context.Background(), "tcp", target)
+			upstream, err = h.dialCtx(h.baseCtx, "tcp", target)
 		}
 		if err != nil {
 			return
@@ -540,6 +634,12 @@ func (h *EgressHandler) proxyGuestForward(r *tcp.ForwarderRequest, fwd GuestForw
 		if tc, ok := upstream.(*net.TCPConn); ok {
 			_ = tc.SetNoDelay(true)
 		}
+
+		guestConn, ok := acceptGuestTCP(r, complete)
+		if !ok {
+			return
+		}
+		defer guestConn.Close()
 		spliceBidirectional(guestConn, upstream)
 	}()
 }
@@ -553,23 +653,115 @@ func (h *EgressHandler) proxyDirectTCP(
 	_ uint64,
 	releaseSem func(),
 ) {
-	var wq waiter.Queue
-	ep, tcpErr := r.CreateEndpoint(&wq)
-	if tcpErr != nil {
-		releaseSem()
-		r.Complete(true)
-		return
-	}
-	r.Complete(false)
-	guestConn := gonet.NewTCPConn(&wq, ep)
-
 	go func() {
 		defer releaseSem()
-		defer guestConn.Close()
+		completed := false
+		complete := func(reset bool) {
+			if !completed {
+				completed = true
+				r.Complete(reset)
+			}
+		}
+		defer complete(true)
 
 		target := net.JoinHostPort(dstIP.String(), strconv.Itoa(int(dstPort)))
 
-		if requireL7 && dstPort == 80 {
+		// Uninspected direct-IP TCP: dial upstream BEFORE completing the guest
+		// TCP handshake so refused/unreachable ports return TCP RST instead of
+		// reporting connect() success to the guest.
+		if !requireL7 {
+			dialCtx, dialCancel := context.WithCancel(h.baseCtx)
+			defer dialCancel()
+
+			flow := &activeFlow{
+				proto:      "tcp",
+				dstIP:      dstIP,
+				dstPort:    dstPort,
+				dialCancel: dialCancel,
+			}
+			unreg := h.registerFlow(flow)
+			defer unreg()
+
+			if !h.isFlowAllowed(flow) {
+				h.policy.RecordEvent(NetworkEvent{
+					Direction: "egress",
+					Protocol:  "tcp",
+					Target:    dstIP.String(),
+					Port:      dstPort,
+					Allowed:   false,
+					Reason:    "revoked by concurrent policy update",
+				})
+				return
+			}
+
+			upstream, err := h.dialCtx(dialCtx, "tcp", target)
+			if err != nil {
+				reason := fmt.Sprintf("dial failed: %v", err)
+				if dialCtx.Err() != nil {
+					reason = "revoked by concurrent policy update"
+				}
+				h.policy.RecordEvent(NetworkEvent{
+					Direction: "egress",
+					Protocol:  "tcp",
+					Target:    dstIP.String(),
+					Port:      dstPort,
+					Allowed:   false,
+					Reason:    reason,
+				})
+				return
+			}
+			defer upstream.Close()
+
+			if !flow.attachUpstream(upstream, dstIP) || !h.isFlowAllowed(flow) {
+				h.policy.RecordEvent(NetworkEvent{
+					Direction: "egress",
+					Protocol:  "tcp",
+					Target:    dstIP.String(),
+					Port:      dstPort,
+					Allowed:   false,
+					Reason:    "revoked by concurrent policy update",
+				})
+				return
+			}
+
+			guestConn, ok := acceptGuestTCP(r, complete)
+			if !ok {
+				return
+			}
+			defer guestConn.Close()
+			if !flow.attachGuest(guestConn) || !h.isFlowAllowed(flow) {
+				h.policy.RecordEvent(NetworkEvent{
+					Direction: "egress",
+					Protocol:  "tcp",
+					Target:    dstIP.String(),
+					Port:      dstPort,
+					Allowed:   false,
+					Reason:    "revoked by concurrent policy update",
+				})
+				return
+			}
+
+			h.policy.RecordEvent(NetworkEvent{
+				Direction: "egress",
+				Protocol:  "tcp",
+				Target:    dstIP.String(),
+				Port:      dstPort,
+				Allowed:   true,
+				Reason:    allowReason,
+			})
+			spliceBidirectional(guestConn, upstream)
+			return
+		}
+
+		// Inspected direct-IP TCP (port 80/443 under preceding domain-deny rules):
+		// accept first so the guest transmits HTTP Host or TLS ClientHello.
+		guestConn, ok := acceptGuestTCP(r, complete)
+		if !ok {
+			return
+		}
+		defer guestConn.Close()
+
+		if dstPort == 80 {
 			h.proxyInspectedHTTP(guestConn, "", dstIP, dstPort, allowReason)
 			return
 		}
@@ -577,7 +769,7 @@ func (h *EgressHandler) proxyDirectTCP(
 		var clientReader net.Conn = guestConn
 		var l7Host string
 		inspected := false
-		if requireL7 && dstPort == 443 {
+		if dstPort == 443 {
 			raw, sni, err := ReadTLSClientHello(guestConn, maxInspectBytes, inspectReadTimeout)
 			if err != nil {
 				h.policy.RecordEvent(NetworkEvent{
@@ -607,7 +799,7 @@ func (h *EgressHandler) proxyDirectTCP(
 			clientReader = &prefixedConn{Conn: guestConn, prefix: raw}
 		}
 
-		dialCtx, dialCancel := context.WithCancel(context.Background())
+		dialCtx, dialCancel := context.WithCancel(h.baseCtx)
 		defer dialCancel()
 
 		flow := &activeFlow{
@@ -685,40 +877,129 @@ func (h *EgressHandler) proxyDomainTCP(
 	releaseLease func(),
 	releaseSem func(),
 ) {
-	var wq waiter.Queue
-	ep, tcpErr := r.CreateEndpoint(&wq)
-	if tcpErr != nil {
-		releaseLease()
-		releaseSem()
-		r.Complete(true)
-		return
-	}
-	r.Complete(false)
-	guestConn := gonet.NewTCPConn(&wq, ep)
-
 	go func() {
 		defer releaseSem()
 		defer releaseLease()
-		defer guestConn.Close()
+		completed := false
+		complete := func(reset bool) {
+			if !completed {
+				completed = true
+				r.Complete(reset)
+			}
+		}
+		defer complete(true)
+
+		needsL7 := h.policy.InspectSNI() && (port == 80 || port == 443)
+
+		// Uninspected domain TCP (NetworkPolicy.FULL or non-80/443 ports): resolve
+		// and dial upstream BEFORE completing the guest TCP handshake so refused
+		// ports return TCP RST instead of a false connect() success.
+		if !needsL7 {
+			dialCtx, dialCancel := context.WithCancel(h.baseCtx)
+			defer dialCancel()
+
+			flow := &activeFlow{
+				proto:      "tcp",
+				domain:     domain,
+				dstPort:    port,
+				dialCancel: dialCancel,
+			}
+			unreg := h.registerFlow(flow)
+			defer unreg()
+
+			if !h.isFlowAllowed(flow) {
+				h.policy.RecordEvent(NetworkEvent{
+					Direction: "egress",
+					Protocol:  "tcp",
+					Target:    domain,
+					Port:      port,
+					Allowed:   false,
+					Reason:    "revoked by concurrent policy update",
+				})
+				return
+			}
+
+			upstream, resolvedIP, dialReason, err := h.dialDomainSafe(dialCtx, flow, "tcp", domain, port, false, "")
+			if err != nil {
+				h.policy.RecordEvent(NetworkEvent{
+					Direction: "egress",
+					Protocol:  "tcp",
+					Target:    domain,
+					Port:      port,
+					Allowed:   false,
+					Reason:    dialReason,
+				})
+				return
+			}
+			defer upstream.Close()
+
+			if !flow.attachUpstream(upstream, resolvedIP) || !h.isFlowAllowed(flow) {
+				h.policy.RecordEvent(NetworkEvent{
+					Direction: "egress",
+					Protocol:  "tcp",
+					Target:    domain,
+					Port:      port,
+					Allowed:   false,
+					Reason:    "revoked by concurrent policy update",
+				})
+				return
+			}
+
+			guestConn, ok := acceptGuestTCP(r, complete)
+			if !ok {
+				return
+			}
+			defer guestConn.Close()
+			if !flow.attachGuest(guestConn) || !h.isFlowAllowed(flow) {
+				h.policy.RecordEvent(NetworkEvent{
+					Direction: "egress",
+					Protocol:  "tcp",
+					Target:    domain,
+					Port:      port,
+					Allowed:   false,
+					Reason:    "revoked by concurrent policy update",
+				})
+				return
+			}
+
+			if dialReason != "" {
+				dec.Reason = dialReason
+			}
+			h.policy.RecordEvent(NetworkEvent{
+				Direction: "egress",
+				Protocol:  "tcp",
+				Target:    domain,
+				Port:      port,
+				Allowed:   true,
+				Reason:    dec.Reason,
+			})
+			spliceBidirectional(guestConn, upstream)
+			return
+		}
 
 		// When inspect_sni is enabled on port 80/443 AND an explicit CIDR allow
 		// rule can match before (or on, for a mixed domain+CIDR rule) the matched
 		// domain rule without being preceded by a domain deny, resolve candidates
-		// first BEFORE consuming application bytes. If a resolved IP is authorized
-		// by that uninspected CIDR allow rule, dial and splice directly (matching
-		// literal-IP behavior). Candidates that require L7 inspection still fall
-		// through to strict HTTP Host / TLS SNI inspection below.
-		if h.policy.InspectSNI() && (port == 80 || port == 443) &&
-			dec.HasUninspectedCIDRAllow {
-			if handled := h.tryDialExplicitCIDRDomainTCP(guestConn, domain, port); handled {
+		// first BEFORE completing the guest handshake. If a resolved IP is authorized
+		// by that uninspected CIDR allow rule, dial before accepting the guest
+		// socket (matching literal-IP behavior). Candidates that require L7
+		// inspection still fall through to strict HTTP Host / TLS SNI inspection below.
+		if dec.HasUninspectedCIDRAllow {
+			if handled := h.tryDialExplicitCIDRDomainTCP(r, complete, domain, port); handled {
 				return
 			}
 		}
 
+		guestConn, ok := acceptGuestTCP(r, complete)
+		if !ok {
+			return
+		}
+		defer guestConn.Close()
+
 		// On HTTP port 80 with inspect_sni enabled, inspect EVERY HTTP/1.x request on
 		// the connection (blocking keep-alive Host switching, duplicate Host, absolute-form
 		// mismatch, HTTP Upgrades, CONNECT tunneling, and HTTP/2 prior-knowledge bypasses).
-		if h.policy.InspectSNI() && port == 80 {
+		if port == 80 {
 			h.proxyInspectedHTTP(guestConn, domain, netip.Addr{}, port, dec.Reason)
 			return
 		}
@@ -730,7 +1011,7 @@ func (h *EgressHandler) proxyDomainTCP(
 		// On HTTPS port 443 with inspect_sni enabled, read the complete TLS ClientHello
 		// across TCP segments and TLS handshake records and require exact SNI == domain.
 		// Fail closed on missing SNI, non-TLS bytes, truncation, or timeout.
-		if h.policy.InspectSNI() && port == 443 {
+		if port == 443 {
 			raw, sni, err := ReadTLSClientHello(guestConn, maxInspectBytes, inspectReadTimeout)
 			if err != nil {
 				h.policy.RecordEvent(NetworkEvent{
@@ -759,7 +1040,7 @@ func (h *EgressHandler) proxyDomainTCP(
 			clientReader = &prefixedConn{Conn: guestConn, prefix: raw}
 		}
 
-		dialCtx, dialCancel := context.WithCancel(context.Background())
+		dialCtx, dialCancel := context.WithCancel(h.baseCtx)
 		defer dialCancel()
 
 		flow := &activeFlow{
@@ -832,16 +1113,17 @@ func (h *EgressHandler) proxyDomainTCP(
 
 // tryDialExplicitCIDRDomainTCP checks whether domain resolves to a candidate IP
 // authorized by an explicit CIDR allow rule (which exempts the flow from L7
-// TLS/HTTP inspection) before consuming application bytes from guestConn.
+// TLS/HTTP inspection) before completing the guest handshake.
 // Returns true if the connection has been fully handled (spliced or terminally
 // denied/failed), or false if a domain-authorized candidate remains and should
-// proceed to L7 inspection.
+// proceed to guest accept + L7 inspection.
 func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
-	guestConn *gonet.TCPConn,
+	r *tcp.ForwarderRequest,
+	complete func(bool),
 	domain string,
 	port uint16,
 ) bool {
-	dialCtx, dialCancel := context.WithCancel(context.Background())
+	dialCtx, dialCancel := context.WithCancel(h.baseCtx)
 	defer dialCancel()
 
 	flow := &activeFlow{
@@ -849,7 +1131,6 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 		domain:     domain,
 		dstPort:    port,
 		dialCancel: dialCancel,
-		guestConn:  guestConn,
 	}
 	unreg := h.registerFlow(flow)
 	defer unreg()
@@ -925,6 +1206,7 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 			})
 			return true
 		}
+		h.ensureNAT64Discovery(dialCtx, []netip.Addr{ip})
 		liveDec := h.policy.EvaluateDomainAndIP(domain, ip, "tcp", port)
 		if !liveDec.Allowed || !liveDec.UninspectedCIDRAllow {
 			if liveDec.Allowed {
@@ -964,6 +1246,22 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 		}
 		defer upstream.Close()
 		if !flow.attachUpstream(upstream, ip) || !h.isFlowAllowed(flow) {
+			h.policy.RecordEvent(NetworkEvent{
+				Direction: "egress",
+				Protocol:  "tcp",
+				Target:    domain,
+				Port:      port,
+				Allowed:   false,
+				Reason:    "revoked by concurrent policy update",
+			})
+			return true
+		}
+		guestConn, ok := acceptGuestTCP(r, complete)
+		if !ok {
+			return true
+		}
+		defer guestConn.Close()
+		if !flow.attachGuest(guestConn) || !h.isFlowAllowed(flow) {
 			h.policy.RecordEvent(NetworkEvent{
 				Direction: "egress",
 				Protocol:  "tcp",
@@ -1480,7 +1778,13 @@ func (h *EgressHandler) proxyInspectedHTTP(
 					}
 					isDuplicateContinue := r.StatusCode == http.StatusContinue && sentContinue
 					if !isDuplicateContinue {
-						if _, werr := guestConn.Write(msg.rawHdr); werr != nil {
+						interimWriter := &idleDeadlineWriter{
+							conn:    guestConn,
+							timeout: h.responseBodyIdleTimeout,
+						}
+						_, werr := interimWriter.Write(msg.rawHdr)
+						_ = guestConn.SetWriteDeadline(time.Time{})
+						if werr != nil {
 							abortConn()
 							_ = r.Body.Close()
 							return
@@ -1560,8 +1864,15 @@ func (h *EgressHandler) proxyInspectedHTTP(
 		}
 
 		downstreamErr := false
+		var guestWriter io.Writer = guestConn
+		if h.responseBodyIdleTimeout > 0 {
+			guestWriter = &idleDeadlineWriter{
+				conn:    guestConn,
+				timeout: h.responseBodyIdleTimeout,
+			}
+		}
 		dstWriter := &abortOnWriteErrWriter{
-			w: guestConn,
+			w: guestWriter,
 			onError: func() {
 				downstreamErr = true
 				_ = upstream.Close()
@@ -1569,6 +1880,7 @@ func (h *EgressHandler) proxyInspectedHTTP(
 		}
 		writeErr := finalResp.Write(dstWriter)
 		doneWriting.Store(true)
+		_ = guestConn.SetWriteDeadline(time.Time{})
 		_ = upstream.SetReadDeadline(time.Time{})
 		if peekDone != nil {
 			_ = guestConn.SetReadDeadline(time.Now())
@@ -2056,6 +2368,7 @@ func (h *EgressHandler) dialDomainSafe(
 		if ctx.Err() != nil {
 			return nil, netip.Addr{}, "revoked by concurrent policy update", ctx.Err()
 		}
+		h.ensureNAT64Discovery(ctx, []netip.Addr{ip})
 		dec := h.policy.EvaluateDomainAndIP(domain, ip, network, port)
 		if !dec.Allowed {
 			blockedReason = dec.Reason
@@ -2173,7 +2486,8 @@ func proxyUDPFlow(guest, upstream net.Conn, idleTimeout time.Duration) {
 
 // RegisterForwarders installs TCP and UDP transport forwarders on s.
 func (h *EgressHandler) RegisterForwarders(s *stack.Stack) {
-	tcpFwd := tcp.NewForwarder(s, 0, 1024, h.HandleTCP)
+	maxInFlight := max(1024, cap(h.tcpSem)+cap(h.guestFwdSem)+cap(h.smbFwdSem))
+	tcpFwd := tcp.NewForwarder(s, 0, maxInFlight, h.HandleTCP)
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
 
 	udpFwd := udp.NewForwarder(s, h.HandleUDP)

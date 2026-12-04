@@ -27,20 +27,22 @@ class TestUnrestrictedNetwork:
 
     @pytest.mark.asyncio
     async def test_unrestricted_can_reach_external(self, shared_sandbox):
-        """Test that unrestricted network can reach external hosts.
+        """Test that unrestricted network allows direct raw-IP TCP egress.
 
-        Note: This test may fail in some CI environments that don't have
-        internet access. The key assertion is that the network is not
-        blocked at the QEMU level.
+        ``quicksand-net`` forwards TCP and UDP egress (including DNS) in
+        userspace and does not proxy external ICMP echo (``ping``), so this
+        verifies raw-IP TCP connectivity directly without DNS.
         """
         await _wait_for_network(shared_sandbox)
-        # Try to reach an external host - this tests that QEMU isn't blocking
-        result = await shared_sandbox.execute("ping -c 1 -W 5 8.8.8.8", timeout=10.0)
-        # If we have internet, this should succeed. If not, at least verify
-        # we got a proper network error (not a QEMU firewall block)
-        # Exit code 0 = success, 1 = host unreachable (but network worked)
-        # Exit code 2 = network error
-        assert result.exit_code in (0, 1, 2)
+        result = await shared_sandbox.execute(
+            "curl -s -o /dev/null -w '%{http_code}' --max-time 10 https://1.1.1.1",
+            timeout=15.0,
+        )
+        assert result.exit_code == 0, f"Direct IP HTTPS failed: {result.stderr}"
+        http_code = result.stdout.strip()
+        assert http_code.isdigit() and 200 <= int(http_code) < 500, (
+            f"Unexpected HTTP code from 1.1.1.1: {http_code!r}"
+        )
 
     @pytest.mark.asyncio
     async def test_dns_resolution(self, shared_sandbox):

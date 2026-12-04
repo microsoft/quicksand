@@ -473,16 +473,35 @@ func (pe *PolicyEngine) Update(cfg PolicyConfig) error {
 
 // SetDiscoveredNAT64Prefixes replaces the dynamically discovered RFC 7050 NAT64
 // translation prefixes used alongside configured nat64_prefixes when block_private is enabled.
-func (pe *PolicyEngine) SetDiscoveredNAT64Prefixes(prefixes []netip.Prefix) {
+// Returns true if the effective set of discovered prefixes changed.
+func (pe *PolicyEngine) SetDiscoveredNAT64Prefixes(prefixes []netip.Prefix) bool {
+	seen := make(map[netip.Prefix]struct{}, len(prefixes))
 	copied := make([]netip.Prefix, 0, len(prefixes))
 	for _, p := range prefixes {
 		if p.IsValid() && p.Addr().Is6() && isValidNAT64PrefixLen(p.Bits()) {
-			copied = append(copied, p.Masked())
+			m := p.Masked()
+			if _, dup := seen[m]; !dup {
+				seen[m] = struct{}{}
+				copied = append(copied, m)
+			}
 		}
 	}
 	pe.mu.Lock()
+	defer pe.mu.Unlock()
+	if len(pe.discoveredNAT64) == len(copied) {
+		same := true
+		for _, prev := range pe.discoveredNAT64 {
+			if _, ok := seen[prev]; !ok {
+				same = false
+				break
+			}
+		}
+		if same {
+			return false
+		}
+	}
 	pe.discoveredNAT64 = copied
-	pe.mu.Unlock()
+	return true
 }
 
 // RunAtGeneration invokes fn while holding the policy read lock iff the committed

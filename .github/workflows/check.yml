@@ -113,6 +113,39 @@ jobs:
               assert tag_ver >= minos, f"Wheel tag macosx_{tag_ver[0]}_{tag_ver[1]} < Mach-O minos {minos}"
               print(f"Verified {whl.name}: arch={tag_arch}, tag={tag_ver} >= minos={minos}")
           PY
+      - name: Verify Linux wheel supports manylinux + musllinux with static ELF binary
+        if: runner.os == 'Linux'
+        run: |
+          python3 - <<'PY'
+          import platform, struct, tempfile, zipfile
+          from pathlib import Path
+
+          arch = platform.machine()
+          expected_plat = f"manylinux_2_17_{arch}.musllinux_1_1_{arch}"
+          wheels = sorted(Path("dist-net").glob("quicksand_net-*.whl"))
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          whl = wheels[0]
+          assert whl.name.endswith(f"-py3-none-{expected_plat}.whl"), (
+              f"Unexpected Linux wheel filename: {whl.name} (expected suffix -py3-none-{expected_plat}.whl)"
+          )
+
+          with zipfile.ZipFile(whl) as zf:
+              wheel_meta_names = [n for n in zf.namelist() if n.endswith(".dist-info/WHEEL")]
+              assert len(wheel_meta_names) == 1, f"Unexpected WHEEL metadata files: {wheel_meta_names}"
+              wheel_meta = zf.read(wheel_meta_names[0]).decode("utf-8")
+              assert f"Tag: py3-none-manylinux_2_17_{arch}" in wheel_meta, wheel_meta
+              assert f"Tag: py3-none-musllinux_1_1_{arch}" in wheel_meta, wheel_meta
+              data = zf.read("quicksand_net/bin/quicksand-net")
+
+          assert data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1, "Expected little-endian ELF64"
+          e_phoff = struct.unpack_from("<Q", data, 32)[0]
+          e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+          p_types = {struct.unpack_from("<I", data, e_phoff + i * e_phentsize)[0] for i in range(e_phnum)}
+          assert 1 in p_types, f"Missing PT_LOAD in {p_types}"
+          assert 2 not in p_types, f"Found PT_DYNAMIC in static binary: {p_types}"
+          assert 3 not in p_types, f"Found PT_INTERP in static binary: {p_types}"
+          print(f"Verified static Linux wheel {whl.name}: manylinux_2_17_{arch} + musllinux_1_1_{arch}")
+          PY
       - name: Run live Python/Go sidecar contract tests against built wheel
         shell: bash
         env:
@@ -123,7 +156,6 @@ jobs:
             dist-net/quicksand_net-*.whl \
             ./packages/quicksand-smb \
             "certifi>=2026.10.19" "httpx>=0.27,<1.0" "idna>=3.0" "pydantic>=2.0" \
-            "dnslib>=0.9.24; sys_platform == 'darwin'" \
             packaging pytest pytest-asyncio
           uv pip install --python .venv-net-smoke --no-deps \
             ./packages/quicksand-core ./packages/quicksand

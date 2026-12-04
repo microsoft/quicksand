@@ -91,11 +91,15 @@ class TestQuickSandboxPackaging:
 
         assert "quicksand-core" in by_name
         assert "0.15.0" not in by_name["quicksand-core"].specifier
-        assert "0.15.1" in by_name["quicksand-core"].specifier
+        assert "0.15.1" not in by_name["quicksand-core"].specifier
+        assert "0.16.0" in by_name["quicksand-core"].specifier
+        assert "0.17.0" not in by_name["quicksand-core"].specifier
         assert "quicksand-kernel" in by_name
         assert by_name["quicksand-kernel"].marker is None
 
         assert "quicksand-net" in by_name
+        assert "0.1.0" in by_name["quicksand-net"].specifier
+        assert "0.2.0" not in by_name["quicksand-net"].specifier
         net_marker = by_name["quicksand-net"].marker
         assert net_marker is not None
 
@@ -110,7 +114,10 @@ class TestQuickSandboxPackaging:
         core_by_name = {
             r.name: r for r in (Requirement(d) for d in core_data["project"]["dependencies"])
         }
+        assert "dnslib" not in core_by_name
         assert "quicksand-net" in core_by_name
+        assert "0.1.0" in core_by_name["quicksand-net"].specifier
+        assert "0.2.0" not in core_by_name["quicksand-net"].specifier
         core_net_marker = core_by_name["quicksand-net"].marker
         assert core_net_marker is not None
 
@@ -139,3 +146,73 @@ class TestQuickSandboxPackaging:
         assert "qemu" in extras
         assert "kernel" in extras
         assert "net" in extras
+
+    def test_quicksand_net_linux_static_elf_and_platform_filter(self, tmp_path):
+        """Static Linux wheels get compound manylinux+musllinux tags and pass release filtering."""
+        import importlib.util
+        import struct
+        from pathlib import Path
+
+        import pytest
+
+        repo_root = Path(__file__).parents[2]
+        hb_spec = importlib.util.spec_from_file_location(
+            "quicksand_net_hatch_build",
+            repo_root / "packages" / "quicksand-net" / "hatch_build.py",
+        )
+        assert hb_spec is not None and hb_spec.loader is not None
+        hb = importlib.util.module_from_spec(hb_spec)
+        hb_spec.loader.exec_module(hb)
+
+        def _make_elf(path: Path, e_machine: int, p_types: list[int]) -> Path:
+            phoff = 64
+            phentsize = 56
+            header = bytearray(64)
+            header[0:4] = b"\x7fELF"
+            header[4] = 2  # ELFCLASS64
+            header[5] = 1  # ELFDATA2LSB
+            struct.pack_into("<H", header, 18, e_machine)
+            struct.pack_into("<Q", header, 32, phoff)
+            struct.pack_into("<HH", header, 54, phentsize, len(p_types))
+            phdrs = bytearray()
+            for pt in p_types:
+                entry = bytearray(phentsize)
+                struct.pack_into("<I", entry, 0, pt)
+                phdrs.extend(entry)
+            path.write_bytes(bytes(header) + bytes(phdrs))
+            return path
+
+        static_x64 = _make_elf(tmp_path / "static-x64", 62, [1])
+        bd: dict[str, object] = {}
+        hb._adjust_linux_wheel_tag(static_x64, "amd64", bd)
+        assert bd["tag"] == "py3-none-manylinux_2_17_x86_64.musllinux_1_1_x86_64"
+
+        static_arm = _make_elf(tmp_path / "static-arm64", 183, [1])
+        bd_arm: dict[str, object] = {}
+        hb._adjust_linux_wheel_tag(static_arm, "arm64", bd_arm)
+        assert bd_arm["tag"] == "py3-none-manylinux_2_17_aarch64.musllinux_1_1_aarch64"
+
+        dyn_interp = _make_elf(tmp_path / "dyn-interp", 62, [1, 3])
+        with pytest.raises(RuntimeError, match="PT_INTERP"):
+            hb._adjust_linux_wheel_tag(dyn_interp, "amd64", {})
+
+        dyn_table = _make_elf(tmp_path / "dyn-table", 62, [1, 2])
+        with pytest.raises(RuntimeError, match="PT_DYNAMIC"):
+            hb._adjust_linux_wheel_tag(dyn_table, "amd64", {})
+
+        # Verify scripts/ci/filter_deps_platform.py accepts compound Linux tags and macOS >=11.
+        fp_spec = importlib.util.spec_from_file_location(
+            "filter_deps_platform",
+            repo_root / "scripts" / "ci" / "filter_deps_platform.py",
+        )
+        assert fp_spec is not None and fp_spec.loader is not None
+        fp = importlib.util.module_from_spec(fp_spec)
+        fp_spec.loader.exec_module(fp)
+
+        linux_x64 = fp._PLATFORM_TAG_PATTERNS[("Linux", "x86_64")]
+        assert fp._platform_matches("manylinux_2_17_x86_64.musllinux_1_1_x86_64", linux_x64)
+        assert not fp._platform_matches("manylinux_2_17_aarch64.musllinux_1_1_aarch64", linux_x64)
+
+        darwin_arm = fp._PLATFORM_TAG_PATTERNS[("Darwin", "arm64")]
+        assert fp._platform_matches("macosx_12_0_arm64", darwin_arm)
+        assert not fp._platform_matches("macosx_10_13_x86_64", darwin_arm)

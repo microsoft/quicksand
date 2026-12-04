@@ -1,6 +1,6 @@
 [project]
 name = "quicksand-core"
-version = "0.15.1.dev0"
+version = "0.16.0.dev0"
 description = "Core sandbox functionality for the quicksand VM harness."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -11,8 +11,7 @@ dependencies = [
     "idna>=3.0",
     "pydantic>=2.0",
     "quicksand-smb>=0.5.5,<0.6.0",
-    "quicksand-net>=0.1.0; (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'ARM64'))",
-    "dnslib>=0.9.24; sys_platform == 'darwin'",
+    "quicksand-net>=0.1.0,<0.2.0; (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'ARM64'))",
 ]
 
 [build-system]

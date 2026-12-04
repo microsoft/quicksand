@@ -124,10 +124,20 @@ async def policy_sandbox(real_image, real_kernel, host_http_server, policy_mount
     try:
         await _wait_for_network(sandbox)
 
-        # Start a tiny deterministic TCP responder inside the guest for ingress tests.
+        # Start a tiny deterministic TCP responder inside the guest for ingress tests
+        # (works on both Alpine busybox nc and Ubuntu python3).
         await sandbox.execute(
+            "if command -v nc >/dev/null 2>&1 && nc --help 2>&1 | grep -q -- '-e'; then "
             f"setsid nc -lk -p {GUEST_INGRESS_PORT} "
-            "-e /bin/sh -c 'echo guest-ingress-ok' </dev/null >/dev/null 2>&1 &\n"
+            "-e /bin/sh -c 'echo guest-ingress-ok' </dev/null >/dev/null 2>&1 & "
+            "else "
+            "setsid python3 -c "
+            "'import socket; s=socket.socket(); "
+            "s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); "
+            f's.bind(("0.0.0.0",{GUEST_INGRESS_PORT})); s.listen(8)\n'
+            'while True:\n c,_=s.accept(); c.sendall(b"guest-ingress-ok\\n"); c.close()\' '
+            "</dev/null >/dev/null 2>&1 & "
+            "fi\n"
             "sleep 0.2",
             timeout=10.0,
         )

@@ -9,14 +9,19 @@ import (
 )
 
 const (
+	ProtocolVersion          = 1
 	DefaultGuestIP           = "10.0.2.15"
 	DefaultGatewayIP         = "10.0.2.2"
 	DefaultDNSIP             = "10.0.2.3"
+	DefaultSMBIP             = "10.0.2.100"
+	DefaultSMBPort           = 445
 	DefaultGatewayMAC        = "52:55:0a:00:02:02"
 	DefaultSubnetBits        = 24
 	DefaultMTU               = 1500
 	DefaultMaxTCPEgressFlows = 512
 	DefaultMaxUDPEgressFlows = 256
+	DefaultMaxGuestFwdFlows  = 128
+	DefaultMaxSMBFwdFlows    = 64
 	DefaultMaxDNSWorkers     = 64
 	InternalIngressPrefix    = "_quicksand_"
 )
@@ -33,6 +38,7 @@ type Config struct {
 	DNSIP                 string         `json:"dns_ip,omitempty"`
 	MaxTCPEgressFlows     int            `json:"max_tcp_egress_flows,omitempty"`
 	MaxUDPEgressFlows     int            `json:"max_udp_egress_flows,omitempty"`
+	MaxGuestFwdFlows      int            `json:"max_guest_fwd_flows,omitempty"`
 	MaxDNSWorkers         int            `json:"max_dns_workers,omitempty"`
 	Policy                PolicyConfig   `json:"policy"`
 	GuestForwards         []GuestForward `json:"guest_forwards,omitempty"`
@@ -65,6 +71,7 @@ type GuestForward struct {
 	GuestPort uint16 `json:"guest_port"`
 	HostAddr  string `json:"host_addr"`
 	HostPort  uint16 `json:"host_port"`
+	Internal  bool   `json:"internal,omitempty"` // true for internal pinholes (e.g. SMB) with dedicated flow budget
 }
 
 // IngressSpec exposes a guest port on a host bind address with optional source CIDR filtering.
@@ -100,6 +107,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.MaxUDPEgressFlows <= 0 {
 		c.MaxUDPEgressFlows = DefaultMaxUDPEgressFlows
+	}
+	if c.MaxGuestFwdFlows <= 0 {
+		c.MaxGuestFwdFlows = DefaultMaxGuestFwdFlows
 	}
 	if c.MaxDNSWorkers <= 0 {
 		c.MaxDNSWorkers = DefaultMaxDNSWorkers

@@ -19,9 +19,34 @@ _FETCH = (
 
 _RESOLVE_FAKE_IP = (
     "resolve_fake_ip() { "
+    "if command -v nslookup >/dev/null 2>&1; then "
     'nslookup "$1" 10.0.2.3 2>/dev/null '
     "| grep -oE '198\\.(18|19)\\.[0-9]+\\.[0-9]+' | head -n 1; "
-    "}; "
+    "else "
+    'python3 -c \'import socket,struct,sys; n=sys.argv[1].strip("."); '
+    'q=b"\\x12\\x34\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00"+'
+    'b"".join(bytes([len(p)])+p.encode() for p in n.split("."))+b"\\x00\\x00\\x01\\x00\\x01"; '
+    "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(3); "
+    's.sendto(q,("10.0.2.3",53)); r,_=s.recvfrom(512); '
+    'ip=".".join(map(str,r[-4:])) if (r[3]&15)==0 and struct.unpack("!H",r[6:8])[0]>=1 else ""; '
+    'print(ip) if ip.startswith(("198.18.","198.19.")) else None\' "$1" 2>/dev/null; '
+    "fi; }; "
+)
+
+
+_SEND_RAW_TCP = (
+    "send_raw_tcp() { "
+    "if command -v nc >/dev/null 2>&1; then "
+    'nc -w 5 "$1" "$2"; '
+    "else "
+    "python3 -c 'import socket,sys; s=socket.create_connection((sys.argv[1],int(sys.argv[2])),5); "
+    "s.settimeout(5); s.sendall(sys.stdin.buffer.read()); "
+    'out=b"";\n'
+    "while True:\n"
+    " try:\n  c=s.recv(4096)\n except OSError:\n  break\n"
+    " if not c: break\n out+=c\n"
+    'sys.stdout.buffer.write(out)\' "$1" "$2"; '
+    "fi; }; "
 )
 
 
@@ -196,9 +221,10 @@ class TestNetworkPolicyVM:
             # Positive path: matching Host header passes L7 HTTP inspection.
             after_ok = max((e.seq for e in await policy_sandbox.network.events()), default=0)
             ok_script = (
+                f"{_SEND_RAW_TCP}"
                 "printf 'GET /front-ok HTTP/1.1\\r\\nHost: localhost\\r\\n"
                 "Connection: close\\r\\n\\r\\n' "
-                f"| nc -w 5 {fake_ip} 80"
+                f"| send_raw_tcp {fake_ip} 80"
             )
             ok_res = await policy_sandbox.execute(ok_script, timeout=15.0)
             if host_port80_server is not None:
@@ -215,9 +241,10 @@ class TestNetworkPolicyVM:
 
             # Spoofed Host header to the same FakeIP port 80 must be rejected before dialing.
             spoof_script = (
+                f"{_SEND_RAW_TCP}"
                 "printf 'GET / HTTP/1.1\\r\\nHost: evil.example.org\\r\\n"
                 "Connection: close\\r\\n\\r\\n' "
-                f"| nc -w 5 {fake_ip} 80"
+                f"| send_raw_tcp {fake_ip} 80"
             )
             spoof_res = await policy_sandbox.execute(spoof_script, timeout=15.0)
             assert "HTTP/" not in spoof_res.stdout, (

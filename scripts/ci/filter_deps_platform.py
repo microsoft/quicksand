@@ -18,17 +18,29 @@ from pathlib import Path
 
 _WHEEL_RE = re.compile(r"^(?P<name>.+?)-.+?-\w+-\w+-(?P<platform>.+)\.whl$")
 
-# Map (system, machine) to platform tag prefixes that are compatible.
-# Use exact platform tags (not just prefix) to avoid e.g. uv selecting
-# macosx_10_13_x86_64 on arm64 via Rosetta compatibility.
-_PLATFORM_TAGS: dict[tuple[str, str], list[str]] = {
-    ("Darwin", "arm64"): ["macosx_11_0_arm64", "any"],
-    ("Darwin", "x86_64"): ["macosx_10_13_x86_64", "any"],
-    ("Linux", "x86_64"): ["linux_x86_64", "manylinux_2_17_x86_64", "any"],
-    ("Linux", "aarch64"): ["linux_aarch64", "manylinux_2_17_aarch64", "any"],
-    ("Windows", "AMD64"): ["win_amd64", "any"],
-    ("Windows", "ARM64"): ["win_arm64", "any"],
+# Map (system, machine) to compatible platform tag regex patterns.
+# Exact arch matching prevents e.g. uv selecting macosx_10_13_x86_64 on arm64
+# via Rosetta compatibility, while supporting PEP 425 compressed tags such as
+# ``manylinux_2_17_x86_64.musllinux_1_1_x86_64`` and macOS deployment floors.
+_PLATFORM_TAG_PATTERNS: dict[tuple[str, str], tuple[re.Pattern[str], ...]] = {
+    ("Darwin", "arm64"): (re.compile(r"^macosx_\d+_\d+_arm64$"), re.compile(r"^any$")),
+    ("Darwin", "x86_64"): (re.compile(r"^macosx_\d+_\d+_x86_64$"), re.compile(r"^any$")),
+    ("Linux", "x86_64"): (
+        re.compile(r"^(linux|manylinux_2_17|musllinux_1_1)_x86_64$"),
+        re.compile(r"^any$"),
+    ),
+    ("Linux", "aarch64"): (
+        re.compile(r"^(linux|manylinux_2_17|musllinux_1_1)_aarch64$"),
+        re.compile(r"^any$"),
+    ),
+    ("Windows", "AMD64"): (re.compile(r"^win_amd64$"), re.compile(r"^any$")),
+    ("Windows", "ARM64"): (re.compile(r"^win_arm64$"), re.compile(r"^any$")),
 }
+
+
+def _platform_matches(plat: str, patterns: tuple[re.Pattern[str], ...]) -> bool:
+    """Return True if any dot-separated PEP 425 platform tag in *plat* matches."""
+    return any(p.match(part) for part in plat.split(".") for p in patterns)
 
 
 def main() -> int:
@@ -42,8 +54,8 @@ def main() -> int:
 
     system = platform.system()
     machine = platform.machine()
-    tags = _PLATFORM_TAGS.get((system, machine))
-    if not tags:
+    patterns = _PLATFORM_TAG_PATTERNS.get((system, machine))
+    if not patterns:
         print(f"Unknown platform ({system}, {machine}), skipping filter")
         return 0
 
@@ -57,7 +69,7 @@ def main() -> int:
             continue
         name = m.group("name")
         plat = m.group("platform")
-        if plat != "any" and plat not in tags:
+        if plat != "any" and not _platform_matches(plat, patterns):
             print(f"  Removing incompatible wheel: {whl.name}")
             whl.unlink()
             removed += 1

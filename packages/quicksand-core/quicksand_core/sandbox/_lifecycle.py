@@ -229,11 +229,11 @@ class _LifecycleMixin(_SandboxProtocol):
 
         from ..host.netstack import HostNetStack
 
-        guest_forwards: list[tuple[str, int, str, int]] = []
+        internal_guest_forwards: list[tuple[str, int, str, int]] = []
         if self._smb_server is not None:
             smb_socket_path = getattr(self._smb_server, "socket_path", None)
             if smb_socket_path is not None:
-                guest_forwards.append(
+                internal_guest_forwards.append(
                     (
                         NetworkConstants.GUESTFWD_SMB_IP,
                         NetworkConstants.GUESTFWD_SMB_PORT,
@@ -242,7 +242,7 @@ class _LifecycleMixin(_SandboxProtocol):
                     )
                 )
             elif self._smb_server.port > 0:
-                guest_forwards.append(
+                internal_guest_forwards.append(
                     (
                         NetworkConstants.GUESTFWD_SMB_IP,
                         NetworkConstants.GUESTFWD_SMB_PORT,
@@ -250,6 +250,7 @@ class _LifecycleMixin(_SandboxProtocol):
                         self._smb_server.port,
                     )
                 )
+        guest_forwards: list[tuple[str, int, str, int]] = []
         for f in self.config.guest_forwards:
             assert f.guest.address is not None
             guest_forwards.append((f.guest.address, f.guest.port, f.host.address, f.host.port))
@@ -272,6 +273,7 @@ class _LifecycleMixin(_SandboxProtocol):
             self._temp_dir,
             agent_port=self._agent_port,
             guest_forwards=guest_forwards,
+            internal_guest_forwards=internal_guest_forwards,
             extra_ingress=extra_ingress,
         )
         self._netstack = netstack

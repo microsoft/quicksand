@@ -87,6 +87,9 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 		TransportProtocols: []stack.TransportProtocolFactory{
 			tcp.NewProtocol,
 			udp.NewProtocol,
+			// Local stack ICMPv4 (e.g. gateway/DNS reachability). External egress
+			// forwarding is TCP and UDP only; external ICMP echo (ping) is not
+			// forwarded even under NetworkPolicy.FULL.
 			icmp.NewProtocol4,
 		},
 	})
@@ -165,6 +168,7 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 		EgressOptions{
 			MaxTCPFlows:             cfg.MaxTCPEgressFlows,
 			MaxUDPFlows:             cfg.MaxUDPEgressFlows,
+			MaxGuestFwdFlows:        cfg.MaxGuestFwdFlows,
 			GuestSubnet:             netip.PrefixFrom(guestIP, DefaultSubnetBits).Masked(),
 			DialContext:             opts.DialContext,
 			ExpectContinueTimeout:   opts.ExpectContinueTimeout,

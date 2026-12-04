@@ -420,8 +420,16 @@ class NetworkPolicy(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     NONE: ClassVar[NetworkPolicy]
+    """Boot the VM without a virtual NIC (no network, no CIFS mounts; 9p mounts still work)."""
     MOUNTS_ONLY: ClassVar[NetworkPolicy]
+    """Default-deny egress with virtual NIC enabled for SMB mounts and explicit forwards."""
     FULL: ClassVar[NetworkPolicy]
+    """Unrestricted TCP/UDP egress and full host DNS resolution.
+
+    Note: ``quicksand-net`` forwards TCP and UDP egress (including DNS) in userspace
+    and responds to guest-local ICMP, but does not proxy external ICMP echo (``ping``).
+    Destinations inside the virtual guest subnet ``10.0.2.0/24`` (including virtual
+    gateway ``10.0.2.2``) always fail closed unless explicitly forwarded."""
 
     rules: tuple[NetworkRule, ...] = ()
     enabled: bool = True
@@ -1184,11 +1192,6 @@ class EnvironmentVariables:
     """Environment variable names used by quicksand."""
 
     QEMU_MODULE_DIR = "QEMU_MODULE_DIR"
-
-    # Read by the bundled (patched) libslirp on macOS: when set to a port
-    # number, guest DNS forwarded to 10.0.2.3 is redirected to 127.0.0.1:<port>
-    # where the host DNS proxy answers via the OS resolver. See host/dns_proxy.py.
-    DNS_PROXY = "QUICKSAND_DNS_PROXY"
 
 
 # =============================================================================

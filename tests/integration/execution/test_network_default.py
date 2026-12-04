@@ -15,9 +15,18 @@ _FETCH = (
 
 _RESOLVE_FAKE_IP = (
     "resolve_fake_ip() { "
+    "if command -v nslookup >/dev/null 2>&1; then "
     'nslookup "$1" 10.0.2.3 2>/dev/null '
     "| grep -oE '198\\.(18|19)\\.[0-9]+\\.[0-9]+' | head -n 1; "
-    "}; "
+    "else "
+    'python3 -c \'import socket,struct,sys; n=sys.argv[1].strip("."); '
+    'q=b"\\x12\\x34\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00"+'
+    'b"".join(bytes([len(p)])+p.encode() for p in n.split("."))+b"\\x00\\x00\\x01\\x00\\x01"; '
+    "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(3); "
+    's.sendto(q,("10.0.2.3",53)); r,_=s.recvfrom(512); '
+    'ip=".".join(map(str,r[-4:])) if (r[3]&15)==0 and struct.unpack("!H",r[6:8])[0]>=1 else ""; '
+    'print(ip) if ip.startswith(("198.18.","198.19.")) else None\' "$1" 2>/dev/null; '
+    "fi; }; "
 )
 
 

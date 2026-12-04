@@ -262,11 +262,7 @@ class PlatformConfig:
         cmd.extend(
             self._build_kernel_args(config, kernel_path, initrd_path, agent_port, agent_token)
         )
-        cmd.extend(
-            self._build_network_args(
-                config, agent_port, smb_port, smb_server, netstack_endpoint=netstack_endpoint
-            )
-        )
+        cmd.extend(self._build_network_args(config, netstack_endpoint=netstack_endpoint))
         cmd.extend(self._build_9p_args(config))
         cmd.extend(config.extra_qemu_args)
 
@@ -379,9 +375,6 @@ class PlatformConfig:
     def _build_network_args(
         self,
         config: SandboxConfig,
-        agent_port: int,
-        smb_port: int | None = None,
-        smb_server: SMBServer | None = None,
         netstack_endpoint: NetStackEndpoint | None = None,
     ) -> list[str]:
         if not config.network.enabled:

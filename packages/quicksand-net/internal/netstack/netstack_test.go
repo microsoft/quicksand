@@ -1565,11 +1565,14 @@ func TestRound2PolicyPrecedenceAndRevocation(t *testing.T) {
 	if rcode2 != dnsmessage.RCodeSuccess || len(ips2) != 1 {
 		t.Fatalf("DNS slow.example: %v", rcode2)
 	}
-	cPending, err := gonet.DialTCP(gs2, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ips2[0].As4()), Port: 9000}, ipv4.ProtocolNumber)
-	if err != nil {
-		t.Fatalf("guest dial slow.example: %v", err)
-	}
-	defer cPending.Close()
+	dialErrCh := make(chan error, 1)
+	go func() {
+		cPending, derr := gonet.DialTCP(gs2, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ips2[0].As4()), Port: 9000}, ipv4.ProtocolNumber)
+		if cPending != nil {
+			_ = cPending.Close()
+		}
+		dialErrCh <- derr
+	}()
 
 	select {
 	case <-firstDialStarted:
@@ -1587,14 +1590,13 @@ func TestRound2PolicyPrecedenceAndRevocation(t *testing.T) {
 	_ = resp2.Body.Close()
 	close(releaseFirstDial)
 
-	_ = cPending.SetReadDeadline(time.Now().Add(2 * time.Second))
-	var one [1]byte
-	_, rerr := cPending.Read(one[:])
-	if rerr == nil {
-		t.Fatal("expected pending dial flow to close after revocation")
-	}
-	if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
-		t.Fatalf("expected immediate cancellation of pending dial, got timeout: %v", rerr)
+	select {
+	case derr := <-dialErrCh:
+		if derr == nil {
+			t.Fatal("expected pending guest dial to fail with RST after revocation")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected immediate cancellation of pending dial, timed out")
 	}
 	if got := dialCount.Load(); got != 1 {
 		t.Fatalf("expected only 1 candidate dial before revocation (no post-update dial), got %d", got)
@@ -1895,11 +1897,14 @@ func TestRound3Hardening(t *testing.T) {
 	if rcodeC != dnsmessage.RCodeSuccess || len(ipsC) != 1 {
 		t.Fatalf("DNS slow-cidr.example: %v", rcodeC)
 	}
-	cPendCIDR, err := gonet.DialTCP(gsCIDR, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ipsC[0].As4()), Port: 9000}, ipv4.ProtocolNumber)
-	if err != nil {
-		t.Fatalf("dial slow-cidr.example: %v", err)
-	}
-	defer cPendCIDR.Close()
+	cidrDialErrCh := make(chan error, 1)
+	go func() {
+		cPendCIDR, derr := gonet.DialTCP(gsCIDR, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ipsC[0].As4()), Port: 9000}, ipv4.ProtocolNumber)
+		if cPendCIDR != nil {
+			_ = cPendCIDR.Close()
+		}
+		cidrDialErrCh <- derr
+	}()
 
 	select {
 	case <-dialStarted:
@@ -1927,6 +1932,14 @@ func TestRound3Hardening(t *testing.T) {
 	case <-dialCancelled:
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected CIDR-only policy update to cancel pending candidate dial immediately")
+	}
+	select {
+	case derr := <-cidrDialErrCh:
+		if derr == nil {
+			t.Fatal("expected pending CIDR-revoked guest dial to fail with RST")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for guest dial error after CIDR revocation")
 	}
 
 	// 3. Earlier CIDR allow precedes later port-scoped domain deny for FakeIP TCP & UDP flows.
@@ -3594,5 +3607,535 @@ func TestRound7GuestSubnetUploadIdleAndExtendedDNS(t *testing.T) {
 	streamResp, _ := io.ReadAll(cStream)
 	if !strings.Contains(string(streamResp), "len=60") {
 		t.Fatalf("expected healthy streaming upload to complete with len=60, got %q", string(streamResp))
+	}
+}
+
+type dynamicStubResolver struct {
+	mu      sync.Mutex
+	records map[string][]net.IP
+	ptr     map[string][]string
+	ptrHits []string
+}
+
+func (r *dynamicStubResolver) LookupIPAddr(_ context.Context, host string) ([]net.IPAddr, error) {
+	r.mu.Lock()
+	ips, ok := r.records[normalizeDomain(host)]
+	r.mu.Unlock()
+	if !ok {
+		return nil, &net.DNSError{Name: host, IsNotFound: true}
+	}
+	out := make([]net.IPAddr, len(ips))
+	for i, ip := range ips {
+		out[i] = net.IPAddr{IP: ip}
+	}
+	return out, nil
+}
+
+func (r *dynamicStubResolver) LookupTXT(_ context.Context, name string) ([]string, error) {
+	return nil, &net.DNSError{Name: name, IsNotFound: true}
+}
+
+func (r *dynamicStubResolver) LookupMX(_ context.Context, name string) ([]*net.MX, error) {
+	return nil, &net.DNSError{Name: name, IsNotFound: true}
+}
+
+func (r *dynamicStubResolver) LookupSRV(_ context.Context, _, _, name string) (string, []*net.SRV, error) {
+	return "", nil, &net.DNSError{Name: name, IsNotFound: true}
+}
+
+func (r *dynamicStubResolver) LookupNS(_ context.Context, name string) ([]*net.NS, error) {
+	return nil, &net.DNSError{Name: name, IsNotFound: true}
+}
+
+func (r *dynamicStubResolver) LookupCNAME(_ context.Context, host string) (string, error) {
+	return "", &net.DNSError{Name: host, IsNotFound: true}
+}
+
+func (r *dynamicStubResolver) LookupAddr(_ context.Context, addr string) ([]string, error) {
+	r.mu.Lock()
+	r.ptrHits = append(r.ptrHits, addr)
+	vals, ok := r.ptr[addr]
+	r.mu.Unlock()
+	if !ok {
+		return nil, &net.DNSError{Name: addr, IsNotFound: true}
+	}
+	return vals, nil
+}
+
+func TestRound8Hardening(t *testing.T) {
+	// 1. Active IPv6 NAT64 flows are revoked when block_private is tightened from false -> true,
+	//    AND when a previously unavailable NAT64 prefix is learned later.
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen echo: %v", err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	nat64Resolver := &dynamicStubResolver{
+		records: map[string][]net.IP{
+			"nat64-local.example": {net.ParseIP("2001:4860:64::7f00:1")}, // embeds 127.0.0.1 under non-private /96
+			"trigger.example":     {net.ParseIP("2001:4860:64::5db8:d822")},
+		},
+	}
+	if IsPrivateAddr(netip.MustParseAddr("2001:4860:64::7f00:1")) {
+		t.Fatal("test fixture IPv6 address must not be classified private before NAT64 discovery")
+	}
+	bpFalse := false
+	engNAT, err := StartEngine(Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "r8-nat64-token",
+		Policy: PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  &bpFalse,
+		},
+	}, EngineOptions{
+		SkipQemuLink: true,
+		Resolver:     nat64Resolver,
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, echoLn.Addr().String())
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartEngine NAT64: %v", err)
+	}
+	defer engNAT.Close()
+
+	gsNAT, cleanupNAT := buildMockGuestStack(t, engNAT.ChEP)
+	defer cleanupNAT()
+
+	// (a) Establish flow while block_private=false; ipv4only.arpa returns RFC 7050 prefix.
+	nat64Resolver.mu.Lock()
+	nat64Resolver.records["ipv4only.arpa"] = []net.IP{
+		net.ParseIP("2001:4860:64::c000:aa"),
+		net.ParseIP("2001:4860:64::c000:ab"),
+	}
+	nat64Resolver.mu.Unlock()
+
+	rcode, ips := queryGuestDNS(t, gsNAT, "nat64-local.example", dnsmessage.TypeA)
+	if rcode != dnsmessage.RCodeSuccess || len(ips) != 1 {
+		t.Fatalf("DNS nat64-local.example: %v", rcode)
+	}
+	cNAT, err := gonet.DialTCP(gsNAT, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ips[0].As4()), Port: 9000}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial nat64-local.example with block_private=false: %v", err)
+	}
+	defer cNAT.Close()
+	_ = cNAT.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.WriteString(cNAT, "ping"); err != nil {
+		t.Fatalf("write ping: %v", err)
+	}
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(cNAT, buf); err != nil || string(buf) != "ping" {
+		t.Fatalf("expected ping echo before tightening, got %q err=%v", string(buf), err)
+	}
+
+	// Tighten block_private=true: RevokeDisallowed must probe ipv4only.arpa and terminate cNAT.
+	bpTrue := true
+	tightBody, _ := json.Marshal(PolicyConfig{DefaultEgress: "allow", BlockPrivate: &bpTrue})
+	reqTight, _ := http.NewRequest(http.MethodPut, "http://"+engNAT.Control.Addr()+"/policy", bytes.NewReader(tightBody))
+	reqTight.Header.Set("Authorization", "Bearer r8-nat64-token")
+	respTight, err := http.DefaultClient.Do(reqTight)
+	if err != nil || respTight.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /policy tighten block_private: %v %v", respTight, err)
+	}
+	_ = respTight.Body.Close()
+
+	_ = cNAT.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var one [1]byte
+	if _, rerr := cNAT.Read(one[:]); rerr == nil {
+		t.Fatal("expected active NAT64 IPv6 flow to be revoked after block_private=true")
+	}
+
+	// (b) When ipv4only.arpa fails initially so a NAT64-synthesized private flow slips in under
+	//     block_private=true, learning the NAT64 prefix on a subsequent probe revokes the flow.
+	nat64Resolver2 := &dynamicStubResolver{
+		records: map[string][]net.IP{
+			"nat64-late.example": {net.ParseIP("2001:4860:99::7f00:1")},
+			"trigger.example":    {net.ParseIP("2001:4860:99::5db8:d822")},
+		},
+	}
+	engNAT2, err := StartEngine(Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "r8-nat64-late-token",
+		Policy: PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  &bpTrue,
+		},
+	}, EngineOptions{
+		SkipQemuLink: true,
+		Resolver:     nat64Resolver2,
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, echoLn.Addr().String())
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartEngine NAT64 late: %v", err)
+	}
+	defer engNAT2.Close()
+
+	gsNAT2, cleanupNAT2 := buildMockGuestStack(t, engNAT2.ChEP)
+	defer cleanupNAT2()
+
+	rcode2, ips2 := queryGuestDNS(t, gsNAT2, "nat64-late.example", dnsmessage.TypeA)
+	if rcode2 != dnsmessage.RCodeSuccess || len(ips2) != 1 {
+		t.Fatalf("DNS nat64-late.example: %v", rcode2)
+	}
+	cLate, err := gonet.DialTCP(gsNAT2, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ips2[0].As4()), Port: 9000}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial nat64-late.example before prefix learned: %v", err)
+	}
+	defer cLate.Close()
+	_ = cLate.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(cLate, "hi")
+	buf2 := make([]byte, 2)
+	if _, err := io.ReadFull(cLate, buf2); err != nil || string(buf2) != "hi" {
+		t.Fatalf("expected initial hi echo, got %q err=%v", string(buf2), err)
+	}
+
+	// Now make ipv4only.arpa succeed and expire the cached negative probe TTL.
+	nat64Resolver2.mu.Lock()
+	nat64Resolver2.records["ipv4only.arpa"] = []net.IP{
+		net.ParseIP("2001:4860:99::c000:aa"),
+		net.ParseIP("2001:4860:99::c000:ab"),
+	}
+	nat64Resolver2.mu.Unlock()
+	engNAT2.Egress.nat64Mu.Lock()
+	engNAT2.Egress.nat64LastProbe = time.Time{}
+	engNAT2.Egress.nat64Mu.Unlock()
+
+	rcodeT, ipsT := queryGuestDNS(t, gsNAT2, "trigger.example", dnsmessage.TypeA)
+	if rcodeT != dnsmessage.RCodeSuccess || len(ipsT) != 1 {
+		t.Fatalf("DNS trigger.example: %v", rcodeT)
+	}
+	cTrig, err := gonet.DialTCP(gsNAT2, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ipsT[0].As4()), Port: 9000}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial trigger.example: %v", err)
+	}
+	_ = cTrig.Close()
+
+	_ = cLate.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, rerr := cLate.Read(one[:]); rerr == nil {
+		t.Fatal("expected active NAT64 flow to be revoked once NAT64 prefix is learned")
+	}
+
+	// 2. Uninspected TCP paths (direct IP, domain Fake-IP, and guestForward) dial upstream
+	//    BEFORE completing the guest 3-way handshake, returning immediate connect errors (RST).
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen closed port: %v", err)
+	}
+	closedPort := closedLn.Addr().(*net.TCPAddr).Port
+	_ = closedLn.Close()
+
+	engRefuse, err := StartEngine(Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "r8-refuse-token",
+		Policy: PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  &bpTrue,
+		},
+		GuestForwards: []GuestForward{
+			{GuestIP: "10.0.2.101", GuestPort: 8080, HostAddr: "127.0.0.1", HostPort: uint16(closedPort)},
+		},
+	}, EngineOptions{
+		SkipQemuLink: true,
+		Resolver: &stubResolver{records: map[string][]net.IP{
+			"refused.example": {net.ParseIP("93.184.216.34")},
+		}},
+		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			return nil, errors.New("connection refused")
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartEngine refuse: %v", err)
+	}
+	defer engRefuse.Close()
+
+	gsRef, cleanupRef := buildMockGuestStack(t, engRefuse.ChEP)
+	defer cleanupRef()
+
+	if c, derr := gonet.DialTCP(gsRef, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{93, 184, 216, 34}), Port: 81}, ipv4.ProtocolNumber); derr == nil {
+		_ = c.Close()
+		t.Fatal("expected direct TCP dial to refused upstream to fail at connect() with RST")
+	}
+	rcodeRef, ipsRef := queryGuestDNS(t, gsRef, "refused.example", dnsmessage.TypeA)
+	if rcodeRef != dnsmessage.RCodeSuccess || len(ipsRef) != 1 {
+		t.Fatalf("DNS refused.example: %v", rcodeRef)
+	}
+	if c, derr := gonet.DialTCP(gsRef, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ipsRef[0].As4()), Port: 81}, ipv4.ProtocolNumber); derr == nil {
+		_ = c.Close()
+		t.Fatal("expected domain TCP dial to refused upstream to fail at connect() with RST")
+	}
+	if c, derr := gonet.DialTCP(gsRef, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{10, 0, 2, 101}), Port: 8080}, ipv4.ProtocolNumber); derr == nil {
+		_ = c.Close()
+		t.Fatal("expected guestForward dial to closed host port to fail at connect() with RST")
+	}
+
+	// 3. Rolling write deadline on inspected HTTP responses (including 1xx interims) aborts
+	//    stalled guest reads and frees the TCP flow slot promptly.
+	bigUpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen big HTTP upstream: %v", err)
+	}
+	defer bigUpLn.Close()
+	bigDone := make(chan struct{}, 2)
+	go func() {
+		for {
+			c, err := bigUpLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() {
+					_ = conn.Close()
+					select {
+					case bigDone <- struct{}{}:
+					default:
+					}
+				}()
+				br := bufio.NewReader(conn)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				if req.URL.Path == "/stall" {
+					// Large body (4 MiB) exceeds gVisor TCP receive window so writing blocks
+					// if the guest never reads.
+					const total = 4 * 1024 * 1024
+					_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", total)
+					chunk := bytes.Repeat([]byte("A"), 32*1024)
+					for written := 0; written < total; written += len(chunk) {
+						if _, werr := conn.Write(chunk); werr != nil {
+							return
+						}
+					}
+					return
+				}
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+			}(c)
+		}
+	}()
+
+	inspectTrue := true
+	engSlowRead, err := StartEngine(Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "r8-slowread-token",
+		Policy: PolicyConfig{
+			DefaultEgress: "deny",
+			InspectSNI:    &inspectTrue,
+			Egress:        []EgressRule{{Action: "allow", Domains: []string{"download.example"}, Ports: []int{80}}},
+		},
+	}, EngineOptions{
+		SkipQemuLink:            true,
+		ResponseBodyIdleTimeout: 180 * time.Millisecond,
+		Resolver: &stubResolver{records: map[string][]net.IP{
+			"download.example": {net.ParseIP("93.184.216.34")},
+		}},
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, bigUpLn.Addr().String())
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartEngine slowRead: %v", err)
+	}
+	defer engSlowRead.Close()
+	engSlowRead.Egress.tcpSem = make(chan struct{}, 1)
+
+	gsSR, cleanupSR := buildMockGuestStack(t, engSlowRead.ChEP)
+	defer cleanupSR()
+
+	rcodeSR, ipsSR := queryGuestDNS(t, gsSR, "download.example", dnsmessage.TypeA)
+	if rcodeSR != dnsmessage.RCodeSuccess || len(ipsSR) != 1 {
+		t.Fatalf("DNS download.example: %v", rcodeSR)
+	}
+	srAddr := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ipsSR[0].As4()), Port: 80}
+
+	cStallRead, err := gonet.DialTCP(gsSR, srAddr, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial stall read: %v", err)
+	}
+	defer cStallRead.Close()
+	_, _ = io.WriteString(cStallRead, "GET /stall HTTP/1.1\r\nHost: download.example\r\nConnection: close\r\n\r\n")
+	// Deliberately never read from cStallRead; response write idle timeout must tear down upstream
+	// and release the single TCP flow slot.
+	select {
+	case <-bigDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stalled guest response read did not abort within rolling write idle timeout")
+	}
+
+	var cNext net.Conn
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+		c, derr := gonet.DialTCP(gsSR, srAddr, ipv4.ProtocolNumber)
+		if derr == nil {
+			cNext = c
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if cNext == nil {
+		t.Fatal("TCP flow slot was not freed after stalled guest response write timeout")
+	}
+	defer cNext.Close()
+	_ = cNext.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(cNext, "GET /ok HTTP/1.1\r\nHost: download.example\r\nConnection: close\r\n\r\n")
+	okResp, _ := io.ReadAll(cNext)
+	if !strings.Contains(string(okResp), "ok") {
+		t.Fatalf("expected follow-up request after slot reclamation to return ok, got %q", string(okResp))
+	}
+
+	// 4. Reverse DNS (PTR) for synthetic 198.18.0.0/15 Fake-IPs resolves from FakeIPPool
+	//    (allocated -> PTR domain, unallocated -> NXDOMAIN) without calling host LookupAddr.
+	ptrResolver := &dynamicStubResolver{
+		records: map[string][]net.IP{
+			"fakeptr.example": {net.ParseIP("93.184.216.34")},
+		},
+		ptr: map[string][]string{
+			"93.184.216.34": {"real-host.example."},
+		},
+	}
+	inspectFalse := false
+	engPTR, err := StartEngine(Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "r8-ptr-token",
+		Policy: PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  &bpFalse,
+			InspectSNI:    &inspectFalse,
+		},
+	}, EngineOptions{
+		SkipQemuLink: true,
+		Resolver:     ptrResolver,
+	})
+	if err != nil {
+		t.Fatalf("StartEngine PTR: %v", err)
+	}
+	defer engPTR.Close()
+
+	gsPTR, cleanupPTR := buildMockGuestStack(t, engPTR.ChEP)
+	defer cleanupPTR()
+
+	rcodeP, ipsP := queryGuestDNS(t, gsPTR, "fakeptr.example", dnsmessage.TypeA)
+	if rcodeP != dnsmessage.RCodeSuccess || len(ipsP) != 1 {
+		t.Fatalf("DNS fakeptr.example: %v", rcodeP)
+	}
+	fakeOctets := ipsP[0].As4()
+	allocatedPTRName := fmt.Sprintf("%d.%d.%d.%d.in-addr.arpa", fakeOctets[3], fakeOctets[2], fakeOctets[1], fakeOctets[0])
+	ptrResp := queryGuestDNSRaw(t, gsPTR, allocatedPTRName, dnsmessage.TypePTR, false)
+	if ptrResp.Header.RCode != dnsmessage.RCodeSuccess || len(ptrResp.Answers) != 1 {
+		t.Fatalf("expected Fake-IP PTR answer for %s, got rcode=%v answers=%d", allocatedPTRName, ptrResp.Header.RCode, len(ptrResp.Answers))
+	}
+	ptrBody, ok := ptrResp.Answers[0].Body.(*dnsmessage.PTRResource)
+	if !ok || ptrBody.PTR.String() != "fakeptr.example." {
+		t.Fatalf("expected PTR fakeptr.example., got %#v", ptrResp.Answers[0].Body)
+	}
+
+	unallocatedPTR := queryGuestDNSRaw(t, gsPTR, "250.250.19.198.in-addr.arpa", dnsmessage.TypePTR, false)
+	if unallocatedPTR.Header.RCode != dnsmessage.RCodeNameError {
+		t.Fatalf("expected NXDOMAIN for unallocated Fake-IP PTR, got %v", unallocatedPTR.Header.RCode)
+	}
+
+	ptrResolver.mu.Lock()
+	hitsBeforeReal := len(ptrResolver.ptrHits)
+	ptrResolver.mu.Unlock()
+	if hitsBeforeReal != 0 {
+		t.Fatalf("expected Fake-IP PTR queries not to call host LookupAddr, got %v", ptrResolver.ptrHits)
+	}
+
+	realPTR := queryGuestDNSRaw(t, gsPTR, "34.216.184.93.in-addr.arpa", dnsmessage.TypePTR, false)
+	if realPTR.Header.RCode != dnsmessage.RCodeSuccess || len(realPTR.Answers) != 1 {
+		t.Fatalf("expected ordinary IP PTR to resolve via host resolver, got rcode=%v answers=%d", realPTR.Header.RCode, len(realPTR.Answers))
+	}
+
+	// 5. SMB pinhole (10.0.2.100:445) has its own flow semaphore isolated from user
+	//    guest_forwards; saturating user guest_forwards records a denied audit event while
+	//    SMB continues to work.
+	holdLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen hold: %v", err)
+	}
+	defer holdLn.Close()
+	go func() {
+		for {
+			c, err := holdLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	holdPort := holdLn.Addr().(*net.TCPAddr).Port
+	engFwd, err := StartEngine(Config{
+		ControlListen:    "tcp:127.0.0.1:0",
+		ControlToken:     "r8-fwd-token",
+		MaxGuestFwdFlows: 1,
+		Policy:           PolicyConfig{DefaultEgress: "deny"},
+		GuestForwards: []GuestForward{
+			{GuestIP: DefaultSMBIP, GuestPort: DefaultSMBPort, HostAddr: "127.0.0.1", HostPort: uint16(holdPort), Internal: true},
+			{GuestIP: "10.0.2.101", GuestPort: 8080, HostAddr: "127.0.0.1", HostPort: uint16(holdPort)},
+		},
+	}, EngineOptions{SkipQemuLink: true})
+	if err != nil {
+		t.Fatalf("StartEngine guestFwd isolation: %v", err)
+	}
+	defer engFwd.Close()
+
+	gsFwd, cleanupFwd := buildMockGuestStack(t, engFwd.ChEP)
+	defer cleanupFwd()
+
+	// Occupy the single user guest-forward slot.
+	cUser1, err := gonet.DialTCP(gsFwd, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{10, 0, 2, 101}), Port: 8080}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial user guest forward 1: %v", err)
+	}
+	defer cUser1.Close()
+
+	// Second user guest-forward must be rejected AND recorded in audit events.
+	if cUser2, derr := gonet.DialTCP(gsFwd, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{10, 0, 2, 101}), Port: 8080}, ipv4.ProtocolNumber); derr == nil {
+		_ = cUser2.Close()
+		t.Fatal("expected second user guest forward to fail when MaxGuestFwdFlows=1 is saturated")
+	}
+
+	// SMB pinhole must still succeed while user guest-forward budget is full!
+	cSMB, err := gonet.DialTCP(gsFwd, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{10, 0, 2, 100}), Port: 445}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("expected SMB pinhole to succeed despite saturated user guest_forwards: %v", err)
+	}
+	defer cSMB.Close()
+	_ = cSMB.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(cSMB, "smb!")
+	smbBuf := make([]byte, 4)
+	if _, err := io.ReadFull(cSMB, smbBuf); err != nil || string(smbBuf) != "smb!" {
+		t.Fatalf("expected SMB pinhole echo, got %q err=%v", string(smbBuf), err)
+	}
+
+	evFound := false
+	for _, ev := range engFwd.Policy.Events() {
+		if !ev.Allowed && strings.Contains(ev.Reason, "guest forward flow limit reached") {
+			evFound = true
+			break
+		}
+	}
+	if !evFound {
+		t.Fatalf("expected denied audit event for guest_forward capacity drop, got %+v", engFwd.Policy.Events())
 	}
 }

@@ -1208,7 +1208,8 @@ class TestRound5Hardening:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         stack = HostNetStack(NetworkPolicy(), tmp_path)
-        stack._policy_generation = 1
+        stack._committed_policy_generation = 1
+        stack._attempted_policy_generation = 1
         committed_gen = 1
         sent_generations: list[int] = []
 
@@ -1383,7 +1384,8 @@ class TestRound6Hardening:
         )
         stack._managed_policy_ids.add("old")
         stack._policy_ingress["old"] = IngressRule(id="old", guest_port=8000)
-        stack._policy_generation = 1
+        stack._committed_policy_generation = 1
+        stack._attempted_policy_generation = 1
 
         trace: list[tuple[str, str, object]] = []
         sidecar: dict[str, dict[str, object]] = {
@@ -1640,3 +1642,143 @@ class TestRound6Hardening:
             assert await stack.list_ingress() == []
         finally:
             stack.stop()
+
+    @pytest.mark.asyncio
+    async def test_remove_ingress_uses_committed_generation_after_rejected_or_timed_out_put(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from quicksand_core.host.netstack import _NetStackHTTPError
+
+        stack = HostNetStack(
+            NetworkPolicy([IngressRule(id="web", guest_port=8000)]),
+            tmp_path,
+        )
+        stack._committed_policy_generation = 1
+        stack._attempted_policy_generation = 1
+        committed_gen = 1
+        delete_paths: list[str] = []
+        put_gens: list[int] = []
+        fail_mode = "http"
+
+        async def _fake_request(
+            method: str, path: str, *, json_body: dict[str, object] | None = None
+        ) -> object:
+            if method == "GET" and path == "/policy":
+                return {"generation": committed_gen}
+            if method == "GET" and path == "/ingress":
+                return {"ingress": []}
+            if method == "PUT" and path == "/policy":
+                assert json_body is not None
+                gen = json_body["generation"]
+                assert isinstance(gen, int)
+                put_gens.append(gen)
+                if fail_mode == "http":
+                    raise _NetStackHTTPError("bad policy", status_code=400)
+                if fail_mode == "timeout":
+                    raise TimeoutError("timeout before commit")
+                return {"status": "updated", "generation": gen}
+            if method == "DELETE" and path.startswith("/ingress/"):
+                delete_paths.append(path)
+                return {"status": "deleted"}
+            raise AssertionError(f"Unexpected request: {method} {path}")
+
+        monkeypatch.setattr(stack, "_request", _fake_request)
+
+        # 1. Definite HTTP 400 on PUT /policy (gen=2) must NOT advance committed generation;
+        #    subsequent remove_ingress() still fences with policy_generation=1.
+        with pytest.raises(_NetStackHTTPError):
+            await stack.update_policy(NetworkPolicy([EgressRule(domains=["a.example"])]))
+        await stack.remove_ingress("web")
+        assert delete_paths[-1] == "/ingress/web?policy_generation=1"
+
+        # 2. Unacknowledged TimeoutError where sidecar did NOT commit (gen=3):
+        #    remove_ingress() reconciles via GET /policy (=1) and fences with 1 (not 3).
+        fail_mode = "timeout"
+        with pytest.raises(TimeoutError):
+            await stack.update_policy(NetworkPolicy([EgressRule(domains=["b.example"])]))
+        await stack.remove_ingress("web")
+        assert delete_paths[-1] == "/ingress/web?policy_generation=1"
+
+        # 3. Next successful PUT mints strictly higher generation (4).
+        fail_mode = "ok"
+        await stack.update_policy(NetworkPolicy([EgressRule(domains=["c.example"])]))
+        assert put_gens == [2, 3, 4]
+        assert stack._committed_policy_generation == 4
+
+    def test_start_rejects_mismatched_protocol_version(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        class _DummyProc:
+            stdin = None
+            stdout = None
+
+            def poll(self) -> int | None:
+                return None
+
+            def terminate(self) -> None:
+                pass
+
+            def kill(self) -> None:
+                pass
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        for bad_payload in (
+            {"qemu_network": "unix", "qemu_addr": "/tmp/a.sock", "control_addr": "127.0.0.1:9"},
+            {
+                "protocol_version": 2,
+                "qemu_network": "unix",
+                "qemu_addr": "/tmp/a.sock",
+                "control_addr": "127.0.0.1:9",
+            },
+            {
+                "protocol_version": True,
+                "qemu_network": "unix",
+                "qemu_addr": "/tmp/a.sock",
+                "control_addr": "127.0.0.1:9",
+            },
+        ):
+            stack = HostNetStack(
+                NetworkPolicy(), tmp_path / "pv", binary_path=tmp_path / "fake-bin"
+            )
+            monkeypatch.setattr(
+                "quicksand_core.host.netstack.subprocess.Popen",
+                lambda *a, **kw: _DummyProc(),
+            )
+            monkeypatch.setattr(
+                stack,
+                "_deliver_config_and_read_ready",
+                lambda *a, _p=bad_payload, **kw: _p,
+            )
+            with pytest.raises(RuntimeError, match="protocol_version"):
+                stack.start()
+
+    def test_internal_guest_forwards_serialized_with_internal_flag(self, tmp_path: Path):
+        stack = HostNetStack(
+            NetworkPolicy(),
+            tmp_path,
+            internal_guest_forwards=[("10.0.2.100", 445, "unix:/tmp/smb.sock", 0)],
+            guest_forwards=[("10.0.2.101", 8080, "127.0.0.1", 8080)],
+        )
+        cfg = stack._build_config()
+        assert cfg["guest_forwards"] == [
+            {
+                "guest_ip": "10.0.2.100",
+                "guest_port": 445,
+                "host_addr": "unix:/tmp/smb.sock",
+                "host_port": 0,
+                "internal": True,
+            },
+            {
+                "guest_ip": "10.0.2.101",
+                "guest_port": 8080,
+                "host_addr": "127.0.0.1",
+                "host_port": 8080,
+            },
+        ]
+
+    def test_deprecated_host_dns_proxy_config_accepted(self):
+        assert SandboxConfig(image="alpine").host_dns_proxy is None
+        assert SandboxConfig(image="alpine", host_dns_proxy=True).host_dns_proxy is True
+        assert SandboxConfig(image="alpine", host_dns_proxy=False).host_dns_proxy is False

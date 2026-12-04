@@ -111,7 +111,7 @@ class TestSandboxNetworkArgs:
         )
         platform_config = _create_test_platform_config()
 
-        args = platform_config._build_network_args(config, 12345)
+        args = platform_config._build_network_args(config)
         assert args == ["-nic", "none"]
 
     def test_network_enabled_requires_netstack_endpoint(self, fake_qcow2):
@@ -120,7 +120,7 @@ class TestSandboxNetworkArgs:
         for policy in (NetworkPolicy.MOUNTS_ONLY, NetworkPolicy.FULL):
             config = SandboxConfig(image="ubuntu", network=policy)
             with pytest.raises(ValueError, match="netstack_endpoint is required"):
-                platform_config._build_network_args(config, 12345)
+                platform_config._build_network_args(config)
 
     def test_network_stream_unix_endpoint(self, fake_qcow2):
         """Unix socket netstack endpoint emits -netdev stream with comma escaping."""
@@ -129,7 +129,6 @@ class TestSandboxNetworkArgs:
 
         args = platform_config._build_network_args(
             config,
-            12345,
             netstack_endpoint=NetStackEndpoint("unix", "/tmp/a,b/net.sock"),
         )
         assert args == [
@@ -146,7 +145,6 @@ class TestSandboxNetworkArgs:
 
         args = platform_config._build_network_args(
             config,
-            12345,
             netstack_endpoint=NetStackEndpoint("tcp", "127.0.0.1:41234"),
         )
         assert args == [

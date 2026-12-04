@@ -7,6 +7,7 @@ import os
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -252,6 +253,69 @@ def _adjust_macos_wheel_tag(binary: Path, build_data: dict) -> None:
     build_data["tag"] = f"py3-none-macosx_{eff_ver[0]}_{eff_ver[1]}_{arch}"
 
 
+_ELF_ARCH_BY_MACHINE = {
+    62: "x86_64",  # EM_X86_64
+    183: "aarch64",  # EM_AARCH64
+}
+_GOARCH_TO_ELF_ARCH = {
+    "amd64": "x86_64",
+    "arm64": "aarch64",
+}
+_PT_LOAD = 1
+_PT_DYNAMIC = 2
+_PT_INTERP = 3
+
+
+def _verify_static_linux_elf(binary: Path, expected_goarch: str) -> str:
+    """Verify ``binary`` is a purely static Linux ELF64 executable and return its wheel arch."""
+    data = binary.read_bytes()
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        raise RuntimeError(f"Expected ELF binary at {binary}")
+    ei_class, ei_data = data[4], data[5]
+    if ei_class != 2 or ei_data != 1:
+        raise RuntimeError(
+            f"Expected little-endian ELF64 binary at {binary} (class={ei_class}, data={ei_data})"
+        )
+    e_machine = struct.unpack_from("<H", data, 18)[0]
+    elf_arch = _ELF_ARCH_BY_MACHINE.get(e_machine)
+    expected_arch = _GOARCH_TO_ELF_ARCH.get(expected_goarch)
+    if elf_arch is None or elf_arch != expected_arch:
+        raise RuntimeError(
+            f"ELF machine {e_machine} ({elf_arch!r}) does not match GOARCH={expected_goarch!r}"
+        )
+
+    e_phoff = struct.unpack_from("<Q", data, 32)[0]
+    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+    if e_phnum == 0 or e_phentsize < 4:
+        raise RuntimeError(f"ELF binary at {binary} has no program headers")
+
+    has_load = False
+    for idx in range(e_phnum):
+        offset = e_phoff + idx * e_phentsize
+        if offset + 4 > len(data):
+            raise RuntimeError(f"Truncated ELF program header table in {binary}")
+        p_type = struct.unpack_from("<I", data, offset)[0]
+        if p_type == _PT_INTERP:
+            raise RuntimeError(
+                f"Expected static CGO_ENABLED=0 binary at {binary}, found PT_INTERP dynamic linker"
+            )
+        if p_type == _PT_DYNAMIC:
+            raise RuntimeError(
+                f"Expected static CGO_ENABLED=0 binary at {binary}, found PT_DYNAMIC section"
+            )
+        if p_type == _PT_LOAD:
+            has_load = True
+    if not has_load:
+        raise RuntimeError(f"ELF binary at {binary} has no PT_LOAD segments")
+    return elf_arch
+
+
+def _adjust_linux_wheel_tag(binary: Path, goarch: str, build_data: dict) -> None:
+    """Tag static Linux wheels for both glibc (manylinux) and musl (musllinux / Alpine)."""
+    elf_arch = _verify_static_linux_elf(binary, goarch)
+    build_data["tag"] = f"py3-none-manylinux_2_17_{elf_arch}.musllinux_1_1_{elf_arch}"
+
+
 class CustomBuildHook(BuildHookInterface):
     """Build the Go userspace network stack binary and mark the wheel platform-specific."""
 
@@ -309,3 +373,6 @@ class CustomBuildHook(BuildHookInterface):
         if goos == "darwin":
             _adjust_macos_wheel_tag(dest, build_data)
             self.app.display_info(f"Adjusted macOS wheel tag from Mach-O: {build_data['tag']}")
+        elif goos == "linux":
+            _adjust_linux_wheel_tag(dest, goarch, build_data)
+            self.app.display_info(f"Set static Linux wheel tag: {build_data['tag']}")

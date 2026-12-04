@@ -28,7 +28,6 @@ overrides = [{ name = "httpx", specifier = ">=0.27,<1" }]
 
 [manifest.dependency-groups]
 dev = [
-    { name = "dnslib", specifier = ">=0.9.24" },
     { name = "hatchling" },
     { name = "pip", specifier = ">=26.2.2" },
     { name = "poethepoet" },
@@ -377,15 +376,6 @@ source = { registry = "https://packagefeedproxy.microsoft.io/pypi/simple" }
 sdist = { url = "https://ms-feed-25.pkgs.visualstudio.com/6f084628-a36d-42cb-934d-057357e379dc/_packaging/49d7402f-07bb-4b18-a9ce-086e6e98a554/pypi/download/distlib/0.4.4/distlib-0.4.4.tar.gz", hash = "sha256:ca4175b4ac7f71223cc30ed7248c45d2b38c2439d8ee6e498ab67ed63cf3508d", size = 621304, upload-time = "2026-10-23T14:42:44Z" }
 wheels = [
     { url = "https://ms-feed-25.pkgs.visualstudio.com/6f084628-a36d-42cb-934d-057357e379dc/_packaging/49d7402f-07bb-4b18-a9ce-086e6e98a554/pypi/download/distlib/0.4.4/distlib-0.4.4-py2.py3-none-any.whl", hash = "sha256:cf09d55b1e85a89576b036aeb71550bfd68320f3f21761ca329eadadad918638", size = 472099, upload-time = "2026-10-23T13:58:06Z" },
-]
-
-[[package]]
-name = "dnslib"
-version = "0.9.26"
-source = { registry = "https://packagefeedproxy.microsoft.io/pypi/simple" }
-sdist = { url = "https://ms-feed-25.pkgs.visualstudio.com/6f084628-a36d-42cb-934d-057357e379dc/_packaging/49d7402f-07bb-4b18-a9ce-086e6e98a554/pypi/download/dnslib/0.9.26/dnslib-0.9.26.tar.gz", hash = "sha256:be56857534390b2fbd02935270019bacc5e6b411d156cb3921ac55a7fb51f1a8", size = 82901, upload-time = "2026-11-12T04:57:06Z" }
-wheels = [
-    { url = "https://ms-feed-25.pkgs.visualstudio.com/6f084628-a36d-42cb-934d-057357e379dc/_packaging/49d7402f-07bb-4b18-a9ce-086e6e98a554/pypi/download/dnslib/0.9.26/dnslib-0.9.26-py3-none-any.whl", hash = "sha256:e68719e633d761747c7e91bd241019ef5a2b61a63f56025939e144c841a70e0d", size = 64161, upload-time = "2026-08-04T04:34:11Z" },
 ]
 
 [[package]]
@@ -949,7 +939,7 @@ wheels = [
 
 [[package]]
 name = "quick-sandbox"
-version = "0.14.1.dev0"
+version = "0.15.0.dev0"
 source = { editable = "packages/quicksand" }
 dependencies = [
     { name = "packaging" },
@@ -1096,11 +1086,10 @@ source = { editable = "packages/dev/quicksand-build-tools" }
 
 [[package]]
 name = "quicksand-core"
-version = "0.15.1.dev0"
+version = "0.16.0.dev0"
 source = { editable = "packages/quicksand-core" }
 dependencies = [
     { name = "certifi" },
-    { name = "dnslib", marker = "sys_platform == 'darwin'" },
     { name = "httpx" },
     { name = "idna" },
     { name = "pydantic" },
@@ -1111,7 +1100,6 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "certifi", specifier = ">=2026.10.19" },
-    { name = "dnslib", marker = "sys_platform == 'darwin'", specifier = ">=0.9.24" },
     { name = "httpx", specifier = ">=0.27,<1.0" },
     { name = "idna", specifier = ">=3.0" },
     { name = "pydantic", specifier = ">=2.0" },

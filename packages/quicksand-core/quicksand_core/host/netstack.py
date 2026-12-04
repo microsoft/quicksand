@@ -47,6 +47,7 @@ logger = logging.getLogger("quicksand.netstack")
 
 _INTERNAL_INGRESS_PREFIX = "_quicksand_"
 _STARTUP_TIMEOUT_S = 10.0
+_EXPECTED_PROTOCOL_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -187,6 +188,7 @@ class HostNetStack:
         *,
         agent_port: int | None = None,
         guest_forwards: list[tuple[str, int, str, int]] | None = None,
+        internal_guest_forwards: list[tuple[str, int, str, int]] | None = None,
         extra_ingress: list[IngressRule] | None = None,
         binary_path: Path | None = None,
     ) -> None:
@@ -198,6 +200,7 @@ class HostNetStack:
         self._work_dir = work_dir
         self._agent_port = agent_port
         self._guest_forwards = list(guest_forwards or [])
+        self._internal_guest_forwards = list(internal_guest_forwards or [])
         self._extra_ingress = list(extra_ingress or [])
         self._binary_path = binary_path
 
@@ -209,7 +212,8 @@ class HostNetStack:
         self._policy_ingress: dict[str, IngressRule] = {}
         self._managed_policy_ids: set[str] = set()
         self._extra_ingress_dirty = False
-        self._policy_generation: int = 0
+        self._committed_policy_generation: int = 0
+        self._attempted_policy_generation: int = 0
         self._pending_policy: tuple[int, NetworkPolicy] | None = None
 
         self._lifecycle_lock = threading.Lock()
@@ -292,23 +296,35 @@ class HostNetStack:
         for rule_id, rule in self._policy_ingress.items():
             ingress_specs.append(_serialize_ingress(rule, rule_id=rule_id))
 
-        self._policy_generation = 1
+        self._committed_policy_generation = 1
+        self._attempted_policy_generation = 1
         self._pending_policy = None
+        guest_forward_specs: list[dict[str, Any]] = [
+            {
+                "guest_ip": g_ip,
+                "guest_port": g_port,
+                "host_addr": h_ip,
+                "host_port": h_port,
+                "internal": True,
+            }
+            for g_ip, g_port, h_ip, h_port in self._internal_guest_forwards
+        ]
+        guest_forward_specs.extend(
+            {
+                "guest_ip": g_ip,
+                "guest_port": g_port,
+                "host_addr": h_ip,
+                "host_port": h_port,
+            }
+            for g_ip, g_port, h_ip, h_port in self._guest_forwards
+        )
         return {
             "qemu_listen": self._choose_qemu_listen(),
             "qemu_defer_peer_auth": True,
             "control_listen": "127.0.0.1:0",
             "control_token": self._token,
-            "policy": _serialize_policy(self._policy, generation=self._policy_generation),
-            "guest_forwards": [
-                {
-                    "guest_ip": g_ip,
-                    "guest_port": g_port,
-                    "host_addr": h_ip,
-                    "host_port": h_port,
-                }
-                for g_ip, g_port, h_ip, h_port in self._guest_forwards
-            ],
+            "policy": _serialize_policy(self._policy, generation=self._committed_policy_generation),
+            "guest_forwards": guest_forward_specs,
             "ingress": ingress_specs,
         }
 
@@ -344,6 +360,13 @@ class HostNetStack:
             # child even if payload exceeds the OS pipe buffer.
             ready = self._deliver_config_and_read_ready(proc, payload, deadline, timeout)
 
+            protocol_version = ready.get("protocol_version")
+            if type(protocol_version) is not int or protocol_version != _EXPECTED_PROTOCOL_VERSION:
+                raise RuntimeError(
+                    f"Incompatible quicksand-net protocol_version {protocol_version!r} "
+                    f"(expected {_EXPECTED_PROTOCOL_VERSION}); install matching "
+                    "quicksand-core and quicksand-net versions."
+                )
             network = ready.get("qemu_network")
             addr = ready.get("qemu_addr")
             ctrl = ready.get("control_addr")
@@ -606,7 +629,8 @@ class HostNetStack:
             return
         pending_gen, pending_policy = self._pending_policy
         committed = await self.get_policy_generation()
-        self._policy_generation = max(self._policy_generation, committed)
+        self._committed_policy_generation = committed
+        self._attempted_policy_generation = max(self._attempted_policy_generation, committed)
         if committed >= pending_gen:
             self._policy = _with_ingress(pending_policy, tuple(self._policy_ingress.values()))
         self._pending_policy = None
@@ -745,8 +769,8 @@ class HostNetStack:
                             f"existing listener on {prev_proto}://{prev_addr}:{prev_port}"
                         )
 
-            next_gen = self._policy_generation + 1
-            self._policy_generation = next_gen
+            next_gen = max(self._committed_policy_generation, self._attempted_policy_generation) + 1
+            self._attempted_policy_generation = next_gen
             self._pending_policy = (next_gen, policy)
             try:
                 await self._request(
@@ -755,12 +779,14 @@ class HostNetStack:
                     json_body=_serialize_policy(policy, generation=next_gen),
                 )
             except _NetStackHTTPError:
-                # Definite sidecar rejection: next_gen did not commit.
+                # Definite sidecar rejection: next_gen did not commit, so keep
+                # _committed_policy_generation unchanged for subsequent fences.
                 self._pending_policy = None
                 raise
-            # Ack received: clear pending marker and reflect newly applied egress
-            # immediately so any subsequent ingress failure or cancellation never
-            # leaves stack.policy.egress stale.
+            # Ack received: record committed generation, clear pending marker, and
+            # reflect newly applied egress immediately so any subsequent ingress
+            # failure or cancellation never leaves stack.policy.egress stale.
+            self._committed_policy_generation = next_gen
             self._pending_policy = None
             self._policy = _with_ingress(policy, tuple(self._policy_ingress.values()))
 
@@ -865,10 +891,11 @@ class HostNetStack:
         async with self._control_lock:
             if self._pending_policy is not None:
                 await self._reconcile_pending_policy()
-            gen = self._policy_generation
+            gen = self._committed_policy_generation
             if gen <= 0 and self._control_addr is not None:
                 gen = await self.get_policy_generation()
-                self._policy_generation = max(self._policy_generation, gen)
+                self._committed_policy_generation = gen
+                self._attempted_policy_generation = max(self._attempted_policy_generation, gen)
             path = (
                 f"/ingress/{encoded}?policy_generation={gen}" if gen > 0 else f"/ingress/{encoded}"
             )

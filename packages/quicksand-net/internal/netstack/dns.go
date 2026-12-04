@@ -265,6 +265,23 @@ func (d *DNSServer) handleQuery(ctx context.Context, raw []byte, maxUDPBytes int
 	// policies to prevent DNS tunneling/exfiltration, and forwarded via the
 	// host resolver under unrestricted policies such as NetworkPolicy.FULL.
 	if q.Type != dnsmessage.TypeA {
+		// Handle reverse lookups for synthetic Fake-IPs (198.18.0.0/15) locally
+		// from the per-sandbox mapping rather than querying the host DNS for a
+		// synthetic benchmarking address (never forwards to host DNS).
+		if q.Type == dnsmessage.TypePTR {
+			if ipStr, ok := parseReverseDNSName(domain); ok {
+				if ip, perr := netip.ParseAddr(ipStr); perr == nil && IsFakeIP(ip) {
+					resp, err := buildFakeIPPTRResponse(hdr, q, d.fakeIPs, ip)
+					if err != nil {
+						return nil, err
+					}
+					if maxUDPBytes > 0 && len(resp) > maxUDPBytes {
+						return buildTruncatedDNSResponse(hdr, q)
+					}
+					return resp, nil
+				}
+			}
+		}
 		if !d.policy.AllowNonAddressDNS() {
 			return buildDNSResponse(hdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
 		}
@@ -505,6 +522,52 @@ func resolveNonAddressDNS(
 	default:
 		return buildDNSResponse(reqHdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
 	}
+}
+
+func buildFakeIPPTRResponse(
+	reqHdr dnsmessage.Header,
+	q dnsmessage.Question,
+	fakeIPs *FakeIPPool,
+	ip netip.Addr,
+) ([]byte, error) {
+	mappedDomain, found := fakeIPs.Lookup(ip)
+	if !found {
+		return buildDNSResponse(reqHdr, q, dnsmessage.RCodeNameError, netip.Addr{})
+	}
+	ptrName, err := toDNSName(mappedDomain)
+	if err != nil {
+		return buildDNSResponse(reqHdr, q, dnsmessage.RCodeServerFailure, netip.Addr{})
+	}
+	respHdr := dnsmessage.Header{
+		ID:                 reqHdr.ID,
+		Response:           true,
+		Authoritative:      true,
+		RecursionDesired:   reqHdr.RecursionDesired,
+		RecursionAvailable: true,
+		RCode:              dnsmessage.RCodeSuccess,
+	}
+	b := dnsmessage.NewBuilder(nil, respHdr)
+	if err := b.StartQuestions(); err != nil {
+		return nil, err
+	}
+	if err := b.Question(q); err != nil {
+		return nil, err
+	}
+	if err := b.StartAnswers(); err != nil {
+		return nil, err
+	}
+	if err := b.PTRResource(
+		dnsmessage.ResourceHeader{
+			Name:  q.Name,
+			Type:  dnsmessage.TypePTR,
+			Class: dnsmessage.ClassINET,
+			TTL:   FakeIPDNSTTLSeconds,
+		},
+		dnsmessage.PTRResource{PTR: ptrName},
+	); err != nil {
+		return nil, err
+	}
+	return b.Finish()
 }
 
 func toDNSName(host string) (dnsmessage.Name, error) {

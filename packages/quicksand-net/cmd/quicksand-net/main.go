@@ -19,9 +19,10 @@ import (
 const maxStdinConfigBytes = 4 << 20 // 4 MiB
 
 type readyPayload struct {
-	QemuNetwork string `json:"qemu_network"` // "unix" or "tcp"
-	QemuAddr    string `json:"qemu_addr"`    // socket path or "127.0.0.1:port"
-	ControlAddr string `json:"control_addr"` // "127.0.0.1:port"
+	ProtocolVersion int    `json:"protocol_version"`
+	QemuNetwork     string `json:"qemu_network"` // "unix" or "tcp"
+	QemuAddr        string `json:"qemu_addr"`    // socket path or "127.0.0.1:port"
+	ControlAddr     string `json:"control_addr"` // "127.0.0.1:port"
 }
 
 func readBoundedLine(br *bufio.Reader, maxBytes int) ([]byte, error) {
@@ -88,9 +89,10 @@ func main() {
 	// Emit one JSON readiness line on stdout so the Python host knows the QEMU
 	// stream socket and control HTTP server are bound before spawning QEMU.
 	ready := readyPayload{
-		QemuNetwork: eng.Link.Addr().Network(),
-		QemuAddr:    eng.Link.Addr().String(),
-		ControlAddr: eng.Control.Addr(),
+		ProtocolVersion: netstack.ProtocolVersion,
+		QemuNetwork:     eng.Link.Addr().Network(),
+		QemuAddr:        eng.Link.Addr().String(),
+		ControlAddr:     eng.Control.Addr(),
 	}
 	line, err := json.Marshal(ready)
 	if err != nil {
