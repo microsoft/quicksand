@@ -21,7 +21,7 @@ CIFS mounts don't add any QEMU flags for the mount itself. Instead, on macOS and
 
 On Windows, the same SMB3 server runs in-process inside quicksand-core on a loopback-only (127.0.0.1) TCP listener, which avoids requiring Administrator rights. Guest connections reach it through a guestfwd TCP relay in `MOUNTS_ONLY` network mode, or directly via the slirp gateway (`10.0.2.2`) in `FULL` mode.
 
-The guest agent mounts the share directly via Linux's `mount(2)` syscall (no `/bin/mount` or `mount.cifs` required in the guest), passing options equivalent to `username=guest,password=,sec=none,vers=3.0,nosharesock,port=445`.
+The guest agent mounts the share directly via Linux's `mount(2)` syscall (no `/bin/mount` or `mount.cifs` required in the guest), passing options such as `username=guest,sec=none,vers=3.0,nosharesock,port=445` (omitting empty `password=`, which the kernel rejects, and omitting `nosharesock` on Windows `MOUNTS_ONLY` relay mounts).
 
 `nosharesock` forces a dedicated TCP connection per mount. Without it, a mount/unmount/mount cycle wedges because the kernel CIFS client tries to resume a session the server already closed.
 

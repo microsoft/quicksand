@@ -51,7 +51,7 @@ Subsequent launches reuse the cached disk with copy-on-write overlays. For `pyth
 | `python:3.12-slim` | Docker Hub `library/python:3.12-slim` |
 | `ghcr.io/org/app:v1` | GitHub Container Registry |
 | `mcr.microsoft.com/dotnet/runtime:8.0` | Microsoft Container Registry |
-| `alpine@sha256:...` | Digest-pinned (zero network calls once cached) |
+| `alpine@sha256:...` | Digest-pinned (zero network calls once cached for platform digests) |
 | `oci://alpine` / `docker://alpine` | Docker Hub, skipping local images named `alpine` |
 | `pypi://quicksand-alpine` | PyPI image package, cached in `~/.quicksand/cache/pypi/` |
 | `pypi://quicksand-alpine==0.11.1` | Version-pinned PyPI image package |

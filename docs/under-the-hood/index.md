@@ -350,10 +350,10 @@ Default mounts (boot-time and dynamic) use CIFS over QEMU's slirp gateway (9p is
 ```
 Host                                          Guest (10.0.2.15)
 ┌──────────────────────────┐                 ┌─────────────────────┐
-│  quicksand-smb            │                 │  mount -t cifs       │
-│  (pure-Python SMB3)      │◄── guestfwd ───│  //10.0.2.100:445    │
-│  spawned per-connection  │   (QEMU inetd)  │  /mnt/data           │
-│  via stdin/stdout        │                 │                      │
+│  quicksand-smb            │                 │  guest-agent        │
+│  (pure-Python SMB3)      │◄── guestfwd ───│  mount(2) CIFS      │
+│  spawned per-connection  │   (QEMU inetd)  │  //10.0.2.100:445   │
+│  via stdin/stdout        │                 │  -> /mnt/data       │
 └──────────────────────────┘                 └─────────────────────┘
 ```
 
@@ -393,11 +393,9 @@ Reuses the same SMB server instance (lazily started on first mount). No QEMU res
 
 Mounts work with `MOUNTS_ONLY` (default) or `FULL` network modes. In `MOUNTS_ONLY` mode, QEMU uses `restrict=on` but sets up guestfwd tunnels so the guest can reach the SMB server without internet access. In `FULL` mode, the guest reaches the SMB server directly via the slirp gateway (10.0.2.2). `NONE` disables networking entirely and does not support CIFS mounts (use 9p mounts instead).
 
-### Guest-side mount command
+### Guest-side mount path
 
-```bash
-sudo mount -t cifs //10.0.2.100/QUICKSAND0 /mnt/data -o username=guest,password=,sec=none,vers=3.0,port=445
-```
+The guest agent mounts shares directly via Linux's `mount(2)` syscall with options `username=guest,sec=none,vers=3.0,port=445` (plus `nosharesock` except on Windows `MOUNTS_ONLY` relay mounts, and `nobrl` for the bundled SMB server).
 
 In `MOUNTS_ONLY` mode, `10.0.2.100` is the guestfwd virtual IP. On macOS/Linux, QEMU routes guest connections to the SMB server's stdin/stdout. For the Windows TCP server, the guestfwd tunnel is relayed through a small helper (`_tcp_relay.py`) to the loopback listener. In `FULL` mode, the guest connects to the host via the slirp gateway (`10.0.2.2`).
 
@@ -703,7 +701,7 @@ Starts the QMP server on a random free port alongside QEMU. TCP transport is use
 | **[TCG](https://www.qemu.org/docs/master/devel/tcg.html)** | Tiny Code Generator — QEMU's software emulation fallback. ~10-50x slower but works everywhere. |
 | **[Machine type](https://www.qemu.org/docs/master/system/invocation.html#hxtool-1)** | Virtual hardware platform: **Q35** (modern Intel chipset, x86_64), **VIRT** (ARM64 paravirt). |
 | **[virtio](https://www.qemu.org/docs/master/system/devices/virtio.html)** | Paravirtualized I/O — efficient virtual devices where the guest knows it's virtualized. Used for disk, network, and filesystem sharing. |
-| **CIFS** | Common Internet File System — the protocol used by quicksand for host→guest file sharing. The host runs a pure-Python SMB3 server (`quicksand-smb`); the guest mounts via `mount -t cifs`. |
+| **CIFS** | Common Internet File System — the protocol used by quicksand for host→guest file sharing. The host runs a pure-Python SMB3 server (`quicksand-smb`); the guest agent mounts shares via its native `mount` RPC. |
 | **[User-mode networking](https://www.qemu.org/docs/master/system/devices/net.html#using-the-user-mode-network-stack)** | QEMU's built-in NAT (slirp). Guest gets a private IP (10.0.2.x), host gateway at 10.0.2.2. `restrict=on` blocks guest outbound but guestfwd tunnels still work; `restrict=off` allows full bidirectional. |
 | **[QMP](https://www.qemu.org/docs/master/interop/qmp-intro.html)** | QEMU Machine Protocol — JSON-RPC protocol for host-side VM control (block snapshots, input injection, display capture). TCP transport. |
 

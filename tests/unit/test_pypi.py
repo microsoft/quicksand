@@ -621,10 +621,77 @@ class TestImageResolverPypi:
         assert _is_prerelease("1.0.post1") is False
 
         ordered = sorted(
-            ["1.0", "1.0rc1", "1.0b2", "1.0a1", "1.0.dev0", "1.0.post1"],
+            [
+                "1.0",
+                "1.0rc1",
+                "1.0rc1.post1.dev1",
+                "1.0rc1.post1",
+                "1.0b2",
+                "1.0a1",
+                "1.0.dev0",
+                "1.0.post1",
+                "1.0+build.10",
+                "1.0+build.2",
+            ],
             key=_version_sort_key,
         )
-        assert ordered == ["1.0.dev0", "1.0a1", "1.0b2", "1.0rc1", "1.0", "1.0.post1"]
+        assert ordered == [
+            "1.0.dev0",
+            "1.0a1",
+            "1.0b2",
+            "1.0rc1",
+            "1.0rc1.post1.dev1",
+            "1.0rc1.post1",
+            "1.0",
+            "1.0+build.2",
+            "1.0+build.10",
+            "1.0.post1",
+        ]
+
+    def test_unrelated_dist_with_none_name_does_not_break_resolution(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        broken_dist_ep = SimpleNamespace(
+            name="other-image",
+            dist=SimpleNamespace(name=None, version="1.0.0"),
+            load=lambda: None,
+        )
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver.entry_points",
+            lambda group="": [broken_dist_ep] if group == "quicksand.images" else [],
+        )
+        assert ImageResolver._resolve_package_by_name("quicksand-alpine") is None
+        assert ImageResolver._resolve_installed_pypi_package("quicksand-alpine") is None
+
+    def test_malformed_cache_json_does_not_mask_transport_error(self, tmp_path: Path) -> None:
+        from quicksand_core.qemu.pypi import _is_cached_pypi_dir_ready
+
+        cache_root = tmp_path / "cache"
+        pkg_dir = cache_root / "quicksand-alpine"
+        pkg_dir.mkdir(parents=True)
+        (pkg_dir / "latest-arm64.json").write_text("null", encoding="utf-8")
+
+        bad_version_dir = pkg_dir / "0.11.1-arm64"
+        bad_version_dir.mkdir()
+        (bad_version_dir / "image.qcow2").write_bytes(b"q")
+        (bad_version_dir / "manifest.json").write_text("[]", encoding="utf-8")
+        assert _is_cached_pypi_dir_ready(bad_version_dir, expected_arch="arm64") is False
+
+        def _offline(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("offline")
+
+        client = httpx.Client(transport=httpx.MockTransport(_offline), follow_redirects=False)
+        try:
+            with pytest.raises(RuntimeError, match="Failed to query package index"):
+                pull_pypi_image(
+                    "pypi://quicksand-alpine",
+                    arch="arm64",
+                    cache_root=cache_root,
+                    index_urls=["https://pypi.example/simple/"],
+                    http_client=client,
+                )
+        finally:
+            client.close()
 
     def test_wheel_manifest_arch_mismatch_rejected(self, tmp_path: Path) -> None:
         from quicksand_core.qemu.pypi import _extract_wheel_image

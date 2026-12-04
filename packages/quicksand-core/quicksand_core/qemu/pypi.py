@@ -236,27 +236,42 @@ def _fallback_pep440_key(ver: str) -> tuple[Any, ...]:
         has_dev = dev_n is not None
 
         # PEP 440 order within a release:
-        # dev < pre-dev < pre < pre-post < final-dev < final < post-dev < post
+        # dev < pre-dev < pre < pre-post-dev < pre-post < final < post-dev < post
         if pre_l is None and not has_post and has_dev:
-            stage = (0, 0, 0, int(dev_n or 0))
+            stage = (0, 0, 0, 0, 0, 0, int(dev_n or 0))
         elif pre_l is not None:
             pre_rank = _PRE_LABEL_ORDER[pre_l.lower()]
             pre_num = int(m.group("pre_n") or 0)
-            if has_dev:
-                stage = (1, pre_rank, pre_num, -1, int(dev_n or 0))
-            elif has_post:
-                stage = (1, pre_rank, pre_num, 1, int(post_n or 0))
+            if has_post:
+                stage = (
+                    1,
+                    pre_rank,
+                    pre_num,
+                    1,
+                    int(post_n or 0),
+                    0 if has_dev else 1,
+                    int(dev_n or 0) if has_dev else 0,
+                )
+            elif has_dev:
+                stage = (1, pre_rank, pre_num, -1, 0, 0, int(dev_n or 0))
             else:
-                stage = (1, pre_rank, pre_num, 0, 0)
+                stage = (1, pre_rank, pre_num, 0, 0, 1, 0)
         elif has_post:
-            if has_dev:
-                stage = (3, int(post_n or 0), 0, int(dev_n or 0))
-            else:
-                stage = (3, int(post_n or 0), 1, 0)
+            stage = (3, int(post_n or 0), 0 if has_dev else 1, int(dev_n or 0) if has_dev else 0)
         else:
             stage = (2, 0, 0, 0)
-        local = m.group("local") or ""
-        return (1, epoch, release, stage, local)
+        raw_local = m.group("local")
+        if raw_local:
+            local_key: tuple[Any, ...] = (
+                1,
+                tuple(
+                    (1, int(seg)) if seg.isdigit() else (0, seg.lower())
+                    for seg in re.split(r"[._-]", raw_local)
+                ),
+            )
+        else:
+            local_key = (0, ())
+        return (1, epoch, release, stage, local_key)
 
     parts = re.split(r"(\d+)", ver)
     return (0, tuple((0, int(p)) if p.isdigit() else (1, p.lower()) for p in parts))
@@ -380,7 +395,7 @@ def _is_cached_pypi_dir_ready(image_dir: Path, *, expected_arch: str) -> bool:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return data.get("arch") == expected_arch
+    return isinstance(data, dict) and data.get("arch") == expected_arch
 
 
 def _latest_pointer_path(cache_root: Path, package: str, target_arch: str) -> Path:
@@ -712,7 +727,8 @@ def pull_pypi_image(
         def _fallback_or_raise_transport_error() -> Path:
             if not force and parsed.version is None and latest_ptr.is_file():
                 try:
-                    saved_ver = json.loads(latest_ptr.read_text(encoding="utf-8")).get("version")
+                    ptr_data = json.loads(latest_ptr.read_text(encoding="utf-8"))
+                    saved_ver = ptr_data.get("version") if isinstance(ptr_data, dict) else None
                     if isinstance(saved_ver, str):
                         fallback_dir = _safe_cached_dir(
                             root, parsed.package, saved_ver, target_arch

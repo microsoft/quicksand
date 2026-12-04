@@ -1087,7 +1087,8 @@ class ImageResolver:
                 ep
                 for ep in all_eps
                 if (dist := getattr(ep, "dist", None)) is not None
-                and _normalize_package_name(dist.name) == normalized
+                and isinstance((dist_name := getattr(dist, "name", None)), str)
+                and _normalize_package_name(dist_name) == normalized
             ]
             if len(dist_matches) == 1:
                 candidates = dist_matches
@@ -1137,7 +1138,10 @@ class ImageResolver:
         matches = []
         for ep in entry_points(group="quicksand.images"):
             dist = getattr(ep, "dist", None)
-            if dist is None or _normalize_package_name(dist.name) != package:
+            if dist is None:
+                continue
+            dist_name = getattr(dist, "name", None)
+            if not isinstance(dist_name, str) or _normalize_package_name(dist_name) != package:
                 continue
             if version is not None and dist.version != version:
                 continue
