@@ -38,20 +38,20 @@ func parseUnixIPv4Cmsg(scm unix.SocketControlMessage, info *udpPacketInfo) {
 	}
 }
 
-func marshalUDPPacketInfo(info udpPacketInfo, peer netip.AddrPort) ([]byte, bool) {
+func marshalUDPPacketInfo(info udpPacketInfo, peer netip.AddrPort) []byte {
 	if !isUsableUDPReplySource(info.localAddr) {
-		return nil, false
+		return nil
 	}
 	if info.localAddr.Is4() {
 		ip4 := info.localAddr.As4()
-		return buildUnixCmsg(unix.IPPROTO_IP, unix.IP_SENDSRCADDR, ip4[:]), false
+		return buildUnixCmsg(unix.IPPROTO_IP, unix.IP_SENDSRCADDR, ip4[:])
 	}
 	if info.localAddr.Is6() {
 		var ifIdx uint32
 		if needsInterfaceScope(info.localAddr, peer.Addr()) {
 			ifIdx = info.ifIndex
 		}
-		return marshalUnixIPv6PktInfo(info.localAddr.As16(), ifIdx), ifIdx > 0
+		return marshalUnixIPv6PktInfo(info.localAddr.As16(), ifIdx)
 	}
-	return nil, false
+	return nil
 }

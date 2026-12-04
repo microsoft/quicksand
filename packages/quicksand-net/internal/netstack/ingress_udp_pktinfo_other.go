@@ -15,6 +15,6 @@ func parseUDPPacketInfo(_ []byte) udpPacketInfo {
 	return udpPacketInfo{}
 }
 
-func marshalUDPPacketInfo(_ udpPacketInfo, _ netip.AddrPort) ([]byte, bool) {
-	return nil, false
+func marshalUDPPacketInfo(_ udpPacketInfo, _ netip.AddrPort) []byte {
+	return nil
 }

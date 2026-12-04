@@ -45,12 +45,12 @@ func writeUDPReply(
 		_, _, _ = uc.WriteMsgUDPAddrPort(payload, nil, peerAP)
 		return
 	}
-	oob, usedIfIndex := marshalUDPPacketInfo(pktInfo, peerAP)
+	oob := marshalUDPPacketInfo(pktInfo, peerAP)
 	_, _, err := uc.WriteMsgUDPAddrPort(payload, oob, peerAP)
-	if err != nil && usedIfIndex && !needsInterfaceScope(pktInfo.localAddr, peerAP.Addr()) {
-		// Retry without pinning the egress interface (keeping the same source IP)
-		// in case return routing to peer is asymmetric across interfaces.
-		fallbackOOB, _ := marshalUDPPacketInfo(udpPacketInfo{localAddr: pktInfo.localAddr}, peerAP)
-		_, _, _ = uc.WriteMsgUDPAddrPort(payload, fallbackOOB, peerAP)
+	if err != nil {
+		// Fall back to kernel default source selection if the OS rejects the
+		// pinned source address (e.g., an interface IP removed mid-session or
+		// an unconfigured 127/8 loopback alias on Windows).
+		_, _, _ = uc.WriteMsgUDPAddrPort(payload, nil, peerAP)
 	}
 }

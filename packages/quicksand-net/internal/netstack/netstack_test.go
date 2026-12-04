@@ -9671,10 +9671,32 @@ func TestRound29Hardening(t *testing.T) {
 	//    the reply source address (so connected UDP clients targeting a non-default
 	//    host address do not discard replies) and keys sessions by (peer, localAddr, ifIndex).
 	t.Run("WildcardUDPIngressPreservesLocalDestinationAndSessionKey", func(t *testing.T) {
-		var targetIP netip.Addr
 		ifaces, err := net.Interfaces()
 		if err != nil {
 			t.Fatalf("net.Interfaces: %v", err)
+		}
+		canSelfReach := func(candidate netip.Addr) bool {
+			srv, serr := net.ListenPacket("udp4", net.JoinHostPort(candidate.String(), "0"))
+			if serr != nil {
+				return false
+			}
+			defer srv.Close()
+			cli, derr := net.DialUDP(
+				"udp4",
+				&net.UDPAddr{IP: candidate.AsSlice()},
+				srv.LocalAddr().(*net.UDPAddr),
+			)
+			if derr != nil {
+				return false
+			}
+			defer cli.Close()
+			_ = srv.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			if _, werr := cli.Write([]byte("p")); werr != nil {
+				return false
+			}
+			var b [8]byte
+			_, _, rerr := srv.ReadFrom(b[:])
+			return rerr == nil
 		}
 		canLoopbackReach := func(candidate netip.Addr) bool {
 			srv, serr := net.ListenPacket("udp4", net.JoinHostPort(candidate.String(), "0"))
@@ -9699,7 +9721,7 @@ func TestRound29Hardening(t *testing.T) {
 			_, _, rerr := srv.ReadFrom(b[:])
 			return rerr == nil
 		}
-		pickCandidate := func(allowP2P bool) netip.Addr {
+		pickLAN := func(allowP2P bool, requireLoopback bool) netip.Addr {
 			for _, ifi := range ifaces {
 				if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagLoopback != 0 {
 					continue
@@ -9724,30 +9746,37 @@ func TestRound29Hardening(t *testing.T) {
 					if !ok || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsUnspecified() {
 						continue
 					}
-					if canLoopbackReach(addr) {
+					if requireLoopback {
+						if canLoopbackReach(addr) {
+							return addr
+						}
+					} else if canSelfReach(addr) {
 						return addr
 					}
 				}
 			}
 			return netip.Addr{}
 		}
-		targetIP = pickCandidate(false)
-		if !targetIP.IsValid() {
-			targetIP = pickCandidate(true)
+		lanIP := pickLAN(false, false)
+		if !lanIP.IsValid() {
+			lanIP = pickLAN(true, false)
 		}
-		if !targetIP.IsValid() {
-			// Fallback to a secondary loopback address (e.g. Linux containers without a LAN NIC,
-			// or Windows hosts that isolate 127.0.0.1 from Ethernet interfaces): still exercises
-			// replying from a non-default local destination IP on a 0.0.0.0 wildcard socket.
+		crossTargetIP := pickLAN(false, true)
+		if !crossTargetIP.IsValid() {
+			crossTargetIP = pickLAN(true, true)
+		}
+		if !crossTargetIP.IsValid() && runtime.GOOS == "linux" {
+			// Linux routes and allows IP_PKTINFO replies from all of 127.0.0.0/8 on lo
+			// even in loopback-only containers without a LAN interface. (Windows binds
+			// 127.0.0.2 on receive without configuring it as a sendable interface IP.)
 			altLo := netip.MustParseAddr("127.0.0.2")
 			if canLoopbackReach(altLo) {
-				targetIP = altLo
+				crossTargetIP = altLo
 			}
 		}
-		if !targetIP.IsValid() {
+		if !lanIP.IsValid() && !crossTargetIP.IsValid() {
 			t.Skip("no secondary locally-reachable IPv4 address available on host")
 		}
-		nonLoopbackIP := targetIP
 
 		bpFalse := false
 		eng, err := StartEngine(Config{
@@ -9802,77 +9831,107 @@ func TestRound29Hardening(t *testing.T) {
 		}
 		defer func() { _ = eng.Ingress.Remove(spec.ID) }()
 
-		// 1a. Connected UDP client bound to 127.0.0.1 sending to the host's LAN IP.
-		//     Without IP_PKTINFO source preservation, macOS replies from 127.0.0.1
-		//     and the connected client discards the reply and times out.
-		connClient, err := net.DialUDP(
-			"udp4",
-			&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)},
-			&net.UDPAddr{IP: nonLoopbackIP.AsSlice(), Port: int(spec.HostPort)},
-		)
-		if err != nil {
-			t.Fatalf("DialUDP lo->LAN(%s): %v", nonLoopbackIP, err)
-		}
-		defer connClient.Close()
-		_ = connClient.SetDeadline(time.Now().Add(2 * time.Second))
-		if _, err := connClient.Write([]byte("connected-lan")); err != nil {
-			t.Fatalf("connClient Write: %v", err)
-		}
-		resp := make([]byte, 256)
-		n, err := connClient.Read(resp)
-		if err != nil {
-			t.Fatalf("connected UDP client (127.0.0.1 -> %s:%d) failed to receive reply (wrong reply source IP?): %v", nonLoopbackIP, spec.HostPort, err)
-		}
-		if !strings.HasSuffix(string(resp[:n]), "|connected-lan") {
-			t.Fatalf("unexpected connected reply %q", string(resp[:n]))
-		}
-
-		// 1b. Single unconnected client socket (same peer IP:port) sending to BOTH
-		//     127.0.0.1 and nonLoopbackIP must receive replies from the respective
-		//     contacted destination IP AND use distinct guest UDP sessions.
-		unconn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil {
-			t.Fatalf("ListenUDP: %v", err)
-		}
-		defer unconn.Close()
-		_ = unconn.SetDeadline(time.Now().Add(2 * time.Second))
-
-		sendAndRecv := func(dstIP netip.Addr, msg string) (srcIP netip.Addr, guestPeer string) {
-			t.Helper()
-			dst := &net.UDPAddr{IP: dstIP.AsSlice(), Port: int(spec.HostPort)}
-			if _, werr := unconn.WriteToUDP([]byte(msg), dst); werr != nil {
-				t.Fatalf("WriteToUDP(%s): %v", dstIP, werr)
-			}
-			rbuf := make([]byte, 256)
-			rn, from, rerr := unconn.ReadFromUDPAddrPort(rbuf)
-			if rerr != nil {
-				t.Fatalf("ReadFromUDPAddrPort(%s): %v", dstIP, rerr)
-			}
-			parts := strings.SplitN(string(rbuf[:rn]), "|", 2)
-			if len(parts) != 2 || parts[1] != msg {
-				t.Fatalf("unexpected echo from %v: %q", from, string(rbuf[:rn]))
-			}
-			return from.Addr().Unmap(), parts[0]
-		}
-
 		loIP := netip.MustParseAddr("127.0.0.1")
-		gotSrcLo, guestPeerLo := sendAndRecv(loIP, "via-lo")
-		if gotSrcLo != loIP {
-			t.Fatalf("reply source for loopback request = %v, want %v", gotSrcLo, loIP)
+
+		// 1a/1b. Cross-interface loopback -> non-default destination IP (macOS and Linux):
+		//        verifies both connected-client source-IP preservation and distinct guest
+		//        sessions when the same client IP:port contacts two local destinations.
+		if crossTargetIP.IsValid() {
+			connClient, err := net.DialUDP(
+				"udp4",
+				&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)},
+				&net.UDPAddr{IP: crossTargetIP.AsSlice(), Port: int(spec.HostPort)},
+			)
+			if err != nil {
+				t.Fatalf("DialUDP lo->%s: %v", crossTargetIP, err)
+			}
+			defer connClient.Close()
+			_ = connClient.SetDeadline(time.Now().Add(2 * time.Second))
+			if _, err := connClient.Write([]byte("connected-lan")); err != nil {
+				t.Fatalf("connClient Write: %v", err)
+			}
+			resp := make([]byte, 256)
+			n, err := connClient.Read(resp)
+			if err != nil {
+				t.Fatalf("connected UDP client (127.0.0.1 -> %s:%d) failed to receive reply (wrong reply source IP?): %v", crossTargetIP, spec.HostPort, err)
+			}
+			if !strings.HasSuffix(string(resp[:n]), "|connected-lan") {
+				t.Fatalf("unexpected connected reply %q", string(resp[:n]))
+			}
+
+			unconn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatalf("ListenUDP: %v", err)
+			}
+			defer unconn.Close()
+			_ = unconn.SetDeadline(time.Now().Add(2 * time.Second))
+
+			sendAndRecv := func(dstIP netip.Addr, msg string) (srcIP netip.Addr, guestPeer string) {
+				t.Helper()
+				dst := &net.UDPAddr{IP: dstIP.AsSlice(), Port: int(spec.HostPort)}
+				if _, werr := unconn.WriteToUDP([]byte(msg), dst); werr != nil {
+					t.Fatalf("WriteToUDP(%s): %v", dstIP, werr)
+				}
+				rbuf := make([]byte, 256)
+				rn, from, rerr := unconn.ReadFromUDPAddrPort(rbuf)
+				if rerr != nil {
+					t.Fatalf("ReadFromUDPAddrPort(%s): %v", dstIP, rerr)
+				}
+				parts := strings.SplitN(string(rbuf[:rn]), "|", 2)
+				if len(parts) != 2 || parts[1] != msg {
+					t.Fatalf("unexpected echo from %v: %q", from, string(rbuf[:rn]))
+				}
+				return from.Addr().Unmap(), parts[0]
+			}
+
+			gotSrcLo, guestPeerLo := sendAndRecv(loIP, "via-lo")
+			if gotSrcLo != loIP {
+				t.Fatalf("reply source for loopback request = %v, want %v", gotSrcLo, loIP)
+			}
+			gotSrcLAN, guestPeerLAN := sendAndRecv(crossTargetIP, "via-lan")
+			if gotSrcLAN != crossTargetIP {
+				t.Fatalf("reply source for %v request = %v, want %v", crossTargetIP, gotSrcLAN, crossTargetIP)
+			}
+			if guestPeerLo == guestPeerLAN {
+				t.Fatalf("same peer contacting %v and %v reused guest session %q; session key must include destination address", loIP, crossTargetIP, guestPeerLo)
+			}
+			gotSrcLAN2, guestPeerLAN2 := sendAndRecv(crossTargetIP, "via-lan-2")
+			if gotSrcLAN2 != crossTargetIP {
+				t.Fatalf("second reply source for %v request = %v, want %v", crossTargetIP, gotSrcLAN2, crossTargetIP)
+			}
+			if guestPeerLAN2 != guestPeerLAN {
+				t.Fatalf("repeated request to %v did not reuse session (%q vs %q)", crossTargetIP, guestPeerLAN2, guestPeerLAN)
+			}
 		}
-		gotSrcLAN, guestPeerLAN := sendAndRecv(nonLoopbackIP, "via-lan")
-		if gotSrcLAN != nonLoopbackIP {
-			t.Fatalf("reply source for LAN request = %v, want %v", gotSrcLAN, nonLoopbackIP)
-		}
-		if guestPeerLo == guestPeerLAN {
-			t.Fatalf("same peer contacting %v and %v reused guest session %q; session key must include destination address", loIP, nonLoopbackIP, guestPeerLo)
-		}
-		gotSrcLAN2, guestPeerLAN2 := sendAndRecv(nonLoopbackIP, "via-lan-2")
-		if gotSrcLAN2 != nonLoopbackIP {
-			t.Fatalf("second reply source for LAN request = %v, want %v", gotSrcLAN2, nonLoopbackIP)
-		}
-		if guestPeerLAN2 != guestPeerLAN {
-			t.Fatalf("repeated request to %v did not reuse session (%q vs %q)", nonLoopbackIP, guestPeerLAN2, guestPeerLAN)
+
+		// 1c. Multi-address wildcard round-trip on both 127.0.0.1 and host LAN IP
+		//     (exercises live packet-info recv/send on all OSes, including Windows).
+		if lanIP.IsValid() {
+			for _, dstIP := range []netip.Addr{loIP, lanIP} {
+				cli, derr := net.DialUDP(
+					"udp4",
+					&net.UDPAddr{IP: dstIP.AsSlice()},
+					&net.UDPAddr{IP: dstIP.AsSlice(), Port: int(spec.HostPort)},
+				)
+				if derr != nil {
+					t.Fatalf("DialUDP(%s): %v", dstIP, derr)
+				}
+				_ = cli.SetDeadline(time.Now().Add(2 * time.Second))
+				msg := "direct-" + dstIP.String()
+				if _, werr := cli.Write([]byte(msg)); werr != nil {
+					_ = cli.Close()
+					t.Fatalf("Write(%s): %v", dstIP, werr)
+				}
+				rbuf := make([]byte, 256)
+				rn, rerr := cli.Read(rbuf)
+				_ = cli.Close()
+				if rerr != nil {
+					t.Fatalf("connected client to %s:%d failed: %v", dstIP, spec.HostPort, rerr)
+				}
+				if !strings.HasSuffix(string(rbuf[:rn]), "|"+msg) {
+					t.Fatalf("unexpected reply from %s: %q", dstIP, string(rbuf[:rn]))
+				}
+			}
 		}
 	})
 
@@ -9893,21 +9952,27 @@ func TestRound29Hardening(t *testing.T) {
 		}
 
 		// Round-trip marshal -> parse for unicast IPv4 and IPv6 on supported OSes.
+		// Non-link-local sends leave Ifindex unset (0) so cross-interface replies
+		// follow kernel routing; link-local sends preserve Ifindex.
 		v4Info := udpPacketInfo{localAddr: netip.MustParseAddr("192.0.2.10"), ifIndex: 3}
-		if oob, _ := marshalUDPPacketInfo(v4Info, netip.MustParseAddrPort("192.0.2.20:1234")); len(oob) > 0 {
+		if oob := marshalUDPPacketInfo(v4Info, netip.MustParseAddrPort("192.0.2.20:1234")); len(oob) > 0 {
 			parsed := parseUDPPacketInfo(oob)
-			if parsed.localAddr != v4Info.localAddr {
-				t.Fatalf("IPv4 pktinfo round-trip localAddr = %v, want %v", parsed.localAddr, v4Info.localAddr)
+			if parsed.localAddr != v4Info.localAddr || parsed.ifIndex != 0 {
+				t.Fatalf("non-link-local IPv4 pktinfo round-trip = %+v, want localAddr=%v ifIndex=0", parsed, v4Info.localAddr)
 			}
 		}
-		v6Info := udpPacketInfo{localAddr: netip.MustParseAddr("fe80::1"), ifIndex: 5}
-		if oob, usedIf := marshalUDPPacketInfo(v6Info, netip.MustParseAddrPort("[fe80::2]:1234")); len(oob) > 0 {
-			if !usedIf {
-				t.Fatalf("expected link-local IPv6 pktinfo to include interface scope")
-			}
+		v6Global := udpPacketInfo{localAddr: netip.MustParseAddr("2001:db8::1"), ifIndex: 5}
+		if oob := marshalUDPPacketInfo(v6Global, netip.MustParseAddrPort("[2001:db8::2]:1234")); len(oob) > 0 {
 			parsed := parseUDPPacketInfo(oob)
-			if parsed.localAddr != v6Info.localAddr || parsed.ifIndex != v6Info.ifIndex {
-				t.Fatalf("IPv6 link-local pktinfo round-trip = %+v, want %+v", parsed, v6Info)
+			if parsed.localAddr != v6Global.localAddr || parsed.ifIndex != 0 {
+				t.Fatalf("global IPv6 pktinfo round-trip = %+v, want localAddr=%v ifIndex=0", parsed, v6Global.localAddr)
+			}
+		}
+		v6LinkLocal := udpPacketInfo{localAddr: netip.MustParseAddr("fe80::1"), ifIndex: 5}
+		if oob := marshalUDPPacketInfo(v6LinkLocal, netip.MustParseAddrPort("[fe80::2]:1234")); len(oob) > 0 {
+			parsed := parseUDPPacketInfo(oob)
+			if parsed.localAddr != v6LinkLocal.localAddr || parsed.ifIndex != v6LinkLocal.ifIndex {
+				t.Fatalf("link-local IPv6 pktinfo round-trip = %+v, want %+v", parsed, v6LinkLocal)
 			}
 		}
 

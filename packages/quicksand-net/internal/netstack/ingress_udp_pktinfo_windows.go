@@ -95,9 +95,9 @@ func buildWindowsCmsg(level, typ int32, payload []byte) []byte {
 	return oob
 }
 
-func marshalUDPPacketInfo(info udpPacketInfo, peer netip.AddrPort) ([]byte, bool) {
+func marshalUDPPacketInfo(info udpPacketInfo, peer netip.AddrPort) []byte {
 	if !isUsableUDPReplySource(info.localAddr) {
-		return nil, false
+		return nil
 	}
 	var ifIdx uint32
 	if needsInterfaceScope(info.localAddr, peer.Addr()) {
@@ -112,7 +112,7 @@ func marshalUDPPacketInfo(info udpPacketInfo, peer netip.AddrPort) ([]byte, bool
 			windows.IPPROTO_IP,
 			windows.IP_PKTINFO,
 			unsafe.Slice((*byte)(unsafe.Pointer(&pi)), sizeofWinInPktinfo),
-		), ifIdx > 0
+		)
 	}
 	if info.localAddr.Is6() {
 		pi := windows.IN6_PKTINFO{
@@ -123,7 +123,7 @@ func marshalUDPPacketInfo(info udpPacketInfo, peer netip.AddrPort) ([]byte, bool
 			windows.IPPROTO_IPV6,
 			windows.IPV6_PKTINFO,
 			unsafe.Slice((*byte)(unsafe.Pointer(&pi)), sizeofWinIn6Pktinfo),
-		), ifIdx > 0
+		)
 	}
-	return nil, false
+	return nil
 }
