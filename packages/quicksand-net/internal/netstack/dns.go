@@ -258,6 +258,11 @@ func (d *DNSServer) handleQuery(ctx context.Context, raw []byte, maxUDPBytes int
 	if err != nil {
 		return nil, err
 	}
+	if hdr.Response {
+		// Ignore DNS response packets (QR=1) delivered to the guest-facing
+		// listener so replies cannot trigger upstream lookups or reply loops.
+		return nil, nil
+	}
 	if hdr.OpCode != 0 {
 		d.policy.RecordEvent(NetworkEvent{
 			Direction: "dns",
@@ -426,11 +431,16 @@ func resolveNonAddressDNS(
 	defer cancel()
 
 	mapLookupErr := func(err error) ([]byte, error) {
-		// Authoritative wire NXDOMAIN is preserved verbatim so guests observe
-		// nonexistent names accurately. Native net.Resolver IsNotFound conflates
-		// NXDOMAIN and NODATA, so we map it conservatively to empty NOERROR.
+		// Authoritative wire NXDOMAIN is preserved verbatim (including any
+		// preceding CNAME chain per RFC 2308 §2.1) so guests distinguish a
+		// nonexistent alias from a dangling CNAME target. Native net.Resolver
+		// IsNotFound conflates NXDOMAIN and NODATA, so map it conservatively
+		// to empty NOERROR.
 		var nxErr *wireNXDOMAINError
 		if errors.As(err, &nxErr) {
+			if len(nxErr.cnameChain) > 0 {
+				return buildDNSNegativeCNAME(reqHdr, q, dnsmessage.RCodeNameError, nxErr.cnameChain)
+			}
 			return buildDNSResponse(reqHdr, q, dnsmessage.RCodeNameError, netip.Addr{})
 		}
 		var dnsErr *net.DNSError
@@ -491,6 +501,9 @@ func resolveNonAddressDNS(
 		case dnsmessage.TypeTXT, dnsmessage.TypeMX, dnsmessage.TypeSRV, dnsmessage.TypeNS, dnsmessage.TypeCNAME, dnsmessage.TypePTR:
 			ans, err := wireRes.LookupWireNonAddress(lookupCtx, fqdn, q.Type)
 			if err == nil && ans != nil {
+				if q.Type != dnsmessage.TypeCNAME && ans.count(q.Type) == 0 && len(ans.CNAMEChain) > 0 {
+					return buildDNSNegativeCNAME(reqHdr, q, dnsmessage.RCodeSuccess, ans.CNAMEChain)
+				}
 				b, err := startBuilder()
 				if err != nil {
 					return nil, err
@@ -918,6 +931,9 @@ func buildDNSServFail(raw []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if hdr.Response {
+		return nil, nil
+	}
 	if hdr.OpCode != 0 {
 		return buildDNSHeaderError(hdr, dnsmessage.RCodeServerFailure)
 	}
@@ -929,6 +945,61 @@ func buildDNSServFail(raw []byte) ([]byte, error) {
 		return buildDNSHeaderError(hdr, dnsmessage.RCodeServerFailure)
 	}
 	return buildDNSResponse(hdr, q, dnsmessage.RCodeServerFailure, netip.Addr{})
+}
+
+func buildDNSNegativeCNAME(
+	reqHdr dnsmessage.Header,
+	q dnsmessage.Question,
+	rcode dnsmessage.RCode,
+	chain []wireCNAMEHop,
+) ([]byte, error) {
+	respHdr := dnsmessage.Header{
+		ID:                 reqHdr.ID,
+		Response:           true,
+		OpCode:             reqHdr.OpCode,
+		RecursionDesired:   reqHdr.RecursionDesired,
+		RecursionAvailable: true,
+		RCode:              rcode,
+	}
+	b := dnsmessage.NewBuilder(nil, respHdr)
+	b.EnableCompression()
+	if err := b.StartQuestions(); err != nil {
+		return nil, err
+	}
+	if err := b.Question(q); err != nil {
+		return nil, err
+	}
+	if len(chain) > 0 {
+		if err := b.StartAnswers(); err != nil {
+			return nil, err
+		}
+		for i, hop := range chain {
+			ownerName := q.Name
+			if i > 0 {
+				var err error
+				ownerName, err = toDNSName(hop.Owner)
+				if err != nil {
+					continue
+				}
+			}
+			targetName, err := toDNSName(hop.Target)
+			if err != nil {
+				continue
+			}
+			if err := b.CNAMEResource(
+				dnsmessage.ResourceHeader{
+					Name:  ownerName,
+					Type:  dnsmessage.TypeCNAME,
+					Class: dnsmessage.ClassINET,
+					TTL:   hop.TTL,
+				},
+				dnsmessage.CNAMEResource{CNAME: targetName},
+			); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return b.Finish()
 }
 
 func buildDNSResponse(

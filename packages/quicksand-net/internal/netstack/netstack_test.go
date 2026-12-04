@@ -9401,3 +9401,267 @@ func TestRound27Hardening(t *testing.T) {
 		}
 	})
 }
+
+func TestRound28Hardening(t *testing.T) {
+	// 1. DNS packets with QR=1 (Response=true) delivered to the guest-facing
+	//    listener must be dropped silently in both the normal and saturated-UDP
+	//    paths without invoking the host resolver.
+	t.Run("DropDNSResponsesOnGuestListener", func(t *testing.T) {
+		pol, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  boolPtr(false),
+			InspectSNI:    boolPtr(false),
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		var hostCalls atomic.Int32
+		res := &r11FuncResolver{
+			lookup: func(_ context.Context, _ string) ([]net.IPAddr, error) {
+				hostCalls.Add(1)
+				return []net.IPAddr{{IP: net.IPv4(93, 184, 216, 34)}}, nil
+			},
+		}
+		srv := &DNSServer{
+			policy:   pol,
+			fakeIPs:  NewFakeIPPool(),
+			resolver: res,
+			tcpConns: make(map[net.Conn]struct{}),
+		}
+
+		qName, _ := dnsmessage.NewName("example.com.")
+		b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+			ID:                 0x2801,
+			Response:           true,
+			RecursionDesired:   true,
+			RecursionAvailable: true,
+		})
+		_ = b.StartQuestions()
+		_ = b.Question(dnsmessage.Question{Name: qName, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET})
+		_ = b.StartAnswers()
+		_ = b.AResource(
+			dnsmessage.ResourceHeader{Name: qName, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+			dnsmessage.AResource{A: [4]byte{93, 184, 216, 34}},
+		)
+		rawReply, _ := b.Finish()
+
+		resp, err := srv.HandleQuery(context.Background(), rawReply)
+		if err != nil || len(resp) != 0 {
+			t.Fatalf("HandleQuery(QR=1) = (%d bytes, %v), want (0, nil)", len(resp), err)
+		}
+		sfResp, sfErr := buildDNSServFail(rawReply)
+		if sfErr != nil || len(sfResp) != 0 {
+			t.Fatalf("buildDNSServFail(QR=1) = (%d bytes, %v), want (0, nil)", len(sfResp), sfErr)
+		}
+		if got := hostCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 host DNS lookups for QR=1 packet, got %d", got)
+		}
+	})
+
+	// 2. Preserve CNAME chains on negative replies (single-reply dangling CNAME
+	//    NXDOMAIN, multi-hop follow-up NXDOMAIN, and multi-hop CNAME NODATA).
+	t.Run("PreserveCNAMEChainOnNXDOMAINAndNegativeReplies", func(t *testing.T) {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen mock upstream DNS: %v", err)
+		}
+		defer pc.Close()
+
+		go func() {
+			buf := make([]byte, 4096)
+			for {
+				n, peer, rerr := pc.ReadFrom(buf)
+				if rerr != nil {
+					return
+				}
+				var p dnsmessage.Parser
+				hdr, perr := p.Start(buf[:n])
+				if perr != nil {
+					continue
+				}
+				q, qerr := p.Question()
+				if qerr != nil {
+					continue
+				}
+				name := normalizeDomain(q.Name.String())
+				var rb dnsmessage.Builder
+				switch name {
+				case "alias.example":
+					rb = dnsmessage.NewBuilder(nil, dnsmessage.Header{
+						ID:                 hdr.ID,
+						Response:           true,
+						RecursionDesired:   hdr.RecursionDesired,
+						RecursionAvailable: true,
+						RCode:              dnsmessage.RCodeNameError,
+					})
+					_ = rb.StartQuestions()
+					_ = rb.Question(q)
+					_ = rb.StartAnswers()
+					tgt, _ := dnsmessage.NewName("missing.example.")
+					_ = rb.CNAMEResource(
+						dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeCNAME, Class: dnsmessage.ClassINET, TTL: 60},
+						dnsmessage.CNAMEResource{CNAME: tgt},
+					)
+				case "alias2.example":
+					rb = dnsmessage.NewBuilder(nil, dnsmessage.Header{
+						ID:                 hdr.ID,
+						Response:           true,
+						RecursionDesired:   hdr.RecursionDesired,
+						RecursionAvailable: true,
+						RCode:              dnsmessage.RCodeSuccess,
+					})
+					_ = rb.StartQuestions()
+					_ = rb.Question(q)
+					_ = rb.StartAnswers()
+					tgt, _ := dnsmessage.NewName("mid.example.")
+					_ = rb.CNAMEResource(
+						dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeCNAME, Class: dnsmessage.ClassINET, TTL: 45},
+						dnsmessage.CNAMEResource{CNAME: tgt},
+					)
+				case "mid.example":
+					rb = dnsmessage.NewBuilder(nil, dnsmessage.Header{
+						ID:                 hdr.ID,
+						Response:           true,
+						RecursionDesired:   hdr.RecursionDesired,
+						RecursionAvailable: true,
+						RCode:              dnsmessage.RCodeNameError,
+					})
+					_ = rb.StartQuestions()
+					_ = rb.Question(q)
+					_ = rb.StartAnswers()
+					tgt, _ := dnsmessage.NewName("missing2.example.")
+					_ = rb.CNAMEResource(
+						dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeCNAME, Class: dnsmessage.ClassINET, TTL: 30},
+						dnsmessage.CNAMEResource{CNAME: tgt},
+					)
+				case "alias3.example":
+					rb = dnsmessage.NewBuilder(nil, dnsmessage.Header{
+						ID:                 hdr.ID,
+						Response:           true,
+						RecursionDesired:   hdr.RecursionDesired,
+						RecursionAvailable: true,
+						RCode:              dnsmessage.RCodeSuccess,
+					})
+					_ = rb.StartQuestions()
+					_ = rb.Question(q)
+					_ = rb.StartAnswers()
+					tgt, _ := dnsmessage.NewName("existing.example.")
+					_ = rb.CNAMEResource(
+						dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeCNAME, Class: dnsmessage.ClassINET, TTL: 50},
+						dnsmessage.CNAMEResource{CNAME: tgt},
+					)
+				default:
+					rb = dnsmessage.NewBuilder(nil, dnsmessage.Header{
+						ID:                 hdr.ID,
+						Response:           true,
+						RecursionDesired:   hdr.RecursionDesired,
+						RecursionAvailable: true,
+						RCode:              dnsmessage.RCodeSuccess,
+					})
+					_ = rb.StartQuestions()
+					_ = rb.Question(q)
+				}
+				if out, ferr := rb.Finish(); ferr == nil {
+					_, _ = pc.WriteTo(out, peer)
+				}
+			}
+		}()
+
+		pol, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  boolPtr(false),
+			InspectSNI:    boolPtr(false),
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		upstreamAddr := pc.LocalAddr().String()
+		res := &r16WireResolver{
+			wireFn: func(ctx context.Context, name string, qtype dnsmessage.Type) (*wireDNSAnswer, error) {
+				return queryWireDNS(ctx, func(string) ([]string, error) {
+					return []string{upstreamAddr}, nil
+				}, name, qtype)
+			},
+		}
+		srv := &DNSServer{
+			policy:   pol,
+			fakeIPs:  NewFakeIPPool(),
+			resolver: res,
+			tcpConns: make(map[net.Conn]struct{}),
+		}
+
+		queryTXT := func(rawQName string, id uint16) (dnsmessage.RCode, []wireCNAMEHop) {
+			t.Helper()
+			qn, _ := dnsmessage.NewName(rawQName)
+			qb := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: id, RecursionDesired: true})
+			_ = qb.StartQuestions()
+			_ = qb.Question(dnsmessage.Question{Name: qn, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET})
+			req, _ := qb.Finish()
+
+			resp, qerr := srv.HandleQuery(context.Background(), req)
+			if qerr != nil {
+				t.Fatalf("HandleQuery(%s): %v", rawQName, qerr)
+			}
+			var p dnsmessage.Parser
+			rh, perr := p.Start(resp)
+			if perr != nil {
+				t.Fatalf("parse response for %s: %v", rawQName, perr)
+			}
+			if err := p.SkipAllQuestions(); err != nil {
+				t.Fatalf("SkipAllQuestions(%s): %v", rawQName, err)
+			}
+			var cnames []wireCNAMEHop
+			for {
+				ah, aerr := p.AnswerHeader()
+				if errors.Is(aerr, dnsmessage.ErrSectionDone) {
+					break
+				}
+				if aerr != nil {
+					t.Fatalf("AnswerHeader(%s): %v", rawQName, aerr)
+				}
+				if ah.Type != dnsmessage.TypeCNAME {
+					t.Fatalf("expected only CNAME records in negative reply for %s, got %v", rawQName, ah.Type)
+				}
+				cr, cerr := p.CNAMEResource()
+				if cerr != nil {
+					t.Fatalf("CNAMEResource(%s): %v", rawQName, cerr)
+				}
+				cnames = append(cnames, wireCNAMEHop{
+					Owner:  ah.Name.String(),
+					Target: cr.CNAME.String(),
+					TTL:    ah.TTL,
+				})
+			}
+			return rh.RCode, cnames
+		}
+
+		// (a) Single-reply dangling CNAME -> NXDOMAIN with CNAME preserved (including case on Q1).
+		rc1, c1 := queryTXT("Alias.Example.", 0x2810)
+		if rc1 != dnsmessage.RCodeNameError {
+			t.Fatalf("single-hop dangling CNAME: got rcode=%v, want NXDOMAIN", rc1)
+		}
+		if len(c1) != 1 || c1[0].Owner != "Alias.Example." || c1[0].Target != "missing.example." || c1[0].TTL != 60 {
+			t.Fatalf("single-hop dangling CNAME answers = %+v, want [Alias.Example. -> missing.example. TTL 60]", c1)
+		}
+
+		// (b) Multi-hop follow-up reaching NXDOMAIN preserves the full CNAME chain.
+		rc2, c2 := queryTXT("alias2.example.", 0x2811)
+		if rc2 != dnsmessage.RCodeNameError {
+			t.Fatalf("multi-hop dangling CNAME: got rcode=%v, want NXDOMAIN", rc2)
+		}
+		if len(c2) != 2 ||
+			c2[0].Owner != "alias2.example." || c2[0].Target != "mid.example." || c2[0].TTL != 45 ||
+			c2[1].Owner != "mid.example." || c2[1].Target != "missing2.example." || c2[1].TTL != 30 {
+			t.Fatalf("multi-hop dangling CNAME answers = %+v", c2)
+		}
+
+		// (c) Multi-hop follow-up reaching NODATA preserves the CNAME chain with NOERROR.
+		rc3, c3 := queryTXT("alias3.example.", 0x2812)
+		if rc3 != dnsmessage.RCodeSuccess {
+			t.Fatalf("multi-hop NODATA CNAME: got rcode=%v, want NOERROR", rc3)
+		}
+		if len(c3) != 1 || c3[0].Owner != "alias3.example." || c3[0].Target != "existing.example." || c3[0].TTL != 50 {
+			t.Fatalf("multi-hop NODATA CNAME answers = %+v", c3)
+		}
+	})
+}

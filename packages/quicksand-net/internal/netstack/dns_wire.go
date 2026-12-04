@@ -367,12 +367,21 @@ func flattenWindowsPTRRecords(qname string, records []windowsDNSRecord) *wireDNS
 // record types (e.g. Windows DnsQuery TXT) and fall back to ExtendedHostResolver.
 var errWireUnsupportedType = errors.New("wire DNS lookup unsupported for record type")
 
+// wireCNAMEHop captures one CNAME record along an alias chain so negative
+// responses (NXDOMAIN/NODATA) preserve the alias chain per RFC 2308 §2.1.
+type wireCNAMEHop struct {
+	Owner  string // FQDN with trailing dot
+	Target string // FQDN with trailing dot
+	TTL    uint32
+}
+
 // wireNXDOMAINError marks an authoritative wire-protocol RCodeNameError
 // (NXDOMAIN), distinct from NOERROR with zero records (NODATA). It unwraps to
 // *net.DNSError{IsNotFound: true} so callers expecting standard net.Resolver
 // error semantics continue working identically.
 type wireNXDOMAINError struct {
-	name string
+	name       string
+	cnameChain []wireCNAMEHop
 }
 
 func (e *wireNXDOMAINError) Error() string {
@@ -400,6 +409,7 @@ type wireDNSAnswer struct {
 	TerminalCNAME string // final CNAME target reached in the answer chain, if any
 	CNAMEChainTTL uint32 // minimum TTL along CNAME chain (used to bound records after CNAME hops)
 	HasCNAMEChain bool
+	CNAMEChain    []wireCNAMEHop // ordered CNAME chain starting from qname
 }
 
 func clampTTLWithCNAME(ttl uint32, chainTTL uint32, hasChain bool) uint32 {
@@ -493,7 +503,7 @@ func parseWireAnswer(raw []byte, expectedID uint16, fqdn string, qtype dnsmessag
 		return nil, true, nil
 	}
 	ans := &wireDNSAnswer{RCode: hdr.RCode}
-	if hdr.RCode != dnsmessage.RCodeSuccess {
+	if hdr.RCode != dnsmessage.RCodeSuccess && hdr.RCode != dnsmessage.RCodeNameError {
 		return ans, false, nil
 	}
 
@@ -622,12 +632,20 @@ func parseWireAnswer(raw []byte, expectedID uint16, fqdn string, qtype dnsmessag
 		if _, seen := validOwners[nextNorm]; seen {
 			return nil, false, fmt.Errorf("CNAME loop detected for %s", wantDomain)
 		}
+		ans.CNAMEChain = append(ans.CNAMEChain, wireCNAMEHop{
+			Owner:  toFQDNOrRoot(cur),
+			Target: toFQDNOrRoot(nextNorm),
+			TTL:    nextItem.ttl,
+		})
 		validOwners[nextNorm] = struct{}{}
 		ans.TerminalCNAME = nextItem.target
 		cur = nextNorm
 	}
 	if _, hasMore := cnames[cur]; hasMore {
 		return nil, false, fmt.Errorf("CNAME chain too deep for %s", wantDomain)
+	}
+	if hdr.RCode == dnsmessage.RCodeNameError {
+		return ans, false, nil
 	}
 
 	for _, item := range rawTXT {
@@ -790,6 +808,7 @@ func queryWireDNSWithTransport(
 	visited := map[string]struct{}{normalizeDomain(curFQDN): {}}
 	var hopMinTTL uint32
 	hasHopCNAME := false
+	var accumulatedCNAMEs []wireCNAMEHop
 
 	for hop := 0; hop <= maxWireCNAMEHops; hop++ {
 		if ctx.Err() != nil {
@@ -828,7 +847,8 @@ func queryWireDNSWithTransport(
 				continue
 			}
 			if ans.RCode == dnsmessage.RCodeNameError {
-				return nil, &wireNXDOMAINError{name: name}
+				chain := append(append([]wireCNAMEHop(nil), accumulatedCNAMEs...), ans.CNAMEChain...)
+				return nil, &wireNXDOMAINError{name: name, cnameChain: chain}
 			}
 			if ans.RCode == dnsmessage.RCodeSuccess {
 				hopAns = ans
@@ -847,6 +867,7 @@ func queryWireDNSWithTransport(
 				hopMinTTL = hopAns.CNAMEChainTTL
 				hasHopCNAME = true
 			}
+			accumulatedCNAMEs = append(accumulatedCNAMEs, hopAns.CNAMEChain...)
 			nextNorm := normalizeDomain(hopAns.TerminalCNAME)
 			if _, seen := visited[nextNorm]; seen {
 				return nil, fmt.Errorf("CNAME loop detected resolving %s", name)
@@ -854,6 +875,9 @@ func queryWireDNSWithTransport(
 			visited[nextNorm] = struct{}{}
 			curFQDN = toFQDNOrRoot(nextNorm)
 			continue
+		}
+		if len(accumulatedCNAMEs) > 0 {
+			hopAns.CNAMEChain = append(append([]wireCNAMEHop(nil), accumulatedCNAMEs...), hopAns.CNAMEChain...)
 		}
 		if hasHopCNAME {
 			for i := range hopAns.TXTTTL {
