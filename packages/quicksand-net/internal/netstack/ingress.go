@@ -377,6 +377,16 @@ func (m *IngressManager) add(spec IngressSpec, allowInternal bool) (IngressSpec,
 			releasePending()
 			return IngressSpec{}, fmt.Errorf("listen %s %s: %w", udpNet, bindAddr, err)
 		}
+		if parsedHost.IsUnspecified() {
+			if uc, ok := pc.(*net.UDPConn); ok {
+				if err := enableUDPPacketInfo(uc, parsedHost.Is6()); err != nil {
+					_ = pc.Close()
+					cancel()
+					releasePending()
+					return IngressSpec{}, fmt.Errorf("enable UDP packet info on %s %s: %w", udpNet, bindAddr, err)
+				}
+			}
+		}
 		if udpAddr, ok := pc.LocalAddr().(*net.UDPAddr); ok {
 			spec.HostPort = uint16(udpAddr.Port)
 			entry.spec.HostPort = spec.HostPort
@@ -545,19 +555,26 @@ func (m *IngressManager) isSourceAllowed(remote net.Addr, allowFrom []netip.Pref
 	switch a := remote.(type) {
 	case *net.TCPAddr:
 		if parsed, ok := netip.AddrFromSlice(a.IP); ok {
-			ip = parsed.Unmap()
+			ip = parsed
 		}
 	case *net.UDPAddr:
 		if parsed, ok := netip.AddrFromSlice(a.IP); ok {
-			ip = parsed.Unmap()
+			ip = parsed
 		}
 	default:
 		host, _, err := net.SplitHostPort(remote.String())
 		if err == nil {
 			if parsed, err := netip.ParseAddr(host); err == nil {
-				ip = parsed.Unmap()
+				ip = parsed
 			}
 		}
+	}
+	return m.isSourceIPAllowed(ip, allowFrom)
+}
+
+func (m *IngressManager) isSourceIPAllowed(ip netip.Addr, allowFrom []netip.Prefix) (netip.Addr, bool) {
+	if ip.IsValid() {
+		ip = ip.Unmap().WithZone("")
 	}
 	if len(allowFrom) == 0 {
 		return ip, true
@@ -690,18 +707,47 @@ func (m *IngressManager) serveUDP(
 		Addr: tcpip.AddrFrom4(guestIP.As4()),
 		Port: guestPort,
 	}
+	type udpSessionKey struct {
+		peerAP    netip.AddrPort
+		peerStr   string
+		localAddr netip.Addr
+		ifIndex   uint32
+	}
 	type udpSession struct {
 		guestConn    *gonet.UDPConn
 		start        time.Time
 		lastActivity atomic.Int64 // monotonic nanoseconds elapsed since start
 	}
 	var mu sync.Mutex
-	sessions := make(map[string]*udpSession)
+	sessions := make(map[udpSessionKey]*udpSession)
+
+	uc, isUDP := pc.(*net.UDPConn)
+	var oob []byte
+	if isUDP {
+		if laddr, ok := uc.LocalAddr().(*net.UDPAddr); ok && laddr.IP.IsUnspecified() {
+			oob = make([]byte, udpOOBBufSize)
+		}
+	}
 
 	buf := make([]byte, 65535)
 	var backoff time.Duration
 	for {
-		n, peerAddr, err := pc.ReadFrom(buf)
+		var (
+			n        int
+			peerAddr net.Addr
+			peerAP   netip.AddrPort
+			pktInfo  udpPacketInfo
+			err      error
+		)
+		if len(oob) > 0 {
+			var oobn int
+			n, oobn, _, peerAP, err = uc.ReadMsgUDPAddrPort(buf, oob)
+			if err == nil && oobn > 0 {
+				pktInfo = parseUDPPacketInfo(oob[:oobn])
+			}
+		} else {
+			n, peerAddr, err = pc.ReadFrom(buf)
+		}
 		if err != nil {
 			if entry.closed.Load() || errors.Is(err, net.ErrClosed) {
 				mu.Lock()
@@ -734,7 +780,22 @@ func (m *IngressManager) serveUDP(
 			continue
 		}
 		backoff = 0
-		srcIP, allowed := m.isSourceAllowed(peerAddr, allowFrom)
+		var (
+			srcIP   netip.Addr
+			allowed bool
+			key     udpSessionKey
+		)
+		if len(oob) > 0 {
+			srcIP, allowed = m.isSourceIPAllowed(peerAP.Addr(), allowFrom)
+			key = udpSessionKey{
+				peerAP:    peerAP,
+				localAddr: pktInfo.localAddr,
+				ifIndex:   pktInfo.ifIndex,
+			}
+		} else {
+			srcIP, allowed = m.isSourceAllowed(peerAddr, allowFrom)
+			key = udpSessionKey{peerStr: peerAddr.String()}
+		}
 		if !allowed {
 			m.policy.RecordEvent(NetworkEvent{
 				Direction: "ingress",
@@ -747,7 +808,6 @@ func (m *IngressManager) serveUDP(
 			})
 			continue
 		}
-		key := peerAddr.String()
 		mu.Lock()
 		sess, exists := sessions[key]
 		if !exists {
@@ -789,7 +849,7 @@ func (m *IngressManager) serveUDP(
 				Allowed:   true,
 				Reason:    "ingress allowed",
 			})
-			go func(k string, peer net.Addr, s *udpSession) {
+			go func(k udpSessionKey, peer net.Addr, peerAP netip.AddrPort, pktInfo udpPacketInfo, s *udpSession) {
 				defer func() {
 					mu.Lock()
 					if cur, ok := sessions[k]; ok && cur == s {
@@ -819,9 +879,9 @@ func (m *IngressManager) serveUDP(
 						return
 					}
 					s.lastActivity.Store(int64(time.Since(s.start)))
-					_, _ = pc.WriteTo(rbuf[:rn], peer)
+					writeUDPReply(pc, uc, rbuf[:rn], peer, peerAP, pktInfo)
 				}
-			}(key, peerAddr, sess)
+			}(key, peerAddr, peerAP, pktInfo, sess)
 		} else {
 			sess.lastActivity.Store(int64(time.Since(sess.start)))
 		}

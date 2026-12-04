@@ -9665,3 +9665,337 @@ func TestRound28Hardening(t *testing.T) {
 		}
 	})
 }
+
+func TestRound29Hardening(t *testing.T) {
+	// 1. Wildcard IPv4 UDP ingress preserves the contacted local destination IP as
+	//    the reply source address (so connected UDP clients targeting a non-default
+	//    host address do not discard replies) and keys sessions by (peer, localAddr, ifIndex).
+	t.Run("WildcardUDPIngressPreservesLocalDestinationAndSessionKey", func(t *testing.T) {
+		var targetIP netip.Addr
+		ifaces, err := net.Interfaces()
+		if err != nil {
+			t.Fatalf("net.Interfaces: %v", err)
+		}
+		canLoopbackReach := func(candidate netip.Addr) bool {
+			srv, serr := net.ListenPacket("udp4", net.JoinHostPort(candidate.String(), "0"))
+			if serr != nil {
+				return false
+			}
+			defer srv.Close()
+			cli, derr := net.DialUDP(
+				"udp4",
+				&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)},
+				srv.LocalAddr().(*net.UDPAddr),
+			)
+			if derr != nil {
+				return false
+			}
+			defer cli.Close()
+			_ = srv.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			if _, werr := cli.Write([]byte("p")); werr != nil {
+				return false
+			}
+			var b [8]byte
+			_, _, rerr := srv.ReadFrom(b[:])
+			return rerr == nil
+		}
+		pickCandidate := func(allowP2P bool) netip.Addr {
+			for _, ifi := range ifaces {
+				if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagLoopback != 0 {
+					continue
+				}
+				if !allowP2P && ifi.Flags&net.FlagPointToPoint != 0 {
+					continue
+				}
+				addrs, aerr := ifi.Addrs()
+				if aerr != nil {
+					continue
+				}
+				for _, a := range addrs {
+					ipnet, ok := a.(*net.IPNet)
+					if !ok {
+						continue
+					}
+					ip4 := ipnet.IP.To4()
+					if ip4 == nil {
+						continue
+					}
+					addr, ok := netip.AddrFromSlice(ip4)
+					if !ok || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsUnspecified() {
+						continue
+					}
+					if canLoopbackReach(addr) {
+						return addr
+					}
+				}
+			}
+			return netip.Addr{}
+		}
+		targetIP = pickCandidate(false)
+		if !targetIP.IsValid() {
+			targetIP = pickCandidate(true)
+		}
+		if !targetIP.IsValid() {
+			// Fallback to a secondary loopback address (e.g. Linux containers without a LAN NIC,
+			// or Windows hosts that isolate 127.0.0.1 from Ethernet interfaces): still exercises
+			// replying from a non-default local destination IP on a 0.0.0.0 wildcard socket.
+			altLo := netip.MustParseAddr("127.0.0.2")
+			if canLoopbackReach(altLo) {
+				targetIP = altLo
+			}
+		}
+		if !targetIP.IsValid() {
+			t.Skip("no secondary locally-reachable IPv4 address available on host")
+		}
+		nonLoopbackIP := targetIP
+
+		bpFalse := false
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r29-udp-token",
+			Policy: PolicyConfig{
+				DefaultEgress: "allow",
+				BlockPrivate:  &bpFalse,
+			},
+		}, EngineOptions{SkipQemuLink: true})
+		if err != nil {
+			t.Fatalf("StartEngine: %v", err)
+		}
+		defer eng.Close()
+
+		// Guest UDP echo server that echoes "<guestPeerAddr>|<payload>" so callers
+		// can verify distinct ingress sessions per destination address.
+		gs, cleanup := buildMockGuestStack(t, eng.ChEP)
+		defer cleanup()
+		guestAddr := tcpip.FullAddress{
+			NIC:  1,
+			Addr: tcpip.AddrFrom4(netip.MustParseAddr(DefaultGuestIP).As4()),
+			Port: 9290,
+		}
+		guestEcho, err := gonet.DialUDP(gs, &guestAddr, nil, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("guest DialUDP: %v", err)
+		}
+		defer guestEcho.Close()
+		go func() {
+			buf := make([]byte, 2048)
+			for {
+				n, peer, rerr := guestEcho.ReadFrom(buf)
+				if rerr != nil {
+					return
+				}
+				reply := fmt.Sprintf("%s|%s", peer.String(), string(buf[:n]))
+				_, _ = guestEcho.WriteTo([]byte(reply), peer)
+			}
+		}()
+
+		spec, err := eng.Ingress.Add(IngressSpec{
+			ID:        "udp-wildcard",
+			HostAddr:  "0.0.0.0",
+			HostPort:  0,
+			GuestPort: 9290,
+			Protocol:  "udp",
+			AllowFrom: []string{"0.0.0.0/0"},
+		})
+		if err != nil {
+			t.Fatalf("Ingress.Add wildcard UDP: %v", err)
+		}
+		defer func() { _ = eng.Ingress.Remove(spec.ID) }()
+
+		// 1a. Connected UDP client bound to 127.0.0.1 sending to the host's LAN IP.
+		//     Without IP_PKTINFO source preservation, macOS replies from 127.0.0.1
+		//     and the connected client discards the reply and times out.
+		connClient, err := net.DialUDP(
+			"udp4",
+			&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)},
+			&net.UDPAddr{IP: nonLoopbackIP.AsSlice(), Port: int(spec.HostPort)},
+		)
+		if err != nil {
+			t.Fatalf("DialUDP lo->LAN(%s): %v", nonLoopbackIP, err)
+		}
+		defer connClient.Close()
+		_ = connClient.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := connClient.Write([]byte("connected-lan")); err != nil {
+			t.Fatalf("connClient Write: %v", err)
+		}
+		resp := make([]byte, 256)
+		n, err := connClient.Read(resp)
+		if err != nil {
+			t.Fatalf("connected UDP client (127.0.0.1 -> %s:%d) failed to receive reply (wrong reply source IP?): %v", nonLoopbackIP, spec.HostPort, err)
+		}
+		if !strings.HasSuffix(string(resp[:n]), "|connected-lan") {
+			t.Fatalf("unexpected connected reply %q", string(resp[:n]))
+		}
+
+		// 1b. Single unconnected client socket (same peer IP:port) sending to BOTH
+		//     127.0.0.1 and nonLoopbackIP must receive replies from the respective
+		//     contacted destination IP AND use distinct guest UDP sessions.
+		unconn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatalf("ListenUDP: %v", err)
+		}
+		defer unconn.Close()
+		_ = unconn.SetDeadline(time.Now().Add(2 * time.Second))
+
+		sendAndRecv := func(dstIP netip.Addr, msg string) (srcIP netip.Addr, guestPeer string) {
+			t.Helper()
+			dst := &net.UDPAddr{IP: dstIP.AsSlice(), Port: int(spec.HostPort)}
+			if _, werr := unconn.WriteToUDP([]byte(msg), dst); werr != nil {
+				t.Fatalf("WriteToUDP(%s): %v", dstIP, werr)
+			}
+			rbuf := make([]byte, 256)
+			rn, from, rerr := unconn.ReadFromUDPAddrPort(rbuf)
+			if rerr != nil {
+				t.Fatalf("ReadFromUDPAddrPort(%s): %v", dstIP, rerr)
+			}
+			parts := strings.SplitN(string(rbuf[:rn]), "|", 2)
+			if len(parts) != 2 || parts[1] != msg {
+				t.Fatalf("unexpected echo from %v: %q", from, string(rbuf[:rn]))
+			}
+			return from.Addr().Unmap(), parts[0]
+		}
+
+		loIP := netip.MustParseAddr("127.0.0.1")
+		gotSrcLo, guestPeerLo := sendAndRecv(loIP, "via-lo")
+		if gotSrcLo != loIP {
+			t.Fatalf("reply source for loopback request = %v, want %v", gotSrcLo, loIP)
+		}
+		gotSrcLAN, guestPeerLAN := sendAndRecv(nonLoopbackIP, "via-lan")
+		if gotSrcLAN != nonLoopbackIP {
+			t.Fatalf("reply source for LAN request = %v, want %v", gotSrcLAN, nonLoopbackIP)
+		}
+		if guestPeerLo == guestPeerLAN {
+			t.Fatalf("same peer contacting %v and %v reused guest session %q; session key must include destination address", loIP, nonLoopbackIP, guestPeerLo)
+		}
+		gotSrcLAN2, guestPeerLAN2 := sendAndRecv(nonLoopbackIP, "via-lan-2")
+		if gotSrcLAN2 != nonLoopbackIP {
+			t.Fatalf("second reply source for LAN request = %v, want %v", gotSrcLAN2, nonLoopbackIP)
+		}
+		if guestPeerLAN2 != guestPeerLAN {
+			t.Fatalf("repeated request to %v did not reuse session (%q vs %q)", nonLoopbackIP, guestPeerLAN2, guestPeerLAN)
+		}
+	})
+
+	// 2. Wildcard IPv6 UDP ingress works end-to-end, zoned link-local peers match
+	//    CIDR allow_from rules, and pktinfo marshal/parse guards unusable sources.
+	t.Run("WildcardUDPIPv6AndPacketInfoGuards", func(t *testing.T) {
+		if isUsableUDPReplySource(netip.Addr{}) ||
+			isUsableUDPReplySource(netip.MustParseAddr("0.0.0.0")) ||
+			isUsableUDPReplySource(netip.MustParseAddr("255.255.255.255")) ||
+			isUsableUDPReplySource(netip.MustParseAddr("224.0.0.1")) ||
+			isUsableUDPReplySource(netip.MustParseAddr("::")) ||
+			isUsableUDPReplySource(netip.MustParseAddr("ff02::1")) {
+			t.Fatal("isUsableUDPReplySource accepted an invalid/unspecified/broadcast/multicast address")
+		}
+		if !isUsableUDPReplySource(netip.MustParseAddr("192.0.2.1")) ||
+			!isUsableUDPReplySource(netip.MustParseAddr("2001:db8::1")) {
+			t.Fatal("isUsableUDPReplySource rejected a valid unicast address")
+		}
+
+		// Round-trip marshal -> parse for unicast IPv4 and IPv6 on supported OSes.
+		v4Info := udpPacketInfo{localAddr: netip.MustParseAddr("192.0.2.10"), ifIndex: 3}
+		if oob, _ := marshalUDPPacketInfo(v4Info, netip.MustParseAddrPort("192.0.2.20:1234")); len(oob) > 0 {
+			parsed := parseUDPPacketInfo(oob)
+			if parsed.localAddr != v4Info.localAddr {
+				t.Fatalf("IPv4 pktinfo round-trip localAddr = %v, want %v", parsed.localAddr, v4Info.localAddr)
+			}
+		}
+		v6Info := udpPacketInfo{localAddr: netip.MustParseAddr("fe80::1"), ifIndex: 5}
+		if oob, usedIf := marshalUDPPacketInfo(v6Info, netip.MustParseAddrPort("[fe80::2]:1234")); len(oob) > 0 {
+			if !usedIf {
+				t.Fatalf("expected link-local IPv6 pktinfo to include interface scope")
+			}
+			parsed := parseUDPPacketInfo(oob)
+			if parsed.localAddr != v6Info.localAddr || parsed.ifIndex != v6Info.ifIndex {
+				t.Fatalf("IPv6 link-local pktinfo round-trip = %+v, want %+v", parsed, v6Info)
+			}
+		}
+
+		// Zoned IPv6 link-local peer must still match CIDR allow_from prefixes.
+		pol, err := NewPolicyEngine(PolicyConfig{DefaultEgress: "allow"})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		im := &IngressManager{policy: pol}
+		llPeer := netip.MustParseAddr("fe80::1%lo0")
+		srcIP, ok := im.isSourceIPAllowed(llPeer, []netip.Prefix{netip.MustParsePrefix("fe80::/10")})
+		if !ok || srcIP != netip.MustParseAddr("fe80::1") {
+			t.Fatalf("isSourceIPAllowed(%v, fe80::/10) = (%v, %v), want (fe80::1, true)", llPeer, srcIP, ok)
+		}
+
+		// End-to-end wildcard IPv6 UDP ingress over ::1 (if host supports IPv6).
+		probe6, perr := net.ListenPacket("udp6", "[::]:0")
+		if perr != nil {
+			t.Skipf("IPv6 wildcard listen unavailable: %v", perr)
+		}
+		_ = probe6.Close()
+
+		bpFalse := false
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r29-udp6-token",
+			Policy: PolicyConfig{
+				DefaultEgress: "allow",
+				BlockPrivate:  &bpFalse,
+			},
+		}, EngineOptions{SkipQemuLink: true})
+		if err != nil {
+			t.Fatalf("StartEngine: %v", err)
+		}
+		defer eng.Close()
+
+		gs, cleanup := buildMockGuestStack(t, eng.ChEP)
+		defer cleanup()
+		guestAddr := tcpip.FullAddress{
+			NIC:  1,
+			Addr: tcpip.AddrFrom4(netip.MustParseAddr(DefaultGuestIP).As4()),
+			Port: 9291,
+		}
+		guestEcho, err := gonet.DialUDP(gs, &guestAddr, nil, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("guest DialUDP: %v", err)
+		}
+		defer guestEcho.Close()
+		go func() {
+			buf := make([]byte, 2048)
+			for {
+				n, peer, rerr := guestEcho.ReadFrom(buf)
+				if rerr != nil {
+					return
+				}
+				_, _ = guestEcho.WriteTo(buf[:n], peer)
+			}
+		}()
+
+		spec, err := eng.Ingress.Add(IngressSpec{
+			ID:        "udp6-wildcard",
+			HostAddr:  "::",
+			HostPort:  0,
+			GuestPort: 9291,
+			Protocol:  "udp",
+			AllowFrom: []string{"::/0"},
+		})
+		if err != nil {
+			t.Fatalf("Ingress.Add wildcard IPv6 UDP: %v", err)
+		}
+		defer func() { _ = eng.Ingress.Remove(spec.ID) }()
+
+		c6, err := net.DialUDP("udp6", nil, &net.UDPAddr{IP: net.IPv6loopback, Port: int(spec.HostPort)})
+		if err != nil {
+			t.Fatalf("DialUDP ::1: %v", err)
+		}
+		defer c6.Close()
+		_ = c6.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := c6.Write([]byte("hello-v6-wildcard")); err != nil {
+			t.Fatalf("c6 Write: %v", err)
+		}
+		rbuf := make([]byte, 64)
+		rn, err := c6.Read(rbuf)
+		if err != nil {
+			t.Fatalf("c6 Read: %v", err)
+		}
+		if string(rbuf[:rn]) != "hello-v6-wildcard" {
+			t.Fatalf("unexpected v6 echo %q", string(rbuf[:rn]))
+		}
+	})
+}
