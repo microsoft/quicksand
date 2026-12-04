@@ -633,13 +633,13 @@ func (m *IngressManager) serveUDP(
 			})
 			go func(k string, peer net.Addr, s *udpSession) {
 				defer func() {
-					entry.untrackConn(s.guestConn)
-					_ = s.guestConn.Close()
 					mu.Lock()
 					if cur, ok := sessions[k]; ok && cur == s {
 						delete(sessions, k)
 					}
 					mu.Unlock()
+					entry.untrackConn(s.guestConn)
+					_ = s.guestConn.Close()
 				}()
 				rbuf := make([]byte, 65535)
 				for {
@@ -647,10 +647,17 @@ func (m *IngressManager) serveUDP(
 					rn, err := s.guestConn.Read(rbuf)
 					if err != nil {
 						if ne, ok := err.(net.Error); ok && ne.Timeout() {
+							mu.Lock()
 							last := time.Unix(0, s.lastActivity.Load())
 							if time.Since(last) < defaultUDPIdleTimeout {
+								mu.Unlock()
 								continue
 							}
+							if cur, ok := sessions[k]; ok && cur == s {
+								delete(sessions, k)
+							}
+							mu.Unlock()
+							return
 						}
 						return
 					}

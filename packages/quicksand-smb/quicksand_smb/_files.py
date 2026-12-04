@@ -148,41 +148,19 @@ FILE_OVERWRITTEN = 0x00000003
 
 _DEFAULT_GLOBAL_MAX_OPEN_FDS_CAP = 2048
 _DEFAULT_SERVER_MAX_OPEN_FDS_CAP = 256
-_MIN_GLOBAL_OPEN_FDS_BUDGET = 32
-_MIN_SERVER_OPEN_FDS_BUDGET = 16
-_TARGET_NOFILE_SOFT_LIMIT = 4096
 DEFAULT_MAX_HANDLES_PER_SESSION = 1024
 
 
-def _raise_nofile_soft_limit(target: int = _TARGET_NOFILE_SOFT_LIMIT) -> int | None:
-    """Best-effort bump of RLIMIT_NOFILE soft limit (never raises hard limit)."""
-    try:
-        import resource
-
-        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-        if soft == resource.RLIM_INFINITY or soft >= target:
-            return soft
-        new_soft = target if hard == resource.RLIM_INFINITY else min(hard, target)
-        if new_soft > soft:
-            resource.setrlimit(resource.RLIMIT_NOFILE, (new_soft, hard))
-            return new_soft
-        return soft
-    except (ImportError, OSError, ValueError):
-        return None
-
-
 def _default_max_open_fds() -> int:
-    """Compute a process-wide SMB open-FD budget leaving headroom for the host process."""
+    """Compute a process-wide SMB open-FD budget leaving >=50% headroom for the host."""
     try:
         import resource
 
         soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         if soft > 0 and soft != resource.RLIM_INFINITY:
-            # Reserve at least 50% of the process soft limit for host application I/O.
-            return min(
-                _DEFAULT_GLOBAL_MAX_OPEN_FDS_CAP,
-                max(_MIN_GLOBAL_OPEN_FDS_BUDGET, soft // 2),
-            )
+            # Strictly reserve at least 50% of the finite soft limit for host
+            # application I/O without mutating process-wide RLIMIT_NOFILE.
+            return min(_DEFAULT_GLOBAL_MAX_OPEN_FDS_CAP, max(1, soft // 2))
     except (ImportError, OSError, ValueError):
         # RLIMIT_NOFILE is unavailable on Windows or restricted platforms; fall back to default cap.
         return _DEFAULT_GLOBAL_MAX_OPEN_FDS_CAP
@@ -192,10 +170,7 @@ def _default_max_open_fds() -> int:
 def _default_server_max_open_fds() -> int:
     """Compute a per-sandbox SMB open-FD cap so one sandbox cannot starve peers."""
     global_cap = _default_max_open_fds()
-    return min(
-        _DEFAULT_SERVER_MAX_OPEN_FDS_CAP,
-        max(_MIN_SERVER_OPEN_FDS_BUDGET, global_cap // 2),
-    )
+    return min(_DEFAULT_SERVER_MAX_OPEN_FDS_CAP, max(1, global_cap // 2))
 
 
 class OpenFileBudget:
@@ -253,7 +228,6 @@ _GLOBAL_FD_BUDGET = OpenFileBudget()
 
 def create_server_fd_budget(limit: int | None = None) -> OpenFileBudget:
     """Create a per-sandbox FD budget bounded by both its own cap and the global budget."""
-    _raise_nofile_soft_limit()
     return OpenFileBudget(
         limit=limit,
         parent=_GLOBAL_FD_BUDGET,
@@ -561,7 +535,8 @@ def handle_create(
                 flags |= os.O_CREAT | os.O_EXCL
                 action = FILE_CREATED
             elif create_disposition in (FILE_OPEN_IF, FILE_OVERWRITE_IF, FILE_SUPERSEDE):
-                flags |= os.O_CREAT
+                if not share_readonly:
+                    flags |= os.O_CREAT
                 if not target_exists:
                     action = FILE_CREATED
                 elif needs_truncate:
@@ -578,6 +553,8 @@ def handle_create(
             except FileExistsError:
                 return build_error_response(req.header, STATUS_OBJECT_NAME_COLLISION)
             except FileNotFoundError:
+                if create_disposition == FILE_OPEN_IF and share_readonly:
+                    return build_error_response(req.header, STATUS_ACCESS_DENIED)
                 if create_disposition in (FILE_OPEN, FILE_OVERWRITE):
                     return build_error_response(req.header, STATUS_OBJECT_NAME_NOT_FOUND)
                 return build_error_response(req.header, STATUS_OBJECT_PATH_NOT_FOUND)

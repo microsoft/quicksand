@@ -200,7 +200,8 @@ class TestQuickSandboxPackaging:
         with pytest.raises(RuntimeError, match="PT_DYNAMIC"):
             hb._adjust_linux_wheel_tag(dyn_table, "amd64", {})
 
-        # Verify scripts/ci/filter_deps_platform.py accepts compound Linux tags and macOS >=11.
+        # Verify scripts/ci/filter_deps_platform.py validates full interpreter/platform
+        # tag compatibility and never lets an incompatible platform wheel delete an `any` stub.
         fp_spec = importlib.util.spec_from_file_location(
             "filter_deps_platform",
             repo_root / "scripts" / "ci" / "filter_deps_platform.py",
@@ -209,10 +210,88 @@ class TestQuickSandboxPackaging:
         fp = importlib.util.module_from_spec(fp_spec)
         fp_spec.loader.exec_module(fp)
 
-        linux_x64 = fp._PLATFORM_TAG_PATTERNS[("Linux", "x86_64")]
-        assert fp._platform_matches("manylinux_2_17_x86_64.musllinux_1_1_x86_64", linux_x64)
-        assert not fp._platform_matches("manylinux_2_17_aarch64.musllinux_1_1_aarch64", linux_x64)
+        # Glibc Linux x86_64: compound manylinux+musllinux kept; musllinux-only & aarch64 rejected.
+        glibc_x64_tags = frozenset(
+            {
+                ("py3", "none", "manylinux_2_17_x86_64"),
+                ("py3", "none", "linux_x86_64"),
+                ("py3", "none", "any"),
+            }
+        )
+        assert fp._wheel_is_compatible(
+            "py3",
+            "none",
+            "manylinux_2_17_x86_64.musllinux_1_1_x86_64",
+            supported_tags=glibc_x64_tags,
+        )
+        assert not fp._wheel_is_compatible(
+            "py3",
+            "none",
+            "manylinux_2_17_aarch64.musllinux_1_1_aarch64",
+            supported_tags=glibc_x64_tags,
+        )
+        assert not fp._wheel_is_compatible(
+            "py3", "none", "musllinux_1_1_x86_64", supported_tags=glibc_x64_tags
+        )
 
-        darwin_arm = fp._PLATFORM_TAG_PATTERNS[("Darwin", "arm64")]
-        assert fp._platform_matches("macosx_12_0_arm64", darwin_arm)
-        assert not fp._platform_matches("macosx_10_13_x86_64", darwin_arm)
+        # Fallback matcher (when `packaging` is absent) also rejects musl-on-glibc and newer macOS.
+        assert fp._fallback_platform_matches(
+            "manylinux_2_17_x86_64.musllinux_1_1_x86_64",
+            system="Linux",
+            machine="x86_64",
+            linux_libc=("glibc", (2, 35)),
+        )
+        assert not fp._fallback_platform_matches(
+            "musllinux_1_1_x86_64",
+            system="Linux",
+            machine="x86_64",
+            linux_libc=("glibc", (2, 35)),
+        )
+        assert fp._fallback_platform_matches(
+            "macosx_12_0_arm64",
+            system="Darwin",
+            machine="arm64",
+            darwin_version=(15, 0),
+        )
+        assert not fp._fallback_platform_matches(
+            "macosx_26_0_arm64",
+            system="Darwin",
+            machine="arm64",
+            darwin_version=(15, 0),
+        )
+        assert not fp._fallback_platform_matches(
+            "macosx_10_13_x86_64",
+            system="Darwin",
+            machine="arm64",
+            darwin_version=(15, 0),
+        )
+
+        # End-to-end directory filter: an incompatible newer macOS wheel or musllinux-only
+        # wheel must be removed and MUST preserve the compatible `any` fallback wheel.
+        mac_deps = tmp_path / "mac_deps"
+        mac_deps.mkdir()
+        (mac_deps / "pkg_future-1.0.0-py3-none-macosx_26_0_arm64.whl").write_bytes(b"")
+        (mac_deps / "pkg_future-1.0.0-py3-none-any.whl").write_bytes(b"")
+        (mac_deps / "pkg_ok-1.0.0-py3-none-macosx_12_0_arm64.whl").write_bytes(b"")
+        (mac_deps / "pkg_ok-1.0.0-py3-none-any.whl").write_bytes(b"")
+        mac15_tags = frozenset(
+            {
+                ("py3", "none", "macosx_12_0_arm64"),
+                ("py3", "none", "macosx_15_0_arm64"),
+                ("py3", "none", "any"),
+            }
+        )
+        fp.filter_deps_dir(mac_deps, supported_tags=mac15_tags)
+        assert sorted(p.name for p in mac_deps.glob("*.whl")) == [
+            "pkg_future-1.0.0-py3-none-any.whl",
+            "pkg_ok-1.0.0-py3-none-macosx_12_0_arm64.whl",
+        ]
+
+        glibc_deps = tmp_path / "glibc_deps"
+        glibc_deps.mkdir()
+        (glibc_deps / "pkg_musl-1.0.0-py3-none-musllinux_1_1_x86_64.whl").write_bytes(b"")
+        (glibc_deps / "pkg_musl-1.0.0-py3-none-any.whl").write_bytes(b"")
+        fp.filter_deps_dir(glibc_deps, supported_tags=glibc_x64_tags)
+        assert sorted(p.name for p in glibc_deps.glob("*.whl")) == [
+            "pkg_musl-1.0.0-py3-none-any.whl",
+        ]

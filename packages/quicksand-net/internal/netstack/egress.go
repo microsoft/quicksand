@@ -34,6 +34,7 @@ const (
 	httpResponseHeaderTimeout   = 30 * time.Second
 	httpResponseBodyIdleTimeout = 60 * time.Second
 	httpExpectContinueTimeout   = 1 * time.Second
+	defaultUpstreamDialTimeout  = 15 * time.Second
 	maxHTTPResponseHeaderBytes  = 64 * 1024
 	maxHTTPInterimResponses     = 8
 	nat64ProbeTimeout           = 2 * time.Second
@@ -140,6 +141,7 @@ type EgressHandler struct {
 	guestSubnet             netip.Prefix
 	guestForwards           map[guestFwdKey]GuestForward
 	dialCtx                 DialContextFunc
+	upstreamDialTimeout     time.Duration
 	expectContinueTimeout   time.Duration
 	requestBodyIdleTimeout  time.Duration
 	responseBodyIdleTimeout time.Duration
@@ -169,6 +171,7 @@ type EgressOptions struct {
 	MaxSMBFwdFlows          int
 	GuestSubnet             netip.Prefix
 	DialContext             DialContextFunc
+	UpstreamDialTimeout     time.Duration
 	ExpectContinueTimeout   time.Duration
 	RequestBodyIdleTimeout  time.Duration
 	ResponseBodyIdleTimeout time.Duration
@@ -214,6 +217,10 @@ func NewEgressHandler(
 	if bodyIdleTimeout <= 0 {
 		bodyIdleTimeout = httpResponseBodyIdleTimeout
 	}
+	upstreamDialTimeout := opt.UpstreamDialTimeout
+	if upstreamDialTimeout <= 0 {
+		upstreamDialTimeout = defaultUpstreamDialTimeout
+	}
 	guestSubnet := opt.GuestSubnet
 	if !guestSubnet.IsValid() {
 		if defaultIP, err := netip.ParseAddr(DefaultGuestIP); err == nil {
@@ -242,6 +249,7 @@ func NewEgressHandler(
 		guestSubnet:             guestSubnet,
 		guestForwards:           fwdMap,
 		dialCtx:                 dialFn,
+		upstreamDialTimeout:     upstreamDialTimeout,
 		expectContinueTimeout:   expectTimeout,
 		requestBodyIdleTimeout:  reqBodyIdleTimeout,
 		responseBodyIdleTimeout: bodyIdleTimeout,
@@ -1226,6 +1234,8 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 
 	var lastDialErr error
 	portStr := strconv.Itoa(int(port))
+	attemptCtx, cancelAttempt := context.WithTimeout(dialCtx, h.upstreamDialTimeout)
+	defer cancelAttempt()
 	for _, ip := range cidrCandidates {
 		if dialCtx.Err() != nil {
 			h.policy.RecordEvent(NetworkEvent{
@@ -1238,7 +1248,26 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 			})
 			return true
 		}
-		h.ensureNAT64Discovery(dialCtx, []netip.Addr{ip})
+		if attemptCtx.Err() != nil {
+			lastDialErr = attemptCtx.Err()
+			break
+		}
+		h.ensureNAT64Discovery(attemptCtx, []netip.Addr{ip})
+		if dialCtx.Err() != nil {
+			h.policy.RecordEvent(NetworkEvent{
+				Direction: "egress",
+				Protocol:  "tcp",
+				Target:    domain,
+				Port:      port,
+				Allowed:   false,
+				Reason:    "revoked by concurrent policy update",
+			})
+			return true
+		}
+		if attemptCtx.Err() != nil {
+			lastDialErr = attemptCtx.Err()
+			break
+		}
 		if h.isGuestSubnetCandidate(ip) {
 			blockedReason = "resolved IP falls inside reserved guest virtual subnet"
 			continue
@@ -1264,7 +1293,7 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 			})
 			return true
 		}
-		upstream, derr := h.dialCtx(dialCtx, "tcp", net.JoinHostPort(ip.String(), portStr))
+		upstream, derr := h.dialCtx(attemptCtx, "tcp", net.JoinHostPort(ip.String(), portStr))
 		if derr != nil {
 			if dialCtx.Err() != nil {
 				h.policy.RecordEvent(NetworkEvent{
@@ -1278,8 +1307,12 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 				return true
 			}
 			lastDialErr = derr
+			if attemptCtx.Err() != nil {
+				break
+			}
 			continue
 		}
+		cancelAttempt()
 		defer upstream.Close()
 		if !flow.attachUpstream(upstream, ip) || !h.isFlowAllowed(flow) {
 			h.policy.RecordEvent(NetworkEvent{
@@ -1347,7 +1380,7 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 // persistent (keep-alive) and pipelined connections on port 80, both for fake-IP
 // domain flows (expectedDomain != "") and direct-IP flows under domain-deny policies.
 func (h *EgressHandler) proxyInspectedHTTP(
-	guestConn *gonet.TCPConn,
+	guestConn net.Conn,
 	expectedDomain string,
 	directIP netip.Addr,
 	dstPort uint16,
@@ -1777,7 +1810,7 @@ func (h *EgressHandler) proxyInspectedHTTP(
 					// Unblock a guest waiting for 100 Continue when the origin is
 					// slow or ignores Expect: 100-continue; suppress any late real
 					// 100 Continue subsequently returned by the origin.
-					if _, werr := io.WriteString(guestConn, "HTTP/1.1 100 Continue\r\n\r\n"); werr != nil {
+					if werr := h.writeBoundedToGuest(guestConn, []byte("HTTP/1.1 100 Continue\r\n\r\n")); werr != nil {
 						abortConn()
 						return
 					}
@@ -1821,13 +1854,7 @@ func (h *EgressHandler) proxyInspectedHTTP(
 					}
 					isDuplicateContinue := r.StatusCode == http.StatusContinue && sentContinue
 					if !isDuplicateContinue {
-						interimWriter := &idleDeadlineWriter{
-							conn:    guestConn,
-							timeout: h.responseBodyIdleTimeout,
-						}
-						_, werr := interimWriter.Write(msg.rawHdr)
-						_ = guestConn.SetWriteDeadline(time.Time{})
-						if werr != nil {
+						if werr := h.writeBoundedToGuest(guestConn, msg.rawHdr); werr != nil {
 							abortConn()
 							_ = r.Body.Close()
 							return
@@ -1981,7 +2008,9 @@ func (h *EgressHandler) proxyInspectedHTTP(
 
 		if wantClose {
 			if writeErr == nil && !guestAborted.Load() {
-				_ = guestConn.CloseWrite()
+				if cw, ok := guestConn.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
 			}
 			if bodyStarted && !uploadFinished {
 				// Cancel any stalled upload without draining unread guest bytes.
@@ -2442,11 +2471,24 @@ func (h *EgressHandler) dialDomainSafe(
 	var blockedReason string
 	attempted := false
 	portStr := strconv.Itoa(int(port))
+	attemptCtx, cancelAttempt := context.WithTimeout(ctx, h.upstreamDialTimeout)
+	defer cancelAttempt()
 	for _, ip := range candidates {
 		if ctx.Err() != nil {
 			return nil, netip.Addr{}, "revoked by concurrent policy update", ctx.Err()
 		}
-		h.ensureNAT64Discovery(ctx, []netip.Addr{ip})
+		if attemptCtx.Err() != nil {
+			lastErr = attemptCtx.Err()
+			break
+		}
+		h.ensureNAT64Discovery(attemptCtx, []netip.Addr{ip})
+		if ctx.Err() != nil {
+			return nil, netip.Addr{}, "revoked by concurrent policy update", ctx.Err()
+		}
+		if attemptCtx.Err() != nil {
+			lastErr = attemptCtx.Err()
+			break
+		}
 		if h.isGuestSubnetCandidate(ip) {
 			blockedReason = "resolved IP falls inside reserved guest virtual subnet"
 			continue
@@ -2474,7 +2516,7 @@ func (h *EgressHandler) dialDomainSafe(
 			return nil, netip.Addr{}, "revoked by concurrent policy update", errors.New("revoked by concurrent policy update")
 		}
 		attempted = true
-		conn, err := h.dialCtx(ctx, network, net.JoinHostPort(ip.String(), portStr))
+		conn, err := h.dialCtx(attemptCtx, network, net.JoinHostPort(ip.String(), portStr))
 		if err == nil {
 			return conn, ip, dec.Reason, nil
 		}
@@ -2483,14 +2525,30 @@ func (h *EgressHandler) dialDomainSafe(
 			return nil, netip.Addr{}, "revoked by concurrent policy update", ctx.Err()
 		}
 		lastErr = err
+		if attemptCtx.Err() != nil {
+			break
+		}
 	}
 	if !attempted {
+		if lastErr != nil {
+			return nil, netip.Addr{}, fmt.Sprintf("dial failed: %v", lastErr), lastErr
+		}
 		if blockedReason == "" {
 			blockedReason = "no allowed upstream IPs"
 		}
 		return nil, netip.Addr{}, blockedReason, fmt.Errorf("%s", blockedReason)
 	}
 	return nil, netip.Addr{}, fmt.Sprintf("dial failed: %v", lastErr), lastErr
+}
+
+func (h *EgressHandler) writeBoundedToGuest(guestConn net.Conn, data []byte) error {
+	w := &idleDeadlineWriter{
+		conn:    guestConn,
+		timeout: h.responseBodyIdleTimeout,
+	}
+	_, err := w.Write(data)
+	_ = guestConn.SetWriteDeadline(time.Time{})
+	return err
 }
 
 func tcpipAddrToNetip(addr tcpip.Address) (netip.Addr, bool) {

@@ -25,10 +25,19 @@ class NetworkController:
 
     @property
     def policy(self) -> NetworkPolicy:
-        """The currently active :class:`NetworkPolicy`."""
+        """The currently active :class:`NetworkPolicy`.
+
+        Raises :class:`RuntimeError` if a prior update did not receive a
+        definitive response from ``quicksand-net``; await
+        :meth:`refresh_policy` or :meth:`update` to reconcile.
+        """
         if self._sandbox._netstack is not None:
             return self._sandbox._netstack.policy
         return self._sandbox.config.network
+
+    async def refresh_policy(self) -> NetworkPolicy:
+        """Query ``quicksand-net`` and reconcile local policy state (read-only)."""
+        return await self._require_netstack().refresh_policy()
 
     async def update(self, policy: NetworkPolicy) -> None:
         """Replace active egress rules (revoking disallowed flows) and reconcile policy ingress."""

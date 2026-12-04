@@ -1194,3 +1194,84 @@ class TestInProcessHardening:
             quicksand_smb.logger.setLevel(old_level)
 
         assert len(responses) == 1
+
+    def test_readonly_file_open_if_toctou_does_not_create_host_file(self, tmp_path):
+        """FILE_OPEN_IF on a read-only share never passes O_CREAT if target vanishes post-stat."""
+        from quicksand_smb._files import FILE_OPEN_IF, HandleManager, OpenFileBudget, handle_create
+        from quicksand_smb._protocol import SMBRequest, parse_header
+        from quicksand_smb._status import STATUS_ACCESS_DENIED
+
+        target = tmp_path / "vanish.txt"
+        target.write_text("before")
+        hm = HandleManager(fd_budget=OpenFileBudget(limit=4))
+
+        name_bytes = "vanish.txt".encode("utf-16-le")
+        hdr = _smb_header(Command.CREATE)
+        body = (
+            struct.pack(
+                "<HBBIqQIIIIIHHII",
+                57,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0x00120089,  # FILE_GENERIC_READ
+                0,
+                0,
+                FILE_OPEN_IF,
+                0,
+                64 + 56,
+                len(name_bytes),
+                0,
+                0,
+            )
+            + name_bytes
+        )
+        req = SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body)
+
+        real_open = os.open
+        seen_flags: list[int] = []
+
+        def _vanishing_open(path: str, flags: int, mode: int = 0o777):
+            seen_flags.append(flags)
+            # Simulate host deleting the file between stat() and os.open().
+            target.unlink(missing_ok=True)
+            return real_open(path, flags, mode)
+
+        try:
+            with patch("quicksand_smb._files.os.open", side_effect=_vanishing_open):
+                resp = handle_create(req, tmp_path, True, hm, 1)
+            assert struct.unpack_from("<I", resp, 8)[0] == STATUS_ACCESS_DENIED
+            assert seen_flags and (seen_flags[0] & os.O_CREAT) == 0
+            assert not target.exists()
+            assert hm.fd_budget.in_use == 0
+        finally:
+            hm.close_all()
+
+    def test_fd_budget_does_not_mutate_rlimit_and_respects_low_hard_limit(self):
+        """create_server_fd_budget never mutates RLIMIT_NOFILE and caps budgets <= 50% of soft."""
+        import resource
+
+        from quicksand_smb._files import (
+            _default_max_open_fds,
+            _default_server_max_open_fds,
+            create_server_fd_budget,
+        )
+
+        with (
+            patch.object(resource, "setrlimit", side_effect=AssertionError("must not mutate")),
+            patch.object(resource, "getrlimit", return_value=(32, 32)),
+        ):
+            budget = create_server_fd_budget()
+            assert _default_max_open_fds() == 16
+            assert _default_server_max_open_fds() == 8
+            assert budget.limit == 8
+
+        with patch.object(resource, "getrlimit", return_value=(8, 8)):
+            assert _default_max_open_fds() == 4
+            assert _default_server_max_open_fds() == 2
+
+        with patch.object(resource, "getrlimit", return_value=(256, 4096)):
+            assert _default_max_open_fds() == 128
+            assert _default_server_max_open_fds() == 64

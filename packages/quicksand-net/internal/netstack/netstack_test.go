@@ -5373,3 +5373,411 @@ func TestRound13Hardening(t *testing.T) {
 		}
 	})
 }
+
+type r14RawTXTResolver struct {
+	stubResolver
+	txtSegments map[string][][]string
+}
+
+func (r *r14RawTXTResolver) LookupTXT(_ context.Context, name string) ([]string, error) {
+	segs := r.txtSegments[normalizeDomain(name)]
+	out := make([]string, len(segs))
+	for i, s := range segs {
+		out[i] = strings.Join(s, "")
+	}
+	return out, nil
+}
+func (r *r14RawTXTResolver) LookupTXTSegments(_ context.Context, name string) ([][]string, error) {
+	return r.txtSegments[normalizeDomain(name)], nil
+}
+func (r *r14RawTXTResolver) LookupMX(_ context.Context, _ string) ([]*net.MX, error) { return nil, nil }
+func (r *r14RawTXTResolver) LookupSRV(_ context.Context, _, _, _ string) (string, []*net.SRV, error) {
+	return "", nil, nil
+}
+func (r *r14RawTXTResolver) LookupNS(_ context.Context, _ string) ([]*net.NS, error) { return nil, nil }
+func (r *r14RawTXTResolver) LookupCNAME(_ context.Context, host string) (string, error) {
+	return host, nil
+}
+func (r *r14RawTXTResolver) LookupAddr(_ context.Context, _ string) ([]string, error) {
+	return nil, nil
+}
+
+// r14WriteStallConn serves an initial HTTP request on Read while stalling Write
+// until SetWriteDeadline expires, verifying bounded synthetic 100 Continue writes.
+type r14WriteStallConn struct {
+	reader        *bytes.Reader
+	mu            sync.Mutex
+	writeDeadline time.Time
+	writeErrs     int
+	closed        chan struct{}
+	closeOnce     sync.Once
+}
+
+func newR14WriteStallConn(req string) *r14WriteStallConn {
+	return &r14WriteStallConn{
+		reader: bytes.NewReader([]byte(req)),
+		closed: make(chan struct{}),
+	}
+}
+
+func (c *r14WriteStallConn) Read(p []byte) (int, error) {
+	if c.reader.Len() > 0 {
+		return c.reader.Read(p)
+	}
+	<-c.closed
+	return 0, io.EOF
+}
+
+func (c *r14WriteStallConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	dl := c.writeDeadline
+	c.mu.Unlock()
+	if dl.IsZero() {
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	wait := time.Until(dl)
+	if wait > 0 {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-c.closed:
+			return 0, net.ErrClosed
+		}
+	}
+	c.mu.Lock()
+	c.writeErrs++
+	c.mu.Unlock()
+	return 0, context.DeadlineExceeded
+}
+
+func (c *r14WriteStallConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return nil
+}
+func (c *r14WriteStallConn) LocalAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(10, 0, 2, 2), Port: 80}
+}
+func (c *r14WriteStallConn) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(10, 0, 2, 15), Port: 40000}
+}
+func (c *r14WriteStallConn) SetDeadline(t time.Time) error     { return c.SetWriteDeadline(t) }
+func (c *r14WriteStallConn) SetReadDeadline(_ time.Time) error { return nil }
+func (c *r14WriteStallConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.writeDeadline = t
+	c.mu.Unlock()
+	return nil
+}
+
+func TestRound14Hardening(t *testing.T) {
+	// 1. Shared connection-establishment deadline across multiple DNS candidates.
+	t.Run("SharedCandidateDialDeadline", func(t *testing.T) {
+		pol, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "deny",
+			Egress: []EgressRule{
+				{Action: "allow", Domains: []string{"multi.example"}, Ports: []int{443}, Protocol: "tcp"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		manyIPs := make([]net.IP, 0, 8)
+		for i := 1; i <= 8; i++ {
+			manyIPs = append(manyIPs, net.IPv4(93, 184, 216, byte(i)))
+		}
+		res := &stubResolver{records: map[string][]net.IP{"multi.example": manyIPs}}
+		var attempts atomic.Int32
+		h := NewEgressHandler(pol, NewFakeIPPool(), res, nil, EgressOptions{
+			UpstreamDialTimeout: 140 * time.Millisecond,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				attempts.Add(1)
+				timer := time.NewTimer(60 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+					return nil, errors.New("connect failed")
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			},
+		})
+		defer h.CloseAll()
+
+		flow := &activeFlow{proto: "tcp", domain: "multi.example", dstPort: 443, inspected: true, l7Host: "multi.example"}
+		start := time.Now()
+		conn, _, reason, derr := h.dialDomainSafe(context.Background(), flow, "tcp", "multi.example", 443, true, "multi.example")
+		elapsed := time.Since(start)
+		if conn != nil || derr == nil {
+			t.Fatalf("expected bounded dial failure, got conn=%v err=%v", conn, derr)
+		}
+		if elapsed > 380*time.Millisecond {
+			t.Fatalf("dialDomainSafe exceeded shared deadline: elapsed=%v attempts=%d", elapsed, attempts.Load())
+		}
+		if attempts.Load() >= 8 {
+			t.Fatalf("expected shared deadline to stop before dialing all 8 candidates, got %d attempts", attempts.Load())
+		}
+		if strings.Contains(reason, "revoked") {
+			t.Fatalf("expected dial failure reason, not policy revocation: %q", reason)
+		}
+	})
+
+	// 2. Synthetic HTTP/1.1 100 Continue write to stalled guestConn honors write deadline.
+	t.Run("Synthetic100ContinueWriteBounded", func(t *testing.T) {
+		pol, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  boolPtr(false),
+			InspectSNI:    boolPtr(true),
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		// Origin accepts connection and stays silent so Expect: 100-continue timer fires.
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		defer ln.Close()
+		accepted := make(chan net.Conn, 1)
+		go func() {
+			c, err := ln.Accept()
+			if err == nil {
+				accepted <- c
+			}
+		}()
+		defer func() {
+			select {
+			case c := <-accepted:
+				_ = c.Close()
+			default:
+			}
+		}()
+
+		res := &stubResolver{records: map[string][]net.IP{"upload.example": {net.IPv4(93, 184, 216, 34)}}}
+		h := NewEgressHandler(pol, NewFakeIPPool(), res, nil, EgressOptions{
+			ExpectContinueTimeout:   25 * time.Millisecond,
+			ResponseBodyIdleTimeout: 60 * time.Millisecond,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "tcp", ln.Addr().String())
+			},
+		})
+		defer h.CloseAll()
+
+		guestReq := "POST /data HTTP/1.1\r\nHost: upload.example\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n"
+		stalledGuest := newR14WriteStallConn(guestReq)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			h.proxyInspectedHTTP(stalledGuest, "upload.example", netip.Addr{}, 80, "allow")
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(1 * time.Second):
+			_ = stalledGuest.Close()
+			t.Fatalf("proxyInspectedHTTP hung writing synthetic 100 Continue to stalled guest")
+		}
+		stalledGuest.mu.Lock()
+		errs := stalledGuest.writeErrs
+		stalledGuest.mu.Unlock()
+		if errs == 0 {
+			t.Fatalf("expected stalled guest write to time out via SetWriteDeadline")
+		}
+	})
+
+	// 3. TXT <character-string> boundaries preserved in DNSServer and wire DNS (UDP + TCP retry).
+	t.Run("TXTSegmentBoundariesAndWireTCPFallback", func(t *testing.T) {
+		// 3a. DNSServer.HandleQuery with RawTXTResolver preserves distinct chunks.
+		pol, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  boolPtr(false),
+			InspectSNI:    boolPtr(false),
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		rawRes := &r14RawTXTResolver{
+			txtSegments: map[string][][]string{
+				"svc.example": {
+					{"path=/api", "version=2"},
+					{"standalone"},
+				},
+			},
+		}
+		dnsSrv := &DNSServer{policy: pol, fakeIPs: NewFakeIPPool(), resolver: rawRes}
+		query, err := buildWireQuery(0x1234, "svc.example.", dnsmessage.TypeTXT)
+		if err != nil {
+			t.Fatalf("buildWireQuery: %v", err)
+		}
+		resp, err := dnsSrv.HandleQuery(context.Background(), query)
+		if err != nil {
+			t.Fatalf("HandleQuery TXT: %v", err)
+		}
+		ans, trunc, err := parseWireAnswer(resp, 0x1234, "svc.example.", dnsmessage.TypeTXT)
+		if err != nil || trunc {
+			t.Fatalf("parseWireAnswer: err=%v trunc=%v", err, trunc)
+		}
+		if len(ans.TXT) != 2 || len(ans.TXT[0]) != 2 || ans.TXT[0][0] != "path=/api" || ans.TXT[0][1] != "version=2" || len(ans.TXT[1]) != 1 || ans.TXT[1][0] != "standalone" {
+			t.Fatalf("TXT segments corrupted: got %#v", ans.TXT)
+		}
+
+		// 3b. Wire DNS UDP server returning TC=1 triggers TCP retry and preserves multi-chunk TXT.
+		udpPC, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("ListenPacket udp: %v", err)
+		}
+		defer udpPC.Close()
+		udpPort := udpPC.LocalAddr().(*net.UDPAddr).Port
+		tcpLn, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", udpPort))
+		if err != nil {
+			t.Skipf("could not bind matching TCP port %d: %v", udpPort, err)
+		}
+		defer tcpLn.Close()
+
+		buildTXTReply := func(reqRaw []byte, truncated bool) []byte {
+			var p dnsmessage.Parser
+			hdr, _ := p.Start(reqRaw)
+			q, _ := p.Question()
+			b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+				ID:               hdr.ID,
+				Response:         true,
+				RecursionDesired: hdr.RecursionDesired,
+				Truncated:        truncated,
+				RCode:            dnsmessage.RCodeSuccess,
+			})
+			_ = b.StartQuestions()
+			_ = b.Question(q)
+			if !truncated {
+				_ = b.StartAnswers()
+				_ = b.TXTResource(
+					dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET, TTL: 60},
+					dnsmessage.TXTResource{TXT: []string{"k1=v1", "k2=v2"}},
+				)
+			}
+			out, _ := b.Finish()
+			return out
+		}
+
+		go func() {
+			buf := make([]byte, 1024)
+			n, addr, err := udpPC.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = udpPC.WriteTo(buildTXTReply(buf[:n], true), addr)
+		}()
+		var tcpUsed atomic.Bool
+		go func() {
+			conn, err := tcpLn.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			tcpUsed.Store(true)
+			var lbuf [2]byte
+			if _, err := io.ReadFull(conn, lbuf[:]); err != nil {
+				return
+			}
+			qbuf := make([]byte, binary.BigEndian.Uint16(lbuf[:]))
+			if _, err := io.ReadFull(conn, qbuf); err != nil {
+				return
+			}
+			rep := buildTXTReply(qbuf, false)
+			binary.BigEndian.PutUint16(lbuf[:], uint16(len(rep)))
+			_, _ = writeAll(conn, lbuf[:], rep)
+		}()
+
+		srvAddr := fmt.Sprintf("127.0.0.1:%d", udpPort)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		wireAns, err := queryWireDNS(ctx, func(string) ([]string, error) {
+			return []string{srvAddr}, nil
+		}, "chunked.example.", dnsmessage.TypeTXT)
+		if err != nil {
+			t.Fatalf("queryWireDNS TCP fallback: %v", err)
+		}
+		if !tcpUsed.Load() {
+			t.Fatalf("expected truncated UDP response to retry over TCP")
+		}
+		if len(wireAns.TXT) != 1 || len(wireAns.TXT[0]) != 2 || wireAns.TXT[0][0] != "k1=v1" || wireAns.TXT[0][1] != "k2=v2" {
+			t.Fatalf("expected preserved TXT chunks [k1=v1 k2=v2], got %#v", wireAns.TXT)
+		}
+	})
+
+	// 4. macOS scutil --dns split-DNS parsing, routing, order precedence, and mDNS fail-closed.
+	t.Run("ScutilSplitDNSSelectionAndFailClosed", func(t *testing.T) {
+		sample := `DNS configuration
+
+resolver #1
+  nameserver[0] : 192.168.1.1
+  order    : 200000
+
+resolver #2
+  nameserver[0] : 100.100.100.100
+  order    : 101000
+
+resolver #3
+  domain   : corp.internal.
+  nameserver[0] : 10.10.0.53
+  port     : 5353
+  order    : 101002
+
+resolver #4
+  domain   : sub.corp.internal
+  nameserver[0] : 10.20.0.53
+  order    : 101005
+
+resolver #5
+  domain   : local
+  options  : mdns
+  order    : 300000
+
+DNS configuration (for scoped queries)
+
+resolver #1
+  domain   : ignored.example
+  nameserver[0] : 198.51.100.99
+`
+		parsed := parseScutilDNS(sample)
+		if len(parsed) != 5 {
+			t.Fatalf("expected 5 stanzas before scoped-queries section, got %d: %#v", len(parsed), parsed)
+		}
+
+		// Default query respects ascending order (101000 before 200000).
+		srvs, scoped, err := selectScutilResolvers(parsed, "public.example")
+		if err != nil || scoped || len(srvs) != 2 || srvs[0] != "100.100.100.100:53" || srvs[1] != "192.168.1.1:53" {
+			t.Fatalf("unexpected default resolver selection: srvs=%v scoped=%v err=%v", srvs, scoped, err)
+		}
+
+		// Scoped domain uses its dedicated nameserver + custom port and excludes defaults.
+		srvs, scoped, err = selectScutilResolvers(parsed, "api.corp.internal")
+		if err != nil || !scoped || len(srvs) != 1 || srvs[0] != "10.10.0.53:5353" {
+			t.Fatalf("unexpected corp.internal selection: srvs=%v scoped=%v err=%v", srvs, scoped, err)
+		}
+
+		// Longer suffix subdomain beats shorter parent domain even with higher order.
+		srvs, scoped, err = selectScutilResolvers(parsed, "db.sub.corp.internal")
+		if err != nil || !scoped || len(srvs) != 1 || srvs[0] != "10.20.0.53:53" {
+			t.Fatalf("unexpected sub.corp.internal selection: srvs=%v scoped=%v err=%v", srvs, scoped, err)
+		}
+
+		// mDNS scoped domain fails closed instead of leaking to unscoped defaults.
+		srvs, scoped, err = selectScutilResolvers(parsed, "printer.local")
+		if err == nil || !scoped || len(srvs) != 0 {
+			t.Fatalf("expected .local to fail closed, got srvs=%v scoped=%v err=%v", srvs, scoped, err)
+		}
+
+		// Reverse DNS name builder handles IPv4 and IPv6.
+		r4, err := reverseDNSName("192.0.2.5")
+		if err != nil || r4 != "5.2.0.192.in-addr.arpa." {
+			t.Fatalf("reverseDNSName v4: got %q err=%v", r4, err)
+		}
+		r6, err := reverseDNSName("2001:db8::1")
+		if err != nil || !strings.HasSuffix(r6, ".8.b.d.0.1.0.0.2.ip6.arpa.") || !strings.HasPrefix(r6, "1.0.0.0.") {
+			t.Fatalf("reverseDNSName v6: got %q err=%v", r6, err)
+		}
+	})
+}

@@ -1,0 +1,179 @@
+//go:build darwin
+
+package netstack
+
+import (
+	"context"
+	"net"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
+)
+
+const scutilCacheTTL = 5 * time.Second
+
+type darwinHostResolver struct {
+	base           *net.Resolver
+	scutilFn       func(ctx context.Context) (string, error)
+	resolvConfPath string
+
+	mu          sync.Mutex
+	cachedAt    time.Time
+	cachedTable []scutilResolver
+}
+
+var defaultDarwinResolver = &darwinHostResolver{
+	base:           net.DefaultResolver,
+	resolvConfPath: "/etc/resolv.conf",
+	scutilFn: func(ctx context.Context) (string, error) {
+		out, err := exec.CommandContext(ctx, "/usr/sbin/scutil", "--dns").Output()
+		if err != nil {
+			return "", err
+		}
+		return string(out), nil
+	},
+}
+
+func defaultHostResolver() HostResolver {
+	return defaultDarwinResolver
+}
+
+func (r *darwinHostResolver) loadResolvers(ctx context.Context) ([]scutilResolver, error) {
+	r.mu.Lock()
+	if len(r.cachedTable) > 0 && time.Since(r.cachedAt) < scutilCacheTTL {
+		tbl := r.cachedTable
+		r.mu.Unlock()
+		return tbl, nil
+	}
+	r.mu.Unlock()
+
+	raw, err := r.scutilFn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	parsed := parseScutilDNS(raw)
+	if len(parsed) == 0 {
+		return nil, nil
+	}
+	r.mu.Lock()
+	r.cachedTable = parsed
+	r.cachedAt = time.Now()
+	r.mu.Unlock()
+	return parsed, nil
+}
+
+func (r *darwinHostResolver) serversForDomain(ctx context.Context, domain string) ([]string, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	resolvers, err := r.loadResolvers(ctx)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err == nil && len(resolvers) > 0 {
+		srvs, scoped, serr := selectScutilResolvers(resolvers, domain)
+		if scoped {
+			// Matched a domain-scoped macOS resolver (VPN split-DNS or mDNS):
+			// fail closed on error; never leak queries to /etc/resolv.conf.
+			return srvs, serr
+		}
+		if len(srvs) > 0 {
+			return srvs, nil
+		}
+	}
+	return readResolvConfServers(r.resolvConfPath), nil
+}
+
+func (r *darwinHostResolver) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return r.base.LookupIPAddr(ctx, host)
+}
+
+func (r *darwinHostResolver) LookupTXTSegments(ctx context.Context, name string) ([][]string, error) {
+	ans, err := queryWireDNS(ctx, func(dom string) ([]string, error) {
+		return r.serversForDomain(ctx, dom)
+	}, name, dnsmessage.TypeTXT)
+	if err != nil {
+		return nil, err
+	}
+	return ans.TXT, nil
+}
+
+func (r *darwinHostResolver) LookupTXT(ctx context.Context, name string) ([]string, error) {
+	segsList, err := r.LookupTXTSegments(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(segsList))
+	for i, segs := range segsList {
+		out[i] = strings.Join(segs, "")
+	}
+	return out, nil
+}
+
+func (r *darwinHostResolver) LookupMX(ctx context.Context, name string) ([]*net.MX, error) {
+	ans, err := queryWireDNS(ctx, func(dom string) ([]string, error) {
+		return r.serversForDomain(ctx, dom)
+	}, name, dnsmessage.TypeMX)
+	if err != nil {
+		return nil, err
+	}
+	return ans.MX, nil
+}
+
+func (r *darwinHostResolver) LookupSRV(ctx context.Context, service, proto, name string) (string, []*net.SRV, error) {
+	target := name
+	if service != "" && proto != "" {
+		target = "_" + service + "._" + proto + "." + strings.TrimPrefix(name, ".")
+	}
+	ans, err := queryWireDNS(ctx, func(dom string) ([]string, error) {
+		return r.serversForDomain(ctx, dom)
+	}, target, dnsmessage.TypeSRV)
+	if err != nil {
+		return "", nil, err
+	}
+	cname := ans.TerminalCNAME
+	if cname == "" {
+		cname = toFQDNOrRoot(target)
+	}
+	return cname, ans.SRV, nil
+}
+
+func (r *darwinHostResolver) LookupNS(ctx context.Context, name string) ([]*net.NS, error) {
+	ans, err := queryWireDNS(ctx, func(dom string) ([]string, error) {
+		return r.serversForDomain(ctx, dom)
+	}, name, dnsmessage.TypeNS)
+	if err != nil {
+		return nil, err
+	}
+	return ans.NS, nil
+}
+
+func (r *darwinHostResolver) LookupCNAME(ctx context.Context, host string) (string, error) {
+	ans, err := queryWireDNS(ctx, func(dom string) ([]string, error) {
+		return r.serversForDomain(ctx, dom)
+	}, host, dnsmessage.TypeCNAME)
+	if err != nil {
+		return "", err
+	}
+	if ans.CNAME != "" {
+		return ans.CNAME, nil
+	}
+	return toFQDNOrRoot(host), nil
+}
+
+func (r *darwinHostResolver) LookupAddr(ctx context.Context, addr string) ([]string, error) {
+	arpa, err := reverseDNSName(addr)
+	if err != nil {
+		return nil, err
+	}
+	ans, err := queryWireDNS(ctx, func(dom string) ([]string, error) {
+		return r.serversForDomain(ctx, dom)
+	}, arpa, dnsmessage.TypePTR)
+	if err != nil {
+		return nil, err
+	}
+	return ans.PTR, nil
+}

@@ -37,6 +37,13 @@ type ExtendedHostResolver interface {
 	LookupAddr(ctx context.Context, addr string) ([]string, error)
 }
 
+// RawTXTResolver is optionally implemented by a HostResolver to preserve
+// individual RFC 1035 <character-string> boundaries inside each TXT RR instead
+// of concatenating them into a single string.
+type RawTXTResolver interface {
+	LookupTXTSegments(ctx context.Context, name string) ([][]string, error)
+}
+
 const (
 	dnsTCPTimeout    = 10 * time.Second
 	dnsUDPMaxPayload = 512
@@ -68,7 +75,7 @@ func StartDNSServer(
 	maxWorkers int,
 ) (*DNSServer, error) {
 	if resolver == nil {
-		resolver = net.DefaultResolver
+		resolver = defaultHostResolver()
 	}
 	if maxWorkers <= 0 {
 		maxWorkers = DefaultMaxDNSWorkers
@@ -389,6 +396,24 @@ func resolveNonAddressDNS(
 
 	switch q.Type {
 	case dnsmessage.TypeTXT:
+		if rawTXT, ok := ext.(RawTXTResolver); ok {
+			records, err := rawTXT.LookupTXTSegments(lookupCtx, fqdn)
+			if err != nil {
+				return mapLookupErr(err)
+			}
+			b, err := startBuilder()
+			if err != nil {
+				return nil, err
+			}
+			for _, segs := range records {
+				if err := b.TXTResource(rrHdr(dnsmessage.TypeTXT), dnsmessage.TXTResource{
+					TXT: normalizeTXTSegments(segs),
+				}); err != nil {
+					return nil, err
+				}
+			}
+			return b.Finish()
+		}
 		records, err := ext.LookupTXT(lookupCtx, fqdn)
 		if err != nil {
 			return mapLookupErr(err)
@@ -606,6 +631,19 @@ func splitTXTStrings(s string) []string {
 		chunks = append(chunks, s)
 	}
 	return chunks
+}
+
+// normalizeTXTSegments preserves distinct <character-string> boundaries inside a
+// single TXT RR while splitting any individual oversized segment (>255 bytes).
+func normalizeTXTSegments(segs []string) []string {
+	if len(segs) == 0 {
+		return []string{""}
+	}
+	out := make([]string, 0, len(segs))
+	for _, s := range segs {
+		out = append(out, splitTXTStrings(s)...)
+	}
+	return out
 }
 
 func parseReverseDNSName(domain string) (string, bool) {

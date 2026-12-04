@@ -2024,7 +2024,9 @@ class TestRound6Hardening:
 
         with pytest.raises(TimeoutError):
             await stack.remove_ingress("web")
-        assert [r.id for r in stack.policy.ingress] == ["web"]
+        with pytest.raises(RuntimeError, match="unknown"):
+            _ = stack.policy
+        assert "web" in stack._policy_ingress
 
         with pytest.raises(_NetStackHTTPError) as exc_info:
             await stack.remove_ingress("web")
@@ -2265,3 +2267,94 @@ class TestRound6Hardening:
             assert exc_info.value.status_code == 413
         finally:
             good_stack.stop()
+
+    @pytest.mark.asyncio
+    async def test_policy_unknown_after_unacknowledged_update_and_refresh_reconciles(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Unacknowledged policy/ingress updates report unknown until refresh_policy reconciles."""
+        policy_a = NetworkPolicy([EgressRule(domains=["a.example"])])
+        policy_b = NetworkPolicy([EgressRule(domains=["b.example"])])
+        policy_ing = NetworkPolicy(
+            [
+                EgressRule(domains=["c.example"]),
+                IngressRule(id="web", guest_port=8080, host_port=0),
+            ]
+        )
+
+        stack = HostNetStack(policy_a, tmp_path)
+        stack._committed_policy_generation = 1
+        stack._attempted_policy_generation = 1
+
+        sidecar_gen = 1
+        fail_put = True
+        fail_post = False
+        live_ingress: list[dict[str, object]] = []
+
+        async def _fake_request(
+            method: str, path: str, *, json_body: dict[str, object] | None = None
+        ):
+            nonlocal sidecar_gen
+            if method == "GET" and path == "/policy":
+                return {"generation": sidecar_gen}
+            if method == "GET" and path == "/ingress":
+                return {"ingress": list(live_ingress)}
+            if method == "PUT" and path == "/policy":
+                if fail_put:
+                    raise TimeoutError("lost PUT /policy ack")
+                assert json_body is not None
+                gen_val = json_body["generation"]
+                assert isinstance(gen_val, int)
+                sidecar_gen = gen_val
+                return {"status": "updated", "generation": sidecar_gen}
+            if method == "POST" and path == "/ingress":
+                assert json_body is not None
+                binding: dict[str, object] = {
+                    "id": json_body["id"],
+                    "host_address": json_body["host_address"],
+                    "host_port": 18080,
+                    "guest_address": "10.0.2.15",
+                    "guest_port": json_body["guest_port"],
+                    "protocol": json_body["protocol"],
+                    "allow_from": json_body["allow_from"],
+                }
+                live_ingress.append(binding)
+                if fail_post:
+                    raise TimeoutError("lost POST /ingress ack")
+                return binding
+            raise AssertionError(f"unexpected {method} {path}")
+
+        monkeypatch.setattr(stack, "_request", _fake_request)
+
+        # 1. Lost PUT /policy ack makes synchronous stack.policy raise instead of lying.
+        with pytest.raises(TimeoutError):
+            await stack.update_policy(policy_b)
+        with pytest.raises(RuntimeError, match="unknown"):
+            _ = stack.policy
+
+        # 2. Read-only refresh while sidecar is still at gen=1 observes policy_a without
+        #    mutating sidecar state; stack.policy stays cautious while gen=2 may still land.
+        observed_before = await stack.refresh_policy()
+        assert observed_before == policy_a
+        with pytest.raises(RuntimeError, match="unknown"):
+            _ = stack.policy
+
+        # 3. Once delayed gen=2 commits on sidecar, refresh_policy reconciles and restores .policy.
+        sidecar_gen = 2
+        observed_after = await stack.refresh_policy()
+        assert observed_after == policy_b
+        assert stack.policy == policy_b
+
+        # 4. Lost POST /ingress ack also marks policy uncertain until refresh_policy reconciles.
+        fail_put = False
+        fail_post = True
+        with pytest.raises(TimeoutError):
+            await stack.update_policy(policy_ing)
+        with pytest.raises(RuntimeError, match="unknown"):
+            _ = stack.policy
+
+        reconciled_ing = await stack.refresh_policy()
+        assert reconciled_ing.egress == policy_ing.egress
+        assert [r.id for r in reconciled_ing.ingress] == ["web"]
+        assert reconciled_ing.ingress[0].host_port == 18080
+        assert stack.policy == reconciled_ing
