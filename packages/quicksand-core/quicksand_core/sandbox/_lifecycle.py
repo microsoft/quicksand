@@ -25,7 +25,12 @@ from .._types import (
 )
 from ..host.quicksand_guest_agent_client import QuicksandGuestAgentClient
 from ..qemu import OverlayManager
-from ..qemu.platform import get_platform_config, get_platform_config_for_arch, get_runtime
+from ..qemu.platform import (
+    check_qemu_stream_netdev,
+    get_platform_config,
+    get_platform_config_for_arch,
+    get_runtime,
+)
 from ._protocol import _SandboxProtocol
 
 if TYPE_CHECKING:
@@ -110,11 +115,16 @@ class _LifecycleMixin(_SandboxProtocol):
         )
 
     def _load_runtime(self) -> None:
-        """Fetch the QEMU runtime.
+        """Fetch the QEMU runtime and validate required backends.
 
         For cross-arch saves, resolves the QEMU binary for the guest architecture.
         """
         self._runtime_info = get_runtime(self._get_platform_config())
+        if self.config.network.enabled:
+            check_qemu_stream_netdev(
+                self._runtime_info.qemu_binary,
+                module_dir=self._runtime_info.module_dir,
+            )
         self._overlay_manager = OverlayManager(self._runtime_info.qemu_img)
 
     def _setup_disk(self) -> None:

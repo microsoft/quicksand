@@ -141,6 +141,13 @@ var privatePrefixes = mustParsePrefixes([]string{
 })
 
 var (
+	hostLoopbackPrefixes = mustParsePrefixes([]string{
+		"127.0.0.0/8",
+		"0.0.0.0/8",
+		"::1/128",
+		"::/128",
+	})
+
 	nat64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
 	sixToFour      = netip.MustParsePrefix("2002::/16")
 	teredoPrefix   = netip.MustParsePrefix("2001::/32")
@@ -297,6 +304,108 @@ func DiscoverRFC7050Prefixes(addrs []net.IPAddr) []netip.Prefix {
 		}
 	}
 	return out
+}
+
+// IsHostLoopbackOrUnspecified returns true if addr targets host loopback or
+// unspecified space (127.0.0.0/8, 0.0.0.0/8, ::1/128, ::/128) directly or via
+// IPv4-mapped IPv6, NAT64, 6to4, Teredo, or IPv4-compatible IPv6 transition
+// encodings. Host loopback/unspecified destinations are denied even when
+// block_private=false (e.g. NetworkPolicy.FULL) unless an explicit CIDR allow
+// rule strictly within loopback/unspecified space permits them.
+func IsHostLoopbackOrUnspecified(addr netip.Addr) bool {
+	return isHostLoopbackOrUnspecifiedWithNAT64(addr, nil, nil)
+}
+
+func isHostLoopbackOrUnspecifiedWithNAT64(addr netip.Addr, configured, discovered []netip.Prefix) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	addr = addr.Unmap()
+	for _, p := range hostLoopbackPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	if addr.Is6() {
+		b := addr.As16()
+		switch {
+		case nat64WellKnown.Contains(addr) || ipv4Compat.Contains(addr):
+			v4 := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+			return IsHostLoopbackOrUnspecified(v4)
+		case sixToFour.Contains(addr):
+			v4 := netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
+			return IsHostLoopbackOrUnspecified(v4)
+		case teredoPrefix.Contains(addr):
+			clientV4 := netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]})
+			serverV4 := netip.AddrFrom4([4]byte{b[4], b[5], b[6], b[7]})
+			return IsHostLoopbackOrUnspecified(clientV4) || IsHostLoopbackOrUnspecified(serverV4)
+		}
+		for _, nat64 := range configured {
+			if nat64.Contains(addr) {
+				if v4, ok := extractRFC6052IPv4(addr, nat64.Bits()); ok && IsHostLoopbackOrUnspecified(v4) {
+					return true
+				}
+			}
+		}
+		for _, nat64 := range discovered {
+			if nat64.Contains(addr) {
+				if v4, ok := extractRFC6052IPv4(addr, nat64.Bits()); ok && IsHostLoopbackOrUnspecified(v4) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isHostLoopbackOrUnspecifiedPrefix(p netip.Prefix) bool {
+	return isHostLoopbackOrUnspecifiedPrefixWithNAT64(p, nil, nil)
+}
+
+func isHostLoopbackOrUnspecifiedPrefixWithNAT64(p netip.Prefix, configured, discovered []netip.Prefix) bool {
+	if !p.IsValid() {
+		return false
+	}
+	p = p.Masked()
+	for _, lp := range hostLoopbackPrefixes {
+		if lp.Addr().Is4() == p.Addr().Is4() && lp.Contains(p.Addr()) && p.Bits() >= lp.Bits() {
+			return true
+		}
+	}
+	if p.Addr().Is6() {
+		b := p.Addr().As16()
+		switch {
+		case (nat64WellKnown.Contains(p.Addr()) || ipv4Compat.Contains(p.Addr())) && p.Bits() > 96:
+			v4 := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+			return isHostLoopbackOrUnspecifiedPrefix(netip.PrefixFrom(v4, p.Bits()-96).Masked())
+		case sixToFour.Contains(p.Addr()) && p.Bits() > 16:
+			v4 := netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
+			v4Bits := min(32, p.Bits()-16)
+			return isHostLoopbackOrUnspecifiedPrefix(netip.PrefixFrom(v4, v4Bits).Masked())
+		case teredoPrefix.Contains(p.Addr()) && p.Bits() == 128:
+			return IsHostLoopbackOrUnspecified(p.Addr())
+		}
+		checkNAT64 := func(list []netip.Prefix) bool {
+			for _, nat64 := range list {
+				if nat64.Contains(p.Addr()) && p.Bits() > nat64.Bits() {
+					v4Bits := rfc6052EmbeddedV4Bits(nat64.Bits(), p.Bits())
+					if v4Bits <= 0 {
+						continue
+					}
+					if v4, ok := extractRFC6052IPv4(p.Addr(), nat64.Bits()); ok {
+						if isHostLoopbackOrUnspecifiedPrefix(netip.PrefixFrom(v4, v4Bits).Masked()) {
+							return true
+						}
+					}
+				}
+			}
+			return false
+		}
+		if checkNAT64(configured) || checkNAT64(discovered) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsPrivateAddr returns true if addr falls in any loopback, private, link-local,
@@ -849,10 +958,20 @@ func (pe *PolicyEngine) isPrivatePrefixLocked(p netip.Prefix) bool {
 	return isPrivatePrefixWithNAT64(p, pe.nat64Prefixes, pe.discoveredNAT64)
 }
 
+func (pe *PolicyEngine) isHostLoopbackAddrLocked(addr netip.Addr) bool {
+	return isHostLoopbackOrUnspecifiedWithNAT64(addr, pe.nat64Prefixes, pe.discoveredNAT64)
+}
+
+func (pe *PolicyEngine) isHostLoopbackPrefixLocked(p netip.Prefix) bool {
+	return isHostLoopbackOrUnspecifiedPrefixWithNAT64(p, pe.nat64Prefixes, pe.discoveredNAT64)
+}
+
 // EvaluateIP checks whether a direct-IP outbound connection to (addr, proto, port) is permitted.
-// When block_private is enabled, broad CIDR allow rules such as 0.0.0.0/0 never permit
-// private/IMDS addresses — only an allow rule whose matching prefix is itself strictly
-// contained within private/reserved space (e.g. 10.1.0.0/16 or 169.254.169.254/32) overrides it.
+// Host loopback/unspecified destinations (127.0.0.0/8, 0.0.0.0/8, ::1/128, ::/128 and their
+// mapped/transition forms) are always denied unless matched by an explicit CIDR allow rule
+// strictly within loopback/unspecified space. When block_private is enabled, broad CIDR allow
+// rules such as 0.0.0.0/0 never permit private/IMDS addresses — only an allow rule whose
+// matching prefix is itself strictly contained within private/reserved space overrides it.
 func (pe *PolicyEngine) EvaluateIP(addr netip.Addr, proto string, port uint16) Decision {
 	addr = addr.Unmap()
 	proto = strings.ToLower(proto)
@@ -860,6 +979,7 @@ func (pe *PolicyEngine) EvaluateIP(addr netip.Addr, proto string, port uint16) D
 	pe.mu.RLock()
 	defer pe.mu.RUnlock()
 	isPriv := pe.isPrivateAddrLocked(addr)
+	isLoopback := pe.isHostLoopbackAddrLocked(addr)
 
 	seenDomainDeny := false
 	for i, r := range pe.rules {
@@ -879,6 +999,10 @@ func (pe *PolicyEngine) EvaluateIP(addr netip.Addr, proto string, port uint16) D
 		if !r.allow {
 			return Decision{Allowed: false, Reason: "matched egress CIDR deny rule", RuleIndex: i}
 		}
+		if isLoopback && !pe.isHostLoopbackPrefixLocked(matchedPrefix) {
+			// Broad prefix (e.g. 0.0.0.0/0) must not silently expose host loopback/unspecified.
+			continue
+		}
 		if pe.blockPrivate && isPriv && !pe.isPrivatePrefixLocked(matchedPrefix) {
 			// Broad prefix (e.g. 0.0.0.0/0) must not silently bypass block_private.
 			continue
@@ -894,6 +1018,9 @@ func (pe *PolicyEngine) EvaluateIP(addr netip.Addr, proto string, port uint16) D
 
 	if pe.blockPrivate && isPriv {
 		return Decision{Allowed: false, Reason: "blocked private/reserved IP", RuleIndex: -1}
+	}
+	if isLoopback {
+		return Decision{Allowed: false, Reason: "blocked host loopback/unspecified IP", RuleIndex: -1}
 	}
 	if pe.defaultAllow {
 		return Decision{Allowed: true, Reason: "default egress allow", RuleIndex: -1}
@@ -917,6 +1044,7 @@ func (pe *PolicyEngine) EvaluateDirectIPWithHost(
 	pe.mu.RLock()
 	defer pe.mu.RUnlock()
 	isPriv := pe.isPrivateAddrLocked(addr)
+	isLoopback := pe.isHostLoopbackAddrLocked(addr)
 
 	seenDomainDeny := false
 	for i, r := range pe.rules {
@@ -939,7 +1067,9 @@ func (pe *PolicyEngine) EvaluateDirectIPWithHost(
 		}
 		if len(r.prefixes) > 0 {
 			if matchedPrefix, ok := pe.matchingPrefixLocked(r.prefixes, addr); ok {
-				if !pe.blockPrivate || !isPriv || pe.isPrivatePrefixLocked(matchedPrefix) {
+				loopbackOK := !isLoopback || pe.isHostLoopbackPrefixLocked(matchedPrefix)
+				privateOK := !pe.blockPrivate || !isPriv || pe.isPrivatePrefixLocked(matchedPrefix)
+				if loopbackOK && privateOK {
 					return Decision{
 						Allowed:              true,
 						Reason:               "matched egress CIDR allow rule",
@@ -951,7 +1081,7 @@ func (pe *PolicyEngine) EvaluateDirectIPWithHost(
 			}
 		}
 		if host != "" && len(r.domains) > 0 && matchesAnyDomain(r.domains, host) {
-			if !pe.blockPrivate || !isPriv {
+			if !isLoopback && (!pe.blockPrivate || !isPriv) {
 				return Decision{Allowed: true, Reason: "matched egress domain allow rule", RuleIndex: i}
 			}
 		}
@@ -959,6 +1089,9 @@ func (pe *PolicyEngine) EvaluateDirectIPWithHost(
 
 	if pe.blockPrivate && isPriv {
 		return Decision{Allowed: false, Reason: "blocked private/reserved IP", RuleIndex: -1}
+	}
+	if isLoopback {
+		return Decision{Allowed: false, Reason: "blocked host loopback/unspecified IP", RuleIndex: -1}
 	}
 	if pe.defaultAllow {
 		return Decision{Allowed: true, Reason: "default egress allow", RuleIndex: -1}
@@ -971,8 +1104,9 @@ func (pe *PolicyEngine) EvaluateDirectIPWithHost(
 // domain was allowed by default_egress rather than an explicit rule).
 //
 // Rules earlier than domainRuleIdx with matching CIDRs take precedence (both allow and deny).
-// When block_private is enabled, private/metadata IPs are always blocked unless explicitly
-// permitted by a higher-priority allow rule whose prefix is strictly private-scoped.
+// Host loopback/unspecified IPs are always denied unless matched by an explicit loopback/
+// unspecified CIDR allow rule. When block_private is enabled, private/metadata IPs are
+// always blocked unless explicitly permitted by a higher-priority private-scoped allow rule.
 func (pe *PolicyEngine) EvaluateResolvedIP(
 	addr netip.Addr,
 	proto string,
@@ -985,6 +1119,7 @@ func (pe *PolicyEngine) EvaluateResolvedIP(
 	pe.mu.RLock()
 	defer pe.mu.RUnlock()
 	isPriv := pe.isPrivateAddrLocked(addr)
+	isLoopback := pe.isHostLoopbackAddrLocked(addr)
 
 	limit := len(pe.rules)
 	if domainRuleIdx >= 0 && domainRuleIdx < limit {
@@ -1003,6 +1138,9 @@ func (pe *PolicyEngine) EvaluateResolvedIP(
 		if !r.allow {
 			return Decision{Allowed: false, Reason: "resolved IP matched CIDR deny rule", RuleIndex: i}
 		}
+		if isLoopback && !pe.isHostLoopbackPrefixLocked(matchedPrefix) {
+			continue
+		}
 		if pe.blockPrivate && isPriv && !pe.isPrivatePrefixLocked(matchedPrefix) {
 			continue
 		}
@@ -1011,6 +1149,9 @@ func (pe *PolicyEngine) EvaluateResolvedIP(
 
 	if pe.blockPrivate && isPriv {
 		return Decision{Allowed: false, Reason: "resolved IP is private/reserved (SSRF protection)", RuleIndex: -1}
+	}
+	if isLoopback {
+		return Decision{Allowed: false, Reason: "resolved IP is host loopback/unspecified", RuleIndex: -1}
 	}
 	return Decision{Allowed: true, Reason: "resolved IP allowed", RuleIndex: domainRuleIdx}
 }

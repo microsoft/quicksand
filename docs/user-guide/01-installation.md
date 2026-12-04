@@ -118,7 +118,9 @@ If this prints a Linux kernel version, everything is working.
 Use native ARM64 Python on Windows ARM64. The current Windows QEMU wheels each
 contain one architecture; emulated x86_64 Python selects the x64 wheel rather
 than the ARM64 binaries needed by the host. Linux quicksand-qemu 0.5.12 wheels require
-glibc 2.38 or newer; use a compatible system QEMU on older Linux distributions.
+glibc 2.38 or newer; on older Linux distributions, install system QEMU **7.2 or newer**
+(required for `-netdev stream` networking, including the default `NetworkPolicy.MOUNTS_ONLY`;
+older system QEMU builds only work with `network=NetworkPolicy.NONE`).
 
 ## Building from a local Dockerfile
 
@@ -141,4 +143,4 @@ If you prefer your system's QEMU (`brew install qemu`, `apt install qemu-system`
 pip install quicksand-core quicksand-kernel
 ```
 
-Quicksand automatically detects `qemu-system-x86_64` / `qemu-system-aarch64` on `PATH` when `quicksand-qemu` is not installed. On Intel macOS, `pip install quick-sandbox` automatically skips `quicksand-qemu` via an environment marker and falls back to system QEMU.
+Quicksand automatically detects `qemu-system-x86_64` / `qemu-system-aarch64` on `PATH` when `quicksand-qemu` is not installed. System QEMU **7.2 or newer** (supporting `-netdev stream`) is required for networked sandboxes, including the default `NetworkPolicy.MOUNTS_ONLY`; older system QEMU builds (such as Ubuntu 22.04's QEMU 6.2) can only run `network=NetworkPolicy.NONE` unless upgraded or paired with `quicksand-qemu`. On Intel macOS, `pip install quick-sandbox` automatically skips `quicksand-qemu` via an environment marker and falls back to system QEMU.

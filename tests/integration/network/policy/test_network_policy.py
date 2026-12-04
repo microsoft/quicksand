@@ -166,10 +166,13 @@ class TestNetworkPolicyVM:
         try:
             # Controlled host-side HTTP server resolved via FakeIP DNS ("localhost"
             # -> 198.18.x.y -> host 127.0.0.1) keeps CI deterministic and offline-safe.
+            # Host loopback requires an explicit loopback CIDR allow rule even when
+            # block_private=False.
             await policy_sandbox.network.update(
                 NetworkPolicy(
                     [
                         EgressRule(domains=["localhost"], ports=[allowed_port]),
+                        EgressRule(cidrs=["127.0.0.1/32"], ports=[allowed_port]),
                         *initial_policy().ingress,
                     ],
                     block_private=False,
@@ -200,12 +203,46 @@ class TestNetworkPolicyVM:
             await policy_sandbox.network.update(initial_policy())
 
     @pytest.mark.asyncio
+    async def test_full_policy_blocks_host_loopback(self, policy_sandbox, host_http_server):
+        target_port = host_http_server.server_port
+        try:
+            # Even under NetworkPolicy.FULL (default_egress=ALLOW, block_private=False),
+            # host loopback (127.0.0.1 via localhost) must remain blocked unless an
+            # explicit loopback CIDR allow rule permits it.
+            await policy_sandbox.network.update(
+                NetworkPolicy(
+                    initial_policy().ingress,
+                    default_egress=RuleAction.ALLOW,
+                    block_private=False,
+                    inspect_sni=False,
+                )
+            )
+            after_seq = max((e.seq for e in await policy_sandbox.network.events()), default=0)
+            res = await policy_sandbox.execute(
+                f"{_RESOLVE_FAKE_IP}{_FETCH}"
+                'IP=$(resolve_fake_ip localhost); test -n "$IP" && '
+                f'fetch "http://$IP:{target_port}/blocked-full-loopback" >/dev/null',
+                timeout=15.0,
+            )
+            assert res.exit_code != 0
+            events = [e for e in await policy_sandbox.network.events() if e.seq > after_seq]
+            assert any(
+                not e.allowed and e.direction == "egress" and "loopback" in e.reason.lower()
+                for e in events
+            ), f"expected loopback denial under FULL policy, got {events}"
+        finally:
+            await policy_sandbox.network.update(initial_policy())
+
+    @pytest.mark.asyncio
     async def test_http_host_domain_fronting_blocked(self, policy_sandbox, host_port80_server):
         try:
+            # Put the domain allow rule BEFORE the explicit loopback CIDR allow rule so
+            # L7 HTTP Host inspection runs before dialing 127.0.0.1.
             await policy_sandbox.network.update(
                 NetworkPolicy(
                     [
                         EgressRule(domains=["localhost"], ports=[80]),
+                        EgressRule(cidrs=["127.0.0.1/32"], ports=[80]),
                         *initial_policy().ingress,
                     ],
                     block_private=False,

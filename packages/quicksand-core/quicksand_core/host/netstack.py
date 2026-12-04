@@ -214,7 +214,7 @@ class HostNetStack:
         self._extra_ingress_dirty = False
         self._committed_policy_generation: int = 0
         self._attempted_policy_generation: int = 0
-        self._pending_policy: tuple[int, NetworkPolicy] | None = None
+        self._pending_policies: dict[int, NetworkPolicy] = {}
 
         self._lifecycle_lock = threading.Lock()
         self._stopped = False
@@ -298,7 +298,7 @@ class HostNetStack:
 
         self._committed_policy_generation = 1
         self._attempted_policy_generation = 1
-        self._pending_policy = None
+        self._pending_policies.clear()
         guest_forward_specs: list[dict[str, Any]] = [
             {
                 "guest_ip": g_ip,
@@ -623,17 +623,26 @@ class HostNetStack:
             raise RuntimeError(f"Unexpected GET /policy payload: {data!r}")
         return int(data["generation"])
 
+    def _apply_observed_generation(self, observed: int) -> None:
+        """Advance local generation state from a sidecar-observed policy generation."""
+        self._committed_policy_generation = max(self._committed_policy_generation, observed)
+        self._attempted_policy_generation = max(self._attempted_policy_generation, observed)
+        committed_policy = self._pending_policies.get(observed)
+        if committed_policy is not None:
+            self._policy = _with_ingress(committed_policy, tuple(self._policy_ingress.values()))
+        # Any pending policy at or below the observed generation either just
+        # committed or was superseded (the sidecar rejects older generations
+        # with 409). Keep entries > observed because a delayed in-flight
+        # PUT /policy may still commit afterwards.
+        for gen in [g for g in self._pending_policies if g <= observed]:
+            del self._pending_policies[gen]
+
     async def _reconcile_pending_policy(self) -> None:
         """Reconcile local policy state after an unacknowledged ``PUT /policy``."""
-        if self._pending_policy is None:
+        if not self._pending_policies:
             return
-        pending_gen, pending_policy = self._pending_policy
         committed = await self.get_policy_generation()
-        self._committed_policy_generation = committed
-        self._attempted_policy_generation = max(self._attempted_policy_generation, committed)
-        if committed >= pending_gen:
-            self._policy = _with_ingress(pending_policy, tuple(self._policy_ingress.values()))
-        self._pending_policy = None
+        self._apply_observed_generation(committed)
 
     async def _list_all_ingress(self) -> list[IngressBinding]:
         """Return all active sidecar listeners, including internal bindings."""
@@ -649,7 +658,7 @@ class HostNetStack:
                 "unplugged at runtime); use NetworkPolicy.MOUNTS_ONLY to block all egress."
             )
         async with self._control_lock:
-            if self._pending_policy is not None:
+            if self._pending_policies:
                 await self._reconcile_pending_policy()
 
             live_by_id: dict[str, IngressBinding] = {}
@@ -771,7 +780,7 @@ class HostNetStack:
 
             next_gen = max(self._committed_policy_generation, self._attempted_policy_generation) + 1
             self._attempted_policy_generation = next_gen
-            self._pending_policy = (next_gen, policy)
+            self._pending_policies[next_gen] = policy
             try:
                 await self._request(
                     "PUT",
@@ -779,15 +788,16 @@ class HostNetStack:
                     json_body=_serialize_policy(policy, generation=next_gen),
                 )
             except _NetStackHTTPError:
-                # Definite sidecar rejection: next_gen did not commit, so keep
-                # _committed_policy_generation unchanged for subsequent fences.
-                self._pending_policy = None
+                # Definite sidecar rejection: next_gen did not commit, so drop
+                # only next_gen and keep any earlier unacknowledged generations
+                # intact until reconciled or superseded.
+                self._pending_policies.pop(next_gen, None)
                 raise
-            # Ack received: record committed generation, clear pending marker, and
-            # reflect newly applied egress immediately so any subsequent ingress
-            # failure or cancellation never leaves stack.policy.egress stale.
-            self._committed_policy_generation = next_gen
-            self._pending_policy = None
+            # Ack received: record committed generation, drop all pending markers
+            # <= next_gen (sidecar rejects older generations), and reflect newly
+            # applied egress immediately so any subsequent ingress failure or
+            # cancellation never leaves stack.policy.egress stale.
+            self._apply_observed_generation(next_gen)
             self._policy = _with_ingress(policy, tuple(self._policy_ingress.values()))
 
             if self._managed_policy_ids or desired:
@@ -889,27 +899,39 @@ class HostNetStack:
         validate_ingress_id(rule_id, allow_empty=False)
         encoded = urllib.parse.quote(rule_id, safe="")
         async with self._control_lock:
-            if self._pending_policy is not None:
+            if self._pending_policies:
                 await self._reconcile_pending_policy()
             gen = self._committed_policy_generation
             if gen <= 0 and self._control_addr is not None:
                 gen = await self.get_policy_generation()
-                self._committed_policy_generation = gen
-                self._attempted_policy_generation = max(self._attempted_policy_generation, gen)
-            path = (
-                f"/ingress/{encoded}?policy_generation={gen}" if gen > 0 else f"/ingress/{encoded}"
-            )
+                self._apply_observed_generation(gen)
             is_extra = any(r.id == rule_id for r in self._extra_ingress)
-            try:
-                await self._request("DELETE", path)
-            except _NetStackHTTPError as exc:
-                if exc.status_code == 404 and is_extra:
-                    self._extra_ingress = [r for r in self._extra_ingress if r.id != rule_id]
-                raise
-            except BaseException:
-                if is_extra:
-                    self._extra_ingress_dirty = True
-                raise
+            for attempt in range(3):
+                path = (
+                    f"/ingress/{encoded}?policy_generation={gen}"
+                    if gen > 0
+                    else f"/ingress/{encoded}"
+                )
+                try:
+                    await self._request("DELETE", path)
+                    break
+                except _NetStackHTTPError as exc:
+                    if exc.status_code == 409 and gen > 0 and attempt < 2:
+                        # A delayed in-flight PUT /policy may have committed
+                        # between GET /policy and DELETE; re-sync generation
+                        # and retry if the sidecar advanced past gen.
+                        observed = await self.get_policy_generation()
+                        self._apply_observed_generation(observed)
+                        if observed > gen:
+                            gen = observed
+                            continue
+                    if exc.status_code == 404 and is_extra:
+                        self._extra_ingress = [r for r in self._extra_ingress if r.id != rule_id]
+                    raise
+                except BaseException:
+                    if is_extra:
+                        self._extra_ingress_dirty = True
+                    raise
             removed = self._policy_ingress.pop(rule_id, None)
             self._managed_policy_ids.discard(rule_id)
             if is_extra:

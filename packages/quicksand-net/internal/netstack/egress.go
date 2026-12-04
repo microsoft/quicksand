@@ -254,13 +254,12 @@ func NewEgressHandler(
 	}
 }
 
-// probeNAT64Prefixes runs RFC 7050 discovery (ipv4only.arpa.) when block_private
-// is enabled and candidates include at least one non-built-in-private IPv6 address.
+// probeNAT64Prefixes runs RFC 7050 discovery (ipv4only.arpa.) when candidates
+// include at least one non-built-in-private IPv6 address so translated private
+// and host-loopback IPv6 addresses are classified accurately even under
+// block_private=false (e.g. NetworkPolicy.FULL).
 // Returns true if the effective set of discovered NAT64 prefixes changed.
 func (h *EgressHandler) probeNAT64Prefixes(ctx context.Context, candidates []netip.Addr) bool {
-	if !h.policy.BlockPrivate() {
-		return false
-	}
 	needsProbe := false
 	for _, ip := range candidates {
 		if ip.Is6() && !IsPrivateAddr(ip) {
@@ -392,23 +391,20 @@ func (h *EgressHandler) isFlowAllowed(f *activeFlow) bool {
 
 // RevokeDisallowed closes every active or pending-dial egress TCP/UDP flow that is
 // no longer permitted by the active policy (called atomically after policy updates).
-// If block_private is enabled and active IPv6 flows exist, refreshes RFC 7050 NAT64
-// prefix discovery first so translated private IPv6 flows established while
-// block_private was off are revoked immediately.
+// If active global IPv6 flows exist, refreshes RFC 7050 NAT64 prefix discovery
+// first so translated private or loopback IPv6 flows are revoked immediately.
 func (h *EgressHandler) RevokeDisallowed() {
-	if h.policy.BlockPrivate() {
-		h.flowsMu.Lock()
-		var ipv6Candidates []netip.Addr
-		for _, f := range h.activeFlows {
-			_, dstIP := f.getState()
-			if dstIP.IsValid() && dstIP.Is6() && !IsPrivateAddr(dstIP) {
-				ipv6Candidates = append(ipv6Candidates, dstIP)
-			}
+	h.flowsMu.Lock()
+	var ipv6Candidates []netip.Addr
+	for _, f := range h.activeFlows {
+		_, dstIP := f.getState()
+		if dstIP.IsValid() && dstIP.Is6() && !IsPrivateAddr(dstIP) {
+			ipv6Candidates = append(ipv6Candidates, dstIP)
 		}
-		h.flowsMu.Unlock()
-		if len(ipv6Candidates) > 0 {
-			h.probeNAT64Prefixes(h.baseCtx, ipv6Candidates)
-		}
+	}
+	h.flowsMu.Unlock()
+	if len(ipv6Candidates) > 0 {
+		h.probeNAT64Prefixes(h.baseCtx, ipv6Candidates)
 	}
 	h.revokeDisallowedWithoutProbe()
 }
@@ -1633,7 +1629,14 @@ func (h *EgressHandler) proxyInspectedHTTP(
 		} else {
 			bodyStarted = true
 			go func() {
-				err := req.Write(upWriter)
+				var err error
+				if req.ProtoMajor == 1 && req.ProtoMinor == 0 && len(req.TransferEncoding) == 0 {
+					// Preserve HTTP/1.0 on the wire (http.Request.Write unconditionally
+					// upgrades requests to HTTP/1.1, which can elicit chunked replies).
+					err = writeCanonicalHTTPRequest(upWriter, req)
+				} else {
+					err = req.Write(upWriter)
+				}
 				_ = guestConn.SetReadDeadline(time.Time{})
 				_ = upstream.SetWriteDeadline(time.Time{})
 				uploadDone <- err
@@ -1863,6 +1866,23 @@ func (h *EgressHandler) proxyInspectedHTTP(
 			}()
 		}
 
+		if req.ProtoMajor == 1 && req.ProtoMinor == 0 && len(finalResp.TransferEncoding) > 0 {
+			// HTTP/1.0 clients do not support Transfer-Encoding: chunked (RFC 9112 §6.1).
+			// Go's http.ReadResponse has already decoded finalResp.Body, so clearing
+			// TransferEncoding and switching to close-delimited HTTP/1.0 delivers raw
+			// decoded bytes without raw chunk framing.
+			finalResp.TransferEncoding = nil
+			finalResp.Header.Del("Transfer-Encoding")
+			finalResp.Trailer = nil
+			finalResp.Header.Del("Trailer")
+			finalResp.Header.Del("Connection")
+			finalResp.ContentLength = -1
+			finalResp.Close = true
+			finalResp.Proto = "HTTP/1.0"
+			finalResp.ProtoMajor = 1
+			finalResp.ProtoMinor = 0
+		}
+
 		downstreamErr := false
 		var guestWriter io.Writer = guestConn
 		if h.responseBodyIdleTimeout > 0 {
@@ -2050,6 +2070,13 @@ func hasExpect100Continue(h http.Header) bool {
 	return false
 }
 
+func writeCanonicalHTTPRequest(w io.Writer, req *http.Request) error {
+	if err := writeCanonicalHTTPRequestHeaders(w, req); err != nil {
+		return err
+	}
+	return writeHTTPRequestBody(w, req)
+}
+
 func writeCanonicalHTTPRequestHeaders(w io.Writer, req *http.Request) error {
 	var buf bytes.Buffer
 	reqURI := ""
@@ -2066,7 +2093,9 @@ func writeCanonicalHTTPRequestHeaders(w io.Writer, req *http.Request) error {
 	if host == "" && req.URL != nil {
 		host = req.URL.Host
 	}
-	fmt.Fprintf(&buf, "Host: %s\r\n", host)
+	if host != "" {
+		fmt.Fprintf(&buf, "Host: %s\r\n", host)
+	}
 	if len(req.TransferEncoding) > 0 && strings.EqualFold(req.TransferEncoding[0], "chunked") {
 		buf.WriteString("Transfer-Encoding: chunked\r\n")
 	} else if req.ContentLength > 0 || (req.ContentLength == 0 && len(req.Header["Content-Length"]) > 0) {

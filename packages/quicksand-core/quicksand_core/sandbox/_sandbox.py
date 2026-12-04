@@ -173,7 +173,7 @@ class Sandbox(
             timing.detect_accelerator_s = round(time.perf_counter() - t, 4)
 
             t = time.perf_counter()
-            self._load_runtime()
+            await asyncio.to_thread(self._load_runtime)
             timing.load_runtime_s = round(time.perf_counter() - t, 4)
 
             t = time.perf_counter()

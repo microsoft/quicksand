@@ -401,11 +401,13 @@ class NetworkPolicy(BaseModel):
       modify rules at runtime.
     - :attr:`NetworkPolicy.FULL`: Unrestricted internet access (``default_egress=ALLOW``,
       ``block_private=False``, ``inspect_sni=False``), including non-address DNS
-      record types (SRV, TXT, MX, NS, CNAME, PTR). Destinations inside the
-      virtual guest subnet ``10.0.2.0/24`` (including gateway ``10.0.2.2``)
-      always fail closed unless registered via :class:`Forward`
-      (``Forward(Guest(...), Host(...))``) or the SMB mount pinhole
-      (``10.0.2.100:445``).
+      record types (SRV, TXT, MX, NS, CNAME, PTR). Host loopback/unspecified
+      destinations (``127.0.0.0/8``, ``0.0.0.0/8``, ``::1``, ``::``, and their
+      mapped/NAT64 forms) and unregistered destinations inside the virtual guest
+      subnet ``10.0.2.0/24`` (including gateway ``10.0.2.2``) always fail closed
+      unless explicitly permitted via a loopback CIDR rule or registered via
+      :class:`Forward` (``Forward(Guest(...), Host(...))``) / the SMB mount
+      pinhole (``10.0.2.100:445``).
 
     Custom policies accept an ordered sequence or variadic list of rules::
 
@@ -428,8 +430,11 @@ class NetworkPolicy(BaseModel):
 
     Note: ``quicksand-net`` forwards TCP and UDP egress (including DNS) in userspace
     and responds to guest-local ICMP, but does not proxy external ICMP echo (``ping``).
-    Destinations inside the virtual guest subnet ``10.0.2.0/24`` (including virtual
-    gateway ``10.0.2.2``) always fail closed unless explicitly forwarded."""
+    Host loopback/unspecified targets (``127.0.0.0/8``, ``0.0.0.0/8``, ``::1``,
+    ``::``, including via DNS such as ``localhost`` or NAT64) and unregistered
+    destinations inside the virtual guest subnet ``10.0.2.0/24`` (including virtual
+    gateway ``10.0.2.2``) always fail closed — use ``Forward(Guest(...), Host(...))``
+    to expose specific host services to the guest."""
 
     rules: tuple[NetworkRule, ...] = ()
     enabled: bool = True

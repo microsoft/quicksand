@@ -194,13 +194,13 @@ func TestEndToEndNetstackEnforcement(t *testing.T) {
 
 	resolver := &stubResolver{
 		records: map[string][]net.IP{
-			"allowed.example": {net.ParseIP("127.0.0.1")},
-			"rebind.example":  {net.ParseIP("127.0.0.1")},
+			"allowed.example": {net.ParseIP("10.10.0.1")},
+			"rebind.example":  {net.ParseIP("10.10.0.1")},
 		},
 	}
 
-	// Start engine with block_private=false initially to test FakeIP HTTP forwarding to loopback,
-	// then hot-update policy to block_private=true to test SSRF/DNS-rebinding protection.
+	// Start engine with block_private=false initially to test FakeIP HTTP forwarding to a
+	// private RFC 1918 address, then hot-update policy to block_private=true to test SSRF/DNS-rebinding protection.
 	cfg := Config{
 		ControlListen: "tcp:127.0.0.1:0",
 		ControlToken:  "test-secret",
@@ -217,7 +217,17 @@ func TestEndToEndNetstackEnforcement(t *testing.T) {
 		},
 	}
 
-	eng, err := StartEngine(cfg, EngineOptions{Resolver: resolver, SkipQemuLink: true})
+	eng, err := StartEngine(cfg, EngineOptions{
+		Resolver:     resolver,
+		SkipQemuLink: true,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var d net.Dialer
+			if host, port, splitErr := net.SplitHostPort(addr); splitErr == nil && host == "10.10.0.1" {
+				return d.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+			}
+			return d.DialContext(ctx, network, addr)
+		},
+	})
 	if err != nil {
 		t.Fatalf("StartEngine: %v", err)
 	}
@@ -3685,11 +3695,11 @@ func TestRound8Hardening(t *testing.T) {
 
 	nat64Resolver := &dynamicStubResolver{
 		records: map[string][]net.IP{
-			"nat64-local.example": {net.ParseIP("2001:4860:64::7f00:1")}, // embeds 127.0.0.1 under non-private /96
+			"nat64-local.example": {net.ParseIP("2001:4860:64::a00:1")}, // embeds RFC 1918 10.0.0.1 under non-private /96
 			"trigger.example":     {net.ParseIP("2001:4860:64::5db8:d822")},
 		},
 	}
-	if IsPrivateAddr(netip.MustParseAddr("2001:4860:64::7f00:1")) {
+	if IsPrivateAddr(netip.MustParseAddr("2001:4860:64::a00:1")) {
 		t.Fatal("test fixture IPv6 address must not be classified private before NAT64 discovery")
 	}
 	bpFalse := false
@@ -3763,7 +3773,7 @@ func TestRound8Hardening(t *testing.T) {
 	//     block_private=true, learning the NAT64 prefix on a subsequent probe revokes the flow.
 	nat64Resolver2 := &dynamicStubResolver{
 		records: map[string][]net.IP{
-			"nat64-late.example": {net.ParseIP("2001:4860:99::7f00:1")},
+			"nat64-late.example": {net.ParseIP("2001:4860:99::a00:1")},
 			"trigger.example":    {net.ParseIP("2001:4860:99::5db8:d822")},
 		},
 	}
@@ -4137,5 +4147,340 @@ func TestRound8Hardening(t *testing.T) {
 	}
 	if !evFound {
 		t.Fatalf("expected denied audit event for guest_forward capacity drop, got %+v", engFwd.Policy.Events())
+	}
+}
+
+func TestRound9Hardening(t *testing.T) {
+	// 1. Host loopback & unspecified destinations (direct IPv4/IPv6, DNS-resolved,
+	//    IPv4-mapped IPv6, well-known NAT64, and RFC 7050 discovered NAT64) are
+	//    always denied even under NetworkPolicy.FULL (block_private=false) or a
+	//    broad 0.0.0.0/0 allow rule, unless an explicit loopback CIDR allow rule
+	//    permits them; non-loopback LAN IPs remain reachable under FULL.
+	loopLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen loop: %v", err)
+	}
+	defer loopLn.Close()
+	loopPort := loopLn.Addr().(*net.TCPAddr).Port
+	go func() {
+		for {
+			c, err := loopLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	var unexpectedLoopDials atomic.Int32
+	fullRes := &dynamicStubResolver{
+		records: map[string][]net.IP{
+			"localhost":           {net.ParseIP("127.0.0.1")},
+			"localtest.me":        {net.ParseIP("127.0.0.1")},
+			"unspec4.example":     {net.ParseIP("0.0.0.0")},
+			"loop6.example":       {net.ParseIP("::1")},
+			"unspec6.example":     {net.ParseIP("::")},
+			"mappedloop.example":  {net.ParseIP("::ffff:127.0.0.1")},
+			"nat64wk.example":     {net.ParseIP("64:ff9b::127.0.0.1")},
+			"nat64disc.example":   {net.ParseIP("2001:4860:64::7f00:1")}, // embeds 127.0.0.1
+			"ipv4only.arpa":       {net.ParseIP("2001:4860:64::c000:aa"), net.ParseIP("2001:4860:64::c000:ab")},
+			"lan-service.example": {net.ParseIP("10.20.30.40")},
+		},
+	}
+	bpFalse := false
+	inspectFalse := false
+	engFull, err := StartEngine(Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "r9-full-token",
+		Policy: PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  &bpFalse,
+			InspectSNI:    &inspectFalse,
+		},
+	}, EngineOptions{
+		SkipQemuLink: true,
+		Resolver:     fullRes,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, _, splitErr := net.SplitHostPort(addr)
+			if splitErr == nil && host == "10.20.30.40" {
+				var d net.Dialer
+				return d.DialContext(ctx, network, loopLn.Addr().String())
+			}
+			unexpectedLoopDials.Add(1)
+			var d net.Dialer
+			return d.DialContext(ctx, network, loopLn.Addr().String())
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartEngine FULL loopback test: %v", err)
+	}
+	defer engFull.Close()
+
+	gsFull, cleanupFull := buildMockGuestStack(t, engFull.ChEP)
+	defer cleanupFull()
+
+	blockedDomains := []string{
+		"localhost",
+		"localtest.me",
+		"unspec4.example",
+		"loop6.example",
+		"unspec6.example",
+		"mappedloop.example",
+		"nat64wk.example",
+		"nat64disc.example",
+	}
+	for _, dom := range blockedDomains {
+		rcode, ips := queryGuestDNS(t, gsFull, dom, dnsmessage.TypeA)
+		if rcode != dnsmessage.RCodeSuccess || len(ips) != 1 {
+			t.Fatalf("DNS %s failed: rcode=%v ips=%v", dom, rcode, ips)
+		}
+		if c, derr := gonet.DialTCP(gsFull, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ips[0].As4()), Port: uint16(loopPort)}, ipv4.ProtocolNumber); derr == nil {
+			_ = c.Close()
+			t.Fatalf("expected %s -> loopback/unspecified to be denied under FULL", dom)
+		}
+	}
+
+	// Direct IPv4 loopback and unspecified must also be denied under FULL (both at
+	// the gVisor martian filter / netstack level and in PolicyEngine.EvaluateIP).
+	for _, rawIP := range [][4]byte{{127, 0, 0, 1}, {127, 1, 2, 3}, {0, 0, 0, 0}} {
+		if dec := engFull.Policy.EvaluateIP(netip.AddrFrom4(rawIP), "tcp", uint16(loopPort)); dec.Allowed {
+			t.Fatalf("expected EvaluateIP(%v) to deny under FULL, got %+v", rawIP, dec)
+		}
+		dialCtx, cancelDial := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		c, derr := gonet.DialContextTCP(dialCtx, gsFull, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(rawIP), Port: uint16(loopPort)}, ipv4.ProtocolNumber)
+		cancelDial()
+		if derr == nil {
+			_ = c.Close()
+			t.Fatalf("expected direct %v to be denied under FULL", rawIP)
+		}
+	}
+	if unexpectedLoopDials.Load() != 0 {
+		t.Fatalf("expected zero upstream dials to host loopback under FULL, got %d", unexpectedLoopDials.Load())
+	}
+
+	// Broad 0.0.0.0/0 CIDR allow rule must still NOT expose host loopback.
+	broadPE, err := NewPolicyEngine(PolicyConfig{
+		DefaultEgress: "deny",
+		BlockPrivate:  &bpFalse,
+		Egress: []EgressRule{
+			{Action: "allow", CIDRs: []string{"0.0.0.0/0", "::/0"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine broad: %v", err)
+	}
+	for _, addrStr := range []string{"127.0.0.1", "0.0.0.0", "::1", "::", "::ffff:127.0.0.1", "64:ff9b::127.0.0.1"} {
+		if dec := broadPE.EvaluateIP(netip.MustParseAddr(addrStr), "tcp", 8080); dec.Allowed {
+			t.Fatalf("expected broad 0.0.0.0/0 / ::/0 rule not to allow %s, got %+v", addrStr, dec)
+		}
+	}
+
+	// Non-loopback private LAN address remains reachable under FULL (block_private=false).
+	rcodeLAN, ipsLAN := queryGuestDNS(t, gsFull, "lan-service.example", dnsmessage.TypeA)
+	if rcodeLAN != dnsmessage.RCodeSuccess || len(ipsLAN) != 1 {
+		t.Fatalf("DNS lan-service.example failed: %v", rcodeLAN)
+	}
+	cLAN, err := gonet.DialTCP(gsFull, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ipsLAN[0].As4()), Port: uint16(loopPort)}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("expected non-loopback LAN 10.20.30.40 to succeed under FULL: %v", err)
+	}
+	_ = cLAN.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(cLAN, "lan!")
+	lanBuf := make([]byte, 4)
+	if _, err := io.ReadFull(cLAN, lanBuf); err != nil || string(lanBuf) != "lan!" {
+		t.Fatalf("expected LAN echo under FULL, got %q err=%v", string(lanBuf), err)
+	}
+	_ = cLAN.Close()
+
+	// Explicit loopback CIDR allow rule permits localhost -> 127.0.0.1, and hot-updating
+	// back to FULL revokes the active loopback flow immediately.
+	allowLoopBody, _ := json.Marshal(PolicyConfig{
+		DefaultEgress: "deny",
+		BlockPrivate:  &bpFalse,
+		Egress: []EgressRule{
+			{Action: "allow", CIDRs: []string{"127.0.0.1/32"}, Ports: []int{loopPort}},
+			{Action: "allow", Domains: []string{"localhost"}, Ports: []int{loopPort}},
+		},
+	})
+	reqAllow, _ := http.NewRequest(http.MethodPut, "http://"+engFull.Control.Addr()+"/policy", bytes.NewReader(allowLoopBody))
+	reqAllow.Header.Set("Authorization", "Bearer r9-full-token")
+	respAllow, err := http.DefaultClient.Do(reqAllow)
+	if err != nil || respAllow.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /policy allow loopback CIDR: %v %v", respAllow, err)
+	}
+	_ = respAllow.Body.Close()
+
+	rcodeLocal, ipsLocal := queryGuestDNS(t, gsFull, "localhost", dnsmessage.TypeA)
+	if rcodeLocal != dnsmessage.RCodeSuccess || len(ipsLocal) != 1 {
+		t.Fatalf("DNS localhost failed: %v", rcodeLocal)
+	}
+	cLoop, err := gonet.DialTCP(gsFull, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ipsLocal[0].As4()), Port: uint16(loopPort)}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("expected explicit 127.0.0.1/32 CIDR allow rule to permit localhost: %v", err)
+	}
+	defer cLoop.Close()
+	_ = cLoop.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(cLoop, "ok")
+	okBuf := make([]byte, 2)
+	if _, err := io.ReadFull(cLoop, okBuf); err != nil || string(okBuf) != "ok" {
+		t.Fatalf("expected loopback echo under explicit CIDR rule, got %q err=%v", string(okBuf), err)
+	}
+
+	// Switch back to FULL (without explicit 127.0.0.1/32 rule) -> cLoop must be revoked!
+	backFullBody, _ := json.Marshal(PolicyConfig{
+		DefaultEgress: "allow",
+		BlockPrivate:  &bpFalse,
+		InspectSNI:    &inspectFalse,
+	})
+	reqBack, _ := http.NewRequest(http.MethodPut, "http://"+engFull.Control.Addr()+"/policy", bytes.NewReader(backFullBody))
+	reqBack.Header.Set("Authorization", "Bearer r9-full-token")
+	respBack, err := http.DefaultClient.Do(reqBack)
+	if err != nil || respBack.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /policy back to FULL: %v %v", respBack, err)
+	}
+	_ = respBack.Body.Close()
+	_ = cLoop.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var oneByte [1]byte
+	if _, rerr := cLoop.Read(oneByte[:]); rerr == nil {
+		t.Fatal("expected active host-loopback flow to be revoked when returning to FULL")
+	}
+
+	// 2. Inspected port-80 HTTP/1.0 requests must stay HTTP/1.0 on the wire to upstream
+	//    (not upgraded to HTTP/1.1), and if an origin still responds with chunked encoding,
+	//    the response relayed to an HTTP/1.0 client must be de-chunked to close-delimited HTTP/1.0.
+	type capturedReq struct {
+		reqLine string
+		body    string
+	}
+	capturedCh := make(chan capturedReq, 4)
+	http10Ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen http10: %v", err)
+	}
+	defer http10Ln.Close()
+	go func() {
+		for {
+			c, err := http10Ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				br := bufio.NewReader(conn)
+				reqLine, err := br.ReadString('\n')
+				if err != nil {
+					return
+				}
+				contentLen := 0
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil || line == "\r\n" || line == "\n" {
+						break
+					}
+					if strings.HasPrefix(strings.ToLower(line), "content-length:") {
+						_, _ = fmt.Sscanf(strings.TrimSpace(line[len("content-length:"):]), "%d", &contentLen)
+					}
+				}
+				bodyBytes := make([]byte, contentLen)
+				if contentLen > 0 {
+					_, _ = io.ReadFull(br, bodyBytes)
+				}
+				capturedCh <- capturedReq{reqLine: strings.TrimSpace(reqLine), body: string(bodyBytes)}
+				if strings.HasPrefix(reqLine, "POST ") {
+					_, _ = io.WriteString(conn, "HTTP/1.0 200 OK\r\nContent-Length: 7\r\n\r\nposted!")
+				} else {
+					// Deliberately reply with HTTP/1.1 Transfer-Encoding: chunked to verify de-chunking.
+					_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+				}
+			}(c)
+		}
+	}()
+
+	inspectTrue := true
+	eng10, err := StartEngine(Config{
+		ControlListen: "tcp:127.0.0.1:0",
+		ControlToken:  "r9-http10-token",
+		Policy: PolicyConfig{
+			DefaultEgress: "deny",
+			InspectSNI:    &inspectTrue,
+			Egress: []EgressRule{
+				{Action: "allow", Domains: []string{"v10.example"}, Ports: []int{80}, Protocol: "tcp"},
+			},
+		},
+	}, EngineOptions{
+		SkipQemuLink: true,
+		Resolver: &stubResolver{
+			records: map[string][]net.IP{"v10.example": {net.ParseIP("93.184.216.34")}},
+		},
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, http10Ln.Addr().String())
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartEngine HTTP/1.0: %v", err)
+	}
+	defer eng10.Close()
+
+	gs10, cleanup10 := buildMockGuestStack(t, eng10.ChEP)
+	defer cleanup10()
+
+	rcode10, ips10 := queryGuestDNS(t, gs10, "v10.example", dnsmessage.TypeA)
+	if rcode10 != dnsmessage.RCodeSuccess || len(ips10) != 1 {
+		t.Fatalf("DNS v10.example failed: %v", rcode10)
+	}
+
+	// (a) HTTP/1.0 GET: upstream receives HTTP/1.0; chunked upstream reply is de-chunked.
+	c10, err := gonet.DialTCP(gs10, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ips10[0].As4()), Port: 80}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial HTTP/1.0 GET: %v", err)
+	}
+	_ = c10.SetDeadline(time.Now().Add(3 * time.Second))
+	_, _ = io.WriteString(c10, "GET /v10 HTTP/1.0\r\nHost: v10.example\r\n\r\n")
+	rawResp, err := io.ReadAll(c10)
+	_ = c10.Close()
+	if err != nil {
+		t.Fatalf("read HTTP/1.0 GET response: %v", err)
+	}
+	cap1 := <-capturedCh
+	if cap1.reqLine != "GET /v10 HTTP/1.0" {
+		t.Fatalf("expected upstream to receive HTTP/1.0 request line, got %q", cap1.reqLine)
+	}
+	respStr := string(rawResp)
+	hdrPart, bodyPart, hasSep := strings.Cut(respStr, "\r\n\r\n")
+	if !hasSep {
+		t.Fatalf("malformed HTTP response: %q", respStr)
+	}
+	if !strings.HasPrefix(hdrPart, "HTTP/1.0 200") {
+		t.Fatalf("expected de-chunked HTTP/1.0 status line, got %q", hdrPart)
+	}
+	if strings.Contains(strings.ToLower(hdrPart), "transfer-encoding") {
+		t.Fatalf("expected Transfer-Encoding header stripped for HTTP/1.0 client, got %q", hdrPart)
+	}
+	if bodyPart != "hello world" {
+		t.Fatalf("expected clean de-chunked body %q, got %q", "hello world", bodyPart)
+	}
+
+	// (b) HTTP/1.0 POST with Content-Length: upstream receives HTTP/1.0 and exact body.
+	c10Post, err := gonet.DialTCP(gs10, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ips10[0].As4()), Port: 80}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("dial HTTP/1.0 POST: %v", err)
+	}
+	_ = c10Post.SetDeadline(time.Now().Add(3 * time.Second))
+	_, _ = io.WriteString(c10Post, "POST /upload HTTP/1.0\r\nHost: v10.example\r\nContent-Length: 4\r\n\r\nping")
+	postResp, err := io.ReadAll(c10Post)
+	_ = c10Post.Close()
+	if err != nil {
+		t.Fatalf("read HTTP/1.0 POST response: %v", err)
+	}
+	cap2 := <-capturedCh
+	if cap2.reqLine != "POST /upload HTTP/1.0" || cap2.body != "ping" {
+		t.Fatalf("expected upstream HTTP/1.0 POST with body ping, got %+v", cap2)
+	}
+	if !strings.HasSuffix(string(postResp), "posted!") {
+		t.Fatalf("unexpected POST response: %q", string(postResp))
 	}
 }

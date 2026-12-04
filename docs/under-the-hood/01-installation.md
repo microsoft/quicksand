@@ -22,7 +22,7 @@ qemu-system-aarch64 ... -L /path/to/share/qemu
 
 The `-L` flag tells QEMU where to find firmware and keymap files. Without it, QEMU falls back to compile-time defaults which may not exist.
 
-If the bundled package isn't installed, Quicksand falls back to system QEMU found on `PATH`.
+If the bundled package isn't installed, Quicksand falls back to system QEMU found on `PATH`. Networked sandboxes (including the default `NetworkPolicy.MOUNTS_ONLY`) attach `quicksand-net` via QEMU's `-netdev stream` backend, which requires **QEMU 7.2 or newer** (verified before launch by `check_qemu_stream_netdev()`; `NetworkPolicy.NONE` bypasses this requirement).
 
 ### Windows ARM64 and interpreter architecture
 

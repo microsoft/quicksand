@@ -10,12 +10,16 @@ Performance optimizations applied automatically:
 
 from __future__ import annotations
 
+import logging
+import os
+import re
+import subprocess
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .._types import KernelParams
+from .._types import NO_WINDOW_CREATIONFLAGS, KernelParams
 from ..host.os_ import (
     OS,
     Accelerator,
@@ -38,6 +42,7 @@ if TYPE_CHECKING:
 __all__ = [
     "PlatformConfig",
     "RuntimeInfo",
+    "check_qemu_stream_netdev",
     "detect_accelerator",
     "get_accelerator",
     "get_machine_type",
@@ -46,6 +51,11 @@ __all__ = [
     "get_runtime",
     "is_runtime_available",
 ]
+
+_logger = logging.getLogger("quicksand.qemu")
+_QEMU_VERSION_RE = re.compile(r"QEMU emulator version (\d+)\.(\d+)(?:\.(\d+))?")
+_MIN_STREAM_NETDEV_VERSION = (7, 2)
+_VERIFIED_STREAM_NETDEV: set[tuple[str, int, int, str | None]] = set()
 
 
 @dataclass
@@ -581,3 +591,104 @@ def is_runtime_available() -> bool:
         return _find_bundled_runtime() is not None or _find_system_runtime() is not None
     except _WrongArchError:
         return False
+
+
+def _probe_qemu_version(
+    qemu_binary: Path, env: dict[str, str] | None
+) -> tuple[tuple[int, int] | None, str | None]:
+    """Return ``((major, minor), version_text)`` from ``qemu --version`` if available."""
+    try:
+        res = subprocess.run(
+            [str(qemu_binary), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+            env=env,
+            creationflags=NO_WINDOW_CREATIONFLAGS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None, None
+    output = f"{res.stdout or ''}\n{res.stderr or ''}"
+    match = _QEMU_VERSION_RE.search(output)
+    if not match:
+        return None, None
+    major, minor = int(match.group(1)), int(match.group(2))
+    patch = match.group(3)
+    version_text = f"{major}.{minor}.{patch}" if patch is not None else f"{major}.{minor}"
+    return (major, minor), version_text
+
+
+def _raise_unsupported_stream_netdev(qemu_binary: Path, version_text: str | None) -> None:
+    version_clause = f" (version {version_text})" if version_text else ""
+    raise RuntimeError(
+        f"QEMU at {qemu_binary}{version_clause} does not support the '-netdev stream' "
+        "backend (added in QEMU 7.2), which is required for networked sandboxes "
+        "(including the default NetworkPolicy.MOUNTS_ONLY). Either:\n"
+        "  - Upgrade system QEMU to 7.2 or newer\n"
+        "  - Install the bundled QEMU runtime: pip install quicksand-qemu\n"
+        "  - Or boot without a NIC: SandboxConfig(network=NetworkPolicy.NONE)"
+    )
+
+
+def check_qemu_stream_netdev(
+    qemu_binary: Path,
+    *,
+    module_dir: Path | None = None,
+) -> None:
+    """Verify ``qemu_binary`` supports the ``-netdev stream`` backend (QEMU >= 7.2).
+
+    Called before launching networked sandboxes (``config.network.enabled=True``)
+    so older system QEMU installs (such as Ubuntu 22.04's QEMU 6.2) fail fast with
+    actionable guidance instead of an opaque QEMU CLI error. Sandboxes using
+    ``NetworkPolicy.NONE`` bypass this check.
+    """
+    cache_key: tuple[str, int, int, str | None] | None = None
+    try:
+        resolved = qemu_binary.resolve()
+        st = resolved.stat()
+        cache_key = (
+            str(resolved),
+            st.st_mtime_ns,
+            st.st_size,
+            str(module_dir) if module_dir is not None else None,
+        )
+    except OSError:
+        pass
+
+    if cache_key is not None and cache_key in _VERIFIED_STREAM_NETDEV:
+        return
+
+    env: dict[str, str] | None = None
+    if module_dir is not None and module_dir.exists():
+        env = os.environ.copy()
+        env["QEMU_MODULE_DIR"] = str(module_dir)
+
+    try:
+        res = subprocess.run(
+            [str(qemu_binary), "-M", "none", "-netdev", "help"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+            env=env,
+            creationflags=NO_WINDOW_CREATIONFLAGS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        _logger.debug("Skipping QEMU -netdev stream probe for %s: %s", qemu_binary, exc)
+        return
+
+    if res.returncode == 0:
+        combined = f"{res.stdout or ''}\n{res.stderr or ''}"
+        if any(line.strip() == "stream" for line in combined.splitlines()):
+            if cache_key is not None:
+                _VERIFIED_STREAM_NETDEV.add(cache_key)
+            return
+        _, version_text = _probe_qemu_version(qemu_binary, env)
+        _raise_unsupported_stream_netdev(qemu_binary, version_text)
+
+    parsed_ver, version_text = _probe_qemu_version(qemu_binary, env)
+    if parsed_ver is not None and parsed_ver < _MIN_STREAM_NETDEV_VERSION:
+        _raise_unsupported_stream_netdev(qemu_binary, version_text)
+    if parsed_ver is not None and cache_key is not None:
+        _VERIFIED_STREAM_NETDEV.add(cache_key)

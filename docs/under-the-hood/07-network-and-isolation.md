@@ -4,7 +4,7 @@ Companion to [Network and Isolation](../user-guide/07-network-and-isolation.md).
 
 ## Unified `quicksand-net` userspace network stack
 
-Whenever networking is enabled (`NetworkPolicy.MOUNTS_ONLY`, `NetworkPolicy.FULL`, or a custom `NetworkPolicy([...])`), Quicksand attaches QEMU's guest NIC to the host-side `quicksand-net` sidecar over `-netdev stream`:
+Whenever networking is enabled (`NetworkPolicy.MOUNTS_ONLY`, `NetworkPolicy.FULL`, or a custom `NetworkPolicy([...])`), Quicksand attaches QEMU's guest NIC to the host-side `quicksand-net` sidecar over `-netdev stream` (included in bundled `quicksand-qemu`, or requires QEMU 7.2+ when using system QEMU):
 
 ```python
 Sandbox(image="ubuntu")  # NetworkPolicy.MOUNTS_ONLY by default
@@ -37,7 +37,7 @@ Sandbox(image="ubuntu", network=NetworkPolicy.NONE)
 - `10.0.2.3` — DNS server (with Fake-IP allocation in `198.18.0.0/15` for domain-allowlisted hosts)
 - `10.0.2.100:445` — CIFS mount tunnel (relayed to the host SMB server over a private Unix socket on macOS/Linux, or loopback TCP on Windows)
 
-`NetworkPolicy.MOUNTS_ONLY` runs with `default_egress=DENY` and empty rules — blocking all outbound traffic while keeping the SMB mount tunnel (`10.0.2.100:445`), guest agent forward, and explicit `Forward(...)` tunnels open. `NetworkPolicy.FULL` runs with `default_egress=ALLOW`, `block_private=False`, and `inspect_sni=False`, forwarding TCP and UDP egress plus non-address DNS record types (`SRV`, `TXT`, `MX`, `NS`, `CNAME`, `PTR`) via the host resolver (with UDP TC truncation fallback to TCP DNS on `10.0.2.3:53` and local Fake-IP `PTR` synthesis). Because `quicksand-net` runs unprivileged in userspace, ICMP is handled locally within the guest stack (`10.0.2.0/24`) and external ICMP echo (`ping`) is not proxied. Even under `NetworkPolicy.FULL`, any unregistered destination in the virtual guest subnet `10.0.2.0/24` (including virtual gateway `10.0.2.2`) always fails closed rather than leaking to the host network — use `Forward(Guest(...), Host(...))` to expose host services to the guest. Custom policies can be hot-updated at runtime via `sb.network.update(...)` over the sidecar's private authenticated control API.
+`NetworkPolicy.MOUNTS_ONLY` runs with `default_egress=DENY` and empty rules — blocking all outbound traffic while keeping the SMB mount tunnel (`10.0.2.100:445`), guest agent forward, and explicit `Forward(...)` tunnels open. `NetworkPolicy.FULL` runs with `default_egress=ALLOW`, `block_private=False`, and `inspect_sni=False`, forwarding TCP and UDP egress plus non-address DNS record types (`SRV`, `TXT`, `MX`, `NS`, `CNAME`, `PTR`) via the host resolver (with UDP TC truncation fallback to TCP DNS on `10.0.2.3:53` and local Fake-IP `PTR` synthesis). Because `quicksand-net` runs unprivileged in userspace, ICMP is handled locally within the guest stack (`10.0.2.0/24`) and external ICMP echo (`ping`) is not proxied. Even under `NetworkPolicy.FULL`, host loopback/unspecified destinations (`127.0.0.0/8`, `0.0.0.0/8`, `::1`, `::`, and their mapped/NAT64 forms) and any unregistered destination in the virtual guest subnet `10.0.2.0/24` (including virtual gateway `10.0.2.2`) always fail closed rather than reaching host loopback listeners or leaking to the host network — use `Forward(Guest(...), Host(...))` (or an explicit loopback CIDR rule) to expose host services to the guest. Custom policies can be hot-updated at runtime via `sb.network.update(...)` over the sidecar's private authenticated control API.
 
 ## Port forwarding and ingress
 

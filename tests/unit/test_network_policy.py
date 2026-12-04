@@ -1782,3 +1782,170 @@ class TestRound6Hardening:
         assert SandboxConfig(image="alpine").host_dns_proxy is None
         assert SandboxConfig(image="alpine", host_dns_proxy=True).host_dns_proxy is True
         assert SandboxConfig(image="alpine", host_dns_proxy=False).host_dns_proxy is False
+
+    @pytest.mark.asyncio
+    async def test_delayed_policy_commit_reconciles_and_retries_remove_ingress_409(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from quicksand_core.host.netstack import _NetStackHTTPError
+
+        stack = HostNetStack(NetworkPolicy(), tmp_path)
+        stack._control_addr = "127.0.0.1:1"
+        stack._committed_policy_generation = 1
+        stack._attempted_policy_generation = 1
+
+        sidecar_gen = 1
+        delete_paths: list[str] = []
+        commit_gen3_on_delete = False
+        fail_put = "ok"
+
+        async def fake_request(
+            method: str, path: str, *, json_body: dict | None = None, timeout: float = 10.0
+        ):
+            nonlocal sidecar_gen, commit_gen3_on_delete
+            if method == "GET" and path == "/policy":
+                return {"generation": sidecar_gen}
+            if method == "PUT" and path == "/policy":
+                if fail_put == "timeout":
+                    raise TimeoutError("put timed out before ack")
+                if fail_put == "http_400":
+                    raise _NetStackHTTPError("bad policy", status_code=400)
+                assert json_body is not None
+                sidecar_gen = int(json_body["generation"])
+                return {"ok": True}
+            if method == "DELETE" and path.startswith("/ingress/"):
+                delete_paths.append(path)
+                if commit_gen3_on_delete:
+                    # Simulate delayed gen=3 committing right before DELETE runs.
+                    commit_gen3_on_delete = False
+                    sidecar_gen = 3
+                req_gen = int(path.split("policy_generation=")[1])
+                if req_gen != sidecar_gen:
+                    raise _NetStackHTTPError("stale policy_generation", status_code=409)
+                return {"ok": True}
+            raise AssertionError(f"unexpected {method} {path}")
+
+        monkeypatch.setattr(stack, "_request", fake_request)
+
+        # 1. Cancelled/timed-out PUT /policy (gen=2) leaves gen=2 pending.
+        policy_b = NetworkPolicy([EgressRule(domains=["b.example"])])
+        fail_put = "timeout"
+        with pytest.raises(TimeoutError):
+            await stack.update_policy(policy_b)
+        assert 2 in stack._pending_policies
+
+        # 2. First remove_ingress observes sidecar_gen=1 (gen=2 hasn't committed yet):
+        #    DELETE uses gen=1 AND gen=2 stays pending in _pending_policies!
+        await stack.remove_ingress("web")
+        assert delete_paths[-1] == "/ingress/web?policy_generation=1"
+        assert 2 in stack._pending_policies
+
+        # 3. A definite HTTP 400 rejection on gen=3 must NOT drop pending gen=2.
+        fail_put = "http_400"
+        with pytest.raises(_NetStackHTTPError):
+            await stack.update_policy(NetworkPolicy([EgressRule(domains=["bad.example"])]))
+        assert 2 in stack._pending_policies
+        assert 3 not in stack._pending_policies
+
+        # 4. Now delayed gen=2 commits on sidecar: next remove_ingress reconciles
+        #    via GET /policy, updates stack.policy to policy_b, and fences with gen=2.
+        sidecar_gen = 2
+        await stack.remove_ingress("api")
+        assert delete_paths[-1] == "/ingress/api?policy_generation=2"
+        assert stack.policy.egress == policy_b.egress
+        assert stack._pending_policies == {}
+
+        # 5. Another timed-out PUT (gen=4 -> reset to simulate gen=3) commits mid-DELETE,
+        #    triggering 409 -> remove_ingress re-syncs GET /policy (=3) and retries.
+        stack._attempted_policy_generation = 2
+        policy_c = NetworkPolicy([EgressRule(domains=["c.example"])])
+        fail_put = "timeout"
+        with pytest.raises(TimeoutError):
+            await stack.update_policy(policy_c)
+        commit_gen3_on_delete = True
+        await stack.remove_ingress("late")
+        assert delete_paths[-2:] == [
+            "/ingress/late?policy_generation=2",
+            "/ingress/late?policy_generation=3",
+        ]
+        assert stack.policy.egress == policy_c.egress
+        assert stack._committed_policy_generation == 3
+
+    def test_check_qemu_stream_netdev_validates_backend_and_skips_policy_none(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        import subprocess
+        from types import SimpleNamespace
+
+        from quicksand_core.qemu import platform as qemu_platform
+        from quicksand_core.qemu.platform import RuntimeInfo, check_qemu_stream_netdev
+
+        fake_qemu = tmp_path / "qemu-system-x86_64"
+        fake_qemu.write_text("#!/bin/sh\n")
+        fake_img = tmp_path / "qemu-img"
+        fake_img.write_text("#!/bin/sh\n")
+        qemu_platform._VERIFIED_STREAM_NETDEV.clear()
+
+        # 1. QEMU without 'stream' backend (e.g. Ubuntu 22.04 QEMU 6.2.0) fails fast.
+        def fake_run_old(cmd, **_kw):
+            if "-netdev" in cmd:
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout="Available netdev backend types:\nsocket\nuser\ntap\n",
+                    stderr="",
+                )
+            return SimpleNamespace(
+                returncode=0,
+                stdout="QEMU emulator version 6.2.0 (Debian 1:6.2+dfsg-2ubuntu6)\n",
+                stderr="",
+            )
+
+        monkeypatch.setattr(subprocess, "run", fake_run_old)
+        with pytest.raises(RuntimeError, match=r"6\.2\.0.*-netdev stream.*7\.2"):
+            check_qemu_stream_netdev(fake_qemu)
+
+        # 2. Fallback to --version when '-M none -netdev help' exits non-zero.
+        def fake_run_fallback_old(cmd, **_kw):
+            if "-netdev" in cmd:
+                return SimpleNamespace(returncode=1, stdout="", stderr="unknown option")
+            return SimpleNamespace(returncode=0, stdout="QEMU emulator version 7.1.0\n", stderr="")
+
+        monkeypatch.setattr(subprocess, "run", fake_run_fallback_old)
+        with pytest.raises(RuntimeError, match=r"7\.1\.0.*7\.2"):
+            check_qemu_stream_netdev(fake_qemu)
+
+        # 3. QEMU with 'stream' backend passes and caches by file identity.
+        calls: list[list[str]] = []
+
+        def fake_run_new(cmd, **_kw):
+            calls.append(cmd)
+            return SimpleNamespace(
+                returncode=0,
+                stdout="Available netdev backend types:\nsocket\nstream\nuser\n",
+                stderr="",
+            )
+
+        monkeypatch.setattr(subprocess, "run", fake_run_new)
+        check_qemu_stream_netdev(fake_qemu)
+        check_qemu_stream_netdev(fake_qemu)
+        assert len(calls) == 1
+
+        # 4. Sandbox._load_runtime checks stream backend for default MOUNTS_ONLY
+        #    and skips it for NetworkPolicy.NONE.
+        checked: list[Path] = []
+        runtime_info = RuntimeInfo(qemu_binary=fake_qemu, qemu_img=fake_img, runtime_dir=tmp_path)
+        monkeypatch.setattr(
+            "quicksand_core.sandbox._lifecycle.get_runtime", lambda _cfg: runtime_info
+        )
+        monkeypatch.setattr(
+            "quicksand_core.sandbox._lifecycle.check_qemu_stream_netdev",
+            lambda binary, *, module_dir=None: checked.append(binary),
+        )
+
+        sb_none = Sandbox(image="alpine", network=NetworkPolicy.NONE)
+        sb_none._load_runtime()
+        assert checked == []
+
+        sb_default = Sandbox(image="alpine")
+        sb_default._load_runtime()
+        assert checked == [fake_qemu]

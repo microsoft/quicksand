@@ -37,7 +37,7 @@ async with Sandbox(image="ubuntu", network=NetworkPolicy.FULL) as sb:
     await sb.execute("curl https://api.example.com")
 ```
 
-> **Reaching host services & protocols:** `quicksand-net` forwards TCP and UDP egress (including DNS) via the host without elevated privileges; external ICMP echo (`ping` to external hosts) is not proxied. Unlike QEMU SLIRP, `10.0.2.2` is only the virtual gateway and does **not** alias host `127.0.0.1` — destinations inside `10.0.2.0/24` other than registered forwards always fail closed even under `NetworkPolicy.FULL`. Use `Forward(Guest(...), Host(...))` to expose host services to the guest.
+> **Reaching host services & protocols:** `quicksand-net` forwards TCP and UDP egress (including DNS) via the host without elevated privileges; external ICMP echo (`ping` to external hosts) is not proxied. Unlike QEMU SLIRP, `10.0.2.2` is only the virtual gateway and does **not** alias host `127.0.0.1` — host loopback/unspecified targets (`127.0.0.0/8`, `0.0.0.0/8`, `::1`, `::`, including via DNS such as `localhost` or NAT64) and unregistered destinations inside `10.0.2.0/24` always fail closed even under `NetworkPolicy.FULL` (unless matched by an explicit loopback CIDR allow rule). Use `Forward(Guest(...), Host(...))` to expose host services to the guest.
 
 ## Network policy presets
 
