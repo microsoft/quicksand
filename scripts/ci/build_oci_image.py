@@ -498,6 +498,15 @@ def resolve_dispatch_tags(
                 f"Reserved tag {tag!r} cannot be passed via extra_tags "
                 "(use push_latest for 'latest'; 'sha-*' tags are generated automatically)"
             )
+        try:
+            Version(tag)
+        except InvalidVersion:
+            pass
+        else:
+            raise ValueError(
+                f"Release-version tag {tag!r} is reserved for release.yml and cannot be passed "
+                "via extra_tags"
+            )
         if tag not in tags:
             tags.append(tag)
     if push_latest and "latest" not in tags:
@@ -510,6 +519,60 @@ def resolve_dispatch_tags(
         "tags": tags,
         "images": sorted(OCI_IMAGES),
     }
+
+
+def filter_stale_latest_tags(
+    *,
+    tags: list[str],
+    sha_tag: str,
+    repo_root: Path = REPO_ROOT,
+) -> tuple[list[str], bool]:
+    """Prevent an older build from rolling ``latest`` backwards past a newer commit.
+
+    Checks whether any existing ``oci-images/sha-*`` tag other than
+    ``oci-images/<sha_tag>`` is a descendant of ``HEAD`` (via
+    ``git tag --contains HEAD``). If so, strips ``latest`` from *tags* and
+    returns ``(filtered_tags, False)`` so the caller skips promoting ``latest``
+    and skips recording a promotion marker.
+    """
+    _validate_oci_tag(sha_tag)
+    own_marker = f"oci-images/{sha_tag}"
+    proc = subprocess.run(
+        ["git", "tag", "--contains", "HEAD", "--list", "oci-images/sha-*"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    newer_markers = [
+        t.strip() for t in proc.stdout.splitlines() if t.strip() and t.strip() != own_marker
+    ]
+    if newer_markers:
+        filtered = [t for t in tags if t != "latest"]
+        return filtered, False
+    return list(tags), True
+
+
+def _cmd_filter_tags(args: argparse.Namespace) -> int:
+    tags = str(args.tags or "").split()
+    filtered, promote = filter_stale_latest_tags(
+        tags=tags,
+        sha_tag=args.sha_tag,
+        repo_root=Path(args.repo_root),
+    )
+    if not promote:
+        print(
+            f"Newer oci-images/sha-* marker already contains HEAD; "
+            f"publishing without 'latest': {filtered}",
+            file=sys.stderr,
+        )
+    if args.github_output:
+        with Path(args.github_output).open("a", encoding="utf-8") as fh:
+            fh.write(f"tags={' '.join(filtered)}\n")
+            fh.write(f"promote={'true' if promote else 'false'}\n")
+    else:
+        print(json.dumps({"tags": filtered, "promote": promote}, indent=2))
+    return 0
 
 
 def _cmd_verify_public(args: argparse.Namespace) -> int:
@@ -612,6 +675,15 @@ def main(argv: list[str] | None = None) -> int:
     p_verify.add_argument("--tag", required=True)
     p_verify.add_argument("--registry", default=DEFAULT_REGISTRY)
     p_verify.set_defaults(func=_cmd_verify_public)
+
+    p_filter = subparsers.add_parser(
+        "filter-tags", help="Drop 'latest' if a newer descendant commit was already published"
+    )
+    p_filter.add_argument("--sha-tag", required=True)
+    p_filter.add_argument("--tags", required=True)
+    p_filter.add_argument("--repo-root", default=str(REPO_ROOT))
+    p_filter.add_argument("--github-output", default=None)
+    p_filter.set_defaults(func=_cmd_filter_tags)
 
     args = parser.parse_args(argv)
     return args.func(args)

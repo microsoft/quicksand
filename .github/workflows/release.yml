@@ -203,76 +203,9 @@ jobs:
   #       QUICKSAND_TEST_VM: ${{ matrix.vm }}
 
   # --------------------------------------------------------------------------
-  # Release — create per-package GitHub releases
-  # --------------------------------------------------------------------------
-  release:
-    needs: [build, verify-licenses, plan-oci, build-oci]
-    runs-on: ubuntu-latest
-    if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'release') }}
-    steps:
-    - id: checkout
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        fetch-depth: 0
-    - id: setup-uv
-      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-      with:
-        enable-cache: false
-        python-version: ${{ fromJSON(inputs.plan).python_version }}
-    - name: Configure git identity
-      run: |
-        git config user.name "github-actions[bot]"
-        git config user.email "github-actions[bot]@users.noreply.github.com"
-    - id: release
-      name: Tag and publish releases
-      env:
-        GH_TOKEN: ${{ github.token }}
-        UVR_PLAN: ${{ inputs.plan }}
-        RUN_ID: ${{ fromJSON(inputs.plan).reuse_run || github.run_id }}
-      run: |
-        uv venv --seed --clear
-        source .venv/bin/activate
-        uv sync
-        git restore uv.lock
-        uvr jobs release
-
-  # --------------------------------------------------------------------------
-  # Publish — upload wheels to PyPI
-  # --------------------------------------------------------------------------
-  publish:
-    needs: [validate, check, build, verify-licenses, release]
-    if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'publish') }}
-    runs-on: ubuntu-latest
-    environment: ${{ fromJSON(inputs.plan).publish_environment || null }}
-    permissions:
-      actions: read
-      contents: read
-      id-token: write
-    steps:
-    - id: checkout
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        fetch-depth: 0
-    - id: setup-uv
-      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-      with:
-        enable-cache: false
-        python-version: ${{ fromJSON(inputs.plan).python_version }}
-    - id: publish
-      name: Publish to PyPI
-      env:
-        GH_TOKEN: ${{ github.token }}
-        UVR_PLAN: ${{ inputs.plan }}
-        RUN_ID: ${{ fromJSON(inputs.plan).reuse_run || github.run_id }}
-      run: |
-        uv venv --seed --clear
-        source .venv/bin/activate
-        uv sync
-        git restore uv.lock
-        uvr jobs publish
-
-  # --------------------------------------------------------------------------
-  # GHCR OCI Images — plan, native multi-arch build, and manifest merge
+  # GHCR OCI Images — plan and native multi-arch digest builds
+  # (declared before release/publish so `uvr release --skip-to build-oci`
+  # never skips release or PyPI publication)
   # --------------------------------------------------------------------------
   plan-oci:
     needs: [validate, check]
@@ -381,6 +314,78 @@ jobs:
         path: oci-digests/${{ matrix.image }}-${{ matrix.arch }}.digest
         if-no-files-found: error
 
+  # --------------------------------------------------------------------------
+  # Release — create per-package GitHub releases
+  # --------------------------------------------------------------------------
+  release:
+    needs: [build, verify-licenses, plan-oci, build-oci]
+    runs-on: ubuntu-latest
+    if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'release') }}
+    steps:
+    - id: checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+    - id: setup-uv
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      with:
+        enable-cache: false
+        python-version: ${{ fromJSON(inputs.plan).python_version }}
+    - name: Configure git identity
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+    - id: release
+      name: Tag and publish releases
+      env:
+        GH_TOKEN: ${{ github.token }}
+        UVR_PLAN: ${{ inputs.plan }}
+        RUN_ID: ${{ fromJSON(inputs.plan).reuse_run || github.run_id }}
+      run: |
+        uv venv --seed --clear
+        source .venv/bin/activate
+        uv sync
+        git restore uv.lock
+        uvr jobs release
+
+  # --------------------------------------------------------------------------
+  # Publish — upload wheels to PyPI
+  # --------------------------------------------------------------------------
+  publish:
+    needs: [validate, check, build, verify-licenses, release]
+    if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'publish') }}
+    runs-on: ubuntu-latest
+    environment: ${{ fromJSON(inputs.plan).publish_environment || null }}
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+    - id: checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+    - id: setup-uv
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      with:
+        enable-cache: false
+        python-version: ${{ fromJSON(inputs.plan).python_version }}
+    - id: publish
+      name: Publish to PyPI
+      env:
+        GH_TOKEN: ${{ github.token }}
+        UVR_PLAN: ${{ inputs.plan }}
+        RUN_ID: ${{ fromJSON(inputs.plan).reuse_run || github.run_id }}
+      run: |
+        uv venv --seed --clear
+        source .venv/bin/activate
+        uv sync
+        git restore uv.lock
+        uvr jobs publish
+
+  # --------------------------------------------------------------------------
+  # GHCR OCI Images — publish multi-arch manifests
+  # --------------------------------------------------------------------------
   publish-oci:
     needs: [validate, check, build, verify-licenses, release, plan-oci, build-oci]
     if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'publish-oci') }}
@@ -388,6 +393,7 @@ jobs:
     concurrency:
       group: publish-oci-ghcr
       cancel-in-progress: false
+      queue: max
     permissions:
       actions: read
       contents: write
@@ -431,6 +437,17 @@ jobs:
         merge-multiple: true
         run-id: ${{ fromJSON(inputs.plan).reuse_run }}
         github-token: ${{ github.token }}
+    - id: guard
+      name: Guard against stale latest rollback
+      env:
+        OCI_SHA_TAG: ${{ needs.plan-oci.outputs.sha_tag }}
+        OCI_TAGS: ${{ needs.plan-oci.outputs.tags }}
+      run: |
+        git fetch --tags origin
+        uv run --no-project --with packaging python scripts/ci/build_oci_image.py filter-tags \
+          --sha-tag "$OCI_SHA_TAG" \
+          --tags "$OCI_TAGS" \
+          --github-output "$GITHUB_OUTPUT"
     - name: Log in to GHCR
       env:
         GHCR_TOKEN: ${{ github.token }}
@@ -440,7 +457,7 @@ jobs:
     - name: Publish multi-arch OCI manifests to GHCR
       env:
         OCI_REGISTRY: ghcr.io/${{ github.repository }}
-        OCI_TAGS: ${{ needs.plan-oci.outputs.tags }}
+        OCI_TAGS: ${{ steps.guard.outputs.tags }}
       run: |
         TAG_ARGS=()
         for tag in $OCI_TAGS; do
@@ -461,7 +478,7 @@ jobs:
           --registry "$OCI_REGISTRY" \
           --tag "$OCI_SHA_TAG"
     - name: Record published OCI commit tag
-      if: ${{ needs.plan-oci.outputs.is_stable == 'true' }}
+      if: ${{ needs.plan-oci.outputs.is_stable == 'true' && steps.guard.outputs.promote == 'true' }}
       env:
         OCI_SHA_TAG: ${{ needs.plan-oci.outputs.sha_tag }}
       run: |

@@ -259,10 +259,10 @@ def test_resolve_release_plan_rejects_malformed_release_or_sha():
 def test_resolve_dispatch_tags_validates_tags():
     resolved = build_oci_image.resolve_dispatch_tags(
         git_sha="abcdef1234567890",
-        extra_tags=["0.16.0-rc1"],
+        extra_tags=["canary"],
         push_latest=True,
     )
-    assert resolved["tags"] == ["sha-abcdef1", "0.16.0-rc1", "latest"]
+    assert resolved["tags"] == ["sha-abcdef1", "canary", "latest"]
     assert resolved["is_stable"] is True
 
     with pytest.raises(ValueError, match="Invalid OCI tag"):
@@ -279,6 +279,58 @@ def test_resolve_dispatch_tags_validates_tags():
                 extra_tags=[reserved],
                 push_latest=False,
             )
+
+    for version_tag in ("0.15.0", "v0.16.0", "0.16.0a1", "0.16.0.dev0"):
+        with pytest.raises(ValueError, match="Release-version tag"):
+            build_oci_image.resolve_dispatch_tags(
+                git_sha="abcdef1234567890",
+                extra_tags=[version_tag],
+                push_latest=False,
+            )
+
+
+def test_filter_stale_latest_tags_prevents_rollback():
+    tags = ["0.16.0", "sha-aaa1111", "latest"]
+
+    # Only our own marker or no descendant markers -> allow latest promotion.
+    own_only = subprocess.CompletedProcess(["git"], 0, stdout="oci-images/sha-aaa1111\n", stderr="")
+    with patch.object(build_oci_image.subprocess, "run", return_value=own_only):
+        out_tags, promote = build_oci_image.filter_stale_latest_tags(
+            tags=tags, sha_tag="sha-aaa1111"
+        )
+    assert out_tags == tags
+    assert promote is True
+
+    # A newer descendant commit already has an oci-images/sha-* tag -> strip latest.
+    newer = subprocess.CompletedProcess(
+        ["git"], 0, stdout="oci-images/sha-bbb2222\noci-images/sha-aaa1111\n", stderr=""
+    )
+    with patch.object(build_oci_image.subprocess, "run", return_value=newer):
+        out_tags, promote = build_oci_image.filter_stale_latest_tags(
+            tags=tags, sha_tag="sha-aaa1111"
+        )
+    assert out_tags == ["0.16.0", "sha-aaa1111"]
+    assert promote is False
+
+
+def test_release_workflow_skip_to_build_oci_preserves_release_and_publish():
+    import yaml
+
+    workflow_path = build_oci_image.REPO_ROOT / ".github" / "workflows" / "release.yml"
+    workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    job_names = list(workflow["jobs"].keys())
+    assert job_names.index("plan-oci") < job_names.index("build-oci")
+    assert job_names.index("build-oci") < job_names.index("release")
+    assert job_names.index("release") < job_names.index("publish")
+    assert job_names.index("publish") < job_names.index("publish-oci")
+    assert job_names.index("publish-oci") < job_names.index("bump")
+
+    # Resuming at build-oci skips only jobs declared before build-oci.
+    skipped = set(job_names[: job_names.index("build-oci")])
+    assert "release" not in skipped
+    assert "publish" not in skipped
+    assert "publish-oci" not in skipped
+    assert "bump" not in skipped
 
 
 def test_verify_public_images_checks_anonymous_manifest_access():
@@ -372,13 +424,35 @@ def test_oci_min_disk_size_label_is_applied_and_capped():
         {"config": {"Labels": {"io.quicksand.min-disk-size-mb": "5120"}}}
     )
     assert five_gib == 5120 * 1024 * 1024
-    disk_bytes, _ = _compute_disk_geometry(100 * 1024 * 1024, 500, min_disk_bytes=five_gib)
+    disk_bytes, inodes = _compute_disk_geometry(100 * 1024 * 1024, 500, min_disk_bytes=five_gib)
     assert disk_bytes == five_gib
+    assert inodes >= five_gib // 16384
+
+    ten_gib = _parse_min_disk_size_bytes(
+        {"config": {"Labels": {"io.quicksand.min-disk-size-mb": "10240"}}}
+    )
+    disk_10, inodes_10 = _compute_disk_geometry(200 * 1024 * 1024, 1000, min_disk_bytes=ten_gib)
+    assert disk_10 == ten_gib
+    assert inodes_10 >= ten_gib // 16384
 
     huge = _parse_min_disk_size_bytes(
         {"config": {"Labels": {"io.quicksand.min-disk-size-mb": "999999999"}}}
     )
     assert huge == 256 * 1024 * 1024 * 1024
+
+
+def test_oci_clone_tarinfo_preserves_security_capability_xattr():
+    import tarfile
+
+    from quicksand_core.qemu.oci import _clone_tarinfo
+
+    src = tarfile.TarInfo(name="usr/bin/ping")
+    src.pax_headers = {
+        "SCHILY.xattr.security.capability": "\x01\x00\x00\x02",
+        "SCHILY.xattr.user.ignored": "val",
+    }
+    cloned = _clone_tarinfo(src, "usr/bin/ping")
+    assert cloned.pax_headers == {"SCHILY.xattr.security.capability": "\x01\x00\x00\x02"}
 
 
 @pytest.mark.parametrize(

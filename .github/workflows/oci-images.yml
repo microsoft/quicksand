@@ -8,7 +8,7 @@ on:
         type: boolean
         default: true
       extra_tags:
-        description: Optional space-separated extra OCI tags (e.g. 0.16.0).
+        description: Optional space-separated extra non-version OCI tags (e.g. canary).
         type: string
         default: ""
 
@@ -115,6 +115,7 @@ jobs:
     concurrency:
       group: publish-oci-ghcr
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: write
       packages: write
@@ -131,6 +132,17 @@ jobs:
         pattern: oci-digest-*
         path: oci-digests/
         merge-multiple: true
+    - id: guard
+      name: Guard against stale latest rollback
+      env:
+        OCI_SHA_TAG: ${{ needs.plan-oci.outputs.sha_tag }}
+        OCI_TAGS: ${{ needs.plan-oci.outputs.tags }}
+      run: |
+        git fetch --tags origin
+        uv run --no-project --with packaging python scripts/ci/build_oci_image.py filter-tags \
+          --sha-tag "$OCI_SHA_TAG" \
+          --tags "$OCI_TAGS" \
+          --github-output "$GITHUB_OUTPUT"
     - name: Log in to GHCR
       env:
         GHCR_TOKEN: ${{ github.token }}
@@ -140,7 +152,7 @@ jobs:
     - name: Publish multi-arch OCI manifests to GHCR
       env:
         OCI_REGISTRY: ghcr.io/${{ github.repository }}
-        OCI_TAGS: ${{ needs.plan-oci.outputs.tags }}
+        OCI_TAGS: ${{ steps.guard.outputs.tags }}
       run: |
         TAG_ARGS=()
         for tag in $OCI_TAGS; do
@@ -161,7 +173,7 @@ jobs:
           --registry "$OCI_REGISTRY" \
           --tag "$OCI_SHA_TAG"
     - name: Record published OCI commit tag
-      if: ${{ inputs.push_latest }}
+      if: ${{ inputs.push_latest && steps.guard.outputs.promote == 'true' }}
       env:
         OCI_SHA_TAG: ${{ needs.plan-oci.outputs.sha_tag }}
       run: |

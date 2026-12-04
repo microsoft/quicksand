@@ -900,6 +900,10 @@ def _clone_tarinfo(src: tarfile.TarInfo, new_name: str) -> tarfile.TarInfo:
     info.gname = src.gname
     info.devmajor = src.devmajor
     info.devminor = src.devminor
+    if src.pax_headers:
+        cap = src.pax_headers.get("SCHILY.xattr.security.capability")
+        if cap is not None:
+            info.pax_headers = {"SCHILY.xattr.security.capability": cap}
     return info
 
 
@@ -949,6 +953,10 @@ def _compute_disk_geometry(
     rem = disk_bytes % _DISK_ALIGN_BYTES
     if rem:
         disk_bytes += _DISK_ALIGN_BYTES - rem
+    if min_disk_bytes > 0:
+        # Match ext4's default 16 KiB-per-inode ratio so large label-sized disks
+        # (e.g. 5 GiB / 10 GiB) do not exhaust inodes during package installs.
+        inodes = max(inodes, disk_bytes // 16384)
     return disk_bytes, inodes
 
 
