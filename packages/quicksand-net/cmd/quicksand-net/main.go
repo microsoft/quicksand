@@ -102,8 +102,10 @@ func main() {
 	}
 	fmt.Println(string(line))
 
-	// Exit cleanly on SIGINT/SIGTERM, or when stdin closes in -config - mode
-	// (parent process exited). In file-config mode, stdin may be /dev/null.
+	// Exit cleanly on SIGINT/SIGTERM, when stdin closes in -config - mode
+	// (parent process exited), or when the authenticated QEMU stream disconnects
+	// (the listener is single-use and already closed, so keeping ingress ports
+	// bound after QEMU exits would block replacement sandboxes).
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
@@ -116,8 +118,14 @@ func main() {
 		}()
 	}
 
+	var linkDone <-chan struct{}
+	if eng.Link != nil {
+		linkDone = eng.Link.Done()
+	}
+
 	select {
 	case <-sigCh:
 	case <-stdinEOF:
+	case <-linkDone:
 	}
 }

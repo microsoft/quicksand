@@ -24,8 +24,5 @@ async def shared_sandbox(real_image, real_kernel):
     )
     await sandbox.start()
 
-    # Configure DNS (not configured by default in minimal images)
-    await sandbox.execute('echo "nameserver 8.8.8.8" > /etc/resolv.conf')
-
     yield sandbox
     await sandbox.stop()

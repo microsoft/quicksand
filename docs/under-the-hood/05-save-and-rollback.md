@@ -54,7 +54,7 @@ await sb.revert("before-experiment")
 {"execute": "human-monitor-command", "arguments": {"command-line": "loadvm before-experiment"}}
 ```
 
-`loadvm` restores the VM to the exact state when `savevm` was called. Running processes, open files, and network connections all snap back. The VM resumes execution from that point.
+`loadvm` restores the QEMU VM (RAM, CPU registers, disk, and device state) to the exact point when `savevm` was called: running processes and open local files snap back, and the VM resumes execution from that point. Host-side `quicksand-net` state (active network policy rules, runtime ingress listeners, and external TCP/UDP sockets) is outside QEMU and does **not** roll back — callers should re-apply `sb.network.update(...)` if policy changed since the checkpoint and reconnect network connections as needed.
 
 ## Saves
 

@@ -93,12 +93,17 @@ class TestQuickSandboxPackaging:
         assert "0.15.0" not in by_name["quicksand-core"].specifier
         assert "0.16.0" not in by_name["quicksand-core"].specifier
         assert "0.16.1" not in by_name["quicksand-core"].specifier
+        assert "0.17.0.dev0" in by_name["quicksand-core"].specifier
         assert "0.17.0" in by_name["quicksand-core"].specifier
         assert "0.18.0" not in by_name["quicksand-core"].specifier
         assert "quicksand-kernel" in by_name
+        assert "0.1.1" not in by_name["quicksand-kernel"].specifier
+        assert "0.1.2.dev0" in by_name["quicksand-kernel"].specifier
+        assert "0.1.2" in by_name["quicksand-kernel"].specifier
         assert by_name["quicksand-kernel"].marker is None
 
         assert "quicksand-net" in by_name
+        assert "0.1.0.dev0" in by_name["quicksand-net"].specifier
         assert "0.1.0" in by_name["quicksand-net"].specifier
         assert "0.2.0" not in by_name["quicksand-net"].specifier
         net_marker = by_name["quicksand-net"].marker
@@ -116,7 +121,12 @@ class TestQuickSandboxPackaging:
             r.name: r for r in (Requirement(d) for d in core_data["project"]["dependencies"])
         }
         assert "dnslib" not in core_by_name
+        assert "quicksand-smb" in core_by_name
+        assert "0.5.5" not in core_by_name["quicksand-smb"].specifier
+        assert "0.5.6.dev0" in core_by_name["quicksand-smb"].specifier
+        assert "0.5.6" in core_by_name["quicksand-smb"].specifier
         assert "quicksand-net" in core_by_name
+        assert "0.1.0.dev0" in core_by_name["quicksand-net"].specifier
         assert "0.1.0" in core_by_name["quicksand-net"].specifier
         assert "0.2.0" not in core_by_name["quicksand-net"].specifier
         core_net_marker = core_by_name["quicksand-net"].marker
@@ -455,3 +465,57 @@ class TestQuickSandboxPackaging:
             "pkg_both-1.0.0-py3-none-musllinux_1_1_x86_64.whl",
             "pkg_glibc_only-1.0.0-py3-none-any.whl",
         ]
+
+    def test_workspace_inter_package_specifiers_accept_checked_in_versions(self):
+        """Every inter-package dependency specifier must accept the checked-in .dev0 version."""
+        import tomllib
+        from pathlib import Path
+
+        from packaging.requirements import Requirement
+        from packaging.utils import canonicalize_name
+        from packaging.version import Version
+
+        repo_root = Path(__file__).parents[2]
+        pyprojects = sorted((repo_root / "packages").rglob("pyproject.toml"))
+        versions: dict[str, Version] = {}
+        parsed: list[tuple[Path, dict]] = []
+        for path in pyprojects:
+            data = tomllib.loads(path.read_text())
+            project = data.get("project")
+            if not isinstance(project, dict) or "name" not in project:
+                continue
+            versions[canonicalize_name(project["name"])] = Version(project["version"])
+            parsed.append((path, data))
+
+        assert "quick-sandbox" in versions
+        assert "quicksand-core" in versions
+        assert "quicksand-net" in versions
+
+        incompatibilities: list[str] = []
+        for path, data in parsed:
+            project = data["project"]
+            reqs: list[tuple[str, str]] = [
+                ("project.dependencies", r) for r in project.get("dependencies", [])
+            ]
+            for extra, items in project.get("optional-dependencies", {}).items():
+                reqs.extend((f"project.optional-dependencies.{extra}", r) for r in items)
+            for group, items in data.get("dependency-groups", {}).items():
+                reqs.extend((f"dependency-groups.{group}", r) for r in items if isinstance(r, str))
+            reqs.extend(
+                ("build-system.requires", r)
+                for r in data.get("build-system", {}).get("requires", [])
+            )
+            for section, raw in reqs:
+                req = Requirement(raw)
+                cname = canonicalize_name(req.name)
+                if cname not in versions:
+                    continue
+                ver = versions[cname]
+                if not req.specifier.contains(ver, prereleases=True):
+                    rel = path.relative_to(repo_root)
+                    incompatibilities.append(f"{rel} [{section}]: {raw!r} excludes {ver}")
+
+        assert not incompatibilities, (
+            "Inter-package specifiers exclude checked-in workspace versions:\n"
+            + "\n".join(incompatibilities)
+        )

@@ -3998,3 +3998,65 @@ class TestRound6Hardening:
         ):
             with pytest.raises(ValueError):
                 platform._build_network_args(cfg, bad_ep)
+
+
+class TestRound44Hardening:
+    """Regression tests for Round 44: sidecar exit and fixed-port release on QEMU disconnect."""
+
+    def test_sidecar_exits_and_releases_fixed_ingress_port_on_qemu_disconnect(self, tmp_path: Path):
+        from quicksand_net import get_binary_path
+
+        try:
+            binary = get_binary_path()
+        except FileNotFoundError:
+            if os.environ.get("QUICKSAND_NET_REQUIRE_LIVE") == "1":
+                raise
+            pytest.skip("quicksand-net binary not built in this environment")
+
+        # Reserve an unused host port so we can assert the first sidecar releases it
+        # without waiting for parent stdin EOF or sandbox.stop().
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            fixed_port = probe.getsockname()[1]
+
+        policy = NetworkPolicy(
+            IngressRule(
+                id="web",
+                guest_port=8000,
+                host_port=fixed_port,
+                host_address="127.0.0.1",
+            )
+        )
+        stack1 = HostNetStack(policy, tmp_path / "sb1", binary_path=binary)
+        stack2 = HostNetStack(policy, tmp_path / "sb2", binary_path=binary)
+        try:
+            ep1 = stack1.start()
+            assert stack1._proc is not None
+            assert stack1._proc.stdin is not None
+            assert not stack1._proc.stdin.closed
+
+            stack1.authorize_qemu_peer(os.getpid())
+            if ep1.network == "unix":
+                peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                peer.connect(ep1.address)
+            else:
+                host, port_s = ep1.address.rsplit(":", 1)
+                peer = socket.create_connection((host, int(port_s)), timeout=3)
+
+            # Confirm the sidecar stays alive while QEMU is connected.
+            time.sleep(0.15)
+            assert stack1._proc.poll() is None
+
+            # Simulate QEMU crashing or powering off while Python keeps stdin open.
+            peer.close()
+            rc = stack1._proc.wait(timeout=5)
+            assert rc == 0, f"expected clean exit after QEMU disconnect, got rc={rc}"
+            assert not stack1._proc.stdin.closed
+
+            # A replacement sandbox can immediately rebind the same fixed host_port.
+            stack2.start()
+            assert stack2._proc is not None
+            assert stack2._proc.poll() is None
+        finally:
+            stack1.stop()
+            stack2.stop()

@@ -10578,3 +10578,78 @@ func TestRound41Hardening(t *testing.T) {
 		eng.Close()
 	})
 }
+
+func TestRound44Hardening(t *testing.T) {
+	t.Run("QemuLinkDoneIgnoresUnauthorizedAndClosesOnPeerEOF", func(t *testing.T) {
+		chEP := channel.New(64, 1500, "")
+		defer chEP.Close()
+
+		var allow atomic.Bool
+		link, err := listenQemuStreamWithVerifier("tcp:127.0.0.1:0", chEP, os.Getpid(), false, func(_ net.Conn, _ int) error {
+			if !allow.Load() {
+				return errors.New("unauthorized test peer")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("listenQemuStreamWithVerifier: %v", err)
+		}
+		defer link.Close()
+
+		// Unauthorized peer rejection must NOT trigger Done().
+		badConn, err := net.DialTimeout("tcp", link.Addr().String(), time.Second)
+		if err != nil {
+			t.Fatalf("dial unauthorized: %v", err)
+		}
+		_ = badConn.SetReadDeadline(time.Now().Add(time.Second))
+		var b [1]byte
+		_, _ = badConn.Read(b[:])
+		_ = badConn.Close()
+
+		select {
+		case <-link.Done():
+			t.Fatal("Done() closed after rejected unauthorized peer")
+		case <-time.After(150 * time.Millisecond):
+		}
+
+		// Authorized peer connects: Done() stays open while connected, then closes on EOF.
+		allow.Store(true)
+		goodConn, err := net.DialTimeout("tcp", link.Addr().String(), time.Second)
+		if err != nil {
+			t.Fatalf("dial authorized: %v", err)
+		}
+		select {
+		case <-link.Done():
+			_ = goodConn.Close()
+			t.Fatal("Done() closed while authenticated QEMU peer is still connected")
+		case <-time.After(150 * time.Millisecond):
+		}
+
+		_ = goodConn.Close()
+		select {
+		case <-link.Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("Done() did not close after authenticated QEMU peer disconnected")
+		}
+	})
+
+	t.Run("QemuLinkDoneClosesCleanlyOnExplicitClose", func(t *testing.T) {
+		chEP := channel.New(64, 1500, "")
+		defer chEP.Close()
+
+		link, err := listenQemuStreamWithVerifier("tcp:127.0.0.1:0", chEP, os.Getpid(), false, func(_ net.Conn, _ int) error {
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("listenQemuStreamWithVerifier: %v", err)
+		}
+		link.Close()
+		select {
+		case <-link.Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("Done() did not close after link.Close()")
+		}
+		// Calling Close() again must be idempotent and never panic.
+		link.Close()
+	})
+}

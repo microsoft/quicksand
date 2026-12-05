@@ -64,6 +64,21 @@ Each `Forward(Guest, Host)` becomes a static guest-forward entry in `quicksand-n
 
 Guest forwards work under `NetworkPolicy.MOUNTS_ONLY` and custom default-deny policies. The guest address is validated to sit inside `10.0.2.0/24` and away from reserved addresses (`10.0.2.2`, `10.0.2.3`, `10.0.2.15`) and the SMB tunnel (`10.0.2.100:445`).
 
+## Per-sandbox concurrency limits
+
+To keep a single sandbox from exhausting host sockets or file descriptors, `quicksand-net` applies bounded per-sandbox flow budgets across all networked policies (including `NetworkPolicy.FULL`):
+
+| Scope | Default cap | Overflow behavior | `sb.network.events()` reason |
+|---|---|---|---|
+| Outbound TCP egress | 512 concurrent flows | TCP RST (`r.Complete(true)`) | `"egress TCP flow limit reached"` |
+| Outbound UDP egress | 256 concurrent 5-tuples (30 s idle hold) | Packet dropped | `"egress UDP flow limit reached"` |
+| `Forward(Guest, Host)` | 128 concurrent TCP flows | TCP RST | `"guest forward flow limit reached"` |
+| Internal SMB mount (`10.0.2.100:445`) | 64 dedicated TCP flows | TCP RST | `"SMB forward flow limit reached"` |
+| Built-in DNS (`10.0.2.3:53`) | 64 concurrent workers | UDP `SERVFAIL` / TCP close | — |
+| Per ingress listener | 256 TCP conns / 256 UDP peer sessions | TCP close / UDP drop | `"ingress TCP connection limit reached"` / `"ingress UDP session limit reached"` |
+
+Note that host-side `quicksand-net` state (active policy rules, ingress listeners, and open host sockets) lives outside the QEMU VM, so `checkpoint()` / `revert()` (`savevm` / `loadvm`) does not roll it back; callers should re-apply `sb.network.update(...)` after reverting if policy changed since the checkpoint.
+
 ## Virtio network device
 
 The device type depends on machine type:

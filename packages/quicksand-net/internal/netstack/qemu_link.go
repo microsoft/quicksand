@@ -48,6 +48,7 @@ type QemuStreamLink struct {
 	listenerClosed    bool
 	// peerVerifier defaults to verifyQemuPeer (injectable in unit tests).
 	peerVerifier func(conn net.Conn, expectedParentPID int) error
+	done         chan struct{}
 	wg           sync.WaitGroup
 }
 
@@ -140,6 +141,7 @@ func listenQemuStreamWithVerifier(
 		chEP:              chEP,
 		cancel:            cancel,
 		peerVerifier:      verifier,
+		done:              make(chan struct{}),
 	}
 	link.wg.Add(1)
 	go link.acceptLoop(ctx)
@@ -170,6 +172,12 @@ func (l *QemuStreamLink) Addr() net.Addr {
 	return l.listener.Addr()
 }
 
+// Done returns a channel that closes when the single authenticated QEMU stream
+// disconnects (or the link is closed).
+func (l *QemuStreamLink) Done() <-chan struct{} {
+	return l.done
+}
+
 func (l *QemuStreamLink) closeListener() error {
 	l.closeMu.Lock()
 	if l.listenerClosed {
@@ -197,6 +205,13 @@ func (l *QemuStreamLink) Close() error {
 }
 
 func (l *QemuStreamLink) acceptLoop(ctx context.Context) {
+	// LIFO defer order ensures l.wg reaches 0 before l.done closes so callers
+	// waking on <-l.Done() do not contend with Close()'s wg.Wait().
+	defer func() {
+		if l.done != nil {
+			close(l.done)
+		}
+	}()
 	defer l.wg.Done()
 	expectedPID := l.expectedParentPID
 	if l.deferPeerAuth {

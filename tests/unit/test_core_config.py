@@ -208,7 +208,7 @@ class TestForwardTypes:
             (Host(1, "localhost"), Guest(2), "Host.address must be an IPv4"),
             (Host(1), Guest(2, "guest.local"), "Guest.address must be an IPv4"),
             (Guest(1, "not-an-ip"), Host(2), "Guest.address must be an IPv4"),
-            (Guest(1, "192.168.1.1"), Host(2), "slirp network"),
+            (Guest(1, "192.168.1.1"), Host(2), "sandbox virtual network"),
             (Guest(1, "10.0.2.2"), Host(2), "gateway"),
             (Guest(1, "10.0.2.3"), Host(2), "DNS"),
             (Guest(1, "10.0.2.15"), Host(2), "guest itself"),

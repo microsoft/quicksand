@@ -467,11 +467,12 @@ class NetworkPolicy(BaseModel):
     these prefixes are classified as private when ``block_private=True``."""
     inspect_sni: bool = True
     """Verify TLS ClientHello SNI on port 443 and HTTP/1.x Host headers on
-    port 80 match the resolved domain to prevent domain fronting, and block
-    UDP/QUIC on ports 80 and 443 for flows that rely on domain authorization.
-    Flows allowed by a matching CIDR rule (including mixed domain/CIDR allow
-    rules) bypass L7 domain inspection; add an explicit UDP deny rule if UDP
-    must also be blocked for CIDR-allowed destinations."""
+    port 80 match the resolved domain (outer SNI and plaintext Host only;
+    inside-TLS domain fronting is not prevented without TLS interception), and
+    block UDP/QUIC on ports 80 and 443 for flows that rely on domain
+    authorization. Flows allowed by a matching CIDR rule (including mixed
+    domain/CIDR allow rules) bypass L7 domain inspection; add an explicit UDP
+    deny rule if UDP must also be blocked for CIDR-allowed destinations."""
 
     @overload
     def __init__(
@@ -878,14 +879,14 @@ class Forward:
             or addr == network.broadcast_address
         ):
             raise ValueError(
-                f"Guest.address must be a host address inside the slirp network {network} when the "
-                f"guest is the source, got {src.address}"
+                f"Guest.address must be a host address inside the sandbox virtual network "
+                f"{network} when the guest is the source, got {src.address}"
             )
 
         canonical = str(addr)
         reserved = {
-            NetworkConstants.QEMU_SLIRP_GATEWAY: "the slirp gateway",
-            NetworkConstants.QEMU_SLIRP_DNS: "the slirp DNS forwarder",
+            NetworkConstants.QEMU_SLIRP_GATEWAY: "the virtual gateway",
+            NetworkConstants.QEMU_SLIRP_DNS: "the DNS forwarder",
             NetworkConstants.QEMU_SLIRP_GUEST_IP: "the guest itself",
         }
         if canonical in reserved:

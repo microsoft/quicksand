@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 from urllib.parse import urlsplit
 
 import pytest
+
+_FAKE_IP_NETWORK = ipaddress.IPv4Network("198.18.0.0/15")
 
 
 async def _wait_for_network(sandbox, timeout: float = 15.0) -> None:
@@ -46,29 +49,46 @@ class TestUnrestrictedNetwork:
 
     @pytest.mark.asyncio
     async def test_dns_resolution(self, shared_sandbox):
-        """Test that DNS resolution works in unrestricted network mode."""
+        """Test that DNS resolution uses quicksand-net's 10.0.2.3 resolver."""
         await _wait_for_network(shared_sandbox)
+        resolv = await shared_sandbox.execute("cat /etc/resolv.conf", timeout=5.0)
+        assert resolv.exit_code == 0, f"Failed to read /etc/resolv.conf: {resolv.stderr}"
+        assert "10.0.2.3" in resolv.stdout, (
+            "Expected boot-configured 10.0.2.3 nameserver in /etc/resolv.conf, "
+            f"got: {resolv.stdout!r}"
+        )
+
         # Try to resolve a well-known hostname using getent (portable)
         result = await shared_sandbox.execute("getent hosts google.com", timeout=10.0)
         # getent should succeed if DNS is working
         assert result.exit_code == 0, f"DNS resolution failed: {result.stderr}"
 
-        # Parse getent output and require google.com (or subdomain) as a
-        # hostname token with proper host-boundary validation.
+        # Parse getent output and require google.com (or subdomain) paired with
+        # a synthetic 198.18.0.0/15 A address allocated by quicksand-net's DNS server.
         lines = [line.split() for line in result.stdout.splitlines() if line.strip()]
         has_google_host = False
+        has_fake_ip = False
         for fields in lines:
             if len(fields) < 2:
                 continue
+            try:
+                addr = ipaddress.ip_address(fields[0])
+            except ValueError:
+                continue
+            is_fake = isinstance(addr, ipaddress.IPv4Address) and addr in _FAKE_IP_NETWORK
             for token in fields[1:]:
                 normalized = token.rstrip(".").lower()
                 host = urlsplit(f"//{normalized}").hostname
                 if host and (host == "google.com" or host.endswith(".google.com")):
                     has_google_host = True
+                    if is_fake:
+                        has_fake_ip = True
                     break
-            if has_google_host:
-                break
         assert has_google_host, "Expected google.com hostname token in getent output"
+        assert has_fake_ip, (
+            "Expected synthetic 198.18.0.0/15 A address from quicksand-net DNS, "
+            f"got:\n{result.stdout}"
+        )
 
     @pytest.mark.asyncio
     async def test_curl_https(self, shared_sandbox):
