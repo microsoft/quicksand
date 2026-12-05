@@ -1412,6 +1412,33 @@ class TestImageResolverPypi:
         finally:
             client.close()
 
+        # Also catch BadZipFile raised while reading a member with a corrupt CRC.
+        crc_whl = tmp_path / "bad_crc.whl"
+        qcow2 = _make_standalone_qcow2()
+        manifest_bytes = json.dumps(
+            {"arch": "arm64", "image_sha256": hashlib.sha256(qcow2).hexdigest()}
+        ).encode("utf-8")
+        with zipfile.ZipFile(crc_whl, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("quicksand_alpine/images/arm64/image.qcow2", qcow2)
+            zf.writestr("quicksand_alpine/images/arm64/manifest.json", manifest_bytes)
+        raw = bytearray(crc_whl.read_bytes())
+        idx = raw.find(b'"arm64"')
+        assert idx != -1
+        raw[idx + 2] ^= 0xFF
+        crc_whl.write_bytes(bytes(raw))
+        out = tmp_path / "crc-out"
+        out.mkdir()
+        from quicksand_core.qemu.pypi import _extract_wheel_image
+
+        with pytest.raises(RuntimeError, match="Corrupt wheel archive"):
+            _extract_wheel_image(
+                crc_whl,
+                out,
+                parsed=parse_pypi_ref("pypi://quicksand-alpine==0.11.1"),
+                resolved_version="0.11.1",
+                target_arch="arm64",
+            )
+
     def test_legacy_named_save_restores_from_pypi_cache_by_digest(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1482,6 +1509,24 @@ class TestImageResolverPypi:
         assert restored.source == "package"
         assert restored.name == "ubuntu-desktop"
         assert restored.chain == [cached_dir / FilePatterns.LOCAL_IMAGE_QCOW2, overlay]
+
+        # Even if an installed provider raises a validation error, a digest-matching
+        # cached wheel must still recover the legacy save.
+        broken_ep = SimpleNamespace(
+            name="ubuntu-desktop",
+            dist=SimpleNamespace(name="quicksand-ubuntu-desktop", version="0.11.0"),
+            load=lambda: SimpleNamespace(
+                resolve=lambda arch=None: (_ for _ in ()).throw(
+                    RuntimeError("corrupt installed wheel")
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver.entry_points",
+            lambda group="": [broken_ep] if group == "quicksand.images" else [],
+        )
+        restored_over_broken = ImageResolver().resolve(str(save_dir))
+        assert restored_over_broken.chain == [cached_dir / FilePatterns.LOCAL_IMAGE_QCOW2, overlay]
 
         # A mismatched digest must still be rejected.
         bad_manifest = SaveManifest(

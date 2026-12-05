@@ -27,6 +27,7 @@ import tempfile
 import urllib.parse
 import uuid
 import zipfile
+import zlib
 from collections.abc import Sequence
 from html.parser import HTMLParser
 from pathlib import Path
@@ -706,12 +707,30 @@ def _extract_wheel_image(
     Returns False if the wheel contains no image for *target_arch* (for example,
     a pure-Python PyPI stub whose fat wheel lives on another index).
     """
-    target_suffix = f"/images/{target_arch}/{FilePatterns.LOCAL_IMAGE_QCOW2}"
     try:
-        zf_ctx = zipfile.ZipFile(wheel_path, "r")
-    except zipfile.BadZipFile as exc:
+        return _extract_wheel_image_unwrapped(
+            wheel_path,
+            dest_dir,
+            parsed=parsed,
+            resolved_version=resolved_version,
+            target_arch=target_arch,
+            max_uncompressed_bytes=max_uncompressed_bytes,
+        )
+    except (zipfile.BadZipFile, zlib.error) as exc:
         raise RuntimeError(f"Corrupt wheel archive {wheel_path.name}: {exc}") from exc
-    with zf_ctx as zf:
+
+
+def _extract_wheel_image_unwrapped(
+    wheel_path: Path,
+    dest_dir: Path,
+    *,
+    parsed: PypiImageRef,
+    resolved_version: str,
+    target_arch: str,
+    max_uncompressed_bytes: int = _DEFAULT_MAX_UNCOMPRESSED_BYTES,
+) -> bool:
+    target_suffix = f"/images/{target_arch}/{FilePatterns.LOCAL_IMAGE_QCOW2}"
+    with zipfile.ZipFile(wheel_path, "r") as zf:
         qcow2_infos: list[zipfile.ZipInfo] = []
         for info in zf.infolist():
             name = info.filename

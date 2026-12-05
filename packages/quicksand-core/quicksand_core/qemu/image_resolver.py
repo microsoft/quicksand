@@ -1010,10 +1010,17 @@ class ImageResolver:
                 return None, {}, None
 
             first_legacy_mismatch: tuple[ResolvedImage, str] | None = None
+            first_legacy_error: Exception | None = None
             try:
                 cand = self._resolve_package_by_name(parent_name, arch=arch)
             except FileNotFoundError as exc:
                 logger.warning("Failed to resolve package parent %r: %s", parent_name, exc)
+                cand = None
+            except (RuntimeError, ValueError, OSError) as exc:
+                logger.warning(
+                    "Installed package parent %r failed validation: %s", parent_name, exc
+                )
+                first_legacy_error = exc
                 cand = None
             if cand is not None:
                 err, stats = _verify_manifest_digests_with_stats(cand, manifest)
@@ -1057,6 +1064,8 @@ class ImageResolver:
 
             if first_legacy_mismatch is not None:
                 return first_legacy_mismatch[0], {}, first_legacy_mismatch[1]
+            if first_legacy_error is not None:
+                raise first_legacy_error
             return None, {}, None
 
         has_digest = manifest.base_sha256 is not None
