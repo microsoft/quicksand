@@ -442,13 +442,12 @@ class Sandbox(
         except asyncio.CancelledError:
             cur = asyncio.current_task()
             caller_cancelled = cur is not None and cur.cancelling() > 0
-            if (
+            stopped_during_start = (
                 not caller_cancelled
                 and stop_requested.is_set()
                 and boot_task.done()
                 and boot_task.cancelled()
-            ):
-                raise RuntimeError("Sandbox was stopped during start()") from None
+            )
             # If stop() already finished this boot (and a concurrent retry may
             # already own the sandbox), do not touch shared state; only wait for
             # an in-flight teardown if no new boot has taken ownership.
@@ -459,11 +458,13 @@ class Sandbox(
                 elif self._boot_task is None and self._inline_cleanup_done is not None:
                     with contextlib.suppress(BaseException):
                         await self._run_inline_cleanup()
+                if stopped_during_start and not (cur is not None and cur.cancelling() > 0):
+                    raise RuntimeError("Sandbox was stopped during start()") from None
                 raise
-            # Caller itself was cancelled: cancel the boot task and wait for its
-            # cleanup to complete before propagating CancelledError. If boot_task
-            # already succeeded before cancellation arrived, tear down the running
-            # sandbox before raising so __aenter__ never leaks a live VM.
+            # Caller itself was cancelled — or stop() cancelled boot_task before
+            # _start_impl() entered its first step and stop() was then cancelled.
+            # Finish boot ownership and tear down any allocated/crash-recovery
+            # resources before raising so no host listeners or sidecars leak.
             self._launch_cancelled.set()
             if not boot_task.done():
                 boot_task.cancel()
@@ -488,6 +489,8 @@ class Sandbox(
             elif self._boot_task is None and self._inline_cleanup_done is not None:
                 with contextlib.suppress(BaseException):
                     await self._run_inline_cleanup()
+            if stopped_during_start and not (cur is not None and cur.cancelling() > 0):
+                raise RuntimeError("Sandbox was stopped during start()") from None
             raise
         finally:
             if boot_task.done():

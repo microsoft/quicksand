@@ -2664,15 +2664,16 @@ class TestHostNetStackLive:
                 sb10._image = ResolvedImage(name="alpine", chain=[base10], source="cache")
                 sb10._qmp_client = MagicMock()
                 sb10._qmp_client.close = AsyncMock()
-                monkeypatch.setattr(
-                    type(sb10._process_manager), "is_running", property(lambda _s: True)
-                )
-                # Let _guest_sync raise after preflight acquires the lock cleanly.
-                monkeypatch.setattr(
-                    sb10, "_guest_sync", AsyncMock(side_effect=RuntimeError("no guest"))
-                )
-                asyncio.get_running_loop().call_later(0.05, release_foreign10.set)
-                await asyncio.wait_for(sb10.stop(), timeout=5.0)
+                with monkeypatch.context() as mp10:
+                    mp10.setattr(
+                        type(sb10._process_manager), "is_running", property(lambda _s: True)
+                    )
+                    # Let _guest_sync raise after preflight acquires the lock cleanly.
+                    mp10.setattr(
+                        sb10, "_guest_sync", AsyncMock(side_effect=RuntimeError("no guest"))
+                    )
+                    asyncio.get_running_loop().call_later(0.05, release_foreign10.set)
+                    await asyncio.wait_for(sb10.stop(), timeout=5.0)
                 assert not stack10.is_running
                 foreign_thread10.join(timeout=5.0)
                 assert foreign_errors10 == []
@@ -2729,6 +2730,16 @@ class TestHostNetStackLive:
             assert ov11 is None
             assert exists11 is False
 
+            class _FakePM:
+                def __init__(self, *, running: bool = True) -> None:
+                    self.is_running = running
+                    self.terminated = False
+
+                def terminate(self) -> list[tuple[str, Exception]]:
+                    self.is_running = False
+                    self.terminated = True
+                    return []
+
             # 12. If _stop_task is cancelled BEFORE its first step ever enters _run(),
             #     the waking waiter must take over mandatory cleanup inline, keep
             #     _stopping=True continuously so a concurrent start() is rejected while
@@ -2740,6 +2751,7 @@ class TestHostNetStackLive:
             ) -> tuple[
                 bool,
                 bool,
+                int,
                 int,
                 bool,
                 bool,
@@ -2760,8 +2772,8 @@ class TestHostNetStackLive:
                 )
                 stack12.start()
                 smb_stopped12 = False
-                qemu_terminated12 = False
                 inline_calls = 0
+                cleanup_calls12 = 0
                 start_rejected_during_inline = False
                 stopping_during_inline = False
                 captured_task: asyncio.Task[None] | None = None
@@ -2771,25 +2783,28 @@ class TestHostNetStackLive:
                     nonlocal smb_stopped12
                     smb_stopped12 = True
 
-                def _term12() -> list[tuple[str, Exception]]:
-                    nonlocal qemu_terminated12
-                    qemu_terminated12 = True
-                    return []
-
+                pm12 = _FakePM(running=True)
                 sb12 = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
                 sb12._netstack = stack12
                 sb12._smb_server = MagicMock(stop=_smb_stop12)
-                sb12._process_manager.terminate = _term12  # type: ignore[method-assign]
+                sb12._process_manager = pm12  # type: ignore[assignment]
                 sb12._is_running = True
 
                 orig_inline = sb12._run_inline_cleanup
+                orig_cleanup12 = sb12._cleanup
 
                 async def _counted_inline() -> bool:
                     nonlocal inline_calls
                     inline_calls += 1
                     return await orig_inline()
 
+                async def _counted_cleanup12() -> None:
+                    nonlocal cleanup_calls12
+                    cleanup_calls12 += 1
+                    await orig_cleanup12()
+
                 sb12._run_inline_cleanup = _counted_inline  # type: ignore[method-assign]
+                sb12._cleanup = _counted_cleanup12  # type: ignore[method-assign]
 
                 async def _main() -> None:
                     nonlocal captured_task, captured_state
@@ -2850,10 +2865,11 @@ class TestHostNetStackLive:
                         captured_task is not None and captured_task.cancelled(),
                         captured_state is not None and not captured_state.started,
                         inline_calls,
+                        cleanup_calls12,
                         stopping_during_inline,
                         start_rejected_during_inline,
                         smb_stopped12,
-                        qemu_terminated12,
+                        pm12.terminated and not pm12.is_running,
                         stack12.is_running,
                         sb12._stop_task,
                         sb12._stopping,
@@ -2872,6 +2888,7 @@ class TestHostNetStackLive:
                     task_cancelled12,
                     remained_unstarted12,
                     inline_calls12,
+                    cleanup_calls12,
                     stopping_during_inline12,
                     start_rejected12,
                     smb_done12,
@@ -2886,6 +2903,7 @@ class TestHostNetStackLive:
                 assert task_cancelled12 is True
                 assert remained_unstarted12 is True
                 assert inline_calls12 == 1
+                assert cleanup_calls12 == 1
                 assert stopping_during_inline12 is True
                 assert start_rejected12 is True
                 assert smb_done12 is True
@@ -2903,18 +2921,19 @@ class TestHostNetStackLive:
             #      start() stays rejected while teardown is suspended, and state is
             #      fully cleared on exit.
             def _run_chained_replacement_stop_tasks() -> tuple[
-                int, bool, bool, bool, bool, bool, object, bool, object, int, int
+                int, int, bool, bool, bool, bool, bool, object, bool, object, int, int
             ]:
                 stack12b = HostNetStack(
                     NetworkPolicy.MOUNTS_ONLY, tmp_path / "work12b", binary_path=binary
                 )
                 stack12b.start()
+                cleanup_calls = 0
                 close_calls = 0
                 smb_stopped12b = False
-                qemu_terminated12b = False
                 stopping_while_open = False
                 start_rejected = False
 
+                pm12b = _FakePM(running=True)
                 sb12b = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
                 sb12b._netstack = stack12b
 
@@ -2922,14 +2941,18 @@ class TestHostNetStackLive:
                     nonlocal smb_stopped12b
                     smb_stopped12b = True
 
-                def _term12b() -> list[tuple[str, Exception]]:
-                    nonlocal qemu_terminated12b
-                    qemu_terminated12b = True
-                    return []
-
                 sb12b._smb_server = MagicMock(stop=_smb_stop12b)
-                sb12b._process_manager.terminate = _term12b  # type: ignore[method-assign]
+                sb12b._process_manager = pm12b  # type: ignore[assignment]
                 sb12b._is_running = True
+
+                orig_cleanup12b = sb12b._cleanup
+
+                async def _counted_cleanup12b() -> None:
+                    nonlocal cleanup_calls
+                    cleanup_calls += 1
+                    await orig_cleanup12b()
+
+                sb12b._cleanup = _counted_cleanup12b  # type: ignore[method-assign]
 
                 async def _main() -> None:
                     nonlocal close_calls, stopping_while_open, start_rejected
@@ -2984,11 +3007,12 @@ class TestHostNetStackLive:
                 try:
                     asyncio.run(_main())
                     return (
+                        cleanup_calls,
                         close_calls,
                         stopping_while_open,
                         start_rejected,
                         smb_stopped12b,
-                        qemu_terminated12b,
+                        pm12b.terminated and not pm12b.is_running,
                         stack12b.is_running,
                         sb12b._stop_task,
                         sb12b._stopping,
@@ -3000,6 +3024,7 @@ class TestHostNetStackLive:
                     stack12b.stop()
 
             (
+                cleanup_calls12b,
                 close_calls12b,
                 stopping_open12b,
                 start_rej12b,
@@ -3012,6 +3037,7 @@ class TestHostNetStackLive:
                 waiters12b,
                 states12b,
             ) = await asyncio.to_thread(_run_chained_replacement_stop_tasks)
+            assert cleanup_calls12b == 1
             assert close_calls12b == 1
             assert stopping_open12b is True
             assert start_rej12b is True
@@ -3023,6 +3049,91 @@ class TestHostNetStackLive:
             assert inline_evt12b is None
             assert waiters12b == 0
             assert states12b == 0
+
+            # 12c. Crash-recovery start() + stop() cancelled before _start_impl()
+            #      takes its first step: if stop() cancels boot_task and is then
+            #      cancelled itself at await asyncio.wait({boot_task}), start() must
+            #      still tear down pre-existing host resources (real SMB listener +
+            #      live sidecar) before raising RuntimeError("Sandbox was stopped...").
+            def _run_crash_recovery_prestart_stop_cancelled() -> tuple[
+                bool, bool, bool, bool, object, object, object, bool, bool
+            ]:
+                stack12c = HostNetStack(
+                    NetworkPolicy.MOUNTS_ONLY, tmp_path / "work12c", binary_path=binary
+                )
+                stack12c.start()
+                smb12c = QuicksandSMBTCPServer()
+                smb12c.start()
+                smb_port12c = smb12c.port
+                sb12c = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb12c._process_manager = _FakePM(running=False)  # type: ignore[assignment]
+                sb12c._smb_server = smb12c
+                sb12c._netstack = stack12c
+                start_err_matched = False
+                stopper_cancelled = False
+
+                async def _main() -> None:
+                    nonlocal start_err_matched, stopper_cancelled
+                    starter = asyncio.create_task(sb12c.start())
+                    stopper = asyncio.create_task(sb12c.stop())
+                    # Yield once: starter creates boot_task and suspends on shield,
+                    # stopper cancels boot_task before _start_impl() enters step 1
+                    # and suspends on await asyncio.wait({boot_task}).
+                    await asyncio.sleep(0)
+                    stopper.cancel()
+                    try:
+                        await stopper
+                    except asyncio.CancelledError:
+                        stopper_cancelled = True
+                    try:
+                        await starter
+                    except RuntimeError as exc:
+                        start_err_matched = "Sandbox was stopped during start()" in str(exc)
+
+                try:
+                    asyncio.run(_main())
+                    smb_still_accepting = False
+                    try:
+                        with socket.create_connection(("127.0.0.1", smb_port12c), timeout=0.5):
+                            smb_still_accepting = True
+                    except OSError:
+                        smb_still_accepting = False
+                    return (
+                        stopper_cancelled,
+                        start_err_matched,
+                        smb_still_accepting,
+                        stack12c.is_running,
+                        sb12c._boot_task,
+                        sb12c._stop_task,
+                        sb12c._inline_cleanup_done,
+                        sb12c._starting,
+                        sb12c._stopping,
+                    )
+                finally:
+                    with contextlib.suppress(Exception):
+                        smb12c.stop()
+                    stack12c.stop()
+
+            (
+                stopper_can12c,
+                start_err12c,
+                smb_open12c,
+                stack_up12c,
+                boot_task12c,
+                stop_task12c,
+                inline_evt12c,
+                starting12c,
+                stopping12c,
+            ) = await asyncio.to_thread(_run_crash_recovery_prestart_stop_cancelled)
+            assert stopper_can12c is True
+            assert start_err12c is True
+            assert smb_open12c is False
+            assert stack_up12c is False
+            assert boot_task12c is None
+            assert stop_task12c is None
+            assert inline_evt12c is None
+            assert starting12c is False
+            assert stopping12c is False
 
             # 13. _LoopTrackedLock: cancelling a foreign waiter AFTER release() hands
             #     off to it and closing the foreign loop before its queued callback
