@@ -5926,8 +5926,15 @@ func TestRound15Hardening(t *testing.T) {
 		mu.Lock()
 		gotDialed := append([]string(nil), dialed...)
 		mu.Unlock()
-		if len(gotDialed) != 3 || gotDialed[2] != "93.184.216.12:443" {
-			t.Fatalf("expected 3 candidate dials ending at 93.184.216.12:443, got %v", gotDialed)
+		foundHealthy := false
+		for _, addr := range gotDialed {
+			if addr == "93.184.216.12:443" {
+				foundHealthy = true
+				break
+			}
+		}
+		if len(gotDialed) < 2 || gotDialed[0] != "93.184.216.10:443" || !foundHealthy {
+			t.Fatalf("expected stalled 93.184.216.10:443 first and healthy 93.184.216.12:443 reached, got %v", gotDialed)
 		}
 	})
 
@@ -6365,6 +6372,7 @@ func TestRound16Hardening(t *testing.T) {
 		// without sleeping on 19 real timers (which can starve a live loopback dial
 		// under CI -race load).
 		const overallBudget = 10 * time.Second
+		var mu sync.Mutex
 		var attempted []string
 		var firstSubBudget time.Duration
 		var lastSubBudget time.Duration
@@ -6372,26 +6380,30 @@ func TestRound16Hardening(t *testing.T) {
 		h := NewEgressHandler(pol, NewFakeIPPool(), res, nil, EgressOptions{
 			UpstreamDialTimeout: overallBudget,
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				attempted = append(attempted, addr)
 				dl, ok := ctx.Deadline()
 				if !ok {
 					t.Errorf("candidate %s dialed without deadline", addr)
 					return nil, context.DeadlineExceeded
 				}
 				rem := time.Until(dl)
-				if len(attempted) == 1 {
+				mu.Lock()
+				attempted = append(attempted, addr)
+				attemptNum := len(attempted)
+				if attemptNum == 1 {
 					firstSubBudget = rem
 				}
 				if strings.HasPrefix(addr, "93.184.216.20:") {
 					lastSubBudget = rem
 					c1, c2 := net.Pipe()
 					pipePeer = c2
+					mu.Unlock()
 					return c1, nil
 				}
+				mu.Unlock()
 				// Each non-final candidate must receive a strictly bounded sub-deadline
 				// so stalled initial records cannot consume the full dial timeout.
 				if rem > overallBudget/2+500*time.Millisecond {
-					t.Errorf("candidate %d (%s) received unbounded sub-deadline %v out of %v", len(attempted), addr, rem, overallBudget)
+					t.Errorf("candidate %d (%s) received unbounded sub-deadline %v out of %v", attemptNum, addr, rem, overallBudget)
 				}
 				return nil, context.DeadlineExceeded
 			},
@@ -11617,6 +11629,478 @@ func TestRound49Hardening(t *testing.T) {
 		}
 		if !foundOverflow {
 			t.Fatalf("expected audit event for UDP flow limit overflow on port 9002, got %+v", events)
+		}
+	})
+}
+
+func TestRound50Hardening(t *testing.T) {
+	t.Run("udp_ingress_stalled_peer_does_not_block_other_peers", func(t *testing.T) {
+		pe, err := NewPolicyEngine(PolicyConfig{DefaultEgress: "deny"})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		im := NewIngressManager(nil, 1, netip.MustParseAddr(DefaultGuestIP), pe)
+		im.udpWriteTimeout = 150 * time.Millisecond
+
+		var mu sync.Mutex
+		var stalledRemote net.Conn
+		var dialCount int
+		peerADialed := make(chan struct{})
+
+		im.dialGuestUDP = func(_ tcpip.FullAddress) (net.Conn, error) {
+			mu.Lock()
+			dialCount++
+			idx := dialCount
+			mu.Unlock()
+			c1, c2 := net.Pipe()
+			if idx == 1 {
+				// Peer A: never drain c2 so writes from ingress to guest stall until write deadline.
+				mu.Lock()
+				stalledRemote = c2
+				mu.Unlock()
+				close(peerADialed)
+				return c1, nil
+			}
+			// Peer B: healthy echoing guest endpoint.
+			go func() {
+				defer c2.Close()
+				buf := make([]byte, 2048)
+				for {
+					n, rerr := c2.Read(buf)
+					if rerr != nil {
+						return
+					}
+					if _, werr := c2.Write(append([]byte("ok:"), buf[:n]...)); werr != nil {
+						return
+					}
+				}
+			}()
+			return c1, nil
+		}
+
+		res, err := im.Add(IngressSpec{
+			ID:        "udp-iso",
+			HostAddr:  "127.0.0.1",
+			HostPort:  0,
+			GuestPort: 9999,
+			Protocol:  "udp",
+		})
+		if err != nil {
+			t.Fatalf("IngressManager.Add: %v", err)
+		}
+		defer func() {
+			im.CloseAll()
+			mu.Lock()
+			sr := stalledRemote
+			mu.Unlock()
+			if sr != nil {
+				_ = sr.Close()
+			}
+		}()
+
+		dstAddr := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: int(res.HostPort)}
+		peerA, err := net.DialUDP("udp4", nil, dstAddr)
+		if err != nil {
+			t.Fatalf("DialUDP peerA: %v", err)
+		}
+		defer peerA.Close()
+
+		// Trigger peer A session creation and flood past defaultUDPWriteQueueSize
+		// so its per-session writer blocks on net.Pipe and its queue overflows.
+		if _, err := peerA.Write([]byte("stall-0")); err != nil {
+			t.Fatalf("peerA initial write: %v", err)
+		}
+		select {
+		case <-peerADialed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for peerA guest dial")
+		}
+		for i := 0; i < defaultUDPWriteQueueSize+20; i++ {
+			_, _ = peerA.Write([]byte("flood"))
+		}
+
+		// Peer B must still get prompt responses despite peer A's stalled guest endpoint.
+		peerB, err := net.DialUDP("udp4", nil, dstAddr)
+		if err != nil {
+			t.Fatalf("DialUDP peerB: %v", err)
+		}
+		defer peerB.Close()
+
+		start := time.Now()
+		buf := make([]byte, 128)
+		for i := 0; i < 5; i++ {
+			msg := fmt.Sprintf("ping-%d", i)
+			if _, err := peerB.Write([]byte(msg)); err != nil {
+				t.Fatalf("peerB write %d: %v", i, err)
+			}
+			_ = peerB.SetReadDeadline(time.Now().Add(1 * time.Second))
+			n, err := peerB.Read(buf)
+			if err != nil {
+				t.Fatalf("peerB read %d failed while peerA stalled: %v", i, err)
+			}
+			if got := string(buf[:n]); got != "ok:"+msg {
+				t.Fatalf("peerB reply %d = %q, want %q", i, got, "ok:"+msg)
+			}
+		}
+		if elapsed := time.Since(start); elapsed > 1*time.Second {
+			t.Fatalf("peerB stalled behind peerA: elapsed %v", elapsed)
+		}
+	})
+
+	t.Run("happy_eyeballs_dual_stack_falls_back_promptly_and_closes_loser", func(t *testing.T) {
+		pol, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "deny",
+			Egress: []EgressRule{
+				{Domains: []string{"dual.example"}, Ports: []int{443}, Protocol: "tcp"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+
+		ipv6Started := make(chan struct{}, 1)
+		ipv6Cancelled := make(chan struct{}, 1)
+		eh := NewEgressHandler(pol, nil, &stubResolver{
+			records: map[string][]net.IP{
+				"dual.example": {net.ParseIP("2606:2800:220:1::1"), net.ParseIP("93.184.216.34")},
+			},
+		}, nil, EgressOptions{
+			UpstreamDialTimeout: 8 * time.Second,
+			HappyEyeballsDelay:  50 * time.Millisecond,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				host, _, _ := net.SplitHostPort(addr)
+				if host == "2606:2800:220:1::1" {
+					select {
+					case ipv6Started <- struct{}{}:
+					default:
+					}
+					<-ctx.Done()
+					select {
+					case ipv6Cancelled <- struct{}{}:
+					default:
+					}
+					return nil, ctx.Err()
+				}
+				c1, c2 := net.Pipe()
+				_ = c2.Close()
+				return c1, nil
+			},
+		})
+
+		start := time.Now()
+		conn, chosenIP, _, err := eh.dialDomainSafe(context.Background(), nil, "tcp", "dual.example", 443, true, "dual.example")
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("dialDomainSafe failed: %v", err)
+		}
+		_ = conn.Close()
+		if chosenIP != netip.MustParseAddr("93.184.216.34") {
+			t.Fatalf("chosenIP = %v, want 93.184.216.34", chosenIP)
+		}
+		if elapsed > 1500*time.Millisecond {
+			t.Fatalf("expected Happy Eyeballs fallback well under 1.5s (blackholed IPv6), took %v", elapsed)
+		}
+		select {
+		case <-ipv6Started:
+		default:
+			t.Fatal("expected IPv6 candidate to be dialed first")
+		}
+		select {
+		case <-ipv6Cancelled:
+		case <-time.After(1 * time.Second):
+			t.Fatal("expected blackholed IPv6 dial context to be cancelled after IPv4 won")
+		}
+
+		// Losing connection cleanup: if slow IPv6 dial ignores ctx and still returns a
+		// net.Conn after IPv4 already won, dialCandidatesTCP must close the losing conn.
+		loserClosed := make(chan struct{}, 1)
+		ipv4Won := make(chan struct{})
+		ehLoser := NewEgressHandler(pol, nil, &stubResolver{
+			records: map[string][]net.IP{
+				"dual.example": {net.ParseIP("2606:2800:220:1::2"), net.ParseIP("93.184.216.34")},
+			},
+		}, nil, EgressOptions{
+			UpstreamDialTimeout: 5 * time.Second,
+			HappyEyeballsDelay:  30 * time.Millisecond,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				host, _, _ := net.SplitHostPort(addr)
+				c1, c2 := net.Pipe()
+				if host == "2606:2800:220:1::2" {
+					<-ipv4Won
+					go func() {
+						// Reading c2 detects when dialCandidatesTCP closes c1.
+						var b [1]byte
+						_, _ = c2.Read(b[:])
+						_ = c2.Close()
+						select {
+						case loserClosed <- struct{}{}:
+						default:
+						}
+					}()
+					return c1, nil
+				}
+				_ = c2.Close()
+				return c1, nil
+			},
+		})
+		conn2, _, _, err := ehLoser.dialDomainSafe(context.Background(), nil, "tcp", "dual.example", 443, true, "dual.example")
+		if err != nil {
+			t.Fatalf("dialDomainSafe loser test failed: %v", err)
+		}
+		close(ipv4Won)
+		_ = conn2.Close()
+		select {
+		case <-loserClosed:
+		case <-time.After(1 * time.Second):
+			t.Fatal("expected losing Happy Eyeballs net.Conn to be closed")
+		}
+	})
+
+	t.Run("happy_eyeballs_cidr_candidates_and_live_policy_revocation", func(t *testing.T) {
+		inspectTrue := true
+		// 1. End-to-end guest TCP through tryDialExplicitCIDRDomainTCP staggers past
+		//    blackholed IPv6 to healthy IPv4.
+		cidrV6Started := make(chan struct{}, 1)
+		cidrV6Cancelled := make(chan struct{}, 1)
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r50-cidr-dual-token",
+			Policy: PolicyConfig{
+				DefaultEgress: "deny",
+				InspectSNI:    &inspectTrue,
+				Egress: []EgressRule{
+					{CIDRs: []string{"2606:2800:220::/48", "93.184.216.0/24"}, Ports: []int{443}, Protocol: "tcp"},
+				},
+			},
+		}, EngineOptions{
+			SkipQemuLink: true,
+			Resolver: &stubResolver{
+				records: map[string][]net.IP{
+					"cidr-dual.example": {net.ParseIP("2606:2800:220:1::10"), net.ParseIP("93.184.216.34")},
+				},
+			},
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				host, _, _ := net.SplitHostPort(addr)
+				if host == "2606:2800:220:1::10" {
+					select {
+					case cidrV6Started <- struct{}{}:
+					default:
+					}
+					<-ctx.Done()
+					select {
+					case cidrV6Cancelled <- struct{}{}:
+					default:
+					}
+					return nil, ctx.Err()
+				}
+				c1, c2 := net.Pipe()
+				go func() {
+					defer c2.Close()
+					_, _ = c2.Write([]byte("cidr-ok"))
+				}()
+				return c1, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("StartEngine cidr-dual: %v", err)
+		}
+		defer eng.Close()
+		eng.Egress.upstreamDialTimeout = 8 * time.Second
+		eng.Egress.happyEyeballsDelay = 50 * time.Millisecond
+
+		gs, cancel := buildMockGuestStack(t, eng.ChEP)
+		defer cancel()
+
+		fakeIP, err := eng.FakeIPs.Allocate("cidr-dual.example")
+		if err != nil {
+			t.Fatalf("FakeIPs.Allocate failed: %v", err)
+		}
+		start := time.Now()
+		gc, err := gonet.DialTCP(gs, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(fakeIP.As4()), Port: 443}, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("guest DialTCP cidr-dual: %v", err)
+		}
+		_ = gc.SetDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 32)
+		n, err := gc.Read(buf)
+		_ = gc.Close()
+		elapsed := time.Since(start)
+		if err != nil || string(buf[:n]) != "cidr-ok" {
+			t.Fatalf("guest read cidr-dual = %q err=%v, want cidr-ok", string(buf[:n]), err)
+		}
+		if elapsed > 1500*time.Millisecond {
+			t.Fatalf("CIDR Happy Eyeballs took %v, expected <1.5s", elapsed)
+		}
+		select {
+		case <-cidrV6Started:
+		default:
+			t.Fatal("expected CIDR IPv6 candidate to be dialed first")
+		}
+		select {
+		case <-cidrV6Cancelled:
+		case <-time.After(1 * time.Second):
+			t.Fatal("expected CIDR IPv6 candidate to be cancelled after IPv4 won")
+		}
+
+		// 2. Live policy update revoking IPv6 CIDR cancels the in-flight IPv6 candidate
+		//    immediately while letting the still-allowed IPv4 candidate win.
+		ipv6Started := make(chan struct{}, 1)
+		ipv6Cancelled := make(chan struct{}, 1)
+		engRev, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r50-cidr-revoke-token",
+			Policy: PolicyConfig{
+				DefaultEgress: "deny",
+				InspectSNI:    &inspectTrue,
+				Egress: []EgressRule{
+					{CIDRs: []string{"2606:2800:220::/48", "93.184.216.0/24"}, Ports: []int{443}, Protocol: "tcp"},
+				},
+			},
+		}, EngineOptions{
+			SkipQemuLink: true,
+			Resolver: &stubResolver{
+				records: map[string][]net.IP{
+					"cidr-revoke.example": {net.ParseIP("2606:2800:220:1::11"), net.ParseIP("93.184.216.35")},
+				},
+			},
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				host, _, _ := net.SplitHostPort(addr)
+				if host == "2606:2800:220:1::11" {
+					select {
+					case ipv6Started <- struct{}{}:
+					default:
+					}
+					<-ctx.Done()
+					select {
+					case ipv6Cancelled <- struct{}{}:
+					default:
+					}
+					return nil, ctx.Err()
+				}
+				c1, c2 := net.Pipe()
+				go func() {
+					defer c2.Close()
+					_, _ = c2.Write([]byte("revoked-v6-ok-v4"))
+				}()
+				return c1, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("StartEngine cidr-revoke: %v", err)
+		}
+		defer engRev.Close()
+		engRev.Egress.upstreamDialTimeout = 8 * time.Second
+		engRev.Egress.happyEyeballsDelay = 5 * time.Second
+
+		gsRev, cancelRev := buildMockGuestStack(t, engRev.ChEP)
+		defer cancelRev()
+
+		fakeRevIP, err := engRev.FakeIPs.Allocate("cidr-revoke.example")
+		if err != nil {
+			t.Fatalf("FakeIPs.Allocate revoke failed: %v", err)
+		}
+		go func() {
+			<-ipv6Started
+			_ = engRev.Policy.Update(PolicyConfig{
+				DefaultEgress: "deny",
+				InspectSNI:    &inspectTrue,
+				Egress: []EgressRule{
+					{CIDRs: []string{"93.184.216.0/24"}, Ports: []int{443}, Protocol: "tcp"},
+				},
+			})
+			engRev.Egress.RevokeDisallowed()
+		}()
+
+		start = time.Now()
+		gcRev, err := gonet.DialTCP(gsRev, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(fakeRevIP.As4()), Port: 443}, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("guest DialTCP cidr-revoke: %v", err)
+		}
+		_ = gcRev.SetDeadline(time.Now().Add(2 * time.Second))
+		n, err = gcRev.Read(buf)
+		_ = gcRev.Close()
+		elapsed = time.Since(start)
+		if err != nil || string(buf[:n]) != "revoked-v6-ok-v4" {
+			t.Fatalf("guest read cidr-revoke = %q err=%v, want revoked-v6-ok-v4", string(buf[:n]), err)
+		}
+		if elapsed > 1500*time.Millisecond {
+			t.Fatalf("expected immediate cancellation of revoked IPv6 candidate, took %v", elapsed)
+		}
+		select {
+		case <-ipv6Cancelled:
+		case <-time.After(1 * time.Second):
+			t.Fatal("revoked IPv6 candidate was not cancelled")
+		}
+	})
+
+	t.Run("guest_forward_records_allowed_event_and_skips_internal_smb", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer ln.Close()
+		go func() {
+			for {
+				c, aerr := ln.Accept()
+				if aerr != nil {
+					return
+				}
+				go func(cc net.Conn) {
+					defer cc.Close()
+					_, _ = cc.Write([]byte("pong"))
+				}(c)
+			}
+		}()
+		hostPort := uint16(ln.Addr().(*net.TCPAddr).Port)
+
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r50-fwd-audit-token",
+			Policy:        PolicyConfig{DefaultEgress: "deny"},
+			GuestForwards: []GuestForward{
+				{GuestIP: DefaultSMBIP, GuestPort: DefaultSMBPort, HostAddr: "127.0.0.1", HostPort: hostPort, Internal: true},
+				{GuestIP: "10.0.2.101", GuestPort: 8085, HostAddr: "127.0.0.1", HostPort: hostPort},
+			},
+		}, EngineOptions{SkipQemuLink: true})
+		if err != nil {
+			t.Fatalf("StartEngine: %v", err)
+		}
+		defer eng.Close()
+
+		gs, cancel := buildMockGuestStack(t, eng.ChEP)
+		defer cancel()
+
+		dialAndRead := func(ip [4]byte, port uint16) {
+			t.Helper()
+			c, derr := gonet.DialTCP(gs, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ip), Port: port}, ipv4.ProtocolNumber)
+			if derr != nil {
+				t.Fatalf("DialTCP %v:%d: %v", ip, port, derr)
+			}
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+			buf := make([]byte, 16)
+			n, rerr := c.Read(buf)
+			if rerr != nil || string(buf[:n]) != "pong" {
+				t.Fatalf("read %v:%d = %q err=%v", ip, port, string(buf[:n]), rerr)
+			}
+		}
+
+		dialAndRead([4]byte{10, 0, 2, 100}, DefaultSMBPort)
+		dialAndRead([4]byte{10, 0, 2, 101}, 8085)
+
+		events := eng.Policy.Events()
+		foundUserFwd := false
+		for _, ev := range events {
+			if ev.Target == DefaultSMBIP && ev.Port == DefaultSMBPort && ev.Allowed {
+				t.Fatalf("internal SMB guest forward should not emit allowed audit event: %+v", ev)
+			}
+			if ev.Direction == "egress" && ev.Protocol == "tcp" && ev.Target == "10.0.2.101" &&
+				ev.Port == 8085 && ev.Allowed && ev.Reason == "guest forward allowed" {
+				foundUserFwd = true
+			}
+		}
+		if !foundUserFwd {
+			t.Fatalf("expected allowed audit event for user guest forward 10.0.2.101:8085, got %+v", events)
 		}
 	})
 }

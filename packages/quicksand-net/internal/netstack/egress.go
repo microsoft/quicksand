@@ -38,6 +38,8 @@ const (
 	httpResponseBodyIdleTimeout      = 60 * time.Second
 	httpExpectContinueTimeout        = 1 * time.Second
 	defaultUpstreamDialTimeout       = 15 * time.Second
+	defaultHappyEyeballsDelay        = 250 * time.Millisecond
+	maxConcurrentTCPDials            = 4
 	defaultTLSHandshakeTimeout       = 30 * time.Second
 	maxHTTPResponseHeaderBytes       = 64 * 1024
 	maxHTTPInterimResponses          = 8
@@ -59,6 +61,11 @@ type guestFwdKey struct {
 	port uint16
 }
 
+type pendingDial struct {
+	ip     netip.Addr
+	cancel context.CancelFunc
+}
+
 type activeFlow struct {
 	id        uint64
 	proto     string // "tcp" or "udp"
@@ -66,13 +73,15 @@ type activeFlow struct {
 	inspected bool   // true when L7 SNI/Host inspection is enforced on this flow
 	dstPort   uint16
 
-	mu         sync.Mutex
-	l7Host     string     // inspected TLS SNI or current HTTP Host, if any
-	dstIP      netip.Addr // resolved upstream IP (for domain) or direct dstIP (may be invalid while resolving)
-	dialCancel context.CancelFunc
-	guestConn  io.Closer
-	upConn     io.Closer
-	revoked    bool
+	mu            sync.Mutex
+	l7Host        string     // inspected TLS SNI or current HTTP Host, if any
+	dstIP         netip.Addr // resolved upstream IP (for domain) or direct dstIP (may be invalid while resolving)
+	nextPendingID uint64
+	pendingDials  map[uint64]pendingDial // in-flight Happy Eyeballs candidate dials
+	dialCancel    context.CancelFunc
+	guestConn     io.Closer
+	upConn        io.Closer
+	revoked       bool
 }
 
 func (f *activeFlow) setL7Host(host string) {
@@ -91,6 +100,50 @@ func (f *activeFlow) getState() (string, netip.Addr) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.l7Host, f.dstIP
+}
+
+func (f *activeFlow) addPendingDial(ip netip.Addr, cancel context.CancelFunc) (uint64, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.revoked {
+		return 0, false
+	}
+	f.nextPendingID++
+	id := f.nextPendingID
+	if f.pendingDials == nil {
+		f.pendingDials = make(map[uint64]pendingDial, maxConcurrentTCPDials)
+	}
+	f.pendingDials[id] = pendingDial{ip: ip, cancel: cancel}
+	return id, true
+}
+
+func (f *activeFlow) removePendingDial(id uint64) {
+	f.mu.Lock()
+	delete(f.pendingDials, id)
+	f.mu.Unlock()
+}
+
+func (f *activeFlow) snapshotPendingDials() []pendingDial {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.pendingDials) == 0 {
+		return nil
+	}
+	out := make([]pendingDial, 0, len(f.pendingDials))
+	for _, pd := range f.pendingDials {
+		out = append(out, pd)
+	}
+	return out
+}
+
+func (f *activeFlow) commitDialIP(ip netip.Addr) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.revoked {
+		return false
+	}
+	f.dstIP = ip
+	return true
 }
 
 // attachUpstream binds the connected upstream socket and resolved IP to f.
@@ -128,10 +181,20 @@ func (f *activeFlow) closeFlow() {
 	cancel := f.dialCancel
 	gc := f.guestConn
 	uc := f.upConn
+	var pendingCancels []context.CancelFunc
+	for _, pd := range f.pendingDials {
+		if pd.cancel != nil {
+			pendingCancels = append(pendingCancels, pd.cancel)
+		}
+	}
+	f.pendingDials = nil
 	f.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
+	}
+	for _, pc := range pendingCancels {
+		pc()
 	}
 	if gc != nil {
 		_ = gc.Close()
@@ -151,6 +214,7 @@ type EgressHandler struct {
 	guestForwards             map[guestFwdKey]GuestForward
 	dialCtx                   DialContextFunc
 	upstreamDialTimeout       time.Duration
+	happyEyeballsDelay        time.Duration
 	tcpIdleTimeout            time.Duration
 	expectContinueTimeout     time.Duration
 	requestBodyIdleTimeout    time.Duration
@@ -187,6 +251,7 @@ type EgressOptions struct {
 	GuestSubnet            netip.Prefix
 	DialContext            DialContextFunc
 	UpstreamDialTimeout    time.Duration
+	HappyEyeballsDelay     time.Duration
 	TCPIdleTimeout         time.Duration
 	ExpectContinueTimeout  time.Duration
 	RequestBodyIdleTimeout time.Duration
@@ -253,6 +318,10 @@ func NewEgressHandler(
 	if upstreamDialTimeout <= 0 {
 		upstreamDialTimeout = defaultUpstreamDialTimeout
 	}
+	happyEyeballsDelay := opt.HappyEyeballsDelay
+	if happyEyeballsDelay <= 0 {
+		happyEyeballsDelay = defaultHappyEyeballsDelay
+	}
 	tcpIdleTimeout := opt.TCPIdleTimeout
 	if tcpIdleTimeout <= 0 {
 		tcpIdleTimeout = defaultTCPIdleTimeout
@@ -286,6 +355,7 @@ func NewEgressHandler(
 		guestForwards:             fwdMap,
 		dialCtx:                   dialFn,
 		upstreamDialTimeout:       upstreamDialTimeout,
+		happyEyeballsDelay:        happyEyeballsDelay,
 		tcpIdleTimeout:            tcpIdleTimeout,
 		expectContinueTimeout:     expectTimeout,
 		requestBodyIdleTimeout:    reqBodyIdleTimeout,
@@ -440,34 +510,59 @@ func (h *EgressHandler) isGuestSubnetCandidate(ip netip.Addr) bool {
 	return h.policy.IsAddrInSubnetOrNAT64(ip, h.guestSubnet)
 }
 
+// isFlowCandidateIPAllowed evaluates whether flow f is currently permitted to
+// connect to concrete upstream IP ip under the active policy.
+func (h *EgressHandler) isFlowCandidateIPAllowed(f *activeFlow, ip netip.Addr) bool {
+	l7Host, _ := f.getState()
+	if ip.IsValid() && h.isGuestSubnetCandidate(ip) {
+		return false
+	}
+	if f.domain != "" {
+		dec := h.policy.EvaluateDomainAndIP(f.domain, ip, f.proto, f.dstPort)
+		if !dec.Allowed {
+			return false
+		}
+		if h.policy.InspectSNI() && !dec.UninspectedCIDRAllow {
+			if f.proto == "udp" && (f.dstPort == 443 || f.dstPort == 80) {
+				return false
+			}
+			if f.proto == "tcp" && (f.dstPort == 443 || f.dstPort == 80) {
+				if !f.inspected || l7Host != f.domain {
+					return false
+				}
+			}
+		}
+		return true
+	}
+
+	ipDec := h.policy.EvaluateIP(ip, f.proto, f.dstPort)
+	if !ipDec.Allowed {
+		return false
+	}
+	if h.policy.HasPrecedingDomainDeny(f.proto, f.dstPort, ipDec.RuleIndex) {
+		if f.proto != "tcp" || !h.policy.InspectSNI() || (f.dstPort != 80 && f.dstPort != 443) {
+			return false
+		}
+		if !f.inspected || l7Host == "" {
+			return false
+		}
+		if !h.policy.EvaluateDirectIPWithHost(ip, l7Host, f.proto, f.dstPort).Allowed {
+			return false
+		}
+	}
+	return true
+}
+
 // isFlowAllowed re-evaluates an existing or pending flow against the current policy.
 func (h *EgressHandler) isFlowAllowed(f *activeFlow) bool {
 	l7Host, dstIP := f.getState()
 
-	if dstIP.IsValid() && h.isGuestSubnetCandidate(dstIP) {
-		return false
+	if dstIP.IsValid() {
+		return h.isFlowCandidateIPAllowed(f, dstIP)
 	}
 
 	if f.domain != "" {
-		if dstIP.IsValid() {
-			dec := h.policy.EvaluateDomainAndIP(f.domain, dstIP, f.proto, f.dstPort)
-			if !dec.Allowed {
-				return false
-			}
-			if h.policy.InspectSNI() && !dec.UninspectedCIDRAllow {
-				if f.proto == "udp" && (f.dstPort == 443 || f.dstPort == 80) {
-					return false
-				}
-				if f.proto == "tcp" && (f.dstPort == 443 || f.dstPort == 80) {
-					if !f.inspected || l7Host != f.domain {
-						return false
-					}
-				}
-			}
-			return true
-		}
-
-		// DNS resolution is still in flight (no candidate IP published yet).
+		// DNS resolution or candidate dialing is still in flight (no final IP committed yet).
 		domDec := h.policy.EvaluateDomain(f.domain, f.proto, f.dstPort)
 		if !domDec.Allowed && !domDec.HasEarlierCIDRAllow {
 			return false
@@ -485,22 +580,7 @@ func (h *EgressHandler) isFlowAllowed(f *activeFlow) bool {
 		return true
 	}
 
-	ipDec := h.policy.EvaluateIP(dstIP, f.proto, f.dstPort)
-	if !ipDec.Allowed {
-		return false
-	}
-	if h.policy.HasPrecedingDomainDeny(f.proto, f.dstPort, ipDec.RuleIndex) {
-		if f.proto != "tcp" || !h.policy.InspectSNI() || (f.dstPort != 80 && f.dstPort != 443) {
-			return false
-		}
-		if !f.inspected || l7Host == "" {
-			return false
-		}
-		if !h.policy.EvaluateDirectIPWithHost(dstIP, l7Host, f.proto, f.dstPort).Allowed {
-			return false
-		}
-	}
-	return true
+	return h.isFlowCandidateIPAllowed(f, dstIP)
 }
 
 // RevokeDisallowed closes every active or pending-dial egress TCP/UDP flow that is
@@ -515,6 +595,11 @@ func (h *EgressHandler) RevokeDisallowed() {
 		_, dstIP := f.getState()
 		if needsNAT64Probe(dstIP) {
 			ipv6Candidates = append(ipv6Candidates, dstIP)
+		}
+		for _, pd := range f.snapshotPendingDials() {
+			if needsNAT64Probe(pd.ip) {
+				ipv6Candidates = append(ipv6Candidates, pd.ip)
+			}
 		}
 	}
 	h.flowsMu.Unlock()
@@ -543,6 +628,14 @@ func (h *EgressHandler) revokeDisallowedWithoutProbe(nat64Known bool) {
 		}
 		if !h.isFlowAllowed(f) {
 			f.closeFlow()
+			continue
+		}
+		for _, pd := range f.snapshotPendingDials() {
+			if (!nat64Known && needsNAT64Probe(pd.ip)) || !h.isFlowCandidateIPAllowed(f, pd.ip) {
+				if pd.cancel != nil {
+					pd.cancel()
+				}
+			}
 		}
 	}
 }
@@ -588,7 +681,7 @@ func (h *EgressHandler) HandleTCP(r *tcp.ForwarderRequest) {
 		}
 		select {
 		case sem <- struct{}{}:
-			h.proxyGuestForward(r, fwd, func() { <-sem })
+			h.proxyGuestForward(r, dstIP, fwd, func() { <-sem })
 		default:
 			h.policy.RecordEvent(NetworkEvent{
 				Direction: "egress",
@@ -721,7 +814,7 @@ func acceptGuestTCP(r *tcp.ForwarderRequest, complete func(bool)) (*gonet.TCPCon
 	return gonet.NewTCPConn(&wq, ep), true
 }
 
-func (h *EgressHandler) proxyGuestForward(r *tcp.ForwarderRequest, fwd GuestForward, releaseSem func()) {
+func (h *EgressHandler) proxyGuestForward(r *tcp.ForwarderRequest, dstIP netip.Addr, fwd GuestForward, releaseSem func()) {
 	go func() {
 		defer releaseSem()
 		completed := false
@@ -762,6 +855,16 @@ func (h *EgressHandler) proxyGuestForward(r *tcp.ForwarderRequest, fwd GuestForw
 			return
 		}
 		defer guestConn.Close()
+		if !isInternalSMBForward(fwd, dstIP, fwd.GuestPort) {
+			h.policy.RecordEvent(NetworkEvent{
+				Direction: "egress",
+				Protocol:  "tcp",
+				Target:    dstIP.String(),
+				Port:      fwd.GuestPort,
+				Allowed:   true,
+				Reason:    "guest forward allowed",
+			})
+		}
 		spliceBidirectional(guestConn, upstream)
 	}()
 }
@@ -1600,92 +1703,48 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 	}
 	cidrCandidates = interleaveAddressFamilies(cidrCandidates)
 
-	var lastDialErr error
-	portStr := strconv.Itoa(int(port))
-	for idx, cand := range cidrCandidates {
-		if dialCtx.Err() != nil {
-			h.policy.RecordEvent(NetworkEvent{
-				Direction: "egress",
-				Protocol:  "tcp",
-				Target:    domain,
-				Port:      port,
-				Allowed:   false,
-				Reason:    "revoked by concurrent policy update",
-			})
-			return true
-		}
-		if attemptCtx.Err() != nil {
-			lastDialErr = attemptCtx.Err()
-			break
-		}
-		if !h.ensureNAT64Discovery(attemptCtx, []netip.Addr{cand.ip}) && needsNAT64Probe(cand.ip) {
-			blockedReason = "NAT64 prefix discovery failed (ipv4only.arpa.)"
-			continue
-		}
-		if dialCtx.Err() != nil {
-			h.policy.RecordEvent(NetworkEvent{
-				Direction: "egress",
-				Protocol:  "tcp",
-				Target:    domain,
-				Port:      port,
-				Allowed:   false,
-				Reason:    "revoked by concurrent policy update",
-			})
-			return true
-		}
-		if attemptCtx.Err() != nil {
-			lastDialErr = attemptCtx.Err()
-			break
-		}
-		if h.isGuestSubnetCandidate(cand.ip) {
-			blockedReason = "resolved IP falls inside reserved guest virtual subnet"
-			continue
-		}
-		liveDec := h.policy.EvaluateDomainAndIP(domain, cand.ip, "tcp", port)
-		if !liveDec.Allowed || !liveDec.UninspectedCIDRAllow {
-			if liveDec.Allowed {
-				hasDomainCandidate = true
-			} else {
-				blockedReason = liveDec.Reason
+	upstream, chosenIP, allowReason, _, revoked, lastDialErr := h.dialCandidatesTCP(
+		dialCtx,
+		attemptCtx,
+		flow,
+		cidrCandidates,
+		port,
+		func(cand dialCandidate) (string, bool) {
+			if !h.ensureNAT64Discovery(attemptCtx, []netip.Addr{cand.ip}) && needsNAT64Probe(cand.ip) {
+				blockedReason = "NAT64 prefix discovery failed (ipv4only.arpa.)"
+				return "", false
 			}
-			continue
-		}
-		flow.setDstIP(cand.ip)
-		if !h.isFlowAllowed(flow) || dialCtx.Err() != nil {
-			h.policy.RecordEvent(NetworkEvent{
-				Direction: "egress",
-				Protocol:  "tcp",
-				Target:    domain,
-				Port:      port,
-				Allowed:   false,
-				Reason:    "revoked by concurrent policy update",
-			})
-			return true
-		}
-		candCtx, cancelCand := candidateDialContext(attemptCtx, len(cidrCandidates)-idx)
-		upstream, derr := h.dialCtx(candCtx, "tcp", net.JoinHostPort(cand.dialHost(), portStr))
-		cancelCand()
-		if derr != nil {
-			if dialCtx.Err() != nil {
-				h.policy.RecordEvent(NetworkEvent{
-					Direction: "egress",
-					Protocol:  "tcp",
-					Target:    domain,
-					Port:      port,
-					Allowed:   false,
-					Reason:    "revoked by concurrent policy update",
-				})
-				return true
+			if h.isGuestSubnetCandidate(cand.ip) {
+				blockedReason = "resolved IP falls inside reserved guest virtual subnet"
+				return "", false
 			}
-			lastDialErr = derr
-			if attemptCtx.Err() != nil {
-				break
+			liveDec := h.policy.EvaluateDomainAndIP(domain, cand.ip, "tcp", port)
+			if !liveDec.Allowed || !liveDec.UninspectedCIDRAllow {
+				if liveDec.Allowed {
+					hasDomainCandidate = true
+				} else {
+					blockedReason = liveDec.Reason
+				}
+				return "", false
 			}
-			continue
-		}
+			return liveDec.Reason, true
+		},
+	)
+	if revoked {
+		h.policy.RecordEvent(NetworkEvent{
+			Direction: "egress",
+			Protocol:  "tcp",
+			Target:    domain,
+			Port:      port,
+			Allowed:   false,
+			Reason:    "revoked by concurrent policy update",
+		})
+		return true
+	}
+	if upstream != nil {
 		cancelAttempt()
 		defer upstream.Close()
-		if !flow.attachUpstream(upstream, cand.ip) || !h.isFlowAllowed(flow) {
+		if !flow.attachUpstream(upstream, chosenIP) || !h.isFlowAllowed(flow) {
 			h.policy.RecordEvent(NetworkEvent{
 				Direction: "egress",
 				Protocol:  "tcp",
@@ -1718,7 +1777,7 @@ func (h *EgressHandler) tryDialExplicitCIDRDomainTCP(
 			Target:    domain,
 			Port:      port,
 			Allowed:   true,
-			Reason:    liveDec.Reason,
+			Reason:    allowReason,
 		})
 		spliceBidirectionalWithIdle(guestConn, upstream, h.tcpIdleTimeout)
 		return true
@@ -2999,22 +3058,22 @@ func candidateDialContext(
 	remaining int,
 ) (context.Context, context.CancelFunc) {
 	if remaining <= 1 {
-		return attemptCtx, func() {}
+		return context.WithCancel(attemptCtx)
 	}
 	dl, ok := attemptCtx.Deadline()
 	if !ok {
-		return attemptCtx, func() {}
+		return context.WithCancel(attemptCtx)
 	}
 	rem := time.Until(dl)
 	if rem <= 0 {
-		return attemptCtx, func() {}
+		return context.WithCancel(attemptCtx)
 	}
 	share := rem / time.Duration(remaining)
 	if share <= 0 {
 		share = time.Millisecond
 	}
 	if share >= rem {
-		return attemptCtx, func() {}
+		return context.WithCancel(attemptCtx)
 	}
 	return context.WithTimeout(attemptCtx, share)
 }
@@ -3107,6 +3166,44 @@ func (h *EgressHandler) dialDomainSafe(
 	}
 	permitted = interleaveAddressFamilies(permitted)
 
+	if network == "tcp" {
+		conn, chosenIP, allowReason, attempted, revoked, lastErr := h.dialCandidatesTCP(
+			ctx,
+			attemptCtx,
+			flow,
+			permitted,
+			port,
+			func(cand dialCandidate) (string, bool) {
+				candNAT64Known := h.ensureNAT64Discovery(attemptCtx, []netip.Addr{cand.ip})
+				dec, reason, ok := checkCandidate(cand.ip, candNAT64Known)
+				if !ok {
+					blockedReason = reason
+					return "", false
+				}
+				return dec.Reason, true
+			},
+		)
+		if revoked {
+			if ctx.Err() != nil {
+				return nil, netip.Addr{}, "revoked by concurrent policy update", ctx.Err()
+			}
+			return nil, netip.Addr{}, "revoked by concurrent policy update", errors.New("revoked by concurrent policy update")
+		}
+		if conn != nil {
+			return conn, chosenIP, allowReason, nil
+		}
+		if !attempted {
+			if lastErr != nil {
+				return nil, netip.Addr{}, fmt.Sprintf("dial failed: %v", lastErr), lastErr
+			}
+			if blockedReason == "" {
+				blockedReason = "no allowed upstream IPs"
+			}
+			return nil, netip.Addr{}, blockedReason, fmt.Errorf("%s", blockedReason)
+		}
+		return nil, netip.Addr{}, fmt.Sprintf("dial failed: %v", lastErr), lastErr
+	}
+
 	var lastErr error
 	attempted := false
 	portStr := strconv.Itoa(int(port))
@@ -3133,7 +3230,7 @@ func (h *EgressHandler) dialDomainSafe(
 		}
 		// Publish the candidate IP to the registered flow BEFORE dialing so a
 		// concurrent CIDR-only policy update immediately sees dstIP in isFlowAllowed
-		// and cancels ctx before the TCP handshake completes.
+		// and cancels ctx before the handshake completes.
 		flow.setDstIP(cand.ip)
 		if !h.isFlowAllowed(flow) || ctx.Err() != nil {
 			return nil, netip.Addr{}, "revoked by concurrent policy update", errors.New("revoked by concurrent policy update")
@@ -3164,6 +3261,226 @@ func (h *EgressHandler) dialDomainSafe(
 		return nil, netip.Addr{}, blockedReason, fmt.Errorf("%s", blockedReason)
 	}
 	return nil, netip.Addr{}, fmt.Sprintf("dial failed: %v", lastErr), lastErr
+}
+
+type tcpDialResult struct {
+	cand   dialCandidate
+	reason string
+	conn   net.Conn
+	err    error
+}
+
+// dialCandidatesTCP dials family-interleaved TCP candidates using RFC 8305
+// Happy Eyeballs staggering so a silently blackholed address family (e.g. IPv6)
+// promptly falls back to the other family instead of consuming half the dial
+// timeout, while preserving per-candidate live policy checks, concurrent
+// revocation, bounded concurrency, and immediate cleanup of losing connections.
+func (h *EgressHandler) dialCandidatesTCP(
+	ctx context.Context,
+	attemptCtx context.Context,
+	flow *activeFlow,
+	candidates []dialCandidate,
+	port uint16,
+	authorize func(cand dialCandidate) (reason string, ok bool),
+) (net.Conn, netip.Addr, string, bool, bool, error) {
+	if len(candidates) == 0 {
+		return nil, netip.Addr{}, "", false, false, nil
+	}
+
+	stagger := h.happyEyeballsDelay
+	if stagger <= 0 {
+		stagger = defaultHappyEyeballsDelay
+	}
+	if dl, ok := attemptCtx.Deadline(); ok && len(candidates) > 1 {
+		if rem := time.Until(dl); rem > 0 {
+			if maxStagger := rem / time.Duration(len(candidates)); maxStagger < stagger {
+				stagger = max(maxStagger, time.Millisecond)
+			}
+		}
+	}
+
+	raceCtx, cancelRace := context.WithCancel(attemptCtx)
+	resCh := make(chan tcpDialResult, len(candidates))
+	var winMu sync.Mutex
+	finished := false
+	finishAndDrain := func() {
+		winMu.Lock()
+		finished = true
+		winMu.Unlock()
+		cancelRace()
+		for {
+			select {
+			case r := <-resCh:
+				if r.conn != nil {
+					_ = r.conn.Close()
+				}
+			default:
+				return
+			}
+		}
+	}
+	defer finishAndDrain()
+
+	portStr := strconv.Itoa(int(port))
+	nextIdx := 0
+	inFlight := 0
+	attempted := false
+	var lastErr error
+
+	launchNext := func() (launched bool, revoked bool) {
+		for nextIdx < len(candidates) {
+			if ctx.Err() != nil {
+				return false, true
+			}
+			if attemptCtx.Err() != nil {
+				lastErr = attemptCtx.Err()
+				return false, false
+			}
+			cand := candidates[nextIdx]
+			remaining := len(candidates) - nextIdx
+			nextIdx++
+
+			reason, ok := authorize(cand)
+			if ctx.Err() != nil {
+				return false, true
+			}
+			if attemptCtx.Err() != nil {
+				lastErr = attemptCtx.Err()
+				return false, false
+			}
+			if !ok {
+				continue
+			}
+
+			candCtx, cancelCand := candidateDialContext(raceCtx, remaining)
+			var dialID uint64
+			if flow != nil {
+				var registered bool
+				dialID, registered = flow.addPendingDial(cand.ip, cancelCand)
+				if !registered {
+					cancelCand()
+					return false, true
+				}
+				if !h.isFlowCandidateIPAllowed(flow, cand.ip) || ctx.Err() != nil {
+					flow.removePendingDial(dialID)
+					cancelCand()
+					return false, true
+				}
+			}
+
+			attempted = true
+			inFlight++
+			go func(c dialCandidate, rsn string, dCtx context.Context, dCancel context.CancelFunc, dID uint64) {
+				conn, err := h.dialCtx(dCtx, "tcp", net.JoinHostPort(c.dialHost(), portStr))
+				dCancel()
+				if flow != nil {
+					flow.removePendingDial(dID)
+				}
+				winMu.Lock()
+				if finished {
+					winMu.Unlock()
+					if conn != nil {
+						_ = conn.Close()
+					}
+					return
+				}
+				resCh <- tcpDialResult{cand: c, reason: rsn, conn: conn, err: err}
+				winMu.Unlock()
+			}(cand, reason, candCtx, cancelCand, dialID)
+			return true, false
+		}
+		return false, false
+	}
+
+	if _, revoked := launchNext(); revoked {
+		return nil, netip.Addr{}, "", attempted, true, ctx.Err()
+	}
+
+	var staggerTimer *time.Timer
+	var staggerCh <-chan time.Time
+	stopStagger := func() {
+		if staggerTimer != nil {
+			staggerTimer.Stop()
+			staggerTimer = nil
+		}
+		staggerCh = nil
+	}
+	defer stopStagger()
+
+	for inFlight > 0 {
+		if nextIdx < len(candidates) && inFlight < maxConcurrentTCPDials && staggerCh == nil {
+			staggerTimer = time.NewTimer(stagger)
+			staggerCh = staggerTimer.C
+		} else if nextIdx >= len(candidates) || inFlight >= maxConcurrentTCPDials {
+			stopStagger()
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, netip.Addr{}, "", attempted, true, ctx.Err()
+		case res := <-resCh:
+			inFlight--
+			if res.err == nil && res.conn != nil {
+				if ctx.Err() != nil {
+					_ = res.conn.Close()
+					return nil, netip.Addr{}, "", attempted, true, ctx.Err()
+				}
+				liveReason, ok := authorize(res.cand)
+				if ctx.Err() != nil {
+					_ = res.conn.Close()
+					return nil, netip.Addr{}, "", attempted, true, ctx.Err()
+				}
+				flowOK := true
+				if ok && flow != nil {
+					flowOK = flow.commitDialIP(res.cand.ip) && h.isFlowAllowed(flow)
+				}
+				if ok && flowOK && ctx.Err() == nil {
+					return res.conn, res.cand.ip, liveReason, attempted, false, nil
+				}
+				_ = res.conn.Close()
+				if ctx.Err() != nil {
+					return nil, netip.Addr{}, "", attempted, true, ctx.Err()
+				}
+				// Candidate became disallowed concurrently while dialing; clear
+				// committed IP so remaining candidates can proceed if still permitted.
+				if flow != nil {
+					flow.setDstIP(netip.Addr{})
+				}
+				if inFlight < maxConcurrentTCPDials && nextIdx < len(candidates) {
+					stopStagger()
+					if _, revoked := launchNext(); revoked {
+						return nil, netip.Addr{}, "", attempted, true, ctx.Err()
+					}
+				}
+				continue
+			}
+			if ctx.Err() != nil {
+				return nil, netip.Addr{}, "", attempted, true, ctx.Err()
+			}
+			lastErr = res.err
+			// Fast error: start the next candidate immediately without waiting
+			// for the Happy Eyeballs stagger timer.
+			if inFlight < maxConcurrentTCPDials && nextIdx < len(candidates) {
+				stopStagger()
+				if _, revoked := launchNext(); revoked {
+					return nil, netip.Addr{}, "", attempted, true, ctx.Err()
+				}
+			}
+		case <-staggerCh:
+			staggerTimer = nil
+			staggerCh = nil
+			if _, revoked := launchNext(); revoked {
+				return nil, netip.Addr{}, "", attempted, true, ctx.Err()
+			}
+		case <-ctx.Done():
+			return nil, netip.Addr{}, "", attempted, true, ctx.Err()
+		case <-attemptCtx.Done():
+			lastErr = attemptCtx.Err()
+			return nil, netip.Addr{}, "", attempted, false, lastErr
+		}
+	}
+
+	return nil, netip.Addr{}, "", attempted, false, lastErr
 }
 
 func (h *EgressHandler) writeBoundedToGuest(guestConn net.Conn, data []byte) error {

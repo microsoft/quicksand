@@ -3473,3 +3473,92 @@ class TestInProcessHardening:
         finally:
             hm.close_all()
         assert hm.fd_budget.in_use == 0
+
+    def test_directory_overwrite_supersede_and_conflicting_options_rejected(self, tmp_path):
+        """Directory overwrite/supersede and conflicting dir flags return INVALID_PARAMETER."""
+        from quicksand_smb._files import (
+            DELETE,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE,
+            FILE_NON_DIRECTORY_FILE,
+            FILE_OPEN,
+            FILE_OPEN_IF,
+            FILE_OVERWRITE,
+            FILE_OVERWRITE_IF,
+            FILE_READ_DATA,
+            FILE_SUPERSEDE,
+            FILE_WRITE_DATA,
+            HandleManager,
+            OpenFileBudget,
+            handle_create,
+        )
+        from quicksand_smb._protocol import SMBRequest, parse_header
+        from quicksand_smb._status import STATUS_INVALID_PARAMETER, STATUS_SUCCESS
+
+        existing_dir = tmp_path / "existing-dir"
+        existing_dir.mkdir()
+        (existing_dir / "keep.txt").write_text("intact")
+        hm = HandleManager(fd_budget=OpenFileBudget(limit=8))
+
+        def _create(name: str, disp: int, create_options: int = 0) -> bytes:
+            nb = name.encode("utf-16-le")
+            hdr = _smb_header(Command.CREATE)
+            body = (
+                struct.pack(
+                    "<HBBIqQIIIIIHHII",
+                    57,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    FILE_READ_DATA | FILE_WRITE_DATA | DELETE,
+                    0,
+                    7,
+                    disp,
+                    create_options,
+                    64 + 56,
+                    len(nb),
+                    0,
+                    0,
+                )
+                + nb
+            )
+            return handle_create(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                tmp_path,
+                False,
+                hm,
+                1,
+            )
+
+        try:
+            # 1. FILE_DIRECTORY_FILE | FILE_NON_DIRECTORY_FILE is always invalid.
+            for disp in (FILE_OPEN, FILE_CREATE, FILE_OPEN_IF):
+                resp = _create("conflict", disp, FILE_DIRECTORY_FILE | FILE_NON_DIRECTORY_FILE)
+                assert struct.unpack_from("<I", resp, 8)[0] == STATUS_INVALID_PARAMETER
+            assert not (tmp_path / "conflict").exists()
+
+            # 2. FILE_DIRECTORY_FILE with SUPERSEDE / OVERWRITE / OVERWRITE_IF is invalid
+            #    for both absent and existing paths, and must never create a regular file.
+            for disp in (FILE_SUPERSEDE, FILE_OVERWRITE, FILE_OVERWRITE_IF):
+                resp_absent = _create(f"absent-dir-{disp}", disp, FILE_DIRECTORY_FILE)
+                assert struct.unpack_from("<I", resp_absent, 8)[0] == STATUS_INVALID_PARAMETER
+                assert not (tmp_path / f"absent-dir-{disp}").exists()
+
+                resp_existing = _create("existing-dir", disp, FILE_DIRECTORY_FILE)
+                assert struct.unpack_from("<I", resp_existing, 8)[0] == STATUS_INVALID_PARAMETER
+
+            # 3. Opening an existing directory with create_options=0 and
+            #    SUPERSEDE / OVERWRITE / OVERWRITE_IF must also fail with INVALID_PARAMETER.
+            for disp in (FILE_SUPERSEDE, FILE_OVERWRITE, FILE_OVERWRITE_IF):
+                resp_dir = _create("existing-dir", disp, 0)
+                assert struct.unpack_from("<I", resp_dir, 8)[0] == STATUS_INVALID_PARAMETER
+
+            # Existing directory and its contents remain intact, and valid dir open still works.
+            assert (existing_dir / "keep.txt").read_text() == "intact"
+            ok_dir = _create("existing-dir", FILE_OPEN, FILE_DIRECTORY_FILE)
+            assert struct.unpack_from("<I", ok_dir, 8)[0] == STATUS_SUCCESS
+        finally:
+            hm.close_all()
+        assert hm.fd_budget.in_use == 0

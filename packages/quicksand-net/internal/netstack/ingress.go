@@ -24,6 +24,10 @@ const (
 	DefaultMaxIngressTCPConns = 256
 	// DefaultMaxIngressUDPSessions caps concurrent UDP peer sessions per ingress listener.
 	DefaultMaxIngressUDPSessions = 256
+	// defaultUDPWriteQueueSize caps queued host->guest datagrams per UDP session.
+	defaultUDPWriteQueueSize = 64
+	// defaultUDPWriteTimeout bounds a single host->guest UDP write before dropping it.
+	defaultUDPWriteTimeout = 2 * time.Second
 	// maxCanceledIngressOps bounds the FIFO tombstone ring of canceled operation IDs.
 	maxCanceledIngressOps = 4096
 	// maxIngressOperationIDLen caps client-supplied operation_id token length.
@@ -137,10 +141,12 @@ type IngressManager struct {
 	reservedGuestAddrs map[netip.Addr]string
 	policy             *PolicyEngine
 
-	maxTCPConns    int
-	maxUDPSessions int
-	tcpIdleTimeout time.Duration
-	dialTimeout    time.Duration
+	maxTCPConns     int
+	maxUDPSessions  int
+	tcpIdleTimeout  time.Duration
+	dialTimeout     time.Duration
+	udpWriteTimeout time.Duration
+	dialGuestUDP    func(target tcpip.FullAddress) (net.Conn, error)
 
 	mu               sync.Mutex
 	closed           bool
@@ -793,9 +799,28 @@ func (m *IngressManager) serveUDP(
 		ifIndex   uint32
 	}
 	type udpSession struct {
-		guestConn    *gonet.UDPConn
+		guestConn    net.Conn
+		toGuest      chan []byte
+		done         chan struct{}
+		closeOnce    sync.Once
 		start        time.Time
 		lastActivity atomic.Int64 // monotonic nanoseconds elapsed since start
+	}
+	closeSess := func(s *udpSession) {
+		s.closeOnce.Do(func() {
+			close(s.done)
+			_ = s.guestConn.Close()
+		})
+	}
+	writeTimeout := m.udpWriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = defaultUDPWriteTimeout
+	}
+	dialGuest := m.dialGuestUDP
+	if dialGuest == nil {
+		dialGuest = func(addr tcpip.FullAddress) (net.Conn, error) {
+			return gonet.DialUDP(m.stack, nil, &addr, ipv4.ProtocolNumber)
+		}
 	}
 	var mu sync.Mutex
 	sessions := make(map[udpSessionKey]*udpSession)
@@ -831,7 +856,7 @@ func (m *IngressManager) serveUDP(
 			if entry.closed.Load() || errors.Is(err, net.ErrClosed) {
 				mu.Lock()
 				for _, s := range sessions {
-					_ = s.guestConn.Close()
+					closeSess(s)
 				}
 				mu.Unlock()
 				return
@@ -850,7 +875,7 @@ func (m *IngressManager) serveUDP(
 				timer.Stop()
 				mu.Lock()
 				for _, s := range sessions {
-					_ = s.guestConn.Close()
+					closeSess(s)
 				}
 				mu.Unlock()
 				return
@@ -907,7 +932,7 @@ func (m *IngressManager) serveUDP(
 				})
 				continue
 			}
-			gc, err := gonet.DialUDP(m.stack, nil, &target, ipv4.ProtocolNumber)
+			gc, err := dialGuest(target)
 			if err != nil {
 				mu.Unlock()
 				continue
@@ -917,7 +942,12 @@ func (m *IngressManager) serveUDP(
 				mu.Unlock()
 				return
 			}
-			sess = &udpSession{guestConn: gc, start: time.Now()}
+			sess = &udpSession{
+				guestConn: gc,
+				toGuest:   make(chan []byte, defaultUDPWriteQueueSize),
+				done:      make(chan struct{}),
+				start:     time.Now(),
+			}
 			sessions[key] = sess
 			m.policy.RecordEvent(NetworkEvent{
 				Direction: "ingress",
@@ -928,6 +958,25 @@ func (m *IngressManager) serveUDP(
 				Allowed:   true,
 				Reason:    "ingress allowed",
 			})
+			// Per-session writer goroutine isolates the shared host UDP
+			// listener from slow/paused guest send buffers.
+			go func(s *udpSession) {
+				for {
+					select {
+					case <-s.done:
+						return
+					case pkt := <-s.toGuest:
+						_ = s.guestConn.SetWriteDeadline(time.Now().Add(writeTimeout))
+						if _, werr := s.guestConn.Write(pkt); werr != nil {
+							if ne, ok := werr.(net.Error); ok && ne.Timeout() {
+								continue
+							}
+							closeSess(s)
+							return
+						}
+					}
+				}
+			}(sess)
 			go func(k udpSessionKey, peer net.Addr, peerAP netip.AddrPort, pktInfo udpPacketInfo, s *udpSession) {
 				defer func() {
 					mu.Lock()
@@ -936,7 +985,7 @@ func (m *IngressManager) serveUDP(
 					}
 					mu.Unlock()
 					entry.untrackConn(s.guestConn)
-					_ = s.guestConn.Close()
+					closeSess(s)
 				}()
 				rbuf := make([]byte, 65535)
 				for {
@@ -964,9 +1013,17 @@ func (m *IngressManager) serveUDP(
 		} else {
 			sess.lastActivity.Store(int64(time.Since(sess.start)))
 		}
-		gc := sess.guestConn
+		targetSess := sess
 		mu.Unlock()
-		_, _ = gc.Write(buf[:n])
+		payload := make([]byte, n)
+		copy(payload, buf[:n])
+		select {
+		case <-targetSess.done:
+		case targetSess.toGuest <- payload:
+		default:
+			// Bounded per-session queue full; drop datagram rather than stalling
+			// host UDP reception for other peers.
+		}
 	}
 }
 

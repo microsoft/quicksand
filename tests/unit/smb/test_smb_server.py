@@ -1313,6 +1313,7 @@ class TestReadonlyEnforcement:
         self, tmp_path, disposition, is_dir
     ):
         from quicksand_smb._files import FILE_DIRECTORY_FILE, FILE_READ_ATTRIBUTES
+        from quicksand_smb._status import STATUS_INVALID_PARAMETER
 
         session = self._setup_session(tmp_path, readonly=True)
         options = FILE_DIRECTORY_FILE if is_dir else 0
@@ -1323,7 +1324,14 @@ class TestReadonlyEnforcement:
             options=options,
             access=FILE_READ_ATTRIBUTES,
         )
-        assert status == STATUS_ACCESS_DENIED
+        # MS-FSA 2.1.5.1: FILE_DIRECTORY_FILE with OVERWRITE_IF or SUPERSEDE is
+        # rejected as STATUS_INVALID_PARAMETER during parameter validation.
+        expected = (
+            STATUS_INVALID_PARAMETER
+            if (is_dir and disposition in (0x05, 0x00))
+            else (STATUS_ACCESS_DENIED)
+        )
+        assert status == expected
         assert fid == b""
         assert not (tmp_path / "planted").exists()
 

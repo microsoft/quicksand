@@ -501,6 +501,14 @@ def handle_create(
     is_nondir_request = bool(create_options & FILE_NON_DIRECTORY_FILE)
     delete_on_close = bool(create_options & FILE_DELETE_ON_CLOSE)
 
+    # MS-FSA 2.1.5.1: FILE_DIRECTORY_FILE and FILE_NON_DIRECTORY_FILE are
+    # mutually exclusive, and directories cannot be opened/created with
+    # FILE_SUPERSEDE, FILE_OVERWRITE, or FILE_OVERWRITE_IF.
+    if is_dir_request and is_nondir_request:
+        return build_error_response(req.header, STATUS_INVALID_PARAMETER)
+    if is_dir_request and create_disposition not in (FILE_CREATE, FILE_OPEN, FILE_OPEN_IF):
+        return build_error_response(req.header, STATUS_INVALID_PARAMETER)
+
     # Check readonly before any filesystem side effects
     wants_write = desired_access & _WRITE_ACCESS_MASK
     if share_readonly and (
@@ -566,6 +574,8 @@ def handle_create(
             return build_error_response(req.header, STATUS_NOT_A_DIRECTORY)
         if is_nondir_request and target_is_dir:
             return build_error_response(req.header, STATUS_FILE_IS_A_DIRECTORY)
+        if target_is_dir and create_disposition not in (FILE_CREATE, FILE_OPEN, FILE_OPEN_IF):
+            return build_error_response(req.header, STATUS_INVALID_PARAMETER)
 
     if len(handles.handles) >= handles.max_handles:
         return build_error_response(req.header, STATUS_TOO_MANY_OPENED_FILES)
@@ -595,9 +605,7 @@ def handle_create(
     )
 
     want_dir = target_is_dir or (
-        not target_exists
-        and is_dir_request
-        and create_disposition in (FILE_CREATE, FILE_OPEN_IF, FILE_SUPERSEDE)
+        not target_exists and is_dir_request and create_disposition in (FILE_CREATE, FILE_OPEN_IF)
     )
 
     # Reserve an aggregate FD budget slot before creating or opening a regular
@@ -615,13 +623,11 @@ def handle_create(
         if want_dir:
             try:
                 if not target_exists:
-                    if create_disposition == FILE_CREATE or exclusive_create_only:
+                    if create_disposition == FILE_CREATE:
                         target.mkdir(parents=False, exist_ok=False)
                     else:
                         target.mkdir(parents=False, exist_ok=True)
                     action = FILE_CREATED
-                elif create_disposition in (FILE_OVERWRITE, FILE_OVERWRITE_IF, FILE_SUPERSEDE):
-                    action = FILE_OVERWRITTEN
             except PermissionError:
                 return build_error_response(req.header, STATUS_ACCESS_DENIED)
             except FileExistsError:
