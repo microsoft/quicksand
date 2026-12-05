@@ -2825,6 +2825,11 @@ class TestHostNetStackLive:
                             # is still suspended in _agent_client.close().
                             await asyncio.sleep(0)
                             stopping_during_inline = sb12._stopping
+                            # Stub _start_impl so a guard regression fails immediately
+                            # instead of blocking inside cleanup on _slow_agent_close().
+                            sb12._start_impl = AsyncMock(  # type: ignore[method-assign]
+                                side_effect=AssertionError("start() bypassed stopping guard")
+                            )
                             try:
                                 await sb12.start()
                             except RuntimeError:
@@ -2891,6 +2896,133 @@ class TestHostNetStackLive:
                 assert inline_evt12 is None
                 assert waiters_left12 == 0
                 assert states_left12 == 0
+
+            # 12b. Chaining two pre-start-cancelled stop() tasks into a third active
+            #      stop() must keep single-owner teardown: _cleanup() / agent close
+            #      runs strictly once (no concurrent inline + replacement overlap),
+            #      start() stays rejected while teardown is suspended, and state is
+            #      fully cleared on exit.
+            def _run_chained_replacement_stop_tasks() -> tuple[
+                int, bool, bool, bool, bool, bool, object, bool, object, int, int
+            ]:
+                stack12b = HostNetStack(
+                    NetworkPolicy.MOUNTS_ONLY, tmp_path / "work12b", binary_path=binary
+                )
+                stack12b.start()
+                close_calls = 0
+                smb_stopped12b = False
+                qemu_terminated12b = False
+                stopping_while_open = False
+                start_rejected = False
+
+                sb12b = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb12b._netstack = stack12b
+
+                def _smb_stop12b() -> None:
+                    nonlocal smb_stopped12b
+                    smb_stopped12b = True
+
+                def _term12b() -> list[tuple[str, Exception]]:
+                    nonlocal qemu_terminated12b
+                    qemu_terminated12b = True
+                    return []
+
+                sb12b._smb_server = MagicMock(stop=_smb_stop12b)
+                sb12b._process_manager.terminate = _term12b  # type: ignore[method-assign]
+                sb12b._is_running = True
+
+                async def _main() -> None:
+                    nonlocal close_calls, stopping_while_open, start_rejected
+                    close_entered = asyncio.Event()
+                    release_close = asyncio.Event()
+
+                    async def _slow_close() -> None:
+                        nonlocal close_calls
+                        close_calls += 1
+                        close_entered.set()
+                        await release_close.wait()
+
+                    sb12b._agent_client = MagicMock(close=_slow_close)
+                    sb12b._start_impl = AsyncMock(  # type: ignore[method-assign]
+                        side_effect=AssertionError("start() bypassed stopping guard")
+                    )
+
+                    w1 = asyncio.create_task(sb12b.stop())
+                    await asyncio.sleep(0)
+                    t1 = sb12b._stop_task
+                    assert t1 is not None and not sb12b._stop_task_states[t1].started
+                    t1.cancel()
+                    await asyncio.sleep(0)
+
+                    w2 = asyncio.create_task(sb12b.stop())
+                    await asyncio.sleep(0)
+                    t2 = sb12b._stop_task
+                    assert (
+                        t2 is not None and t2 is not t1 and not sb12b._stop_task_states[t2].started
+                    )
+                    t2.cancel()
+                    await asyncio.sleep(0)
+
+                    w3 = asyncio.create_task(sb12b.stop())
+                    try:
+                        await asyncio.wait_for(close_entered.wait(), timeout=2.0)
+                        await asyncio.sleep(0)
+                        assert sb12b._stop_task is not None and sb12b._stop_task is not t2
+                        assert sb12b._inline_cleanup_done is None
+                        stopping_while_open = sb12b._stopping
+                        try:
+                            await sb12b.start()
+                        except RuntimeError:
+                            start_rejected = True
+                    finally:
+                        release_close.set()
+
+                    for w in (w1, w2, w3):
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await w
+
+                try:
+                    asyncio.run(_main())
+                    return (
+                        close_calls,
+                        stopping_while_open,
+                        start_rejected,
+                        smb_stopped12b,
+                        qemu_terminated12b,
+                        stack12b.is_running,
+                        sb12b._stop_task,
+                        sb12b._stopping,
+                        sb12b._inline_cleanup_done,
+                        len(sb12b._stop_task_waiters),
+                        len(sb12b._stop_task_states),
+                    )
+                finally:
+                    stack12b.stop()
+
+            (
+                close_calls12b,
+                stopping_open12b,
+                start_rej12b,
+                smb_done12b,
+                qemu_done12b,
+                still_running12b,
+                stop_task12b,
+                stopping12b,
+                inline_evt12b,
+                waiters12b,
+                states12b,
+            ) = await asyncio.to_thread(_run_chained_replacement_stop_tasks)
+            assert close_calls12b == 1
+            assert stopping_open12b is True
+            assert start_rej12b is True
+            assert smb_done12b is True
+            assert qemu_done12b is True
+            assert still_running12b is False
+            assert stop_task12b is None
+            assert stopping12b is False
+            assert inline_evt12b is None
+            assert waiters12b == 0
+            assert states12b == 0
 
             # 13. _LoopTrackedLock: cancelling a foreign waiter AFTER release() hands
             #     off to it and closing the foreign loop before its queued callback
