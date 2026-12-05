@@ -947,7 +947,7 @@ class ImageResolver:
                     except FileNotFoundError as exc:
                         logger.warning("Failed to resolve package parent %r: %s", parent_name, exc)
                         installed = None
-                    except (RuntimeError, ValueError, OSError) as exc:
+                    except (ImportError, RuntimeError, ValueError, OSError) as exc:
                         logger.warning(
                             "Installed package parent %r failed validation: %s", parent_name, exc
                         )
@@ -995,7 +995,13 @@ class ImageResolver:
                         any_installed = self._resolve_installed_pypi_package(
                             parsed_pypi.package, version=None, arch=arch
                         )
-                    except (FileNotFoundError, RuntimeError, ValueError, OSError) as exc:
+                    except (
+                        FileNotFoundError,
+                        ImportError,
+                        RuntimeError,
+                        ValueError,
+                        OSError,
+                    ) as exc:
                         if first_pkg_error is None and not isinstance(exc, FileNotFoundError):
                             first_pkg_error = exc
                         any_installed = None
@@ -1016,7 +1022,7 @@ class ImageResolver:
             except FileNotFoundError as exc:
                 logger.warning("Failed to resolve package parent %r: %s", parent_name, exc)
                 cand = None
-            except (RuntimeError, ValueError, OSError) as exc:
+            except (ImportError, RuntimeError, ValueError, OSError) as exc:
                 logger.warning(
                     "Installed package parent %r failed validation: %s", parent_name, exc
                 )

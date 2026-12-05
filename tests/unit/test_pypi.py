@@ -1510,23 +1510,33 @@ class TestImageResolverPypi:
         assert restored.name == "ubuntu-desktop"
         assert restored.chain == [cached_dir / FilePatterns.LOCAL_IMAGE_QCOW2, overlay]
 
-        # Even if an installed provider raises a validation error, a digest-matching
-        # cached wheel must still recover the legacy save.
-        broken_ep = SimpleNamespace(
-            name="ubuntu-desktop",
-            dist=SimpleNamespace(name="quicksand-ubuntu-desktop", version="0.11.0"),
-            load=lambda: SimpleNamespace(
-                resolve=lambda arch=None: (_ for _ in ()).throw(
-                    RuntimeError("corrupt installed wheel")
-                )
+        # Even if an installed provider raises a validation or import error, a
+        # digest-matching cached wheel must still recover the legacy save.
+        for broken_ep in (
+            SimpleNamespace(
+                name="ubuntu-desktop",
+                dist=SimpleNamespace(name="quicksand-ubuntu-desktop", version="0.11.0"),
+                load=lambda: SimpleNamespace(
+                    resolve=lambda arch=None: (_ for _ in ()).throw(
+                        RuntimeError("corrupt installed wheel")
+                    )
+                ),
             ),
-        )
-        monkeypatch.setattr(
-            "quicksand_core.qemu.image_resolver.entry_points",
-            lambda group="": [broken_ep] if group == "quicksand.images" else [],
-        )
-        restored_over_broken = ImageResolver().resolve(str(save_dir))
-        assert restored_over_broken.chain == [cached_dir / FilePatterns.LOCAL_IMAGE_QCOW2, overlay]
+            SimpleNamespace(
+                name="ubuntu-desktop",
+                dist=SimpleNamespace(name="quicksand-ubuntu-desktop", version="0.11.0"),
+                load=lambda: (_ for _ in ()).throw(ImportError("broken provider module")),
+            ),
+        ):
+            monkeypatch.setattr(
+                "quicksand_core.qemu.image_resolver.entry_points",
+                lambda group="", _ep=broken_ep: [_ep] if group == "quicksand.images" else [],
+            )
+            restored_over_broken = ImageResolver().resolve(str(save_dir))
+            assert restored_over_broken.chain == [
+                cached_dir / FilePatterns.LOCAL_IMAGE_QCOW2,
+                overlay,
+            ]
 
         # A mismatched digest must still be rejected.
         bad_manifest = SaveManifest(
