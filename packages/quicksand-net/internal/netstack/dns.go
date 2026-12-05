@@ -438,8 +438,10 @@ func resolveNonAddressDNS(
 		// to empty NOERROR.
 		var nxErr *wireNXDOMAINError
 		if errors.As(err, &nxErr) {
-			if len(nxErr.cnameChain) > 0 {
-				return buildDNSNegativeCNAME(reqHdr, q, dnsmessage.RCodeNameError, nxErr.cnameChain)
+			if len(nxErr.cnameChain) > 0 || nxErr.authoritySOA != nil {
+				return buildDNSNegativeResponse(
+					reqHdr, q, dnsmessage.RCodeNameError, nxErr.cnameChain, nxErr.authoritySOA,
+				)
 			}
 			return buildDNSResponse(reqHdr, q, dnsmessage.RCodeNameError, netip.Addr{})
 		}
@@ -504,8 +506,16 @@ func resolveNonAddressDNS(
 		case dnsmessage.TypeTXT, dnsmessage.TypeMX, dnsmessage.TypeSRV, dnsmessage.TypeNS, dnsmessage.TypeCNAME, dnsmessage.TypePTR:
 			ans, err := wireRes.LookupWireNonAddress(lookupCtx, fqdn, q.Type)
 			if err == nil && ans != nil {
-				if q.Type != dnsmessage.TypeCNAME && ans.count(q.Type) == 0 && len(ans.CNAMEChain) > 0 {
-					return buildDNSNegativeCNAME(reqHdr, q, dnsmessage.RCodeSuccess, ans.CNAMEChain)
+				isNegative := ans.count(q.Type) == 0 ||
+					(q.Type == dnsmessage.TypeCNAME && ans.CNAME != "" && normalizeDomain(ans.CNAME) == domain)
+				if isNegative && (len(ans.CNAMEChain) > 0 || ans.AuthoritySOA != nil) {
+					var chain []wireCNAMEHop
+					if q.Type != dnsmessage.TypeCNAME {
+						chain = ans.CNAMEChain
+					}
+					return buildDNSNegativeResponse(
+						reqHdr, q, dnsmessage.RCodeSuccess, chain, ans.AuthoritySOA,
+					)
 				}
 				b, err := startBuilder()
 				if err != nil {
@@ -988,11 +998,50 @@ func appendCNAMEChain(b *dnsmessage.Builder, qname dnsmessage.Name, chain []wire
 	return lastTarget, nil
 }
 
-func buildDNSNegativeCNAME(
+func appendAuthoritySOA(b *dnsmessage.Builder, soa *wireSOA) error {
+	if soa == nil {
+		return nil
+	}
+	ownerName, err := toDNSName(soa.Name)
+	if err != nil {
+		return nil
+	}
+	nsName, err := toDNSName(soa.NS)
+	if err != nil {
+		return nil
+	}
+	mboxName, err := toDNSName(soa.MBox)
+	if err != nil {
+		return nil
+	}
+	if err := b.StartAuthorities(); err != nil {
+		return err
+	}
+	return b.SOAResource(
+		dnsmessage.ResourceHeader{
+			Name:  ownerName,
+			Type:  dnsmessage.TypeSOA,
+			Class: dnsmessage.ClassINET,
+			TTL:   soa.TTL,
+		},
+		dnsmessage.SOAResource{
+			NS:      nsName,
+			MBox:    mboxName,
+			Serial:  soa.Serial,
+			Refresh: soa.Refresh,
+			Retry:   soa.Retry,
+			Expire:  soa.Expire,
+			MinTTL:  soa.MinTTL,
+		},
+	)
+}
+
+func buildDNSNegativeResponse(
 	reqHdr dnsmessage.Header,
 	q dnsmessage.Question,
 	rcode dnsmessage.RCode,
 	chain []wireCNAMEHop,
+	soa *wireSOA,
 ) ([]byte, error) {
 	respHdr := dnsmessage.Header{
 		ID:                 reqHdr.ID,
@@ -1017,6 +1066,9 @@ func buildDNSNegativeCNAME(
 		if _, err := appendCNAMEChain(&b, q.Name, chain); err != nil {
 			return nil, err
 		}
+	}
+	if err := appendAuthoritySOA(&b, soa); err != nil {
+		return nil, err
 	}
 	return b.Finish()
 }

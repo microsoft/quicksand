@@ -428,13 +428,29 @@ type wireCNAMEHop struct {
 	TTL    uint32
 }
 
+// wireSOA captures an upstream authority-section SOA record from a negative
+// response (NXDOMAIN or NOERROR/NODATA) so guest resolvers can use its
+// negative-cache TTL per RFC 2308 §5.
+type wireSOA struct {
+	Name    string // FQDN with trailing dot
+	TTL     uint32
+	NS      string // FQDN with trailing dot
+	MBox    string // FQDN with trailing dot
+	Serial  uint32
+	Refresh uint32
+	Retry   uint32
+	Expire  uint32
+	MinTTL  uint32
+}
+
 // wireNXDOMAINError marks an authoritative wire-protocol RCodeNameError
 // (NXDOMAIN), distinct from NOERROR with zero records (NODATA). It unwraps to
 // *net.DNSError{IsNotFound: true} so callers expecting standard net.Resolver
 // error semantics continue working identically.
 type wireNXDOMAINError struct {
-	name       string
-	cnameChain []wireCNAMEHop
+	name         string
+	cnameChain   []wireCNAMEHop
+	authoritySOA *wireSOA
 }
 
 func (e *wireNXDOMAINError) Error() string {
@@ -463,6 +479,7 @@ type wireDNSAnswer struct {
 	CNAMEChainTTL uint32 // minimum TTL along CNAME chain (used to bound records after CNAME hops)
 	HasCNAMEChain bool
 	CNAMEChain    []wireCNAMEHop // ordered CNAME chain starting from qname
+	AuthoritySOA  *wireSOA       // upstream authority SOA for negative caching (RFC 2308 §5)
 }
 
 func clampTTLWithCNAME(ttl uint32, chainTTL uint32, hasChain bool) uint32 {
@@ -662,6 +679,40 @@ func parseWireAnswer(raw []byte, expectedID uint16, fqdn string, qtype dnsmessag
 			if err := p.SkipAnswer(); err != nil {
 				return nil, false, err
 			}
+		}
+	}
+
+	// Preserve the first IN SOA in the authority section so forwarded NXDOMAIN
+	// and NOERROR/NODATA replies retain their upstream negative-cache lifetime
+	// (RFC 2308 §5).
+	for {
+		rh, err := p.AuthorityHeader()
+		if errors.Is(err, dnsmessage.ErrSectionDone) {
+			break
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		if rh.Class == dnsmessage.ClassINET && rh.Type == dnsmessage.TypeSOA && ans.AuthoritySOA == nil {
+			r, err := p.SOAResource()
+			if err != nil {
+				return nil, false, err
+			}
+			ans.AuthoritySOA = &wireSOA{
+				Name:    rh.Name.String(),
+				TTL:     rh.TTL,
+				NS:      r.NS.String(),
+				MBox:    r.MBox.String(),
+				Serial:  r.Serial,
+				Refresh: r.Refresh,
+				Retry:   r.Retry,
+				Expire:  r.Expire,
+				MinTTL:  r.MinTTL,
+			}
+			continue
+		}
+		if err := p.SkipAuthority(); err != nil {
+			return nil, false, err
 		}
 	}
 
@@ -905,7 +956,11 @@ func queryWireDNSWithTransport(
 			}
 			if ans.RCode == dnsmessage.RCodeNameError {
 				chain := append(append([]wireCNAMEHop(nil), accumulatedCNAMEs...), ans.CNAMEChain...)
-				return nil, &wireNXDOMAINError{name: name, cnameChain: chain}
+				return nil, &wireNXDOMAINError{
+					name:         name,
+					cnameChain:   chain,
+					authoritySOA: ans.AuthoritySOA,
+				}
 			}
 			if ans.RCode == dnsmessage.RCodeSuccess {
 				hopAns = ans

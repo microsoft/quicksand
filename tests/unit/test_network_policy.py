@@ -4060,3 +4060,82 @@ class TestRound44Hardening:
         finally:
             stack1.stop()
             stack2.stop()
+
+
+class TestRound45Hardening:
+    """Regression tests for Round 45: pre-READY Unix socket cleanup without unverified unlinks."""
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX AF_UNIX peer credential test")
+    def test_pre_ready_timeout_cleans_up_bound_unix_socket_and_fallback_dir(self, tmp_path: Path):
+        # Force the short-path fallback dir (/tmp/qsnet-*) by using a 0755 work_dir.
+        work_dir = tmp_path / "work"
+        work_dir.mkdir(mode=0o755)
+        os.chmod(work_dir, 0o755)
+
+        marker = tmp_path / "bound_path.txt"
+        stub = tmp_path / "stalling_sidecar.py"
+        stub.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, socket, sys, time\n"
+            "cfg = json.loads(sys.stdin.readline())\n"
+            "listen = cfg['qemu_listen']\n"
+            "assert listen.startswith('unix:')\n"
+            "sock_path = listen[len('unix:'):]\n"
+            "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "s.bind(sock_path)\n"
+            "s.listen(1)\n"
+            f"pathlib.Path({str(marker)!r}).write_text(sock_path, encoding='utf-8')\n"
+            "# Stall before printing READY with default SIGTERM (no unlink handler).\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        os.chmod(stub, 0o755)
+
+        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, work_dir, binary_path=stub)
+        with pytest.raises(TimeoutError, match="did not report readiness"):
+            stack.start(timeout=0.8)
+
+        assert marker.exists(), "stub child did not reach bind+listen before timeout"
+        bound_sock = Path(marker.read_text(encoding="utf-8").strip())
+        fallback_dir = bound_sock.parent
+        assert fallback_dir.name.startswith("qsnet-")
+        assert not bound_sock.exists(), f"leaked pre-READY Unix socket: {bound_sock}"
+        assert not fallback_dir.exists(), f"leaked fallback qsnet-* dir: {fallback_dir}"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX AF_UNIX peer credential test")
+    def test_pre_ready_probe_refuses_socket_owned_by_different_process(self, tmp_path: Path):
+        from quicksand_core.host.netstack import _probe_listening_socket_identity
+
+        with tempfile.TemporaryDirectory(prefix="qs-r45-", dir="/tmp") as short_dir:
+            sock_path = Path(short_dir) / "other.sock"
+            other = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import socket, sys, time\n"
+                        "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                        "s.bind(sys.argv[1])\n"
+                        "s.listen(1)\n"
+                        "sys.stdout.write('OK\\n'); sys.stdout.flush()\n"
+                        "time.sleep(30)\n"
+                    ),
+                    str(sock_path),
+                ],
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert other.stdout is not None
+                assert other.stdout.readline().strip() == "OK"
+                # Matching PID returns the exact (st_dev, st_ino) identity.
+                st = os.lstat(sock_path)
+                assert _probe_listening_socket_identity(sock_path, other.pid) == (
+                    st.st_dev,
+                    st.st_ino,
+                )
+                # Mismatched PID (another process's socket) returns None -> never unlinked.
+                assert _probe_listening_socket_identity(sock_path, os.getpid()) is None
+            finally:
+                other.kill()
+                other.wait(timeout=5)

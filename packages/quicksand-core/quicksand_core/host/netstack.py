@@ -15,7 +15,9 @@ import json
 import logging
 import os
 import secrets
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -266,6 +268,63 @@ def _with_ingress(policy: NetworkPolicy, ingress_rules: tuple[IngressRule, ...])
             new_rules.append(rule)
     new_rules.extend(remaining)
     return policy.model_copy(update={"rules": tuple(new_rules)})
+
+
+_DARWIN_SOL_LOCAL = 0
+_DARWIN_LOCAL_PEERPID = 0x002
+
+
+def _probe_listening_socket_identity(
+    socket_path: Path, expected_pid: int
+) -> tuple[int, int] | None:
+    """Verify via kernel peer credentials that ``expected_pid`` owns ``socket_path``.
+
+    Used when startup is cancelled or times out before READY so ``stop()`` can
+    clean up a Unix socket bound by our child without ever unlinking a
+    pre-existing file or an unverified replacement socket.
+    """
+    if sys.platform == "win32" or expected_pid <= 0:
+        return None
+    try:
+        st_before = os.lstat(socket_path)
+    except OSError:
+        return None
+    if not stat.S_ISSOCK(st_before.st_mode):
+        return None
+
+    probe: socket.socket | None = None
+    try:
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.settimeout(0.2)
+        probe.connect(str(socket_path))
+        if sys.platform == "darwin":
+            raw = probe.getsockopt(_DARWIN_SOL_LOCAL, _DARWIN_LOCAL_PEERPID, 4)
+            (peer_pid,) = struct.unpack("i", raw)
+        elif sys.platform.startswith("linux"):
+            so_peercred = getattr(socket, "SO_PEERCRED", 17)
+            raw = probe.getsockopt(socket.SOL_SOCKET, so_peercred, 12)
+            peer_pid, _, _ = struct.unpack("3i", raw)
+        else:
+            return None
+    except OSError:
+        return None
+    finally:
+        if probe is not None:
+            with contextlib.suppress(OSError):
+                probe.close()
+
+    if peer_pid != expected_pid:
+        return None
+    try:
+        st_after = os.lstat(socket_path)
+    except OSError:
+        return None
+    if not stat.S_ISSOCK(st_after.st_mode) or (st_after.st_dev, st_after.st_ino) != (
+        st_before.st_dev,
+        st_before.st_ino,
+    ):
+        return None
+    return (st_before.st_dev, st_before.st_ino)
 
 
 class HostNetStack:
@@ -700,6 +759,19 @@ class HostNetStack:
             self._control_addr = None
 
         if proc is not None:
+            # If startup was cancelled or timed out after the child bound the
+            # Unix socket but before READY recorded its inode, verify ownership
+            # via kernel peer credentials while the child is still alive so we
+            # can safely unlink it afterwards without risking an unverified path.
+            proc_pid = getattr(proc, "pid", None)
+            if (
+                socket_path is not None
+                and socket_identity is None
+                and isinstance(proc_pid, int)
+                and proc.poll() is None
+            ):
+                socket_identity = _probe_listening_socket_identity(socket_path, proc_pid)
+
             # Close stdin before terminate() ONLY when no startup config writer
             # thread is registered (closing a BufferedWriter while another thread
             # may hold or acquire its internal lock can deadlock). When

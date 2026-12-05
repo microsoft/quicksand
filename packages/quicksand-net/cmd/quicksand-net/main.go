@@ -81,11 +81,22 @@ func main() {
 		log.Fatalf("quicksand-net: parse config: %v", err)
 	}
 
+	// Register signal handling before StartEngine binds the QEMU Unix socket so
+	// SIGTERM/SIGINT during startup still runs defer eng.Close() and unlinks it.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
 	eng, err := netstack.StartEngine(cfg, netstack.EngineOptions{})
 	if err != nil {
 		log.Fatalf("quicksand-net: start engine: %v", err)
 	}
 	defer eng.Close()
+
+	select {
+	case <-sigCh:
+		return
+	default:
+	}
 
 	// Emit one JSON readiness line on stdout so the Python host knows the QEMU
 	// stream socket and control HTTP server are bound before spawning QEMU.
@@ -106,9 +117,6 @@ func main() {
 	// (parent process exited), or when the authenticated QEMU stream disconnects
 	// (the listener is single-use and already closed, so keeping ingress ports
 	// bound after QEMU exits would block replacement sandboxes).
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-
 	var stdinEOF chan struct{}
 	if stdinWatcher != nil {
 		stdinEOF = make(chan struct{})

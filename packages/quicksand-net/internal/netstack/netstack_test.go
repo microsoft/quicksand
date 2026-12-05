@@ -10653,3 +10653,239 @@ func TestRound44Hardening(t *testing.T) {
 		link.Close()
 	})
 }
+
+func TestRound45Hardening(t *testing.T) {
+	t.Run("ForwardedNegativeDNSRepliesPreserveAuthoritySOA", func(t *testing.T) {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen upstream DNS: %v", err)
+		}
+		defer pc.Close()
+
+		type testCase struct {
+			qname       string
+			qtype       dnsmessage.Type
+			wantRCode   dnsmessage.RCode
+			wantCNAME   string
+			soaName     string
+			soaTTL      uint32
+			soaMinTTL   uint32
+			soaSerial   uint32
+			wantAnswers int
+		}
+		cases := []testCase{
+			{
+				qname:       "missing.soa.example.",
+				qtype:       dnsmessage.TypeTXT,
+				wantRCode:   dnsmessage.RCodeNameError,
+				soaName:     "soa.example.",
+				soaTTL:      120,
+				soaMinTTL:   45,
+				soaSerial:   2026041201,
+				wantAnswers: 0,
+			},
+			{
+				qname:       "nodata.soa.example.",
+				qtype:       dnsmessage.TypeMX,
+				wantRCode:   dnsmessage.RCodeSuccess,
+				soaName:     "soa.example.",
+				soaTTL:      90,
+				soaMinTTL:   30,
+				soaSerial:   2026041202,
+				wantAnswers: 0,
+			},
+			{
+				qname:       "alias-nodata.soa.example.",
+				qtype:       dnsmessage.TypeTXT,
+				wantRCode:   dnsmessage.RCodeSuccess,
+				wantCNAME:   "target.soa.example.",
+				soaName:     "soa.example.",
+				soaTTL:      60,
+				soaMinTTL:   25,
+				soaSerial:   2026041203,
+				wantAnswers: 1,
+			},
+			{
+				qname:       "alias-nx.soa.example.",
+				qtype:       dnsmessage.TypeTXT,
+				wantRCode:   dnsmessage.RCodeNameError,
+				wantCNAME:   "nowhere.soa.example.",
+				soaName:     "soa.example.",
+				soaTTL:      75,
+				soaMinTTL:   15,
+				soaSerial:   2026041204,
+				wantAnswers: 1,
+			},
+		}
+		byName := make(map[string]testCase, len(cases)+1)
+		for _, tc := range cases {
+			byName[tc.qname] = tc
+		}
+		// Second-hop target for alias-nodata.soa.example. (returns NOERROR/NODATA + SOA).
+		byName["target.soa.example."] = testCase{
+			qname:     "target.soa.example.",
+			qtype:     dnsmessage.TypeTXT,
+			wantRCode: dnsmessage.RCodeSuccess,
+			soaName:   "soa.example.",
+			soaTTL:    60,
+			soaMinTTL: 25,
+			soaSerial: 2026041203,
+		}
+
+		go func() {
+			buf := make([]byte, 2048)
+			for {
+				n, addr, rerr := pc.ReadFrom(buf)
+				if rerr != nil {
+					return
+				}
+				var p dnsmessage.Parser
+				hdr, serr := p.Start(buf[:n])
+				if serr != nil {
+					continue
+				}
+				q, qerr := p.Question()
+				if qerr != nil {
+					continue
+				}
+				tc, ok := byName[strings.ToLower(q.Name.String())]
+				if !ok {
+					continue
+				}
+				b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+					ID:                 hdr.ID,
+					Response:           true,
+					RecursionDesired:   hdr.RecursionDesired,
+					RecursionAvailable: true,
+					RCode:              tc.wantRCode,
+				})
+				_ = b.StartQuestions()
+				_ = b.Question(q)
+				if tc.wantCNAME != "" {
+					_ = b.StartAnswers()
+					_ = b.CNAMEResource(
+						dnsmessage.ResourceHeader{
+							Name:  q.Name,
+							Type:  dnsmessage.TypeCNAME,
+							Class: dnsmessage.ClassINET,
+							TTL:   300,
+						},
+						dnsmessage.CNAMEResource{CNAME: dnsmessage.MustNewName(tc.wantCNAME)},
+					)
+				}
+				_ = b.StartAuthorities()
+				_ = b.SOAResource(
+					dnsmessage.ResourceHeader{
+						Name:  dnsmessage.MustNewName(tc.soaName),
+						Type:  dnsmessage.TypeSOA,
+						Class: dnsmessage.ClassINET,
+						TTL:   tc.soaTTL,
+					},
+					dnsmessage.SOAResource{
+						NS:      dnsmessage.MustNewName("ns1.soa.example."),
+						MBox:    dnsmessage.MustNewName("hostmaster.soa.example."),
+						Serial:  tc.soaSerial,
+						Refresh: 3600,
+						Retry:   600,
+						Expire:  86400,
+						MinTTL:  tc.soaMinTTL,
+					},
+				)
+				if resp, ferr := b.Finish(); ferr == nil {
+					_, _ = pc.WriteTo(resp, addr)
+				}
+			}
+		}()
+
+		upstreamAddr := pc.LocalAddr().String()
+		wireRes := &r16WireResolver{
+			wireFn: func(ctx context.Context, name string, qtype dnsmessage.Type) (*wireDNSAnswer, error) {
+				return queryWireDNS(ctx, func(string) ([]string, error) {
+					return []string{upstreamAddr}, nil
+				}, name, qtype)
+			},
+		}
+
+		pol, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  boolPtr(false),
+			InspectSNI:    boolPtr(false),
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		srv := &DNSServer{
+			policy:   pol,
+			fakeIPs:  NewFakeIPPool(),
+			resolver: wireRes,
+		}
+
+		for _, tc := range cases {
+			reqHdr := dnsmessage.Header{ID: 0x4501, RecursionDesired: true}
+			q := dnsmessage.Question{
+				Name:  dnsmessage.MustNewName(tc.qname),
+				Type:  tc.qtype,
+				Class: dnsmessage.ClassINET,
+			}
+			qb := dnsmessage.NewBuilder(nil, reqHdr)
+			_ = qb.StartQuestions()
+			_ = qb.Question(q)
+			rawQuery, err := qb.Finish()
+			if err != nil {
+				t.Fatalf("build query %s: %v", tc.qname, err)
+			}
+
+			rawResp, err := srv.handleQuery(context.Background(), rawQuery, dnsUDPMaxPayload)
+			if err != nil {
+				t.Fatalf("handleQuery(%s): %v", tc.qname, err)
+			}
+
+			var rp dnsmessage.Parser
+			rhdr, err := rp.Start(rawResp)
+			if err != nil {
+				t.Fatalf("parse response header (%s): %v", tc.qname, err)
+			}
+			if rhdr.RCode != tc.wantRCode {
+				t.Fatalf("%s: RCode=%v, want %v", tc.qname, rhdr.RCode, tc.wantRCode)
+			}
+			if _, err := rp.AllQuestions(); err != nil {
+				t.Fatalf("%s: AllQuestions: %v", tc.qname, err)
+			}
+			answers, err := rp.AllAnswers()
+			if err != nil {
+				t.Fatalf("%s: AllAnswers: %v", tc.qname, err)
+			}
+			if len(answers) != tc.wantAnswers {
+				t.Fatalf("%s: got %d answers, want %d", tc.qname, len(answers), tc.wantAnswers)
+			}
+			if tc.wantCNAME != "" {
+				cn, ok := answers[0].Body.(*dnsmessage.CNAMEResource)
+				if !ok || cn.CNAME.String() != tc.wantCNAME {
+					t.Fatalf("%s: got answer %+v, want CNAME %s", tc.qname, answers[0].Body, tc.wantCNAME)
+				}
+			}
+			auths, err := rp.AllAuthorities()
+			if err != nil {
+				t.Fatalf("%s: AllAuthorities: %v", tc.qname, err)
+			}
+			if len(auths) != 1 {
+				t.Fatalf("%s: got %d authority records, want 1 SOA", tc.qname, len(auths))
+			}
+			if auths[0].Header.Type != dnsmessage.TypeSOA {
+				t.Fatalf("%s: authority type=%v, want SOA", tc.qname, auths[0].Header.Type)
+			}
+			if auths[0].Header.Name.String() != tc.soaName || auths[0].Header.TTL != tc.soaTTL {
+				t.Fatalf("%s: SOA header=(%s, ttl=%d), want (%s, ttl=%d)",
+					tc.qname, auths[0].Header.Name.String(), auths[0].Header.TTL, tc.soaName, tc.soaTTL)
+			}
+			soaBody, ok := auths[0].Body.(*dnsmessage.SOAResource)
+			if !ok {
+				t.Fatalf("%s: authority body is %T, want *dnsmessage.SOAResource", tc.qname, auths[0].Body)
+			}
+			if soaBody.MinTTL != tc.soaMinTTL || soaBody.Serial != tc.soaSerial ||
+				soaBody.NS.String() != "ns1.soa.example." || soaBody.MBox.String() != "hostmaster.soa.example." {
+				t.Fatalf("%s: unexpected SOA body %+v", tc.qname, soaBody)
+			}
+		}
+	})
+}
