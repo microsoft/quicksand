@@ -2231,10 +2231,130 @@ class TestHostNetStackLive:
                 assert not foreign_task.done()
                 await stack2.astop()
                 assert foreign_task.done()
+                assert stack2._rollback_task is None
+                assert not stack2.is_running
             finally:
                 foreign_loop.call_soon_threadsafe(foreign_loop.stop)
                 foreign_thread.join(timeout=5.0)
                 foreign_loop.close()
                 await stack2.astop()
+
+            # Cross-loop astop() failure modes: (a) foreign asyncio.run() exiting mid-handoff
+            # must NOT cancel astop() or skip process teardown; (b) paused foreign loop must
+            # not hang, must still stop the sidecar, and must retain task ownership until done.
+            stack3 = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work3", binary_path=binary)
+            stack3.start()
+            run_ready = threading.Event()
+            release_run = threading.Event()
+
+            def _run_short_asyncio_run() -> None:
+                async def _main() -> None:
+                    async def _sleeper() -> None:
+                        await asyncio.sleep(60.0)
+
+                    stack3._rollback_task = asyncio.create_task(_sleeper())
+                    run_ready.set()
+                    await asyncio.to_thread(release_run.wait, 5.0)
+
+                asyncio.run(_main())
+
+            run_thread = threading.Thread(target=_run_short_asyncio_run, daemon=True)
+            run_thread.start()
+            assert run_ready.wait(timeout=5.0)
+            try:
+                # Exit foreign asyncio.run() concurrently with astop().
+                release_run.set()
+                await asyncio.wait_for(stack3.astop(), timeout=5.0)
+                assert not stack3.is_running
+            finally:
+                release_run.set()
+                run_thread.join(timeout=5.0)
+                await stack3.astop()
+
+            # Paused foreign loop: astop() returns promptly, stops the sidecar, retains
+            # _rollback_task until completed, and queued cancel runs once loop resumes.
+            stack4 = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work4", binary_path=binary)
+            stack4.start()
+            paused_loop = asyncio.new_event_loop()
+
+            def _create_paused_task() -> asyncio.Task[None]:
+                async def _make_paused_task() -> asyncio.Task[None]:
+                    async def _bg() -> None:
+                        await asyncio.sleep(60.0)
+
+                    t = asyncio.create_task(_bg())
+                    await asyncio.sleep(0)
+                    return t
+
+                return paused_loop.run_until_complete(_make_paused_task())
+
+            def _tick_paused_loop() -> None:
+                paused_loop.run_until_complete(asyncio.sleep(0))
+
+            try:
+                paused_task = await asyncio.to_thread(_create_paused_task)
+                stack4._rollback_task = paused_task
+                await asyncio.wait_for(stack4.astop(), timeout=5.0)
+                assert not stack4.is_running
+                assert stack4._rollback_task is paused_task
+                # Resuming paused_loop executes the queued cancellation cleanly.
+                await asyncio.to_thread(_tick_paused_loop)
+                assert paused_task.cancelled()
+                await stack4.astop()
+                assert stack4._rollback_task is None
+            finally:
+                paused_loop.close()
+                await stack4.astop()
+
+            # Stopping a run_forever() foreign loop mid-handoff must not hang astop()
+            # and must still stop the sidecar promptly.
+            stack5 = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work5", binary_path=binary)
+            stack5.start()
+            stopping_loop = asyncio.new_event_loop()
+            stopping_ready = threading.Event()
+
+            def _run_stopping() -> None:
+                asyncio.set_event_loop(stopping_loop)
+                stopping_ready.set()
+                stopping_loop.run_forever()
+
+            stopping_thread = threading.Thread(target=_run_stopping, daemon=True)
+            stopping_thread.start()
+            assert stopping_ready.wait(timeout=5.0)
+            stopping_task: asyncio.Task[None] | None = None
+            try:
+
+                async def _spawn_stopping() -> asyncio.Task[None]:
+                    async def _slow_exit() -> None:
+                        try:
+                            await asyncio.sleep(60.0)
+                        except asyncio.CancelledError:
+                            stopping_loop.stop()
+                            await asyncio.sleep(60.0)
+
+                    t = asyncio.create_task(_slow_exit())
+                    await asyncio.sleep(0)
+                    stack5._rollback_task = t
+                    return t
+
+                stopping_task = asyncio.run_coroutine_threadsafe(
+                    _spawn_stopping(), stopping_loop
+                ).result(timeout=5.0)
+                await asyncio.wait_for(stack5.astop(), timeout=5.0)
+                assert not stack5.is_running
+                assert stack5._rollback_task is stopping_task
+            finally:
+                stopping_loop.call_soon_threadsafe(stopping_loop.stop)
+                stopping_thread.join(timeout=5.0)
+
+                def _drain_stopping_loop() -> None:
+                    if stopping_task is not None and not stopping_task.done():
+                        stopping_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            stopping_loop.run_until_complete(stopping_task)
+                    stopping_loop.close()
+
+                await asyncio.to_thread(_drain_stopping_loop)
+                await stack5.astop()
         finally:
             await stack.astop()

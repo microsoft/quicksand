@@ -873,50 +873,116 @@ class HostNetStack:
         self._process.stop()
 
     async def astop(self) -> None:
-        """Async teardown: cancel/await background tasks on their owning loop, then stop."""
+        """Async teardown: cancel/join background retry task, always stopping sidecar."""
         self._pending_rollbacks.clear()
-        await self._acancel_rollback_task()
-        await asyncio.to_thread(self.stop)
+        try:
+            await self._acancel_rollback_task()
+        finally:
+            stop_fut = asyncio.ensure_future(asyncio.to_thread(self.stop))
+            cancelled = False
+            while not stop_fut.done():
+                try:
+                    await asyncio.shield(stop_fut)
+                except asyncio.CancelledError:
+                    cancelled = True
+            if cancelled:
+                with contextlib.suppress(BaseException):
+                    stop_fut.exception()
+                raise asyncio.CancelledError
+            stop_fut.result()
 
-    async def _acancel_rollback_task(self) -> None:
+    async def _acancel_rollback_task(self, *, cross_loop_timeout: float = 2.0) -> None:
         task = self._rollback_task
-        self._rollback_task = None
-        if task is None or task.done():
+        if task is None:
+            return
+        if task.done():
+            self._rollback_task = None
             return
         task_loop = task.get_loop()
         current_loop = asyncio.get_running_loop()
 
-        async def _cancel_and_join() -> None:
-            task.cancel()
-            with contextlib.suppress(Exception, asyncio.CancelledError):
-                await task
-
         if task_loop is current_loop:
-            await _cancel_and_join()
-        elif not task_loop.is_closed():
-            if task_loop.is_running():
-                with contextlib.suppress(RuntimeError):
-                    fut = asyncio.run_coroutine_threadsafe(_cancel_and_join(), task_loop)
-                    await asyncio.wrap_future(fut)
-            else:
-                with contextlib.suppress(RuntimeError):
-                    task_loop.call_soon_threadsafe(task.cancel)
+            if not task.cancelling():
+                task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                cur = asyncio.current_task()
+                if cur is not None and cur.cancelling() > 0:
+                    raise
+            except Exception:
+                pass
+            finally:
+                if task.done() and self._rollback_task is task:
+                    self._rollback_task = None
+            return
+
+        if task_loop.is_closed():
+            if self._rollback_task is task:
+                self._rollback_task = None
+            return
+
+        # Foreign loop: schedule cancellation and completion notification directly on
+        # task_loop (no wrapper coroutine that could leak or inject CancelledError on
+        # foreign asyncio.run() shutdown), and bound waiting if task_loop stops/pauses.
+        done_evt = asyncio.Event()
+
+        def _signal_done() -> None:
+            with contextlib.suppress(RuntimeError):
+                current_loop.call_soon_threadsafe(done_evt.set)
+
+        def _cancel_on_foreign_loop() -> None:
+            if task.done():
+                _signal_done()
+                return
+            task.add_done_callback(lambda _t: _signal_done())
+            if not task.cancelling():
+                task.cancel()
+
+        with contextlib.suppress(RuntimeError):
+            task_loop.call_soon_threadsafe(_cancel_on_foreign_loop)
+
+        deadline = time.monotonic() + cross_loop_timeout
+        while not task.done():
+            if task_loop.is_closed() or not task_loop.is_running():
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(done_evt.wait(), timeout=min(0.05, remaining))
+
+        if (task.done() or task_loop.is_closed()) and self._rollback_task is task:
+            self._rollback_task = None
 
     def _cancel_rollback_task(self) -> None:
         task = self._rollback_task
-        self._rollback_task = None
-        if task is None or task.done():
+        if task is None:
+            return
+        if task.done():
+            self._rollback_task = None
             return
         task_loop = task.get_loop()
+        if task_loop.is_closed():
+            self._rollback_task = None
+            return
         try:
             running_loop = asyncio.get_running_loop()
         except RuntimeError:
             running_loop = None
         if running_loop is task_loop:
-            task.cancel()
-        elif not task_loop.is_closed():
+            if not task.cancelling():
+                task.cancel()
+        else:
+
+            def _cancel_if_needed() -> None:
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+
             with contextlib.suppress(RuntimeError):
-                task_loop.call_soon_threadsafe(task.cancel)
+                task_loop.call_soon_threadsafe(_cancel_if_needed)
+        if task.done() and self._rollback_task is task:
+            self._rollback_task = None
 
     def _record_inflight_put(
         self,
