@@ -145,7 +145,7 @@ func (h *EgressHandler) proxyInspectedHTTP(
 				return nil, errors.New("revoked by concurrent policy update")
 			}
 			if h.httpBodyIdleTimeout > 0 {
-				return &idleTimeoutConn{Conn: rawConn, idle: h.httpBodyIdleTimeout}, nil
+				return &writeIdleTimeoutConn{Conn: rawConn, idle: h.httpBodyIdleTimeout}, nil
 			}
 			return rawConn, nil
 		},
@@ -172,7 +172,15 @@ func (h *EgressHandler) proxyInspectedHTTP(
 	transportHost := net.JoinHostPort(auditTarget, portStr)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var terminalResp atomic.Bool
+		defer func() {
+			if terminalResp.Load() {
+				_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+			}
+		}()
+
 		deny := func(target, reason string) {
+			terminalResp.Store(true)
 			h.policy.RecordEvent(NetworkEvent{
 				Direction: "egress",
 				Protocol:  "tcp",
@@ -251,6 +259,8 @@ func (h *EgressHandler) proxyInspectedHTTP(
 		currentHost = host
 		upMu.Unlock()
 
+		var bodyReader *idleBodyReader
+
 		proxy := &httputil.ReverseProxy{
 			FlushInterval: -1,
 			ErrorLog:      log.New(io.Discard, "", 0),
@@ -283,6 +293,18 @@ func (h *EgressHandler) proxyInspectedHTTP(
 					tr.CloseIdleConnections()
 					return errors.New("upstream 101 Switching Protocols rejected while inspect_sni is enabled")
 				}
+				if h.httpBodyIdleTimeout > 0 && resp.Body != nil && resp.Body != http.NoBody && resp.ContentLength != 0 {
+					upMu.Lock()
+					upConn := activeUpstream
+					upMu.Unlock()
+					if upConn != nil {
+						resp.Body = &idleRespBody{
+							ReadCloser: resp.Body,
+							conn:       upConn,
+							idle:       h.httpBodyIdleTimeout,
+						}
+					}
+				}
 				h.policy.RecordEvent(NetworkEvent{
 					Direction: "egress",
 					Protocol:  "tcp",
@@ -294,6 +316,10 @@ func (h *EgressHandler) proxyInspectedHTTP(
 				return nil
 			},
 			ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {
+				terminalResp.Store(true)
+				if bodyReader != nil {
+					bodyReader.aborted.Store(true)
+				}
 				closeUpstream()
 				tr.CloseIdleConnections()
 				if flow.isRevoked() {
@@ -311,16 +337,21 @@ func (h *EgressHandler) proxyInspectedHTTP(
 		// bodyless streaming downloads or keep-alive idle periods.
 		if h.httpBodyIdleTimeout > 0 && (r.ContentLength != 0 || len(r.TransferEncoding) > 0) {
 			rc := http.NewResponseController(w)
-			br := &idleBodyReader{
+			bodyReader = &idleBodyReader{
 				ReadCloser: r.Body,
 				rc:         rc,
 				idle:       h.httpBodyIdleTimeout,
 				onAbort:    flow.closeFlow,
+				isTerminal: terminalResp.Load,
 			}
-			r.Body = br
+			r.Body = bodyReader
 			defer func() {
-				if !br.aborted.Load() {
-					_ = rc.SetReadDeadline(time.Time{})
+				if !bodyReader.aborted.Load() && !terminalResp.Load() {
+					if bodyReader.eof.Load() {
+						_ = rc.SetReadDeadline(time.Time{})
+					} else {
+						_ = rc.SetReadDeadline(time.Now().Add(h.httpBodyIdleTimeout))
+					}
 				}
 			}()
 		}
@@ -385,22 +416,52 @@ func (c *disconnectAwareConn) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// idleTimeoutConn applies a rolling per-Read/Write inactivity deadline to an
-// upstream HTTP socket so mid-body stalls terminate promptly while progressing
-// streams remain unrestricted.
-type idleTimeoutConn struct {
+// writeIdleTimeoutConn applies a rolling per-Write inactivity deadline to an
+// upstream HTTP socket so stalled request writes terminate promptly without
+// interfering with Transport.ResponseHeaderTimeout or keep-alive idle reads.
+type writeIdleTimeoutConn struct {
 	net.Conn
 	idle time.Duration
 }
 
-func (c *idleTimeoutConn) Read(p []byte) (int, error) {
-	_ = c.Conn.SetReadDeadline(time.Now().Add(c.idle))
-	return c.Conn.Read(p)
-}
-
-func (c *idleTimeoutConn) Write(p []byte) (int, error) {
+func (c *writeIdleTimeoutConn) Write(p []byte) (int, error) {
 	_ = c.Conn.SetWriteDeadline(time.Now().Add(c.idle))
 	return c.Conn.Write(p)
+}
+
+// idleRespBody applies a rolling per-Read inactivity deadline ONLY while
+// reading an upstream HTTP response body, clearing the read deadline on each
+// completed Read or EOF so reused keep-alive sockets and slow uploads are
+// never affected.
+type idleRespBody struct {
+	io.ReadCloser
+	conn net.Conn
+	idle time.Duration
+	done atomic.Bool
+}
+
+func (b *idleRespBody) Read(p []byte) (int, error) {
+	if b.done.Load() {
+		return b.ReadCloser.Read(p)
+	}
+	_ = b.conn.SetReadDeadline(time.Now().Add(b.idle))
+	n, err := b.ReadCloser.Read(p)
+	if errors.Is(err, io.EOF) {
+		b.done.Store(true)
+		_ = b.conn.SetReadDeadline(time.Time{})
+	} else if err == nil {
+		_ = b.conn.SetReadDeadline(time.Time{})
+	}
+	return n, err
+}
+
+func (b *idleRespBody) Close() error {
+	wasDone := b.done.Swap(true)
+	err := b.ReadCloser.Close()
+	if !wasDone && err == nil {
+		_ = b.conn.SetReadDeadline(time.Time{})
+	}
+	return err
 }
 
 // idleBodyReader refreshes the guest socket read deadline before each request
@@ -408,17 +469,22 @@ func (c *idleTimeoutConn) Write(p []byte) (int, error) {
 // net/http's post-handler body drain, while clearing the deadline after EOF.
 type idleBodyReader struct {
 	io.ReadCloser
-	rc      *http.ResponseController
-	idle    time.Duration
-	onAbort func()
-	aborted atomic.Bool
+	rc         *http.ResponseController
+	idle       time.Duration
+	onAbort    func()
+	isTerminal func() bool
+	aborted    atomic.Bool
+	eof        atomic.Bool
 }
 
 func (r *idleBodyReader) Read(p []byte) (int, error) {
 	_ = r.rc.SetReadDeadline(time.Now().Add(r.idle))
 	n, err := r.ReadCloser.Read(p)
 	if errors.Is(err, io.EOF) {
-		_ = r.rc.SetReadDeadline(time.Time{})
+		r.eof.Store(true)
+		if r.isTerminal == nil || !r.isTerminal() {
+			_ = r.rc.SetReadDeadline(time.Time{})
+		}
 	} else if err != nil {
 		r.aborted.Store(true)
 		if r.onAbort != nil {
@@ -429,19 +495,10 @@ func (r *idleBodyReader) Read(p []byte) (int, error) {
 }
 
 func (r *idleBodyReader) Close() error {
-	if r.aborted.Load() {
-		return r.ReadCloser.Close()
-	}
-	_ = r.rc.SetReadDeadline(time.Now().Add(r.idle))
-	err := r.ReadCloser.Close()
-	if err != nil {
-		r.aborted.Store(true)
-		if r.onAbort != nil {
-			r.onAbort()
-		}
-		return err
-	}
-	_ = r.rc.SetReadDeadline(time.Time{})
+	// net/http.Server.finishRequest owns closing the underlying server request body.
+	// Returning nil here prevents http.Transport's defer req.closeBody() from draining
+	// unread request bytes (and blocking/aborting) before ReverseProxy.ErrorHandler
+	// can flush a 502 response on upstream dial failure.
 	return nil
 }
 

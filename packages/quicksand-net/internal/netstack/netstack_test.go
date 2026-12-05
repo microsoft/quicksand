@@ -2301,3 +2301,328 @@ func TestSpliceErrorClosesPeerUDPWriteDeadlineAndDNSWriteTimeout(t *testing.T) {
 	}
 	_ = wrapped.Close()
 }
+
+func TestHTTPProxyProgressingUploadKeepAliveReuseAndDialErrorDrain(t *testing.T) {
+	var failDial atomic.Bool
+	var slowHdrHits atomic.Int32
+
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	defer upLn.Close()
+	upSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/upload":
+				data, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "text/plain")
+				_, _ = w.Write(data)
+			case "/fast":
+				w.Header().Set("Content-Type", "text/plain")
+				_, _ = io.WriteString(w, "fast-ok")
+			case "/slow-header":
+				slowHdrHits.Add(1)
+				time.Sleep(240 * time.Millisecond)
+				w.Header().Set("Content-Type", "text/plain")
+				_, _ = io.WriteString(w, "slow-header-ok")
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}),
+	}
+	go func() { _ = upSrv.Serve(upLn) }()
+	defer upSrv.Close()
+
+	h := newTestHarness(t, Config{
+		Policy: PolicyConfig{
+			DefaultEgress: "deny",
+			InspectSNI:    boolPtr(true),
+			Egress: []EgressRule{
+				{Action: "allow", Domains: []string{"proxy.example"}, Ports: []int{80}, Protocol: "tcp"},
+			},
+		},
+		MaxTCPEgressFlows: 1,
+	}, EngineOptions{
+		Resolver: &stubResolver{addrs: map[string][]net.IPAddr{
+			"proxy.example": {{IP: net.ParseIP("93.184.216.34")}},
+		}},
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			if failDial.Load() {
+				return nil, errors.New("simulated upstream dial failure")
+			}
+			return (&net.Dialer{}).DialContext(ctx, "tcp", upLn.Addr().String())
+		},
+	})
+	h.engine.Egress.httpBodyIdleTimeout = 150 * time.Millisecond
+	h.engine.Egress.httpResponseHeaderTimeout = 600 * time.Millisecond
+	fakeIP := h.resolveGuestA("proxy.example")
+
+	// 1. Slow but steadily progressing upload exceeding httpBodyIdleTimeout must succeed.
+	c1, err := h.guestDialTCP(fakeIP, 80)
+	if err != nil {
+		t.Fatalf("dial upload: %v", err)
+	}
+	_ = c1.SetDeadline(time.Now().Add(4 * time.Second))
+	const totalPayload = "chunk0chunk1chunk2chunk3chunk4" // 30 bytes
+	if _, err := fmt.Fprintf(c1, "POST /upload HTTP/1.1\r\nHost: proxy.example\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", len(totalPayload)); err != nil {
+		t.Fatalf("write upload headers: %v", err)
+	}
+	for i := 0; i < 5; i++ {
+		time.Sleep(60 * time.Millisecond) // 5 * 60ms = 300ms > 150ms httpBodyIdleTimeout
+		if _, err := io.WriteString(c1, fmt.Sprintf("chunk%d", i)); err != nil {
+			t.Fatalf("write upload chunk %d: %v", i, err)
+		}
+	}
+	resp1, err := http.ReadResponse(bufio.NewReader(c1), nil)
+	if err != nil {
+		t.Fatalf("read upload response: %v", err)
+	}
+	body1, err := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	_ = c1.Close()
+	if err != nil || resp1.StatusCode != http.StatusOK || string(body1) != totalPayload {
+		t.Fatalf("progressing upload failed: status=%d body=%q err=%v", resp1.StatusCode, string(body1), err)
+	}
+
+	// 2. Reused keep-alive connection after idle gap > httpBodyIdleTimeout must still get
+	//    the full httpResponseHeaderTimeout without spurious retry or timeout.
+	c2, err := h.guestDialTCP(fakeIP, 80)
+	if err != nil {
+		t.Fatalf("dial keep-alive: %v", err)
+	}
+	_ = c2.SetDeadline(time.Now().Add(4 * time.Second))
+	br2 := bufio.NewReader(c2)
+	if _, err := io.WriteString(c2, "GET /fast HTTP/1.1\r\nHost: proxy.example\r\n\r\n"); err != nil {
+		t.Fatalf("write fast GET: %v", err)
+	}
+	respFast, err := http.ReadResponse(br2, nil)
+	if err != nil {
+		t.Fatalf("read fast response: %v", err)
+	}
+	fastBody, _ := io.ReadAll(respFast.Body)
+	_ = respFast.Body.Close()
+	if respFast.StatusCode != http.StatusOK || string(fastBody) != "fast-ok" {
+		t.Fatalf("unexpected fast response: %d %q", respFast.StatusCode, string(fastBody))
+	}
+
+	// Idle longer than httpBodyIdleTimeout so any lingering socket read deadline would have expired.
+	time.Sleep(220 * time.Millisecond)
+
+	if _, err := io.WriteString(c2, "GET /slow-header HTTP/1.1\r\nHost: proxy.example\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatalf("write slow-header GET: %v", err)
+	}
+	respSlow, err := http.ReadResponse(br2, nil)
+	if err != nil {
+		t.Fatalf("read slow-header response: %v", err)
+	}
+	slowBody, _ := io.ReadAll(respSlow.Body)
+	_ = respSlow.Body.Close()
+	_ = c2.Close()
+	if respSlow.StatusCode != http.StatusOK || string(slowBody) != "slow-header-ok" {
+		t.Fatalf("unexpected slow-header response: %d %q", respSlow.StatusCode, string(slowBody))
+	}
+	if got := slowHdrHits.Load(); got != 1 {
+		t.Fatalf("expected reused keep-alive socket with 1 upstream hit, got %d", got)
+	}
+
+	// 3. Dial failure on POST with unread body must return 502 and free TCP slot immediately
+	//    without hanging net/http.Server.finishRequest() body drain.
+	failDial.Store(true)
+	// Wait briefly for c2's flow slot to release before dialing c3.
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for len(h.engine.Egress.tcpSem) != 0 && time.Now().Before(waitDeadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	c3, err := h.guestDialTCP(fakeIP, 80)
+	if err != nil {
+		t.Fatalf("dial post fail: %v", err)
+	}
+	_ = c3.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.WriteString(c3, "POST /upload HTTP/1.1\r\nHost: proxy.example\r\nContent-Length: 4096\r\n\r\nhello"); err != nil {
+		t.Fatalf("write partial POST: %v", err)
+	}
+	respFail, err := http.ReadResponse(bufio.NewReader(c3), nil)
+	if err != nil {
+		t.Fatalf("read 502 response: %v", err)
+	}
+	_, _ = io.ReadAll(respFail.Body)
+	_ = respFail.Body.Close()
+	if respFail.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 Bad Gateway on dial error, got %d", respFail.StatusCode)
+	}
+	// Keep c3 open while verifying the server finishes and releases tcpSem promptly
+	// (would hang until guest closes if terminal read deadline were cleared).
+	slotFreed := false
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(h.engine.Egress.tcpSem) == 0 {
+			slotFreed = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	_ = c3.Close()
+	if !slotFreed {
+		t.Fatal("expected 502 terminal response on POST with unread body to release TCP slot without draining forever")
+	}
+}
+
+func TestEgressCIDRPort80AfterDomainDenyFallsThroughToHTTPInspection(t *testing.T) {
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	defer upLn.Close()
+	upSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, "inspected-cidr-ok:"+r.Host)
+		}),
+	}
+	go func() { _ = upSrv.Serve(upLn) }()
+	defer upSrv.Close()
+
+	h := newTestHarness(t, Config{
+		Policy: PolicyConfig{
+			DefaultEgress: "deny",
+			InspectSNI:    boolPtr(true),
+			Egress: []EgressRule{
+				{Action: "allow", Domains: []string{"dual.example"}, Ports: []int{443}, Protocol: "tcp"},
+				{Action: "allow", CIDRs: []string{"198.51.100.0/24"}, Ports: []int{80}, Protocol: "tcp"},
+				{Action: "deny", Domains: []string{"evil.example"}, Ports: []int{80}, Protocol: "tcp"},
+				{Action: "allow", CIDRs: []string{"93.184.216.0/24"}, Ports: []int{80}, Protocol: "tcp"},
+			},
+		},
+	}, EngineOptions{
+		Resolver: &stubResolver{addrs: map[string][]net.IPAddr{
+			"dual.example": {{IP: net.ParseIP("93.184.216.34")}},
+		}},
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", upLn.Addr().String())
+		},
+	})
+
+	fakeIP := h.resolveGuestA("dual.example")
+	conn, err := h.guestDialTCP(fakeIP, 80)
+	if err != nil {
+		t.Fatalf("dial dual.example:80: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: dual.example\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatalf("write HTTP request: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("read HTTP response: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "inspected-cidr-ok:dual.example" {
+		t.Fatalf("expected CIDR port-80 candidate to fall through to HTTP inspection, got %d %q", resp.StatusCode, string(body))
+	}
+}
+
+func TestStagedIngressReconcileDropsClosedListenerOnCommit(t *testing.T) {
+	h := newTestHarness(t, Config{
+		Policy: PolicyConfig{DefaultIngress: "allow", DefaultEgress: "deny"},
+	}, EngineOptions{})
+
+	added, err := h.engine.Ingress.Add(ForwardSpec{
+		ID:        "retained-dead",
+		Direction: ForwardHostToGuest,
+		Protocol:  "tcp",
+		HostAddr:  "127.0.0.1",
+		HostPort:  0,
+		GuestPort: 8080,
+	})
+	if err != nil {
+		t.Fatalf("add forward: %v", err)
+	}
+
+	staged, err := h.engine.Ingress.StageReconcile([]ForwardSpec{added}, nil)
+	if err != nil {
+		t.Fatalf("StageReconcile: %v", err)
+	}
+	// Simulate terminal accept failure closing the retained listener between Stage and Commit.
+	h.engine.Ingress.mu.Lock()
+	entry := h.engine.Ingress.userByID[added.ID]
+	h.engine.Ingress.mu.Unlock()
+	entry.closeResources()
+
+	out := staged.Commit()
+	if len(out) != 0 || len(h.engine.Ingress.List()) != 0 {
+		t.Fatalf("expected Commit to drop terminally closed listener, got out=%+v list=%+v", out, h.engine.Ingress.List())
+	}
+}
+
+func TestMutationIDEchoAndClientInstanceIDAndPerBootPrefix(t *testing.T) {
+	h1 := newTestHarness(t, Config{
+		Policy: PolicyConfig{DefaultEgress: "deny", DefaultIngress: "allow"},
+	}, EngineOptions{})
+	h2 := newTestHarness(t, Config{
+		Policy: PolicyConfig{DefaultEgress: "deny", DefaultIngress: "allow"},
+	}, EngineOptions{})
+
+	// 1. MutationID echoed on StateSnapshot and cleared by ApplyPolicy.
+	snap, err := h1.engine.ApplyState(StateUpdate{
+		MutationID: "mut-round5-abc",
+		Policy: PolicyConfig{
+			Generation:    2,
+			DefaultEgress: "deny",
+			Egress:        []EgressRule{{Action: "allow", Domains: []string{"m.example"}}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyState: %v", err)
+	}
+	if snap.MutationID != "mut-round5-abc" || h1.engine.StateSnapshot().MutationID != "mut-round5-abc" {
+		t.Fatalf("expected MutationID echoed in snapshot, got %q / %q", snap.MutationID, h1.engine.StateSnapshot().MutationID)
+	}
+	if err := h1.engine.ApplyPolicy(PolicyConfig{Generation: 3, DefaultEgress: "deny"}); err != nil {
+		t.Fatalf("ApplyPolicy: %v", err)
+	}
+	if got := h1.engine.StateSnapshot().MutationID; got != "" {
+		t.Fatalf("expected ApplyPolicy to clear MutationID, got %q", got)
+	}
+
+	// 2. Client-supplied InstanceID accepted on AddForward and enforced on RemoveForwardIfInstance.
+	f1, err := h1.engine.AddForward(ForwardSpec{
+		ID:         "client-inst",
+		InstanceID: "qs-inst-custom123",
+		Direction:  ForwardHostToGuest,
+		Protocol:   "tcp",
+		HostAddr:   "127.0.0.1",
+		HostPort:   0,
+		GuestPort:  8080,
+	})
+	if err != nil {
+		t.Fatalf("AddForward with InstanceID: %v", err)
+	}
+	if f1.InstanceID != "qs-inst-custom123" {
+		t.Fatalf("expected echoed client InstanceID, got %q", f1.InstanceID)
+	}
+	if err := h1.engine.RemoveForwardIfInstance("client-inst", "qs-inst-wrong"); !errors.Is(err, ErrForwardNotFound) {
+		t.Fatalf("expected ErrForwardNotFound on wrong instance_id, got %v", err)
+	}
+	if err := h1.engine.RemoveForwardIfInstance("client-inst", "qs-inst-custom123"); err != nil {
+		t.Fatalf("expected exact instance_id delete to succeed, got %v", err)
+	}
+
+	// 3. Per-boot random instance prefixes differ across independent sidecar instances.
+	a1, err := h1.engine.AddForward(ForwardSpec{ID: "boot-check", Direction: ForwardHostToGuest, Protocol: "tcp", HostAddr: "127.0.0.1", HostPort: 0, GuestPort: 8081})
+	if err != nil {
+		t.Fatalf("h1 AddForward: %v", err)
+	}
+	a2, err := h2.engine.AddForward(ForwardSpec{ID: "boot-check", Direction: ForwardHostToGuest, Protocol: "tcp", HostAddr: "127.0.0.1", HostPort: 0, GuestPort: 8081})
+	if err != nil {
+		t.Fatalf("h2 AddForward: %v", err)
+	}
+	if a1.InstanceID == a2.InstanceID {
+		t.Fatalf("expected per-boot random instance prefixes to differ, both got %q", a1.InstanceID)
+	}
+}

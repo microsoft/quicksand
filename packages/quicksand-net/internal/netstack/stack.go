@@ -2,6 +2,8 @@ package netstack
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -45,10 +47,31 @@ type Engine struct {
 	Ingress       *IngressManager
 	Control       *ControlServer
 
-	stateMu   sync.Mutex
-	closeOnce sync.Once
-	baseCtx   context.Context
-	cancel    context.CancelFunc
+	stateMu        sync.Mutex
+	lastMutationID string
+	closeOnce      sync.Once
+	baseCtx        context.Context
+	cancel         context.CancelFunc
+}
+
+func randomInstancePrefix() string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%x", time.Now().UnixNano()&0xffffffff)
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func validateOpaqueToken(field, val string) error {
+	if len(val) > 64 {
+		return fmt.Errorf("%s exceeds maximum length of 64 bytes", field)
+	}
+	for i := 0; i < len(val); i++ {
+		if val[i] < 0x21 || val[i] > 0x7e {
+			return fmt.Errorf("invalid %s %q: must contain only printable non-whitespace ASCII", field, val)
+		}
+	}
+	return nil
 }
 
 // StartEngine validates cfg, boots gVisor TCP/IP + DNS + Egress + Guest/Host
@@ -272,6 +295,7 @@ func (e *Engine) StateSnapshot() StateSnapshot {
 func (e *Engine) stateSnapshotLocked() StateSnapshot {
 	return StateSnapshot{
 		Generation: e.Policy.Generation(),
+		MutationID: e.lastMutationID,
 		Policy:     e.Policy.Config(),
 		Forwards:   e.listForwardsLocked(),
 	}
@@ -285,6 +309,7 @@ func (e *Engine) ApplyPolicy(cfg PolicyConfig) error {
 	if err := e.Policy.Update(cfg); err != nil {
 		return err
 	}
+	e.lastMutationID = ""
 	e.Egress.RevokeDisallowed()
 	e.Ingress.RevokeDisallowed()
 	return nil
@@ -294,6 +319,9 @@ func (e *Engine) ApplyPolicy(cfg PolicyConfig) error {
 // update.Forwards != nil) desired user forwards. If any validation, socket
 // bind, or NIC address registration fails, no policy or forward state is mutated.
 func (e *Engine) ApplyState(update StateUpdate) (StateSnapshot, error) {
+	if err := validateOpaqueToken("mutation_id", update.MutationID); err != nil {
+		return StateSnapshot{}, err
+	}
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
 
@@ -316,6 +344,7 @@ func (e *Engine) ApplyState(update StateUpdate) (StateSnapshot, error) {
 		stagedIngress.Rollback()
 		return StateSnapshot{}, err
 	}
+	e.lastMutationID = update.MutationID
 
 	if update.Forwards != nil {
 		stagedGuest.Commit()

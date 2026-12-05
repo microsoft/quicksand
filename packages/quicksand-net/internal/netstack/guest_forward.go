@@ -95,11 +95,12 @@ type GuestForwardManager struct {
 	dialTimeout time.Duration
 	baseCtx     context.Context
 
-	smbSpec *InternalSMBSpec
-	smbIP   netip.Addr
-	smbPort uint16
-	smbSem  chan struct{}
-	userSem chan struct{}
+	smbSpec        *InternalSMBSpec
+	smbIP          netip.Addr
+	smbPort        uint16
+	smbSem         chan struct{}
+	userSem        chan struct{}
+	instancePrefix string
 
 	mu           sync.Mutex
 	closed       bool
@@ -137,19 +138,20 @@ func NewGuestForwardManager(
 	}
 
 	mgr := &GuestForwardManager{
-		stack:       s,
-		nicID:       nicID,
-		guestSubnet: guestSubnet,
-		reservedIPs: reserved,
-		policy:      policy,
-		dialCtx:     dialCtx,
-		dialTimeout: dialTimeout,
-		baseCtx:     baseCtx,
-		smbSem:      make(chan struct{}, maxSMBFlows),
-		userSem:     make(chan struct{}, maxUserFlows),
-		byID:        make(map[string]*activeGuestForward),
-		byEndpoint:  make(map[guestFwdKey]*activeGuestForward),
-		ipRefCount:  make(map[netip.Addr]int),
+		stack:          s,
+		nicID:          nicID,
+		guestSubnet:    guestSubnet,
+		reservedIPs:    reserved,
+		policy:         policy,
+		dialCtx:        dialCtx,
+		dialTimeout:    dialTimeout,
+		baseCtx:        baseCtx,
+		smbSem:         make(chan struct{}, maxSMBFlows),
+		userSem:        make(chan struct{}, maxUserFlows),
+		instancePrefix: randomInstancePrefix(),
+		byID:           make(map[string]*activeGuestForward),
+		byEndpoint:     make(map[guestFwdKey]*activeGuestForward),
+		ipRefCount:     make(map[netip.Addr]int),
 	}
 
 	if smb != nil {
@@ -272,6 +274,13 @@ func (m *GuestForwardManager) Add(spec ForwardSpec) (ForwardSpec, error) {
 // AddWithReserved registers a new dynamic user Guest->Host forward while
 // avoiding any ID collision with reservedIDs (e.g. active Host->Guest IDs).
 func (m *GuestForwardManager) AddWithReserved(spec ForwardSpec, reservedIDs map[string]struct{}) (ForwardSpec, error) {
+	clientInst := ""
+	if spec.InstanceID != "" {
+		if err := validateOpaqueToken("instance_id", spec.InstanceID); err != nil {
+			return ForwardSpec{}, err
+		}
+		clientInst = spec.InstanceID
+	}
 	norm, ip, err := m.validateSpec(spec)
 	if err != nil {
 		return ForwardSpec{}, err
@@ -313,7 +322,11 @@ func (m *GuestForwardManager) AddWithReserved(spec ForwardSpec, reservedIDs map[
 		}
 	}
 	m.ipRefCount[ip]++
-	norm.InstanceID = fmt.Sprintf("gi-%d", m.nextInstance.Add(1))
+	if clientInst != "" {
+		norm.InstanceID = clientInst
+	} else {
+		norm.InstanceID = fmt.Sprintf("gi-%s-%d", m.instancePrefix, m.nextInstance.Add(1))
+	}
 	entry := newActiveGuestForward(m.baseCtx, norm, ip)
 	m.byID[norm.ID] = entry
 	m.byEndpoint[key] = entry
@@ -545,7 +558,7 @@ func (m *GuestForwardManager) StageReconcile(desired []ForwardSpec, reservedIDs 
 			}
 		}
 		v.spec.ID = id
-		v.spec.InstanceID = fmt.Sprintf("gi-%d", m.nextInstance.Add(1))
+		v.spec.InstanceID = fmt.Sprintf("gi-%s-%d", m.instancePrefix, m.nextInstance.Add(1))
 		if m.ipRefCount[v.ip] == 0 && nextRefCount[v.ip] == 0 {
 			if err := m.addNICAddr(v.ip); err != nil {
 				for _, rollbackIP := range addedIPs {

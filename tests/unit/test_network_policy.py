@@ -1427,8 +1427,8 @@ class TestHostNetStackLive:
             entered_put = asyncio.Event()
             release_put = asyncio.Event()
 
-            async def _slow_put(policy, *, generation, forwards=None):
-                res = await real_put(policy, generation=generation, forwards=forwards)
+            async def _slow_put(policy, *, generation, forwards=None, **kwargs):
+                res = await real_put(policy, generation=generation, forwards=forwards, **kwargs)
                 if any("cancel-enter.example" in r.domains for r in policy.egress):
                     entered_put.set()
                     await release_put.wait()
@@ -1593,8 +1593,8 @@ class TestHostNetStackLive:
             # 4. Ambiguous response after sidecar commit rolls back scoped rule & forward.
             real_put = stack._client.put_state
 
-            async def _commit_then_drop_put(policy, *, generation, forwards=None):
-                await real_put(policy, generation=generation, forwards=forwards)
+            async def _commit_then_drop_put(policy, *, generation, forwards=None, **kwargs):
+                await real_put(policy, generation=generation, forwards=forwards, **kwargs)
                 raise httpx.ReadError("simulated dropped response after commit")
 
             monkeypatch.setattr(stack._client, "put_state", _commit_then_drop_put)
@@ -1604,8 +1604,8 @@ class TestHostNetStackLive:
             monkeypatch.setattr(stack._client, "put_state", real_put)
             assert await sb.network.egress.list() == []
 
-            async def _commit_then_drop_add(fwd):
-                await real_add_fwd(fwd)
+            async def _commit_then_drop_add(fwd, **kwargs):
+                await real_add_fwd(fwd, **kwargs)
                 raise httpx.ReadError("simulated dropped response after forward commit")
 
             monkeypatch.setattr(stack._client, "add_forward", _commit_then_drop_add)
@@ -1651,8 +1651,8 @@ class TestHostNetStackLive:
             real_put = stack._client.put_state
             real_get = stack._client.get_state
 
-            async def _commit_and_drop_put(policy, *, generation, forwards=None):
-                await real_put(policy, generation=generation, forwards=forwards)
+            async def _commit_and_drop_put(policy, *, generation, forwards=None, **kwargs):
+                await real_put(policy, generation=generation, forwards=forwards, **kwargs)
                 raise httpx.ReadError("drop 1: put ack lost")
 
             async def _drop_get():
@@ -1674,8 +1674,8 @@ class TestHostNetStackLive:
             real_add = stack._client.add_forward
             real_remove = stack._client.remove_forward
 
-            async def _commit_and_drop_add(fwd):
-                await real_add(fwd)
+            async def _commit_and_drop_add(fwd, **kwargs):
+                await real_add(fwd, **kwargs)
                 raise httpx.ReadError("drop 1: add_forward ack lost")
 
             async def _drop_remove(fid, *, instance_id=None):
@@ -1695,8 +1695,8 @@ class TestHostNetStackLive:
             async with sb.network.egress.allow("outer-scope.example", ports=443):
                 await sb.network.forwards.add(Forward(Host(0), Guest(8092), id="tmp"))
 
-                async def _commit_and_drop_clear(policy, *, generation, forwards=None):
-                    await real_put(policy, generation=generation, forwards=forwards)
+                async def _commit_and_drop_clear(policy, *, generation, forwards=None, **kwargs):
+                    await real_put(policy, generation=generation, forwards=forwards, **kwargs)
                     raise httpx.ReadError("lost clear_forwards ack")
 
                 monkeypatch.setattr(stack._client, "put_state", _commit_and_drop_clear)
@@ -1726,3 +1726,142 @@ class TestHostNetStackLive:
             assert await other_client.list_forwards() == []
         finally:
             stack.stop()
+
+    @pytest.mark.asyncio
+    async def test_round5_fenced_rollbacks_deferred_exit_and_cross_boot_binding(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        binary = _require_net_binary()
+        sb = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+        stack1 = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work1", binary_path=binary)
+        stack1.start()
+        stack2: HostNetStack | None = None
+        try:
+            sb._netstack = stack1
+            sb._is_running = True
+            monkeypatch.setattr(type(sb._process_manager), "is_running", property(lambda _s: True))
+            assert stack1._client is not None
+            other_client = NetStackClient(
+                stack1._client.base_url.removeprefix("http://"), stack1._token
+            )
+
+            # 1. Identical rule added by competing writer at expected_gen must NOT be rolled
+            #    back when our scoped PUT fails ambiguously (disambiguated via mutation_id).
+            same_rule = Egress.allow("same.example", ports=443)
+            real_put = stack1._client.put_state
+
+            async def _competing_same_rule_put(policy, *, generation, forwards=None, **kwargs):
+                await other_client.put_state(
+                    NetworkPolicy([same_rule]), generation=generation, mutation_id="other-writer"
+                )
+                raise httpx.ReadError("lost response after competing identical write")
+
+            monkeypatch.setattr(stack1._client, "put_state", _competing_same_rule_put)
+            with pytest.raises(httpx.ReadError):
+                async with sb.network.egress.allow("same.example", ports=443):
+                    pytest.fail("body must not execute on transport error")
+            monkeypatch.setattr(stack1._client, "put_state", real_put)
+            await sb.network.refresh()
+            assert await sb.network.egress.list() == [same_rule]
+
+            # 2. Delayed PUT overtaken by rollback GET is fenced at expected_gen so late
+            #    arrival receives 409 and cannot silently apply later.
+            captured_delayed: list[tuple[NetworkPolicy, int, str | None]] = []
+
+            async def _delay_then_drop_put(policy, *, generation, forwards=None, mutation_id=None):
+                if any("delayed.example" in r.domains for r in policy.egress):
+                    captured_delayed.append((policy, generation, mutation_id))
+                    raise httpx.ReadError("timed out before reaching sidecar")
+                return await real_put(
+                    policy, generation=generation, forwards=forwards, mutation_id=mutation_id
+                )
+
+            monkeypatch.setattr(stack1._client, "put_state", _delay_then_drop_put)
+            with pytest.raises(httpx.ReadError):
+                async with sb.network.egress.allow("delayed.example", ports=443):
+                    pytest.fail("body must not execute on delayed PUT timeout")
+            monkeypatch.setattr(stack1._client, "put_state", real_put)
+            assert len(captured_delayed) == 1
+            delayed_pol, delayed_gen, delayed_mid = captured_delayed[0]
+            # Late arrival of the delayed PUT must be rejected with 409 because
+            # rollback already fenced expected_gen!
+            with pytest.raises(NetStackHTTPError) as exc_info:
+                await other_client.put_state(
+                    delayed_pol, generation=delayed_gen, mutation_id=delayed_mid
+                )
+            assert exc_info.value.status_code == 409
+            assert await sb.network.egress.list() == [same_rule]
+
+            # 3. Rollback DELETE ack loss + immediate replacement with same ID must NOT
+            #    delete the replacement on retry (client-generated instance_id).
+            real_add = stack1._client.add_forward
+            real_remove = stack1._client.remove_forward
+            drop_del_once = {"armed": True}
+
+            async def _commit_and_drop_add(fwd, **kwargs):
+                await real_add(fwd, **kwargs)
+                raise httpx.ReadError("lost POST /forwards ack")
+
+            async def _commit_and_drop_del(fid, *, instance_id=None):
+                await real_remove(fid, instance_id=instance_id)
+                if drop_del_once["armed"]:
+                    drop_del_once["armed"] = False
+                    raise httpx.ReadError("lost rollback DELETE ack")
+
+            monkeypatch.setattr(stack1._client, "add_forward", _commit_and_drop_add)
+            monkeypatch.setattr(stack1._client, "remove_forward", _commit_and_drop_del)
+            with pytest.raises(httpx.ReadError):
+                async with sb.network.forwards.add(Forward(Host(0), Guest(8094), id="reused")):
+                    pytest.fail("body must not execute on add error")
+            monkeypatch.setattr(stack1._client, "add_forward", real_add)
+            monkeypatch.setattr(stack1._client, "remove_forward", real_remove)
+
+            # Another client immediately recreates id="reused" before our deferred retry runs.
+            replacement = await other_client.add_forward(Forward(Host(0), Guest(8095), id="reused"))
+            live_after_drain = await sb.network.forwards.list()
+            assert len(live_after_drain) == 1
+            assert live_after_drain[0].id == "reused"
+            assert live_after_drain[0].guest_port == 8095
+            assert live_after_drain[0]._token == replacement._token
+            await other_client.remove_forward("reused", instance_id=replacement._token)
+
+            # 4. Failed scope-exit removal (egress rule and forward) is durably deferred
+            #    and drained on next refresh() / list().
+            async def _fail_exit_put(policy, *, generation, forwards=None, **kwargs):
+                if not any("exit-fail.example" in r.domains for r in policy.egress):
+                    raise httpx.ReadError("transient exit removal failure")
+                return await real_put(policy, generation=generation, forwards=forwards, **kwargs)
+
+            monkeypatch.setattr(stack1._client, "put_state", _fail_exit_put)
+            with pytest.raises(httpx.ReadError):
+                async with sb.network.egress.allow("exit-fail.example", ports=443):
+                    pass
+            monkeypatch.setattr(stack1._client, "put_state", real_put)
+            assert await sb.network.egress.list() == [same_rule]
+
+            async def _fail_exit_del(fid, *, instance_id=None):
+                raise httpx.ReadError("transient forward exit delete failure")
+
+            monkeypatch.setattr(stack1._client, "remove_forward", _fail_exit_del)
+            with pytest.raises(httpx.ReadError):
+                async with sb.network.forwards.add(Forward(Host(0), Guest(8096), id="exit-fwd")):
+                    pass
+            monkeypatch.setattr(stack1._client, "remove_forward", real_remove)
+            assert await sb.network.forwards.list() == []
+
+            # 5. Stale ForwardBinding from previous sandbox boot cannot close a new boot's forward.
+            old_binding = await sb.network.forwards.add(Forward(Host(0), Guest(8097), id="boot"))
+            stack2 = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work2", binary_path=binary)
+            stack2.start()
+            sb._netstack = stack2
+            new_binding = await sb.network.forwards.add(Forward(Host(0), Guest(8098), id="boot"))
+            assert old_binding._token != new_binding._token
+            await old_binding.close()
+            live_boot2 = await sb.network.forwards.list()
+            assert len(live_boot2) == 1 and live_boot2[0].guest_port == 8098
+            await new_binding.close()
+            assert await sb.network.forwards.list() == []
+        finally:
+            if stack2 is not None:
+                stack2.stop()
+            stack1.stop()

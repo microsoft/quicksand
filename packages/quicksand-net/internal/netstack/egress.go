@@ -535,7 +535,7 @@ func (h *EgressHandler) serveTCPFlow(
 		h.unregisterFlow(flow)
 		flow.closeFlow()
 		flowCancel()
-		if !(errors.Is(err, errMissingL7Inspection) && domDec.Allowed) {
+		if !errors.Is(err, errMissingL7Inspection) {
 			h.policy.RecordEvent(NetworkEvent{
 				Direction: "egress",
 				Protocol:  "tcp",

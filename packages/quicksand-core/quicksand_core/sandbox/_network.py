@@ -125,13 +125,17 @@ class EgressController:
     def __init__(self, require_netstack: Callable[[], HostNetStack]) -> None:
         self._require_netstack = require_netstack
 
-    def _add(self, rule: Egress) -> _ScopedMutation[Egress, object]:
-        async def _apply(scoped: bool) -> tuple[Egress, object]:
-            token = await self._require_netstack().prepend_rule(rule, rollback_on_error=scoped)
-            return rule, token
+    def _add(self, rule: Egress) -> _ScopedMutation[Egress, tuple[object, HostNetStack]]:
+        async def _apply(scoped: bool) -> tuple[Egress, tuple[object, HostNetStack]]:
+            owner = self._require_netstack()
+            token = await owner.prepend_rule(rule, rollback_on_error=scoped)
+            return rule, (token, owner)
 
-        async def _revert(token: object) -> None:
-            await self._require_netstack().remove_rule_token(token)
+        async def _revert(entry: tuple[object, HostNetStack]) -> None:
+            token, owner = entry
+            if self._require_netstack() is not owner:
+                return
+            await owner.remove_rule_token(token, defer_on_error=True)
 
         return _ScopedMutation(_apply, _revert)
 
@@ -142,7 +146,7 @@ class EgressController:
         cidrs: Sequence[str] = (),
         ports: int | Sequence[int] = (),
         protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
-    ) -> _ScopedMutation[Egress, object]:
+    ) -> _ScopedMutation[Egress, tuple[object, HostNetStack]]:
         """Allow outbound traffic matching *targets* (supports ``await`` and ``async with``)."""
         rule = Egress.allow(*targets, domains=domains, cidrs=cidrs, ports=ports, protocol=protocol)
         return self._add(rule)
@@ -154,7 +158,7 @@ class EgressController:
         cidrs: Sequence[str] = (),
         ports: int | Sequence[int] = (),
         protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
-    ) -> _ScopedMutation[Egress, object]:
+    ) -> _ScopedMutation[Egress, tuple[object, HostNetStack]]:
         """Deny outbound traffic matching *targets* (supports ``await`` and ``async with``)."""
         rule = Egress.deny(*targets, domains=domains, cidrs=cidrs, ports=ports, protocol=protocol)
         return self._add(rule)
@@ -181,13 +185,17 @@ class IngressController:
     def __init__(self, require_netstack: Callable[[], HostNetStack]) -> None:
         self._require_netstack = require_netstack
 
-    def _add(self, rule: Ingress) -> _ScopedMutation[Ingress, object]:
-        async def _apply(scoped: bool) -> tuple[Ingress, object]:
-            token = await self._require_netstack().prepend_rule(rule, rollback_on_error=scoped)
-            return rule, token
+    def _add(self, rule: Ingress) -> _ScopedMutation[Ingress, tuple[object, HostNetStack]]:
+        async def _apply(scoped: bool) -> tuple[Ingress, tuple[object, HostNetStack]]:
+            owner = self._require_netstack()
+            token = await owner.prepend_rule(rule, rollback_on_error=scoped)
+            return rule, (token, owner)
 
-        async def _revert(token: object) -> None:
-            await self._require_netstack().remove_rule_token(token)
+        async def _revert(entry: tuple[object, HostNetStack]) -> None:
+            token, owner = entry
+            if self._require_netstack() is not owner:
+                return
+            await owner.remove_rule_token(token, defer_on_error=True)
 
         return _ScopedMutation(_apply, _revert)
 
@@ -196,7 +204,7 @@ class IngressController:
         *cidrs: str,
         ports: int | Sequence[int] = (),
         protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
-    ) -> _ScopedMutation[Ingress, object]:
+    ) -> _ScopedMutation[Ingress, tuple[object, HostNetStack]]:
         """Allow inbound callers matching *cidrs* (supports ``await`` and ``async with``)."""
         rule = Ingress.allow(*cidrs, ports=ports, protocol=protocol)
         return self._add(rule)
@@ -206,7 +214,7 @@ class IngressController:
         *cidrs: str,
         ports: int | Sequence[int] = (),
         protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
-    ) -> _ScopedMutation[Ingress, object]:
+    ) -> _ScopedMutation[Ingress, tuple[object, HostNetStack]]:
         """Deny inbound callers matching *cidrs* (supports ``await`` and ``async with``)."""
         rule = Ingress.deny(*cidrs, ports=ports, protocol=protocol)
         return self._add(rule)
@@ -233,14 +241,18 @@ class ForwardsController:
     def __init__(self, require_netstack: Callable[[], HostNetStack]) -> None:
         self._require_netstack = require_netstack
 
-    async def _close_binding(self, forward_id: str, token: object | None) -> None:
-        await self._require_netstack().remove_forward_token(forward_id, token, missing_ok=True)
+    def _bind(self, binding: ForwardBinding, owner: HostNetStack) -> ForwardBinding:
+        async def _close_binding(forward_id: str, token: object | None) -> None:
+            if self._require_netstack() is not owner:
+                return
+            await owner.remove_forward_token(forward_id, token, missing_ok=True)
 
-    def _bind(self, binding: ForwardBinding) -> ForwardBinding:
-        return binding._bind_closer(self._close_binding)
+        return binding._bind_closer(_close_binding)
 
     @overload
-    def add(self, forward: Forward, /) -> _ScopedMutation[ForwardBinding, ForwardBinding]: ...
+    def add(
+        self, forward: Forward, /
+    ) -> _ScopedMutation[ForwardBinding, tuple[ForwardBinding, HostNetStack]]: ...
 
     @overload
     def add(
@@ -251,7 +263,7 @@ class ForwardsController:
         *,
         protocol: Literal["tcp", "udp"] = "tcp",
         id: str = "",
-    ) -> _ScopedMutation[ForwardBinding, ForwardBinding]: ...
+    ) -> _ScopedMutation[ForwardBinding, tuple[ForwardBinding, HostNetStack]]: ...
 
     def add(
         self,
@@ -261,7 +273,7 @@ class ForwardsController:
         *,
         protocol: Literal["tcp", "udp"] = "tcp",
         id: str = "",
-    ) -> _ScopedMutation[ForwardBinding, ForwardBinding]:
+    ) -> _ScopedMutation[ForwardBinding, tuple[ForwardBinding, HostNetStack]]:
         """Add a live host <-> guest port forward (supports ``await`` and ``async with``)."""
         if isinstance(first, Forward):
             if dst is not None:
@@ -272,22 +284,29 @@ class ForwardsController:
                 raise TypeError("forwards.add(src, dst) requires both src and dst endpoints")
             fwd = Forward(first, dst, protocol=protocol, id=id)
 
-        async def _apply(scoped: bool) -> tuple[ForwardBinding, ForwardBinding]:
-            binding = await self._require_netstack().add_forward(fwd, rollback_on_error=scoped)
-            bound = self._bind(binding)
-            return bound, bound
+        async def _apply(
+            scoped: bool,
+        ) -> tuple[ForwardBinding, tuple[ForwardBinding, HostNetStack]]:
+            owner = self._require_netstack()
+            binding = await owner.add_forward(fwd, rollback_on_error=scoped)
+            bound = self._bind(binding, owner)
+            return bound, (bound, owner)
 
-        async def _revert(added: ForwardBinding) -> None:
-            await self._require_netstack().remove_forward_token(
-                added.id, added._token, missing_ok=True
+        async def _revert(entry: tuple[ForwardBinding, HostNetStack]) -> None:
+            added, owner = entry
+            if self._require_netstack() is not owner:
+                return
+            await owner.remove_forward_token(
+                added.id, added._token, missing_ok=True, defer_on_error=True
             )
 
         return _ScopedMutation(_apply, _revert)
 
     async def list(self) -> builtins.list[ForwardBinding]:
         """Return currently active user forwards (both host->guest and guest->host)."""
-        bindings = await self._require_netstack().list_forwards()
-        return [self._bind(b) for b in bindings]
+        owner = self._require_netstack()
+        bindings = await owner.list_forwards()
+        return [self._bind(b, owner) for b in bindings]
 
     async def remove(self, binding_or_id: ForwardBinding | str) -> None:
         """Close and remove a forward by :class:`ForwardBinding` or ID."""

@@ -178,6 +178,12 @@ func (f *activeIngressForward) closeResources() {
 	}
 }
 
+func (f *activeIngressForward) isClosed() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.closed
+}
+
 func (f *activeIngressForward) close() {
 	f.closeResources()
 	f.wg.Wait()
@@ -210,6 +216,13 @@ func (s *StagedIngressReconcile) Commit() []ForwardSpec {
 		return nil
 	}
 	s.mgr.mu.Lock()
+	// Omit any retained listener that suffered a terminal accept failure
+	// between StageReconcile and Commit so a dead forward is never republished.
+	for id, entry := range s.nextByID {
+		if entry.isClosed() {
+			delete(s.nextByID, id)
+		}
+	}
 	s.mgr.userByID = s.nextByID
 	out := s.mgr.listLocked()
 	s.mgr.mu.Unlock()
@@ -229,10 +242,11 @@ func (s *StagedIngressReconcile) Commit() []ForwardSpec {
 // and dynamic user Host->Guest TCP/UDP port forwards, enforcing PolicyEngine
 // ingress firewall rules on all user forwards including live revocation.
 type IngressManager struct {
-	stack   *stack.Stack
-	nicID   tcpip.NICID
-	guestIP netip.Addr
-	policy  *PolicyEngine
+	stack          *stack.Stack
+	nicID          tcpip.NICID
+	guestIP        netip.Addr
+	policy         *PolicyEngine
+	instancePrefix string
 
 	tcpSem chan struct{}
 
@@ -247,12 +261,13 @@ type IngressManager struct {
 // NewIngressManager creates an IngressManager targeting guestIP on stack s.
 func NewIngressManager(s *stack.Stack, nicID tcpip.NICID, guestIP netip.Addr, policy *PolicyEngine) *IngressManager {
 	return &IngressManager{
-		stack:    s,
-		nicID:    nicID,
-		guestIP:  guestIP.Unmap(),
-		policy:   policy,
-		tcpSem:   make(chan struct{}, maxIngressTCPConns),
-		userByID: make(map[string]*activeIngressForward),
+		stack:          s,
+		nicID:          nicID,
+		guestIP:        guestIP.Unmap(),
+		policy:         policy,
+		instancePrefix: randomInstancePrefix(),
+		tcpSem:         make(chan struct{}, maxIngressTCPConns),
+		userByID:       make(map[string]*activeIngressForward),
 	}
 }
 
@@ -260,7 +275,7 @@ func NewIngressManager(s *stack.Stack, nicID tcpip.NICID, guestIP netip.Addr, po
 // guest-agent). Internal channels bypass user Ingress firewall rules and never
 // appear in List() or /forwards.
 func (m *IngressManager) AddInternal(spec ForwardSpec) (ForwardSpec, error) {
-	entry, err := m.bindForward(spec, true)
+	entry, err := m.bindForward(spec, true, false)
 	if err != nil {
 		return ForwardSpec{}, err
 	}
@@ -319,7 +334,7 @@ func (m *IngressManager) AddWithReserved(spec ForwardSpec, reservedIDs map[strin
 	}
 	m.mu.Unlock()
 
-	entry, err := m.bindForward(spec, false)
+	entry, err := m.bindForward(spec, false, true)
 	if err != nil {
 		return ForwardSpec{}, err
 	}
@@ -500,7 +515,7 @@ func (m *IngressManager) StageReconcile(desired []ForwardSpec, reservedIDs map[s
 		if matched[i] != nil {
 			continue
 		}
-		bound, err := m.bindForward(item.norm, false)
+		bound, err := m.bindForward(item.norm, false, false)
 		if err != nil {
 			rollback()
 			return nil, fmt.Errorf("forwards[%d]: %w", i, err)
@@ -666,12 +681,23 @@ func (m *IngressManager) normalizeSpec(spec ForwardSpec) (ForwardSpec, netip.Add
 	return spec, hostIP, guestIP, nil
 }
 
-func (m *IngressManager) bindForward(spec ForwardSpec, internal bool) (*activeIngressForward, error) {
+func (m *IngressManager) bindForward(spec ForwardSpec, internal, allowClientInstanceID bool) (*activeIngressForward, error) {
+	clientInst := ""
+	if allowClientInstanceID && spec.InstanceID != "" {
+		if err := validateOpaqueToken("instance_id", spec.InstanceID); err != nil {
+			return nil, err
+		}
+		clientInst = spec.InstanceID
+	}
 	norm, hostIP, guestIP, err := m.normalizeSpec(spec)
 	if err != nil {
 		return nil, err
 	}
-	norm.InstanceID = fmt.Sprintf("hi-%d", m.nextInstance.Add(1))
+	if clientInst != "" {
+		norm.InstanceID = clientInst
+	} else {
+		norm.InstanceID = fmt.Sprintf("hi-%s-%d", m.instancePrefix, m.nextInstance.Add(1))
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	entry := &activeIngressForward{
@@ -738,6 +764,9 @@ func (m *IngressManager) acceptTCPLoop(entry *activeIngressForward) {
 				return
 			}
 			if errors.Is(err, syscall.EBADF) || errors.Is(err, syscall.EINVAL) {
+				// Mark closed and tear down connections BEFORE removing from userByID
+				// so a concurrent StagedIngressReconcile.Commit() observes isClosed().
+				entry.closeResources()
 				if !entry.internal {
 					m.mu.Lock()
 					if m.userByID[entry.spec.ID] == entry {
@@ -745,7 +774,6 @@ func (m *IngressManager) acceptTCPLoop(entry *activeIngressForward) {
 					}
 					m.mu.Unlock()
 				}
-				entry.closeResources()
 				return
 			}
 			if retryDelay == 0 {

@@ -123,7 +123,7 @@ type InternalSMBSpec struct {
 // ForwardSpec describes a pure host<->guest port tunnel with no firewall fields.
 type ForwardSpec struct {
 	ID         string `json:"id,omitempty"`
-	InstanceID string `json:"instance_id,omitempty"`   // read-only sidecar-issued occurrence identity
+	InstanceID string `json:"instance_id,omitempty"`   // unique occurrence identity (sidecar-generated if omitted on POST /forwards)
 	Direction  string `json:"direction,omitempty"`     // "host_to_guest" (default) or "guest_to_host"
 	Protocol   string `json:"protocol,omitempty"`      // "tcp" (default) or "udp" (host_to_guest only)
 	HostAddr   string `json:"host_address,omitempty"`  // default "127.0.0.1"
@@ -134,13 +134,15 @@ type ForwardSpec struct {
 
 // StateUpdate is the payload for atomic PUT /state updates.
 type StateUpdate struct {
-	Policy   PolicyConfig   `json:"policy"`
-	Forwards *[]ForwardSpec `json:"forwards,omitempty"` // nil = leave existing forwards untouched
+	Policy     PolicyConfig   `json:"policy"`
+	Forwards   *[]ForwardSpec `json:"forwards,omitempty"`    // nil = leave existing forwards untouched
+	MutationID string         `json:"mutation_id,omitempty"` // optional caller-supplied mutation identity echoed in StateSnapshot
 }
 
 // StateSnapshot is returned by GET /state and PUT /state.
 type StateSnapshot struct {
 	Generation uint64        `json:"generation"`
+	MutationID string        `json:"mutation_id,omitempty"`
 	Policy     PolicyConfig  `json:"policy"`
 	Forwards   []ForwardSpec `json:"forwards"`
 }
