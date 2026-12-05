@@ -918,9 +918,9 @@ class ImageResolver:
         ):
             from .pypi import find_cached_pypi_dirs, is_pypi_ref, parse_pypi_ref
 
+            has_digest = manifest.base_sha256 is not None
             if is_pypi_ref(parent_name):
                 parsed_pypi = parse_pypi_ref(parent_name)
-                has_digest = manifest.base_sha256 is not None
                 first_pkg_mismatch: tuple[ResolvedImage, str] | None = None
                 first_pkg_error: Exception | None = None
 
@@ -1009,15 +1009,55 @@ class ImageResolver:
                     raise first_pkg_error
                 return None, {}, None
 
+            first_legacy_mismatch: tuple[ResolvedImage, str] | None = None
             try:
                 cand = self._resolve_package_by_name(parent_name, arch=arch)
             except FileNotFoundError as exc:
                 logger.warning("Failed to resolve package parent %r: %s", parent_name, exc)
-                return None, {}, None
-            if cand is None:
-                return None, {}, None
-            err, stats = _verify_manifest_digests_with_stats(cand, manifest)
-            return cand, stats, err
+                cand = None
+            if cand is not None:
+                err, stats = _verify_manifest_digests_with_stats(cand, manifest)
+                if err is None or not has_digest:
+                    return cand, stats, err
+                first_legacy_mismatch = (cand, err)
+
+            if has_digest:
+                from .pypi import _normalize_package_name
+
+                norm_parent = _normalize_package_name(parent_name)
+                pkg_candidates = (
+                    (norm_parent,)
+                    if norm_parent.startswith("quicksand-")
+                    else (f"quicksand-{norm_parent}", norm_parent)
+                )
+                for pkg_name in pkg_candidates:
+                    for cached_dir in find_cached_pypi_dirs(pkg_name, version=None, arch=arch):
+                        try:
+                            cached_cand = self._resolve_local_image(cached_dir, arch=arch)
+                        except (RuntimeError, ValueError, OSError) as exc:
+                            logger.debug("Skipping cached PyPI dir %s: %s", cached_dir, exc)
+                            continue
+                        cached_ver = cached_dir.parent.name
+                        cached_name = (
+                            f"pypi://{pkg_name}=={cached_ver}"
+                            if cached_ver
+                            else f"pypi://{pkg_name}"
+                        )
+                        cached_cand = dataclasses.replace(
+                            cached_cand,
+                            name=cached_name,
+                            source="package",
+                            local_dir=None,
+                        )
+                        err, stats = _verify_manifest_digests_with_stats(cached_cand, manifest)
+                        if err is None:
+                            return cached_cand, stats, None
+                        if first_legacy_mismatch is None:
+                            first_legacy_mismatch = (cached_cand, err)
+
+            if first_legacy_mismatch is not None:
+                return first_legacy_mismatch[0], {}, first_legacy_mismatch[1]
+            return None, {}, None
 
         has_digest = manifest.base_sha256 is not None
         first_mismatch: tuple[ResolvedImage, str] | None = None

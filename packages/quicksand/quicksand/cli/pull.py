@@ -41,7 +41,7 @@ def cmd(args: argparse.Namespace) -> int:
             cached_dir = pull_pypi_image(args.image, arch=args.arch, force=args.force)
         else:
             cached_dir = pull_oci_image(args.image, arch=args.arch, force=args.force)
-    except (OciImageNotFoundError, ValueError, RuntimeError) as exc:
+    except (OciImageNotFoundError, ValueError, RuntimeError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

@@ -1374,3 +1374,123 @@ class TestImageResolverPypi:
 
         with pytest.raises(RuntimeError, match="quicksand-kernel is not installed"):
             ImageResolver().resolve("pypi://quicksand-alpine")
+
+    def test_inline_index_and_explicit_index_urls_rejected(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="inline custom index"):
+            pull_pypi_image(
+                "pypi://corp.example.com/simple/quicksand-alpine==0.11.1",
+                arch="arm64",
+                cache_root=tmp_path / "cache",
+                index_urls=["https://other.example.com/simple/"],
+            )
+
+    def test_corrupt_wheel_raises_runtime_error(self, tmp_path: Path) -> None:
+        bad_bytes = b"not a valid zip file"
+        bad_sha = hashlib.sha256(bad_bytes).hexdigest()
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if url == "https://corp.example.com/simple/quicksand-alpine/":
+                return httpx.Response(
+                    200,
+                    text=(
+                        f'<a href="https://corp.example.com/files/'
+                        f'quicksand_alpine-0.11.1-py3-none-any.whl#sha256={bad_sha}">w</a>'
+                    ),
+                )
+            return httpx.Response(200, content=bad_bytes)
+
+        client = httpx.Client(transport=httpx.MockTransport(_handler))
+        try:
+            with pytest.raises(RuntimeError, match="Corrupt wheel archive"):
+                pull_pypi_image(
+                    "pypi://corp.example.com/simple/quicksand-alpine==0.11.1",
+                    arch="arm64",
+                    cache_root=tmp_path / "cache",
+                    http_client=client,
+                )
+        finally:
+            client.close()
+
+    def test_legacy_named_save_restores_from_pypi_cache_by_digest(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from quicksand_core._types import SandboxConfig, SaveManifest
+        from quicksand_core.host.arch import _detect_architecture
+
+        arch = _detect_architecture().image_arch
+        plat = "macosx_11_0_arm64" if arch == "arm64" else "manylinux_2_17_x86_64"
+        legacy_disk = _make_standalone_qcow2() + b"\xcc" * 64
+        whl, sha = _make_image_wheel(
+            tmp_path / f"quicksand_ubuntu_desktop-0.10.0-py3-none-{plat}.whl",
+            pkg_dir="quicksand_ubuntu_desktop",
+            arch=arch,
+            qcow2_bytes=legacy_disk,
+        )
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if url == "https://pypi.org/simple/quicksand-ubuntu-desktop/":
+                return httpx.Response(
+                    200,
+                    text=(
+                        f'<a href="https://files.pythonhosted.org/'
+                        f'quicksand_ubuntu_desktop-0.10.0-py3-none-{plat}.whl#sha256={sha}">w</a>'
+                    ),
+                )
+            if url.startswith("https://files.pythonhosted.org/"):
+                return httpx.Response(200, content=whl.read_bytes())
+            return httpx.Response(404)
+
+        cache_root = tmp_path / "pypi-cache"
+        client = httpx.Client(transport=httpx.MockTransport(_handler))
+        try:
+            cached_dir = pull_pypi_image(
+                "pypi://quicksand-ubuntu-desktop==0.10.0",
+                arch=arch,
+                cache_root=cache_root,
+                http_client=client,
+            )
+        finally:
+            client.close()
+
+        kernel = tmp_path / "quicksand.kernel"
+        kernel.write_bytes(b"kernel")
+        monkeypatch.setattr("quicksand_core.qemu.image_resolver.entry_points", lambda group="": [])
+        monkeypatch.setattr("quicksand_core.qemu.pypi.default_pypi_cache_dir", lambda: cache_root)
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver._quicksand_kernel_artifacts",
+            lambda manifest, a: (kernel, None),
+        )
+
+        save_dir = tmp_path / "legacy-save"
+        overlays = save_dir / "overlays"
+        overlays.mkdir(parents=True)
+        overlay = overlays / "001.qcow2"
+        overlay.write_bytes(_make_standalone_qcow2())
+        save_manifest = SaveManifest(
+            version=7,
+            config=SandboxConfig(image="ubuntu-desktop", memory="512M", cpus=2),
+            arch=arch,
+            base_sha256="sha256:" + hashlib.sha256(legacy_disk).hexdigest(),
+            base_source="package",
+        )
+        (save_dir / "manifest.json").write_text(save_manifest.model_dump_json(), encoding="utf-8")
+
+        restored = ImageResolver().resolve(str(save_dir))
+        assert restored.is_save is True
+        assert restored.source == "package"
+        assert restored.name == "ubuntu-desktop"
+        assert restored.chain == [cached_dir / FilePatterns.LOCAL_IMAGE_QCOW2, overlay]
+
+        # A mismatched digest must still be rejected.
+        bad_manifest = SaveManifest(
+            version=7,
+            config=SandboxConfig(image="ubuntu-desktop", memory="512M", cpus=2),
+            arch=arch,
+            base_sha256="sha256:" + "0" * 64,
+            base_source="package",
+        )
+        (save_dir / "manifest.json").write_text(bad_manifest.model_dump_json(), encoding="utf-8")
+        with pytest.raises(RuntimeError, match="does not match the base disk"):
+            ImageResolver().resolve(str(save_dir))

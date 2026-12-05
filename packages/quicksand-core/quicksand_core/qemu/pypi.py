@@ -106,45 +106,44 @@ class PypiImageRef:
         return f"{PYPI_REF_PREFIX}{pkg}"
 
 
-def _parse_inline_index_url(index_part: str, *, original: str) -> str:
+def _parse_inline_index_url(index_part: str) -> str:
     """Validate ``<host>[:<port>][/<index-path>]`` and return a PEP 503 base URL."""
-    if not index_part or any(c in index_part for c in ("@", "?", "#")):
-        raise ValueError(f"Invalid custom index in PyPI image reference: {original!r}")
+    if "@" in index_part:
+        raise ValueError("Inline credentials are not allowed in a PyPI image reference.")
+    if not index_part or "?" in index_part or "#" in index_part:
+        raise ValueError(
+            "Invalid custom index in PyPI image reference "
+            "(query strings and fragments are not allowed)."
+        )
 
     parsed = urllib.parse.urlsplit(f"https://{index_part}")
     if parsed.username is not None or parsed.password is not None:
-        raise ValueError(
-            f"Inline credentials are not allowed in PyPI image reference: {original!r}"
-        )
+        raise ValueError("Inline credentials are not allowed in a PyPI image reference.")
 
     hostname = (parsed.hostname or "").lower()
     if not hostname:
-        raise ValueError(f"Invalid custom index host in PyPI image reference: {original!r}")
+        raise ValueError("Invalid custom index host in PyPI image reference.")
 
     try:
         port = parsed.port
     except ValueError as exc:
-        raise ValueError(
-            f"Invalid custom index port in PyPI image reference: {original!r}"
-        ) from exc
+        raise ValueError("Invalid custom index port in PyPI image reference.") from exc
     if port == 0:
-        raise ValueError(f"Invalid custom index port in PyPI image reference: {original!r}")
+        raise ValueError("Invalid custom index port in PyPI image reference.")
 
     if ":" in hostname:
         try:
             ipaddress.ip_address(hostname)
         except ValueError as exc:
-            raise ValueError(
-                f"Invalid custom index host in PyPI image reference: {original!r}"
-            ) from exc
+            raise ValueError("Invalid custom index host in PyPI image reference.") from exc
     elif not _HOST_LABEL_RE.match(hostname) or ".." in hostname:
-        raise ValueError(f"Invalid custom index host in PyPI image reference: {original!r}")
+        raise ValueError("Invalid custom index host in PyPI image reference.")
 
     raw_path = parsed.path
     if raw_path:
         segments = raw_path[1:].split("/")
         if any(seg in ("", ".", "..") for seg in segments):
-            raise ValueError(f"Invalid custom index path in PyPI image reference: {original!r}")
+            raise ValueError("Invalid custom index path in PyPI image reference.")
         norm_path = "/" + "/".join(segments) + "/"
     else:
         norm_path = "/"
@@ -165,24 +164,29 @@ def parse_pypi_ref(ref: str) -> PypiImageRef:
     default and HTTP for loopback hosts (``localhost``, ``127.0.0.1``, ``::1``).
     """
     if not ref.startswith(PYPI_REF_PREFIX):
-        raise ValueError(f"Expected a {PYPI_REF_PREFIX} reference, got: {ref!r}")
+        raise ValueError(f"Expected a {PYPI_REF_PREFIX} reference.")
     body = ref[len(PYPI_REF_PREFIX) :].strip()
     if not body:
-        raise ValueError(f"Empty PyPI image reference: {ref!r}")
+        raise ValueError("Empty PyPI image reference.")
     if "://" in body:
         raise ValueError(
-            f"Unsupported scheme in PyPI image reference: {ref!r} "
-            "(omit 'https://' and use pypi://<host>/<path>/<package>)"
+            "Unsupported scheme in PyPI image reference "
+            "(omit 'https://' and use pypi://<host>/<path>/<package>)."
         )
     if any(ch.isspace() for ch in body) or "\\" in body:
-        raise ValueError(f"Invalid PyPI image reference: {ref!r}")
+        raise ValueError(
+            "Invalid PyPI image reference: whitespace and backslashes are not allowed."
+        )
 
     index_url: str | None = None
     if "/" in body:
         index_part, pkg_part = body.rsplit("/", 1)
         if not index_part or not pkg_part:
-            raise ValueError(f"Invalid PyPI image reference: {ref!r}")
-        index_url = _parse_inline_index_url(index_part, original=ref)
+            raise ValueError(
+                "Invalid PyPI image reference: expected "
+                "pypi://[<host>[/<index-path>]/]<package>[==<version>]."
+            )
+        index_url = _parse_inline_index_url(index_part)
     else:
         pkg_part = body
 
@@ -190,12 +194,12 @@ def parse_pypi_ref(ref: str) -> PypiImageRef:
     if "==" in pkg_part:
         raw_name, version = pkg_part.split("==", 1)
         if not version or "==" in version or ".." in version or not _VERSION_RE.match(version):
-            raise ValueError(f"Invalid version pin in PyPI image reference: {ref!r}")
+            raise ValueError("Invalid version pin in PyPI image reference.")
     else:
         raw_name = pkg_part
 
     if not _PKG_NAME_RE.match(raw_name):
-        raise ValueError(f"Invalid package name in PyPI image reference: {ref!r}")
+        raise ValueError("Invalid package name in PyPI image reference.")
 
     return PypiImageRef(
         original=ref,
@@ -514,6 +518,8 @@ def find_cached_pypi_dirs(
 ) -> list[Path]:
     """Return already-extracted PyPI cache directories for *package* without hitting the network."""
     norm_pkg = _normalize_package_name(package)
+    if not _PKG_NAME_RE.match(norm_pkg):
+        return []
     target_arch = _normalize_target_arch(arch)
     root = cache_dir if cache_dir is not None else default_pypi_cache_dir()
     pkg_dir = _package_cache_root(root, norm_pkg, index_url)
@@ -645,24 +651,38 @@ def _download_wheel(
 ) -> None:
     hasher = hashlib.sha256()
     total = 0
-    resp = _send_following_redirects(
-        client,
-        link.url,
-        stream=True,
-        trusted_origin=link.source_origin,
-        allow_http_localhost=not link.from_https_index,
-    )
     try:
-        resp.raise_for_status()
-        with dest.open("wb") as fh:
-            for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
-                total += len(chunk)
-                if total > max_bytes:
-                    raise RuntimeError(
-                        f"Wheel {link.filename} exceeds maximum allowed size ({max_bytes} bytes)"
-                    )
-                hasher.update(chunk)
-                fh.write(chunk)
+        resp = _send_following_redirects(
+            client,
+            link.url,
+            stream=True,
+            trusted_origin=link.source_origin,
+            allow_http_localhost=not link.from_https_index,
+        )
+    except httpx.TransportError as exc:
+        raise RuntimeError(f"Failed to download {link.filename}: {exc.__class__.__name__}") from exc
+    try:
+        try:
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            raise RuntimeError(
+                f"Failed to download {link.filename}: HTTP {exc.response.status_code}"
+            ) from exc
+        try:
+            with dest.open("wb") as fh:
+                for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise RuntimeError(
+                            f"Wheel {link.filename} exceeds maximum allowed size "
+                            f"({max_bytes} bytes)"
+                        )
+                    hasher.update(chunk)
+                    fh.write(chunk)
+        except httpx.TransportError as exc:
+            raise RuntimeError(
+                f"Failed to download {link.filename}: {exc.__class__.__name__}"
+            ) from exc
     finally:
         resp.close()
     actual = hasher.hexdigest()
@@ -687,7 +707,11 @@ def _extract_wheel_image(
     a pure-Python PyPI stub whose fat wheel lives on another index).
     """
     target_suffix = f"/images/{target_arch}/{FilePatterns.LOCAL_IMAGE_QCOW2}"
-    with zipfile.ZipFile(wheel_path, "r") as zf:
+    try:
+        zf_ctx = zipfile.ZipFile(wheel_path, "r")
+    except zipfile.BadZipFile as exc:
+        raise RuntimeError(f"Corrupt wheel archive {wheel_path.name}: {exc}") from exc
+    with zf_ctx as zf:
         qcow2_infos: list[zipfile.ZipInfo] = []
         for info in zf.infolist():
             name = info.filename
@@ -829,6 +853,11 @@ def pull_pypi_image(
     active Python environment.
     """
     parsed = parse_pypi_ref(ref)
+    if parsed.index_url is not None and index_urls is not None:
+        raise ValueError(
+            "Cannot specify both an inline custom index in the pypi:// reference "
+            "and explicit index_urls=."
+        )
     target_arch = _normalize_target_arch(arch)
     root = Path(cache_root) if cache_root is not None else default_pypi_cache_dir()
     _mkdir_private(root, parents=True, exist_ok=True)
