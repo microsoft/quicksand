@@ -43,7 +43,6 @@ def _write_artifacts(
 def images_dir(tmp_path, monkeypatch):
     d = tmp_path / "images"
     monkeypatch.setattr(quicksand_kernel, "_IMAGES_DIR", d)
-    monkeypatch.setattr("quicksand_core._auto_install.auto_install_images", lambda *a, **k: False)
     return d
 
 
@@ -62,16 +61,10 @@ class TestGetKernel:
         _write_artifacts(images_dir, "amd64")
         assert get_kernel(alias).arch == "amd64"
 
-    def test_missing_arch_lists_available_without_auto_install(self, images_dir, monkeypatch):
+    def test_missing_arch_lists_available(self, images_dir):
         _write_artifacts(images_dir, HOST_ARCH)
-        called = []
-        monkeypatch.setattr(
-            "quicksand_core._auto_install.auto_install_images",
-            lambda *a, **k: called.append(a),
-        )
         with pytest.raises(FileNotFoundError, match=f"quicksand-{HOST_ARCH}.kernel"):
             get_kernel(OTHER_ARCH)
-        assert called == []
 
     def test_sources_md_links_linux_lts_apkbuild_with_package_revision(self):
         assemble_path = (
@@ -98,7 +91,9 @@ class TestGetKernel:
         assert "linux-virt-6.18.66-r0" in md
 
     def test_nothing_installed(self, images_dir):
-        with pytest.raises(FileNotFoundError, match="quicksand install kernel"):
+        with pytest.raises(
+            FileNotFoundError, match="pip install --force-reinstall quicksand-kernel"
+        ):
             get_kernel()
 
     def test_unknown_arch(self, images_dir):

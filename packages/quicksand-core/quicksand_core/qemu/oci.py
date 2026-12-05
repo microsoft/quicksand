@@ -1134,7 +1134,7 @@ def _resolve_mkfs_kernel(target_arch: str) -> tuple[str, Path, Path, str]:
     except ImportError as e:
         raise RuntimeError(
             "Pulling docker:// images without Docker requires the quicksand-kernel package.\n"
-            "Install it with:  quicksand install kernel"
+            "Install it with:  pip install quicksand-kernel"
         ) from e
 
     host_arch = str(_detect_architecture())
@@ -1149,7 +1149,7 @@ def _resolve_mkfs_kernel(target_arch: str) -> tuple[str, Path, Path, str]:
 
     raise RuntimeError(
         f"quicksand-kernel is not installed for {', '.join(tried)}.\n"
-        "Install it with:  quicksand install kernel"
+        "Install it with:  pip install quicksand-kernel"
     )
 
 

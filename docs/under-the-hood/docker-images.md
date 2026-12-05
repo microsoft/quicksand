@@ -86,12 +86,12 @@ Because this runs under native hardware acceleration (`HVF`/`KVM`/`WHPX`), forma
 
 ## PyPI Image Cache (`pypi://`)
 
-Implemented in `packages/quicksand-core/quicksand_core/qemu/pypi.py`. For `pypi://<package>[==<version>]`, Quicksand:
+Implemented in `packages/quicksand-core/quicksand_core/qemu/pypi.py`. For `pypi://[<host>[/<index-path>]/]<package>[==<version>]`, Quicksand:
 
-1. Uses a matching installed `quicksand.images` entry point, if any.
-2. Otherwise queries the PEP 503 index (PyPI and the Quicksand release index, or `QUICKSAND_PYPI_INDEX_URL` when set), preferring platform wheels over `any` stubs.
+1. For default-index refs (`pypi://<package>[==<version>]`), uses a matching installed `quicksand.images` entry point if present.
+2. Otherwise queries the PEP 503 index — either the inline custom index URL (`https://<host>/<index-path>/`, or `http://` for loopback hosts `localhost`, `127.0.0.1`, `::1`), `QUICKSAND_PYPI_INDEX_URL` when set, or default PyPI + the Quicksand index — preferring platform wheels over `any` stubs.
 3. Verifies the wheel `#sha256=` and manifest `image_sha256`, and rejects qcow2 files with a backing file.
-4. Extracts to `~/.quicksand/cache/pypi/<package>/<version>/<arch>/`. The virtualenv is never touched.
+4. Extracts to `~/.quicksand/cache/pypi/<package>/<version>/<arch>/` (or `~/.quicksand/cache/pypi/_indexes/<hash>/<package>/<version>/<arch>/` for inline custom indexes so they never collide with PyPI). The virtualenv is never touched.
 
 ## Image Resolution Order
 
@@ -100,7 +100,7 @@ When `Sandbox(image=...)` resolves an image in `packages/quicksand-core/quicksan
 | Priority | Form / Location | Description |
 |----------|----------------|-------------|
 | 0a | `docker://...` or `oci://...` | Pulls/reuses OCI image via `pull_oci_image()` under `~/.quicksand/cache/oci/` (bypasses local stores) |
-| 0b | `pypi://<pkg>[==<ver>]` | Uses installed `quicksand.images` entry point when matching (zero network), otherwise caches wheel via `pull_pypi_image()` under `~/.quicksand/cache/pypi/` |
+| 0b | `pypi://[<index>/]<pkg>[==<ver>]` | Uses installed `quicksand.images` entry point for matching default-index refs (zero network), otherwise caches wheel via `pull_pypi_image()` under `~/.quicksand/cache/pypi/` |
 | 1 | Existing path on disk | Save or local image directory. Explicit paths never fall back to OCI. |
 | 2 | `$CWD/.quicksand/sandboxes/<name>/` | Workspace-local saved sandbox |
 | 3 | `~/.quicksand/sandboxes/<name>/` | Global saved sandbox |

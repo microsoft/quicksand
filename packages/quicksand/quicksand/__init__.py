@@ -75,8 +75,6 @@ from quicksand_core import (
     pull_pypi_image,
 )
 
-from quicksand.cli.install import install
-
 
 class _MissingOptionalSandbox:
     """Placeholder for optional sandbox types that aren't installed."""
@@ -255,8 +253,6 @@ __all__ = [  # noqa: RUF022
     "MachineType",
     "NetworkMode",
     "OS",
-    # Install API
-    "install",
     # Optional sandbox extras
     "UbuntuSandbox",
     "AlpineSandbox",

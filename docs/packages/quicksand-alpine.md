@@ -20,11 +20,10 @@ Use Alpine when you need fast, lightweight sandboxes. Use Ubuntu when you need b
 pip install 'quick-sandbox[alpine]'
 ```
 
-Or install separately:
+Or pull directly into the image cache without installing the Python package:
 
 ```bash
-pip install quick-sandbox
-quicksand install alpine
+quicksand pull pypi://quicksand-alpine
 ```
 
 ## Usage

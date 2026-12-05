@@ -38,16 +38,17 @@ pip install quick-sandbox
 Or include any of Quicksand's pre-built sandbox packages (`alpine`, `ubuntu`, `alpine-desktop`, `ubuntu-desktop`, `agent`, `cua`, or `all`):
 
 ```bash
-pip install 'quick-sandbox[alpine]'
+pip install 'quick-sandbox[alpine]'          # AlpineSandbox (bundled wheel, ~8 MB)
+pip install 'quick-sandbox[ubuntu]'          # UbuntuSandbox (bundled wheel, ~48 MB)
+pip install 'quick-sandbox[ubuntu-desktop]'  # UbuntuDesktopSandbox (GHCR OCI-backed)
+pip install 'quick-sandbox[agent]'           # AgentSandbox (GHCR OCI-backed)
 ```
 
-You can also add them with the CLI:
+Prefer to pre-cache an OCI or PyPI image without installing extras into your Python environment? Use `quicksand pull`:
 
 ```bash
-quicksand install alpine         # AlpineSandbox (bundled wheel, ~8 MB)
-quicksand install ubuntu         # UbuntuSandbox (bundled wheel, ~48 MB)
-quicksand install ubuntu-desktop # UbuntuDesktopSandbox (GHCR OCI-backed)
-quicksand install agent          # AgentSandbox (GHCR OCI-backed)
+quicksand pull python:3.12-slim
+quicksand pull pypi://quicksand-alpine
 ```
 
 Prefer your own system QEMU instead of the bundled binary? Install `quicksand-core` and `quicksand-kernel` directly:

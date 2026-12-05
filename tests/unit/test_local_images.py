@@ -274,7 +274,7 @@ class TestKernelProviderResolution:
 
         monkeypatch.setitem(sys.modules, "quicksand_kernel", None)
         _write_local_image(home, "tiny")
-        with pytest.raises(RuntimeError, match="quicksand install kernel"):
+        with pytest.raises(RuntimeError, match="pip install quicksand-kernel"):
             ImageResolver().resolve("tiny")
 
     def test_unknown_kernel_provider_is_rejected(self, home, workspace):
@@ -350,10 +350,9 @@ class TestGetKernelErrors:
 
         monkeypatch.setattr(quicksand_kernel, "_IMAGES_DIR", tmp_path)
         (tmp_path / f"quicksand-{HOST_ARCH}.kernel").write_bytes(b"k")
-        monkeypatch.setattr(
-            "quicksand_core._auto_install.auto_install_images", lambda *a, **kw: True
-        )
-        with pytest.raises(FileNotFoundError, match="quicksand install kernel") as exc:
+        with pytest.raises(
+            FileNotFoundError, match="pip install --force-reinstall quicksand-kernel"
+        ) as exc:
             quicksand_kernel.get_kernel()
         assert "--arch" not in str(exc.value)
 

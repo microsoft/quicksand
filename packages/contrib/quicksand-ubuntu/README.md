@@ -10,11 +10,10 @@ Ubuntu is ideal for AI agents that need a full Linux environment with the apt pa
 pip install 'quick-sandbox[ubuntu]'
 ```
 
-Or install separately:
+Or boot directly without installing the extra (downloads and caches the wheel on demand):
 
 ```bash
-pip install quick-sandbox
-quicksand install ubuntu
+quicksand run pypi://quicksand-ubuntu
 ```
 
 ## Usage

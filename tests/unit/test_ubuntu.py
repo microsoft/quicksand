@@ -12,11 +12,10 @@ from quicksand_ubuntu import UbuntuSandbox
 class TestUbuntuImageProvider:
     """Tests for the quicksand_ubuntu.image PackagedImageProvider."""
 
-    def test_resolve_raises_when_no_image(self, tmp_path, monkeypatch):
+    def test_resolve_raises_when_no_image(self, tmp_path):
         """Test that resolve raises FileNotFoundError when image is not built."""
         from quicksand_core import PackagedImageProvider
 
-        monkeypatch.setenv("QUICKSAND_AUTO_INSTALL", "0")
         provider = PackagedImageProvider("ubuntu", "quicksand-ubuntu", tmp_path)
         with pytest.raises(FileNotFoundError):
             provider.resolve(arch="x86_64")

@@ -10,13 +10,7 @@ This package provides development tools for building custom VM images from Docke
 pip install 'quick-sandbox[dev]'
 ```
 
-Or add the `dev` extra via the CLI:
-
-```bash
-quicksand install dev
-```
-
-Image-building commands require Docker (ext4/qcow2 conversion runs inside Docker); `quicksand dev scaffold` requires neither Docker nor QEMU. QEMU (`quicksand install qemu`) is only required to boot images.
+Image-building commands require Docker (ext4/qcow2 conversion runs inside Docker); `quicksand dev scaffold` requires neither Docker nor QEMU. QEMU (`quick-sandbox` bundles `quicksand-qemu`) is only required to boot images.
 
 ## Build from a Docker image or Dockerfile
 
@@ -165,7 +159,7 @@ Returns the `Path` to the Rust guest-agent and `quicksand-init` crate (`quicksan
 ## Requirements
 
 - Docker must be installed and running to build images (ext4/qcow2 conversion runs inside Docker — no host QEMU required to build or scaffold)
-- Host QEMU (bundled via `quicksand install qemu`, or system QEMU) is only needed to boot the resulting sandbox
+- Host QEMU (bundled with `quick-sandbox` via `quicksand-qemu`, or system QEMU) is only needed to boot the resulting sandbox
 
 ## License
 

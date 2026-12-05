@@ -98,13 +98,13 @@ packages/
 
 **quicksand-core** — fundamental implementation. `Sandbox` class, host platform detection (`host/`), QEMU-specific subsystems (`qemu/`), and general utilities (`utils/`). No hard dependency on `quicksand-qemu`. QEMU binaries are located at runtime via `quicksand_qemu.get_bin_dir()` with a fallback to system QEMU.
 
-**quicksand-qemu** — pre-built QEMU binaries via `get_bin_dir()`. Installed via `quicksand install qemu`. Separate from core so the core works with any QEMU installation.
+**quicksand-qemu** — pre-built QEMU binaries via `get_bin_dir()`. Installed by default with `quick-sandbox` (or `pip install quicksand-qemu`). Separate from core so the core works with any QEMU installation.
 
 **quicksand-smb** — pure-Python SMB3 server for host-guest directory mounting. On macOS/Linux it runs in inetd mode (stdin/stdout), spawned per-connection by QEMU's `guestfwd=cmd:`, with no TCP port opened on the host. On Windows it is served in-process by quicksand-core on a loopback-only TCP listener. No external dependencies.
 
 **quicksand-build-tools** — shared build-time utilities for bundling native binaries into platform-specific wheels. Used by quicksand-qemu build hooks. Provides `BinaryBundler` with platform-specific logic for copying shared libraries, rewriting paths (install_name_tool on macOS, patchelf on Linux), and codesigning.
 
-**quicksand** — user-facing package that re-exports from core and conditionally from all six contrib packages (`AlpineSandbox`, `UbuntuSandbox`, `AlpineDesktopSandbox`, `UbuntuDesktopSandbox`, `AgentSandbox`, `CuaSandbox`). The `quicksand install` CLI installs optional packages (`quicksand install ubuntu`, `quicksand install agent`, etc.).
+**quicksand** — user-facing package that re-exports from core and conditionally from all six contrib packages (`AlpineSandbox`, `UbuntuSandbox`, `AlpineDesktopSandbox`, `UbuntuDesktopSandbox`, `AgentSandbox`, `CuaSandbox`), plus the `quicksand` CLI (`run`, `pull`, `list`, `clean`, `dev`, etc.).
 
 **packages/contrib/** — six equal pre-built sandbox packages, each exporting a `Sandbox` subclass. `quicksand-alpine` (~8 MB) and `quicksand-ubuntu` (~48 MB) fit under PyPI's 100 MB limit and bundle their disk images inside the wheel (`pypi://quicksand-alpine`, `pypi://quicksand-ubuntu`). The four larger environments (`quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`, `quicksand-agent`, `quicksand-cua`) ship pure-Python wrapper wheels whose `DEFAULT_IMAGE` pins their per-package multi-arch OCI image tag at `ghcr.io/microsoft/quicksand/<name>:<version>`, built from each package's `docker/` directory. Desktop images launch Xorg + Xfce4 via `/etc/quicksand/boot` when `enable_display=True`.
 
@@ -496,19 +496,19 @@ Both start Xfce4 directly as the `quicksand` user (no display manager), use Mesa
 
 ### Installing Images
 
-All six pre-built environment packages follow one symmetric packaging pattern (`pip install 'quick-sandbox[<name>]'` or `quicksand install <name>`), with two backing strategies chosen strictly by image size:
+All six pre-built environment packages follow one symmetric packaging pattern (`pip install 'quick-sandbox[<name>]'`), with two backing strategies chosen strictly by image size:
 
 ```bash
-quicksand install qemu            # bundled QEMU binaries
-quicksand install kernel          # shared kernel + initramfs (unlocks OCI container images)
-quicksand install ubuntu          # Ubuntu 24.04 headless (~48 MB bundled wheel)
-quicksand install alpine          # Alpine 3.23 headless (~8 MB bundled wheel)
-quicksand install alpine-desktop  # Alpine Xfce4 + Chromium (~3 KB wrapper -> GHCR OCI)
-quicksand install ubuntu-desktop  # Ubuntu Xfce4 + Firefox (~3 KB wrapper -> GHCR OCI)
-quicksand install agent           # Python 3.12 agent (~3 KB wrapper -> GHCR OCI)
-quicksand install cua             # Playwright + Chromium (~3 KB wrapper -> GHCR OCI)
-quicksand install dev             # quicksand-image-tools + quicksand-kernel
+pip install 'quick-sandbox[ubuntu]'          # Ubuntu 24.04 headless (~48 MB bundled wheel)
+pip install 'quick-sandbox[alpine]'          # Alpine 3.23 headless (~8 MB bundled wheel)
+pip install 'quick-sandbox[alpine-desktop]'  # Alpine Xfce4 + Chromium (~3 KB wrapper -> GHCR OCI)
+pip install 'quick-sandbox[ubuntu-desktop]'  # Ubuntu Xfce4 + Firefox (~3 KB wrapper -> GHCR OCI)
+pip install 'quick-sandbox[agent]'           # Python 3.12 agent (~3 KB wrapper -> GHCR OCI)
+pip install 'quick-sandbox[cua]'             # Playwright + Chromium (~3 KB wrapper -> GHCR OCI)
+pip install 'quick-sandbox[dev]'             # quicksand-image-tools
 ```
+
+Or pre-pull any OCI or PyPI image into `~/.quicksand/cache/` without installing extra packages (`quicksand pull python:3.12-slim`, `quicksand pull pypi://quicksand-alpine`).
 
 Every contrib package provides a `<Name>Sandbox` subclass with pre-configured defaults (accepting `**kwargs`). Bundled-wheel packages (`quicksand-alpine`, `quicksand-ubuntu`) also register an `ImageProvider` (`typing.Protocol`) via `quicksand.images` entry points and default to `pypi://quicksand-<name>`. The four >100 MB packages (`quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`, `quicksand-agent`, `quicksand-cua`) are pure-Python wheels that pin `ghcr.io/microsoft/quicksand/<name>:<version>` directly (no `quicksand.images` entry point needed, and users can also pass the GHCR reference directly to `Sandbox(image=...)` without installing the wrapper).
 

@@ -141,7 +141,6 @@ jobs:
         GH_TOKEN: ${{ github.token }}
         UVR_PLAN: ${{ inputs.plan }}
         UVR_RUNNER: ${{ toJSON(matrix.runner) }}
-        QUICKSAND_AUTO_INSTALL: "1"
         QUICKSAND_REBUILD_IMAGES: "1"
         UV_CACHE_DIR: ${{ runner.temp }}/quicksand-uv-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
       run: |

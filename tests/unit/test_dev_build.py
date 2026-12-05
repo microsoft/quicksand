@@ -686,7 +686,6 @@ def test_resolve_packaged_image_errors_on_missing_image_or_kernel(tmp_path, monk
 
     from quicksand_core import resolve_packaged_image
 
-    monkeypatch.setenv("QUICKSAND_AUTO_INSTALL", "0")
     images_dir = tmp_path / "images"
     images_dir.mkdir()
 
@@ -934,8 +933,8 @@ def test_build_image_restores_cached_manifest_on_cache_hit(tmp_path, monkeypatch
     assert json.loads(manifest.read_text())["config"]["env"] == {"MODE": "a"}
 
 
-def test_resolve_packaged_image_skips_auto_install_for_foreign_arch(tmp_path, monkeypatch):
-    """Cross-arch request with native qcow2 present does not trigger auto-install."""
+def test_resolve_packaged_image_errors_for_foreign_arch(tmp_path, monkeypatch):
+    """Cross-arch request with only native qcow2 present suggests pulling that arch."""
     from quicksand_core import resolve_packaged_image
     from quicksand_core.host.arch import Architecture
 
@@ -943,22 +942,19 @@ def test_resolve_packaged_image_skips_auto_install_for_foreign_arch(tmp_path, mo
     (images_dir / "arm64").mkdir(parents=True)
     (images_dir / "arm64" / "image.qcow2").write_bytes(b"arm64")
 
-    auto_called = False
-
-    def _fail_if_called(*args, **kwargs):
-        nonlocal auto_called
-        auto_called = True
-        return False
-
     monkeypatch.setattr(
         "quicksand_core.qemu.platform.get_platform_config",
         lambda: MagicMock(arch=MagicMock(arch_type=Architecture.ARM64)),
     )
-    monkeypatch.setattr("quicksand_core._auto_install.auto_install_images", _fail_if_called)
 
-    with pytest.raises(FileNotFoundError, match=r"for amd64 not found.*arm64/image\.qcow2"):
+    with pytest.raises(
+        FileNotFoundError,
+        match=(
+            r"(?s)for amd64 not found.*arm64/image\.qcow2"
+            r".*quicksand pull pypi://quicksand-agent --arch amd64"
+        ),
+    ):
         resolve_packaged_image("agent", "quicksand-agent", images_dir, arch="amd64")
-    assert auto_called is False
 
 
 def test_dockerignore_unix_backslash_escape(tmp_path):

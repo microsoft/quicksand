@@ -1,0 +1,72 @@
+"""Tests for `quicksand pull`, `quicksand list`, and CLI subcommand surface."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from quicksand.cli import list_extras, pull
+
+
+class TestPullCli:
+    def test_pull_oci_ref_delegates_to_pull_oci_image(self, tmp_path: Path, capsys) -> None:
+        parser = argparse.ArgumentParser()
+        sub = parser.add_subparsers(dest="command")
+        pull.register(sub)
+        args = parser.parse_args(["pull", "python:3.12-slim", "--arch", "amd64", "--force"])
+
+        out_dir = tmp_path / "oci-cache"
+        with patch("quicksand_core.qemu.oci.pull_oci_image", return_value=out_dir) as mock_oci:
+            rc = pull.cmd(args)
+
+        assert rc == 0
+        mock_oci.assert_called_once_with("python:3.12-slim", arch="amd64", force=True)
+        assert str(out_dir) in capsys.readouterr().out
+
+    def test_pull_pypi_ref_delegates_to_pull_pypi_image(self, tmp_path: Path, capsys) -> None:
+        parser = argparse.ArgumentParser()
+        sub = parser.add_subparsers(dest="command")
+        pull.register(sub)
+        args = parser.parse_args(
+            ["pull", "pypi://my-index.example.com/simple/quicksand-alpine==0.11.1"]
+        )
+
+        out_dir = tmp_path / "pypi-cache"
+        with patch("quicksand_core.qemu.pypi.pull_pypi_image", return_value=out_dir) as mock_pypi:
+            rc = pull.cmd(args)
+
+        assert rc == 0
+        mock_pypi.assert_called_once_with(
+            "pypi://my-index.example.com/simple/quicksand-alpine==0.11.1",
+            arch=None,
+            force=False,
+        )
+        assert str(out_dir) in capsys.readouterr().out
+
+    def test_pull_error_returns_nonzero(self, capsys) -> None:
+        parser = argparse.ArgumentParser()
+        sub = parser.add_subparsers(dest="command")
+        pull.register(sub)
+        args = parser.parse_args(["pull", "pypi://"])
+
+        rc = pull.cmd(args)
+        assert rc == 1
+        assert "Error:" in capsys.readouterr().err
+
+
+class TestRemovedInstallSurface:
+    def test_install_not_exported_and_list_works(self, capsys) -> None:
+        import quicksand
+
+        assert not hasattr(quicksand, "install")
+
+        parser = argparse.ArgumentParser()
+        sub = parser.add_subparsers(dest="command")
+        list_extras.register(sub)
+        args = parser.parse_args(["list", "--all"])
+        with patch("quicksand.cli.list_extras._print_local_images", MagicMock()):
+            assert list_extras.cmd(args) == 0
+        out = capsys.readouterr().out
+        assert "alpine" in out
+        assert "quicksand install" not in out

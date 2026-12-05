@@ -6,7 +6,7 @@ See also: [User Guide](../user-guide/) (Python API) and [Under the Hood](../unde
 
 - **Python 3.11+** and **uv** for the workspace and all packages
 - **Docker** is required for building images (Dockerfiles are exported into pristine qcow2 VM images)
-- **QEMU** is required for integration tests. Install the bundled version with `quicksand install qemu`, or use a system QEMU on `PATH`.
+- **QEMU** is required for integration tests (`quicksand-qemu` is installed with `uv sync` on supported platforms, or use a system QEMU on `PATH`).
 
 Lint, type checking, and unit tests (`poe ci`) work without Docker or QEMU.
 
@@ -16,7 +16,6 @@ Lint, type checking, and unit tests (`poe ci`) work without Docker or QEMU.
 git clone https://github.com/microsoft/quicksand
 cd quicksand
 uv sync --all-packages --all-groups --all-extras
-quicksand install qemu ubuntu    # needed for integration tests
 uv run poe ci                       # lint + typecheck + tests
 ```
 

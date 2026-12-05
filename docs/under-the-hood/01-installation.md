@@ -2,9 +2,9 @@
 
 Companion to [Installation](../user-guide/01-installation.md).
 
-## `quicksand install qemu`
+## Bundled QEMU (`quicksand-qemu`)
 
-Installs a pre-built QEMU binary and its runtime dependencies into a Python package (`quicksand-qemu`). The package provides:
+Installs a pre-built QEMU binary and its runtime dependencies into a Python package (`quicksand-qemu`, included by default with `quick-sandbox`). The package provides:
 
 ```
 quicksand_qemu/bin/
@@ -26,7 +26,7 @@ If the bundled package isn't installed, Quicksand falls back to system QEMU foun
 
 ## Shared kernel (`quicksand-kernel`)
 
-`quicksand-kernel` (~15 MB platform wheel, installed automatically with `quick-sandbox` or via `quicksand install kernel`) bundles Alpine's `linux-virt` kernel (~10 MB) and an initramfs (~4 MB) containing:
+`quicksand-kernel` (~15 MB platform wheel, installed automatically with `quick-sandbox` or via `pip install quicksand-kernel`) bundles Alpine's `linux-virt` kernel (~10 MB) and an initramfs (~4 MB) containing:
 
 - `quicksand-init` (PID 1 init and on-demand `modprobe` multi-call binary)
 - The static musl guest agent (`quicksand-guest-agent`)
@@ -50,9 +50,8 @@ Windows ARM64 can run x86_64 Python through emulation, which affects wheel selec
 The third row is the problem. pip's wheel compatibility tags (PEP 425) match the Python interpreter's platform, not the hardware. An emulated x86_64 Python will only install `win_amd64` wheels — but the machine needs ARM64 QEMU binaries for hardware acceleration (WHPX).
 
 Use native ARM64 Python on Windows ARM64 so pip selects the ARM64 QEMU and image
-wheels. `quicksand install` delegates to pip; it does not override the
-interpreter's platform tags. Installing a single-architecture x64 QEMU wheel
-under emulated Python can produce an architecture-mismatch error at runtime.
+wheels. Installing a single-architecture x64 QEMU wheel under emulated Python can
+produce an architecture-mismatch error at runtime.
 
 The current pipeline publishes both Windows wheels without merging them.
 `_find_bundled_runtime()` still supports legacy combined wheels with
@@ -115,7 +114,7 @@ operating systems. Retag runs only on `RETAG_RUNNERS`; these are the two image b
 - **Acceleration** — requires support in both the host and QEMU build. The table lists the preferred accelerator, not a guarantee that it is available on every host.
 - **Single-architecture wheels** — all current QEMU wheels contain one architecture. Large image wheels also use the term "fat", but that means they carry VM image data rather than being a small PyPI stub.
 
-## `quicksand install ubuntu` (PyPI wheels vs GHCR OCI images)
+## Pre-built image packages (PyPI wheels vs GHCR OCI images)
 
 All shipped Python packages stay under PyPI's 100 MB limit and publish directly to PyPI:
 - `quicksand-alpine` (~8 MB), `quicksand-ubuntu` (~48 MB), `quicksand-kernel` (~15 MB), and `quicksand-qemu` publish platform wheels with their binaries/disks bundled inside.

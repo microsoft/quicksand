@@ -14,21 +14,21 @@ With `quick-sandbox` installed, you can boot any `docker://` OCI registry image 
 
 **For most examples (Ubuntu):**
 ```bash
-quicksand install ubuntu
+pip install 'quick-sandbox[ubuntu]'
 ```
 
 **For Alpine examples:**
 ```bash
-quicksand install alpine
+pip install 'quick-sandbox[alpine]'
 ```
 
 **For custom Dockerfile examples:**
 ```bash
-quicksand install dev
+pip install 'quick-sandbox[dev]'
 ```
 
 **For desktop examples:**
-Install the desktop wrapper (`quicksand install ubuntu-desktop`) or let `Sandbox(image="ghcr.io/microsoft/quicksand/ubuntu-desktop")` pull directly from GHCR.
+Install the desktop wrapper (`pip install 'quick-sandbox[ubuntu-desktop]'`) or let `Sandbox(image="ghcr.io/microsoft/quicksand/ubuntu-desktop")` pull directly from GHCR.
 
 ## Examples
 

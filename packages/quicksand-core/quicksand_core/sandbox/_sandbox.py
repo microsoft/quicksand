@@ -59,7 +59,11 @@ def _is_legacy_desktop_base(image: ResolvedImage | None) -> bool:
 
         if is_pypi_ref(image.name):
             try:
-                return parse_pypi_ref(image.name).package in _LEGACY_DESKTOP_WHEEL_PACKAGES
+                parsed_ref = parse_pypi_ref(image.name)
+                return (
+                    parsed_ref.index_url is None
+                    and parsed_ref.package in _LEGACY_DESKTOP_WHEEL_PACKAGES
+                )
             except ValueError:
                 return False
     local_dir = getattr(image, "local_dir", None)
@@ -73,7 +77,11 @@ def _is_legacy_desktop_base(image: ResolvedImage | None) -> bool:
             return False
         if manifest.source and is_pypi_ref(manifest.source):
             try:
-                return parse_pypi_ref(manifest.source).package in _LEGACY_DESKTOP_WHEEL_PACKAGES
+                parsed_ref = parse_pypi_ref(manifest.source)
+                return (
+                    parsed_ref.index_url is None
+                    and parsed_ref.package in _LEGACY_DESKTOP_WHEEL_PACKAGES
+                )
             except ValueError:
                 return False
     return False

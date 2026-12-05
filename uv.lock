@@ -700,7 +700,6 @@ name = "quick-sandbox"
 version = "0.15.1.dev0"
 source = { editable = "packages/quicksand" }
 dependencies = [
-    { name = "packaging" },
     { name = "quicksand-core" },
     { name = "quicksand-kernel" },
     { name = "quicksand-qemu", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32'" },
@@ -751,7 +750,6 @@ ubuntu-desktop = [
 
 [package.metadata]
 requires-dist = [
-    { name = "packaging", specifier = ">=23" },
     { name = "quicksand-agent", marker = "extra == 'agent'", editable = "packages/contrib/quicksand-agent" },
     { name = "quicksand-agent", marker = "extra == 'all'", editable = "packages/contrib/quicksand-agent" },
     { name = "quicksand-alpine", marker = "extra == 'all'", editable = "packages/contrib/quicksand-alpine" },

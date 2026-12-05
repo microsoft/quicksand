@@ -1614,8 +1614,8 @@ def test_missing_retired_save_parent_recommends_distribution_name(
         resolver._resolve_save(save_dir)
 
     msg = str(exc_info.value)
-    assert f"quicksand install {expected_dist}==<version>" in msg
-    assert f"quicksand install {parent_name}\n" not in msg
+    assert f"quicksand pull pypi://{expected_dist}==<version>" in msg
+    assert "quicksand install" not in msg
 
 
 def test_missing_local_save_parent_named_like_retired_package_does_not_suggest_wheel(tmp_path):
