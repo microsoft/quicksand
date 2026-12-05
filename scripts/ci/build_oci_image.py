@@ -622,14 +622,12 @@ def _resolve_ref_platform_digests(
     auth_user: str | None = None,
     auth_credential: str | None = None,
     timeout: float = 30.0,
-) -> set[str] | None:
-    """Resolve a tag or digest to runnable ``linux/{amd64,arm64}`` manifest digests.
+) -> dict[str, str] | None:
+    """Resolve a tag or digest to a strict ``{arch: digest}`` map of runnable manifests.
 
-    Returns ``None`` if *reference* returns HTTP 404. If *reference* points to
-    an OCI image index (such as a multi-arch manifest list or a Buildx
-    single-arch index containing a platform manifest plus provenance
-    attestation), returns the set of runnable child platform digests. If
-    *reference* points directly to a leaf manifest, returns ``{digest}``.
+    Returns ``None`` if *reference* returns HTTP 404. Rejects unexpected
+    runnable platforms and duplicate descriptors for the same architecture
+    while ignoring ``unknown/unknown`` BuildKit attestation entries.
     """
     host, _, namespace = registry.strip().rstrip("/").partition("/")
     if not host or not namespace:
@@ -655,7 +653,6 @@ def _resolve_ref_platform_digests(
     )
     try:
         with _urlopen(req, timeout=timeout) as resp:
-            content_digest = resp.headers.get("Docker-Content-Digest", "").strip()
             manifest = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
@@ -664,24 +661,38 @@ def _resolve_ref_platform_digests(
             f"Failed to inspect {host}/{repo}:{reference} (HTTP {exc.code})"
         ) from exc
 
-    if isinstance(manifest.get("manifests"), list):
-        digests: set[str] = set()
-        for entry in manifest["manifests"]:
-            if (
-                isinstance(entry, dict)
-                and (entry.get("platform") or {}).get("os") == "linux"
-                and (entry.get("platform") or {}).get("architecture") in REQUIRED_ARCHES
-            ):
-                sub_digest = entry.get("digest", "")
-                if _DIGEST_RE.match(sub_digest):
-                    digests.add(sub_digest)
-        return digests
+    entries = manifest.get("manifests")
+    if not isinstance(entries, list):
+        raise RuntimeError(
+            f"Existing {host}/{repo}:{reference} is not a multi-arch OCI manifest index"
+        )
 
-    if _DIGEST_RE.match(reference):
-        return {reference}
-    if _DIGEST_RE.match(content_digest):
-        return {content_digest}
-    return set()
+    by_arch: dict[str, str] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        plat = entry.get("platform") or {}
+        entry_os = str(plat.get("os") or "").strip().lower()
+        entry_arch = str(plat.get("architecture") or "").strip().lower()
+        if entry_os == "unknown" and entry_arch == "unknown":
+            continue
+        if entry_os != "linux" or entry_arch not in REQUIRED_ARCHES:
+            raise RuntimeError(
+                f"Existing {host}/{repo}:{reference} contains unexpected runnable platform "
+                f"{entry_os or '?'}/{entry_arch or '?'}"
+            )
+        sub_digest = str(entry.get("digest", ""))
+        if not _DIGEST_RE.match(sub_digest):
+            raise RuntimeError(
+                f"Existing {host}/{repo}:{reference} has invalid digest for linux/{entry_arch}"
+            )
+        if entry_arch in by_arch:
+            raise RuntimeError(
+                f"Existing {host}/{repo}:{reference} contains duplicate linux/{entry_arch} "
+                "manifest descriptors"
+            )
+        by_arch[entry_arch] = sub_digest
+    return by_arch
 
 
 def _validate_planned_source_digests(
@@ -694,13 +705,13 @@ def _validate_planned_source_digests(
     auth_user: str | None = None,
     auth_credential: str | None = None,
     timeout: float = 30.0,
-) -> set[str]:
+) -> dict[str, str]:
     """Validate each planned per-arch source digest before writing any tags.
 
     Verifies that every digest exists on *registry*, resolves to a runnable
     ``linux/<arch>`` manifest matching its expected architecture, and carries
     matching ``org.opencontainers.image.version`` / ``revision`` labels.
-    Returns the set of validated runnable leaf platform manifest digests.
+    Returns a strict ``{arch: leaf_digest}`` map of validated runnable manifests.
     """
     host, _, namespace = registry.strip().rstrip("/").partition("/")
     if not host or not namespace:
@@ -719,7 +730,7 @@ def _validate_planned_source_digests(
         "Accept": _MANIFEST_ACCEPT,
     }
     expected_rev_clean = expected_revision.strip().lower() if expected_revision else None
-    platform_digests: set[str] = set()
+    platform_digests: dict[str, str] = {}
 
     for arch, src_digest in digests_by_arch.items():
         manifest_url = (
@@ -821,7 +832,7 @@ def _validate_planned_source_digests(
                     f"has org.opencontainers.image.revision={actual_rev!r} != "
                     f"{expected_rev_clean!r}"
                 )
-        platform_digests.add(leaf_digest)
+        platform_digests[arch] = leaf_digest
 
     return platform_digests
 
@@ -890,8 +901,8 @@ def merge_planned_images(
                     raise RuntimeError(
                         f"Refusing to overwrite existing immutable OCI version tag "
                         f"{image_repo}:{version_tag} "
-                        f"(existing digests {sorted(existing_digests)} != "
-                        f"planned digests {sorted(planned_platform_digests)}). "
+                        f"(existing digests {sorted(existing_digests.items())} != "
+                        f"planned digests {sorted(planned_platform_digests.items())}). "
                         "Bump the package version or reuse the original build run."
                     )
                 print(
@@ -1079,52 +1090,54 @@ def verify_public_images(
                 missing_arches = [a for a in REQUIRED_ARCHES if a not in by_arch]
                 if missing_arches:
                     raise RuntimeError(f"missing required architectures: {missing_arches}")
-                if expected_rev_clean is not None or expected_version is not None:
-                    for arch in REQUIRED_ARCHES:
-                        sub_url = (
-                            f"https://{host}/v2/{repo}/manifests/"
-                            f"{urllib.parse.quote(by_arch[arch], safe=':')}"
+                for arch in REQUIRED_ARCHES:
+                    sub_url = (
+                        f"https://{host}/v2/{repo}/manifests/"
+                        f"{urllib.parse.quote(by_arch[arch], safe=':')}"
+                    )
+                    with _urlopen(
+                        urllib.request.Request(sub_url, headers=auth_headers),
+                        timeout=timeout,
+                    ) as resp:
+                        leaf = json.loads(resp.read().decode("utf-8"))
+                    cfg_digest = (leaf.get("config") or {}).get("digest", "")
+                    if not _DIGEST_RE.match(cfg_digest):
+                        raise RuntimeError(f"{arch} manifest missing config digest")
+                    blob_url = (
+                        f"https://{host}/v2/{repo}/blobs/{urllib.parse.quote(cfg_digest, safe=':')}"
+                    )
+                    with _urlopen(
+                        urllib.request.Request(
+                            blob_url, headers={"Authorization": f"Bearer {token}"}
+                        ),
+                        timeout=timeout,
+                    ) as resp:
+                        cfg = json.loads(resp.read().decode("utf-8"))
+                    cfg_os = str(cfg.get("os") or "").strip().lower()
+                    cfg_arch = str(cfg.get("architecture") or "").strip().lower()
+                    if cfg_os != "linux" or cfg_arch != arch:
+                        raise RuntimeError(
+                            f"{arch} manifest config declares {cfg_os or '?'}/{cfg_arch or '?'}"
                         )
-                        with _urlopen(
-                            urllib.request.Request(sub_url, headers=auth_headers),
-                            timeout=timeout,
-                        ) as resp:
-                            leaf = json.loads(resp.read().decode("utf-8"))
-                        cfg_digest = (leaf.get("config") or {}).get("digest", "")
-                        if not _DIGEST_RE.match(cfg_digest):
-                            raise RuntimeError(f"{arch} manifest missing config digest")
-                        blob_url = (
-                            f"https://{host}/v2/{repo}/blobs/"
-                            f"{urllib.parse.quote(cfg_digest, safe=':')}"
+                    labels = (cfg.get("config") or {}).get("Labels") or {}
+                    if expected_rev_clean is not None:
+                        actual_rev = (
+                            str(labels.get("org.opencontainers.image.revision") or "")
+                            .strip()
+                            .lower()
                         )
-                        with _urlopen(
-                            urllib.request.Request(
-                                blob_url, headers={"Authorization": f"Bearer {token}"}
-                            ),
-                            timeout=timeout,
-                        ) as resp:
-                            cfg = json.loads(resp.read().decode("utf-8"))
-                        labels = (cfg.get("config") or {}).get("Labels") or {}
-                        if expected_rev_clean is not None:
-                            actual_rev = (
-                                str(labels.get("org.opencontainers.image.revision") or "")
-                                .strip()
-                                .lower()
+                        if actual_rev != expected_rev_clean:
+                            raise RuntimeError(
+                                f"{arch} revision {actual_rev!r} != expected {expected_rev_clean!r}"
                             )
-                            if actual_rev != expected_rev_clean:
-                                raise RuntimeError(
-                                    f"{arch} revision {actual_rev!r} != expected "
-                                    f"{expected_rev_clean!r}"
-                                )
-                        if expected_version is not None:
-                            actual_ver = str(
-                                labels.get("org.opencontainers.image.version") or ""
-                            ).strip()
-                            if actual_ver != expected_version:
-                                raise RuntimeError(
-                                    f"{arch} version {actual_ver!r} != expected "
-                                    f"{expected_version!r}"
-                                )
+                    if expected_version is not None:
+                        actual_ver = str(
+                            labels.get("org.opencontainers.image.version") or ""
+                        ).strip()
+                        if actual_ver != expected_version:
+                            raise RuntimeError(
+                                f"{arch} version {actual_ver!r} != expected {expected_version!r}"
+                            )
             verified.append(ref)
         except (urllib.error.HTTPError, urllib.error.URLError, RuntimeError, ValueError) as exc:
             failed.append(f"{ref} ({exc})")

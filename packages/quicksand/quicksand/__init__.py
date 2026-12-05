@@ -122,11 +122,22 @@ class _IncompatibleOptionalSandbox:
         return f"<{self._sandbox_type}: incompatible {self._package_name} version>"
 
 
+def _has_expected_ghcr_default(module: object) -> bool:
+    """Return True if *module* exports a ``DEFAULT_IMAGE`` pinned to ``ghcr.io``."""
+    default_image = getattr(module, "DEFAULT_IMAGE", None)
+    if not isinstance(default_image, str) or not default_image:
+        return False
+    try:
+        return parse_oci_ref(default_image).registry == "ghcr.io"
+    except ValueError:
+        return False
+
+
 # Conditionally import image extras if available
 try:
     import quicksand_ubuntu as _quicksand_ubuntu
 
-    if not str(getattr(_quicksand_ubuntu, "DEFAULT_IMAGE", "")).startswith("pypi://"):
+    if not is_pypi_ref(str(getattr(_quicksand_ubuntu, "DEFAULT_IMAGE", ""))):
         UbuntuSandbox = _IncompatibleOptionalSandbox(  # type: ignore[misc, assignment]
             "ubuntu", "quicksand-ubuntu", "UbuntuSandbox", "pypi://"
         )
@@ -138,7 +149,7 @@ except ImportError:
 try:
     import quicksand_alpine as _quicksand_alpine
 
-    if not str(getattr(_quicksand_alpine, "DEFAULT_IMAGE", "")).startswith("pypi://"):
+    if not is_pypi_ref(str(getattr(_quicksand_alpine, "DEFAULT_IMAGE", ""))):
         AlpineSandbox = _IncompatibleOptionalSandbox(  # type: ignore[misc, assignment]
             "alpine", "quicksand-alpine", "AlpineSandbox", "pypi://"
         )
@@ -150,7 +161,7 @@ except ImportError:
 try:
     import quicksand_alpine_desktop as _quicksand_alpine_desktop
 
-    if not str(getattr(_quicksand_alpine_desktop, "DEFAULT_IMAGE", "")).startswith("ghcr.io/"):
+    if not _has_expected_ghcr_default(_quicksand_alpine_desktop):
         AlpineDesktopSandbox = _IncompatibleOptionalSandbox(  # type: ignore[misc, assignment]
             "alpine-desktop", "quicksand-alpine-desktop", "AlpineDesktopSandbox", "ghcr.io/"
         )
@@ -162,7 +173,7 @@ except ImportError:
 try:
     import quicksand_ubuntu_desktop as _quicksand_ubuntu_desktop
 
-    if not str(getattr(_quicksand_ubuntu_desktop, "DEFAULT_IMAGE", "")).startswith("ghcr.io/"):
+    if not _has_expected_ghcr_default(_quicksand_ubuntu_desktop):
         UbuntuDesktopSandbox = _IncompatibleOptionalSandbox(  # type: ignore[misc, assignment]
             "ubuntu-desktop", "quicksand-ubuntu-desktop", "UbuntuDesktopSandbox", "ghcr.io/"
         )
@@ -174,7 +185,7 @@ except ImportError:
 try:
     import quicksand_agent as _quicksand_agent
 
-    if not str(getattr(_quicksand_agent, "DEFAULT_IMAGE", "")).startswith("ghcr.io/"):
+    if not _has_expected_ghcr_default(_quicksand_agent):
         AgentSandbox = _IncompatibleOptionalSandbox(  # type: ignore[misc, assignment]
             "agent", "quicksand-agent", "AgentSandbox", "ghcr.io/"
         )
@@ -186,7 +197,7 @@ except ImportError:
 try:
     import quicksand_cua as _quicksand_cua
 
-    if not str(getattr(_quicksand_cua, "DEFAULT_IMAGE", "")).startswith("ghcr.io/"):
+    if not _has_expected_ghcr_default(_quicksand_cua):
         CuaSandbox = _IncompatibleOptionalSandbox(  # type: ignore[misc, assignment]
             "cua", "quicksand-cua", "CuaSandbox", "ghcr.io/"
         )

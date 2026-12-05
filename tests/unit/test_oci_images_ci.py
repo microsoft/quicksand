@@ -298,7 +298,7 @@ def test_merge_planned_images_uses_per_image_tags(tmp_path):
         patch.object(
             build_oci_image,
             "_validate_planned_source_digests",
-            side_effect=lambda *, digests_by_arch, **_kw: set(digests_by_arch.values()),
+            side_effect=lambda *, digests_by_arch, **_kw: dict(digests_by_arch),
         ),
         patch.object(build_oci_image, "_resolve_ref_platform_digests", return_value=None),
         patch.object(build_oci_image.subprocess, "run") as mock_run,
@@ -760,17 +760,35 @@ def test_merge_planned_images_enforces_immutable_version_tags(tmp_path):
 
     # Buildx exports single-arch indexes (containing platform manifest + provenance
     # attestation) that `imagetools create` flattens to child platform digests.
-    # Comparing at runnable platform digest level must match on retry and fail on drift.
+    # Comparing strict {arch: digest} maps must match on retry and fail on drift or arch swap.
     with (
         patch.object(
             build_oci_image,
             "_validate_planned_source_digests",
-            return_value={leaf_amd, leaf_arm},
+            return_value={"amd64": leaf_amd, "arm64": leaf_arm},
         ),
         patch.object(
             build_oci_image,
             "_resolve_ref_platform_digests",
-            return_value={other_leaf, leaf_arm},
+            return_value={"amd64": other_leaf, "arm64": leaf_arm},
+        ),
+        patch.object(build_oci_image.subprocess, "run") as mock_run,
+        pytest.raises(RuntimeError, match="Refusing to overwrite existing immutable OCI version"),
+    ):
+        build_oci_image.merge_planned_images(plan=plan, digest_dir=tmp_path)
+    mock_run.assert_not_called()
+
+    # Swapped amd64/arm64 digests on existing tag must also be rejected.
+    with (
+        patch.object(
+            build_oci_image,
+            "_validate_planned_source_digests",
+            return_value={"amd64": leaf_amd, "arm64": leaf_arm},
+        ),
+        patch.object(
+            build_oci_image,
+            "_resolve_ref_platform_digests",
+            return_value={"amd64": leaf_arm, "arm64": leaf_amd},
         ),
         patch.object(build_oci_image.subprocess, "run") as mock_run,
         pytest.raises(RuntimeError, match="Refusing to overwrite existing immutable OCI version"),
@@ -782,12 +800,12 @@ def test_merge_planned_images_enforces_immutable_version_tags(tmp_path):
         patch.object(
             build_oci_image,
             "_validate_planned_source_digests",
-            return_value={leaf_amd, leaf_arm},
+            return_value={"amd64": leaf_amd, "arm64": leaf_arm},
         ),
         patch.object(
             build_oci_image,
             "_resolve_ref_platform_digests",
-            return_value={leaf_amd, leaf_arm},
+            return_value={"amd64": leaf_amd, "arm64": leaf_arm},
         ),
         patch.object(build_oci_image.subprocess, "run") as mock_run,
     ):
@@ -955,13 +973,38 @@ def test_merge_planned_images_enforces_immutable_version_tags(tmp_path):
     assert "ghcr.io/microsoft/quicksand/agent:0.6.0" in published_fresh
 
     # Verify _resolve_ref_platform_digests itself unpacks a Buildx single-arch
-    # index with an unknown/unknown provenance attestation manifest.
+    # index with an unknown/unknown provenance attestation manifest into a strict
+    # {arch: digest} map and rejects unexpected/duplicate runnable platforms.
     with patch.object(build_oci_image, "_urlopen", side_effect=_make_prepush_open()):
         assert build_oci_image._resolve_ref_platform_digests(
             registry="ghcr.io/microsoft/quicksand",
             name="agent",
             reference=idx_amd,
-        ) == {leaf_amd}
+        ) == {"amd64": leaf_amd}
+
+    def _bad_existing_index(req, *, timeout=30.0):
+        url = req if isinstance(req, str) else req.full_url
+        if "/token?" in url:
+            return _IndexResp({"token": "tok"})
+        return _IndexResp(
+            {
+                "manifests": [
+                    {"digest": leaf_amd, "platform": {"os": "linux", "architecture": "amd64"}},
+                    {"digest": leaf_arm, "platform": {"os": "linux", "architecture": "arm64"}},
+                    {"digest": other_leaf, "platform": {"os": "linux", "architecture": "ppc64le"}},
+                ]
+            }
+        )
+
+    with (
+        patch.object(build_oci_image, "_urlopen", side_effect=_bad_existing_index),
+        pytest.raises(RuntimeError, match="unexpected runnable platform linux/ppc64le"),
+    ):
+        build_oci_image._resolve_ref_platform_digests(
+            registry="ghcr.io/microsoft/quicksand",
+            name="agent",
+            reference="0.6.0",
+        )
 
 
 def test_verify_plan_from_uvr_plan_recovery_guard(monkeypatch):
@@ -1045,15 +1088,30 @@ def test_verify_public_images_checks_arches_and_revision_labels():
                 return _Resp({"config": {"digest": cfg_amd}})
             if url.endswith(f"/manifests/{arm_digest}"):
                 return _Resp({"config": {"digest": cfg_arm}})
-            if url.endswith(f"/blobs/{cfg_amd}") or url.endswith(f"/blobs/{cfg_arm}"):
+            if url.endswith(f"/blobs/{cfg_amd}"):
                 return _Resp(
                     {
+                        "os": "linux",
+                        "architecture": "amd64",
                         "config": {
                             "Labels": {
                                 "org.opencontainers.image.revision": revision,
                                 "org.opencontainers.image.version": version,
                             }
-                        }
+                        },
+                    }
+                )
+            if url.endswith(f"/blobs/{cfg_arm}"):
+                return _Resp(
+                    {
+                        "os": "linux",
+                        "architecture": "arm64",
+                        "config": {
+                            "Labels": {
+                                "org.opencontainers.image.revision": revision,
+                                "org.opencontainers.image.version": version,
+                            }
+                        },
                     }
                 )
             raise AssertionError(f"Unexpected URL: {url}")
@@ -1121,6 +1179,19 @@ def test_verify_public_images_checks_arches_and_revision_labels():
     with (
         patch.object(build_oci_image, "_urlopen", side_effect=_dup_arch_open),
         pytest.raises(RuntimeError, match="duplicate linux/arm64"),
+    ):
+        build_oci_image.verify_public_images(names=["agent"], tag="0.6.0", require_all_arches=True)
+
+    # Swapped leaf config architecture must fail even when no label checks are requested.
+    def _swapped_cfg_open(req, *, timeout=30.0):
+        url = req if isinstance(req, str) else req.full_url
+        if url.endswith(f"/blobs/{cfg_arm}"):
+            return _Resp({"os": "linux", "architecture": "amd64", "config": {"Labels": {}}})
+        return _make_urlopen()(req, timeout=timeout)
+
+    with (
+        patch.object(build_oci_image, "_urlopen", side_effect=_swapped_cfg_open),
+        pytest.raises(RuntimeError, match="arm64 manifest config declares linux/amd64"),
     ):
         build_oci_image.verify_public_images(names=["agent"], tag="0.6.0", require_all_arches=True)
 
