@@ -912,6 +912,37 @@ def test_merge_planned_images_enforces_immutable_version_tags(tmp_path):
         )
     mock_run.assert_not_called()
 
+    # Source index carrying an extra unexpected runnable platform must be rejected
+    # before writing any immutable tag.
+    def _extra_platform_open(req, *, timeout=30.0):
+        url = req if isinstance(req, str) else req.full_url
+        if url.endswith(f"/manifests/{idx_amd}"):
+            return _IndexResp(
+                {
+                    "manifests": [
+                        {
+                            "digest": leaf_amd,
+                            "platform": {"os": "linux", "architecture": "amd64"},
+                        },
+                        {
+                            "digest": other_leaf,
+                            "platform": {"os": "linux", "architecture": "arm64"},
+                        },
+                    ]
+                }
+            )
+        return _make_prepush_open()(req, timeout=timeout)
+
+    with (
+        patch.object(build_oci_image, "_urlopen", side_effect=_extra_platform_open),
+        patch.object(build_oci_image.subprocess, "run") as mock_run,
+        pytest.raises(RuntimeError, match="unexpected runnable platforms"),
+    ):
+        build_oci_image.merge_planned_images(
+            plan=plan, digest_dir=tmp_path, expected_revision="abc1234"
+        )
+    mock_run.assert_not_called()
+
     # Valid labels + Buildx attestation index -> succeeds and publishes all tags.
     with (
         patch.object(build_oci_image, "_urlopen", side_effect=_make_prepush_open()),
@@ -1060,6 +1091,38 @@ def test_verify_public_images_checks_arches_and_revision_labels():
         build_oci_image.verify_public_images(
             names=["agent"], tag="0.6.0", require_all_arches=True, expected_version="0.6.0"
         )
+
+    # Duplicate runnable arch descriptor in the published index must fail verification.
+    dup_arm = "sha256:" + "f" * 64
+
+    def _dup_arch_open(req, *, timeout=30.0):
+        url = req if isinstance(req, str) else req.full_url
+        if url.endswith("/manifests/0.6.0"):
+            return _Resp(
+                {
+                    "manifests": [
+                        {
+                            "digest": amd_digest,
+                            "platform": {"os": "linux", "architecture": "amd64"},
+                        },
+                        {
+                            "digest": dup_arm,
+                            "platform": {"os": "linux", "architecture": "arm64"},
+                        },
+                        {
+                            "digest": arm_digest,
+                            "platform": {"os": "linux", "architecture": "arm64"},
+                        },
+                    ]
+                }
+            )
+        return _make_urlopen()(req, timeout=timeout)
+
+    with (
+        patch.object(build_oci_image, "_urlopen", side_effect=_dup_arch_open),
+        pytest.raises(RuntimeError, match="duplicate linux/arm64"),
+    ):
+        build_oci_image.verify_public_images(names=["agent"], tag="0.6.0", require_all_arches=True)
 
 
 def test_filter_release_plan_tags_guards_latest_per_image():

@@ -740,20 +740,36 @@ def _validate_planned_source_digests(
         leaf = manifest
         leaf_digest = src_digest
         if isinstance(manifest.get("manifests"), list):
-            matching = [
-                entry.get("digest", "")
-                for entry in manifest["manifests"]
-                if isinstance(entry, dict)
-                and (entry.get("platform") or {}).get("os") == "linux"
-                and (entry.get("platform") or {}).get("architecture") == arch
-                and _DIGEST_RE.match(str(entry.get("digest", "")))
-            ]
+            matching: list[str] = []
+            unexpected_platforms: list[str] = []
+            for entry in manifest["manifests"]:
+                if not isinstance(entry, dict):
+                    continue
+                plat = entry.get("platform") or {}
+                entry_os = str(plat.get("os") or "").strip().lower()
+                entry_arch = str(plat.get("architecture") or "").strip().lower()
+                # Ignore BuildKit provenance / SBOM attestation descriptors.
+                if entry_os == "unknown" and entry_arch == "unknown":
+                    continue
+                if (
+                    entry_os == "linux"
+                    and entry_arch == arch
+                    and _DIGEST_RE.match(str(entry.get("digest", "")))
+                ):
+                    matching.append(str(entry["digest"]))
+                else:
+                    unexpected_platforms.append(f"{entry_os or '?'}/{entry_arch or '?'}")
+            if unexpected_platforms:
+                raise RuntimeError(
+                    f"Planned source digest {host}/{repo}@{src_digest} ({arch}) contains "
+                    f"unexpected runnable platforms: {unexpected_platforms}"
+                )
             if len(matching) != 1:
                 raise RuntimeError(
                     f"Planned source digest {host}/{repo}@{src_digest} must contain exactly one "
                     f"linux/{arch} manifest (found {len(matching)})"
                 )
-            leaf_digest = str(matching[0])
+            leaf_digest = matching[0]
             sub_url = (
                 f"https://{host}/v2/{repo}/manifests/{urllib.parse.quote(leaf_digest, safe=':')}"
             )
@@ -1043,14 +1059,23 @@ def verify_public_images(
                     raise RuntimeError("expected a multi-arch OCI manifest index")
                 by_arch: dict[str, str] = {}
                 for entry in entries:
-                    if (
-                        isinstance(entry, dict)
-                        and (entry.get("platform") or {}).get("os") == "linux"
-                    ):
-                        arch = (entry.get("platform") or {}).get("architecture")
-                        digest = entry.get("digest", "")
-                        if arch in REQUIRED_ARCHES and _DIGEST_RE.match(digest):
-                            by_arch[arch] = digest
+                    if not isinstance(entry, dict):
+                        continue
+                    plat = entry.get("platform") or {}
+                    entry_os = str(plat.get("os") or "").strip().lower()
+                    entry_arch = str(plat.get("architecture") or "").strip().lower()
+                    if entry_os == "unknown" and entry_arch == "unknown":
+                        continue
+                    if entry_os != "linux" or entry_arch not in REQUIRED_ARCHES:
+                        raise RuntimeError(
+                            f"unexpected runnable platform {entry_os or '?'}/{entry_arch or '?'}"
+                        )
+                    digest = str(entry.get("digest", ""))
+                    if not _DIGEST_RE.match(digest):
+                        raise RuntimeError(f"invalid digest for linux/{entry_arch}: {digest!r}")
+                    if entry_arch in by_arch:
+                        raise RuntimeError(f"duplicate linux/{entry_arch} manifest in index")
+                    by_arch[entry_arch] = digest
                 missing_arches = [a for a in REQUIRED_ARCHES if a not in by_arch]
                 if missing_arches:
                     raise RuntimeError(f"missing required architectures: {missing_arches}")
