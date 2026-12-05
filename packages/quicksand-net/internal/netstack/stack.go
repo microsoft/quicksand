@@ -25,7 +25,12 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
 
-const defaultNICID tcpip.NICID = 1
+const (
+	defaultNICID                tcpip.NICID = 1
+	maxCanceledForwardInstances             = 256
+)
+
+var ErrForwardInstanceCanceled = errors.New("forward instance canceled")
 
 // EngineOptions allows overriding host dialer, resolver, and custom channel endpoint in tests.
 type EngineOptions struct {
@@ -47,11 +52,13 @@ type Engine struct {
 	Ingress       *IngressManager
 	Control       *ControlServer
 
-	stateMu        sync.Mutex
-	lastMutationID string
-	closeOnce      sync.Once
-	baseCtx        context.Context
-	cancel         context.CancelFunc
+	stateMu           sync.Mutex
+	lastMutationID    string
+	canceledInstances map[string]struct{}
+	canceledOrder     []string
+	closeOnce         sync.Once
+	baseCtx           context.Context
+	cancel            context.CancelFunc
 }
 
 func randomInstancePrefix() string {
@@ -356,10 +363,40 @@ func (e *Engine) ApplyState(update StateUpdate) (StateSnapshot, error) {
 	return e.stateSnapshotLocked(), nil
 }
 
+func (e *Engine) recordCanceledInstanceLocked(instanceID string) {
+	if instanceID == "" {
+		return
+	}
+	if e.canceledInstances == nil {
+		e.canceledInstances = make(map[string]struct{})
+	}
+	if _, exists := e.canceledInstances[instanceID]; exists {
+		return
+	}
+	if len(e.canceledOrder) >= maxCanceledForwardInstances {
+		evict := e.canceledOrder[0]
+		e.canceledOrder = e.canceledOrder[1:]
+		delete(e.canceledInstances, evict)
+	}
+	e.canceledInstances[instanceID] = struct{}{}
+	e.canceledOrder = append(e.canceledOrder, instanceID)
+}
+
 // AddForward adds a single user Host->Guest or Guest->Host forward.
 func (e *Engine) AddForward(spec ForwardSpec) (ForwardSpec, error) {
+	if spec.InstanceID != "" {
+		if err := validateOpaqueToken("instance_id", spec.InstanceID); err != nil {
+			return ForwardSpec{}, err
+		}
+	}
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
+
+	if spec.InstanceID != "" {
+		if _, canceled := e.canceledInstances[spec.InstanceID]; canceled {
+			return ForwardSpec{}, fmt.Errorf("%w: %q", ErrForwardInstanceCanceled, spec.InstanceID)
+		}
+	}
 
 	dir, err := normalizeForwardDirection(spec.Direction)
 	if err != nil {
@@ -400,10 +437,27 @@ func (e *Engine) RemoveForward(id string) error {
 }
 
 // RemoveForwardIfInstance removes a user forward (either direction) by ID,
-// requiring its sidecar-issued InstanceID to match when instanceID is non-empty.
+// requiring its sidecar-issued or client-supplied InstanceID to match when
+// instanceID is non-empty. Recording instanceID as canceled even on 404 fences
+// any delayed POST /forwards carrying that instanceID.
 func (e *Engine) RemoveForwardIfInstance(id, instanceID string) error {
+	if id == "" {
+		return ErrForwardNotFound
+	}
+	if err := ValidateForwardID(id); err != nil {
+		return err
+	}
+	if instanceID != "" {
+		if err := validateOpaqueToken("instance_id", instanceID); err != nil {
+			return err
+		}
+	}
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
+
+	if instanceID != "" {
+		e.recordCanceledInstanceLocked(instanceID)
+	}
 
 	if err := e.Ingress.RemoveIfInstance(id, instanceID); err == nil {
 		return nil

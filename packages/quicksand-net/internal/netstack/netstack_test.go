@@ -2391,6 +2391,10 @@ func TestHTTPProxyProgressingUploadKeepAliveReuseAndDialErrorDrain(t *testing.T)
 
 	// 2. Reused keep-alive connection after idle gap > httpBodyIdleTimeout must still get
 	//    the full httpResponseHeaderTimeout without spurious retry or timeout.
+	waitC1 := time.Now().Add(2 * time.Second)
+	for len(h.engine.Egress.tcpSem) != 0 && time.Now().Before(waitC1) {
+		time.Sleep(10 * time.Millisecond)
+	}
 	c2, err := h.guestDialTCP(fakeIP, 80)
 	if err != nil {
 		t.Fatalf("dial keep-alive: %v", err)
@@ -2613,7 +2617,34 @@ func TestMutationIDEchoAndClientInstanceIDAndPerBootPrefix(t *testing.T) {
 		t.Fatalf("expected exact instance_id delete to succeed, got %v", err)
 	}
 
-	// 3. Per-boot random instance prefixes differ across independent sidecar instances.
+	// 3. Removing a non-existent forward with an instance_id fences delayed POSTs carrying that instance_id.
+	if err := h1.engine.RemoveForwardIfInstance("delayed-fwd", "qs-inst-fenced"); !errors.Is(err, ErrForwardNotFound) {
+		t.Fatalf("expected ErrForwardNotFound on fencing delete, got %v", err)
+	}
+	if _, err := h1.engine.AddForward(ForwardSpec{
+		ID:         "delayed-fwd",
+		InstanceID: "qs-inst-fenced",
+		Direction:  ForwardHostToGuest,
+		Protocol:   "tcp",
+		HostAddr:   "127.0.0.1",
+		HostPort:   0,
+		GuestPort:  8082,
+	}); !errors.Is(err, ErrForwardInstanceCanceled) {
+		t.Fatalf("expected ErrForwardInstanceCanceled for delayed POST with fenced instance_id, got %v", err)
+	}
+	if _, err := h1.engine.AddForward(ForwardSpec{
+		ID:         "delayed-fwd",
+		InstanceID: "qs-inst-fresh",
+		Direction:  ForwardHostToGuest,
+		Protocol:   "tcp",
+		HostAddr:   "127.0.0.1",
+		HostPort:   0,
+		GuestPort:  8082,
+	}); err != nil {
+		t.Fatalf("expected fresh instance_id for same forward ID to succeed, got %v", err)
+	}
+
+	// 4. Per-boot random instance prefixes differ across independent sidecar instances.
 	a1, err := h1.engine.AddForward(ForwardSpec{ID: "boot-check", Direction: ForwardHostToGuest, Protocol: "tcp", HostAddr: "127.0.0.1", HostPort: 0, GuestPort: 8081})
 	if err != nil {
 		t.Fatalf("h1 AddForward: %v", err)

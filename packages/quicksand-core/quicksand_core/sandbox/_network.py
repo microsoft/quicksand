@@ -122,8 +122,13 @@ class _ScopedMutation(Generic[_T, _H]):
 class EgressController:
     """Live outbound firewall controller (``sb.network.egress``)."""
 
-    def __init__(self, require_netstack: Callable[[], HostNetStack]) -> None:
+    def __init__(
+        self,
+        require_netstack: Callable[[], HostNetStack],
+        current_netstack: Callable[[], HostNetStack | None],
+    ) -> None:
         self._require_netstack = require_netstack
+        self._current_netstack = current_netstack
 
     def _add(self, rule: Egress) -> _ScopedMutation[Egress, tuple[object, HostNetStack]]:
         async def _apply(scoped: bool) -> tuple[Egress, tuple[object, HostNetStack]]:
@@ -133,7 +138,7 @@ class EgressController:
 
         async def _revert(entry: tuple[object, HostNetStack]) -> None:
             token, owner = entry
-            if self._require_netstack() is not owner:
+            if self._current_netstack() is not owner:
                 return
             await owner.remove_rule_token(token, defer_on_error=True)
 
@@ -182,8 +187,13 @@ class EgressController:
 class IngressController:
     """Live inbound caller-CIDR firewall controller (``sb.network.ingress``)."""
 
-    def __init__(self, require_netstack: Callable[[], HostNetStack]) -> None:
+    def __init__(
+        self,
+        require_netstack: Callable[[], HostNetStack],
+        current_netstack: Callable[[], HostNetStack | None],
+    ) -> None:
         self._require_netstack = require_netstack
+        self._current_netstack = current_netstack
 
     def _add(self, rule: Ingress) -> _ScopedMutation[Ingress, tuple[object, HostNetStack]]:
         async def _apply(scoped: bool) -> tuple[Ingress, tuple[object, HostNetStack]]:
@@ -193,7 +203,7 @@ class IngressController:
 
         async def _revert(entry: tuple[object, HostNetStack]) -> None:
             token, owner = entry
-            if self._require_netstack() is not owner:
+            if self._current_netstack() is not owner:
                 return
             await owner.remove_rule_token(token, defer_on_error=True)
 
@@ -238,12 +248,17 @@ class IngressController:
 class ForwardsController:
     """Live host <-> guest port forwarding controller (``sb.network.forwards``)."""
 
-    def __init__(self, require_netstack: Callable[[], HostNetStack]) -> None:
+    def __init__(
+        self,
+        require_netstack: Callable[[], HostNetStack],
+        current_netstack: Callable[[], HostNetStack | None],
+    ) -> None:
         self._require_netstack = require_netstack
+        self._current_netstack = current_netstack
 
     def _bind(self, binding: ForwardBinding, owner: HostNetStack) -> ForwardBinding:
         async def _close_binding(forward_id: str, token: object | None) -> None:
-            if self._require_netstack() is not owner:
+            if self._current_netstack() is not owner:
                 return
             await owner.remove_forward_token(forward_id, token, missing_ok=True)
 
@@ -294,7 +309,7 @@ class ForwardsController:
 
         async def _revert(entry: tuple[ForwardBinding, HostNetStack]) -> None:
             added, owner = entry
-            if self._require_netstack() is not owner:
+            if self._current_netstack() is not owner:
                 return
             await owner.remove_forward_token(
                 added.id, added._token, missing_ok=True, defer_on_error=True
@@ -330,9 +345,16 @@ class NetworkController:
 
     def __init__(self, sandbox: _SandboxProtocol) -> None:
         self._sandbox = sandbox
-        self.egress = EgressController(self._require_netstack)
-        self.ingress = IngressController(self._require_netstack)
-        self.forwards = ForwardsController(self._require_netstack)
+        self.egress = EgressController(self._require_netstack, self._current_netstack)
+        self.ingress = IngressController(self._require_netstack, self._current_netstack)
+        self.forwards = ForwardsController(self._require_netstack, self._current_netstack)
+
+    def _current_netstack(self) -> HostNetStack | None:
+        if not self._sandbox.config.network.enabled:
+            return None
+        if self._sandbox._netstack is None or not self._sandbox.is_running:
+            return None
+        return self._sandbox._netstack
 
     def _require_netstack(self) -> HostNetStack:
         if not self._sandbox.config.network.enabled:

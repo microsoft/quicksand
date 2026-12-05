@@ -268,7 +268,7 @@ func writeDecodeError(w http.ResponseWriter, err error) {
 
 func writeEngineError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, ErrStalePolicyGeneration), errors.Is(err, ErrForwardIDExists):
+	case errors.Is(err, ErrStalePolicyGeneration), errors.Is(err, ErrForwardIDExists), errors.Is(err, ErrForwardInstanceCanceled):
 		writeJSONError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, ErrForwardNotFound):
 		writeJSONError(w, http.StatusNotFound, err.Error())

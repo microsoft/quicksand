@@ -14,6 +14,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Sequence
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -1865,3 +1866,180 @@ class TestHostNetStackLive:
             if stack2 is not None:
                 stack2.stop()
             stack1.stop()
+
+    @pytest.mark.asyncio
+    async def test_round6_stale_remove_stop_in_scope_delayed_fence_inflight_and_bg_retry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        binary = _require_net_binary()
+        sb = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work", binary_path=binary)
+        stack.start()
+        try:
+            sb._netstack = stack
+            sb._is_running = True
+            monkeypatch.setattr(type(sb._process_manager), "is_running", property(lambda _s: True))
+            assert stack._client is not None
+            other_client = NetStackClient(
+                stack._client.base_url.removeprefix("http://"), stack._token
+            )
+
+            # 1. Removing a stale ForwardBinding raises KeyError WITHOUT marking policy
+            #    uncertain or queueing a spurious pending rollback.
+            b1 = await sb.network.forwards.add(Forward(Host(0), Guest(8101), id="stale-check"))
+            await sb.network.forwards.remove("stale-check")
+            b2 = await sb.network.forwards.add(Forward(Host(0), Guest(8102), id="stale-check"))
+            with pytest.raises(KeyError, match="stale-check"):
+                await sb.network.forwards.remove(b1)
+            assert stack._needs_sync is False
+            assert len(stack._pending_rollbacks) == 0
+            assert sb.network.policy == NetworkPolicy.MOUNTS_ONLY
+            await b2.close()
+
+            # 2. Delayed POST /forwards arriving after rollback DELETE (404) is fenced by
+            #    the sidecar with 409 Conflict and cannot resurrect the canceled forward.
+            real_add = stack._client.add_forward
+            captured_post: list[tuple[Forward, str | None]] = []
+
+            async def _delay_post(fwd, *, instance_id=None):
+                captured_post.append((fwd, instance_id))
+                raise httpx.ReadError("timed out before reaching sidecar")
+
+            monkeypatch.setattr(stack._client, "add_forward", _delay_post)
+            with pytest.raises(httpx.ReadError):
+                async with sb.network.forwards.add(Forward(Host(0), Guest(8103), id="delayed-f")):
+                    pytest.fail("body must not run when add_forward times out")
+            monkeypatch.setattr(stack._client, "add_forward", real_add)
+            assert len(captured_post) == 1
+            delayed_fwd, delayed_inst = captured_post[0]
+            assert delayed_inst is not None
+            with pytest.raises(NetStackHTTPError) as exc_info:
+                await other_client.add_forward(delayed_fwd, instance_id=delayed_inst)
+            assert exc_info.value.status_code == 409
+            assert await other_client.list_forwards() == []
+
+            # 3. Delayed clear_forwards() committing between two refreshes preserves outer
+            #    scoped rule ownership so scope exit still removes the outer rule cleanly.
+            real_put = stack._client.put_state
+            delayed_clear: list[
+                tuple[NetworkPolicy, int, Sequence[Forward] | None, str | None]
+            ] = []
+
+            async with sb.network.egress.allow("outer-keep.example", ports=443):
+                await sb.network.forwards.add(Forward(Host(0), Guest(8104), id="tmp-clr"))
+
+                async def _delay_clear(policy, *, generation, forwards=None, mutation_id=None):
+                    delayed_clear.append((policy, generation, forwards, mutation_id))
+                    raise httpx.ReadError("clear_forwards delayed in flight")
+
+                monkeypatch.setattr(stack._client, "put_state", _delay_clear)
+                with pytest.raises(httpx.ReadError):
+                    await sb.network.forwards.clear()
+                monkeypatch.setattr(stack._client, "put_state", real_put)
+
+                # First refresh sees older generation (before delayed clear arrives).
+                await sb.network.refresh()
+                # Now deliver the delayed clear_forwards PUT to the sidecar.
+                pol, gen, fwds, mid = delayed_clear[0]
+                await other_client.put_state(pol, generation=gen, forwards=fwds, mutation_id=mid)
+                # Second refresh observes the committed generation and retains outer rule token!
+                await sb.network.refresh()
+            assert await sb.network.egress.list() == []
+
+            # 3b. Delayed undo PUT that commits right before retry's PUT (yielding 409)
+            #     also preserves outer scoped rule ownership on subsequent sync.
+            delayed_undo: list[tuple[NetworkPolicy, int, Sequence[Forward] | None, str | None]] = []
+            undo_stage = {"n": 0}
+
+            async with sb.network.egress.allow("outer-undo.example", ports=443):
+
+                async def _undo_race_put(policy, *, generation, forwards=None, mutation_id=None):
+                    if any("inner-race.example" in r.domains for r in policy.egress):
+                        await real_put(
+                            policy,
+                            generation=generation,
+                            forwards=forwards,
+                            mutation_id=mutation_id,
+                        )
+                        raise httpx.ReadError("inner enter committed then timed out")
+                    undo_stage["n"] += 1
+                    if undo_stage["n"] == 1:
+                        delayed_undo.append((policy, generation, forwards, mutation_id))
+                        raise httpx.ReadError("undo attempt 1 delayed in flight")
+                    if undo_stage["n"] == 2:
+                        # Deliver delayed undo attempt 1 right before attempt 2 runs -> 409!
+                        pol1, gen1, fwds1, mid1 = delayed_undo[0]
+                        await other_client.put_state(
+                            pol1, generation=gen1, forwards=fwds1, mutation_id=mid1
+                        )
+                    return await real_put(
+                        policy,
+                        generation=generation,
+                        forwards=forwards,
+                        mutation_id=mutation_id,
+                    )
+
+                monkeypatch.setattr(stack._client, "put_state", _undo_race_put)
+                with pytest.raises(httpx.ReadError):
+                    async with sb.network.egress.allow("inner-race.example", ports=443):
+                        pytest.fail("inner body must not run")
+                # Force retry of the pending undo -> triggers stage 2 (409) and subsequent sync!
+                await sb.network.refresh()
+                monkeypatch.setattr(stack._client, "put_state", real_put)
+            assert await sb.network.egress.list() == []
+
+            # 4. Cancelled __aenter__ with a transient removal failure drains automatically
+            #    in the background without requiring any subsequent sb.network.* call.
+            entered_put = asyncio.Event()
+            release_put = asyncio.Event()
+            fail_first_removal = {"armed": True}
+
+            async def _cancel_then_flaky_remove(
+                policy, *, generation, forwards=None, mutation_id=None
+            ):
+                if any("bg-retry.example" in r.domains for r in policy.egress):
+                    res = await real_put(
+                        policy, generation=generation, forwards=forwards, mutation_id=mutation_id
+                    )
+                    entered_put.set()
+                    await release_put.wait()
+                    return res
+                if fail_first_removal["armed"]:
+                    fail_first_removal["armed"] = False
+                    raise httpx.ReadError("transient removal failure after cancel")
+                return await real_put(
+                    policy, generation=generation, forwards=forwards, mutation_id=mutation_id
+                )
+
+            monkeypatch.setattr(stack._client, "put_state", _cancel_then_flaky_remove)
+
+            async def _cancelled_scope() -> None:
+                async with sb.network.egress.allow("bg-retry.example", ports=443):
+                    pytest.fail("body must not run after cancel")
+
+            task = asyncio.create_task(_cancelled_scope())
+            await asyncio.wait_for(entered_put.wait(), timeout=5.0)
+            task.cancel()
+            await asyncio.sleep(0.02)
+            release_put.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            # Poll sidecar directly (without calling any sb.network.* method) to prove
+            # the background retry task drained the temporary rule autonomously.
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                snap = await other_client.get_state()
+                if not snap.policy.egress:
+                    break
+                await asyncio.sleep(0.05)
+            assert (await other_client.get_state()).policy.egress == ()
+            monkeypatch.setattr(stack._client, "put_state", real_put)
+
+            # 5. Stopping the sandbox inside a scope must NOT mask the body's exception.
+            with pytest.raises(ValueError, match="body boom"):
+                async with sb.network.egress.allow("stop-inside.example", ports=443):
+                    sb._is_running = False
+                    raise ValueError("body boom")
+        finally:
+            stack.stop()

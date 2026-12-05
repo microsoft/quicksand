@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	ProtocolVersion          = 2
+	ProtocolVersion          = 3
 	MaxPolicyJSONBytes       = 4 << 20 // 4 MiB (shared across startup and live updates)
 	DefaultGuestIP           = "10.0.2.15"
 	DefaultGatewayIP         = "10.0.2.2"
