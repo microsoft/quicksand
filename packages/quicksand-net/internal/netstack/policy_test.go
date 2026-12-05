@@ -1239,7 +1239,7 @@ func TestPrefixAndResolvedInShadowingInDNSAndDomain(t *testing.T) {
 	}
 
 	// 4. Single-family 0.0.0.0/0 deny shadows IPv4-only resolved_in and NAT64 well-known resolved_in,
-	//    but NOT IPv6 loopback ::1/128 or public IPv6 2606:2800::/32.
+	//    but NOT IPv6 loopback (::1/128, ::/127, ::/104) or public IPv6 2606:2800::/32.
 	peV4Only, err := NewPolicyEngine(PolicyConfig{
 		Egress: []EgressRule{
 			{CIDRs: []string{"0.0.0.0/0"}, Action: "deny"},
@@ -1247,6 +1247,8 @@ func TestPrefixAndResolvedInShadowingInDNSAndDomain(t *testing.T) {
 			{Domains: []string{"nat64.example"}, ResolvedIn: []string{"64:ff9b::/96"}, Action: "allow", Ports: []int{443}},
 			{Domains: []string{"v6.example"}, ResolvedIn: []string{"2606:2800::/32"}, Action: "allow", Ports: []int{443}},
 			{Domains: []string{"v6loop.internal"}, ResolvedIn: []string{"::1/128"}, Action: "allow", Ports: []int{443}},
+			{Domains: []string{"v6loop127.internal"}, ResolvedIn: []string{"::/127"}, Action: "allow", Ports: []int{443}},
+			{Domains: []string{"v6loop104.internal"}, ResolvedIn: []string{"::/104"}, Action: "allow", Ports: []int{443}},
 		},
 	})
 	if err != nil {
@@ -1260,12 +1262,67 @@ func TestPrefixAndResolvedInShadowingInDNSAndDomain(t *testing.T) {
 			t.Errorf("expected EvaluateDomain(%s) DENIED by 0.0.0.0/0", shadowed)
 		}
 	}
-	for _, surviving := range []string{"v6.example", "v6loop.internal"} {
+	for _, surviving := range []string{"v6.example", "v6loop.internal", "v6loop127.internal", "v6loop104.internal"} {
 		if !peV4Only.EvaluateDNS(surviving).Allowed {
 			t.Errorf("expected EvaluateDNS(%s) to survive 0.0.0.0/0 deny", surviving)
 		}
 		if !peV4Only.EvaluateDomain(surviving, "tcp", 443).Allowed {
 			t.Errorf("expected EvaluateDomain(%s) to survive 0.0.0.0/0 deny", surviving)
 		}
+	}
+
+	// 5. ::/127 CIDR allow after deny("0.0.0.0/0") preserves HasEarlierCIDRAllow / HasUninspectedCIDRAllow.
+	peV6LoopCIDR, err := NewPolicyEngine(PolicyConfig{
+		Egress: []EgressRule{
+			{CIDRs: []string{"0.0.0.0/0"}, Action: "deny"},
+			{CIDRs: []string{"::/127"}, Action: "allow"},
+			{Domains: []string{"v6loop.internal"}, Action: "deny"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine v6loop CIDR: %v", err)
+	}
+	v6LoopDom := peV6LoopCIDR.EvaluateDomain("v6loop.internal", "tcp", 443)
+	if v6LoopDom.Allowed || !v6LoopDom.HasEarlierCIDRAllow || !v6LoopDom.HasUninspectedCIDRAllow {
+		t.Errorf("expected ::/127 CIDR allow to stay unshadowed in EvaluateDomain, got %+v", v6LoopDom)
+	}
+
+	// 6. Unmatched domains must return default egress deny (RuleIndex=-1), not unrelated target/CIDR deny rules,
+	//    and shadowed rules must attribute the exact overlapping-port deny rule.
+	peAttr, err := NewPolicyEngine(PolicyConfig{
+		Egress: []EgressRule{
+			{Targets: []string{"lan"}, Action: "deny"},
+			{CIDRs: []string{"10.0.0.0/8"}, Action: "deny", Ports: []int{80}},
+			{CIDRs: []string{"10.0.0.0/8"}, Action: "deny", Ports: []int{443}},
+			{Domains: []string{"example.com"}, Action: "allow"},
+			{Domains: []string{"svc.internal"}, ResolvedIn: []string{"10.0.0.0/8"}, Action: "allow", Ports: []int{443}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine attribution: %v", err)
+	}
+	if d := peAttr.EvaluateDNS("unlisted.example"); d.Allowed || d.RuleIndex != -1 || d.Reason != "default egress deny" {
+		t.Errorf("expected default egress deny for unlisted.example DNS, got %+v", d)
+	}
+	if d := peAttr.EvaluateDomain("unlisted.example", "tcp", 443); d.Allowed || d.RuleIndex != -1 || d.Reason != "default egress deny" {
+		t.Errorf("expected default egress deny for unlisted.example Domain, got %+v", d)
+	}
+	// svc.internal (port 443, resolved_in=10.0.0.0/8) is shadowed by rule 0 (deny LAN) and rule 2 (port 443);
+	// rule 1 (port 80) does NOT overlap port 443. Check pure CIDR port-disjoint attribution as well.
+	pePortAttr, err := NewPolicyEngine(PolicyConfig{
+		Egress: []EgressRule{
+			{CIDRs: []string{"10.0.0.0/8"}, Action: "deny", Ports: []int{80}},
+			{CIDRs: []string{"10.0.0.0/8"}, Action: "deny", Ports: []int{443}},
+			{Domains: []string{"svc.internal"}, ResolvedIn: []string{"10.0.0.0/8"}, Action: "allow", Ports: []int{443}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine port attribution: %v", err)
+	}
+	if d := pePortAttr.EvaluateDNS("svc.internal"); d.Allowed || d.RuleIndex != 1 {
+		t.Errorf("expected EvaluateDNS(svc.internal) attributed to rule 1 (port 443), got %+v", d)
+	}
+	if d := pePortAttr.EvaluateDomain("svc.internal", "tcp", 443); d.Allowed || d.RuleIndex != 1 {
+		t.Errorf("expected EvaluateDomain(svc.internal) attributed to rule 1 (port 443), got %+v", d)
 	}
 }

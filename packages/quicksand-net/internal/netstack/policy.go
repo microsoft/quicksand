@@ -1011,7 +1011,8 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 
 	type protoCoverage struct {
 		allDenied   bool
-		deniedPorts map[uint16]struct{}
+		allDenyIdx  int
+		deniedPorts map[uint16]int // port -> earliest deny rule index
 	}
 	type denyPrefixEntry struct {
 		prefix    netip.Prefix
@@ -1027,6 +1028,13 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 		allV6Denies    [2]protoCoverage
 		deniedPrefixes []denyPrefixEntry
 	)
+	for i := 0; i < 2; i++ {
+		domainDenies[i].allDenyIdx = -1
+		publicDenies[i].allDenyIdx = -1
+		lanDenies[i].allDenyIdx = -1
+		allV4Denies[i].allDenyIdx = -1
+		allV6Denies[i].allDenyIdx = -1
+	}
 	protosFor := func(proto string) []int {
 		switch proto {
 		case "tcp":
@@ -1037,70 +1045,144 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 			return []int{0, 1}
 		}
 	}
-	addDenyProtoPorts := func(covs *[2]protoCoverage, proto string, ports map[uint16]struct{}) {
+	minIdx := func(a, b int) int {
+		if a < 0 {
+			return b
+		}
+		if b < 0 || a < b {
+			return a
+		}
+		return b
+	}
+	addDenyProtoPorts := func(covs *[2]protoCoverage, proto string, ports map[uint16]struct{}, ruleIdx int) {
 		for _, pidx := range protosFor(proto) {
 			cov := &covs[pidx]
-			if cov.allDenied {
+			if len(ports) == 0 {
+				if !cov.allDenied || ruleIdx < cov.allDenyIdx {
+					cov.allDenied = true
+					cov.allDenyIdx = ruleIdx
+					for p, idx := range cov.deniedPorts {
+						if idx >= ruleIdx {
+							delete(cov.deniedPorts, p)
+						}
+					}
+					if len(cov.deniedPorts) == 0 {
+						cov.deniedPorts = nil
+					}
+				}
 				continue
 			}
-			if len(ports) == 0 {
-				cov.allDenied = true
-				cov.deniedPorts = nil
+			if cov.allDenied && ruleIdx >= cov.allDenyIdx {
 				continue
 			}
 			if cov.deniedPorts == nil {
-				cov.deniedPorts = make(map[uint16]struct{}, len(ports))
+				cov.deniedPorts = make(map[uint16]int, len(ports))
 			}
 			for p := range ports {
-				cov.deniedPorts[p] = struct{}{}
+				if cur, ok := cov.deniedPorts[p]; !ok || ruleIdx < cur {
+					cov.deniedPorts[p] = ruleIdx
+				}
 			}
-			if len(cov.deniedPorts) == 65535 {
+			if !cov.allDenied && len(cov.deniedPorts) == 65535 {
+				maxIdx := -1
+				for _, idx := range cov.deniedPorts {
+					if idx > maxIdx {
+						maxIdx = idx
+					}
+				}
 				cov.allDenied = true
-				cov.deniedPorts = nil
+				cov.allDenyIdx = maxIdx
+				for p, idx := range cov.deniedPorts {
+					if idx >= maxIdx {
+						delete(cov.deniedPorts, p)
+					}
+				}
+				if len(cov.deniedPorts) == 0 {
+					cov.deniedPorts = nil
+				}
 			}
 		}
 	}
-	addDeny := func(covs *[2]protoCoverage, r compiledRule) {
-		addDenyProtoPorts(covs, r.protocol, r.ports)
+	addDeny := func(covs *[2]protoCoverage, r compiledRule, ruleIdx int) {
+		addDenyProtoPorts(covs, r.protocol, r.ports, ruleIdx)
 	}
 	mergeCov := func(dst, src *[2]protoCoverage) {
 		for pidx := 0; pidx < 2; pidx++ {
 			d := &dst[pidx]
 			s := &src[pidx]
-			if d.allDenied {
-				continue
-			}
-			if s.allDenied {
+			if s.allDenied && (!d.allDenied || s.allDenyIdx < d.allDenyIdx) {
 				d.allDenied = true
-				d.deniedPorts = nil
-				continue
+				d.allDenyIdx = s.allDenyIdx
+				for p, idx := range d.deniedPorts {
+					if idx >= d.allDenyIdx {
+						delete(d.deniedPorts, p)
+					}
+				}
+				if len(d.deniedPorts) == 0 {
+					d.deniedPorts = nil
+				}
 			}
-			if len(s.deniedPorts) == 0 {
-				continue
+			for p, idx := range s.deniedPorts {
+				if d.allDenied && idx >= d.allDenyIdx {
+					continue
+				}
+				if d.deniedPorts == nil {
+					d.deniedPorts = make(map[uint16]int, len(s.deniedPorts))
+				}
+				if cur, ok := d.deniedPorts[p]; !ok || idx < cur {
+					d.deniedPorts[p] = idx
+				}
 			}
-			if d.deniedPorts == nil {
-				d.deniedPorts = make(map[uint16]struct{}, len(s.deniedPorts))
-			}
-			for p := range s.deniedPorts {
-				d.deniedPorts[p] = struct{}{}
-			}
-			if len(d.deniedPorts) == 65535 {
+			if !d.allDenied && len(d.deniedPorts) == 65535 {
+				maxIdx := -1
+				for _, idx := range d.deniedPorts {
+					if idx > maxIdx {
+						maxIdx = idx
+					}
+				}
 				d.allDenied = true
-				d.deniedPorts = nil
+				d.allDenyIdx = maxIdx
+				for p, idx := range d.deniedPorts {
+					if idx >= maxIdx {
+						delete(d.deniedPorts, p)
+					}
+				}
+				if len(d.deniedPorts) == 0 {
+					d.deniedPorts = nil
+				}
 			}
 		}
 	}
-	portDenied := func(cov *protoCoverage, p uint16) bool {
+	portDenyRule := func(cov *protoCoverage, p uint16) (int, bool) {
 		if cov == nil {
-			return false
+			return -1, false
+		}
+		if idx, ok := cov.deniedPorts[p]; ok {
+			if cov.allDenied {
+				return minIdx(idx, cov.allDenyIdx), true
+			}
+			return idx, true
 		}
 		if cov.allDenied {
-			return true
+			return cov.allDenyIdx, true
 		}
-		_, ok := cov.deniedPorts[p]
-		return ok
+		return -1, false
 	}
-	hasUncovered := func(r compiledRule, targetDenies *[2]protoCoverage) bool {
+	covMinIdx := func(cov *protoCoverage) int {
+		if cov == nil {
+			return -1
+		}
+		best := -1
+		if cov.allDenied {
+			best = cov.allDenyIdx
+		}
+		for _, idx := range cov.deniedPorts {
+			best = minIdx(best, idx)
+		}
+		return best
+	}
+	hasUncovered := func(r compiledRule, targetDenies *[2]protoCoverage) (bool, int) {
+		shadowIdx := -1
 		for _, pidx := range protosFor(r.protocol) {
 			dd := &domainDenies[pidx]
 			var td *protoCoverage
@@ -1110,18 +1192,49 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 			v4 := &allV4Denies[pidx]
 			v6 := &allV6Denies[pidx]
 
-			isPortBlocked := func(p uint16) bool {
-				return portDenied(dd, p) || portDenied(td, p) || (portDenied(v4, p) && portDenied(v6, p))
+			portBlockRule := func(p uint16) (int, bool) {
+				best := -1
+				blocked := false
+				if idx, ok := portDenyRule(dd, p); ok {
+					best = minIdx(best, idx)
+					blocked = true
+				}
+				if idx, ok := portDenyRule(td, p); ok {
+					best = minIdx(best, idx)
+					blocked = true
+				}
+				if idx4, ok4 := portDenyRule(v4, p); ok4 {
+					if idx6, ok6 := portDenyRule(v6, p); ok6 {
+						best = minIdx(best, minIdx(idx4, idx6))
+						blocked = true
+					}
+				}
+				return best, blocked
 			}
 			if len(r.ports) > 0 {
 				for p := range r.ports {
-					if !isPortBlocked(p) {
-						return true
+					idx, blocked := portBlockRule(p)
+					if !blocked {
+						return true, -1
 					}
+					shadowIdx = minIdx(shadowIdx, idx)
 				}
 				continue
 			}
-			if dd.allDenied || (td != nil && td.allDenied) || (v4.allDenied && v6.allDenied) {
+			allBlocked := false
+			if dd.allDenied {
+				shadowIdx = minIdx(shadowIdx, covMinIdx(dd))
+				allBlocked = true
+			}
+			if td != nil && td.allDenied {
+				shadowIdx = minIdx(shadowIdx, covMinIdx(td))
+				allBlocked = true
+			}
+			if v4.allDenied && v6.allDenied {
+				shadowIdx = minIdx(shadowIdx, minIdx(covMinIdx(v4), covMinIdx(v6)))
+				allBlocked = true
+			}
+			if allBlocked {
 				continue
 			}
 			v4v6Upper := len(v4.deniedPorts)
@@ -1140,38 +1253,35 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 				tdLen = len(td.deniedPorts)
 			}
 			if len(dd.deniedPorts)+tdLen+v4v6Upper < 65535 {
-				return true
+				return true, -1
 			}
 			for p := 1; p <= 65535; p++ {
-				if !isPortBlocked(uint16(p)) {
-					return true
+				idx, blocked := portBlockRule(uint16(p))
+				if !blocked {
+					return true, -1
 				}
+				shadowIdx = minIdx(shadowIdx, idx)
 			}
 		}
-		return false
+		return false, shadowIdx
 	}
 
 	firstDenyIdx := -1
 	recordDenyIdx := func(idx int) {
-		if idx >= 0 && (firstDenyIdx < 0 || idx < firstDenyIdx) {
-			firstDenyIdx = idx
-		}
+		firstDenyIdx = minIdx(firstDenyIdx, idx)
 	}
 	for i, r := range pe.egressRules {
 		matchesDomain := len(r.domains) > 0 && matchesAnyDomain(r.domains, host)
 		if !r.allow {
-			matched := false
 			if matchesDomain {
-				addDeny(&domainDenies, r)
-				matched = true
+				addDeny(&domainDenies, r, i)
+				recordDenyIdx(i)
 			}
 			if r.targetPublic {
-				addDeny(&publicDenies, r)
-				matched = true
+				addDeny(&publicDenies, r, i)
 			}
 			if r.targetLAN {
-				addDeny(&lanDenies, r)
-				matched = true
+				addDeny(&lanDenies, r, i)
 			}
 			for _, pref := range r.prefixes {
 				deniedPrefixes = append(deniedPrefixes, denyPrefixEntry{
@@ -1181,15 +1291,10 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 					ruleIndex: i,
 				})
 				if pref.Bits() == 0 && pref.Addr().Is4() {
-					addDeny(&allV4Denies, r)
-					matched = true
+					addDeny(&allV4Denies, r, i)
 				} else if pref.Bits() == 0 && pref.Addr().Is6() {
-					addDeny(&allV6Denies, r)
-					matched = true
+					addDeny(&allV6Denies, r, i)
 				}
-			}
-			if matched {
-				recordDenyIdx(i)
 			}
 			if domainDenies[0].allDenied && domainDenies[1].allDenied {
 				return Decision{Allowed: false, Reason: "matched egress deny rule", RuleIndex: firstDenyIdx}
@@ -1199,12 +1304,17 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 
 		if matchesDomain {
 			if len(r.resolvedIn) == 0 {
-				if hasUncovered(r, &publicDenies) {
+				if ok, shadowIdx := hasUncovered(r, &publicDenies); ok {
 					return Decision{Allowed: true, Reason: "matched egress allow rule", RuleIndex: i}
+				} else {
+					recordDenyIdx(shadowIdx)
 				}
 			} else {
+				ruleShadowIdx := -1
 				for _, allowP := range r.resolvedIn {
 					var prefixDenies [2]protoCoverage
+					prefixDenies[0].allDenyIdx = -1
+					prefixDenies[1].allDenyIdx = -1
 					if !isPrivatePrefixWithNAT64(allowP, pe.nat64Prefixes, pe.discoveredNAT64) &&
 						!isHostLoopbackPrefixWithNAT64(allowP, pe.nat64Prefixes, pe.discoveredNAT64) {
 						mergeCov(&prefixDenies, &publicDenies)
@@ -1214,21 +1324,31 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 					}
 					for _, dp := range deniedPrefixes {
 						if denyPrefixCoversAllowPrefix(dp.prefix, allowP, pe.nat64Prefixes, pe.discoveredNAT64) {
-							addDenyProtoPorts(&prefixDenies, dp.protocol, dp.ports)
-							recordDenyIdx(dp.ruleIndex)
+							addDenyProtoPorts(&prefixDenies, dp.protocol, dp.ports, dp.ruleIndex)
 						}
 					}
-					if hasUncovered(r, &prefixDenies) {
+					if ok, shadowIdx := hasUncovered(r, &prefixDenies); ok {
 						return Decision{Allowed: true, Reason: "matched egress allow rule", RuleIndex: i}
+					} else {
+						ruleShadowIdx = minIdx(ruleShadowIdx, shadowIdx)
 					}
 				}
+				recordDenyIdx(ruleShadowIdx)
 			}
 		}
-		if r.targetPublic && hasUncovered(r, &publicDenies) {
-			return Decision{Allowed: true, Reason: "matched egress allow rule", RuleIndex: i}
+		if r.targetPublic {
+			if ok, shadowIdx := hasUncovered(r, &publicDenies); ok {
+				return Decision{Allowed: true, Reason: "matched egress allow rule", RuleIndex: i}
+			} else {
+				recordDenyIdx(shadowIdx)
+			}
 		}
-		if r.targetLAN && hasUncovered(r, &lanDenies) {
-			return Decision{Allowed: true, Reason: "matched egress allow rule", RuleIndex: i}
+		if r.targetLAN {
+			if ok, shadowIdx := hasUncovered(r, &lanDenies); ok {
+				return Decision{Allowed: true, Reason: "matched egress allow rule", RuleIndex: i}
+			} else {
+				recordDenyIdx(shadowIdx)
+			}
 		}
 	}
 
@@ -1250,6 +1370,29 @@ func denyPrefixCoversAllowPrefix(denyP, allowP netip.Prefix, configured, discove
 	if !denyP.Addr().Is4() || !allowP.Addr().Is6() {
 		return false
 	}
+	// :: and ::1 are skipped by IPv4-compatible extraction in extractEmbeddedIPv4s,
+	// so if allowP contains and authorizes either address while denyP does not
+	// match it via any configured/discovered NAT64 embedding, denyP does not
+	// fully shadow allowP (e.g. allow("::/127") after deny("0.0.0.0/0")).
+	for _, special := range []netip.Addr{netip.IPv6Unspecified(), ipv6Loopback} {
+		if !allowP.Contains(special) {
+			continue
+		}
+		if !isHostLoopbackPrefixForAddrWithNAT64(allowP, special, configured, discovered) ||
+			!isPrivatePrefixForAddrWithNAT64(allowP, special, configured, discovered) {
+			continue
+		}
+		deniedSpecial := false
+		for _, e := range extractEmbeddedIPv4s(special, configured, discovered) {
+			if denyP.Contains(e.addr) {
+				deniedSpecial = true
+				break
+			}
+		}
+		if !deniedSpecial {
+			return false
+		}
+	}
 	// An IPv4 deny prefix matches IPv6 addresses via embedded IPv4 extraction
 	// (NAT64, 6to4, Teredo, IPv4-compatible excluding :: and ::1).
 	for _, ep := range extractEmbeddedIPv4Prefixes(allowP, configured, discovered) {
@@ -1260,11 +1403,8 @@ func denyPrefixCoversAllowPrefix(denyP, allowP netip.Prefix, configured, discove
 	if denyP.Bits() == 0 {
 		if (nat64WellKnown.Contains(allowP.Addr()) && allowP.Bits() >= nat64WellKnown.Bits()) ||
 			(sixToFour.Contains(allowP.Addr()) && allowP.Bits() >= sixToFour.Bits()) ||
-			(teredoPrefix.Contains(allowP.Addr()) && allowP.Bits() >= teredoPrefix.Bits()) {
-			return true
-		}
-		if ipv4Compat.Contains(allowP.Addr()) && allowP.Bits() >= ipv4Compat.Bits() &&
-			!isHostLoopbackPrefixWithNAT64(allowP, configured, discovered) {
+			(teredoPrefix.Contains(allowP.Addr()) && allowP.Bits() >= teredoPrefix.Bits()) ||
+			(ipv4Compat.Contains(allowP.Addr()) && allowP.Bits() >= ipv4Compat.Bits()) {
 			return true
 		}
 		for _, list := range [][]netip.Prefix{configured, discovered} {
@@ -1280,24 +1420,33 @@ func denyPrefixCoversAllowPrefix(denyP, allowP netip.Prefix, configured, discove
 
 func (pe *PolicyEngine) isAllowPrefixShadowedLocked(
 	allowP netip.Prefix,
-	deniedPublic bool,
-	deniedLAN bool,
+	publicDenyIdx int,
+	lanDenyIdx int,
 	deniedPrefixes []netip.Prefix,
+	deniedPrefixRuleIdx []int,
 ) (bool, int) {
-	if deniedPublic &&
+	best := -1
+	shadowed := false
+	record := func(idx int) {
+		if idx >= 0 && (best < 0 || idx < best) {
+			best = idx
+		}
+		shadowed = true
+	}
+	if publicDenyIdx >= 0 &&
 		!isPrivatePrefixWithNAT64(allowP, pe.nat64Prefixes, pe.discoveredNAT64) &&
 		!isHostLoopbackPrefixWithNAT64(allowP, pe.nat64Prefixes, pe.discoveredNAT64) {
-		return true, -1
+		record(publicDenyIdx)
 	}
-	if deniedLAN && isLANPrefixWithNAT64(allowP, pe.nat64Prefixes, pe.discoveredNAT64) {
-		return true, -1
+	if lanDenyIdx >= 0 && isLANPrefixWithNAT64(allowP, pe.nat64Prefixes, pe.discoveredNAT64) {
+		record(lanDenyIdx)
 	}
 	for idx, denyP := range deniedPrefixes {
 		if denyPrefixCoversAllowPrefix(denyP, allowP, pe.nat64Prefixes, pe.discoveredNAT64) {
-			return true, idx
+			record(deniedPrefixRuleIdx[idx])
 		}
 	}
-	return false, -1
+	return shadowed, best
 }
 
 // EvaluateDomain checks whether an outbound connection to (domain, proto, port)
@@ -1312,17 +1461,24 @@ func (pe *PolicyEngine) EvaluateDomain(domain, proto string, port uint16) Decisi
 	seenDomainDeny := false
 	hasEarlierCIDRAllow := false
 	hasUninspectedCIDRAllow := false
-	deniedPublic := false
-	deniedLAN := false
-	deniedAllV4 := false
-	deniedAllV6 := false
+	publicDenyIdx := -1
+	lanDenyIdx := -1
+	allV4DenyIdx := -1
+	allV6DenyIdx := -1
 	var deniedPrefixes []netip.Prefix
 	var deniedPrefixRuleIdx []int
 	firstDenyIdx := -1
-	recordDenyIdx := func(idx int) {
-		if idx >= 0 && (firstDenyIdx < 0 || idx < firstDenyIdx) {
-			firstDenyIdx = idx
+	minIdx := func(a, b int) int {
+		if a < 0 {
+			return b
 		}
+		if b < 0 || a < b {
+			return a
+		}
+		return b
+	}
+	recordDenyIdx := func(idx int) {
+		firstDenyIdx = minIdx(firstDenyIdx, idx)
 	}
 
 	for i, r := range pe.egressRules {
@@ -1342,35 +1498,43 @@ func (pe *PolicyEngine) EvaluateDomain(domain, proto string, port uint16) Decisi
 				}
 				seenDomainDeny = true
 			}
-			if r.targetPublic {
-				deniedPublic = true
-				recordDenyIdx(i)
+			if r.targetPublic && publicDenyIdx < 0 {
+				publicDenyIdx = i
 			}
-			if r.targetLAN {
-				deniedLAN = true
-				recordDenyIdx(i)
+			if r.targetLAN && lanDenyIdx < 0 {
+				lanDenyIdx = i
 			}
 			for _, pref := range r.prefixes {
 				deniedPrefixes = append(deniedPrefixes, pref)
 				deniedPrefixRuleIdx = append(deniedPrefixRuleIdx, i)
-				if pref.Bits() == 0 && pref.Addr().Is4() {
-					deniedAllV4 = true
-					recordDenyIdx(i)
-				} else if pref.Bits() == 0 && pref.Addr().Is6() {
-					deniedAllV6 = true
-					recordDenyIdx(i)
+				if pref.Bits() == 0 && pref.Addr().Is4() && allV4DenyIdx < 0 {
+					allV4DenyIdx = i
+				} else if pref.Bits() == 0 && pref.Addr().Is6() && allV6DenyIdx < 0 {
+					allV6DenyIdx = i
 				}
 			}
 			continue
 		}
 
-		allIPsDenied := deniedAllV4 && deniedAllV6
-		effectivePublic := r.targetPublic && !deniedPublic && !allIPsDenied
-		effectiveLAN := r.targetLAN && !deniedLAN && !allIPsDenied
+		allIPsDenyIdx := -1
+		if allV4DenyIdx >= 0 && allV6DenyIdx >= 0 {
+			allIPsDenyIdx = minIdx(allV4DenyIdx, allV6DenyIdx)
+		}
+		allIPsDenied := allIPsDenyIdx >= 0
+		effectivePublic := r.targetPublic && publicDenyIdx < 0 && !allIPsDenied
+		effectiveLAN := r.targetLAN && lanDenyIdx < 0 && !allIPsDenied
+		if r.targetPublic && !effectivePublic {
+			recordDenyIdx(minIdx(publicDenyIdx, allIPsDenyIdx))
+		}
+		if r.targetLAN && !effectiveLAN {
+			recordDenyIdx(minIdx(lanDenyIdx, allIPsDenyIdx))
+		}
 		effectivePrefixes := false
 		if len(r.prefixes) > 0 && !allIPsDenied {
 			for _, allowP := range r.prefixes {
-				shadowed, _ := pe.isAllowPrefixShadowedLocked(allowP, deniedPublic, deniedLAN, deniedPrefixes)
+				shadowed, _ := pe.isAllowPrefixShadowedLocked(
+					allowP, publicDenyIdx, lanDenyIdx, deniedPrefixes, deniedPrefixRuleIdx,
+				)
 				if !shadowed {
 					effectivePrefixes = true
 					break
@@ -1387,24 +1551,28 @@ func (pe *PolicyEngine) EvaluateDomain(domain, proto string, port uint16) Decisi
 
 		domainMatches := len(r.domains) > 0 && matchesAnyDomain(r.domains, host)
 		if domainMatches {
-			if len(r.resolvedIn) == 0 && (deniedPublic || allIPsDenied) {
+			if len(r.resolvedIn) == 0 && (publicDenyIdx >= 0 || allIPsDenied) {
+				recordDenyIdx(minIdx(publicDenyIdx, allIPsDenyIdx))
 				domainMatches = false
 			} else if len(r.resolvedIn) > 0 {
 				if allIPsDenied {
+					recordDenyIdx(allIPsDenyIdx)
 					domainMatches = false
 				} else {
 					anyReachable := false
+					ruleShadowIdx := -1
 					for _, allowP := range r.resolvedIn {
-						shadowed, dpPos := pe.isAllowPrefixShadowedLocked(allowP, deniedPublic, deniedLAN, deniedPrefixes)
+						shadowed, sIdx := pe.isAllowPrefixShadowedLocked(
+							allowP, publicDenyIdx, lanDenyIdx, deniedPrefixes, deniedPrefixRuleIdx,
+						)
 						if !shadowed {
 							anyReachable = true
 							break
 						}
-						if dpPos >= 0 {
-							recordDenyIdx(deniedPrefixRuleIdx[dpPos])
-						}
+						ruleShadowIdx = minIdx(ruleShadowIdx, sIdx)
 					}
 					if !anyReachable {
+						recordDenyIdx(ruleShadowIdx)
 						domainMatches = false
 					}
 				}

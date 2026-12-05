@@ -22,4 +22,6 @@ python -c "import quicksand_net; quicksand_net.build_binary()"
 
 ## License
 
-MIT
+`MIT AND Apache-2.0 AND BSD-3-Clause` (see `packages/quicksand-net/pyproject.toml`).
+
+The Python wrapper and Go entrypoint are licensed under MIT. Prebuilt wheels bundle Go standard library and third-party Go dependencies (including gVisor under Apache-2.0 and Go packages under BSD-3-Clause); see the bundled `licenses/` directory and `SOURCES.md` inside each wheel for full license texts and source attribution.

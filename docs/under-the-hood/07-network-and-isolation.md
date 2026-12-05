@@ -80,7 +80,7 @@ To keep a single sandbox from exhausting host sockets or file descriptors, `quic
 | Outbound UDP egress | 256 concurrent 5-tuples (30 s idle hold) | Packet dropped | `"UDP egress flow limit reached"` |
 | `Forward(Guest, Host)` | 128 concurrent TCP flows | TCP RST | `"guest forward flow limit reached"` |
 | Internal SMB mount (`10.0.2.100:445`) | 64 dedicated TCP flows | TCP RST | `"SMB forward flow limit reached"` |
-| Built-in DNS (`10.0.2.3:53`) | 64 concurrent workers | UDP `SERVFAIL` / TCP close | — |
+| Built-in DNS (`10.0.2.3:53`) | 64 concurrent workers / 64 TCP conns | `SERVFAIL` when busy; TCP `Accept()` backpressure | — |
 | Per ingress listener | 256 TCP conns / 256 UDP peer sessions | TCP close / UDP drop | `"ingress TCP connection limit reached"` / `"ingress UDP session limit reached"` |
 
 Note that host-side `quicksand-net` state (active policy rules, ingress listeners, and open host sockets) lives outside the QEMU VM, so `checkpoint()` / `revert()` (`savevm` / `loadvm`) does not roll it back; callers should re-apply `sb.network.update(...)` after reverting if policy changed since the checkpoint.
