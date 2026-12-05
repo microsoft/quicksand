@@ -610,7 +610,7 @@ class TestCrossArchResolutionAndSave:
         monkeypatch.setattr(image_resolver, "entry_points", lambda *, group: [fake_ep])
 
         resolved = ImageResolver().resolve("pypi://quicksand-custom", arch=other)
-        assert resolved.name == "custom"
+        assert resolved.name == "pypi://quicksand-custom==0.1.0"
         assert resolved.guest_arch == other
         assert resolved.source == "package"
         assert resolved.config is not None

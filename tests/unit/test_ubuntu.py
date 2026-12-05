@@ -86,7 +86,7 @@ class TestSymmetricContribSandboxes:
             ("0.6.0a1", "0.6.0a1"),
             ("0.6.0rc2", "0.6.0rc2"),
             ("0.6.0.post1", "0.6.0.post1"),
-            ("0.6.0.dev0", "latest"),
+            ("0.6.0.dev0", "0.6.0.dev0"),
             ("0.6.0+local", "latest"),
             ("0.0.0", "latest"),
             ("", "latest"),
@@ -97,6 +97,35 @@ class TestSymmetricContribSandboxes:
 
         expected = f"ghcr.io/microsoft/quicksand/agent:{expected_tag}"
         assert ghcr_image_ref("agent", version) == expected
+
+    def test_ghcr_image_ref_editable_dev_falls_back_to_latest(self, monkeypatch):
+        from quicksand_core import ghcr_image_ref
+
+        monkeypatch.setattr(
+            "quicksand_core.qemu.oci._is_editable_distribution",
+            lambda pkg: pkg == "quicksand-agent",
+        )
+        # Editable .devN checkout falls back to :latest; published .devN wheel pins to :0.6.0.dev0
+        assert (
+            ghcr_image_ref("agent", "0.6.0.dev0", package_name="quicksand-agent")
+            == "ghcr.io/microsoft/quicksand/agent:latest"
+        )
+        assert (
+            ghcr_image_ref("agent", "0.6.0.dev0", package_name="quicksand-cua")
+            == "ghcr.io/microsoft/quicksand/agent:0.6.0.dev0"
+        )
+        # Non-dev releases stay pinned even if editable
+        assert (
+            ghcr_image_ref("agent", "0.6.0", package_name="quicksand-agent")
+            == "ghcr.io/microsoft/quicksand/agent:0.6.0"
+        )
+
+    def test_incompatible_legacy_bundled_sandbox_raises_upgrade_hint(self):
+        from quicksand import _IncompatibleOptionalSandbox
+
+        stub = _IncompatibleOptionalSandbox("alpine", "quicksand-alpine", "AlpineSandbox")
+        with pytest.raises(ImportError, match=r"quick-sandbox\[alpine\]"):
+            stub()
 
     def test_all_six_contrib_sandboxes_and_reexports(self):
         import quicksand

@@ -95,16 +95,49 @@ class _MissingOptionalSandbox:
         return f"<{self._sandbox_type}: not installed>"
 
 
+class _IncompatibleOptionalSandbox:
+    """Placeholder raised when an outdated bundled-image package is installed."""
+
+    def __init__(self, install_extra: str, package_name: str, sandbox_type: str):
+        self._install_extra = install_extra
+        self._package_name = package_name
+        self._sandbox_type = sandbox_type
+
+    def __call__(self, *args, **kwargs):
+        raise ImportError(
+            f"Installed {self._package_name} is incompatible with this version of quicksand "
+            f"(older releases default to bare image names instead of 'pypi://{self._package_name}').\n"
+            f"Upgrade with: pip install --upgrade 'quick-sandbox[{self._install_extra}]'"
+        )
+
+    def __repr__(self):
+        return f"<{self._sandbox_type}: incompatible {self._package_name} version>"
+
+
 # Conditionally import image extras if available
 try:
-    from quicksand_ubuntu import UbuntuSandbox
+    import quicksand_ubuntu as _quicksand_ubuntu
+
+    if not str(getattr(_quicksand_ubuntu, "DEFAULT_IMAGE", "")).startswith("pypi://"):
+        UbuntuSandbox = _IncompatibleOptionalSandbox(  # type: ignore[misc, assignment]
+            "ubuntu", "quicksand-ubuntu", "UbuntuSandbox"
+        )
+    else:
+        UbuntuSandbox = _quicksand_ubuntu.UbuntuSandbox
 except ImportError:
-    UbuntuSandbox = _MissingOptionalSandbox("ubuntu", "UbuntuSandbox")  # type: ignore[misc, assignment]  # ty: ignore[invalid-assignment]
+    UbuntuSandbox = _MissingOptionalSandbox("ubuntu", "UbuntuSandbox")  # type: ignore[misc, assignment]
 
 try:
-    from quicksand_alpine import AlpineSandbox
+    import quicksand_alpine as _quicksand_alpine
+
+    if not str(getattr(_quicksand_alpine, "DEFAULT_IMAGE", "")).startswith("pypi://"):
+        AlpineSandbox = _IncompatibleOptionalSandbox(  # type: ignore[misc, assignment]
+            "alpine", "quicksand-alpine", "AlpineSandbox"
+        )
+    else:
+        AlpineSandbox = _quicksand_alpine.AlpineSandbox
 except ImportError:
-    AlpineSandbox = _MissingOptionalSandbox("alpine", "AlpineSandbox")  # type: ignore[misc, assignment]  # ty: ignore[invalid-assignment]
+    AlpineSandbox = _MissingOptionalSandbox("alpine", "AlpineSandbox")  # type: ignore[misc, assignment]
 
 try:
     from quicksand_alpine_desktop import AlpineDesktopSandbox

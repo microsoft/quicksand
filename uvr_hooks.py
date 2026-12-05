@@ -122,6 +122,99 @@ _OCI_IMAGE_PACKAGES = {
     "quicksand-cua",
 }
 
+# Shared browser CA distrust inputs baked into the browser OCI images during build.
+# Because these files live outside the contrib wrapper package directories, uvr's
+# per-package path diff does not automatically mark the browser wrappers changed.
+_OCI_BROWSER_TRUST_PATHS: tuple[str, ...] = (
+    "packages/dev/quicksand-image-tools/quicksand_image_tools/browser_trust.py",
+    "packages/dev/quicksand-image-tools/quicksand_image_tools/compromised_ca_certificates.json",
+)
+_OCI_BROWSER_TRUST_PACKAGES: tuple[str, ...] = (
+    "quicksand-alpine-desktop",
+    "quicksand-ubuntu-desktop",
+    "quicksand-cua",
+)
+
+
+def _find_package_baseline_ref(root: Path, pkg_name: str) -> str | None:
+    """Return the git baseline tag for *pkg_name* (matching uvr's diff anchor)."""
+    import tomllib
+
+    pyproject = root / "packages" / "contrib" / pkg_name / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            ver = str(tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"])
+            base = ver.split(".dev", 1)[0]
+            baseline_tag = f"{pkg_name}/v{base}.dev0-base"
+            probe = subprocess.run(
+                ["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{baseline_tag}"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if probe.returncode == 0 and probe.stdout.strip():
+                return baseline_tag
+        except (OSError, KeyError, ValueError):
+            pass
+
+    tags = subprocess.run(
+        ["git", "tag", "--list", f"{pkg_name}/v*", "--merged", "HEAD", "--sort=-v:refname"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if tags.returncode != 0:
+        return None
+    for tag in tags.stdout.splitlines():
+        tag = tag.strip()
+        if tag and not tag.endswith("-base"):
+            return tag
+    return None
+
+
+def _check_shared_oci_inputs(root: Path, changed: set[str]) -> None:
+    """Fail if browser-trust inputs changed without releasing affected OCI packages."""
+    probe = subprocess.run(
+        ["git", "rev-parse", "--git-dir"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode != 0:
+        return
+
+    missing: list[tuple[str, list[str]]] = []
+    for pkg in _OCI_BROWSER_TRUST_PACKAGES:
+        if pkg in changed:
+            continue
+        baseline = _find_package_baseline_ref(root, pkg)
+        if baseline is None:
+            continue
+        diff = subprocess.run(
+            ["git", "diff", "--name-only", f"{baseline}..HEAD", "--", *_OCI_BROWSER_TRUST_PATHS],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if diff.returncode != 0:
+            continue
+        touched = [line.strip() for line in diff.stdout.splitlines() if line.strip()]
+        if touched:
+            missing.append((pkg, touched))
+
+    if missing:
+        details = "; ".join(f"{pkg} ({', '.join(files)})" for pkg, files in missing)
+        pkgs_arg = " ".join(pkg for pkg, _ in missing)
+        raise RuntimeError(
+            "Shared browser CA distrust inputs changed since the last release of "
+            f"{details}, but those GHCR-backed packages are not in the release plan. "
+            f"Include them in the release (e.g. bump them or pass --packages {pkgs_arg})."
+        )
+
 
 class Hooks(ReleaseHook):
     def post_plan(self, root: Path, command: str, plan: Plan) -> Plan:
@@ -131,10 +224,12 @@ class Hooks(ReleaseHook):
             plan.skip.append("test")
         if "verify-licenses" not in plan.skip and not (changed & _LICENSE_VERIFIED_PACKAGES):
             plan.skip.append("verify-licenses")
-        if "publish-oci" not in plan.skip and not (changed & _OCI_IMAGE_PACKAGES):
-            for job_name in ("plan-oci", "build-oci", "publish-oci"):
-                if job_name not in plan.skip:
-                    plan.skip.append(job_name)
+        if "publish-oci" not in plan.skip:
+            _check_shared_oci_inputs(root, changed)
+            if not (changed & _OCI_IMAGE_PACKAGES):
+                for job_name in ("plan-oci", "build-oci", "publish-oci"):
+                    if job_name not in plan.skip:
+                        plan.skip.append(job_name)
 
         # Inject a platform-filter command after dep downloads.  uv
         # incorrectly picks linux_aarch64 over macosx_arm64 from find-links

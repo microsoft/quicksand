@@ -532,7 +532,7 @@ class TestImageResolverPypi:
         r2 = ImageResolver().resolve("pypi://quicksand_alpine")
         assert r1.chain == [disk]
         assert r2.chain == [disk]
-        assert r2.name == "alpine"
+        assert r2.name == "pypi://quicksand-alpine==0.11.1"
         assert r2.source == "package"
         assert pulled_oci == []
 
@@ -588,6 +588,115 @@ class TestImageResolverPypi:
             assert resolved.is_save is True
             assert resolved.chain == [disk, overlay]
             assert resolved.kernel == kernel
+
+    def test_save_restoration_falls_back_to_cached_pypi_wheel_after_upgrade(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import hashlib
+
+        from quicksand_core._types import (
+            FilePatterns,
+            LocalImageManifest,
+            SandboxConfig,
+            SaveManifest,
+        )
+        from quicksand_core.host.arch import _detect_architecture
+        from quicksand_core.qemu.image_resolver import (
+            LOCAL_IMAGE_VERSION,
+            QUICKSAND_KERNEL,
+            ResolvedImage,
+        )
+
+        host_arch = _detect_architecture().image_arch
+        orig_disk = tmp_path / "orig.qcow2"
+        orig_disk.write_bytes(_make_standalone_qcow2() + b"\x01" * 64)
+        orig_sha = "sha256:" + hashlib.sha256(orig_disk.read_bytes()).hexdigest()
+
+        upgraded_disk = tmp_path / "upgraded.qcow2"
+        upgraded_disk.write_bytes(_make_standalone_qcow2() + b"\x02" * 64)
+
+        kernel = tmp_path / "quicksand.kernel"
+        kernel.write_bytes(b"kernel")
+        initrd = tmp_path / "quicksand.initrd"
+        initrd.write_bytes(b"initrd")
+
+        # 1. Boot from installed quicksand-alpine==0.11.1 and record its ResolvedImage.name.
+        ep_v1 = SimpleNamespace(
+            name="alpine",
+            dist=SimpleNamespace(name="quicksand-alpine", version="0.11.1"),
+            load=lambda: SimpleNamespace(
+                resolve=lambda arch=None: ResolvedImage(
+                    name="alpine", chain=[orig_disk], kernel=kernel, source="package"
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver.entry_points",
+            lambda group="": [ep_v1] if group == "quicksand.images" else [],
+        )
+        booted = ImageResolver().resolve("pypi://quicksand-alpine")
+        assert booted.name == "pypi://quicksand-alpine==0.11.1"
+
+        save_dir = tmp_path / "saved"
+        overlays = save_dir / "overlays"
+        overlays.mkdir(parents=True)
+        overlay = overlays / "001.qcow2"
+        overlay.write_bytes(_make_standalone_qcow2())
+        save_manifest = SaveManifest(
+            version=2,
+            config=SandboxConfig(image=booted.name, memory="512M", cpus=2),
+            arch=host_arch,
+            base_sha256=orig_sha,
+            base_source="package",
+        )
+        (save_dir / "manifest.json").write_text(save_manifest.model_dump_json(), encoding="utf-8")
+
+        # 2. Simulate upgrading installed quicksand-alpine to 0.12.0 while 0.11.1 is cached.
+        ep_v2 = SimpleNamespace(
+            name="alpine",
+            dist=SimpleNamespace(name="quicksand-alpine", version="0.12.0"),
+            load=lambda: SimpleNamespace(
+                resolve=lambda arch=None: ResolvedImage(
+                    name="alpine", chain=[upgraded_disk], kernel=kernel, source="package"
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver.entry_points",
+            lambda group="": [ep_v2] if group == "quicksand.images" else [],
+        )
+
+        cache_root = tmp_path / "pypi-cache"
+        cached_dir = cache_root / "quicksand-alpine" / "0.11.1" / host_arch
+        cached_dir.mkdir(parents=True)
+        cached_disk = cached_dir / FilePatterns.LOCAL_IMAGE_QCOW2
+        cached_disk.write_bytes(orig_disk.read_bytes())
+        (cached_dir / FilePatterns.MANIFEST).write_text(
+            LocalImageManifest(
+                version=LOCAL_IMAGE_VERSION,
+                name="quicksand-alpine",
+                source="pypi://quicksand-alpine==0.11.1",
+                arch=host_arch,
+                kernel=QUICKSAND_KERNEL,
+            ).model_dump_json(),
+            encoding="utf-8",
+        )
+        (cached_dir / ".complete").write_text("ok", encoding="utf-8")
+        monkeypatch.setattr("quicksand_core.qemu.pypi.default_pypi_cache_dir", lambda: cache_root)
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver._quicksand_kernel_artifacts",
+            lambda manifest, arch: (kernel, initrd),
+        )
+
+        # Restore finds the exact matching 0.11.1 disk in the PyPI cache offline.
+        restored = ImageResolver().resolve(str(save_dir))
+        assert restored.is_save is True
+        assert restored.chain == [cached_disk, overlay]
+
+        # If the cached 0.11.1 disk is gone, restore fails with a clear mismatch against 0.12.0.
+        cached_disk.unlink()
+        with pytest.raises(RuntimeError, match="does not match"):
+            ImageResolver().resolve(str(save_dir))
 
     def test_bare_distribution_name_ignored_when_multiple_entry_points(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

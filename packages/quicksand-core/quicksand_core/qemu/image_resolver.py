@@ -886,20 +886,76 @@ class ImageResolver:
         parent_name = manifest.config.image
 
         # Legacy saves (no base_source and no base_sha256) and explicit
-        # package saves must only resolve via installed entry points.
+        # package saves resolve via installed entry points, and for pypi://
+        # saves also check already-cached PyPI wheels offline.
         if manifest.base_source == "package" or (
             manifest.base_source is None and manifest.base_sha256 is None
         ):
-            from .pypi import is_pypi_ref, parse_pypi_ref
+            from .pypi import find_cached_pypi_dirs, is_pypi_ref, parse_pypi_ref
 
-            try:
-                if is_pypi_ref(parent_name):
-                    parsed_pypi = parse_pypi_ref(parent_name)
-                    cand = self._resolve_installed_pypi_package(
+            if is_pypi_ref(parent_name):
+                parsed_pypi = parse_pypi_ref(parent_name)
+                has_digest = manifest.base_sha256 is not None
+                first_pkg_mismatch: tuple[ResolvedImage, str] | None = None
+
+                def _check_pkg_cand(
+                    cand: ResolvedImage | None,
+                ) -> tuple[ResolvedImage, dict[Path, tuple[int, int, int, int]]] | None:
+                    nonlocal first_pkg_mismatch
+                    if cand is None:
+                        return None
+                    if not has_digest:
+                        return cand, {}
+                    err, stats = _verify_manifest_digests_with_stats(cand, manifest)
+                    if err is None:
+                        return cand, stats
+                    if first_pkg_mismatch is None:
+                        first_pkg_mismatch = (cand, err)
+                    return None
+
+                try:
+                    installed = self._resolve_installed_pypi_package(
                         parsed_pypi.package, version=parsed_pypi.version, arch=arch
                     )
-                else:
-                    cand = self._resolve_package_by_name(parent_name, arch=arch)
+                except FileNotFoundError as exc:
+                    logger.warning("Failed to resolve package parent %r: %s", parent_name, exc)
+                    installed = None
+                matched_pkg = _check_pkg_cand(installed)
+                if matched_pkg is not None:
+                    return matched_pkg[0], matched_pkg[1], None
+
+                for cached_dir in find_cached_pypi_dirs(
+                    parsed_pypi.package, version=parsed_pypi.version, arch=arch
+                ):
+                    try:
+                        cached_cand = self._resolve_local_image(cached_dir, arch=arch)
+                    except (RuntimeError, ValueError, OSError) as exc:
+                        logger.debug("Skipping cached PyPI dir %s: %s", cached_dir, exc)
+                        continue
+                    matched_pkg = _check_pkg_cand(cached_cand)
+                    if matched_pkg is not None:
+                        return matched_pkg[0], matched_pkg[1], None
+
+                # If pinned version was not found installed or cached, check any
+                # installed version of the same package so a digest match succeeds
+                # (or an upgraded package surfaces a clear digest-mismatch error).
+                if parsed_pypi.version is not None and has_digest:
+                    try:
+                        any_installed = self._resolve_installed_pypi_package(
+                            parsed_pypi.package, version=None, arch=arch
+                        )
+                    except FileNotFoundError:
+                        any_installed = None
+                    matched_pkg = _check_pkg_cand(any_installed)
+                    if matched_pkg is not None:
+                        return matched_pkg[0], matched_pkg[1], None
+
+                if first_pkg_mismatch is not None:
+                    return first_pkg_mismatch[0], {}, first_pkg_mismatch[1]
+                return None, {}, None
+
+            try:
+                cand = self._resolve_package_by_name(parent_name, arch=arch)
             except FileNotFoundError as exc:
                 logger.warning("Failed to resolve package parent %r: %s", parent_name, exc)
                 return None, {}, None
@@ -1111,7 +1167,8 @@ class ImageResolver:
                     ep_names = ", ".join(sorted(ep.name for ep in dist_matches))
                     raise RuntimeError(
                         f"Ambiguous installed package '{name}': multiple quicksand.images "
-                        f"entry points found ({ep_names}). Pass the entry-point name directly."
+                        f"entry points found ({ep_names}). Each package must expose a single "
+                        "quicksand.images entry point."
                     )
                 candidates = dist_matches
         return candidates
@@ -1164,18 +1221,23 @@ class ImageResolver:
             names = ", ".join(sorted(ep.name for ep in matches))
             raise RuntimeError(
                 f"Ambiguous installed package '{package}': multiple quicksand.images "
-                f"entry points found ({names}). Pass the entry-point name directly."
+                f"entry points found ({names}). Each package must expose a single "
+                "quicksand.images entry point."
             )
 
         ep = matches[0]
         provider = ep.load()
+        installed_ver = cls._entry_point_dist_attr(ep, "version")
+        canonical_name = (
+            f"pypi://{package}=={installed_ver}" if installed_ver else f"pypi://{package}"
+        )
         try:
             if isinstance(provider, PackagedImageProvider):
                 result = provider.resolve(arch=arch, allow_auto_install=False)
             else:
                 result = provider.resolve(arch=arch)
-            if result.name != ep.name or result.source != "package":
-                result = dataclasses.replace(result, name=ep.name, source="package")
+            if result.name != canonical_name or result.source != "package":
+                result = dataclasses.replace(result, name=canonical_name, source="package")
             logger.info("Resolved pypi://%s via installed entry point: %s", package, ep.name)
             return result
         except FileNotFoundError:

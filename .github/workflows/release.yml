@@ -456,6 +456,8 @@ jobs:
         printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_ACTOR" --password-stdin
     - name: Publish multi-arch OCI manifests to GHCR
       env:
+        GHCR_TOKEN: ${{ github.token }}
+        GHCR_ACTOR: ${{ github.actor }}
         OCI_REGISTRY: ghcr.io/${{ github.repository }}
         OCI_PLAN_JSON: ${{ steps.guard.outputs.plan_json }}
       run: |
@@ -508,6 +510,15 @@ jobs:
       run: |
         git config user.name "github-actions[bot]"
         git config user.email "github-actions[bot]@users.noreply.github.com"
+    - name: Verify planned GHCR OCI images are publicly pullable
+      if: ${{ needs.publish-oci.result != 'success' }}
+      env:
+        UVR_PLAN: ${{ inputs.plan }}
+        OCI_REGISTRY: ghcr.io/${{ github.repository }}
+      run: |
+        uv run --no-project --with packaging python scripts/ci/build_oci_image.py verify-plan \
+          --from-uvr-plan \
+          --registry "$OCI_REGISTRY"
     - id: release
       name: Tag and publish releases
       env:
@@ -543,6 +554,15 @@ jobs:
       with:
         enable-cache: false
         python-version: ${{ fromJSON(inputs.plan).python_version }}
+    - name: Verify planned GHCR OCI images are publicly pullable
+      if: ${{ needs.publish-oci.result != 'success' }}
+      env:
+        UVR_PLAN: ${{ inputs.plan }}
+        OCI_REGISTRY: ghcr.io/${{ github.repository }}
+      run: |
+        uv run --no-project --with packaging python scripts/ci/build_oci_image.py verify-plan \
+          --from-uvr-plan \
+          --registry "$OCI_REGISTRY"
     - id: publish
       name: Publish to PyPI
       env:

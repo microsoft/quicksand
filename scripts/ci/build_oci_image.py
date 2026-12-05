@@ -586,19 +586,91 @@ def resolve_release_plan(
     }
 
 
+def _get_existing_tag_platform_digests(
+    *,
+    registry: str,
+    name: str,
+    tag: str,
+    auth_user: str | None = None,
+    auth_credential: str | None = None,
+    timeout: float = 30.0,
+) -> set[str] | None:
+    """Return runnable platform digests for ``<registry>/<name>:<tag>``, or ``None`` if 404."""
+    host, _, namespace = registry.strip().rstrip("/").partition("/")
+    if not host or not namespace:
+        raise ValueError(f"Invalid OCI registry {registry!r}; expected '<host>/<namespace>'")
+
+    repo = f"{namespace}/{name}".lower()
+    token_headers: dict[str, str] = {}
+    if auth_user and auth_credential:
+        encoded = base64.b64encode(f"{auth_user}:{auth_credential}".encode()).decode("ascii")
+        token_headers["Authorization"] = f"Basic {encoded}"
+
+    token_url = (
+        f"https://{host}/token?service={urllib.parse.quote(host, safe='')}"
+        f"&scope={urllib.parse.quote(f'repository:{repo}:pull', safe='')}"
+    )
+    with _urlopen(
+        urllib.request.Request(token_url, headers=token_headers), timeout=timeout
+    ) as resp:
+        token_data = json.loads(resp.read().decode("utf-8"))
+    bearer = token_data.get("token") or token_data.get("access_token")
+    if not isinstance(bearer, str) or not bearer:
+        raise RuntimeError(f"Failed to acquire registry pull token for {host}/{repo}")
+
+    manifest_url = f"https://{host}/v2/{repo}/manifests/{urllib.parse.quote(tag, safe='')}"
+    req = urllib.request.Request(
+        manifest_url,
+        headers={
+            "Authorization": f"Bearer {bearer}",
+            "Accept": _MANIFEST_ACCEPT,
+        },
+    )
+    try:
+        with _urlopen(req, timeout=timeout) as resp:
+            manifest = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise RuntimeError(f"Failed to inspect {host}/{repo}:{tag} (HTTP {exc.code})") from exc
+
+    if not isinstance(manifest.get("manifests"), list):
+        return set()
+    digests: set[str] = set()
+    for entry in manifest["manifests"]:
+        if (
+            isinstance(entry, dict)
+            and (entry.get("platform") or {}).get("os") == "linux"
+            and (entry.get("platform") or {}).get("architecture") in REQUIRED_ARCHES
+        ):
+            sub_digest = entry.get("digest", "")
+            if _DIGEST_RE.match(sub_digest):
+                digests.add(sub_digest)
+    return digests
+
+
 def merge_planned_images(
     *,
     plan: list[PlannedOciImage],
     digest_dir: Path,
     registry: str = DEFAULT_REGISTRY,
     required_arches: tuple[str, ...] = REQUIRED_ARCHES,
+    auth_user: str | None = None,
+    auth_credential: str | None = None,
 ) -> list[str]:
-    """Validate all digests/tags for *plan* and publish each image's multi-arch index."""
+    """Validate all digests/tags for *plan* and publish each image's multi-arch index.
+
+    Package-version tags are immutable: if ``<registry>/<name>:<version>``
+    already exists on the registry with different platform digests, this
+    refuses to overwrite it before publishing any tags. If it already points to
+    the exact same platform digests (an idempotent retry), the version tag is
+    preserved without re-pushing.
+    """
     if not plan:
         raise ValueError("Release OCI plan is empty")
 
     base_registry = registry.strip().rstrip("/").lower()
-    validated: list[tuple[str, list[str], list[str]]] = []
+    validated: list[tuple[str, list[str], list[str], list[str]]] = []
     for entry in plan:
         name = entry["name"]
         tags = [_validate_oci_tag(t) for t in entry["tags"]]
@@ -610,18 +682,45 @@ def merge_planned_images(
             required_arches=required_arches,
         )
         image_repo = f"{base_registry}/{name}"
-        validated.append((image_repo, tags, [f"{image_repo}@{d}" for d in digests]))
+        tags_to_push = list(tags)
+        version_tag = entry.get("version")
+        if version_tag and version_tag in tags_to_push:
+            existing_digests = _get_existing_tag_platform_digests(
+                registry=base_registry,
+                name=name,
+                tag=version_tag,
+                auth_user=auth_user,
+                auth_credential=auth_credential,
+            )
+            if existing_digests is not None:
+                if existing_digests != set(digests):
+                    raise RuntimeError(
+                        f"Refusing to overwrite existing immutable OCI version tag "
+                        f"{image_repo}:{version_tag} "
+                        f"(existing digests {sorted(existing_digests)} != "
+                        f"planned digests {sorted(digests)}). "
+                        "Bump the package version or reuse the original build run."
+                    )
+                print(
+                    f"Version tag {image_repo}:{version_tag} already points to the exact "
+                    "planned digests; keeping existing manifest.",
+                    flush=True,
+                )
+                tags_to_push.remove(version_tag)
+
+        validated.append((image_repo, tags, tags_to_push, [f"{image_repo}@{d}" for d in digests]))
 
     published: list[str] = []
-    for image_repo, tags, sources in validated:
-        cmd = ["docker", "buildx", "imagetools", "create"]
-        for tag in tags:
-            cmd.extend(["-t", f"{image_repo}:{tag}"])
-        cmd.extend(sources)
+    for image_repo, all_tags, tags_to_push, sources in validated:
+        if tags_to_push:
+            cmd = ["docker", "buildx", "imagetools", "create"]
+            for tag in tags_to_push:
+                cmd.extend(["-t", f"{image_repo}:{tag}"])
+            cmd.extend(sources)
 
-        print(f"Running: {' '.join(shlex.quote(arg) for arg in cmd)}", flush=True)
-        subprocess.run(cmd, check=True)
-        published.extend(f"{image_repo}:{tag}" for tag in tags)
+            print(f"Running: {' '.join(shlex.quote(arg) for arg in cmd)}", flush=True)
+            subprocess.run(cmd, check=True)
+        published.extend(f"{image_repo}:{tag}" for tag in all_tags)
     return published
 
 
@@ -1121,6 +1220,8 @@ def _cmd_merge_plan(args: argparse.Namespace) -> int:
         plan=plan,
         digest_dir=Path(args.digest_dir),
         registry=args.registry,
+        auth_user=os.environ.get("GHCR_ACTOR") or None,
+        auth_credential=os.environ.get("GHCR_TOKEN") or None,
     )
     for ref in published:
         print(f"Published {ref}")
@@ -1128,7 +1229,22 @@ def _cmd_merge_plan(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify_plan(args: argparse.Namespace) -> int:
-    plan: list[PlannedOciImage] = json.loads(args.plan_json)
+    if args.from_uvr_plan:
+        raw_plan = os.environ.get("UVR_PLAN", "{}")
+        resolved = resolve_release_plan(
+            json.loads(raw_plan),
+            git_sha=os.environ.get("GITHUB_SHA", ""),
+        )
+        if not resolved["has_images"]:
+            print("No GHCR OCI images in release plan; skipping verification.")
+            return 0
+        # For skipped-OCI recovery runs, verify every planned package's exact
+        # version tag exists and is publicly pullable anonymously.
+        plan: list[PlannedOciImage] = [
+            {**entry, "tags": [entry["version"]]} for entry in resolved["plan"]
+        ]
+    else:
+        plan = json.loads(args.plan_json)
     verified = verify_planned_images(plan=plan, registry=args.registry)
     for ref in verified:
         print(f"Verified public pull: {ref}")
@@ -1268,7 +1384,13 @@ def main(argv: list[str] | None = None) -> int:
         "verify-plan",
         help="Verify every image in a resolved release plan is anonymously pullable",
     )
-    p_verify_plan.add_argument("--plan-json", required=True)
+    verify_plan_source = p_verify_plan.add_mutually_exclusive_group(required=True)
+    verify_plan_source.add_argument("--plan-json", default=None)
+    verify_plan_source.add_argument(
+        "--from-uvr-plan",
+        action="store_true",
+        help="Read UVR_PLAN from environment and verify each planned package's version tag",
+    )
     p_verify_plan.add_argument("--registry", default=DEFAULT_REGISTRY)
     p_verify_plan.set_defaults(func=_cmd_verify_plan)
 

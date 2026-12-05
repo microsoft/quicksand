@@ -34,7 +34,9 @@ except Exception:
     __version__ = "0.0.0"
 
 DISTRO_VERSION = "3.23"
-DEFAULT_IMAGE = ghcr_image_ref("alpine-desktop", __version__)
+DEFAULT_IMAGE = ghcr_image_ref(
+    "alpine-desktop", __version__, package_name="quicksand-alpine-desktop"
+)
 
 
 class AlpineDesktopSandbox(Sandbox):

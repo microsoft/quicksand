@@ -34,7 +34,9 @@ except Exception:
     __version__ = "0.0.0"
 
 DISTRO_VERSION = "24.04"
-DEFAULT_IMAGE = ghcr_image_ref("ubuntu-desktop", __version__)
+DEFAULT_IMAGE = ghcr_image_ref(
+    "ubuntu-desktop", __version__, package_name="quicksand-ubuntu-desktop"
+)
 
 
 class UbuntuDesktopSandbox(Sandbox):

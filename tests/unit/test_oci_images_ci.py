@@ -294,7 +294,10 @@ def test_merge_planned_images_uses_per_image_tags(tmp_path):
             "tags": ["0.5.0a1", "sha-abc1234"],
         },
     ]
-    with patch.object(build_oci_image.subprocess, "run") as mock_run:
+    with (
+        patch.object(build_oci_image, "_get_existing_tag_platform_digests", return_value=None),
+        patch.object(build_oci_image.subprocess, "run") as mock_run,
+    ):
         published = build_oci_image.merge_planned_images(
             plan=plan,
             digest_dir=tmp_path,
@@ -664,6 +667,123 @@ def test_oci_image_packages_match_uvr_hooks():
     import uvr_hooks
 
     assert set(build_oci_image.PACKAGE_TO_OCI_IMAGE) == uvr_hooks._OCI_IMAGE_PACKAGES
+    browser_pkgs = {
+        spec.package_name
+        for spec in build_oci_image.OCI_IMAGES.values()
+        if spec.browser_ca_distrust is not None
+    }
+    assert browser_pkgs == set(uvr_hooks._OCI_BROWSER_TRUST_PACKAGES)
+
+
+def test_uvr_hooks_fails_when_browser_trust_changed_without_browser_packages(tmp_path):
+    import uvr_hooks
+
+    def _fake_run(cmd, **kwargs):
+        if cmd[:3] == ["git", "rev-parse", "--git-dir"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=".git\n", stderr="")
+        if cmd[:2] == ["git", "tag"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="quicksand-cua/v0.5.0\n", stderr="")
+        if cmd[:3] == ["git", "diff", "--name-only"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "packages/dev/quicksand-image-tools/"
+                    "quicksand_image_tools/compromised_ca_certificates.json\n"
+                ),
+                stderr="",
+            )
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+    with patch.object(uvr_hooks.subprocess, "run", side_effect=_fake_run):
+        with pytest.raises(RuntimeError, match="quicksand-cua"):
+            uvr_hooks._check_shared_oci_inputs(tmp_path, {"quicksand-image-tools"})
+
+        # Succeeds once all affected browser packages are in the plan.
+        uvr_hooks._check_shared_oci_inputs(
+            tmp_path,
+            {"quicksand-alpine-desktop", "quicksand-ubuntu-desktop", "quicksand-cua"},
+        )
+
+
+def test_merge_planned_images_enforces_immutable_version_tags(tmp_path):
+    amd = "sha256:" + "a" * 64
+    arm = "sha256:" + "b" * 64
+    other = "sha256:" + "c" * 64
+    (tmp_path / "agent-amd64.digest").write_text(f"{amd}\n", encoding="utf-8")
+    (tmp_path / "agent-arm64.digest").write_text(f"{arm}\n", encoding="utf-8")
+
+    plan = [
+        {
+            "name": "agent",
+            "package_name": "quicksand-agent",
+            "version": "0.6.0",
+            "is_stable": True,
+            "tags": ["0.6.0", "sha-abc1234", "latest"],
+        }
+    ]
+
+    # Existing tag with DIFFERENT digests -> refuse before running docker buildx imagetools.
+    with (
+        patch.object(
+            build_oci_image,
+            "_get_existing_tag_platform_digests",
+            return_value={other, arm},
+        ),
+        patch.object(build_oci_image.subprocess, "run") as mock_run,
+        pytest.raises(RuntimeError, match="Refusing to overwrite existing immutable OCI version"),
+    ):
+        build_oci_image.merge_planned_images(plan=plan, digest_dir=tmp_path)
+    mock_run.assert_not_called()
+
+    # Existing tag with IDENTICAL digests -> idempotent retry skips re-pushing version tag.
+    with (
+        patch.object(
+            build_oci_image,
+            "_get_existing_tag_platform_digests",
+            return_value={amd, arm},
+        ),
+        patch.object(build_oci_image.subprocess, "run") as mock_run,
+    ):
+        published = build_oci_image.merge_planned_images(plan=plan, digest_dir=tmp_path)
+    mock_run.assert_called_once()
+    cmd = mock_run.call_args.args[0]
+    assert "ghcr.io/microsoft/quicksand/agent:0.6.0" not in cmd
+    assert "ghcr.io/microsoft/quicksand/agent:sha-abc1234" in cmd
+    assert "ghcr.io/microsoft/quicksand/agent:latest" in cmd
+    assert "ghcr.io/microsoft/quicksand/agent:0.6.0" in published
+
+
+def test_verify_plan_from_uvr_plan_recovery_guard(monkeypatch):
+    calls: list[list[dict]] = []
+
+    def _fake_verify_planned(*, plan, registry, timeout=30.0):
+        calls.append(plan)
+        return [f"{registry}/{e['name']}:{e['version']}" for e in plan]
+
+    monkeypatch.setattr(build_oci_image, "verify_planned_images", _fake_verify_planned)
+
+    # No GHCR packages -> exits 0 without calling registry.
+    monkeypatch.setenv(
+        "UVR_PLAN",
+        json.dumps(
+            {"releases": [{"name": "quicksand-core", "release_version": {"raw": "0.17.0"}}]}
+        ),
+    )
+    assert build_oci_image.main(["verify-plan", "--from-uvr-plan"]) == 0
+    assert calls == []
+
+    # GHCR package present -> verifies exact version tag.
+    monkeypatch.setenv(
+        "UVR_PLAN",
+        json.dumps(
+            {"releases": [{"name": "quicksand-agent", "release_version": {"raw": "0.6.0"}}]}
+        ),
+    )
+    assert build_oci_image.main(["verify-plan", "--from-uvr-plan"]) == 0
+    assert len(calls) == 1
+    assert calls[0][0]["name"] == "agent"
+    assert calls[0][0]["tags"] == ["0.6.0"]
 
 
 def test_filter_release_plan_tags_guards_latest_per_image():
