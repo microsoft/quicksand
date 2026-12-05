@@ -37,11 +37,11 @@ async with AgentSandbox() as sb:
 ### Browser Automation (`quicksand-cua`)
 
 ```python
-from quicksand import CuaSandbox, Forward, Guest, Host, NetworkMode
+from quicksand import PUBLIC, CuaSandbox, Egress, Forward, Guest, Host, NetworkPolicy
 
 async with CuaSandbox(
     memory="2G",
-    network_mode=NetworkMode.FULL,
+    network=NetworkPolicy(Egress.allow(PUBLIC)),
     port_forwards=[Forward(Host(6080), Guest(6080))],  # noVNC
 ) as sb:
     result = await sb.execute("python3 -c 'import playwright; print(playwright.__file__)'")

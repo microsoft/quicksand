@@ -1,6 +1,6 @@
 # Packages
 
-Quicksand is a monorepo with 13 Python packages.
+Quicksand is a monorepo with 14 Python packages.
 
 ## Runtime
 
@@ -10,6 +10,7 @@ Quicksand is a monorepo with 13 Python packages.
 | [quicksand-core](quicksand-core.md) | Core VM sandbox implementation |
 | [quicksand-qemu](quicksand-qemu.md) | Bundled QEMU binaries (per-platform) |
 | [quicksand-kernel](quicksand-kernel.md) | Shared Linux kernel + initramfs (~15 MB: `quicksand-init`, guest agent, `/sbin/mke2fs`, modules) for booting OCI container images and pristine rootfs packages |
+| [quicksand-net](quicksand-net.md) | Bundled host-side Go userspace network stack enforcing `NetworkPolicy`, DNS filtering, port forwards, and SMB relay |
 | [quicksand-smb](quicksand-smb.md) | Pure-Python SMB3 server for host-guest mounts |
 
 ## Contrib Sandboxes

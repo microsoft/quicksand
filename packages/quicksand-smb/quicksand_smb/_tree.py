@@ -11,7 +11,7 @@ from __future__ import annotations
 import struct
 
 from ._protocol import SMBRequest, build_error_response, build_response_header
-from ._status import STATUS_BAD_NETWORK_NAME, STATUS_SUCCESS
+from ._status import STATUS_BAD_NETWORK_NAME, STATUS_INVALID_PARAMETER, STATUS_SUCCESS
 
 # Share type constants
 SMB2_SHARE_TYPE_DISK = 0x01
@@ -29,6 +29,8 @@ def handle_tree_connect(
 
     # TREE_CONNECT request body:
     # StructureSize(9), Reserved/Flags(2), PathOffset(2), PathLength(2)
+    if len(payload) < 8:
+        return build_error_response(req.header, STATUS_INVALID_PARAMETER), None
     _struct_size, _flags, path_offset, path_length = struct.unpack_from("<HHHH", payload)
 
     # PathOffset is from start of SMB header. Payload starts at byte 64.

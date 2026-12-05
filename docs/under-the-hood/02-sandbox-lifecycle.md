@@ -95,8 +95,8 @@ qemu-system-aarch64 \
   -kernel /path/to/quicksand-arm64.kernel \
   -append "root=/dev/vda rw rootflags=rw console=ttyAMA0 rootfstype=ext4 quiet loglevel=0 raid=noautodetect quicksand_token=abc123 quicksand_port=8080" \
   -initrd /path/to/quicksand-arm64.initrd \
-  -netdev user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:8080-:8080,guestfwd=tcp:10.0.2.100:445-cmd:/path/to/smb_server \
+  -netdev stream,id=net0,addr.type=unix,addr.path=/tmp/quicksand-net.sock \
   -device virtio-net-device,netdev=net0
 ```
 
-Every flag here maps back to either a `Sandbox` kwarg or an automatic platform decision.
+Every flag here maps back to either a `Sandbox` kwarg or an automatic platform decision (on Windows, `-netdev stream` uses `addr.type=inet,addr.host=127.0.0.1,addr.port=...` instead of a Unix socket).

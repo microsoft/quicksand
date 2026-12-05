@@ -18,10 +18,31 @@ _has_hw_accel = _accel_status.accelerator in (
     Accelerator.WHPX,
 )
 
-pytestmark = pytest.mark.skipif(
-    not _has_hw_accel,
-    reason=f"No hardware acceleration available ({_accel_status.error or 'TCG only'})",
-)
+
+def _require_live_net() -> bool:
+    return os.environ.get("QUICKSAND_NET_REQUIRE_LIVE") == "1"
+
+
+def _skip_or_fail_live(reason: str) -> None:
+    if _require_live_net():
+        pytest.fail(f"QUICKSAND_NET_REQUIRE_LIVE=1: {reason}")
+    pytest.skip(reason)
+
+
+if not _require_live_net():
+    pytestmark = pytest.mark.skipif(
+        not _has_hw_accel,
+        reason=f"No hardware acceleration available ({_accel_status.error or 'TCG only'})",
+    )
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _verify_hw_accel_when_required() -> None:
+    if _require_live_net() and not _has_hw_accel:
+        pytest.fail(
+            "QUICKSAND_NET_REQUIRE_LIVE=1: no hardware acceleration available "
+            f"({_accel_status.error or 'TCG only'})"
+        )
 
 
 def get_vm_type() -> str:
@@ -43,7 +64,7 @@ def _get_image_artifacts():
             resolved = image.resolve()
             return str(resolved.chain[0]), str(resolved.kernel) if resolved.kernel else None
         except ImportError:
-            pytest.skip("quicksand-ubuntu not installed")
+            _skip_or_fail_live("quicksand-ubuntu not installed")
     elif vm_type == "alpine":
         try:
             from quicksand_alpine import image
@@ -51,9 +72,9 @@ def _get_image_artifacts():
             resolved = image.resolve()
             return str(resolved.chain[0]), str(resolved.kernel) if resolved.kernel else None
         except ImportError:
-            pytest.skip("quicksand-alpine not installed")
+            _skip_or_fail_live("quicksand-alpine not installed")
     else:
-        pytest.skip(f"Unknown VM type: {vm_type}")
+        _skip_or_fail_live(f"Unknown VM type: {vm_type}")
 
 
 @pytest.fixture(scope="module")

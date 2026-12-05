@@ -11,8 +11,10 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from quicksand_core import Sandbox
 from quicksand_core._types import (
+    PUBLIC,
+    Egress,
     Mount,
-    NetworkMode,
+    NetworkPolicy,
     QuicksandGuestAgentMethod,
     ResolvedImage,
 )
@@ -25,7 +27,7 @@ def _client(send: AsyncMock) -> MagicMock:
 
 
 def _running_sandbox(send: AsyncMock) -> Sandbox:
-    sb = Sandbox(image="alpine", network_mode=NetworkMode.FULL)
+    sb = Sandbox(image="alpine", network=NetworkPolicy(Egress.allow(PUBLIC)))
     sb._is_running = True
     sb._process_manager = MagicMock(is_running=True)
     sb._agent_client = _client(send)
@@ -83,7 +85,6 @@ class TestNativeMounts:
         server.add_share.return_value = "SHARE0"
         server.credentials = ("guest", "")
         server.supports_byte_range_locks = False
-        server.get_guestfwd_cmd.return_value = "cmd"
         server.port = 445
         return server
 

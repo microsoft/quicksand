@@ -93,8 +93,9 @@ def test_image_config_default_command_and_sandbox_property():
     assert unstarted.image_config is None
 
 
-def test_network_mode_none_passes_kernel_cmdline_flag():
-    from quicksand_core import NetworkMode, RuntimeInfo, SandboxConfig
+def test_network_none_passes_kernel_cmdline_flag():
+    from quicksand_core import PUBLIC, Egress, NetworkPolicy, RuntimeInfo, SandboxConfig
+    from quicksand_core.host.netstack import NetStackEndpoint
     from quicksand_core.qemu.platform import get_platform_config
 
     pc = get_platform_config()
@@ -104,7 +105,7 @@ def test_network_mode_none_passes_kernel_cmdline_flag():
         qemu_img=Path("/usr/bin/qemu-img"),
     )
     cmd_none = pc.build_qemu_command(
-        config=SandboxConfig(image="alpine", network_mode=NetworkMode.NONE),
+        config=SandboxConfig(image="alpine", network=False),
         runtime_info=runtime,
         kernel_path=Path("/tmp/vmlinuz"),
         initrd_path=Path("/tmp/initrd"),
@@ -117,7 +118,7 @@ def test_network_mode_none_passes_kernel_cmdline_flag():
     assert "quicksand.net=none" in append_none
 
     cmd_full = pc.build_qemu_command(
-        config=SandboxConfig(image="alpine", network_mode=NetworkMode.FULL),
+        config=SandboxConfig(image="alpine", network=NetworkPolicy(Egress.allow(PUBLIC))),
         runtime_info=runtime,
         kernel_path=Path("/tmp/vmlinuz"),
         initrd_path=Path("/tmp/initrd"),
@@ -125,6 +126,7 @@ def test_network_mode_none_passes_kernel_cmdline_flag():
         agent_port=8080,
         agent_token="tok",
         accelerator=None,
+        netstack_endpoint=NetStackEndpoint("unix", "/tmp/net.sock"),
     )
     append_full = cmd_full[cmd_full.index("-append") + 1]
     assert "quicksand.net=none" not in append_full

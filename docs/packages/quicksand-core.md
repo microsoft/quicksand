@@ -12,13 +12,13 @@ For most users, install the main package (includes `quicksand-kernel` and bundle
 pip install quick-sandbox
 ```
 
-To opt out of bundled QEMU and use your system's QEMU instead:
+To opt out of bundled QEMU and use your system's QEMU (**7.2 or newer** for networked sandboxes including the default `NetworkPolicy()`; older builds only support `network=False`) instead (automatically includes `quicksand-net` on supported platforms):
 
 ```bash
 pip install quicksand-core quicksand-kernel
 ```
 
-For pure-Python core only (no bundled QEMU or kernel):
+For `quicksand-core` only (no bundled QEMU or kernel; still includes `quicksand-net` on supported platforms):
 
 ```bash
 pip install quicksand-core
@@ -34,10 +34,22 @@ from quicksand_core import (
     Sandbox,
     SandboxUser,
     Mount,
+    MountController,
+    MountHandle,
     Forward,
+    ForwardBinding,
+    PortForwardsController,
     Host,
     Guest,
-    NetworkMode,
+    NetworkPolicy,
+    NetworkController,
+    NetworkTarget,
+    PUBLIC,
+    LAN,
+    NetworkRule,
+    Egress,
+    Ingress,
+    RuleAction,
     ExecuteResult,
     BootTiming,
     # Save and image config support
@@ -100,7 +112,7 @@ asyncio.run(main())
 - **Guest users**: Create/delete OS accounts and run commands with user-specific identity and home directories inside one VM
 - **Platform abstraction**: Automatic detection of accelerators and machine types
 - **Save and load**: Save VM disk state to a directory and load it on any machine
-- **File sharing**: CIFS mounts via `quicksand-smb` (pure-Python SMB3 server: a subprocess via QEMU guestfwd on macOS/Linux, an in-process loopback TCP listener on Windows with no admin rights required) and virtio-9p mounts
+- **File sharing**: CIFS mounts via `quicksand-smb` (pure-Python SMB3 server: a dedicated per-sandbox child subprocess on a private Unix domain socket on macOS/Linux, or an in-process loopback TCP listener on Windows with no admin rights required, relayed through `quicksand-net`) and virtio-9p mounts
 - **Performance optimizations**:
   - io_uring disk AIO (~50% lower latency on Linux)
   - IOThreads for better concurrent disk I/O (all platforms)

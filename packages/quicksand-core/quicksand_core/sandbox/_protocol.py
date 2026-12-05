@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -17,7 +19,7 @@ from .._types import (
     StdinSource,
     Timeouts,
 )
-from ..host.dns_proxy import HostDnsProxy
+from ..host.netstack import HostNetStack
 from ..host.smb import SMBServer
 from ..qemu import OverlayManager, VMProcessManager
 from ..qemu.platform import RuntimeInfo
@@ -39,6 +41,11 @@ class _SandboxProtocol(Protocol):
 
     config: SandboxConfig
     _is_running: bool
+    _starting: bool
+    _boot_task: asyncio.Task[None] | None
+    _boot_stop_requested: threading.Event | None
+    _stopping: bool
+    _stop_task: asyncio.Task[None] | None
     _image: ResolvedImage | None
     _base_disk_stats: dict[Path, tuple[int, int, int, int]]
     _accel: ResolvedAccelerator | None
@@ -46,8 +53,11 @@ class _SandboxProtocol(Protocol):
     _temp_dir: Path | None
     _process_manager: VMProcessManager
     _smb_server: SMBServer | None
-    _dns_proxy: HostDnsProxy | None
+    _netstack: HostNetStack | None
+    _launch_cancelled: threading.Event
+    _boot_mounts: list[MountHandle]
     _dynamic_mounts: list[MountHandle]
+    _mount_cleanup_errors: list[tuple[str, Exception]]
     _progress_callback: Callable[[str, int, int], None] | None
     _overlay_manager: OverlayManager | None
     _runtime_info: RuntimeInfo | None
@@ -128,7 +138,7 @@ class _SandboxProtocol(Protocol):
 
     async def _graceful_shutdown(self) -> None: ...
 
-    def _ensure_smb_server(self) -> SMBServer: ...
+    def _ensure_smb_server(self, *, exclude_ports: set[int] | None = None) -> SMBServer: ...
 
     async def _mount_shares(self) -> None: ...
 

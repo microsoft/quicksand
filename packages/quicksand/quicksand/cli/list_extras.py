@@ -9,6 +9,7 @@ from importlib.metadata import PackageNotFoundError, version
 EXTRAS: dict[str, list[str]] = {
     "qemu": ["quicksand-qemu"],
     "kernel": ["quicksand-kernel"],
+    "net": ["quicksand-net"],
     "alpine": ["quicksand-alpine"],
     "ubuntu": ["quicksand-ubuntu"],
     "alpine-desktop": ["quicksand-alpine-desktop"],

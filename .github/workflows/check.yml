@@ -38,3 +38,270 @@ jobs:
           clean: true
       - run: cargo check --locked --bins --manifest-path packages/dev/quicksand-image-tools/quicksand_image_tools/quicksand-guest-agent/Cargo.toml
       - run: cargo test --locked --bin quicksand-init --manifest-path packages/dev/quicksand-image-tools/quicksand_image_tools/quicksand-guest-agent/Cargo.toml
+  go-net:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025, windows-11-arm]
+    env:
+      GOTOOLCHAIN: auto
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: packages/quicksand-net/go.mod
+          cache-dependency-path: packages/quicksand-net/go.sum
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.13"
+      - name: Check go.mod / go.sum tidiness
+        working-directory: packages/quicksand-net
+        run: go mod tidy -diff
+      - name: Check gofmt
+        shell: bash
+        working-directory: packages/quicksand-net
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: Go vet
+        working-directory: packages/quicksand-net
+        run: go vet ./...
+      - name: Go tests (Unix, race detector)
+        if: runner.os != 'Windows'
+        working-directory: packages/quicksand-net
+        run: go test -race ./...
+      - name: Go tests (Windows)
+        if: runner.os == 'Windows'
+        working-directory: packages/quicksand-net
+        run: go test ./...
+      - name: Build quicksand-net wheel
+        run: uv build packages/quicksand-net --wheel --out-dir dist-net
+      - name: Verify bundled licenses in wheel
+        shell: bash
+        run: uv run --no-project python scripts/ci/verify_licenses.py dist-net/quicksand_net-*.whl
+      - name: Verify macOS wheel tag matches Mach-O minos and arch
+        if: runner.os == 'macOS'
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, tempfile, zipfile
+          from pathlib import Path
+
+          wheels = sorted(Path("dist-net").glob("quicksand_net-*.whl"))
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          whl = wheels[0]
+          m = re.search(r"macosx_(\d+)_(\d+)_(\w+)\.whl$", whl.name)
+          assert m, f"Unexpected macOS wheel filename: {whl.name}"
+          tag_ver = (int(m.group(1)), int(m.group(2)))
+          tag_arch = m.group(3)
+
+          with tempfile.TemporaryDirectory() as td:
+              with zipfile.ZipFile(whl) as zf:
+                  zf.extract("quicksand_net/bin/quicksand-net", td)
+              bin_path = Path(td) / "quicksand_net/bin/quicksand-net"
+              archs = subprocess.check_output(["lipo", "-archs", str(bin_path)], text=True).strip().split()
+              assert tag_arch == "universal2", f"Expected universal2 wheel tag, got {tag_arch}"
+              assert set(archs) == {"arm64", "x86_64"}, f"Expected universal2 slices, got {archs}"
+              for slice_arch in archs:
+                  otool = subprocess.check_output(
+                      ["otool", "-l", "-arch", slice_arch, str(bin_path)], text=True
+                  )
+                  mm = re.search(r"cmd LC_BUILD_VERSION\b.*?\bminos\s+(\d+)\.(\d+)", otool, re.DOTALL)
+                  assert mm, f"LC_BUILD_VERSION minos not found in {bin_path} ({slice_arch})"
+                  minos = (int(mm.group(1)), int(mm.group(2)))
+                  assert tag_ver >= minos, (
+                      f"Wheel tag macosx_{tag_ver[0]}_{tag_ver[1]} < Mach-O {slice_arch} minos {minos}"
+                  )
+              print(f"Verified {whl.name}: arch={tag_arch} ({archs}), tag={tag_ver}")
+          PY
+      - name: Verify Linux wheel supports manylinux + musllinux with static ELF binary
+        if: runner.os == 'Linux'
+        run: |
+          python3 - <<'PY'
+          import platform, struct, tempfile, zipfile
+          from pathlib import Path
+
+          arch = platform.machine()
+          expected_plat = f"manylinux_2_17_{arch}.musllinux_1_1_{arch}"
+          wheels = sorted(Path("dist-net").glob("quicksand_net-*.whl"))
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          whl = wheels[0]
+          assert whl.name.endswith(f"-py3-none-{expected_plat}.whl"), (
+              f"Unexpected Linux wheel filename: {whl.name} (expected suffix -py3-none-{expected_plat}.whl)"
+          )
+
+          with zipfile.ZipFile(whl) as zf:
+              wheel_meta_names = [n for n in zf.namelist() if n.endswith(".dist-info/WHEEL")]
+              assert len(wheel_meta_names) == 1, f"Unexpected WHEEL metadata files: {wheel_meta_names}"
+              wheel_meta = zf.read(wheel_meta_names[0]).decode("utf-8")
+              assert f"Tag: py3-none-manylinux_2_17_{arch}" in wheel_meta, wheel_meta
+              assert f"Tag: py3-none-musllinux_1_1_{arch}" in wheel_meta, wheel_meta
+              data = zf.read("quicksand_net/bin/quicksand-net")
+
+          assert data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1, "Expected little-endian ELF64"
+          e_phoff = struct.unpack_from("<Q", data, 32)[0]
+          e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+          p_types = {struct.unpack_from("<I", data, e_phoff + i * e_phentsize)[0] for i in range(e_phnum)}
+          assert 1 in p_types, f"Missing PT_LOAD in {p_types}"
+          assert 2 not in p_types, f"Found PT_DYNAMIC in static binary: {p_types}"
+          assert 3 not in p_types, f"Found PT_INTERP in static binary: {p_types}"
+          print(f"Verified static Linux wheel {whl.name}: manylinux_2_17_{arch} + musllinux_1_1_{arch}")
+          PY
+      - name: Run live Python/Go sidecar contract tests against built wheel
+        shell: bash
+        env:
+          QUICKSAND_NET_REQUIRE_LIVE: "1"
+        run: |
+          uv export --frozen --no-emit-workspace --package quicksand-core --group dev \
+            --no-header --no-annotate -o "$RUNNER_TEMP/net-test-deps.txt"
+          uv venv .venv-net-smoke
+          uv pip install --no-config --python .venv-net-smoke --no-deps --require-hashes \
+            -r "$RUNNER_TEMP/net-test-deps.txt"
+          uv pip install --no-config --python .venv-net-smoke --no-deps \
+            dist-net/quicksand_net-*.whl \
+            ./packages/quicksand-smb ./packages/quicksand-core ./packages/quicksand
+          uv run --no-project --python .venv-net-smoke pytest tests/unit/test_network_policy.py -v
+
+  detect-net-changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      net_changed: ${{ steps.check.outputs.net_changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            HEAD="${{ github.event.pull_request.head.sha }}"
+            CHANGED=$(git diff --name-only "$BASE...$HEAD")
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            BEFORE="${{ github.event.before }}"
+            if [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || [ -z "$BEFORE" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+              echo "net_changed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            CHANGED=$(git diff --name-only "$BEFORE" "${{ github.sha }}")
+          else
+            # Safe default for workflow_call (e.g. workflow_dispatch / schedule).
+            echo "net_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Changed files:"
+          echo "$CHANGED"
+          # Note: for quicksand-alpine, only the Python shim (__init__.py) is overlaid onto the
+          # pinned PyPI rootfs wheel in integration-network-policy.
+          if grep -Eq '^(packages/quicksand-net/|packages/quicksand-smb/|packages/quicksand/|packages/quicksand-core/|packages/dev/quicksand-build-tools/|packages/contrib/quicksand-alpine/quicksand_alpine/__init__\.py$|scripts/ci/|tests/(conftest\.py$|integration/(conftest\.py|network/|mounts/|execution/(conftest|test_network_default)\.py))|pyproject\.toml$|uv\.lock$|\.github/workflows/check\.yml$)' <<< "$CHANGED"; then
+            echo "net_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "net_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  integration-network-policy:
+    needs: [detect-net-changes]
+    if: needs.detect-net-changes.outputs.net_changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GOTOOLCHAIN: auto
+      QUICKSAND_TEST_VM: alpine
+      QUICKSAND_NET_REQUIRE_LIVE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: packages/quicksand-net/go.mod
+          cache-dependency-path: packages/quicksand-net/go.sum
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.13"
+      - name: Configure KVM access and unprivileged loopback port 80
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm || true
+          ls -la /dev/kvm
+          sudo sysctl -w net.ipv4.ip_unprivileged_port_start=80
+      - name: Build quicksand-net wheel
+        run: uv build packages/quicksand-net --wheel --out-dir dist-net
+      - name: Install VM integration test environment
+        run: |
+          uv export --frozen --no-emit-workspace --package quicksand-core --group dev \
+            --no-header --no-annotate -o "$RUNNER_TEMP/net-test-deps.txt"
+          uv venv .venv-net-int
+          uv pip install --no-config --python .venv-net-int --no-deps --require-hashes \
+            -r "$RUNNER_TEMP/net-test-deps.txt"
+          uv pip install --no-config --python .venv-net-int --no-deps \
+            dist-net/quicksand_net-*.whl \
+            ./packages/quicksand-smb ./packages/quicksand-core ./packages/quicksand
+          # Pin exact PyPI versions and SHA-256 wheel hashes for reproducible VM runtime artifacts.
+          cat <<'EOF' > "$RUNNER_TEMP/vm-runtime-deps.txt"
+          quicksand-qemu==0.5.13 \
+              --hash=sha256:df95829e35cf5a2c3fa5aef1f77a8a9137c30f366ca6812a478ff1157e7f5639 \
+              --hash=sha256:1d87ecec1198e01be8bdbf3aa18c862d52575484151fcfb856ad916cc8789a6b
+          quicksand-kernel==0.1.0 \
+              --hash=sha256:f3a8363405fd6401372f799618294fde55ea967cc4caf0814533a96f9675651d \
+              --hash=sha256:b344e3b78d732d663f0423f8df6351c0e17fcc3add588c66f856564bcca625a1
+          quicksand-alpine==0.11.0 \
+              --hash=sha256:274da2564159d00b5c00794d67368bbda745ffbea084b02ca439da287558fdc0 \
+              --hash=sha256:fde596788c24ea9672ecb88ec6bf92b72c34307dc355e0270b8e33f76889669f
+          EOF
+          uv pip install --no-config --python .venv-net-int --no-deps --require-hashes \
+            -r "$RUNNER_TEMP/vm-runtime-deps.txt"
+          # Bridge pre-0.11.1 PyPI quicksand-alpine wheels to the workspace's
+          # PackagedImageProvider / images/<arch>/image.qcow2 layout (no-op once
+          # quicksand-alpine >= 0.11.1 is published). Only activates for the
+          # specific pre-0.11.1 flat layout so unrelated errors fail loudly.
+          uv run --no-project --python .venv-net-int python - <<'PY'
+          import hashlib, importlib, json, platform, shutil
+          from pathlib import Path
+          import quicksand_alpine
+
+          pkg_dir = Path(quicksand_alpine.__file__).parent
+          images_dir = pkg_dir / "images"
+          arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "amd64"
+          arch_dir = images_dir / arch
+          dst_qcow2 = arch_dir / "image.qcow2"
+          legacy = sorted(images_dir.glob(f"*-{arch}.qcow2"))
+
+          if not dst_qcow2.is_file() and legacy:
+              arch_dir.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(legacy[0], dst_qcow2)
+              dst_manifest = arch_dir / "manifest.json"
+              if not dst_manifest.is_file():
+                  legacy_manifest = images_dir / f"manifest-{arch}.json"
+                  if legacy_manifest.is_file():
+                      shutil.copy2(legacy_manifest, dst_manifest)
+                  else:
+                      with dst_qcow2.open("rb") as f:
+                          sha = hashlib.file_digest(f, "sha256").hexdigest()
+                      dst_manifest.write_text(json.dumps({"arch": arch, "image_sha256": sha, "config": {}}))
+              shutil.copy2(
+                  Path("packages/contrib/quicksand-alpine/quicksand_alpine/__init__.py"),
+                  pkg_dir / "__init__.py",
+              )
+              importlib.reload(quicksand_alpine)
+              resolved = quicksand_alpine.image.resolve()
+              print(f"Bridged legacy <0.11.1 PyPI quicksand-alpine -> {resolved.chain[0]}")
+          else:
+              resolved = quicksand_alpine.image.resolve()
+              print(f"Using published >=0.11.1 PyPI quicksand-alpine -> {resolved.chain[0]}")
+          PY
+      - name: Run network, mount, and guest-forward VM integration tests
+        run: |
+          uv run --no-project --python .venv-net-int pytest \
+            tests/integration/network \
+            tests/integration/mounts \
+            tests/integration/execution/test_network_default.py \
+            -v --timeout=300

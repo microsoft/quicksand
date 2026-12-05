@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from quicksand import Forward, Guest, Host, NetworkMode, Sandbox
+from quicksand import Forward, Guest, Host, NetworkPolicy, Sandbox
 
 from tests.conftest import has_qemu
 from tests.integration.conftest import get_vm_type
@@ -45,13 +45,13 @@ def host_http_server():
 
 @pytest_asyncio.fixture(scope="module")
 async def shared_sandbox(real_image, real_kernel, host_http_server):
-    """Module-scoped MOUNTS_ONLY sandbox with the host HTTP server forwarded in."""
+    """Module-scoped default deny-all sandbox with the host HTTP server forwarded in."""
     if not has_qemu():
         pytest.skip("QEMU not installed")
 
     sandbox = Sandbox(
-        image=get_vm_type(),
-        network_mode=NetworkMode.MOUNTS_ONLY,
+        image=f"pypi://quicksand-{get_vm_type()}",
+        network=NetworkPolicy(),
         port_forwards=[
             Forward(Guest(GUEST_PORT), Host(host_http_server.server_port)),
         ],

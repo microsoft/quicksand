@@ -4,8 +4,18 @@ from __future__ import annotations
 
 import pytest
 from pydantic import ValidationError
-from quicksand_core import Forward, Guest, Host, Mount, SandboxConfig
-from quicksand_core._types import NetworkConstants, NetworkMode
+from quicksand_core import (
+    LAN,
+    PUBLIC,
+    Egress,
+    Forward,
+    Guest,
+    Host,
+    Mount,
+    NetworkPolicy,
+    SandboxConfig,
+)
+from quicksand_core._types import NetworkConstants
 
 
 class TestMount:
@@ -44,20 +54,22 @@ class TestSandboxConfig:
         assert config.cpus == 1
         assert config.mounts == []
         assert config.port_forwards == []
-        assert config.network_mode is NetworkMode.MOUNTS_ONLY
+        assert config.network == NetworkPolicy()
+        assert config.network_enabled is True
         assert config.extra_qemu_args == []
         assert config.boot_timeout == 60.0
 
     def test_create_full_config(self):
         """Test creating config with all fields (image is str only)."""
         mounts = [Mount("/host", "/guest")]
+        policy = NetworkPolicy(Egress.allow(PUBLIC, LAN))
         config = SandboxConfig(
             image="ubuntu",
             memory="2G",
             cpus=4,
             mounts=mounts,
             port_forwards=[Forward(Host(8080), Guest(80))],
-            network_mode=NetworkMode.FULL,
+            network=policy,
             extra_qemu_args=["-cpu", "host"],
             boot_timeout=120.0,
         )
@@ -67,7 +79,8 @@ class TestSandboxConfig:
         assert config.cpus == 4
         assert len(config.mounts) == 1
         assert config.port_forwards == [Forward(Host(8080), Guest(80))]
-        assert config.network_mode is NetworkMode.FULL
+        assert config.network == policy
+        assert config.network_enabled is True
         assert config.extra_qemu_args == ["-cpu", "host"]
         assert config.boot_timeout == 120.0
 
@@ -178,7 +191,7 @@ class TestForwardTypes:
             (lambda: Host(1, "a", "b"), TypeError, "at most 2 positional"),  # ty: ignore[no-matching-overload]
             (lambda: Host(True), TypeError, "int port or a str address"),
             (lambda: Host(1.5), TypeError, "int port or a str address"),  # ty: ignore[no-matching-overload]
-            (lambda: Host("x:0"), ValueError, "Host.port"),
+            (lambda: Host("x:70000"), ValueError, "Host.port"),
         ],
     )
     def test_endpoint_constructor_rejects(self, make, exc, match):
@@ -189,10 +202,22 @@ class TestForwardTypes:
         assert "kind" not in repr(Host(1))
         assert Host(1) == Host(1, "127.0.0.1")
 
+    def test_host_ephemeral_port_and_ipv6(self):
+        assert Host(0) == Host("127.0.0.1", 0)
+        assert Host("::1", 8080) == Host("[::1]:8080")
+        fwd = Forward(Host(0), Guest(8000))
+        assert fwd.host.port == 0
+        assert fwd.direction == "host_to_guest"
+        fwd6 = Forward(Host("[::1]:8080"), Guest(8000), protocol="udp")
+        assert fwd6.host.address == "::1"
+        assert fwd6.protocol == "udp"
+
     @pytest.mark.parametrize(
         ("endpoint", "match"),
         [
-            (lambda: Host(0), "Host.port"),
+            (lambda: Host(-1), "Host.port"),
+            (lambda: Host(70000), "Host.port"),
+            (lambda: Guest(0), "Guest.port"),
             (lambda: Guest(70000), "Guest.port"),
         ],
     )
@@ -205,13 +230,17 @@ class TestForwardTypes:
         [
             (Host(1), Host(2), "Host endpoint to a Guest endpoint"),
             (Guest(1), Guest(2), "Host endpoint to a Guest endpoint"),
-            (Host(1, "localhost"), Guest(2), "Host.address must be an IPv4"),
+            (Host(1, "localhost"), Guest(2), "Host.address must be an IP address"),
             (Host(1), Guest(2, "guest.local"), "Guest.address must be an IPv4"),
             (Guest(1, "not-an-ip"), Host(2), "Guest.address must be an IPv4"),
-            (Guest(1, "192.168.1.1"), Host(2), "slirp network"),
+            (Guest(1, "192.168.1.1"), Host(2), "sandbox virtual network"),
             (Guest(1, "10.0.2.2"), Host(2), "gateway"),
             (Guest(1, "10.0.2.3"), Host(2), "DNS"),
             (Guest(1, "10.0.2.15"), Host(2), "guest itself"),
+            (Guest(1, "10.0.2.100"), Host(2), "CIFS mount tunnel"),
+            (Guest(3128), Host(0), "Host.port must be in 1..65535"),
+            (Guest(3128), Host(port=80, address="unix:/tmp/x.sock"), "unix:"),
+            (Guest(3128), Host(port=80, address="UNIX:/tmp/x.sock"), "unix:"),
         ],
     )
     def test_forward_rejects_bad_combinations(self, src, dst, match):
@@ -244,33 +273,48 @@ class TestForwardTypes:
         assert config.host_forwards == [Forward(Host(8080), Guest(80))]
         assert config.guest_forwards == [Forward(Guest(3128), Host(8080))]
 
-    def test_guest_to_host_requires_nic(self):
-        with pytest.raises(ValidationError, match=r"NetworkMode\.NONE"):
+    def test_port_forwards_require_nic(self):
+        with pytest.raises(ValidationError, match=r"network=False"):
             SandboxConfig(
                 image="ubuntu",
-                network_mode=NetworkMode.NONE,
+                network=False,
                 port_forwards=[Forward(Guest(3128), Host(8080))],
             )
-
-    def test_host_to_guest_allowed_with_network_none(self):
-        """Only guest-to-host forwards need a NIC at config time."""
-        config = SandboxConfig(
-            image="ubuntu",
-            network_mode=NetworkMode.NONE,
-            port_forwards=[Forward(Host(8080), Guest(80))],
-        )
-        assert config.host_forwards == [Forward(Host(8080), Guest(80))]
-
-    def test_guest_to_host_rejects_smb_tunnel_collision(self):
-        with pytest.raises(ValidationError, match="CIFS mount tunnel"):
+        with pytest.raises(ValidationError, match=r"network=False"):
             SandboxConfig(
                 image="ubuntu",
-                port_forwards=[
-                    Forward(
-                        Guest(NetworkConstants.GUESTFWD_SMB_PORT, NetworkConstants.GUESTFWD_SMB_IP),
-                        Host(8080),
-                    )
-                ],
+                network=False,
+                port_forwards=[Forward(Host(8080), Guest(80))],
+            )
+
+    def test_network_false_rejects_cifs_but_allows_9p(self):
+        with pytest.raises(ValidationError, match=r"type='9p'"):
+            SandboxConfig(
+                image="ubuntu",
+                network=False,
+                mounts=[Mount("/host", "/guest")],
+            )
+        config = SandboxConfig(
+            image="ubuntu",
+            network=False,
+            mounts=[Mount("/host", "/guest", type="9p")],
+        )
+        assert config.network is False
+        assert config.network_enabled is False
+
+    def test_network_rejects_true_none_and_int(self):
+        with pytest.raises(ValidationError, match=r"network=True"):
+            SandboxConfig(image="ubuntu", network=True)  # ty: ignore[invalid-argument-type]
+        with pytest.raises(ValidationError, match=r"network=None"):
+            SandboxConfig(image="ubuntu", network=None)  # ty: ignore[invalid-argument-type]
+        with pytest.raises(ValidationError, match=r"NetworkPolicy or False"):
+            SandboxConfig(image="ubuntu", network=0)  # ty: ignore[invalid-argument-type]
+
+    def test_guest_to_host_rejects_smb_tunnel_collision(self):
+        with pytest.raises(ValueError, match="CIFS mount tunnel"):
+            Forward(
+                Guest(NetworkConstants.GUESTFWD_SMB_PORT, NetworkConstants.GUESTFWD_SMB_IP),
+                Host(8080),
             )
 
     def test_guest_to_host_rejects_duplicate_source(self):
@@ -293,8 +337,8 @@ class TestForwardTypes:
             port_forwards=[
                 Forward(Guest(3128), Host(8080)),
                 Forward(Guest(3128, "10.0.2.102"), Host(9090)),
-                Forward(Host(8080), Guest(80)),
-                Forward(Host(8080, "0.0.0.0"), Guest(81)),
+                Forward(Host(8080, "127.0.0.1"), Guest(80)),
+                Forward(Host(8080, "127.0.0.2"), Guest(81)),
             ],
         )
         assert len(config.guest_forwards) == 2

@@ -46,7 +46,9 @@ async def test_flock_excludes_another_process_and_releases(shared_sandbox):
 @pytest_asyncio.fixture(scope="module")
 async def sqlite_sandbox(shared_sandbox):
     result = await shared_sandbox.execute(
-        "command -v sqlite3 || (apt-get update -qq && apt-get install -y -qq sqlite3)",
+        "command -v sqlite3 || "
+        "(if command -v apk >/dev/null 2>&1; then apk add --no-cache sqlite; "
+        "else apt-get update -qq && apt-get install -y -qq sqlite3; fi)",
         timeout=180,
     )
     assert result.exit_code == 0, result.stderr or result.stdout
@@ -58,8 +60,8 @@ async def sqlite_sandbox(shared_sandbox):
 async def test_sqlite_can_commit_on_mount(sqlite_sandbox):
     result = await sqlite_sandbox.execute(
         "sqlite3 /mnt/host/locking.sqlite "
-        "'CREATE TABLE records (value TEXT);"
-        ' BEGIN IMMEDIATE; INSERT INTO records VALUES ("committed"); COMMIT;\''
+        '"CREATE TABLE records (value TEXT);'
+        " BEGIN IMMEDIATE; INSERT INTO records VALUES ('committed'); COMMIT;\""
     )
     assert result.exit_code == 0, result.stderr
 

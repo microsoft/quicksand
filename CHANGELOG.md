@@ -4,6 +4,21 @@ All notable changes to the quicksand project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Added
+- **quicksand-net v0.1.0 (new):** Static Go (`CGO_ENABLED=0`) host-side userspace network stack built on gVisor `pkg/tcpip` (`netstack`) and attached to QEMU over `-netdev stream`, enforcing host-side egress/ingress rules, Fake-IP (`198.18.0.0/15`) domain allowlisting, anti-DNS-rebinding private/NAT64 IP blocking (with opt-in `resolved_in` IP pinning), TLS SNI / HTTP Host inspection, and structured network audit logs (`sb.network.events()`). Bundled on macOS `arm64`/`x86_64` (`universal2`, macOS 13.0+), Linux `x86_64`/`aarch64` (`manylinux_2_17` + `musllinux_1_1`), and Windows `AMD64`/`ARM64`.
+- **quicksand-core / quick-sandbox (SOLID `NetworkPolicy`, `sb.network`, `sb.port_forwards`, `sb.mounts` API):**
+  - Clean separation of VM NIC hardware (`network=False`) from ordered firewall rules (`NetworkPolicy(*rules)` with `Egress.allow`/`deny` and `Ingress.allow`/`deny`), with built-in egress targets `PUBLIC` and `LAN` (default: `NetworkPolicy()`, deny-all egress while allowing host-declared `port_forwards` and CIFS mounts).
+  - Domain IP pinning via `Egress.allow("api.internal", resolved_in="10.0.0.0/8", ports=443)` and explicit private/host allowlisting via CIDR rules.
+  - Symmetric 1:1 boot/runtime controllers: `network=` ↔ `sb.network` (`policy`, `update`, `egress`, `ingress`, `events`), `port_forwards=` ↔ `sb.port_forwards` (`list`, `add`, `remove` with TCP/UDP and ephemeral `Host(0)`), and `mounts=` ↔ `sb.mounts` (`list`, `mount`, `unmount`), with scoped `async with` support on runtime mutators.
+
+### Changed
+- **Breaking:** Replaced `NetworkMode` / `SandboxConfig.network_mode` / `Sandbox(network_mode=...)` with `NetworkPolicy` / `SandboxConfig.network` / `Sandbox(network=...)` backed exclusively by `quicksand-net` (removing QEMU SLIRP networking, `quicksand_core.host.dns_proxy`, `quicksand_core._tcp_relay`, `EnvironmentVariables.DNS_PROXY`, and the `dnslib` dependency). Under `NetworkPolicy(Egress.allow(PUBLIC))`, TCP and UDP egress (including DNS) to public IPs are forwarded via the host, while external ICMP echo (`ping`) is not proxied and virtual subnet `10.0.2.0/24` destinations (including `10.0.2.2`) always fail closed unless explicitly forwarded via `Forward(Guest(...), Host(...))`.
+
+### Removed
+- **Breaking:** Removed `NetworkMode` (replaced by `network=False`, `NetworkPolicy()`, `NetworkPolicy(Egress.allow(PUBLIC))`, or custom `NetworkPolicy(*rules)`).
+
 ## [quick-sandbox v0.15.0, quicksand-core v0.16.0, quicksand-kernel v0.1.1, quicksand-image-tools v0.8.0, quicksand-alpine v0.11.1, quicksand-ubuntu v0.11.1, quicksand-alpine-desktop v0.10.1, quicksand-ubuntu-desktop v0.10.1, quicksand-agent v0.5.1, quicksand-cua v0.4.1] - 2026-12-04
 
 Ergonomic schemeless OCI image references, `oci://` and `pypi://` image schemes, unified `PackagedImageProvider` and Hatchling `quicksand-image` build hook, and removal of legacy pre-`quicksand-kernel` and `.qsi` code paths.

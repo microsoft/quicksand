@@ -2,7 +2,7 @@
 
 Verifies the shared kernel + initramfs boot path through ``image_resolver``
 (``kernel: quicksand-kernel``): environment setup (``/dev/pts``, ``/dev/shm``,
-hostname, loopback), on-demand CIFS and 9p module loading, ``NetworkMode.NONE``
+hostname, loopback), on-demand CIFS and 9p module loading, ``network=False``
 fast boot, and numeric UID execution. Needs Docker and QEMU.
 """
 
@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 import quicksand_kernel
-from quicksand import Mount, NetworkMode, Sandbox
+from quicksand import Mount, Sandbox
 from quicksand_core.host.arch import _detect_architecture
 from quicksand_core.qemu.platform import get_runtime
 from quicksand_image_tools.build import _create_and_export_container, _create_ext4_in_docker
@@ -204,13 +204,13 @@ async def test_ondemand_9p_mount(pristine_alpine, tmp_path):
     assert (p9_dir / "back.txt").read_text().strip() == "p9back"
 
 
-async def test_network_mode_none_skips_eth0_wait_and_brings_up_loopback(pristine_alpine):
-    """NetworkMode.NONE passes quicksand.net=none so init does not wait 5s for eth0."""
+async def test_network_none_skips_eth0_wait_and_brings_up_loopback(pristine_alpine):
+    """network=False passes quicksand.net=none so init does not wait 5s for eth0."""
     t0 = time.time()
     async with Sandbox(
         image=str(pristine_alpine),
         memory="512M",
-        network_mode=NetworkMode.NONE,
+        network=False,
     ) as sb:
         elapsed = time.time() - t0
         out = await sb.execute("ip -4 addr show lo | grep -c 127.0.0.1")
@@ -219,7 +219,7 @@ async def test_network_mode_none_skips_eth0_wait_and_brings_up_loopback(pristine
         assert out.exit_code != 0
         out = await sb.execute("grep -q 10.0.2.3 /etc/resolv.conf 2>/dev/null")
         assert out.exit_code != 0
-    assert elapsed < 4.5, f"NetworkMode.NONE boot took {elapsed:.1f}s (possible eth0 wait)"
+    assert elapsed < 4.5, f"network=False boot took {elapsed:.1f}s (possible eth0 wait)"
 
 
 async def test_numeric_uid_and_uid_gid_execution(pristine_alpine):

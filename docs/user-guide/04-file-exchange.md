@@ -4,7 +4,7 @@
 
 All examples below assume:
 ```python
-from quicksand import Sandbox, Mount, NetworkMode
+from quicksand import Mount, Sandbox
 ```
 
 ## Boot-time mounts
@@ -51,18 +51,18 @@ shared SQLite database from both the host and the guest.
 
 ## Dynamic hot-mounts
 
-Share a directory into an already-running sandbox:
+Share a directory into an already-running sandbox via `sb.mounts` (supports both persistent `await` and scoped `async with`, or the shorthand `sb.mount()` / `sb.unmount()`):
 
 ```python
 async with Sandbox(image="ubuntu") as sb:
-    # Mount at any time after start
-    handle = await sb.mount("/host/project", "/mnt/project")
+    # Scoped mount — automatically unmounted when exiting the block
+    async with sb.mounts.mount("/host/project", "/mnt/project") as handle:
+        await sb.execute("ls /mnt/project")
+        await sb.execute("echo 'new file' > /mnt/project/output.txt")
 
-    await sb.execute("ls /mnt/project")
-    await sb.execute("echo 'new file' > /mnt/project/output.txt")
-
-    # Unmount when done
-    await sb.unmount(handle)
+    # Or persistent mount / manual unmount
+    handle = await sb.mounts.mount("/host/data", "/mnt/data", readonly=True)
+    await sb.mounts.unmount(handle)
 ```
 
 Hot-mounts use the same CIFS file-sharing protocol as boot-time mounts. New shares can be added at any time. No restart is needed.
@@ -76,7 +76,7 @@ Prevent the guest from modifying host files:
 Mount("/host/data", "/mnt/data", readonly=True)
 
 # Dynamic
-handle = await sb.mount("/host/data", "/mnt/data", readonly=True)
+handle = await sb.mounts.mount("/host/data", "/mnt/data", readonly=True)
 ```
 
 ## Getting files out without mounts
@@ -99,18 +99,18 @@ For larger file transfers, mounts are more efficient.
 ## Listing active mounts
 
 ```python
-for handle in sb.active_mounts:
+for handle in await sb.mounts.list():
     print(f"{handle.host} → {handle.guest} (readonly={handle.readonly})")
 ```
 
 ## 9p mounts (no network)
 
-If you need file sharing with `NetworkMode.NONE` (no network at all), use 9p:
+If you need file sharing with `network=False` (no guest NIC at all), use 9p:
 
 ```python
 sb = Sandbox(
     image="ubuntu",
-    network_mode=NetworkMode.NONE,
+    network=False,
     mounts=[Mount("/host/data", "/mnt/data", type="9p")],
 )
 ```
@@ -122,7 +122,7 @@ sb = Sandbox(
 | | CIFS (default) | 9p |
 |---|---|---|
 | Hot-mountable | Yes | No (boot-time only) |
-| Works with `NONE` | No | Yes |
-| Works with `MOUNTS_ONLY` / `FULL` | Yes | Yes |
+| Works with `network=False` | No | Yes |
+| Works with any `NetworkPolicy` | Yes | Yes |
 | Platforms | macOS, Linux, Windows | macOS, Linux |
 | Mechanism | Network file share | Virtual device |

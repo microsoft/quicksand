@@ -13,12 +13,12 @@ Use them for try/rollback patterns within a single session.
 
 import asyncio
 
-from quicksand import NetworkMode, UbuntuSandbox
+from quicksand import PUBLIC, Egress, NetworkPolicy, UbuntuSandbox
 
 
 async def main():
     print("Starting sandbox")
-    async with UbuntuSandbox(network_mode=NetworkMode.FULL) as sb:
+    async with UbuntuSandbox(network=NetworkPolicy(Egress.allow(PUBLIC))) as sb:
         # Install a baseline package
         print("Sandbox ready")
         await sb.execute(

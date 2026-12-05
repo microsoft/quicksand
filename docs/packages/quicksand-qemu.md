@@ -32,7 +32,7 @@ If you prefer to use your system's QEMU installation, install `quicksand-core` a
 pip install quicksand-core quicksand-kernel
 ```
 
-Quicksand will automatically detect QEMU in your PATH.
+Quicksand will automatically detect QEMU in your PATH. Networked sandboxes (including the default `NetworkPolicy()`) require **system QEMU 7.2 or newer** (`-netdev stream`); older system QEMU builds only support `network=False`. On supported x86_64 and ARM64 platforms (`darwin/arm64` and `darwin/x86_64` on macOS 13.0+, `linux/x86_64`, `linux/aarch64`, `win32/AMD64`, `win32/ARM64`), `quicksand-core` automatically installs the prebuilt `quicksand-net` wheel (including a `macosx_13_0_universal2` wheel covering Apple Silicon, Intel macOS, and Rosetta on macOS 13.0+); if a matching prebuilt wheel is unavailable on a supported x86_64/ARM64 OS, build `quicksand-net` from a source checkout with Go 1.27.3 (or Go 1.21+ with `GOTOOLCHAIN=auto`). Unsupported CPU architectures are not runnable targets because `quicksand-kernel` and `quicksand-net` only support x86_64 and ARM64 (the `quicksand-net` dependency marker only avoids failing `quicksand-core` installation).
 
 ## Package Size
 

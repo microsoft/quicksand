@@ -1,10 +1,12 @@
-"""Unit tests for ``quicksand run`` port-forward argument parsing."""
+"""Unit tests for ``quicksand run`` argument parsing."""
 
 from __future__ import annotations
 
+import argparse
+
 import pytest
-from quicksand.cli.run import _parse_forward
-from quicksand_core import Forward, Guest, Host
+from quicksand.cli.run import _add_arguments, _parse_forward, _resolve_network
+from quicksand_core import LAN, PUBLIC, Egress, Forward, Guest, Host, NetworkPolicy
 
 
 @pytest.mark.parametrize(
@@ -46,3 +48,29 @@ def test_parse_guest_to_host_rejects(spec):
 def test_parse_host_to_guest_rejects(spec):
     with pytest.raises(ValueError):
         _parse_forward(spec, guest_to_host=False)
+
+
+@pytest.mark.parametrize(
+    ("flag_val", "expected"),
+    [
+        (None, NetworkPolicy()),
+        ("none", False),
+        ("internal", NetworkPolicy()),
+        ("public", NetworkPolicy(Egress.allow(PUBLIC))),
+        ("public+lan", NetworkPolicy(Egress.allow(PUBLIC, LAN))),
+    ],
+)
+def test_cli_run_network_presets(flag_val, expected):
+    parser = argparse.ArgumentParser()
+    _add_arguments(parser)
+    argv = ["ubuntu"] if flag_val is None else ["--network", flag_val, "ubuntu"]
+    args = parser.parse_args(argv)
+    assert _resolve_network(args.network) == expected
+
+
+@pytest.mark.parametrize("legacy", ["mounts_only", "full"])
+def test_cli_run_rejects_legacy_network_presets(legacy):
+    parser = argparse.ArgumentParser()
+    _add_arguments(parser)
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--network", legacy, "ubuntu"])

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Unpack
 
@@ -24,8 +27,9 @@ from ..qemu import OverlayManager, VMProcessManager
 from ._checkpoints import _CheckpointMixin
 from ._execution import _ExecutionMixin
 from ._input import _InputMixin
-from ._lifecycle import _LifecycleMixin
+from ._lifecycle import _LifecycleMixin, _shield_anyio_cancellation, _wait_task_done
 from ._mounts import _MountMixin
+from ._network import _NetworkMixin
 from ._saves import _SaveMixin
 
 if TYPE_CHECKING:
@@ -36,6 +40,13 @@ if TYPE_CHECKING:
     AgentClient = QuicksandGuestAgentClient | VirtioSerialAgentClient
 
 logger = logging.getLogger("quicksand.sandbox")
+
+
+@dataclass
+class _StopTaskState:
+    started: bool = False
+    auto_save: bool = False
+
 
 _LEGACY_DESKTOP_PACKAGE_IMAGES = frozenset({"alpine-desktop", "ubuntu-desktop"})
 _LEGACY_DESKTOP_WHEEL_PACKAGES = frozenset({"quicksand-alpine-desktop", "quicksand-ubuntu-desktop"})
@@ -97,8 +108,28 @@ def _is_missing_shell_error(stderr: str) -> bool:
 __all__ = ["ExecuteResult", "Sandbox", "SandboxConfig"]
 
 
+async def _run_thread_step(fn: Callable[[], Any]) -> Any:
+    """Run *fn* on the default executor, joining the worker thread even under cancellation."""
+    fut = asyncio.get_running_loop().run_in_executor(None, fn)
+    try:
+        return await asyncio.shield(fut)
+    except BaseException:
+        while not fut.done():
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(fut)
+        with contextlib.suppress(BaseException):
+            fut.exception()
+        raise
+
+
 class Sandbox(
-    _ExecutionMixin, _CheckpointMixin, _SaveMixin, _InputMixin, _LifecycleMixin, _MountMixin
+    _ExecutionMixin,
+    _CheckpointMixin,
+    _SaveMixin,
+    _InputMixin,
+    _LifecycleMixin,
+    _MountMixin,
+    _NetworkMixin,
 ):
     """
     Manages a single VM sandbox.
@@ -158,8 +189,11 @@ class Sandbox(
         self._temp_dir: Path | None = None
         self._process_manager = VMProcessManager()
         self._smb_server: Any = None
-        self._dns_proxy: Any = None
+        self._netstack: Any = None
+        self._launch_cancelled = threading.Event()
+        self._boot_mounts: list = []
         self._dynamic_mounts: list = []
+        self._mount_cleanup_errors: list[tuple[str, Exception]] = []
         self._agent_client: AgentClient | None = None
         self._agent_port: int | None = None
         self._agent_token: str | None = None
@@ -172,10 +206,299 @@ class Sandbox(
         self._overlay_manager: OverlayManager | None = None
         self._runtime_info = None
         self._boot_timing: BootTiming | None = None
+        self._starting: bool = False
+        self._boot_task: asyncio.Task[None] | None = None
+        self._boot_stop_requested: threading.Event | None = None
+        self._teardown_lock = threading.RLock()
+        self._stopping: bool = False
+        self._stop_task: asyncio.Task[None] | None = None
+        self._stop_task_waiters: dict[asyncio.Task[None], int] = {}
+        self._stop_task_states: dict[asyncio.Task[None], _StopTaskState] = {}
+        self._inline_cleanup_done: asyncio.Event | None = None
+        self._inline_cleanup_loop: asyncio.AbstractEventLoop | None = None
+        self._inline_cleanup_thread_done: threading.Event | None = None
+
+    def _finish_boot_task(self, task: asyncio.Task[None]) -> bool:
+        """Clear boot ownership only if *task* is still the active boot."""
+        if self._boot_task is task:
+            self._boot_task = None
+            self._boot_stop_requested = None
+            self._starting = False
+            return True
+        return False
 
     @property
     def is_running(self) -> bool:
         return self._is_running and self._process_manager.is_running
+
+    def _has_active_resources(self) -> bool:
+        """Return True if any VM/host resources from a run remain allocated."""
+        return bool(
+            self._is_running
+            or self._process_manager.is_running
+            or self._netstack is not None
+            or self._smb_server is not None
+            or self._agent_client is not None
+            or self._qmp_client is not None
+            or self._temp_dir is not None
+            or self._dynamic_mounts
+        )
+
+    async def _run_teardown_body(self, *, auto_save: bool) -> None:
+        """Run optional auto-save followed by mandatory ``_cleanup()``."""
+        first_cancel: asyncio.CancelledError | None = None
+        try:
+            if auto_save and self._save_name is not None and self.is_running:
+                from ._saves import _AUTO_SAVE_NETWORK_LOCK_TIMEOUT
+
+                token = _AUTO_SAVE_NETWORK_LOCK_TIMEOUT.set(2.0)
+                try:
+                    await self.save(
+                        self._save_name,
+                        workspace=self._workspace,
+                    )
+                except asyncio.CancelledError as exc:
+                    first_cancel = exc
+                except Exception as e:
+                    logger.warning(
+                        "Auto-save for '%s' failed: %s",
+                        self._save_name,
+                        e,
+                    )
+                finally:
+                    _AUTO_SAVE_NETWORK_LOCK_TIMEOUT.reset(token)
+        finally:
+            try:
+                if first_cancel is not None:
+                    with _shield_anyio_cancellation():
+                        await self._cleanup()
+                else:
+                    await self._cleanup()
+            except asyncio.CancelledError as exc:
+                if first_cancel is None:
+                    first_cancel = exc
+            finally:
+                if first_cancel is not None:
+                    raise first_cancel
+
+    def _start_stop_task(self, *, auto_save: bool) -> asyncio.Task[None]:
+        """Ensure a single shielded teardown task owns cleanup until completion."""
+        with self._teardown_lock:
+            if self._stop_task is not None and not self._stop_task.done():
+                return self._stop_task
+            self._stopping = True
+            state = _StopTaskState(auto_save=auto_save)
+
+            async def _run() -> None:
+                state.started = True
+                try:
+                    await self._run_teardown_body(auto_save=auto_save)
+                finally:
+                    with self._teardown_lock:
+                        self._stopping = False
+                        if self._stop_task is asyncio.current_task():
+                            self._stop_task = None
+
+            try:
+                task = asyncio.create_task(_run())
+            except BaseException:
+                self._stopping = False
+                raise
+
+            def _on_stop_task_done(done_task: asyncio.Task[None]) -> None:
+                with self._teardown_lock:
+                    if self._stop_task is done_task:
+                        self._stop_task = None
+                        has_pending_takeover = (
+                            not state.started
+                            and self._stop_task_waiters.get(done_task, 0) > 0
+                            and self._has_active_resources()
+                        )
+                        if self._inline_cleanup_done is None and not has_pending_takeover:
+                            self._stopping = False
+                    if self._stop_task_waiters.get(done_task, 0) <= 0:
+                        self._stop_task_states.pop(done_task, None)
+
+            self._stop_task_states[task] = state
+            if not task.done():
+                self._stop_task = task
+            task.add_done_callback(_on_stop_task_done)
+            return task
+
+    async def _run_inline_cleanup(
+        self,
+        *,
+        auto_save: bool = False,
+        initial_cancel: asyncio.CancelledError | None = None,
+    ) -> asyncio.CancelledError | None:
+        """Complete mandatory teardown inline when no other teardown owns it.
+
+        Returns the first ``CancelledError`` delivered to this caller while
+        completing or joining cleanup, or ``None`` if the caller was not cancelled.
+        """
+        caller_cancel: asyncio.CancelledError | None = initial_cancel
+        current_loop = asyncio.get_running_loop()
+        while True:
+            evt: asyncio.Event | None = None
+            evt_loop: asyncio.AbstractEventLoop | None = None
+            thread_evt: threading.Event | None = None
+            active: asyncio.Task[None] | None = None
+            with self._teardown_lock:
+                if self._inline_cleanup_done is not None:
+                    evt = self._inline_cleanup_done
+                    evt_loop = self._inline_cleanup_loop
+                    thread_evt = self._inline_cleanup_thread_done
+                elif self._stop_task is not None and not self._stop_task.done():
+                    active = self._stop_task
+                    self._stop_task_waiters[active] = self._stop_task_waiters.get(active, 0) + 1
+                elif not self._has_active_resources():
+                    if (
+                        self._stop_task is None
+                        and self._inline_cleanup_done is None
+                        and not self._stop_task_waiters
+                    ):
+                        self._stopping = False
+                    return caller_cancel
+                else:
+                    evt = asyncio.Event()
+                    thread_evt = threading.Event()
+                    self._inline_cleanup_done = evt
+                    self._inline_cleanup_loop = current_loop
+                    self._inline_cleanup_thread_done = thread_evt
+                    self._stopping = True
+                    if self._stop_task is not None and self._stop_task.done():
+                        self._stop_task = None
+                    break
+
+            if evt is not None:
+                while not evt.is_set():
+                    try:
+                        if (
+                            evt_loop is not None
+                            and evt_loop is not current_loop
+                            and thread_evt is not None
+                        ):
+                            if caller_cancel is not None:
+                                with _shield_anyio_cancellation():
+                                    await asyncio.to_thread(thread_evt.wait)
+                            else:
+                                await asyncio.to_thread(thread_evt.wait)
+                        elif caller_cancel is not None:
+                            with _shield_anyio_cancellation():
+                                await evt.wait()
+                        else:
+                            await evt.wait()
+                    except asyncio.CancelledError as exc:
+                        if caller_cancel is None:
+                            caller_cancel = exc
+                return caller_cancel
+
+            assert active is not None
+            try:
+                while not active.done():
+                    try:
+                        if caller_cancel is not None:
+                            with _shield_anyio_cancellation():
+                                await _wait_task_done(active)
+                        else:
+                            await _wait_task_done(active)
+                    except asyncio.CancelledError as exc:
+                        if caller_cancel is None:
+                            caller_cancel = exc
+                with contextlib.suppress(BaseException):
+                    active.exception()
+                with self._teardown_lock:
+                    if self._stop_task is active:
+                        self._stop_task = None
+            finally:
+                with self._teardown_lock:
+                    rem = self._stop_task_waiters.get(active, 1) - 1
+                    if rem <= 0:
+                        self._stop_task_waiters.pop(active, None)
+                        if active.done():
+                            self._stop_task_states.pop(active, None)
+                    else:
+                        self._stop_task_waiters[active] = rem
+
+        assert evt is not None and thread_evt is not None
+        try:
+            await self._run_teardown_body(auto_save=auto_save and caller_cancel is None)
+        except asyncio.CancelledError as exc:
+            if caller_cancel is None:
+                caller_cancel = exc
+        finally:
+            with self._teardown_lock:
+                if self._inline_cleanup_done is evt:
+                    self._inline_cleanup_done = None
+                    self._inline_cleanup_loop = None
+                    self._inline_cleanup_thread_done = None
+                if self._stop_task is None:
+                    self._stopping = False
+            thread_evt.set()
+            evt.set()
+        return caller_cancel
+
+    async def _await_stop_task(
+        self,
+        task: asyncio.Task[None],
+        *,
+        always_join: bool = False,
+    ) -> None:
+        """Await *task*, keeping the last remaining waiter joined on cancellation."""
+        with self._teardown_lock:
+            self._stop_task_waiters[task] = self._stop_task_waiters.get(task, 0) + 1
+        caller_cancel: asyncio.CancelledError | None = None
+        try:
+            while not task.done():
+                try:
+                    if caller_cancel is not None:
+                        with _shield_anyio_cancellation():
+                            await _wait_task_done(task)
+                    else:
+                        await _wait_task_done(task)
+                except asyncio.CancelledError as exc:
+                    if caller_cancel is None:
+                        caller_cancel = exc
+                    with self._teardown_lock:
+                        has_other_waiters = self._stop_task_waiters.get(task, 0) > 1
+                    if not always_join and not task.done() and has_other_waiters:
+                        raise
+            with self._teardown_lock:
+                if self._stop_task is task:
+                    self._stop_task = None
+                state = self._stop_task_states.get(task)
+            if state is not None and not state.started:
+                # _stop_task was cancelled before its first step entered _run(),
+                # so neither finally block inside _run() executed. Join any active
+                # replacement teardown or finish mandatory teardown inline.
+                inline_cancel = await self._run_inline_cleanup(
+                    auto_save=state.auto_save,
+                    initial_cancel=caller_cancel,
+                )
+                if inline_cancel is not None and caller_cancel is None:
+                    caller_cancel = inline_cancel
+            if caller_cancel is not None:
+                with contextlib.suppress(BaseException):
+                    task.exception()
+                raise caller_cancel
+            if task.cancelled():
+                return
+            task.result()
+        finally:
+            with self._teardown_lock:
+                remaining = self._stop_task_waiters.get(task, 1) - 1
+                if remaining <= 0:
+                    self._stop_task_waiters.pop(task, None)
+                    if task.done():
+                        self._stop_task_states.pop(task, None)
+                    if (
+                        self._stop_task is None
+                        and self._inline_cleanup_done is None
+                        and not self._stop_task_waiters
+                    ):
+                        self._stopping = False
+                else:
+                    self._stop_task_waiters[task] = remaining
 
     @property
     def image_config(self) -> ImageConfig | None:
@@ -204,14 +527,118 @@ class Sandbox(
 
     async def start(self) -> None:
         """Start the sandbox VM."""
-        if self.is_running:
-            raise RuntimeError("Sandbox is already running")
+        if (
+            self.is_running
+            or self._starting
+            or self._stopping
+            or self._stop_task is not None
+            or self._inline_cleanup_done is not None
+        ):
+            raise RuntimeError("Sandbox is already running, starting, or stopping")
 
-        timing = BootTiming()
+        self._starting = True
+        self._launch_cancelled.clear()
+        stop_requested = threading.Event()
+        self._boot_stop_requested = stop_requested
+        boot_task = asyncio.create_task(self._start_impl())
+        self._boot_task = boot_task
 
         try:
+            caught_cancel: asyncio.CancelledError | None = None
+            try:
+                await asyncio.wait({boot_task})
+            except asyncio.CancelledError as exc:
+                caught_cancel = exc
+
+            if caught_cancel is None and not boot_task.cancelled() and not stop_requested.is_set():
+                boot_task.result()
+                return
+
+            # Either the start() caller was cancelled, or boot_task was cancelled
+            # (e.g. by stop() before _start_impl() entered its first step).
+            # Finish boot ownership and join/run mandatory teardown before raising
+            # so no host listeners or sidecars leak.
+            stop_task: asyncio.Task[None] | None = None
+            if self._boot_task is not boot_task:
+                if boot_task.done() and not boot_task.cancelled():
+                    boot_task.exception()
+                if self._boot_task is None:
+                    stop_task = self._stop_task
+            else:
+                self._launch_cancelled.set()
+                if not boot_task.done():
+                    boot_task.cancel()
+                while not boot_task.done():
+                    try:
+                        if caught_cancel is not None:
+                            with _shield_anyio_cancellation():
+                                await _wait_task_done(boot_task)
+                        else:
+                            await _wait_task_done(boot_task)
+                    except asyncio.CancelledError as exc:
+                        if caught_cancel is None:
+                            caught_cancel = exc
+                boot_succeeded = not boot_task.cancelled() and boot_task.exception() is None
+                released = self._finish_boot_task(boot_task)
+                if self._inline_cleanup_done is None:
+                    if released and (
+                        boot_succeeded
+                        or self._stop_task is not None
+                        or self._has_active_resources()
+                    ):
+                        stop_task = self._start_stop_task(auto_save=False)
+                    elif not released and self._boot_task is None:
+                        stop_task = self._stop_task
+
+            if stop_task is not None:
+                try:
+                    if caught_cancel is not None:
+                        with _shield_anyio_cancellation():
+                            await self._await_stop_task(stop_task, always_join=True)
+                    else:
+                        await self._await_stop_task(stop_task, always_join=True)
+                except asyncio.CancelledError as exc:
+                    if caught_cancel is None:
+                        caught_cancel = exc
+                except Exception:
+                    pass
+            elif self._boot_task is None and self._inline_cleanup_done is not None:
+                try:
+                    inline_cancel = await self._run_inline_cleanup(initial_cancel=caught_cancel)
+                    if inline_cancel is not None and caught_cancel is None:
+                        caught_cancel = inline_cancel
+                except asyncio.CancelledError as exc:
+                    if caught_cancel is None:
+                        caught_cancel = exc
+                except Exception:
+                    pass
+
+            if caught_cancel is not None:
+                raise caught_cancel
+            if stop_requested.is_set():
+                raise RuntimeError("Sandbox was stopped during start()") from None
+            boot_task.result()
+        finally:
+            if boot_task.done():
+                self._finish_boot_task(boot_task)
+
+    async def _start_impl(self) -> None:
+        """Sandbox-owned boot task body so ``stop()`` cancels only boot, never the caller."""
+        timing = BootTiming()
+        stop_requested = self._boot_stop_requested
+
+        try:
+            # Clean up stale host resources left behind if a previous QEMU
+            # process crashed before stop() was called (e.g. sidecar, SMB
+            # server, working directory, or bound ingress ports).
+            if self._has_active_resources():
+                await asyncio.shield(self._start_stop_task(auto_save=False))
+            if stop_requested is not None and stop_requested.is_set():
+                raise RuntimeError("Sandbox was stopped during start()")
+            self._launch_cancelled.clear()
+
             t = time.perf_counter()
-            await asyncio.to_thread(self._resolve_image)
+            await _run_thread_step(self._resolve_image)
             timing.resolve_image_s = round(time.perf_counter() - t, 4)
 
             t = time.perf_counter()
@@ -219,15 +646,39 @@ class Sandbox(
             timing.detect_accelerator_s = round(time.perf_counter() - t, 4)
 
             t = time.perf_counter()
-            self._load_runtime()
+            await _run_thread_step(self._load_runtime)
             timing.load_runtime_s = round(time.perf_counter() - t, 4)
 
             t = time.perf_counter()
-            await asyncio.to_thread(self._setup_disk)
+            await _run_thread_step(self._setup_disk)
             timing.setup_disk_s = round(time.perf_counter() - t, 4)
 
             t = time.perf_counter()
-            self._launch_process()
+            launch_fut = asyncio.get_running_loop().run_in_executor(None, self._launch_process)
+            try:
+                await asyncio.shield(launch_fut)
+            except BaseException:
+                self._launch_cancelled.set()
+                netstack = self._netstack
+                if netstack is not None:
+                    from ..host.netstack import HostNetStack
+
+                    if isinstance(netstack, HostNetStack):
+                        with contextlib.suppress(BaseException):
+                            await netstack.astop()
+                    else:
+                        stop_fut = asyncio.get_running_loop().run_in_executor(None, netstack.stop)
+                        while not stop_fut.done():
+                            with contextlib.suppress(BaseException):
+                                await asyncio.shield(stop_fut)
+                        with contextlib.suppress(BaseException):
+                            stop_fut.exception()
+                while not launch_fut.done():
+                    with contextlib.suppress(BaseException):
+                        await asyncio.shield(launch_fut)
+                with contextlib.suppress(BaseException):
+                    launch_fut.exception()
+                raise
             timing.launch_process_s = round(time.perf_counter() - t, 4)
 
             t = time.perf_counter()
@@ -265,7 +716,13 @@ class Sandbox(
 
             self._boot_timing = timing
         except BaseException:
-            await self._cleanup()
+            if self._inline_cleanup_done is not None:
+                with contextlib.suppress(BaseException):
+                    await self._run_inline_cleanup()
+            else:
+                cleanup_task = self._start_stop_task(auto_save=False)
+                with contextlib.suppress(BaseException):
+                    await self._await_stop_task(cleanup_task, always_join=True)
             raise
 
     async def _wait_for_shipped_desktop(
@@ -360,23 +817,62 @@ class Sandbox(
         """Stop the sandbox VM.
 
         If ``save`` was provided at construction, saves to
-        ``<workspace>/<save>/`` before stopping.
+        ``<workspace>/<save>/`` before stopping. If ``start()`` is currently in
+        progress (including crash-recovery cleanup), cancels the sandbox-owned
+        boot task and waits for teardown to finish so ``stop()`` remains
+        idempotent without cancelling or waiting on the caller task of
+        ``start()``.
         """
-        if not self._is_running:
+        if self._starting:
+            boot_task = self._boot_task
+            if boot_task is None or boot_task is asyncio.current_task():
+                raise RuntimeError("Cannot call stop() synchronously from within start()")
+            if self._boot_stop_requested is not None:
+                self._boot_stop_requested.set()
+            self._launch_cancelled.set()
+            boot_loop = boot_task.get_loop()
+            if boot_loop is asyncio.get_running_loop():
+                boot_task.cancel()
+            else:
+                with contextlib.suppress(RuntimeError):
+                    boot_loop.call_soon_threadsafe(boot_task.cancel)
+            await _wait_task_done(boot_task)
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                boot_task.result()
+            self._finish_boot_task(boot_task)
+            if self._boot_task is not None:
+                return
+            with self._teardown_lock:
+                if self._stop_task is not None and not self._stop_task.done():
+                    task: asyncio.Task[None] | None = self._stop_task
+                elif self._inline_cleanup_done is not None:
+                    task = None
+                elif not self._has_active_resources():
+                    return
+                else:
+                    task = self._start_stop_task(auto_save=False)
+            if task is None:
+                inline_cancel = await self._run_inline_cleanup()
+                if inline_cancel is not None:
+                    raise inline_cancel
+                return
+            await self._await_stop_task(task)
             return
-        if self._save_name is not None:
-            try:
-                await self.save(
-                    self._save_name,
-                    workspace=self._workspace,
-                )
-            except Exception as e:
-                logger.warning(
-                    "Auto-save for '%s' failed: %s",
-                    self._save_name,
-                    e,
-                )
-        await self._cleanup()
+        with self._teardown_lock:
+            if self._stop_task is not None and not self._stop_task.done():
+                task = self._stop_task
+            elif self._inline_cleanup_done is not None:
+                task = None
+            elif not self._has_active_resources():
+                return
+            else:
+                task = self._start_stop_task(auto_save=True)
+        if task is None:
+            inline_cancel = await self._run_inline_cleanup()
+            if inline_cancel is not None:
+                raise inline_cancel
+            return
+        await self._await_stop_task(task)
 
     async def _send_request(
         self,

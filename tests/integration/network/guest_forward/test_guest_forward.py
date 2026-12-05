@@ -20,7 +20,7 @@ _FETCH = (
 @pytest.mark.integration
 @pytest.mark.slow
 class TestGuestToHostForward:
-    """Guest-forward tests using a shared MOUNTS_ONLY sandbox."""
+    """Guest-forward tests using a shared default deny-all sandbox."""
 
     @pytest.mark.asyncio
     async def test_guest_reaches_host_server(self, shared_sandbox):
@@ -54,7 +54,7 @@ class TestGuestToHostForward:
 
     @pytest.mark.asyncio
     async def test_internet_still_blocked(self, shared_sandbox):
-        """The tunnel does not loosen MOUNTS_ONLY isolation."""
+        """The tunnel does not loosen default deny-all isolation."""
         result = await shared_sandbox.execute(
             f"{_FETCH} fetch http://1.1.1.1/ >/dev/null", timeout=20.0
         )
