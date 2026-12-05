@@ -987,24 +987,39 @@ class HostNetStack:
 
     async def astop(self) -> None:
         """Async teardown: cancel/join background retry task, always stopping sidecar."""
+        from ..sandbox._lifecycle import _shield_anyio_cancellation
+
         self._pending_rollbacks.clear()
+        first_cancel: asyncio.CancelledError | None = None
+        rollback_error: BaseException | None = None
         try:
             await self._acancel_rollback_task()
-        finally:
-            loop = asyncio.get_running_loop()
-            stop_fut = loop.run_in_executor(None, self.stop)
-            caller_cancel: asyncio.CancelledError | None = None
-            while not stop_fut.done():
-                try:
-                    await asyncio.shield(stop_fut)
-                except asyncio.CancelledError as exc:
-                    if caller_cancel is None:
-                        caller_cancel = exc
-            if caller_cancel is not None:
-                with contextlib.suppress(BaseException):
-                    stop_fut.exception()
-                raise caller_cancel
-            stop_fut.result()
+        except asyncio.CancelledError as exc:
+            first_cancel = exc
+        except BaseException as exc:
+            rollback_error = exc
+
+        loop = asyncio.get_running_loop()
+        stop_fut = loop.run_in_executor(None, self.stop)
+        while not stop_fut.done():
+            try:
+                if first_cancel is not None:
+                    with _shield_anyio_cancellation():
+                        await asyncio.wait({stop_fut})
+                else:
+                    await asyncio.wait({stop_fut})
+            except asyncio.CancelledError as exc:
+                if first_cancel is None:
+                    first_cancel = exc
+        if first_cancel is not None:
+            with contextlib.suppress(BaseException):
+                stop_fut.exception()
+            raise first_cancel
+        if rollback_error is not None:
+            with contextlib.suppress(BaseException):
+                stop_fut.exception()
+            raise rollback_error
+        stop_fut.result()
 
     async def _acancel_rollback_task(self, *, cross_loop_timeout: float = 2.0) -> None:
         task = self._rollback_task

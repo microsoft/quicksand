@@ -27,7 +27,7 @@ from ..qemu import OverlayManager, VMProcessManager
 from ._checkpoints import _CheckpointMixin
 from ._execution import _ExecutionMixin
 from ._input import _InputMixin
-from ._lifecycle import _LifecycleMixin
+from ._lifecycle import _LifecycleMixin, _shield_anyio_cancellation, _wait_task_done
 from ._mounts import _MountMixin
 from ._network import _NetworkMixin
 from ._saves import _SaveMixin
@@ -45,6 +45,7 @@ logger = logging.getLogger("quicksand.sandbox")
 @dataclass
 class _StopTaskState:
     started: bool = False
+    auto_save: bool = False
 
 
 _LEGACY_DESKTOP_PACKAGE_IMAGES = frozenset({"alpine-desktop", "ubuntu-desktop"})
@@ -195,6 +196,8 @@ class Sandbox(
         self._stop_task_waiters: dict[asyncio.Task[None], int] = {}
         self._stop_task_states: dict[asyncio.Task[None], _StopTaskState] = {}
         self._inline_cleanup_done: asyncio.Event | None = None
+        self._inline_cleanup_loop: asyncio.AbstractEventLoop | None = None
+        self._inline_cleanup_thread_done: threading.Event | None = None
 
     def _finish_boot_task(self, task: asyncio.Task[None]) -> bool:
         """Clear boot ownership only if *task* is still the active boot."""
@@ -222,36 +225,40 @@ class Sandbox(
             or self._dynamic_mounts
         )
 
+    async def _run_teardown_body(self, *, auto_save: bool) -> None:
+        """Run optional auto-save followed by mandatory ``_cleanup()``."""
+        try:
+            if auto_save and self._save_name is not None and self.is_running:
+                from ._saves import _AUTO_SAVE_NETWORK_LOCK_TIMEOUT
+
+                token = _AUTO_SAVE_NETWORK_LOCK_TIMEOUT.set(2.0)
+                try:
+                    await self.save(
+                        self._save_name,
+                        workspace=self._workspace,
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "Auto-save for '%s' failed: %s",
+                        self._save_name,
+                        e,
+                    )
+                finally:
+                    _AUTO_SAVE_NETWORK_LOCK_TIMEOUT.reset(token)
+        finally:
+            await self._cleanup()
+
     def _start_stop_task(self, *, auto_save: bool) -> asyncio.Task[None]:
         """Ensure a single shielded teardown task owns cleanup until completion."""
         if self._stop_task is not None and not self._stop_task.done():
             return self._stop_task
         self._stopping = True
-        state = _StopTaskState()
+        state = _StopTaskState(auto_save=auto_save)
 
         async def _run() -> None:
             state.started = True
             try:
-                try:
-                    if auto_save and self._save_name is not None and self.is_running:
-                        from ._saves import _AUTO_SAVE_NETWORK_LOCK_TIMEOUT
-
-                        token = _AUTO_SAVE_NETWORK_LOCK_TIMEOUT.set(2.0)
-                        try:
-                            await self.save(
-                                self._save_name,
-                                workspace=self._workspace,
-                            )
-                        except Exception as e:
-                            logger.warning(
-                                "Auto-save for '%s' failed: %s",
-                                self._save_name,
-                                e,
-                            )
-                        finally:
-                            _AUTO_SAVE_NETWORK_LOCK_TIMEOUT.reset(token)
-                finally:
-                    await self._cleanup()
+                await self._run_teardown_body(auto_save=auto_save)
             finally:
                 self._stopping = False
                 self._stop_task = None
@@ -281,19 +288,41 @@ class Sandbox(
             self._stop_task = task
         return task
 
-    async def _run_inline_cleanup(self) -> asyncio.CancelledError | None:
-        """Complete mandatory ``_cleanup()`` inline when no other teardown owns it.
+    async def _run_inline_cleanup(
+        self,
+        *,
+        auto_save: bool = False,
+        initial_cancel: asyncio.CancelledError | None = None,
+    ) -> asyncio.CancelledError | None:
+        """Complete mandatory teardown inline when no other teardown owns it.
 
         Returns the first ``CancelledError`` delivered to this caller while
         completing or joining cleanup, or ``None`` if the caller was not cancelled.
         """
-        caller_cancel: asyncio.CancelledError | None = None
+        caller_cancel: asyncio.CancelledError | None = initial_cancel
+        current_loop = asyncio.get_running_loop()
         while True:
             if self._inline_cleanup_done is not None:
                 evt = self._inline_cleanup_done
+                evt_loop = self._inline_cleanup_loop
+                thread_evt = self._inline_cleanup_thread_done
                 while not evt.is_set():
                     try:
-                        await evt.wait()
+                        if (
+                            evt_loop is not None
+                            and evt_loop is not current_loop
+                            and thread_evt is not None
+                        ):
+                            if caller_cancel is not None:
+                                with _shield_anyio_cancellation():
+                                    await asyncio.to_thread(thread_evt.wait)
+                            else:
+                                await asyncio.to_thread(thread_evt.wait)
+                        elif caller_cancel is not None:
+                            with _shield_anyio_cancellation():
+                                await evt.wait()
+                        else:
+                            await evt.wait()
                     except asyncio.CancelledError as exc:
                         if caller_cancel is None:
                             caller_cancel = exc
@@ -304,7 +333,11 @@ class Sandbox(
                 try:
                     while not active.done():
                         try:
-                            await asyncio.wait({active})
+                            if caller_cancel is not None:
+                                with _shield_anyio_cancellation():
+                                    await _wait_task_done(active)
+                            else:
+                                await _wait_task_done(active)
                         except asyncio.CancelledError as exc:
                             if caller_cancel is None:
                                 caller_cancel = exc
@@ -332,20 +365,26 @@ class Sandbox(
             break
 
         evt = asyncio.Event()
+        thread_evt = threading.Event()
         self._inline_cleanup_done = evt
+        self._inline_cleanup_loop = current_loop
+        self._inline_cleanup_thread_done = thread_evt
         self._stopping = True
         if self._stop_task is not None and self._stop_task.done():
             self._stop_task = None
         try:
-            await self._cleanup()
+            await self._run_teardown_body(auto_save=auto_save and caller_cancel is None)
         except asyncio.CancelledError as exc:
             if caller_cancel is None:
                 caller_cancel = exc
         finally:
             if self._inline_cleanup_done is evt:
                 self._inline_cleanup_done = None
+                self._inline_cleanup_loop = None
+                self._inline_cleanup_thread_done = None
             if self._stop_task is None:
                 self._stopping = False
+            thread_evt.set()
             evt.set()
         return caller_cancel
 
@@ -361,7 +400,11 @@ class Sandbox(
         try:
             while not task.done():
                 try:
-                    await asyncio.wait({task})
+                    if caller_cancel is not None:
+                        with _shield_anyio_cancellation():
+                            await _wait_task_done(task)
+                    else:
+                        await _wait_task_done(task)
                 except asyncio.CancelledError as exc:
                     if caller_cancel is None:
                         caller_cancel = exc
@@ -377,8 +420,11 @@ class Sandbox(
             if state is not None and not state.started:
                 # _stop_task was cancelled before its first step entered _run(),
                 # so neither finally block inside _run() executed. Join any active
-                # replacement teardown or finish mandatory cleanup inline.
-                inline_cancel = await self._run_inline_cleanup()
+                # replacement teardown or finish mandatory teardown inline.
+                inline_cancel = await self._run_inline_cleanup(
+                    auto_save=state.auto_save,
+                    initial_cancel=caller_cancel,
+                )
                 if inline_cancel is not None and caller_cancel is None:
                     caller_cancel = inline_cancel
             if caller_cancel is not None:
@@ -473,7 +519,11 @@ class Sandbox(
                     boot_task.cancel()
                 while not boot_task.done():
                     try:
-                        await asyncio.wait({boot_task})
+                        if caught_cancel is not None:
+                            with _shield_anyio_cancellation():
+                                await _wait_task_done(boot_task)
+                        else:
+                            await _wait_task_done(boot_task)
                     except asyncio.CancelledError as exc:
                         if caught_cancel is None:
                             caught_cancel = exc
@@ -491,7 +541,11 @@ class Sandbox(
 
             if stop_task is not None:
                 try:
-                    await self._await_stop_task(stop_task, always_join=True)
+                    if caught_cancel is not None:
+                        with _shield_anyio_cancellation():
+                            await self._await_stop_task(stop_task, always_join=True)
+                    else:
+                        await self._await_stop_task(stop_task, always_join=True)
                 except asyncio.CancelledError as exc:
                     if caught_cancel is None:
                         caught_cancel = exc
@@ -499,7 +553,7 @@ class Sandbox(
                     pass
             elif self._boot_task is None and self._inline_cleanup_done is not None:
                 try:
-                    inline_cancel = await self._run_inline_cleanup()
+                    inline_cancel = await self._run_inline_cleanup(initial_cancel=caught_cancel)
                     if inline_cancel is not None and caught_cancel is None:
                         caught_cancel = inline_cancel
                 except asyncio.CancelledError as exc:
@@ -725,8 +779,13 @@ class Sandbox(
             if self._boot_stop_requested is not None:
                 self._boot_stop_requested.set()
             self._launch_cancelled.set()
-            boot_task.cancel()
-            await asyncio.wait({boot_task})
+            boot_loop = boot_task.get_loop()
+            if boot_loop is asyncio.get_running_loop():
+                boot_task.cancel()
+            else:
+                with contextlib.suppress(RuntimeError):
+                    boot_loop.call_soon_threadsafe(boot_task.cancel)
+            await _wait_task_done(boot_task)
             with contextlib.suppress(Exception, asyncio.CancelledError):
                 boot_task.result()
             self._finish_boot_task(boot_task)

@@ -11,7 +11,7 @@ import shutil
 import sys
 import tempfile
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -38,21 +38,88 @@ if TYPE_CHECKING:
 logger = logging.getLogger("quicksand.sandbox")
 
 
-async def _join_executor_mandatory(fn: Callable[[], Any]) -> asyncio.CancelledError | None:
+@contextlib.contextmanager
+def _shield_anyio_cancellation() -> Iterator[None]:
+    """Shield mandatory teardown awaits from AnyIO's per-tick cancel redelivery."""
+    anyio_mod = sys.modules.get("anyio")
+    cancel_scope_cls = getattr(anyio_mod, "CancelScope", None) if anyio_mod is not None else None
+    if cancel_scope_cls is None:
+        yield
+        return
+    with contextlib.ExitStack() as stack:
+        with contextlib.suppress(Exception):
+            stack.enter_context(cancel_scope_cls(shield=True))
+        yield
+
+
+async def _wait_task_done(task: asyncio.Task[Any]) -> None:
+    """Await *task* completion without propagating *task*'s own cancel/exception.
+
+    Bridges thread-safely when *task* belongs to a different event loop.
+    """
+    if task.done():
+        return
+    current_loop = asyncio.get_running_loop()
+    task_loop = task.get_loop()
+    if task_loop is current_loop:
+        await asyncio.wait({task})
+        return
+    done_fut: asyncio.Future[None] = current_loop.create_future()
+
+    def _resolve_local() -> None:
+        if not done_fut.done():
+            done_fut.set_result(None)
+
+    def _on_remote_done(_t: asyncio.Task[Any]) -> None:
+        with contextlib.suppress(RuntimeError):
+            current_loop.call_soon_threadsafe(_resolve_local)
+
+    def _attach() -> None:
+        if task.done():
+            _on_remote_done(task)
+        else:
+            task.add_done_callback(_on_remote_done)
+
+    try:
+        task_loop.call_soon_threadsafe(_attach)
+    except RuntimeError:
+        if task.done():
+            return
+        raise
+    try:
+        await done_fut
+    finally:
+        if not task.done():
+            with contextlib.suppress(RuntimeError):
+                task_loop.call_soon_threadsafe(task.remove_done_callback, _on_remote_done)
+
+
+async def _join_executor_mandatory(
+    fn: Callable[[], Any],
+) -> tuple[Exception | None, asyncio.CancelledError | None]:
     """Run *fn* on the default executor to completion even under cancellation.
 
-    Returns the first ``CancelledError`` delivered while waiting, or ``None``.
+    Returns ``(worker_error, first_caller_cancel)`` so callers can report a
+    worker failure without losing a pending cancellation or deadline.
     """
     fut = asyncio.get_running_loop().run_in_executor(None, fn)
     caller_cancel: asyncio.CancelledError | None = None
     while not fut.done():
         try:
-            await asyncio.shield(fut)
+            if caller_cancel is not None:
+                with _shield_anyio_cancellation():
+                    await asyncio.wait({fut})
+            else:
+                await asyncio.wait({fut})
         except asyncio.CancelledError as exc:
             if caller_cancel is None:
                 caller_cancel = exc
-    fut.result()
-    return caller_cancel
+    worker_error: Exception | None = None
+    try:
+        fut.result()
+    except Exception as exc:
+        worker_error = exc
+    return worker_error, caller_cancel
 
 
 class _LifecycleMixin(_SandboxProtocol):
@@ -586,18 +653,24 @@ class _LifecycleMixin(_SandboxProtocol):
                 # the host SMB server stops before continuing teardown.
                 if self._smb_server is not None:
                     smb_server = self._smb_server
-                    try:
-                        await _join_executor_mandatory(smb_server.stop)
-                    except Exception as e:
-                        cleanup_errors.append(("SMB server", e))
-                        logger.warning("Failed to stop SMB server: %s", e)
+                    with _shield_anyio_cancellation():
+                        worker_err, exec_cancel = await _join_executor_mandatory(smb_server.stop)
+                    if exec_cancel is not None and caller_cancel is None:
+                        caller_cancel = exec_cancel
+                    if worker_err is not None:
+                        cleanup_errors.append(("SMB server", worker_err))
+                        logger.warning("Failed to stop SMB server: %s", worker_err)
                     if self._smb_server is smb_server:
                         self._smb_server = None
 
             if self._agent_client:
                 agent_client = self._agent_client
                 try:
-                    await agent_client.close()
+                    if caller_cancel is not None:
+                        with _shield_anyio_cancellation():
+                            await agent_client.close()
+                    else:
+                        await agent_client.close()
                 except asyncio.CancelledError as exc:
                     if caller_cancel is None:
                         caller_cancel = exc
@@ -611,7 +684,11 @@ class _LifecycleMixin(_SandboxProtocol):
             if self._qmp_client:
                 qmp_client = self._qmp_client
                 try:
-                    await qmp_client.close()
+                    if caller_cancel is not None:
+                        with _shield_anyio_cancellation():
+                            await qmp_client.close()
+                    else:
+                        await qmp_client.close()
                 except asyncio.CancelledError as exc:
                     if caller_cancel is None:
                         caller_cancel = exc
@@ -630,11 +707,24 @@ class _LifecycleMixin(_SandboxProtocol):
                 netstack = self._netstack
                 try:
                     if isinstance(netstack, HostNetStack):
-                        await netstack.astop()
+                        if caller_cancel is not None:
+                            with _shield_anyio_cancellation():
+                                await netstack.astop()
+                        else:
+                            await netstack.astop()
                     else:
-                        exec_cancel = await _join_executor_mandatory(netstack.stop)
+                        if caller_cancel is not None:
+                            with _shield_anyio_cancellation():
+                                worker_err, exec_cancel = await _join_executor_mandatory(
+                                    netstack.stop
+                                )
+                        else:
+                            worker_err, exec_cancel = await _join_executor_mandatory(netstack.stop)
                         if exec_cancel is not None and caller_cancel is None:
                             caller_cancel = exec_cancel
+                        if worker_err is not None:
+                            cleanup_errors.append(("network stack", worker_err))
+                            logger.warning("Failed to stop network stack: %s", worker_err)
                 except asyncio.CancelledError as exc:
                     if caller_cancel is None:
                         caller_cancel = exc

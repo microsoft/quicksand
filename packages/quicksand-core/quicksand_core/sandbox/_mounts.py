@@ -17,6 +17,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import warnings
 
 from .._types import (
     MountHandle,
@@ -275,16 +276,22 @@ class _MountMixin(_SandboxProtocol):
         # executor future so direct task cancellation cannot drop SMB teardown.
         if self._smb_server is not None:
             smb_server = self._smb_server
-            try:
-                exec_cancel = await _join_executor_mandatory(smb_server.stop)
-                if exec_cancel is not None and caller_cancel is None:
-                    caller_cancel = exec_cancel
-            except Exception as e:
-                errors.append(("SMB server", e))
-                logger.warning("Failed to stop SMB server: %s", e)
+            worker_err, exec_cancel = await _join_executor_mandatory(smb_server.stop)
+            if exec_cancel is not None and caller_cancel is None:
+                caller_cancel = exec_cancel
+            if worker_err is not None:
+                errors.append(("SMB server", worker_err))
+                logger.warning("Failed to stop SMB server: %s", worker_err)
             if self._smb_server is smb_server:
                 self._smb_server = None
 
         if caller_cancel is not None:
+            if errors:
+                error_summary = "; ".join(f"{resource}: {err}" for resource, err in errors)
+                warnings.warn(
+                    f"Sandbox cleanup completed with errors: {error_summary}",
+                    ResourceWarning,
+                    stacklevel=2,
+                )
             raise caller_cancel
         return errors

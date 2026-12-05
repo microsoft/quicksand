@@ -301,12 +301,17 @@ class VirtioSerialAgentClient:
         self._writer = None
 
     async def close(self) -> None:
-        if self._reader_task is not None:
-            self._reader_task.cancel()
-            with contextlib.suppress(BaseException):
-                await self._reader_task
-            self._reader_task = None
-        self._close_transport()
+        reader_task = self._reader_task
+        self._reader_task = None
+        try:
+            if reader_task is not None:
+                reader_task.cancel()
+                await asyncio.wait({reader_task})
+                if not reader_task.cancelled():
+                    with contextlib.suppress(BaseException):
+                        reader_task.exception()
+        finally:
+            self._close_transport()
 
     async def send_request(
         self,

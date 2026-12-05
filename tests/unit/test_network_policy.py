@@ -14,10 +14,11 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import warnings
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -2793,10 +2794,10 @@ class TestHostNetStackLive:
                 orig_inline = sb12._run_inline_cleanup
                 orig_cleanup12 = sb12._cleanup
 
-                async def _counted_inline() -> bool:
+                async def _counted_inline(*args: Any, **kwargs: Any) -> Any:
                     nonlocal inline_calls
                     inline_calls += 1
-                    return await orig_inline()
+                    return await orig_inline(*args, **kwargs)
 
                 async def _counted_cleanup12() -> None:
                     nonlocal cleanup_calls12
@@ -2835,7 +2836,7 @@ class TestHostNetStackLive:
                     async def _sibling_probe() -> None:
                         nonlocal start_rejected_during_inline, stopping_during_inline
                         try:
-                            await close_entered.wait()
+                            await asyncio.wait_for(close_entered.wait(), timeout=2.0)
                             # Let any queued done callbacks run while inline cleanup
                             # is still suspended in _agent_client.close().
                             await asyncio.sleep(0)
@@ -3457,6 +3458,291 @@ class TestHostNetStackLive:
             assert inline12e_b is None
             assert starting12e_b is False
             assert stopping12e_b is False
+
+            # 12f. Pre-start worker-only cancellation on a named save= sandbox
+            #      must preserve auto-save (self.save() called once) before _cleanup().
+            def _run_prestart_cancel_preserves_auto_save() -> tuple[list[tuple[str, Any]], int]:
+                sb12f = Sandbox(
+                    image="alpine",
+                    network=NetworkPolicy.MOUNTS_ONLY,
+                    save="my-env",
+                    workspace=tmp_path / "ws12f",
+                )
+                sb12f._process_manager = _FakePM(running=True)  # type: ignore[assignment]
+                sb12f._is_running = True
+                save_calls: list[tuple[str, Any]] = []
+                cleanup_calls = 0
+                orig_cleanup12f = sb12f._cleanup
+                orig_start_stop12f = sb12f._start_stop_task
+
+                async def _fake_save(name: str, *, workspace: Any = None, **_kw: Any) -> Any:
+                    save_calls.append((name, workspace))
+
+                async def _counting_cleanup() -> None:
+                    nonlocal cleanup_calls
+                    cleanup_calls += 1
+                    await orig_cleanup12f()
+
+                cancelled_once = False
+
+                def _cancel_worker_prestart(*, auto_save: bool) -> asyncio.Task[None]:
+                    nonlocal cancelled_once
+                    task = orig_start_stop12f(auto_save=auto_save)
+                    if not cancelled_once:
+                        cancelled_once = True
+                        task.cancel()
+                    return task
+
+                sb12f.save = _fake_save  # type: ignore[method-assign]
+                sb12f._cleanup = _counting_cleanup  # type: ignore[method-assign]
+                sb12f._start_stop_task = _cancel_worker_prestart  # type: ignore[method-assign]
+                asyncio.run(sb12f.stop())
+                return save_calls, cleanup_calls
+
+            save_calls12f, cleanup_calls12f = await asyncio.to_thread(
+                _run_prestart_cancel_preserves_auto_save
+            )
+            assert save_calls12f == [("my-env", tmp_path / "ws12f")]
+            assert cleanup_calls12f == 1
+
+            # 12g. Cross-loop stop() joining an active _stop_task from a different
+            #      event loop wakes cleanly when the owning loop finishes teardown.
+            def _run_cross_loop_stop_join() -> tuple[bool, int, bool]:
+                sb12g = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb12g._process_manager = _FakePM(running=False)  # type: ignore[assignment]
+                sb12g._is_running = True
+                orig_cleanup12g = sb12g._cleanup
+                cleanup_calls = 0
+                cleanup_entered = threading.Event()
+                release_cleanup = threading.Event()
+                foreign_joined = threading.Event()
+                foreign_err: list[BaseException] = []
+
+                async def _gated_cleanup() -> None:
+                    nonlocal cleanup_calls
+                    cleanup_calls += 1
+                    cleanup_entered.set()
+                    await asyncio.to_thread(release_cleanup.wait, 5.0)
+                    await orig_cleanup12g()
+
+                sb12g._cleanup = _gated_cleanup  # type: ignore[method-assign]
+
+                def _foreign_stopper() -> None:
+                    try:
+                        assert cleanup_entered.wait(timeout=5.0)
+                        asyncio.run(asyncio.wait_for(sb12g.stop(), timeout=5.0))
+                        foreign_joined.set()
+                    except BaseException as exc:
+                        foreign_err.append(exc)
+
+                t_foreign = threading.Thread(target=_foreign_stopper, daemon=True)
+                t_foreign.start()
+
+                async def _main() -> None:
+                    stopper = asyncio.create_task(sb12g.stop())
+                    await asyncio.to_thread(cleanup_entered.wait, 5.0)
+                    await asyncio.sleep(0.05)
+                    release_cleanup.set()
+                    await stopper
+
+                try:
+                    asyncio.run(_main())
+                    t_foreign.join(timeout=5.0)
+                    assert foreign_err == []
+                    return foreign_joined.is_set(), cleanup_calls, sb12g._stopping
+                finally:
+                    release_cleanup.set()
+                    t_foreign.join(timeout=5.0)
+
+            joined12g, calls12g, stopping12g = await asyncio.to_thread(_run_cross_loop_stop_join)
+            assert joined12g is True
+            assert calls12g == 1
+            assert stopping12g is False
+
+            # 12h. Expired anyio.fail_after() during slow teardown does NOT busy-loop
+            #      and still completes cleanup before raising TimeoutError.
+            def _run_anyio_fail_after_no_spin() -> tuple[bool, int, int, bool]:
+                import anyio
+
+                sb12h = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb12h._process_manager = _FakePM(running=False)  # type: ignore[assignment]
+                sb12h._is_running = True
+                orig_cleanup12h = sb12h._cleanup
+                wait_calls = 0
+                orig_wait = asyncio.wait
+
+                async def _counting_wait(*args: Any, **kwargs: Any) -> Any:
+                    nonlocal wait_calls
+                    wait_calls += 1
+                    return await orig_wait(*args, **kwargs)
+
+                async def _slow_cleanup() -> None:
+                    await asyncio.sleep(0.15)
+                    await orig_cleanup12h()
+
+                sb12h._cleanup = _slow_cleanup  # type: ignore[method-assign]
+                timed_out = False
+
+                async def _main() -> None:
+                    nonlocal timed_out
+                    with patch.object(asyncio, "wait", side_effect=_counting_wait):
+                        try:
+                            with anyio.fail_after(0.02):
+                                await sb12h.stop()
+                        except TimeoutError:
+                            timed_out = True
+
+                asyncio.run(_main())
+                return timed_out, wait_calls, int(sb12h._is_running), sb12h._stopping
+
+            timed_out12h, wait_calls12h, running12h, stopping12h = await asyncio.to_thread(
+                _run_anyio_fail_after_no_spin
+            )
+            assert timed_out12h is True
+            assert wait_calls12h <= 5, f"AnyIO teardown spun ({wait_calls12h} wait calls)"
+            assert running12h == 0
+            assert stopping12h is False
+
+            # 12i. SMB stop raising OSError while an anyio.fail_after() scope expires
+            #      must emit ResourceWarning AND still raise TimeoutError (not swallow it).
+            def _run_smb_error_preserves_anyio_timeout() -> tuple[bool, list[str]]:
+                import anyio
+
+                sb12i = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb12i._process_manager = _FakePM(running=False)  # type: ignore[assignment]
+
+                def _failing_slow_smb_stop() -> None:
+                    time.sleep(0.08)
+                    raise OSError("ENOSPC during SMB stop")
+
+                sb12i._smb_server = MagicMock(stop=_failing_slow_smb_stop)
+                timed_out = False
+
+                async def _main() -> None:
+                    nonlocal timed_out
+                    try:
+                        with anyio.fail_after(0.02):
+                            await sb12i._cleanup()
+                    except TimeoutError:
+                        timed_out = True
+
+                with warnings.catch_warnings(record=True) as caught_warnings:
+                    warnings.simplefilter("always", ResourceWarning)
+                    asyncio.run(_main())
+                warn_msgs = [str(w.message) for w in caught_warnings]
+                return timed_out, warn_msgs
+
+            timed_out12i, warns12i = await asyncio.to_thread(_run_smb_error_preserves_anyio_timeout)
+            assert timed_out12i is True
+            assert any("ENOSPC during SMB stop" in m for m in warns12i)
+
+            # 12j. HostNetStack.astop(): an earlier external cancellation during
+            #      _acancel_rollback_task() must NOT be replaced by a later
+            #      anyio.move_on_after() expiring during self.stop(), and sidecar
+            #      still stops cleanly.
+            def _run_astop_cancel_precedence() -> tuple[bool, tuple[object, ...], bool]:
+                import anyio
+
+                stack12j = HostNetStack(
+                    NetworkPolicy.MOUNTS_ONLY, tmp_path / "work12j", binary_path=binary
+                )
+                stack12j.start()
+                orig_stop12j = stack12j.stop
+                rollback_entered = asyncio.Event()
+                got_cancelled = False
+                cancel_args: tuple[object, ...] = ()
+
+                async def _blocking_rollback() -> None:
+                    rollback_entered.set()
+                    await asyncio.Event().wait()
+
+                def _slow_stop() -> None:
+                    time.sleep(0.08)
+                    orig_stop12j()
+
+                stack12j._acancel_rollback_task = _blocking_rollback  # type: ignore[method-assign]
+                stack12j.stop = _slow_stop  # type: ignore[method-assign]
+
+                async def _main() -> None:
+                    nonlocal got_cancelled, cancel_args
+
+                    async def _runner() -> None:
+                        with anyio.move_on_after(0.04):
+                            await stack12j.astop()
+
+                    task = asyncio.create_task(_runner())
+                    await asyncio.wait_for(rollback_entered.wait(), timeout=2.0)
+                    task.cancel("external-cancel-first")
+                    try:
+                        await task
+                    except asyncio.CancelledError as exc:
+                        got_cancelled = True
+                        cancel_args = exc.args
+
+                try:
+                    asyncio.run(_main())
+                    return got_cancelled, cancel_args, stack12j.is_running
+                finally:
+                    orig_stop12j()
+
+            cancelled12j, args12j, running12j = await asyncio.to_thread(
+                _run_astop_cancel_precedence
+            )
+            assert cancelled12j is True
+            assert args12j == ("external-cancel-first",)
+            assert running12j is False
+
+            # 12k. VirtioSerialAgentClient.close() propagates caller CancelledError
+            #      while still closing the underlying transport.
+            def _run_virtio_close_propagates_cancel() -> tuple[bool, tuple[object, ...], bool]:
+                from quicksand_core.host.virtio_serial_agent_client import VirtioSerialAgentClient
+
+                client = VirtioSerialAgentClient(socket_path=tmp_path / "dummy.sock", token="tok")
+                transport_closed = False
+
+                def _mark_closed() -> None:
+                    nonlocal transport_closed
+                    transport_closed = True
+
+                client._close_transport = _mark_closed  # type: ignore[method-assign]
+                reader_cancel_caught = asyncio.Event()
+                release_reader = asyncio.Event()
+                got_cancelled = False
+                cancel_args: tuple[object, ...] = ()
+
+                async def _main() -> None:
+                    nonlocal got_cancelled, cancel_args
+
+                    async def _stubborn_reader() -> None:
+                        try:
+                            await asyncio.Event().wait()
+                        except asyncio.CancelledError:
+                            reader_cancel_caught.set()
+                            await release_reader.wait()
+
+                    client._reader_task = asyncio.create_task(_stubborn_reader())
+                    await asyncio.sleep(0)
+                    closer = asyncio.create_task(client.close())
+                    await asyncio.wait_for(reader_cancel_caught.wait(), timeout=2.0)
+                    closer.cancel("caller-cancel-close")
+                    try:
+                        await closer
+                    except asyncio.CancelledError as exc:
+                        got_cancelled = True
+                        cancel_args = exc.args
+                    finally:
+                        release_reader.set()
+                        await asyncio.sleep(0)
+
+                asyncio.run(_main())
+                return got_cancelled, cancel_args, transport_closed
+
+            cancelled12k, args12k, closed12k = await asyncio.to_thread(
+                _run_virtio_close_propagates_cancel
+            )
+            assert cancelled12k is True
+            assert args12k == ("caller-cancel-close",)
+            assert closed12k is True
 
             # 13. _LoopTrackedLock: cancelling a foreign waiter AFTER release() hands
             #     off to it and closing the foreign loop before its queued callback
