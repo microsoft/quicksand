@@ -481,7 +481,7 @@ func TestEndToEndTLSSNIPassthroughRejectionAndLiveRevocation(t *testing.T) {
 
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			InspectSNI:    boolPtr(true),
+			InspectSNI: boolPtr(true),
 			Egress: []EgressRule{
 				{Action: "allow", Domains: []string{"allowed.example"}, Ports: []int{443}, Protocol: "tcp"},
 			},
@@ -587,7 +587,7 @@ func TestEndToEndStdlibHTTPProxyKeepAliveSmugglingAndRevocation(t *testing.T) {
 
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			InspectSNI:    boolPtr(true),
+			InspectSNI: boolPtr(true),
 			Egress: []EgressRule{
 				{Action: "allow", Domains: []string{"good.example"}, Ports: []int{80}, Protocol: "tcp"},
 			},
@@ -692,8 +692,7 @@ func TestEndToEndStdlibHTTPProxyKeepAliveSmugglingAndRevocation(t *testing.T) {
 
 func TestEndToEndIngressFirewallRevocationAndInternalBypass(t *testing.T) {
 	h := newTestHarness(t, Config{
-		Policy: PolicyConfig{
-		},
+		Policy: PolicyConfig{},
 		InternalIngress: []ForwardSpec{
 			{ID: "guest-agent", Protocol: "tcp", HostAddr: "127.0.0.1", HostPort: 0, GuestPort: 7777},
 		},
@@ -937,8 +936,8 @@ func TestControlServerAtomicStateRollbackAndAuth(t *testing.T) {
 	h := newTestHarness(t, Config{
 		ControlToken: token,
 		Policy: PolicyConfig{
-			Generation:    1,
-			Egress:        []EgressRule{{Action: "allow", Domains: []string{"initial.example"}}},
+			Generation: 1,
+			Egress:     []EgressRule{{Action: "allow", Domains: []string{"initial.example"}}},
 		},
 		Forwards: []ForwardSpec{
 			{ID: "keep-me", Direction: ForwardHostToGuest, Protocol: "tcp", HostAddr: "127.0.0.1", HostPort: 0, GuestPort: 8080},
@@ -1006,8 +1005,8 @@ func TestControlServerAtomicStateRollbackAndAuth(t *testing.T) {
 	}
 	resp = controlReq(t, addr, token, http.MethodPut, "/state", StateUpdate{
 		Policy: PolicyConfig{
-			Generation:    2,
-			Egress:        []EgressRule{{Action: "allow", Domains: []string{"updated.example"}}},
+			Generation: 2,
+			Egress:     []EgressRule{{Action: "allow", Domains: []string{"updated.example"}}},
 		},
 		Forwards: &okFwds,
 	})
@@ -1095,8 +1094,8 @@ func TestEndToEndHTTPProxyHalfCloseEOF(t *testing.T) {
 
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			InspectSNI:    boolPtr(true),
-			Egress:        []EgressRule{{Action: "allow", Domains: []string{"good.example"}, Ports: []int{80}}},
+			InspectSNI: boolPtr(true),
+			Egress:     []EgressRule{{Action: "allow", Domains: []string{"good.example"}, Ports: []int{80}}},
 		},
 	}, EngineOptions{Resolver: res, DialContext: dialer})
 
@@ -1159,7 +1158,7 @@ func TestEndToEndDirectIPRevocationWithRemainingDomainRule(t *testing.T) {
 
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			InspectSNI:    boolPtr(true),
+			InspectSNI: boolPtr(true),
 			Egress: []EgressRule{
 				{Action: "allow", CIDRs: []string{"93.184.216.34/32"}, Ports: []int{443}},
 				{Action: "allow", Domains: []string{"good.example"}, Ports: []int{443}},
@@ -1189,7 +1188,7 @@ func TestEndToEndDirectIPRevocationWithRemainingDomainRule(t *testing.T) {
 	// Remove CIDR allow while keeping domain allow for good.example:
 	// the direct-IP flow MUST be revoked immediately.
 	if err := h.engine.ApplyPolicy(PolicyConfig{
-		InspectSNI:    boolPtr(true),
+		InspectSNI: boolPtr(true),
 		Egress: []EgressRule{
 			{Action: "allow", Domains: []string{"good.example"}, Ports: []int{443}},
 		},
@@ -1480,7 +1479,7 @@ func TestFakeIPHonorsEarlierCIDRInspectionExemption(t *testing.T) {
 	}}
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			InspectSNI:    boolPtr(true),
+			InspectSNI: boolPtr(true),
 			Egress: []EgressRule{
 				// Earlier CIDR allow exempts 93.184.216.0/24 from L7 inspection.
 				{Action: "allow", CIDRs: []string{"93.184.216.0/24"}, Ports: []int{80, 443}, Protocol: "tcp"},
@@ -1602,7 +1601,7 @@ func TestHTTPProxyResponseHeaderTimeoutAndMaxResponseHeaderBytes(t *testing.T) {
 
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			InspectSNI:    boolPtr(true),
+			InspectSNI: boolPtr(true),
 			Egress: []EgressRule{
 				{Action: "allow", Domains: []string{"slow.example"}, Ports: []int{80}, Protocol: "tcp"},
 			},
@@ -1877,7 +1876,7 @@ func TestMixedDNSAnswersFallbackToL7InspectionOrderIndependent(t *testing.T) {
 			}}
 			h := newTestHarness(t, Config{
 				Policy: PolicyConfig{
-					InspectSNI:    boolPtr(true),
+					InspectSNI: boolPtr(true),
 					Egress: []EgressRule{
 						{Action: "allow", CIDRs: []string{exemptIP + "/32"}, Ports: []int{80}, Protocol: "tcp"},
 						{Action: "allow", Domains: []string{"mixed.example"}, Ports: []int{80}, Protocol: "tcp"},
@@ -2141,7 +2140,7 @@ func TestHTTPProxyBodyIdleTimeouts(t *testing.T) {
 
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			InspectSNI:    boolPtr(true),
+			InspectSNI: boolPtr(true),
 			Egress: []EgressRule{
 				{Action: "allow", Domains: []string{"slow.example"}, Ports: []int{80}, Protocol: "tcp"},
 			},
@@ -2324,7 +2323,7 @@ func TestHTTPProxyProgressingUploadKeepAliveReuseAndDialErrorDrain(t *testing.T)
 
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			InspectSNI:    boolPtr(true),
+			InspectSNI: boolPtr(true),
 			Egress: []EgressRule{
 				{Action: "allow", Domains: []string{"proxy.example"}, Ports: []int{80}, Protocol: "tcp"},
 			},
@@ -2475,7 +2474,7 @@ func TestEgressCIDRPort80AfterDomainDenyFallsThroughToHTTPInspection(t *testing.
 
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			InspectSNI:    boolPtr(true),
+			InspectSNI: boolPtr(true),
 			Egress: []EgressRule{
 				{Action: "allow", Domains: []string{"dual.example"}, Ports: []int{443}, Protocol: "tcp"},
 				{Action: "allow", CIDRs: []string{"198.51.100.0/24"}, Ports: []int{80}, Protocol: "tcp"},
@@ -2558,8 +2557,8 @@ func TestMutationIDEchoAndClientInstanceIDAndPerBootPrefix(t *testing.T) {
 	snap, err := h1.engine.ApplyState(StateUpdate{
 		MutationID: "mut-round5-abc",
 		Policy: PolicyConfig{
-			Generation:    2,
-			Egress:        []EgressRule{{Action: "allow", Domains: []string{"m.example"}}},
+			Generation: 2,
+			Egress:     []EgressRule{{Action: "allow", Domains: []string{"m.example"}}},
 		},
 	})
 	if err != nil {
@@ -2761,4 +2760,3 @@ func TestReverseDNSRespectsEgressIPPolicy(t *testing.T) {
 		}
 	}
 }
-

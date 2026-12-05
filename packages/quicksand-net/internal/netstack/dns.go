@@ -96,11 +96,11 @@ func StartDNSServer(
 		fakeIPs:     fakeIPs,
 		resolver:    resolver,
 		guestSubnet: netip.PrefixFrom(dnsIP.Unmap(), DefaultSubnetBits).Masked(),
-		udpConn:  udpConn,
-		tcpLn:    tcpLn,
-		sem:      make(chan struct{}, maxWorkers),
-		ctx:      ctx,
-		cancel:   cancel,
+		udpConn:     udpConn,
+		tcpLn:       tcpLn,
+		sem:         make(chan struct{}, maxWorkers),
+		ctx:         ctx,
+		cancel:      cancel,
 	}
 
 	udpReady := make(chan struct{})

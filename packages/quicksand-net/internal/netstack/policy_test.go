@@ -1018,4 +1018,3 @@ func TestTargetDenyShadowsDNSAndDomainAndNonAddressDNS(t *testing.T) {
 		t.Error("expected 0.0.0.0/0 + ::/0 deny to disable AllowNonAddressDNS")
 	}
 }
-
