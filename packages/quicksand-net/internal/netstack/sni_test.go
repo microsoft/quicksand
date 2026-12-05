@@ -43,7 +43,7 @@ func buildTestECHConfigList(t *testing.T, publicName string) []byte {
 	pub := key.PublicKey().Bytes()
 
 	var contents bytes.Buffer
-	contents.WriteByte(0x42)                                 // config_id
+	contents.WriteByte(0x42)                                      // config_id
 	_ = binary.Write(&contents, binary.BigEndian, uint16(0x0020)) // KEM: DHKEM(X25519, HKDF-SHA256)
 	_ = binary.Write(&contents, binary.BigEndian, uint16(len(pub)))
 	contents.Write(pub)

@@ -677,7 +677,8 @@ class ForwardBinding(BaseModel):
     host_port: int
     guest_address: str = ""
     guest_port: int
-    _closer: Callable[[str], Awaitable[None]] | None = PrivateAttr(default=None)
+    _closer: Callable[[str, object | None], Awaitable[None]] | None = PrivateAttr(default=None)
+    _token: object | None = PrivateAttr(default=None)
 
     def _public_key(self) -> tuple[str, str, str, str, int, str, int]:
         return (
@@ -698,16 +699,23 @@ class ForwardBinding(BaseModel):
     def __hash__(self) -> int:
         return hash(self._public_key())
 
-    def _bind_closer(self, closer: Callable[[str], Awaitable[None]]) -> ForwardBinding:
+    def _bind_closer(
+        self,
+        closer: Callable[[str, object | None], Awaitable[None]],
+        *,
+        token: object | None = None,
+    ) -> ForwardBinding:
         bound = self.model_copy()
         bound._closer = closer
+        if token is not None:
+            bound._token = token
         return bound
 
     async def close(self) -> None:
         """Close and remove this forward from the running sandbox."""
         if self._closer is None:
             raise RuntimeError("ForwardBinding is not attached to a running sandbox.")
-        await self._closer(self.id)
+        await self._closer(self.id, self._token)
 
     def to_forward(self) -> Forward:
         """Convert this live binding back to a :class:`Forward` specification."""

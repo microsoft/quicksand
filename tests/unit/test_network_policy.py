@@ -17,6 +17,7 @@ import urllib.request
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from pydantic import ValidationError
 from quicksand import (
@@ -1362,7 +1363,7 @@ class TestHostNetStackLive:
             guest_port=80,
         )
 
-        async def _noop_closer(_id: str) -> None:
+        async def _noop_closer(_id: str, _token: object | None) -> None:
             return None
 
         bound = unbound._bind_closer(_noop_closer)
@@ -1535,3 +1536,82 @@ class TestHostNetStackLive:
             await sb.save(str(tmp_path / "aborted-save"))
         assert qmp_calls == []
         assert sb._overlay_path == overlay_disk
+
+    @pytest.mark.asyncio
+    async def test_scoped_reentry_forward_tokens_and_ambiguous_commit_rollback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        binary = _require_net_binary()
+        sb = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work", binary_path=binary)
+        stack.start()
+        try:
+            sb._netstack = stack
+            sb._is_running = True
+            monkeypatch.setattr(type(sb._process_manager), "is_running", property(lambda _s: True))
+
+            # 1. Re-entering an already-active _ScopedMutation raises RuntimeError
+            #    without losing the outer scope's handle.
+            mut = sb.network.egress.allow("once.example", ports=443)
+            async with mut:
+                with pytest.raises(RuntimeError, match="already active"):
+                    async with mut:
+                        pass
+                assert len(await sb.network.egress.list()) == 1
+            assert await sb.network.egress.list() == []
+
+            # 2. Scoped forward exit & stale binding.close() must NOT delete a
+            #    replacement forward that reused the same ID.
+            async with sb.network.forwards.add(Forward(Host(0), Guest(8001), id="web")) as b1:
+                await sb.network.forwards.remove("web")
+                b2 = await sb.network.forwards.add(Forward(Host(0), Guest(8002), id="web"))
+                await b1.close()
+                assert [f.guest_port for f in await sb.network.forwards.list()] == [8002]
+            remaining = await sb.network.forwards.list()
+            assert len(remaining) == 1 and remaining[0] == b2
+            await b2.close()
+            assert await sb.network.forwards.list() == []
+
+            # 3. An unrelated failed forward call setting _needs_sync must NOT wipe
+            #    active scoped rule tokens when the subsequent refresh sees unchanged state.
+            assert stack._client is not None
+            real_add_fwd = stack._client.add_forward
+            async with sb.network.egress.allow("keep-token.example", ports=443):
+
+                async def _boom_add(*args, **kwargs):
+                    raise NetStackHTTPError("transient 500", status_code=500)
+
+                monkeypatch.setattr(stack._client, "add_forward", _boom_add)
+                with pytest.raises(NetStackHTTPError):
+                    await sb.network.forwards.add(Forward(Host(0), Guest(8080), id="err"))
+                assert stack._needs_sync is True
+                monkeypatch.setattr(stack._client, "add_forward", real_add_fwd)
+                await sb.network.refresh()
+            assert await sb.network.egress.list() == []
+
+            # 4. Ambiguous response after sidecar commit rolls back scoped rule & forward.
+            real_put = stack._client.put_state
+
+            async def _commit_then_drop_put(policy, *, generation, forwards=None):
+                await real_put(policy, generation=generation, forwards=forwards)
+                raise httpx.ReadError("simulated dropped response after commit")
+
+            monkeypatch.setattr(stack._client, "put_state", _commit_then_drop_put)
+            with pytest.raises(httpx.ReadError):
+                async with sb.network.egress.allow("leaked.example", ports=443):
+                    pytest.fail("body must not run when __aenter__ raises")
+            monkeypatch.setattr(stack._client, "put_state", real_put)
+            assert await sb.network.egress.list() == []
+
+            async def _commit_then_drop_add(fwd):
+                await real_add_fwd(fwd)
+                raise httpx.ReadError("simulated dropped response after forward commit")
+
+            monkeypatch.setattr(stack._client, "add_forward", _commit_then_drop_add)
+            with pytest.raises(httpx.ReadError):
+                async with sb.network.forwards.add(Forward(Host(0), Guest(8090))):
+                    pytest.fail("body must not run when __aenter__ raises")
+            monkeypatch.setattr(stack._client, "add_forward", real_add_fwd)
+            assert await sb.network.forwards.list() == []
+        finally:
+            stack.stop()

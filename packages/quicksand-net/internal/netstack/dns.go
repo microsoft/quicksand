@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"golang.org/x/net/netutil"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
@@ -50,7 +51,7 @@ type DNSServer struct {
 	udpSrv   *dns.Server
 	tcpSrv   *dns.Server
 	udpConn  *gonet.UDPConn
-	tcpLn    *gonet.TCPListener
+	tcpLn    net.Listener
 	sem      chan struct{}
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -120,10 +121,13 @@ func StartDNSServer(
 		return nil, fmt.Errorf("start UDP DNS server: %w", err)
 	}
 
+	limitedTCPLn := netutil.LimitListener(tcpLn, maxWorkers)
+	srv.tcpLn = limitedTCPLn
+
 	tcpReady := make(chan struct{})
 	tcpErrCh := make(chan error, 1)
 	srv.tcpSrv = &dns.Server{
-		Listener:          tcpLn,
+		Listener:          limitedTCPLn,
 		Handler:           srv,
 		ReadTimeout:       dnsTCPTimeout,
 		WriteTimeout:      dnsTCPTimeout,

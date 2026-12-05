@@ -22,14 +22,16 @@ import (
 )
 
 const (
-	udpIdleTimeout             = 30 * time.Second
-	defaultDialTimeout         = 10 * time.Second
-	nat64ProbeTimeout          = 1500 * time.Millisecond
-	nat64ProbeSuccessTTL       = 5 * time.Minute
-	nat64ProbeErrTTL           = 30 * time.Second
-	maxHTTPResponseHeaderBytes = 64 << 10
-	httpKeepAliveTimeout       = 60 * time.Second
-	defaultExpectContinueWait  = 1 * time.Second
+	udpIdleTimeout                   = 30 * time.Second
+	defaultDialTimeout               = 10 * time.Second
+	nat64ProbeTimeout                = 1500 * time.Millisecond
+	nat64ProbeSuccessTTL             = 5 * time.Minute
+	nat64ProbeErrTTL                 = 30 * time.Second
+	maxHTTPRequestHeaderBytes        = 64 << 10
+	maxHTTPResponseHeaderBytes       = 64 << 10
+	httpKeepAliveTimeout             = 60 * time.Second
+	defaultHTTPResponseHeaderTimeout = 60 * time.Second
+	defaultExpectContinueWait        = 1 * time.Second
 )
 
 // DialContextFunc abstracts host-side outbound dialing for testing.
@@ -164,8 +166,9 @@ type EgressHandler struct {
 	tcpSem chan struct{}
 	udpSem chan struct{}
 
-	upstreamDialTimeout   time.Duration
-	expectContinueTimeout time.Duration
+	upstreamDialTimeout       time.Duration
+	httpResponseHeaderTimeout time.Duration
+	expectContinueTimeout     time.Duration
 
 	flowsMu sync.Mutex
 	flows   map[*activeFlow]struct{}
@@ -205,20 +208,21 @@ func NewEgressHandler(
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &EgressHandler{
-		policy:                policy,
-		fakeIP:                fakeIP,
-		guestForwards:         guestForwards,
-		dialCtx:               dialCtx,
-		resolver:              resolver,
-		useStdlibDialer:       useStdlib,
-		guestSubnet:           netip.PrefixFrom(guestIP.Unmap(), DefaultSubnetBits).Masked(),
-		baseCtx:               ctx,
-		baseCancel:            cancel,
-		tcpSem:                make(chan struct{}, maxTCPFlows),
-		udpSem:                make(chan struct{}, maxUDPFlows),
-		upstreamDialTimeout:   defaultDialTimeout,
-		expectContinueTimeout: defaultExpectContinueWait,
-		flows:                 make(map[*activeFlow]struct{}),
+		policy:                    policy,
+		fakeIP:                    fakeIP,
+		guestForwards:             guestForwards,
+		dialCtx:                   dialCtx,
+		resolver:                  resolver,
+		useStdlibDialer:           useStdlib,
+		guestSubnet:               netip.PrefixFrom(guestIP.Unmap(), DefaultSubnetBits).Masked(),
+		baseCtx:                   ctx,
+		baseCancel:                cancel,
+		tcpSem:                    make(chan struct{}, maxTCPFlows),
+		udpSem:                    make(chan struct{}, maxUDPFlows),
+		upstreamDialTimeout:       defaultDialTimeout,
+		httpResponseHeaderTimeout: defaultHTTPResponseHeaderTimeout,
+		expectContinueTimeout:     defaultExpectContinueWait,
+		flows:                     make(map[*activeFlow]struct{}),
 	}
 }
 
@@ -478,7 +482,70 @@ func (h *EgressHandler) serveTCPFlow(
 	defer complete(true)
 
 	inspectActive := h.policy.InspectSNI()
-	needHTTPInspect := inspectActive && dstPort == 80 && ((isFakeIP && (domDec.Allowed || !domDec.HasUninspectedCIDRAllow)) || (!isFakeIP && !ipDec.UninspectedCIDRAllow))
+
+	// If an earlier CIDR allow rule may exempt the resolved IP from L7
+	// inspection on port 80/443, attempt an uninspected dial first. dialDomainSafe
+	// only permits resolved IPs whose EvaluateDomainAndIP returns
+	// UninspectedCIDRAllow == true (rejecting non-exempt IPs before connect(2)).
+	// If no resolved IP is CIDR-exempt and a later domain rule allows the host,
+	// fall through to normal HTTP/TLS L7 inspection.
+	if inspectActive && isFakeIP && (dstPort == 80 || dstPort == 443) && domDec.HasUninspectedCIDRAllow {
+		flowCtx, flowCancel := context.WithCancel(h.baseCtx)
+		flow := &activeFlow{
+			proto:  "tcp",
+			domain: domain,
+			port:   dstPort,
+			cancel: flowCancel,
+		}
+		if !h.registerFlow(flow) {
+			flowCancel()
+			return
+		}
+		upstream, _, reason, err := h.dialTCPTarget(flowCtx, flow, domain, dstIP, true, dstPort, false, "")
+		if err == nil {
+			defer flowCancel()
+			defer h.unregisterFlow(flow)
+			defer flow.closeFlow()
+			defer upstream.Close()
+			if !flow.attachConn(upstream) || !h.isFlowAllowed(flow) {
+				return
+			}
+			guestConn, ok := acceptGuestTCP(r, complete)
+			if !ok {
+				return
+			}
+			defer guestConn.Close()
+			if !flow.attachConn(guestConn) || !h.isFlowAllowed(flow) {
+				return
+			}
+			h.policy.RecordEvent(NetworkEvent{
+				Direction: "egress",
+				Protocol:  "tcp",
+				Target:    domain,
+				Port:      dstPort,
+				Allowed:   true,
+				Reason:    reason,
+			})
+			spliceBidirectional(guestConn, upstream)
+			return
+		}
+		h.unregisterFlow(flow)
+		flow.closeFlow()
+		flowCancel()
+		if !(reason == errMissingL7InspectionReason && domDec.Allowed) {
+			h.policy.RecordEvent(NetworkEvent{
+				Direction: "egress",
+				Protocol:  "tcp",
+				Target:    domain,
+				Port:      dstPort,
+				Allowed:   false,
+				Reason:    reason,
+			})
+			return
+		}
+	}
+
+	needHTTPInspect := inspectActive && dstPort == 80 && (isFakeIP || !ipDec.UninspectedCIDRAllow)
 	needTLSInspect := inspectActive && dstPort == 443 && (isFakeIP || !ipDec.UninspectedCIDRAllow)
 
 	// Path A: Port 80 HTTP inspection via stdlib net/http + ReverseProxy.

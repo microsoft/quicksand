@@ -45,7 +45,10 @@ func (h *EgressHandler) proxyInspectedHTTP(
 	defer h.unregisterFlow(flow)
 	defer flow.closeFlow()
 
-	ln := newSingleConnListener(guestConn)
+	ln := newSingleConnListener(&disconnectAwareConn{
+		Conn:         guestConn,
+		onDisconnect: flowCancel,
+	})
 	defer ln.Close()
 
 	var upMu sync.Mutex
@@ -65,14 +68,16 @@ func (h *EgressHandler) proxyInspectedHTTP(
 	http1Only.SetHTTP1(true)
 
 	tr := &http.Transport{
-		Protocols:             http1Only,
-		DisableCompression:    true,
-		Proxy:                 nil,
-		MaxIdleConns:          1,
-		MaxIdleConnsPerHost:   1,
-		MaxConnsPerHost:       1,
-		IdleConnTimeout:       httpKeepAliveTimeout,
-		ExpectContinueTimeout: h.expectContinueTimeout,
+		Protocols:              http1Only,
+		DisableCompression:     true,
+		Proxy:                  nil,
+		MaxIdleConns:           1,
+		MaxIdleConnsPerHost:    1,
+		MaxConnsPerHost:        1,
+		IdleConnTimeout:        httpKeepAliveTimeout,
+		ResponseHeaderTimeout:  h.httpResponseHeaderTimeout,
+		MaxResponseHeaderBytes: maxHTTPResponseHeaderBytes,
+		ExpectContinueTimeout:  h.expectContinueTimeout,
 		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
 			// Always dial under flowCtx (canceled on revocation or shutdown),
 			// never under r.Context(), because net/http.Server cancels r.Context()
@@ -99,8 +104,10 @@ func (h *EgressHandler) proxyInspectedHTTP(
 				)
 			}
 			if err != nil {
-				if flowCtx.Err() != nil {
+				if flow.isRevoked() {
 					dialReason = "revoked by concurrent policy update"
+				} else if flowCtx.Err() != nil {
+					dialReason = "guest disconnected"
 				}
 				target := expectedDomain
 				if target == "" {
@@ -295,7 +302,7 @@ func (h *EgressHandler) proxyInspectedHTTP(
 	srv := &http.Server{
 		Handler:                      handler,
 		Protocols:                    http1Only,
-		MaxHeaderBytes:               maxHTTPResponseHeaderBytes,
+		MaxHeaderBytes:               maxHTTPRequestHeaderBytes,
 		ReadHeaderTimeout:            inspectReadTimeout,
 		IdleTimeout:                  httpKeepAliveTimeout,
 		DisableGeneralOptionsHandler: true,
@@ -308,6 +315,34 @@ func (h *EgressHandler) proxyInspectedHTTP(
 		},
 	}
 	_ = srv.Serve(ln)
+}
+
+// disconnectAwareConn cancels flowCtx immediately when the guest resets or
+// drops the connection (non-EOF, non-timeout Read error or any Write error),
+// while preserving clean TCP half-closes (io.EOF, e.g. `printf ... | nc`) so
+// the upstream HTTP response still finishes normally.
+type disconnectAwareConn struct {
+	net.Conn
+	onDisconnect func()
+}
+
+func (c *disconnectAwareConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		var ne net.Error
+		if !errors.As(err, &ne) || !ne.Timeout() {
+			c.onDisconnect()
+		}
+	}
+	return n, err
+}
+
+func (c *disconnectAwareConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if err != nil {
+		c.onDisconnect()
+	}
+	return n, err
 }
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)

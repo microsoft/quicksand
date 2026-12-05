@@ -50,22 +50,29 @@ class _ScopedMutation(Generic[_T, _H]):
 
     def __init__(
         self,
-        apply_fn: Callable[[], Coroutine[Any, Any, tuple[_T, _H]]],
+        apply_fn: Callable[[bool], Coroutine[Any, Any, tuple[_T, _H]]],
         revert_fn: Callable[[_H], Coroutine[Any, Any, None]],
     ) -> None:
         self._apply = apply_fn
         self._revert = revert_fn
         self._handle: _H | None = None
+        self._active = False
 
     async def _run_permanent(self) -> _T:
-        val, _ = await self._apply()
+        val, _ = await self._apply(False)
         return val
 
     def __await__(self) -> Generator[object, None, _T]:
         return self._run_permanent().__await__()
 
     async def __aenter__(self) -> _T:
-        apply_task = asyncio.create_task(self._apply())
+        if self._active:
+            raise RuntimeError(
+                "Scoped network mutation is already active; "
+                "create a new mutation for nested scopes."
+            )
+        self._active = True
+        apply_task = asyncio.create_task(self._apply(True))
         try:
             val, handle = await asyncio.shield(apply_task)
         except asyncio.CancelledError:
@@ -81,6 +88,10 @@ class _ScopedMutation(Generic[_T, _H]):
             rb_task = asyncio.create_task(_rollback())
             with contextlib.suppress(BaseException):
                 await asyncio.shield(rb_task)
+            self._active = False
+            raise
+        except BaseException:
+            self._active = False
             raise
         self._handle = handle
         return val
@@ -92,12 +103,14 @@ class _ScopedMutation(Generic[_T, _H]):
         tb: TracebackType | None,
     ) -> None:
         if self._handle is None:
+            self._active = False
             return
         handle = self._handle
         revert_task = asyncio.create_task(self._revert(handle))
         try:
             await _await_shielded(revert_task)
         finally:
+            self._active = False
             if (
                 revert_task.done()
                 and not revert_task.cancelled()
@@ -113,8 +126,8 @@ class EgressController:
         self._require_netstack = require_netstack
 
     def _add(self, rule: Egress) -> _ScopedMutation[Egress, object]:
-        async def _apply() -> tuple[Egress, object]:
-            token = await self._require_netstack().prepend_rule(rule)
+        async def _apply(scoped: bool) -> tuple[Egress, object]:
+            token = await self._require_netstack().prepend_rule(rule, rollback_on_error=scoped)
             return rule, token
 
         async def _revert(token: object) -> None:
@@ -169,8 +182,8 @@ class IngressController:
         self._require_netstack = require_netstack
 
     def _add(self, rule: Ingress) -> _ScopedMutation[Ingress, object]:
-        async def _apply() -> tuple[Ingress, object]:
-            token = await self._require_netstack().prepend_rule(rule)
+        async def _apply(scoped: bool) -> tuple[Ingress, object]:
+            token = await self._require_netstack().prepend_rule(rule, rollback_on_error=scoped)
             return rule, token
 
         async def _revert(token: object) -> None:
@@ -220,8 +233,11 @@ class ForwardsController:
     def __init__(self, require_netstack: Callable[[], HostNetStack]) -> None:
         self._require_netstack = require_netstack
 
+    async def _close_binding(self, forward_id: str, token: object | None) -> None:
+        await self._require_netstack().remove_forward_token(forward_id, token, missing_ok=True)
+
     def _bind(self, binding: ForwardBinding) -> ForwardBinding:
-        return binding._bind_closer(self.remove)
+        return binding._bind_closer(self._close_binding)
 
     @overload
     def add(self, forward: Forward, /) -> _ScopedMutation[ForwardBinding, ForwardBinding]: ...
@@ -256,14 +272,15 @@ class ForwardsController:
                 raise TypeError("forwards.add(src, dst) requires both src and dst endpoints")
             fwd = Forward(first, dst, protocol=protocol, id=id)
 
-        async def _apply() -> tuple[ForwardBinding, ForwardBinding]:
-            binding = await self._require_netstack().add_forward(fwd)
+        async def _apply(scoped: bool) -> tuple[ForwardBinding, ForwardBinding]:
+            binding = await self._require_netstack().add_forward(fwd, rollback_on_error=scoped)
             bound = self._bind(binding)
             return bound, bound
 
         async def _revert(added: ForwardBinding) -> None:
-            with contextlib.suppress(KeyError):
-                await self.remove(added)
+            await self._require_netstack().remove_forward_token(
+                added.id, added._token, missing_ok=True
+            )
 
         return _ScopedMutation(_apply, _revert)
 
@@ -274,6 +291,11 @@ class ForwardsController:
 
     async def remove(self, binding_or_id: ForwardBinding | str) -> None:
         """Close and remove a forward by :class:`ForwardBinding` or ID."""
+        if isinstance(binding_or_id, ForwardBinding) and binding_or_id._token is not None:
+            await self._require_netstack().remove_forward_token(
+                binding_or_id.id, binding_or_id._token, missing_ok=False
+            )
+            return
         forward_id = (
             binding_or_id.id if isinstance(binding_or_id, ForwardBinding) else binding_or_id
         )

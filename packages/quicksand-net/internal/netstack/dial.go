@@ -12,6 +12,8 @@ import (
 	"time"
 )
 
+const errMissingL7InspectionReason = "missing required L7 SNI/Host inspection"
+
 type dialCandidate struct {
 	ip   netip.Addr // unmapped, unzoned IP for policy/CIDR/NAT64 checks
 	zone string     // optional IPv6 interface zone preserved for dialing
@@ -139,7 +141,7 @@ func (h *EgressHandler) dialDomainSafe(
 				return "UDP/QUIC on port 80/443 denied while inspect_sni is enabled", false
 			}
 			if proto == "tcp" && (port == 80 || port == 443) && (!inspected || l7Host != domain) {
-				return "missing required L7 SNI/Host inspection", false
+				return errMissingL7InspectionReason, false
 			}
 		}
 		return dec.Reason, true
