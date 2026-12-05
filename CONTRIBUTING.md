@@ -6,6 +6,7 @@
 git clone https://github.com/microsoft/quicksand
 cd quicksand
 uv sync --all-packages --all-groups --all-extras
+uv run poe build:net  # compiles the quicksand-net Go sidecar for live network/mount tests
 ```
 
 Run checks and tests:

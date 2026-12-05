@@ -33,9 +33,10 @@ from ..host.arch import Architecture, _detect_architecture
 
 logger = logging.getLogger("quicksand.image")
 
-# Current save file format version (v7 adds backing-layer digests and
-# base_source/base_path so older readers do not silently mis-resolve local saves).
-SAVE_VERSION = 7
+# Current save file format version (v8 replaces config.network_mode with
+# config.network so older 0.16.x readers reject v8 saves instead of silently
+# ignoring unknown network policies; v7 saves migrate on load).
+SAVE_VERSION = 8
 
 # Current local image directory format version
 LOCAL_IMAGE_VERSION = 1

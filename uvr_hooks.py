@@ -31,7 +31,7 @@ _ARCH_TARGETS: dict[str, list[str]] = {
 }
 
 # Packages that are natively built per-platform (not retagged).
-_SKIP = {"quicksand_qemu"}
+_SKIP = {"quicksand_qemu", "quicksand_net"}
 
 
 def _retag_wheels(dist: Path) -> None:
@@ -106,12 +106,13 @@ _TEST_PACKAGES = {
     "quicksand-alpine",
     "quicksand-core",
     "quicksand-kernel",
+    "quicksand-net",
     "quicksand-qemu",
     "quicksand-smb",
 }
 
-# Packages that bundle GPL/LGPL artifacts checked by verify_licenses.py.
-_LICENSE_VERIFIED_PACKAGES = {"quicksand-qemu", "quicksand-kernel"}
+# Packages that bundle GPL/LGPL or third-party binary artifacts checked by verify_licenses.py.
+_LICENSE_VERIFIED_PACKAGES = {"quicksand-qemu", "quicksand-kernel", "quicksand-net"}
 
 # Repo paths whose changes should trigger GHCR OCI image builds in release.yml.
 _OCI_IMAGE_TRIGGER_PATHS = (

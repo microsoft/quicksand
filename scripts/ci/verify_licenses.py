@@ -138,6 +138,52 @@ def verify_kernel_wheel(wheel_path: Path) -> bool:
     return ok
 
 
+def verify_net_wheel(wheel_path: Path) -> bool:
+    """Check Quicksand MIT LICENSE, Go/gVisor licenses, and SOURCES.md in a quicksand-net wheel."""
+    ok = True
+    with zipfile.ZipFile(wheel_path) as zf:
+        names = zf.namelist()
+        license_files = [n for n in names if "/licenses/" in n]
+
+        print(f"\n{wheel_path.name}:")
+        print(f"  License files found: {len(license_files)}")
+
+        dist_info_licenses = [
+            n for n in names if ".dist-info/licenses/" in n and Path(n).name == "LICENSE"
+        ]
+        if not dist_info_licenses:
+            print("  FAIL: Missing Quicksand MIT LICENSE in .dist-info/licenses/LICENSE")
+            ok = False
+        else:
+            mit_text = zf.read(dist_info_licenses[0]).decode(errors="replace")
+            if "MIT License" not in mit_text or "Microsoft Corporation" not in mit_text:
+                print(f"  FAIL: {dist_info_licenses[0]} does not contain Quicksand MIT notice")
+                ok = False
+            else:
+                print(f"  OK: Quicksand MIT license present ({dist_info_licenses[0]})")
+
+        required_subpaths = ("/licenses/go/LICENSE", "/licenses/gvisor.dev_gvisor/LICENSE")
+        go_licenses_ok = True
+        for req in required_subpaths:
+            if not any(n.endswith(req) for n in license_files):
+                print(f"  FAIL: Missing required license file matching *{req}")
+                go_licenses_ok = False
+                ok = False
+        if go_licenses_ok:
+            print("  OK: Required Go and gVisor license files present")
+
+        sources_files = [n for n in license_files if n.endswith("SOURCES.md")]
+        if not sources_files:
+            print("  FAIL: SOURCES.md not found in licenses/")
+            ok = False
+        else:
+            content = zf.read(sources_files[0]).decode()
+            ok = _verify_sources_md(content, required_component="gvisor.dev/gvisor") and ok
+            ok = _verify_sources_md(content, required_component="Go") and ok
+
+    return ok
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("Usage: verify_licenses.py <wheel> [wheel ...]")
@@ -151,9 +197,10 @@ def main() -> int:
         if ("quicksand_kernel" in w.name or "quicksand-kernel" in w.name)
         and not w.name.endswith("-any.whl")
     ]
+    net_wheels = [w for w in wheels if "quicksand_net" in w.name or "quicksand-net" in w.name]
 
-    if not qemu_wheels and not kernel_wheels:
-        print("No quicksand-qemu or platform quicksand-kernel wheels found to verify.")
+    if not qemu_wheels and not kernel_wheels and not net_wheels:
+        print("No quicksand-qemu, platform quicksand-kernel, or quicksand-net wheels to verify.")
         return 0
 
     results: list[bool] = []
@@ -163,6 +210,9 @@ def main() -> int:
     if kernel_wheels:
         print(f"Verifying {len(kernel_wheels)} quicksand-kernel wheel(s)...")
         results.extend(verify_kernel_wheel(w) for w in kernel_wheels)
+    if net_wheels:
+        print(f"Verifying {len(net_wheels)} quicksand-net wheel(s)...")
+        results.extend(verify_net_wheel(w) for w in net_wheels)
 
     print(f"\n{'=' * 60}")
     passed = sum(results)

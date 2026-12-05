@@ -2,6 +2,22 @@
 
 from .._types import ExecuteResult, SandboxConfig, SandboxConfigParams
 from ._execution import SandboxUser
+from ._network import (
+    EgressController,
+    ForwardsController,
+    IngressController,
+    NetworkController,
+)
 from ._sandbox import Sandbox
 
-__all__ = ["ExecuteResult", "Sandbox", "SandboxConfig", "SandboxConfigParams", "SandboxUser"]
+__all__ = [
+    "EgressController",
+    "ExecuteResult",
+    "ForwardsController",
+    "IngressController",
+    "NetworkController",
+    "Sandbox",
+    "SandboxConfig",
+    "SandboxConfigParams",
+    "SandboxUser",
+]

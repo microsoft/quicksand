@@ -10,13 +10,17 @@ Performance optimizations applied automatically:
 
 from __future__ import annotations
 
-import shlex
+import ipaddress
+import logging
+import os
+import re
+import subprocess
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .._types import KernelParams, NetworkConstants, NetworkMode
+from .._types import NO_WINDOW_CREATIONFLAGS, KernelParams
 from ..host.os_ import (
     OS,
     Accelerator,
@@ -24,7 +28,6 @@ from ..host.os_ import (
     BaseOSConfig,
     OSConfig,
 )
-from ..host.smb import SMBServer
 from .arch import (
     Architecture,
     ArchitectureConfig,
@@ -34,10 +37,12 @@ from .arch import (
 
 if TYPE_CHECKING:
     from .._types import SandboxConfig
+    from ..host.netstack import NetStackEndpoint
 
 __all__ = [
     "PlatformConfig",
     "RuntimeInfo",
+    "check_qemu_stream_netdev",
     "detect_accelerator",
     "get_accelerator",
     "get_machine_type",
@@ -46,6 +51,11 @@ __all__ = [
     "get_runtime",
     "is_runtime_available",
 ]
+
+_logger = logging.getLogger("quicksand.qemu")
+_QEMU_VERSION_RE = re.compile(r"QEMU emulator version (\d+)\.(\d+)(?:\.(\d+))?")
+_MIN_STREAM_NETDEV_VERSION = (7, 2)
+_VERIFIED_STREAM_NETDEV: set[tuple[str, int, int, str | None]] = set()
 
 
 @dataclass
@@ -143,10 +153,9 @@ class PlatformConfig:
         nested_virt: bool = False,
         qmp_port: int | None = None,
         vnc_port: int | None = None,
-        smb_port: int | None = None,
-        smb_server: SMBServer | None = None,
         agent_socket_path: Path | None = None,
         agent_socket_port: int | None = None,
+        netstack_endpoint: NetStackEndpoint | None = None,
     ) -> list[str]:
         """Build the complete QEMU command line."""
         data_dir = runtime_info.data_dir
@@ -261,7 +270,7 @@ class PlatformConfig:
         cmd.extend(
             self._build_kernel_args(config, kernel_path, initrd_path, agent_port, agent_token)
         )
-        cmd.extend(self._build_network_args(config, agent_port, smb_port, smb_server))
+        cmd.extend(self._build_network_args(config, netstack_endpoint=netstack_endpoint))
         cmd.extend(self._build_9p_args(config))
         cmd.extend(config.extra_qemu_args)
 
@@ -286,7 +295,7 @@ class PlatformConfig:
             f"{KernelParams.TOKEN}={agent_token} "
             f"{KernelParams.PORT}={agent_port}"
         )
-        if config.network_mode is NetworkMode.NONE:
+        if not config.network.enabled:
             kernel_args += " quicksand.net=none"
 
         for param in self.os.extra_kernel_params:
@@ -374,80 +383,43 @@ class PlatformConfig:
     def _build_network_args(
         self,
         config: SandboxConfig,
-        agent_port: int,
-        smb_port: int | None = None,
-        smb_server: SMBServer | None = None,
+        netstack_endpoint: NetStackEndpoint | None = None,
     ) -> list[str]:
-        if config.network_mode is NetworkMode.NONE:
+        if not config.network.enabled:
             return ["-nic", "none"]
 
-        hostfwd = f"hostfwd=tcp:127.0.0.1:{agent_port}-:{agent_port}"
-
-        for f in config.host_forwards:
-            guest_addr = f.guest.address or ""  # empty = the guest's own IP
-            hostfwd += f",hostfwd=tcp:{f.host.address}:{f.host.port}-{guest_addr}:{f.guest.port}"
-
-        restrict = "off" if config.network_mode is NetworkMode.FULL else "on"
-
-        # Add guestfwd tunnel for SMB access. QEMU spawns a new process per
-        # guest TCP connection (inetd-style). QuicksandSMBServer is the SMB
-        # server itself; SambaSMBServer uses a TCP relay to an external smbd.
-        guestfwd = ""
-        guestfwd_ip = NetworkConstants.GUESTFWD_SMB_IP
-        guestfwd_port = NetworkConstants.GUESTFWD_SMB_PORT
-
-        guestfwd_cmd = smb_server.get_guestfwd_cmd() if smb_server is not None else None
-        if guestfwd_cmd is not None:
-            guestfwd = f",guestfwd=tcp:{guestfwd_ip}:{guestfwd_port}-cmd:{guestfwd_cmd}"
-        elif config.network_mode is NetworkMode.MOUNTS_ONLY and smb_port is not None:
-            if self.os.os_type is OS.WINDOWS:
-                # libslirp's cmd: spawning does not work on Windows (passes a
-                # Winsock SOCKET to GLib's spawn helper). Use QEMU's native
-                # socket chardev to forward directly to the loopback SMB port.
-                guestfwd = (
-                    f",guestfwd=tcp:{guestfwd_ip}:{guestfwd_port}-"
-                    f"tcp:{NetworkConstants.LOCALHOST}:{smb_port}"
-                )
-            else:
-                guestfwd = self._relay_guestfwd(
-                    guestfwd_ip, guestfwd_port, NetworkConstants.LOCALHOST, smb_port
-                )
-
-        # User-requested guest forwards: host services exposed inside the guest.
-        # Each uses the same per-connection TCP relay as the SMB tunnel above
-        # rather than a ``-tcp:host:port`` chardev target, because a chardev
-        # target multiplexes every guest connection onto one host connection.
-        for f in config.guest_forwards:
-            assert f.guest.address is not None  # filled in by Forward.__post_init__
-            guestfwd += self._relay_guestfwd(
-                f.guest.address, f.guest.port, f.host.address, f.host.port
+        if netstack_endpoint is None:
+            raise ValueError(
+                "netstack_endpoint is required when config.network.enabled is True; "
+                "refusing to fall back to unfiltered SLIRP networking."
             )
 
-        netdev_opts = f"user,id=net0,restrict={restrict},{hostfwd}{guestfwd}"
         virtio_net = self._get_virtio_net_device()
-
+        if netstack_endpoint.network == "unix":
+            escaped = netstack_endpoint.address.replace(",", ",,")
+            netdev_opts = f"stream,id=net0,addr.type=unix,addr.path={escaped}"
+        elif netstack_endpoint.network == "tcp":
+            host, sep, port_str = netstack_endpoint.address.rpartition(":")
+            if not sep:
+                raise ValueError(f"Invalid netstack TCP endpoint {netstack_endpoint.address!r}")
+            try:
+                parsed_ip = ipaddress.ip_address(host.strip("[]"))
+                port = int(port_str)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid netstack TCP endpoint {netstack_endpoint.address!r}"
+                ) from exc
+            if not 1 <= port <= 65535:
+                raise ValueError(f"Invalid netstack TCP port in {netstack_endpoint.address!r}")
+            netdev_opts = f"stream,id=net0,addr.type=inet,addr.host={parsed_ip},addr.port={port}"
+        else:
+            raise ValueError(f"Unsupported netstack endpoint network {netstack_endpoint.network!r}")
         return [
             "-netdev",
             netdev_opts,
             "-device",
             f"{virtio_net},netdev=net0",
         ]
-
-    @staticmethod
-    def _relay_guestfwd(guest_ip: str, guest_port: int, host: str, host_port: int) -> str:
-        """Build a ``,guestfwd=...`` netdev option that relays to a host TCP port.
-
-        QEMU spawns one ``_tcp_relay.py`` process per guest connection
-        (inetd-style), so concurrent guest connections each get their own
-        host-side TCP connection and close independently.
-        """
-        import sys
-
-        relay_script = str(Path(__file__).resolve().parent.parent / "_tcp_relay.py")
-        return (
-            f",guestfwd=tcp:{guest_ip}:{guest_port}-"
-            f"cmd:{shlex.quote(sys.executable)} {shlex.quote(relay_script)} {host} {host_port}"
-        )
 
 
 @lru_cache(maxsize=1)
@@ -630,3 +602,105 @@ def is_runtime_available() -> bool:
         return _find_bundled_runtime() is not None or _find_system_runtime() is not None
     except _WrongArchError:
         return False
+
+
+def _probe_qemu_version(
+    qemu_binary: Path, env: dict[str, str] | None
+) -> tuple[tuple[int, int] | None, str | None]:
+    """Return ``((major, minor), version_text)`` from ``qemu --version`` if available."""
+    try:
+        res = subprocess.run(
+            [str(qemu_binary), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+            env=env,
+            creationflags=NO_WINDOW_CREATIONFLAGS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None, None
+    output = f"{res.stdout or ''}\n{res.stderr or ''}"
+    match = _QEMU_VERSION_RE.search(output)
+    if not match:
+        return None, None
+    major, minor = int(match.group(1)), int(match.group(2))
+    patch = match.group(3)
+    version_text = f"{major}.{minor}.{patch}" if patch is not None else f"{major}.{minor}"
+    return (major, minor), version_text
+
+
+def _raise_unsupported_stream_netdev(qemu_binary: Path, version_text: str | None) -> None:
+    version_clause = f" (version {version_text})" if version_text else ""
+    raise RuntimeError(
+        f"QEMU at {qemu_binary}{version_clause} does not support the '-netdev stream' "
+        "backend (added in QEMU 7.2), which is required for networked sandboxes "
+        "(including the default NetworkPolicy.MOUNTS_ONLY). Either:\n"
+        "  - Upgrade system QEMU to 7.2 or newer\n"
+        "  - Install the bundled QEMU runtime: pip install quicksand-qemu\n"
+        "  - Or boot without a NIC: SandboxConfig(network=NetworkPolicy.NONE)"
+    )
+
+
+def check_qemu_stream_netdev(
+    qemu_binary: Path,
+    *,
+    module_dir: Path | None = None,
+) -> None:
+    """Verify ``qemu_binary`` supports the ``-netdev stream`` backend (QEMU >= 7.2).
+
+    Called before launching networked sandboxes (``config.network.enabled=True``)
+    so older system QEMU installs (such as Ubuntu 22.04's QEMU 6.2) fail fast with
+    actionable guidance instead of an opaque QEMU CLI error. Sandboxes using
+    ``NetworkPolicy.NONE`` bypass this check.
+    """
+    cache_key: tuple[str, int, int, str | None] | None = None
+    try:
+        resolved = qemu_binary.resolve()
+        st = resolved.stat()
+        cache_key = (
+            str(resolved),
+            st.st_mtime_ns,
+            st.st_size,
+            str(module_dir) if module_dir is not None else None,
+        )
+    except OSError:
+        # Best-effort cache-key derivation: still probe the binary when stat/resolve fails.
+        cache_key = None
+
+    if cache_key is not None and cache_key in _VERIFIED_STREAM_NETDEV:
+        return
+
+    env: dict[str, str] | None = None
+    if module_dir is not None and module_dir.exists():
+        env = os.environ.copy()
+        env["QEMU_MODULE_DIR"] = str(module_dir)
+
+    try:
+        res = subprocess.run(
+            [str(qemu_binary), "-M", "none", "-netdev", "help"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+            env=env,
+            creationflags=NO_WINDOW_CREATIONFLAGS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        _logger.debug("Skipping QEMU -netdev stream probe for %s: %s", qemu_binary, exc)
+        return
+
+    if res.returncode == 0:
+        combined = f"{res.stdout or ''}\n{res.stderr or ''}"
+        if any(line.strip() == "stream" for line in combined.splitlines()):
+            if cache_key is not None:
+                _VERIFIED_STREAM_NETDEV.add(cache_key)
+            return
+        _, version_text = _probe_qemu_version(qemu_binary, env)
+        _raise_unsupported_stream_netdev(qemu_binary, version_text)
+
+    parsed_ver, version_text = _probe_qemu_version(qemu_binary, env)
+    if parsed_ver is not None and parsed_ver < _MIN_STREAM_NETDEV_VERSION:
+        _raise_unsupported_stream_netdev(qemu_binary, version_text)
+    if parsed_ver is not None and cache_key is not None:
+        _VERIFIED_STREAM_NETDEV.add(cache_key)

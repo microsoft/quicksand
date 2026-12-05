@@ -1,0 +1,1178 @@
+package netstack
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"strings"
+	"sync"
+)
+
+// ErrStalePolicyGeneration is returned when a policy update carries a generation
+// less than or equal to the already-committed generation.
+var ErrStalePolicyGeneration = errors.New("stale policy generation")
+
+// Decision is the result of evaluating an egress or ingress policy check.
+type Decision struct {
+	Allowed                 bool
+	Reason                  string
+	RuleIndex               int  // index of matched rule, or -1 if default applied
+	ExplicitCIDRAllow       bool // true when matched by an explicit CIDR allow rule
+	UninspectedCIDRAllow    bool // true when ExplicitCIDRAllow and no applicable domain deny precedes RuleIndex
+	HasEarlierCIDRAllow     bool // true when an applicable CIDR allow rule could match before (or on) the domain match
+	HasUninspectedCIDRAllow bool // true when an applicable CIDR allow rule precedes any domain deny before (or on) the domain match
+}
+
+type compiledRule struct {
+	domains  []string
+	prefixes []netip.Prefix
+	ports    map[uint16]struct{}
+	protocol string // "any", "tcp", "udp"
+	allow    bool
+}
+
+type compiledIngressRule struct {
+	prefixes []netip.Prefix
+	ports    map[uint16]struct{}
+	protocol string // "any", "tcp", "udp"
+	allow    bool
+}
+
+// PolicyEngine evaluates egress and ingress firewall rules and delegates
+// audit event recording to EventLog. Safe for concurrent reads and hot swaps.
+type PolicyEngine struct {
+	mu                  sync.RWMutex
+	defaultEgressAllow  bool
+	defaultIngressAllow bool
+	blockPrivate        bool
+	inspectSNI          bool
+	egressRules         []compiledRule
+	ingressRules        []compiledIngressRule
+	nat64Prefixes       []netip.Prefix
+	discoveredNAT64     []netip.Prefix
+	generation          uint64
+	rawConfig           PolicyConfig
+
+	events *EventLog
+}
+
+var privatePrefixes = mustParsePrefixes([]string{
+	"0.0.0.0/8",
+	"10.0.0.0/8",
+	"100.64.0.0/10",
+	"127.0.0.0/8",
+	"168.63.129.16/32", // Azure WireServer
+	"169.254.0.0/16",   // Link-local / cloud IMDS
+	"172.16.0.0/12",
+	"192.0.0.0/24",   // IETF Protocol Assignments
+	"192.0.2.0/24",   // TEST-NET-1
+	"192.88.99.0/24", // 6to4 Relay Anycast
+	"192.168.0.0/16",
+	"198.18.0.0/15",   // Benchmarking / synthetic FakeIP range
+	"198.51.100.0/24", // TEST-NET-2
+	"203.0.113.0/24",  // TEST-NET-3
+	"224.0.0.0/4",     // Multicast
+	"240.0.0.0/4",     // Reserved / Broadcast
+	"::/128",          // Unspecified
+	"::1/128",         // IPv6 Loopback
+	"64:ff9b:1::/48",  // Local-Use NAT64 (RFC 8215)
+	"100::/64",        // Discard-Only (RFC 6666)
+	"2001:db8::/32",   // Documentation
+	"fc00::/7",        // IPv6 ULA
+	"fe80::/10",       // IPv6 Link-Local
+	"fec0::/10",       // Deprecated IPv6 Site-Local
+	"ff00::/8",        // IPv6 Multicast
+})
+
+var (
+	hostLoopbackPrefixes = mustParsePrefixes([]string{
+		"127.0.0.0/8",
+		"0.0.0.0/8",
+		"::1/128",
+		"::/128",
+	})
+
+	nat64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
+	sixToFour      = netip.MustParsePrefix("2002::/16")
+	teredoPrefix   = netip.MustParsePrefix("2001::/32")
+	ipv4Compat     = netip.MustParsePrefix("::/96")
+	ipv6Loopback   = netip.MustParseAddr("::1")
+
+	rfc7050IPv4A = netip.AddrFrom4([4]byte{192, 0, 0, 170})
+	rfc7050IPv4B = netip.AddrFrom4([4]byte{192, 0, 0, 171})
+)
+
+func mustParsePrefixes(raw []string) []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(raw))
+	for _, s := range raw {
+		out = append(out, netip.MustParsePrefix(s).Masked())
+	}
+	return out
+}
+
+func isValidNAT64PrefixLen(bits int) bool {
+	switch bits {
+	case 32, 40, 48, 56, 64, 96:
+		return true
+	default:
+		return false
+	}
+}
+
+func parseNAT64Prefix(raw string) (netip.Prefix, error) {
+	p, err := netip.ParsePrefix(strings.TrimSpace(raw))
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("invalid NAT64 prefix %q: %w", raw, err)
+	}
+	if !p.Addr().Is6() || p.Addr().Is4In6() {
+		return netip.Prefix{}, fmt.Errorf("NAT64 prefix %q must be an IPv6 prefix", raw)
+	}
+	if !isValidNAT64PrefixLen(p.Bits()) {
+		return netip.Prefix{}, fmt.Errorf("NAT64 prefix %q has unsupported length /%d (RFC 6052 allows /32, /40, /48, /56, /64, or /96)", raw, p.Bits())
+	}
+	return p.Masked(), nil
+}
+
+func extractRFC6052IPv4(addr netip.Addr, pl int) (netip.Addr, bool) {
+	if !addr.Is6() {
+		return netip.Addr{}, false
+	}
+	b := addr.As16()
+	switch pl {
+	case 32:
+		return netip.AddrFrom4([4]byte{b[4], b[5], b[6], b[7]}), true
+	case 40:
+		return netip.AddrFrom4([4]byte{b[5], b[6], b[7], b[9]}), true
+	case 48:
+		return netip.AddrFrom4([4]byte{b[6], b[7], b[9], b[10]}), true
+	case 56:
+		return netip.AddrFrom4([4]byte{b[7], b[9], b[10], b[11]}), true
+	case 64:
+		return netip.AddrFrom4([4]byte{b[9], b[10], b[11], b[12]}), true
+	case 96:
+		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
+	default:
+		return netip.Addr{}, false
+	}
+}
+
+func extractRFC6052IPv4Strict(addr netip.Addr, pl int) (netip.Addr, bool) {
+	if !addr.Is6() {
+		return netip.Addr{}, false
+	}
+	b := addr.As16()
+	if pl <= 64 && b[8] != 0 {
+		return netip.Addr{}, false
+	}
+	suffixStart := map[int]int{32: 9, 40: 10, 48: 11, 56: 12, 64: 13, 96: 16}[pl]
+	if suffixStart == 0 {
+		return netip.Addr{}, false
+	}
+	for i := suffixStart; i < 16; i++ {
+		if b[i] != 0 {
+			return netip.Addr{}, false
+		}
+	}
+	return extractRFC6052IPv4(addr, pl)
+}
+
+func rfc6052EmbeddedV4Bits(pl, pBits int) int {
+	if pBits <= pl {
+		return 0
+	}
+	if pl == 96 {
+		return min(32, pBits-96)
+	}
+	firstPart := 64 - pl
+	if pBits <= 64 {
+		return pBits - pl
+	}
+	if pBits <= 72 {
+		return firstPart
+	}
+	return min(32, firstPart+(pBits-72))
+}
+
+// DiscoverRFC7050Prefixes extracts RFC 6052 NAT64 translation prefixes from
+// synthesized AAAA records returned for "ipv4only.arpa." (RFC 7050 §3.1).
+func DiscoverRFC7050Prefixes(addrs []net.IPAddr) []netip.Prefix {
+	lengths := []int{96, 64, 56, 48, 40, 32}
+	seen := make(map[netip.Prefix]struct{})
+	var out []netip.Prefix
+	for _, a := range addrs {
+		ip, ok := netip.AddrFromSlice(a.IP)
+		if !ok {
+			continue
+		}
+		ip = ip.Unmap()
+		if !ip.Is6() {
+			continue
+		}
+		for _, pl := range lengths {
+			v4, ok := extractRFC6052IPv4Strict(ip, pl)
+			if !ok {
+				continue
+			}
+			if v4 == rfc7050IPv4A || v4 == rfc7050IPv4B {
+				pfx := netip.PrefixFrom(ip, pl).Masked()
+				if pfx == nat64WellKnown {
+					break
+				}
+				if _, dup := seen[pfx]; !dup {
+					seen[pfx] = struct{}{}
+					out = append(out, pfx)
+				}
+				break
+			}
+		}
+	}
+	return out
+}
+
+type embeddedV4 struct {
+	addr     netip.Addr
+	baseBits int // prefix bits added to a matching IPv4 prefix for specificity ranking
+	isNAT64  bool
+}
+
+// extractEmbeddedIPv4s projects any IPv4 address(es) embedded in an IPv6
+// transition address (well-known/configured/discovered NAT64, IPv4-compatible,
+// 6to4, or Teredo). Single source of truth used by loopback, private, subnet,
+// and CIDR matching classifiers.
+func extractEmbeddedIPv4s(addr netip.Addr, configured, discovered []netip.Prefix) []embeddedV4 {
+	if !addr.Is6() {
+		return nil
+	}
+	b := addr.As16()
+	var out []embeddedV4
+
+	switch {
+	case nat64WellKnown.Contains(addr):
+		out = append(out, embeddedV4{
+			addr:     netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}),
+			baseBits: 96,
+			isNAT64:  true,
+		})
+	case ipv4Compat.Contains(addr) && addr != netip.IPv6Unspecified() && addr != ipv6Loopback:
+		out = append(out, embeddedV4{
+			addr:     netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}),
+			baseBits: 96,
+		})
+	case sixToFour.Contains(addr):
+		out = append(out, embeddedV4{
+			addr:     netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}),
+			baseBits: 16,
+		})
+	case teredoPrefix.Contains(addr):
+		out = append(out,
+			embeddedV4{addr: netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]}), baseBits: 32},
+			embeddedV4{addr: netip.AddrFrom4([4]byte{b[4], b[5], b[6], b[7]}), baseBits: 32},
+		)
+	}
+
+	appendNAT64 := func(list []netip.Prefix) {
+		for _, nat64 := range list {
+			if nat64.Contains(addr) {
+				if v4, ok := extractRFC6052IPv4(addr, nat64.Bits()); ok {
+					out = append(out, embeddedV4{
+						addr:     v4,
+						baseBits: nat64.Bits(),
+						isNAT64:  true,
+					})
+				}
+			}
+		}
+	}
+	appendNAT64(configured)
+	appendNAT64(discovered)
+	return out
+}
+
+// extractEmbeddedIPv4Prefixes returns IPv4 prefixes strictly embedded inside an
+// IPv6 transition prefix p (used to verify whether an explicit CIDR allow rule
+// is strictly scoped inside loopback or private space).
+func extractEmbeddedIPv4Prefixes(p netip.Prefix, configured, discovered []netip.Prefix) []netip.Prefix {
+	if !p.Addr().Is6() {
+		return nil
+	}
+	b := p.Addr().As16()
+	var out []netip.Prefix
+
+	switch {
+	case (nat64WellKnown.Contains(p.Addr()) || ipv4Compat.Contains(p.Addr())) && p.Bits() > 96:
+		v4 := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+		out = append(out, netip.PrefixFrom(v4, p.Bits()-96).Masked())
+	case sixToFour.Contains(p.Addr()) && p.Bits() > 16:
+		v4 := netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
+		out = append(out, netip.PrefixFrom(v4, min(32, p.Bits()-16)).Masked())
+	case teredoPrefix.Contains(p.Addr()) && p.Bits() == 128:
+		for _, e := range extractEmbeddedIPv4s(p.Addr(), nil, nil) {
+			out = append(out, netip.PrefixFrom(e.addr, 32))
+		}
+	}
+
+	appendNAT64 := func(list []netip.Prefix) {
+		for _, nat64 := range list {
+			if nat64.Contains(p.Addr()) && p.Bits() > nat64.Bits() {
+				v4Bits := rfc6052EmbeddedV4Bits(nat64.Bits(), p.Bits())
+				if v4Bits <= 0 {
+					continue
+				}
+				if v4, ok := extractRFC6052IPv4(p.Addr(), nat64.Bits()); ok {
+					out = append(out, netip.PrefixFrom(v4, v4Bits).Masked())
+				}
+			}
+		}
+	}
+	appendNAT64(configured)
+	appendNAT64(discovered)
+	return out
+}
+
+func matchesAnyPrefix(list []netip.Prefix, addr netip.Addr) bool {
+	for _, p := range list {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func prefixStrictlyInAny(list []netip.Prefix, p netip.Prefix) bool {
+	for _, target := range list {
+		if target.Addr().Is4() == p.Addr().Is4() && target.Contains(p.Addr()) && p.Bits() >= target.Bits() {
+			return true
+		}
+	}
+	return false
+}
+
+// IsHostLoopbackOrUnspecified reports whether addr targets host loopback or
+// unspecified space directly or via IPv4-mapped / IPv6 transition encodings.
+func IsHostLoopbackOrUnspecified(addr netip.Addr) bool {
+	return isHostLoopbackWithNAT64(addr, nil, nil)
+}
+
+func isHostLoopbackWithNAT64(addr netip.Addr, configured, discovered []netip.Prefix) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	addr = addr.Unmap()
+	if matchesAnyPrefix(hostLoopbackPrefixes, addr) {
+		return true
+	}
+	for _, e := range extractEmbeddedIPv4s(addr, configured, discovered) {
+		if matchesAnyPrefix(hostLoopbackPrefixes, e.addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func isHostLoopbackPrefixWithNAT64(p netip.Prefix, configured, discovered []netip.Prefix) bool {
+	if !p.IsValid() {
+		return false
+	}
+	p = p.Masked()
+	if prefixStrictlyInAny(hostLoopbackPrefixes, p) {
+		return true
+	}
+	for _, ep := range extractEmbeddedIPv4Prefixes(p, configured, discovered) {
+		if prefixStrictlyInAny(hostLoopbackPrefixes, ep) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsPrivateAddr reports whether addr falls in any loopback, private, link-local,
+// cloud metadata (IMDS / Azure WireServer), multicast, non-global-unicast, or
+// reserved range directly or via IPv6 transition/NAT64 encodings.
+func IsPrivateAddr(addr netip.Addr) bool {
+	return isPrivateWithNAT64(addr, nil, nil)
+}
+
+func isPrivateWithNAT64(addr netip.Addr, configured, discovered []netip.Prefix) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	addr = addr.Unmap()
+	if !addr.IsGlobalUnicast() || matchesAnyPrefix(privatePrefixes, addr) {
+		return true
+	}
+	for _, e := range extractEmbeddedIPv4s(addr, configured, discovered) {
+		if !e.addr.IsGlobalUnicast() || matchesAnyPrefix(privatePrefixes, e.addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPrivatePrefixWithNAT64(p netip.Prefix, configured, discovered []netip.Prefix) bool {
+	if !p.IsValid() {
+		return false
+	}
+	p = p.Masked()
+	if prefixStrictlyInAny(privatePrefixes, p) {
+		return true
+	}
+	for _, ep := range extractEmbeddedIPv4Prefixes(p, configured, discovered) {
+		if prefixStrictlyInAny(privatePrefixes, ep) {
+			return true
+		}
+	}
+	return false
+}
+
+// NewPolicyEngine compiles cfg into an active PolicyEngine.
+func NewPolicyEngine(cfg PolicyConfig) (*PolicyEngine, error) {
+	pe := &PolicyEngine{
+		events: NewEventLog(250),
+	}
+	if err := pe.Update(cfg); err != nil {
+		return nil, err
+	}
+	return pe, nil
+}
+
+// PreparedPolicy holds a validated, compiled policy ready for infallible commit.
+type PreparedPolicy struct {
+	defaultEgressAllow  bool
+	defaultIngressAllow bool
+	blockPrivate        bool
+	inspectSNI          bool
+	egressRules         []compiledRule
+	ingressRules        []compiledIngressRule
+	nat64Prefixes       []netip.Prefix
+	generation          uint64
+	rawConfig           PolicyConfig
+}
+
+// PrepareUpdate validates and compiles cfg and verifies generation fencing
+// without mutating PolicyEngine state. Caller must hold any external state
+// transaction lock while pairing PrepareUpdate with Commit.
+func (pe *PolicyEngine) PrepareUpdate(cfg PolicyConfig) (*PreparedPolicy, error) {
+	defaultEgress := strings.ToLower(strings.TrimSpace(cfg.DefaultEgress))
+	if defaultEgress == "" {
+		defaultEgress = "deny"
+	}
+	if defaultEgress != "allow" && defaultEgress != "deny" {
+		return nil, fmt.Errorf("invalid default_egress %q: expected 'allow' or 'deny'", cfg.DefaultEgress)
+	}
+
+	defaultIngress := strings.ToLower(strings.TrimSpace(cfg.DefaultIngress))
+	if defaultIngress == "" {
+		defaultIngress = "allow"
+	}
+	if defaultIngress != "allow" && defaultIngress != "deny" {
+		return nil, fmt.Errorf("invalid default_ingress %q: expected 'allow' or 'deny'", cfg.DefaultIngress)
+	}
+
+	egress := make([]compiledRule, 0, len(cfg.Egress))
+	for i, r := range cfg.Egress {
+		cr, err := compileEgressRule(r)
+		if err != nil {
+			return nil, fmt.Errorf("egress[%d]: %w", i, err)
+		}
+		egress = append(egress, cr)
+	}
+
+	ingress := make([]compiledIngressRule, 0, len(cfg.Ingress))
+	for i, r := range cfg.Ingress {
+		ir, err := compileIngressRule(r)
+		if err != nil {
+			return nil, fmt.Errorf("ingress[%d]: %w", i, err)
+		}
+		ingress = append(ingress, ir)
+	}
+
+	nat64 := make([]netip.Prefix, 0, len(cfg.NAT64Prefixes))
+	for i, raw := range cfg.NAT64Prefixes {
+		pfx, err := parseNAT64Prefix(raw)
+		if err != nil {
+			return nil, fmt.Errorf("nat64_prefixes[%d]: %w", i, err)
+		}
+		nat64 = append(nat64, pfx)
+	}
+
+	pe.mu.RLock()
+	curGen := pe.generation
+	pe.mu.RUnlock()
+	if (cfg.Generation > 0 || curGen > 0) && cfg.Generation <= curGen {
+		return nil, fmt.Errorf("%w: got %d, current is %d", ErrStalePolicyGeneration, cfg.Generation, curGen)
+	}
+
+	stored := cfg.clone()
+	stored.DefaultEgress = defaultEgress
+	stored.DefaultIngress = defaultIngress
+	return &PreparedPolicy{
+		defaultEgressAllow:  defaultEgress == "allow",
+		defaultIngressAllow: defaultIngress == "allow",
+		blockPrivate:        cfg.blockPrivate(),
+		inspectSNI:          cfg.inspectSNI(),
+		egressRules:         egress,
+		ingressRules:        ingress,
+		nat64Prefixes:       nat64,
+		generation:          cfg.Generation,
+		rawConfig:           stored,
+	}, nil
+}
+
+// Commit atomically installs a PreparedPolicy, re-checking generation under lock.
+func (pe *PolicyEngine) Commit(prep *PreparedPolicy) error {
+	pe.mu.Lock()
+	defer pe.mu.Unlock()
+	if (prep.generation > 0 || pe.generation > 0) && prep.generation <= pe.generation {
+		return fmt.Errorf("%w: got %d, current is %d", ErrStalePolicyGeneration, prep.generation, pe.generation)
+	}
+	pe.defaultEgressAllow = prep.defaultEgressAllow
+	pe.defaultIngressAllow = prep.defaultIngressAllow
+	pe.blockPrivate = prep.blockPrivate
+	pe.inspectSNI = prep.inspectSNI
+	pe.egressRules = prep.egressRules
+	pe.ingressRules = prep.ingressRules
+	pe.nat64Prefixes = prep.nat64Prefixes
+	if prep.generation > 0 {
+		pe.generation = prep.generation
+	}
+	stored := prep.rawConfig.clone()
+	stored.Generation = pe.generation
+	pe.rawConfig = stored
+	return nil
+}
+
+// Update atomically replaces the compiled egress and ingress firewall rules.
+func (pe *PolicyEngine) Update(cfg PolicyConfig) error {
+	prep, err := pe.PrepareUpdate(cfg)
+	if err != nil {
+		return err
+	}
+	return pe.Commit(prep)
+}
+
+// Config returns a copy of the latest committed PolicyConfig.
+func (pe *PolicyEngine) Config() PolicyConfig {
+	pe.mu.RLock()
+	defer pe.mu.RUnlock()
+	return pe.rawConfig.clone()
+}
+
+// Generation returns the latest committed policy generation.
+func (pe *PolicyEngine) Generation() uint64 {
+	pe.mu.RLock()
+	defer pe.mu.RUnlock()
+	return pe.generation
+}
+
+// SetDiscoveredNAT64Prefixes updates RFC 7050 discovered NAT64 prefixes.
+// Returns true iff the effective set changed.
+func (pe *PolicyEngine) SetDiscoveredNAT64Prefixes(prefixes []netip.Prefix) bool {
+	seen := make(map[netip.Prefix]struct{}, len(prefixes))
+	copied := make([]netip.Prefix, 0, len(prefixes))
+	for _, p := range prefixes {
+		if p.IsValid() && p.Addr().Is6() && isValidNAT64PrefixLen(p.Bits()) {
+			m := p.Masked()
+			if _, dup := seen[m]; !dup {
+				seen[m] = struct{}{}
+				copied = append(copied, m)
+			}
+		}
+	}
+	pe.mu.Lock()
+	defer pe.mu.Unlock()
+	if len(pe.discoveredNAT64) == len(copied) {
+		same := true
+		for _, prev := range pe.discoveredNAT64 {
+			if _, ok := seen[prev]; !ok {
+				same = false
+				break
+			}
+		}
+		if same {
+			return false
+		}
+	}
+	pe.discoveredNAT64 = copied
+	return true
+}
+
+// BlockPrivate reports whether private/IMDS IP protection is enabled.
+func (pe *PolicyEngine) BlockPrivate() bool {
+	pe.mu.RLock()
+	defer pe.mu.RUnlock()
+	return pe.blockPrivate
+}
+
+// InspectSNI reports whether TLS SNI / HTTP Host verification is enabled.
+func (pe *PolicyEngine) InspectSNI() bool {
+	pe.mu.RLock()
+	defer pe.mu.RUnlock()
+	return pe.inspectSNI
+}
+
+// AllowNonAddressDNS reports whether non-address DNS record types (SRV, TXT,
+// MX, NS, CNAME, PTR) may be forwarded to the host resolver (enabled only for
+// unrestricted policies such as NetworkPolicy.FULL).
+func (pe *PolicyEngine) AllowNonAddressDNS() bool {
+	pe.mu.RLock()
+	defer pe.mu.RUnlock()
+	return pe.defaultEgressAllow && !pe.blockPrivate && !pe.inspectSNI
+}
+
+// EvaluateIngress evaluates an inbound remote IP targeting a forwarded guest port.
+// First matching IngressRule wins; otherwise DefaultIngress applies.
+func (pe *PolicyEngine) EvaluateIngress(srcIP netip.Addr, guestPort uint16, proto string) Decision {
+	if srcIP.IsValid() {
+		srcIP = srcIP.Unmap().WithZone("")
+	}
+	proto = strings.ToLower(proto)
+
+	pe.mu.RLock()
+	defer pe.mu.RUnlock()
+
+	for i, r := range pe.ingressRules {
+		if !matchesProtoPort(r.protocol, r.ports, proto, guestPort) {
+			continue
+		}
+		if len(r.prefixes) > 0 {
+			if !srcIP.IsValid() || !matchesAnyPrefix(r.prefixes, srcIP) {
+				continue
+			}
+		}
+		if r.allow {
+			return Decision{Allowed: true, Reason: "matched ingress allow rule", RuleIndex: i}
+		}
+		return Decision{Allowed: false, Reason: "matched ingress deny rule", RuleIndex: i}
+	}
+
+	if pe.defaultIngressAllow {
+		return Decision{Allowed: true, Reason: "default ingress allow", RuleIndex: -1}
+	}
+	return Decision{Allowed: false, Reason: "default ingress deny", RuleIndex: -1}
+}
+
+// EvaluateDomainAndIP evaluates an outbound flow targeting both a known domain
+// and a resolved upstream IP against the ordered rule list (first match wins).
+func (pe *PolicyEngine) EvaluateDomainAndIP(
+	domain string,
+	addr netip.Addr,
+	proto string,
+	port uint16,
+) Decision {
+	return pe.EvaluateDirectIPWithHost(addr, domain, proto, port)
+}
+
+func compileEgressRule(r EgressRule) (compiledRule, error) {
+	action, proto, ports, err := compileRuleCommon(r.Action, r.Protocol, r.Ports)
+	if err != nil {
+		return compiledRule{}, err
+	}
+
+	domains := make([]string, 0, len(r.Domains))
+	for _, d := range r.Domains {
+		norm := normalizeDomain(d)
+		if norm == "" {
+			return compiledRule{}, fmt.Errorf("empty domain pattern")
+		}
+		for i := 0; i < len(norm); i++ {
+			if norm[i] >= 0x80 {
+				return compiledRule{}, fmt.Errorf("non-ASCII domain pattern %q: encode internationalized domains as IDNA A-labels (punycode)", d)
+			}
+		}
+		if norm != "*" {
+			check := strings.TrimPrefix(norm, "*.")
+			if !isValidASCIIHostname(check) {
+				return compiledRule{}, fmt.Errorf("invalid domain pattern %q", d)
+			}
+		}
+		domains = append(domains, norm)
+	}
+
+	prefixes := make([]netip.Prefix, 0, len(r.CIDRs))
+	for _, c := range r.CIDRs {
+		p, err := parseCIDROrIP(c)
+		if err != nil {
+			return compiledRule{}, err
+		}
+		prefixes = append(prefixes, p)
+	}
+
+	if len(domains) == 0 && len(prefixes) == 0 {
+		return compiledRule{}, fmt.Errorf("egress rule must specify at least one domain or CIDR")
+	}
+
+	return compiledRule{
+		domains:  domains,
+		prefixes: prefixes,
+		ports:    ports,
+		protocol: proto,
+		allow:    action == "allow",
+	}, nil
+}
+
+func compileIngressRule(r IngressRule) (compiledIngressRule, error) {
+	action, proto, ports, err := compileRuleCommon(r.Action, r.Protocol, r.Ports)
+	if err != nil {
+		return compiledIngressRule{}, err
+	}
+
+	prefixes := make([]netip.Prefix, 0, len(r.CIDRs))
+	for _, c := range r.CIDRs {
+		p, err := parseCIDROrIP(c)
+		if err != nil {
+			return compiledIngressRule{}, err
+		}
+		prefixes = append(prefixes, p)
+	}
+
+	return compiledIngressRule{
+		prefixes: prefixes,
+		ports:    ports,
+		protocol: proto,
+		allow:    action == "allow",
+	}, nil
+}
+
+func compileRuleCommon(rawAction, rawProto string, rawPorts []int) (string, string, map[uint16]struct{}, error) {
+	action := strings.ToLower(strings.TrimSpace(rawAction))
+	if action == "" {
+		action = "allow"
+	}
+	if action != "allow" && action != "deny" {
+		return "", "", nil, fmt.Errorf("invalid action %q", rawAction)
+	}
+
+	proto := strings.ToLower(strings.TrimSpace(rawProto))
+	if proto == "" {
+		proto = "any"
+	}
+	if proto != "any" && proto != "tcp" && proto != "udp" {
+		return "", "", nil, fmt.Errorf("invalid protocol %q", rawProto)
+	}
+
+	var ports map[uint16]struct{}
+	if len(rawPorts) > 0 {
+		ports = make(map[uint16]struct{}, len(rawPorts))
+		for _, port := range rawPorts {
+			if port < 1 || port > 65535 {
+				return "", "", nil, fmt.Errorf("invalid port %d", port)
+			}
+			ports[uint16(port)] = struct{}{}
+		}
+	}
+	return action, proto, ports, nil
+}
+
+// MatchDomain checks if host matches pattern (exact, "*", or "*.example.com").
+func MatchDomain(pattern, host string) bool {
+	pattern = normalizeDomain(pattern)
+	host = normalizeDomain(host)
+	if pattern == "" || host == "" {
+		return false
+	}
+	if pattern == "*" {
+		return true
+	}
+	if strings.HasPrefix(pattern, "*.") {
+		suffix := pattern[1:] // ".example.com"
+		return len(host) > len(suffix) && strings.HasSuffix(host, suffix)
+	}
+	return host == pattern
+}
+
+// EvaluateDNS decides whether the guest is permitted to resolve domain.
+func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
+	host := normalizeDomain(domain)
+	pe.mu.RLock()
+	defer pe.mu.RUnlock()
+
+	type protoCoverage struct {
+		allDenied   bool
+		deniedPorts map[uint16]struct{}
+	}
+	denies := [2]protoCoverage{} // 0: tcp, 1: udp
+	protosFor := func(proto string) []int {
+		switch proto {
+		case "tcp":
+			return []int{0}
+		case "udp":
+			return []int{1}
+		default:
+			return []int{0, 1}
+		}
+	}
+
+	firstDenyIdx := -1
+	for i, r := range pe.egressRules {
+		if len(r.domains) == 0 || !matchesAnyDomain(r.domains, host) {
+			continue
+		}
+		if r.allow {
+			for _, pidx := range protosFor(r.protocol) {
+				cov := &denies[pidx]
+				if cov.allDenied {
+					continue
+				}
+				if len(r.ports) == 0 {
+					return Decision{Allowed: true, Reason: "matched egress allow rule", RuleIndex: i}
+				}
+				for p := range r.ports {
+					if _, denied := cov.deniedPorts[p]; !denied {
+						return Decision{Allowed: true, Reason: "matched egress allow rule", RuleIndex: i}
+					}
+				}
+			}
+			continue
+		}
+
+		if firstDenyIdx < 0 {
+			firstDenyIdx = i
+		}
+		for _, pidx := range protosFor(r.protocol) {
+			cov := &denies[pidx]
+			if cov.allDenied {
+				continue
+			}
+			if len(r.ports) == 0 {
+				cov.allDenied = true
+				cov.deniedPorts = nil
+				continue
+			}
+			if cov.deniedPorts == nil {
+				cov.deniedPorts = make(map[uint16]struct{}, len(r.ports))
+			}
+			for p := range r.ports {
+				cov.deniedPorts[p] = struct{}{}
+			}
+			if len(cov.deniedPorts) == 65535 {
+				cov.allDenied = true
+				cov.deniedPorts = nil
+			}
+		}
+		if denies[0].allDenied && denies[1].allDenied {
+			return Decision{Allowed: false, Reason: "matched egress deny rule", RuleIndex: firstDenyIdx}
+		}
+	}
+
+	if pe.defaultEgressAllow {
+		return Decision{Allowed: true, Reason: "default egress allow", RuleIndex: -1}
+	}
+	if firstDenyIdx >= 0 {
+		return Decision{Allowed: false, Reason: "matched egress deny rule", RuleIndex: firstDenyIdx}
+	}
+	return Decision{Allowed: false, Reason: "default egress deny", RuleIndex: -1}
+}
+
+// EvaluateDomain checks whether an outbound connection to (domain, proto, port)
+// is permitted and reports whether an earlier CIDR allow rule applies.
+func (pe *PolicyEngine) EvaluateDomain(domain, proto string, port uint16) Decision {
+	host := normalizeDomain(domain)
+	proto = strings.ToLower(proto)
+
+	pe.mu.RLock()
+	defer pe.mu.RUnlock()
+
+	seenDomainDeny := false
+	hasEarlierCIDRAllow := false
+	hasUninspectedCIDRAllow := false
+
+	for i, r := range pe.egressRules {
+		if !matchesProtoPort(r.protocol, r.ports, proto, port) {
+			continue
+		}
+		if !r.allow {
+			if len(r.domains) > 0 {
+				if matchesAnyDomain(r.domains, host) {
+					return Decision{
+						Allowed:                 false,
+						Reason:                  "matched egress domain deny rule",
+						RuleIndex:               i,
+						HasEarlierCIDRAllow:     hasEarlierCIDRAllow,
+						HasUninspectedCIDRAllow: hasUninspectedCIDRAllow,
+					}
+				}
+				seenDomainDeny = true
+			}
+			continue
+		}
+		if len(r.prefixes) > 0 {
+			hasEarlierCIDRAllow = true
+			if !seenDomainDeny {
+				hasUninspectedCIDRAllow = true
+			}
+		}
+		if len(r.domains) > 0 && matchesAnyDomain(r.domains, host) {
+			return Decision{
+				Allowed:                 true,
+				Reason:                  "matched egress domain allow rule",
+				RuleIndex:               i,
+				HasEarlierCIDRAllow:     hasEarlierCIDRAllow,
+				HasUninspectedCIDRAllow: hasUninspectedCIDRAllow,
+			}
+		}
+	}
+
+	if pe.defaultEgressAllow {
+		return Decision{
+			Allowed:                 true,
+			Reason:                  "default egress allow",
+			RuleIndex:               -1,
+			HasEarlierCIDRAllow:     hasEarlierCIDRAllow,
+			HasUninspectedCIDRAllow: hasUninspectedCIDRAllow,
+		}
+	}
+	return Decision{
+		Allowed:                 false,
+		Reason:                  "default egress deny",
+		RuleIndex:               -1,
+		HasEarlierCIDRAllow:     hasEarlierCIDRAllow,
+		HasUninspectedCIDRAllow: hasUninspectedCIDRAllow,
+	}
+}
+
+// IsAddrInSubnetOrNAT64 reports whether addr (or any embedded IPv4 address via
+// IPv6 transition/NAT64 encodings) falls inside subnet.
+func (pe *PolicyEngine) IsAddrInSubnetOrNAT64(addr netip.Addr, subnet netip.Prefix) bool {
+	if !addr.IsValid() || !subnet.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	if subnet.Contains(addr) {
+		return true
+	}
+	if !addr.Is6() || !subnet.Addr().Is4() {
+		return false
+	}
+	pe.mu.RLock()
+	embedded := extractEmbeddedIPv4s(addr, pe.nat64Prefixes, pe.discoveredNAT64)
+	pe.mu.RUnlock()
+	for _, e := range embedded {
+		if subnet.Contains(e.addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// EvaluateIP checks whether a direct-IP outbound connection to (addr, proto, port) is permitted.
+func (pe *PolicyEngine) EvaluateIP(addr netip.Addr, proto string, port uint16) Decision {
+	addr = addr.Unmap()
+	proto = strings.ToLower(proto)
+
+	pe.mu.RLock()
+	defer pe.mu.RUnlock()
+	isPriv := isPrivateWithNAT64(addr, pe.nat64Prefixes, pe.discoveredNAT64)
+	isLoopback := isHostLoopbackWithNAT64(addr, pe.nat64Prefixes, pe.discoveredNAT64)
+
+	seenDomainDeny := false
+	for i, r := range pe.egressRules {
+		if !matchesProtoPort(r.protocol, r.ports, proto, port) {
+			continue
+		}
+		if !r.allow && len(r.domains) > 0 {
+			seenDomainDeny = true
+		}
+		if len(r.prefixes) == 0 {
+			continue
+		}
+		matchedPrefix, ok := pe.matchingPrefixLocked(r.prefixes, addr, !r.allow)
+		if !ok {
+			continue
+		}
+		if !r.allow {
+			return Decision{Allowed: false, Reason: "matched egress CIDR deny rule", RuleIndex: i}
+		}
+		if isLoopback && !isHostLoopbackPrefixWithNAT64(matchedPrefix, pe.nat64Prefixes, pe.discoveredNAT64) {
+			continue
+		}
+		if pe.blockPrivate && isPriv && !isPrivatePrefixWithNAT64(matchedPrefix, pe.nat64Prefixes, pe.discoveredNAT64) {
+			continue
+		}
+		return Decision{
+			Allowed:              true,
+			Reason:               "matched egress CIDR allow rule",
+			RuleIndex:            i,
+			ExplicitCIDRAllow:    true,
+			UninspectedCIDRAllow: !seenDomainDeny,
+		}
+	}
+
+	if pe.blockPrivate && isPriv {
+		return Decision{Allowed: false, Reason: "blocked private/reserved IP", RuleIndex: -1}
+	}
+	if isLoopback {
+		return Decision{Allowed: false, Reason: "blocked host loopback/unspecified IP", RuleIndex: -1}
+	}
+	if pe.defaultEgressAllow {
+		return Decision{Allowed: true, Reason: "default egress allow", RuleIndex: -1}
+	}
+	return Decision{Allowed: false, Reason: "default egress deny", RuleIndex: -1}
+}
+
+// EvaluateDirectIPWithHost evaluates a flow with both IP and L7 hostname (SNI/Host),
+// honoring exact first-match-wins precedence across domain and CIDR rules.
+func (pe *PolicyEngine) EvaluateDirectIPWithHost(
+	addr netip.Addr,
+	l7Host string,
+	proto string,
+	port uint16,
+) Decision {
+	addr = addr.Unmap()
+	host := normalizeDomain(l7Host)
+	proto = strings.ToLower(proto)
+
+	pe.mu.RLock()
+	defer pe.mu.RUnlock()
+	isPriv := isPrivateWithNAT64(addr, pe.nat64Prefixes, pe.discoveredNAT64)
+	isLoopback := isHostLoopbackWithNAT64(addr, pe.nat64Prefixes, pe.discoveredNAT64)
+
+	seenDomainDeny := false
+	seenDomainAllow := false
+	for i, r := range pe.egressRules {
+		if !matchesProtoPort(r.protocol, r.ports, proto, port) {
+			continue
+		}
+		if !r.allow {
+			if len(r.domains) > 0 {
+				seenDomainDeny = true
+				if host != "" && matchesAnyDomain(r.domains, host) {
+					return Decision{Allowed: false, Reason: "matched egress domain deny rule", RuleIndex: i}
+				}
+			}
+			if len(r.prefixes) > 0 {
+				if _, ok := pe.matchingPrefixLocked(r.prefixes, addr, true); ok {
+					return Decision{Allowed: false, Reason: "matched egress CIDR deny rule", RuleIndex: i}
+				}
+			}
+			continue
+		}
+		if len(r.prefixes) > 0 {
+			if matchedPrefix, ok := pe.matchingPrefixLocked(r.prefixes, addr, false); ok {
+				loopbackOK := !isLoopback || isHostLoopbackPrefixWithNAT64(matchedPrefix, pe.nat64Prefixes, pe.discoveredNAT64)
+				privateOK := !pe.blockPrivate || !isPriv || isPrivatePrefixWithNAT64(matchedPrefix, pe.nat64Prefixes, pe.discoveredNAT64)
+				if loopbackOK && privateOK {
+					return Decision{
+						Allowed:              true,
+						Reason:               "matched egress CIDR allow rule",
+						RuleIndex:            i,
+						ExplicitCIDRAllow:    true,
+						UninspectedCIDRAllow: !seenDomainDeny && !seenDomainAllow,
+					}
+				}
+			}
+		}
+		if host != "" && len(r.domains) > 0 && matchesAnyDomain(r.domains, host) {
+			if !isLoopback && (!pe.blockPrivate || !isPriv) {
+				return Decision{Allowed: true, Reason: "matched egress domain allow rule", RuleIndex: i}
+			}
+			seenDomainAllow = true
+		}
+	}
+
+	if pe.blockPrivate && isPriv {
+		return Decision{Allowed: false, Reason: "blocked private/reserved IP", RuleIndex: -1}
+	}
+	if isLoopback {
+		return Decision{Allowed: false, Reason: "blocked host loopback/unspecified IP", RuleIndex: -1}
+	}
+	if pe.defaultEgressAllow {
+		return Decision{Allowed: true, Reason: "default egress allow", RuleIndex: -1}
+	}
+	return Decision{Allowed: false, Reason: "default egress deny", RuleIndex: -1}
+}
+
+func matchesProtoPort(ruleProto string, rulePorts map[uint16]struct{}, proto string, port uint16) bool {
+	if ruleProto != "any" && ruleProto != proto {
+		return false
+	}
+	if len(rulePorts) > 0 {
+		if _, ok := rulePorts[port]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesAnyDomain(patterns []string, host string) bool {
+	for _, p := range patterns {
+		if MatchDomain(p, host) {
+			return true
+		}
+	}
+	return false
+}
+
+func nat64EmbeddedPrefixSpecificity(nat64Bits, v4Bits int) int {
+	if nat64Bits == 96 {
+		return 96 + v4Bits
+	}
+	eff := nat64Bits + v4Bits
+	if nat64Bits <= 64 && v4Bits > 64-nat64Bits {
+		eff += 8
+	}
+	return min(128, eff)
+}
+
+func (pe *PolicyEngine) embeddedIPv4MatchesLocked(p netip.Prefix, addr netip.Addr, includeNonNAT64 bool) (int, bool) {
+	if !addr.Is6() || !p.Addr().Is4() {
+		return 0, false
+	}
+	bestBits := -1
+	for _, e := range extractEmbeddedIPv4s(addr, pe.nat64Prefixes, pe.discoveredNAT64) {
+		if !e.isNAT64 && !includeNonNAT64 {
+			continue
+		}
+		if !p.Contains(e.addr) {
+			continue
+		}
+		var eff int
+		if e.isNAT64 {
+			eff = nat64EmbeddedPrefixSpecificity(e.baseBits, p.Bits())
+		} else {
+			eff = e.baseBits + p.Bits()
+		}
+		if eff > bestBits {
+			bestBits = eff
+		}
+	}
+	if bestBits < 0 {
+		return 0, false
+	}
+	return bestBits, true
+}
+
+func (pe *PolicyEngine) matchingPrefixLocked(prefixes []netip.Prefix, addr netip.Addr, includeNonNAT64 bool) (netip.Prefix, bool) {
+	var best netip.Prefix
+	bestBits := -1
+	found := false
+	for _, p := range prefixes {
+		var effBits int
+		if p.Contains(addr) {
+			effBits = p.Bits()
+		} else if embBits, ok := pe.embeddedIPv4MatchesLocked(p, addr, includeNonNAT64); ok {
+			effBits = embBits
+		} else {
+			continue
+		}
+		if !found ||
+			effBits > bestBits ||
+			(effBits == bestBits && isPrivatePrefixWithNAT64(p, pe.nat64Prefixes, pe.discoveredNAT64) && !isPrivatePrefixWithNAT64(best, pe.nat64Prefixes, pe.discoveredNAT64)) ||
+			(effBits == bestBits && isHostLoopbackPrefixWithNAT64(p, pe.nat64Prefixes, pe.discoveredNAT64) && !isHostLoopbackPrefixWithNAT64(best, pe.nat64Prefixes, pe.discoveredNAT64)) {
+			best = p
+			bestBits = effBits
+			found = true
+		}
+	}
+	return best, found
+}
+
+// RecordEvent delegates to the PolicyEngine's EventLog.
+func (pe *PolicyEngine) RecordEvent(ev NetworkEvent) {
+	pe.events.Record(ev)
+}
+
+// Events returns recorded audit events with Seq > since in chronological order.
+func (pe *PolicyEngine) Events(since uint64) []NetworkEvent {
+	return pe.events.Snapshot(since)
+}

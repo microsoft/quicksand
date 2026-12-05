@@ -10,12 +10,12 @@ from quicksand_core._types import (
     Mount,
     MountHandle,
     MountOptions,
-    NetworkMode,
+    NetworkPolicy,
     QuicksandGuestAgentMethod,
 )
 from quicksand_core.host.smb import (
-    QuicksandSMBServer,
     QuicksandSMBTCPServer,
+    QuicksandSMBUnixServer,
     SMBServer,
     WindowsSMBServer,
 )
@@ -26,11 +26,11 @@ from quicksand_core.sandbox._mounts import _MountMixin
 class _MockSandbox(_MountMixin):
     """Minimal concrete sandbox for testing _MountMixin in isolation."""
 
-    def __init__(self, send_fn=None, mounts=(), *, network_mode=NetworkMode.FULL):
+    def __init__(self, send_fn=None, mounts=(), *, network=NetworkPolicy.FULL):
         self.config = SandboxConfig(
             image="ubuntu",
             mounts=list(mounts),
-            network_mode=network_mode,
+            network=network,
         )
         self._smb_server = None
         self._dynamic_mounts: list[MountHandle] = []
@@ -256,11 +256,11 @@ class TestMountShares:
 
     @pytest.mark.asyncio
     async def test_raises_without_full_network(self):
-        """Test that mounts raise without network_mode=FULL or MOUNTS_ONLY."""
+        """Test that mounts raise with NetworkPolicy.NONE."""
         mounts = [Mount(host="/host/data", guest="/mnt/data")]
-        sb = _MockSandbox(mounts=mounts, network_mode=NetworkMode.NONE)
+        sb = _MockSandbox(mounts=mounts, network=NetworkPolicy.NONE)
 
-        with pytest.raises(ValueError, match="network_mode=FULL or MOUNTS_ONLY"):
+        with pytest.raises(ValueError, match=r"NetworkPolicy\.NONE"):
             await sb._mount_shares()
 
 
@@ -311,10 +311,10 @@ class TestDynamicMount:
 
     @pytest.mark.asyncio
     async def test_mount_raises_with_network_none(self):
-        """Test that mount() raises with network_mode=NONE."""
-        sb = _MockSandbox(network_mode=NetworkMode.NONE)
+        """Test that mount() raises with NetworkPolicy.NONE."""
+        sb = _MockSandbox(network=NetworkPolicy.NONE)
 
-        with pytest.raises(RuntimeError, match="network_mode=FULL or MOUNTS_ONLY"):
+        with pytest.raises(RuntimeError, match=r"NetworkPolicy\.NONE"):
             await sb.mount("/host/data", "/mnt/data")
 
 
@@ -354,7 +354,7 @@ class TestCleanupMounts:
 
 
 class TestCifsLocking:
-    @pytest.mark.parametrize("server", [QuicksandSMBServer(), QuicksandSMBTCPServer()])
+    @pytest.mark.parametrize("server", [QuicksandSMBUnixServer(), QuicksandSMBTCPServer()])
     def test_bundled_servers_require_local_locks(self, server):
         assert not server.supports_byte_range_locks
 
@@ -374,7 +374,6 @@ class TestCifsLocking:
         server = MagicMock(spec=SMBServer)
         server.credentials = ("guest", "")
         server.supports_byte_range_locks = supports_locks
-        server.get_guestfwd_cmd.return_value = "python -m quicksand_smb"
 
         sb = _MockSandbox(mock_send)
         sb._smb_server = server
@@ -400,24 +399,10 @@ class TestCifsOpts:
         assert result == "username=guest,sec=none,vers=3.0,nosharesock"
         assert "password" not in result
 
-    def test_cifs_opts_shared_socket(self):
-        """Shared-socket mode omits nosharesock for single-stream chardev tunnels."""
-        result = MountOptions.cifs_opts("guest", "", share_socket=True)
-        assert result == "username=guest,sec=none,vers=3.0"
-
-    @pytest.mark.parametrize(
-        ("platform_name", "network_mode", "expect_nosharesock"),
-        [
-            ("win32", NetworkMode.MOUNTS_ONLY, False),
-            ("win32", NetworkMode.FULL, True),
-            ("linux", NetworkMode.MOUNTS_ONLY, True),
-        ],
-    )
+    @pytest.mark.parametrize("network", [NetworkPolicy.MOUNTS_ONLY, NetworkPolicy.FULL])
     @pytest.mark.asyncio
-    async def test_windows_mounts_only_shares_cifs_socket(
-        self, platform_name, network_mode, expect_nosharesock
-    ):
-        """Only Windows MOUNTS_ONLY over TCP SMB omits nosharesock (#33)."""
+    async def test_cifs_always_uses_netstack_gateway_and_nosharesock(self, network):
+        """All networked modes mount CIFS via quicksand-net at 10.0.2.100:445 with nosharesock."""
         calls: list[tuple] = []
 
         def mock_send(method, params, timeout):
@@ -428,15 +413,15 @@ class TestCifsOpts:
         server.credentials = ("guest", "")
         server.port = 54321
         server.supports_byte_range_locks = False
-        server.get_guestfwd_cmd.return_value = None
 
-        sb = _MockSandbox(mock_send, network_mode=network_mode)
+        sb = _MockSandbox(mock_send, network=network)
         sb._smb_server = server
-        with patch("quicksand_core.sandbox._mounts.sys.platform", platform_name):
-            await sb._mount_cifs_share("QUICKSAND0", "/mnt/data", False)
+        await sb._mount_cifs_share("QUICKSAND0", "/mnt/data", False)
 
+        assert calls[0][1]["source"] == "//10.0.2.100/QUICKSAND0"
         options = calls[0][1]["options"].split(",")
-        assert ("nosharesock" in options) is expect_nosharesock
+        assert "port=445" in options
+        assert "nosharesock" in options
 
 
 _PATHS_WITH_SPECIAL_CHARS = [

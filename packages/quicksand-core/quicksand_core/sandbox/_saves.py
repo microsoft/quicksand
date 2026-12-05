@@ -13,14 +13,74 @@ QMP is always started alongside QEMU, so save() is always non-destructive.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import logging
 import time
+from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
-from .._types import FilePatterns, ResolvedImage, SaveManifest
+from .._types import (
+    FilePatterns,
+    Forward,
+    NetworkPolicy,
+    ResolvedImage,
+    SandboxConfig,
+    SaveManifest,
+)
 from ._protocol import _SandboxProtocol
 
 logger = logging.getLogger("quicksand.sandbox")
+
+_AUTO_SAVE_NETWORK_LOCK_TIMEOUT: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "_auto_save_network_lock_timeout", default=None
+)
+
+
+@contextlib.asynccontextmanager
+async def _acquire_network_lock(lock: Any, timeout: float | None) -> AsyncIterator[bool]:
+    """Acquire an optional ``asyncio.Lock`` with an optional shutdown timeout."""
+    if not isinstance(lock, asyncio.Lock):
+        yield False
+        return
+    if timeout is None:
+        async with lock:
+            yield True
+        return
+    acquire_timed = getattr(lock, "acquire_with_timeout", None)
+    try:
+        if acquire_timed is not None:
+            await acquire_timed(timeout)
+        else:
+            async with asyncio.timeout(timeout):
+                await lock.acquire()
+    except TimeoutError as exc:
+        raise TimeoutError(
+            "Timed out waiting for active network mutation to finish before saving"
+        ) from exc
+    try:
+        yield True
+    finally:
+        lock.release()
+
+
+async def _capture_save_network(
+    netstack: Any,
+    config: SandboxConfig,
+    *,
+    locked: bool,
+) -> tuple[NetworkPolicy, list[Forward]]:
+    """Snapshot the active network policy and forwards from ``quicksand-net``."""
+    if netstack is None:
+        return config.network, list(config.port_forwards)
+    snapshot_fn = (
+        netstack._snapshot_locked
+        if locked and hasattr(netstack, "_snapshot_locked")
+        else netstack.snapshot
+    )
+    snap = await snapshot_fn()
+    return snap.policy, [b.to_forward() for b in snap.forwards]
 
 
 def _verify_live_base_unchanged(
@@ -130,12 +190,23 @@ class _SaveMixin(_SandboxProtocol):
         expected_base_stats = getattr(self, "_base_disk_stats", None)
         _verify_live_base_unchanged(self._image, expected_base_stats)
 
+        # Pre-flight check against the sidecar before touching guest state so
+        # an unreachable sidecar fails cleanly without running guest sync/TRIM.
+        lock_timeout = _AUTO_SAVE_NETWORK_LOCK_TIMEOUT.get()
+        netstack = getattr(self, "_netstack", None)
+        preflight_lock = getattr(netstack, "_control_lock", None) if netstack is not None else None
+        async with _acquire_network_lock(preflight_lock, lock_timeout) as locked:
+            await _capture_save_network(netstack, self.config, locked=locked)
+
         # 1. Sync guest filesystem buffers and TRIM freed blocks so QEMU can
         #    deallocate qcow2 clusters.
         await self._guest_sync(timeout=60.0, trim=True)
 
-        # 2. Delete checkpoint snapshots if requested.
-        assert self._qmp_client is not None
+        # 2. Delete checkpoint snapshots if requested (kept outside
+        #    _control_lock so freeing RAM snapshots does not stall urgent
+        #    sb.network.update() calls).
+        if self._qmp_client is None:
+            raise RuntimeError("QMP disconnected before snapshot pivot")
         if delete_checkpoints:
             for tag in self._qmp_checkpoints:
                 logger.debug("Deleting checkpoint snapshot '%s' before save", tag)
@@ -145,53 +216,81 @@ class _SaveMixin(_SandboxProtocol):
                 )
             self._qmp_checkpoints.clear()
 
-        # 3. Flush QEMU block layer.
-        logger.debug("Flushing QEMU block layer for drive0 before snapshot pivot")
-        await self._qmp_client.execute(
-            "human-monitor-command",
-            **{"command-line": 'qemu-io drive0 "flush"'},
-        )
-
-        # 4. QMP atomic pivot — VM continues on a new overlay.
-        snapshot_overlay = self._overlay_path
-        new_overlay = self._temp_dir / f"overlay-{time.time_ns()}.qcow2"
-
-        await self._qmp_client.execute(
-            "blockdev-snapshot-sync",
-            device="drive0",
-            **{"snapshot-file": str(new_overlay)},
-            format="qcow2",
-            mode="absolute-paths",
-        )
-        self._overlay_path = new_overlay
-
-        # 5. Collect the overlay chain above the base disk. Track each overlay's
-        #    backing file so compress can pass -B to qemu-img convert (preserving
-        #    the chain instead of flattening it).
-        assert self._overlay_manager is not None
-        base = self._image.chain[0]
-        chain = self._overlay_manager.get_overlay_chain(snapshot_overlay, base)
-        backing_files = [base, *chain[:-1]] if chain else []
-
-        save_config = self.config.model_copy(update={"image": self._image.name, "mounts": []})
+        # Capture the live network policy and forwards under the netstack
+        # mutation lock and hold it across block flush and the QMP disk pivot
+        # so concurrent network mutations during sync or checkpoint deletion are
+        # reflected in the manifest and mutations after capture cannot race
+        # ahead of the snapshot pivot.
+        netstack = getattr(self, "_netstack", None)
+        pivot_lock = getattr(netstack, "_control_lock", None) if netstack is not None else None
         save_arch = (
             str(Architecture.from_str(self._image.guest_arch))
             if self._image.guest_arch
             else str(_detect_architecture())
         )
+        base = self._image.chain[0]
+        base_path = str(self._image.local_dir) if self._image.local_dir is not None else None
+
+        async with _acquire_network_lock(pivot_lock, lock_timeout) as pivot_locked:
+            active_network, active_port_forwards = await _capture_save_network(
+                netstack, self.config, locked=pivot_locked
+            )
+
+            # Validate the materialized save config and manifest BEFORE flushing
+            # or pivoting the VM disk so validation errors never leave QEMU pivoted.
+            save_config = SandboxConfig.model_validate(
+                {
+                    **{name: getattr(self.config, name) for name in SandboxConfig.model_fields},
+                    "image": self._image.name,
+                    "mounts": [],
+                    "network": active_network,
+                    "port_forwards": active_port_forwards,
+                }
+            )
+            draft_manifest = SaveManifest(
+                version=SAVE_VERSION,
+                config=save_config,
+                arch=save_arch,
+                base_sha256="0" * 64,
+                base_source=self._image.source,
+                base_path=base_path,
+            )
+
+            # 3. Flush QEMU block layer.
+            if self._qmp_client is None:
+                raise RuntimeError("QMP disconnected before snapshot pivot")
+            logger.debug("Flushing QEMU block layer for drive0 before snapshot pivot")
+            await self._qmp_client.execute(
+                "human-monitor-command",
+                **{"command-line": 'qemu-io drive0 "flush"'},
+            )
+
+            # 4. QMP atomic pivot — VM continues on a new overlay.
+            snapshot_overlay = self._overlay_path
+            new_overlay = self._temp_dir / f"overlay-{time.time_ns()}.qcow2"
+
+            await self._qmp_client.execute(
+                "blockdev-snapshot-sync",
+                device="drive0",
+                **{"snapshot-file": str(new_overlay)},
+                format="qcow2",
+                mode="absolute-paths",
+            )
+            self._overlay_path = new_overlay
+
+        # 5. Collect the overlay chain above the base disk. Track each overlay's
+        #    backing file so compress can pass -B to qemu-img convert (preserving
+        #    the chain instead of flattening it).
+        assert self._overlay_manager is not None
+        chain = self._overlay_manager.get_overlay_chain(snapshot_overlay, base)
+        backing_files = [base, *chain[:-1]] if chain else []
+
         base_sha256 = await asyncio.to_thread(_sha256_disk, base)
         # Re-check the base disk after hashing so a concurrent rebuild or
         # package replacement during save cannot slip in.
         _verify_live_base_unchanged(self._image, expected_base_stats)
 
-        manifest = SaveManifest(
-            version=SAVE_VERSION,
-            config=save_config,
-            arch=save_arch,
-            base_sha256=base_sha256,
-            base_source=self._image.source,
-            base_path=str(self._image.local_dir) if self._image.local_dir is not None else None,
-        )
+        manifest = draft_manifest.model_copy(update={"base_sha256": base_sha256})
 
         writer = SaveWriter(name, workspace=workspace)
         qemu_img = self._overlay_manager._qemu_img if compress else None

@@ -28,6 +28,23 @@ SMB2_HEADER_SIZE = 64
 # Default credits to grant per response
 DEFAULT_CREDITS = 256
 
+# Maximum NetBIOS-framed SMB message size accepted from a peer or materialized
+# as a (potentially compound) response (4 MiB). Well above MAX_READ_SIZE /
+# MAX_WRITE_SIZE (1 MiB) + headers/compound frames and strictly below the 24-bit
+# Direct TCP transport limit (16 MiB - 1), preventing a guest from triggering
+# unbounded allocations in an in-process host server.
+MAX_FRAME_SIZE = 4 * 1024 * 1024
+MAX_RESPONSE_FRAME_SIZE = MAX_FRAME_SIZE
+_NETBIOS_MAX_FRAME_SIZE = 0x00FFFFFF
+
+# Exact byte length of build_error_response() (64-byte header + 8-byte body,
+# already 8-byte aligned for compound responses).
+ERROR_RESPONSE_SIZE = SMB2_HEADER_SIZE + 8
+
+# Read frames in bounded chunks so declaring a large length without sending
+# data does not pre-allocate a multi-megabyte buffer per call.
+_READ_CHUNK_SIZE = 65536
+
 
 class Command(IntEnum):
     NEGOTIATE = 0x0000
@@ -93,22 +110,26 @@ def _read_exactly(n: int) -> bytes:
     """Read exactly n bytes from stdin, or raise EOFError."""
     buf = bytearray()
     while len(buf) < n:
-        chunk = os.read(_stdin_fd, n - len(buf))
+        chunk = os.read(_stdin_fd, min(n - len(buf), _READ_CHUNK_SIZE))
         if not chunk:
             raise EOFError("stdin closed")
         buf.extend(chunk)
     return bytes(buf)
 
 
-def read_frame() -> bytes:
+def read_frame(max_frame_size: int = MAX_FRAME_SIZE) -> bytes:
     """Read one NetBIOS-framed SMB message from stdin."""
     length_bytes = _read_exactly(4)
     length = struct.unpack(">I", length_bytes)[0]
+    if length == 0 or length > max_frame_size:
+        raise ValueError(f"SMB frame length {length} outside allowed range 1..{max_frame_size}")
     return _read_exactly(length)
 
 
 def write_frame(data: bytes) -> None:
     """Write one NetBIOS-framed SMB message to stdout."""
+    if len(data) > _NETBIOS_MAX_FRAME_SIZE:
+        raise ValueError(f"SMB response frame length {len(data)} exceeds NetBIOS limit")
     header = struct.pack(">I", len(data))
     os.write(_stdout_fd, header + data)
 
@@ -116,10 +137,10 @@ def write_frame(data: bytes) -> None:
 # ---------------------------------------------------------------------------
 # I/O: read/write over a connected socket
 #
-# Used when the server runs as a persistent TCP listener (Windows) rather than
-# inetd-style over stdin/stdout. ``os.read``/``os.write`` cannot be used on a
-# socket fd on Windows ("Bad file descriptor"), so these go through the socket's
-# own ``recv``/``sendall``.
+# Used when the server runs as a persistent listener (Windows TCP or POSIX
+# Unix socket) rather than inetd-style over stdin/stdout. ``os.read``/``os.write``
+# cannot be used on a socket fd on Windows ("Bad file descriptor"), so these go
+# through the socket's own ``recv``/``sendall``.
 # ---------------------------------------------------------------------------
 
 
@@ -127,22 +148,26 @@ def _read_exactly_sock(sock: socket.socket, n: int) -> bytes:
     """Read exactly n bytes from *sock*, or raise EOFError on close."""
     buf = bytearray()
     while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+        chunk = sock.recv(min(n - len(buf), _READ_CHUNK_SIZE))
         if not chunk:
             raise EOFError("socket closed")
         buf.extend(chunk)
     return bytes(buf)
 
 
-def read_frame_from_sock(sock: socket.socket) -> bytes:
+def read_frame_from_sock(sock: socket.socket, max_frame_size: int = MAX_FRAME_SIZE) -> bytes:
     """Read one NetBIOS-framed SMB message from *sock*."""
     length_bytes = _read_exactly_sock(sock, 4)
     length = struct.unpack(">I", length_bytes)[0]
+    if length == 0 or length > max_frame_size:
+        raise ValueError(f"SMB frame length {length} outside allowed range 1..{max_frame_size}")
     return _read_exactly_sock(sock, length)
 
 
 def write_frame_to_sock(sock: socket.socket, data: bytes) -> None:
     """Write one NetBIOS-framed SMB message to *sock*."""
+    if len(data) > _NETBIOS_MAX_FRAME_SIZE:
+        raise ValueError(f"SMB response frame length {len(data)} exceeds NetBIOS limit")
     header = struct.pack(">I", len(data))
     sock.sendall(header + data)
 
@@ -248,11 +273,22 @@ def split_compound(data: bytes) -> list[bytes]:
     offset = 0
     while offset < len(data):
         if offset + SMB2_HEADER_SIZE > len(data):
-            break
+            raise ValueError("Truncated SMB2 message in compound frame")
         next_command = struct.unpack_from("<I", data, offset + 20)[0]  # NextCommand at offset 20
         if next_command == 0:
             messages.append(data[offset:])
             break
+        # MS-SMB2 §3.2.4.1.4: NextCommand must point to an 8-byte-aligned
+        # subsequent SMB2 header within the compound frame.
+        if (
+            next_command < SMB2_HEADER_SIZE
+            or next_command % 8 != 0
+            or offset + next_command + SMB2_HEADER_SIZE > len(data)
+        ):
+            raise ValueError(
+                f"Invalid SMB2 NextCommand offset {next_command} at offset {offset} "
+                f"(frame length {len(data)})"
+            )
         messages.append(data[offset : offset + next_command])
         offset += next_command
     return messages

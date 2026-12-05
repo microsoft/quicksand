@@ -2,6 +2,7 @@
 
 import struct
 
+import pytest
 from quicksand_smb._protocol import (
     SMB2_HEADER_SIZE,
     SMB2_MAGIC,
@@ -155,3 +156,21 @@ class TestCompoundSplitting:
         assert len(parts) == 2
         assert len(parts[0]) == msg1_size
         assert parts[1][:4] == SMB2_MAGIC
+
+    def test_rejects_nonzero_next_command_without_next_header(self):
+        # Nonzero NextCommand pointing exactly to EOF leaves no subsequent header.
+        msg_eof = _build_test_header(command=Command.CREATE, next_command=80) + b"\x00" * 16
+        with pytest.raises(ValueError, match="Invalid SMB2 NextCommand offset"):
+            split_compound(msg_eof)
+
+        # Nonzero NextCommand leaving fewer than SMB2_HEADER_SIZE trailing bytes.
+        msg_short = _build_test_header(command=Command.CREATE, next_command=80) + b"\x00" * 48
+        with pytest.raises(ValueError, match="Invalid SMB2 NextCommand offset"):
+            split_compound(msg_short)
+
+    def test_rejects_unaligned_next_command(self):
+        # MS-SMB2 §3.2.4.1.4 requires 8-byte alignment for NextCommand.
+        msg1 = _build_test_header(command=Command.CREATE, next_command=68) + b"\x00" * 4
+        msg2 = _build_test_header(command=Command.CLOSE) + b"\x00" * 8
+        with pytest.raises(ValueError, match="Invalid SMB2 NextCommand offset"):
+            split_compound(msg1 + msg2)

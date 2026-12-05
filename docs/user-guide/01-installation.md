@@ -100,7 +100,7 @@ If this prints a Linux kernel version, everything is working.
 - **No root privileges required.** Runs as a normal user process with no administrator or `sudo` rights.
 - **No Docker required for running images.** Container images from OCI registries run directly without Docker installed. Docker is only needed to *build* custom Dockerfiles locally with `quicksand dev build-image`.
 - **Windows ARM64:** Use native ARM64 Python rather than emulated x86_64 Python so hardware acceleration and the matching ARM64 runtime are selected.
-- **Older Linux distributions:** The bundled QEMU requires glibc 2.38 or newer. On older distributions, use your system QEMU instead (see below).
+- **Older Linux distributions:** The bundled QEMU requires glibc 2.38 or newer. On older distributions, install system QEMU **7.2 or newer** (required for `-netdev stream` networking, including the default `NetworkPolicy.MOUNTS_ONLY`; older system QEMU builds only work with `network=NetworkPolicy.NONE`).
 
 ## Building from a local Dockerfile
 
@@ -123,4 +123,4 @@ If you prefer your system's QEMU (`brew install qemu`, `apt install qemu-system`
 pip install quicksand-core quicksand-kernel
 ```
 
-Quicksand automatically detects `qemu-system-x86_64` / `qemu-system-aarch64` on `PATH` when bundled QEMU is not installed. On Intel macOS, `pip install quick-sandbox` automatically skips bundled QEMU and falls back to system QEMU.
+Quicksand automatically detects `qemu-system-x86_64` / `qemu-system-aarch64` on `PATH` when bundled QEMU is not installed. System QEMU **7.2 or newer** (supporting `-netdev stream`) is required for networked sandboxes, including the default `NetworkPolicy.MOUNTS_ONLY`; older system QEMU builds (such as Ubuntu 22.04's QEMU 6.2) can only run `network=NetworkPolicy.NONE` unless upgraded or paired with `quicksand-qemu`. On Intel macOS (macOS 13.0+), `pip install quick-sandbox` still installs the prebuilt `universal2` `quicksand-net` wheel and automatically skips only bundled QEMU via an environment marker, falling back to system QEMU.

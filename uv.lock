@@ -10,6 +10,7 @@ members = [
     "quicksand-core",
     "quicksand-image-tools",
     "quicksand-kernel",
+    "quicksand-net",
     "quicksand-qemu",
     "quicksand-smb",
     "quicksand-ubuntu",
@@ -22,7 +23,6 @@ overrides = [{ name = "httpx", specifier = ">=0.27,<1" }]
 
 [manifest.dependency-groups]
 dev = [
-    { name = "dnslib", specifier = ">=0.9.24" },
     { name = "hatchling" },
     { name = "pip", specifier = ">=26.2.2" },
     { name = "poethepoet" },
@@ -30,6 +30,7 @@ dev = [
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-timeout" },
+    { name = "quicksand-net", editable = "packages/quicksand-net" },
     { name = "ruff" },
     { name = "ty" },
     { name = "uv-release", specifier = ">=0.40.0" },
@@ -170,15 +171,6 @@ source = { registry = "https://packagefeedproxy.microsoft.io/pypi/simple" }
 sdist = { url = "https://ms-feed-25.pkgs.visualstudio.com/6f084628-a36d-42cb-934d-057357e379dc/_packaging/49d7402f-07bb-4b18-a9ce-086e6e98a554/pypi/download/distlib/0.4.4/distlib-0.4.4.tar.gz", hash = "sha256:ca4175b4ac7f71223cc30ed7248c45d2b38c2439d8ee6e498ab67ed63cf3508d", size = 621304, upload-time = "2026-10-23T14:42:44Z" }
 wheels = [
     { url = "https://ms-feed-25.pkgs.visualstudio.com/6f084628-a36d-42cb-934d-057357e379dc/_packaging/49d7402f-07bb-4b18-a9ce-086e6e98a554/pypi/download/distlib/0.4.4/distlib-0.4.4-py2.py3-none-any.whl", hash = "sha256:cf09d55b1e85a89576b036aeb71550bfd68320f3f21761ca329eadadad918638", size = 472099, upload-time = "2026-10-23T13:58:06Z" },
-]
-
-[[package]]
-name = "dnslib"
-version = "0.9.26"
-source = { registry = "https://packagefeedproxy.microsoft.io/pypi/simple" }
-sdist = { url = "https://ms-feed-25.pkgs.visualstudio.com/6f084628-a36d-42cb-934d-057357e379dc/_packaging/49d7402f-07bb-4b18-a9ce-086e6e98a554/pypi/download/dnslib/0.9.26/dnslib-0.9.26.tar.gz", hash = "sha256:be56857534390b2fbd02935270019bacc5e6b411d156cb3921ac55a7fb51f1a8", size = 82901, upload-time = "2026-11-12T04:57:06Z" }
-wheels = [
-    { url = "https://ms-feed-25.pkgs.visualstudio.com/6f084628-a36d-42cb-934d-057357e379dc/_packaging/49d7402f-07bb-4b18-a9ce-086e6e98a554/pypi/download/dnslib/0.9.26/dnslib-0.9.26-py3-none-any.whl", hash = "sha256:e68719e633d761747c7e91bd241019ef5a2b61a63f56025939e144c841a70e0d", size = 64161, upload-time = "2026-08-04T04:34:11Z" },
 ]
 
 [[package]]
@@ -693,12 +685,13 @@ wheels = [
 
 [[package]]
 name = "quick-sandbox"
-version = "0.15.1.dev0"
+version = "0.16.0.dev0"
 source = { editable = "packages/quicksand" }
 dependencies = [
     { name = "packaging" },
     { name = "quicksand-core" },
     { name = "quicksand-kernel" },
+    { name = "quicksand-net", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or platform_machine == 'x86_64' and (sys_platform == 'darwin' or sys_platform == 'linux') or platform_machine == 'aarch64' and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32'" },
     { name = "quicksand-qemu", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32'" },
 ]
 
@@ -707,6 +700,7 @@ all = [
     { name = "quicksand-alpine" },
     { name = "quicksand-image-tools" },
     { name = "quicksand-kernel" },
+    { name = "quicksand-net" },
     { name = "quicksand-qemu" },
     { name = "quicksand-ubuntu" },
 ]
@@ -718,6 +712,9 @@ dev = [
 ]
 kernel = [
     { name = "quicksand-kernel" },
+]
+net = [
+    { name = "quicksand-net" },
 ]
 qemu = [
     { name = "quicksand-qemu" },
@@ -737,13 +734,16 @@ requires-dist = [
     { name = "quicksand-kernel", editable = "packages/quicksand-kernel" },
     { name = "quicksand-kernel", marker = "extra == 'all'", editable = "packages/quicksand-kernel" },
     { name = "quicksand-kernel", marker = "extra == 'kernel'", editable = "packages/quicksand-kernel" },
+    { name = "quicksand-net", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or platform_machine == 'x86_64' and (sys_platform == 'darwin' or sys_platform == 'linux') or platform_machine == 'aarch64' and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32'", editable = "packages/quicksand-net" },
+    { name = "quicksand-net", marker = "extra == 'all'", editable = "packages/quicksand-net" },
+    { name = "quicksand-net", marker = "extra == 'net'", editable = "packages/quicksand-net" },
     { name = "quicksand-qemu", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32'", editable = "packages/quicksand-qemu" },
     { name = "quicksand-qemu", marker = "extra == 'all'", editable = "packages/quicksand-qemu" },
     { name = "quicksand-qemu", marker = "extra == 'qemu'", editable = "packages/quicksand-qemu" },
     { name = "quicksand-ubuntu", marker = "extra == 'all'", editable = "packages/contrib/quicksand-ubuntu" },
     { name = "quicksand-ubuntu", marker = "extra == 'ubuntu'", editable = "packages/contrib/quicksand-ubuntu" },
 ]
-provides-extras = ["qemu", "kernel", "ubuntu", "alpine", "dev", "all"]
+provides-extras = ["qemu", "kernel", "net", "ubuntu", "alpine", "dev", "all"]
 
 [[package]]
 name = "quicksand-alpine"
@@ -775,22 +775,24 @@ source = { editable = "packages/dev/quicksand-build-tools" }
 
 [[package]]
 name = "quicksand-core"
-version = "0.16.1.dev0"
+version = "0.17.0.dev0"
 source = { editable = "packages/quicksand-core" }
 dependencies = [
     { name = "certifi" },
-    { name = "dnslib", marker = "sys_platform == 'darwin'" },
     { name = "httpx" },
+    { name = "idna" },
     { name = "pydantic" },
+    { name = "quicksand-net", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or platform_machine == 'x86_64' and (sys_platform == 'darwin' or sys_platform == 'linux') or platform_machine == 'aarch64' and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32'" },
     { name = "quicksand-smb" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "certifi", specifier = ">=2026.10.19" },
-    { name = "dnslib", marker = "sys_platform == 'darwin'", specifier = ">=0.9.24" },
     { name = "httpx", specifier = ">=0.27,<1.0" },
+    { name = "idna", specifier = ">=3.0" },
     { name = "pydantic", specifier = ">=2.0" },
+    { name = "quicksand-net", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or platform_machine == 'x86_64' and (sys_platform == 'darwin' or sys_platform == 'linux') or platform_machine == 'aarch64' and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32'", editable = "packages/quicksand-net" },
     { name = "quicksand-smb", editable = "packages/quicksand-smb" },
 ]
 
@@ -815,6 +817,11 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [{ name = "quicksand-core", editable = "packages/quicksand-core" }]
+
+[[package]]
+name = "quicksand-net"
+version = "0.1.0.dev0"
+source = { editable = "packages/quicksand-net" }
 
 [[package]]
 name = "quicksand-qemu"

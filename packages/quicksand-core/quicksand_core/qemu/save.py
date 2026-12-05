@@ -9,13 +9,14 @@ import subprocess
 from pathlib import Path
 
 from .._types import NO_WINDOW_CREATIONFLAGS, FilePatterns, SaveManifest
+from .image_resolver import SAVE_VERSION
 
 logger = logging.getLogger("quicksand.save")
 
 SAVES_DIR = ".quicksand/sandboxes"
 """Default directory for saves, relative to cwd."""
 
-SAVE_VERSION = 7
+__all__ = ["SAVES_DIR", "SAVE_VERSION", "SaveWriter"]
 
 
 class SaveWriter:

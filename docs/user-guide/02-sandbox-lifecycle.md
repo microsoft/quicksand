@@ -5,7 +5,7 @@
 ## Quick start
 
 ```python
-from quicksand import Sandbox, Mount, NetworkMode, Forward, Host, Guest
+from quicksand import Sandbox, Mount, NetworkPolicy, Forward, Host, Guest
 
 async with Sandbox(image="ubuntu") as sb:
     result = await sb.execute("uname -a")
@@ -26,7 +26,7 @@ sb = Sandbox(
     memory="2G",                 # RAM (default: "512M")
     cpus=4,                      # CPU cores (default: 1)
     enable_display=True,         # Enable GUI for screenshots/input (default: False)
-    network_mode=NetworkMode.FULL,  # Internet access (default: MOUNTS_ONLY)
+    network=NetworkPolicy.FULL,  # NONE, MOUNTS_ONLY (default), FULL, or NetworkPolicy([...])
     port_forwards=[              # Either direction, one list
         Forward(Host(8080), Guest(80)),    # guest:80 reachable at host:8080
         Forward(Guest(3128), Host(8080)),  # host:8080 reachable at 10.0.2.101:3128
@@ -37,7 +37,6 @@ sb = Sandbox(
     disk_size="10G",             # Expand disk (default: image size)
     accel="auto",                # Hardware acceleration (default: auto-detect)
     boot_timeout=None,           # Override boot timeout in seconds (default: auto)
-    host_dns_proxy=False,        # Resolve guest DNS through the host (default: False)
     extra_qemu_args=[],          # Escape hatch for advanced QEMU flags
     save=None,                   # Auto-save VM state under this name on stop
     workspace=None,              # Base directory for saves/local images (default: CWD)

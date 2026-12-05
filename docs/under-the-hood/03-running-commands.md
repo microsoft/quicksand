@@ -43,19 +43,22 @@ Quicksand normally sends length-prefixed JSON frames over a virtio-serial channe
 Request IDs allow command replies and output events to be routed independently.
 This transport does not require guest networking.
 
-The HTTP fallback sends a POST to the guest agent. The guest is behind QEMU's
-NAT, so this connection is routed via a port forward in the `-netdev` flags:
+The HTTP fallback sends a POST to the guest agent. The guest is attached to
+`quicksand-net` over `-netdev stream`, so `quicksand-net` opens a loopback-only
+internal ingress listener on the host forwarding `127.0.0.1:<port>` to the same
+dynamically selected `<port>` inside the guest (`10.0.2.15:<port>`, matching
+`quicksand_port=<port>` on the kernel command line):
 
 ```bash
--netdev user,id=net0,...,hostfwd=tcp:127.0.0.1:8080-:8080
+-netdev stream,id=net0,addr.type=unix,addr.path=/tmp/quicksand-net.sock
 ```
 
-This means `localhost:8080` on the host is forwarded to port `8080` inside the guest, where the agent is listening. The flow:
+This means `localhost:<port>` on the host is forwarded to `<port>` inside the guest, where the agent is listening. The flow:
 
 ```
 sb.execute("ls /")
-  → HTTP POST http://127.0.0.1:8080/execute {"command": "ls /"}
-    → QEMU hostfwd routes to guest:8080
+  → HTTP POST http://127.0.0.1:<port>/execute {"command": "ls /"}
+    → quicksand-net internal ingress routes to guest 10.0.2.15:<port>
       → Guest agent runs the command
       → Returns {"stdout": "bin\nboot\n...", "exit_code": 0}
 ```

@@ -5,7 +5,7 @@ Example with custom configuration using UbuntuSandbox.
 
 import asyncio
 
-from quicksand import Forward, Guest, Host, Mount, NetworkMode, UbuntuSandbox
+from quicksand import Forward, Guest, Host, Mount, NetworkPolicy, UbuntuSandbox
 
 
 async def main():
@@ -18,8 +18,8 @@ async def main():
         ],
         # Forward ports from guest to host
         port_forwards=[Forward(Host(8080), Guest(80))],
-        # Block internet access (recommended for untrusted code)
-        network_mode=NetworkMode.MOUNTS_ONLY,
+        # Block internet access (default; recommended for untrusted code)
+        network=NetworkPolicy.MOUNTS_ONLY,
         # Boot timeout
         boot_timeout=120.0,
     ) as sb:

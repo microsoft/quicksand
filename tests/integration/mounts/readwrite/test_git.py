@@ -38,7 +38,9 @@ def host_git(repo: Path, *args: str) -> str:
 @pytest_asyncio.fixture(scope="module")
 async def git_sandbox(shared_sandbox):
     result = await shared_sandbox.execute(
-        "command -v git || (apt-get update -qq && apt-get install -y -qq git)",
+        "command -v git || "
+        "(if command -v apk >/dev/null 2>&1; then apk add --no-cache git; "
+        "else apt-get update -qq && apt-get install -y -qq git; fi)",
         timeout=180,
     )
     assert result.exit_code == 0, result.stderr or result.stdout

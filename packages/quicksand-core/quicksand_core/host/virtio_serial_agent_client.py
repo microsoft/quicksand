@@ -294,19 +294,46 @@ class VirtioSerialAgentClient:
     def _close_transport(self) -> None:
         self._supports_stdin = False
         self._capabilities = frozenset()
-        if self._writer:
-            with contextlib.suppress(Exception):
-                self._writer.close()
+        writer = self._writer
         self._reader = None
         self._writer = None
+        if writer is None:
+            return
+        writer_loop = getattr(writer, "_loop", None)
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+        if writer_loop is not None and writer_loop is not current_loop and writer_loop.is_running():
+            with contextlib.suppress(Exception):
+                writer_loop.call_soon_threadsafe(writer.close)
+                return
+        with contextlib.suppress(Exception):
+            writer.close()
 
     async def close(self) -> None:
-        if self._reader_task is not None:
-            self._reader_task.cancel()
-            with contextlib.suppress(BaseException):
-                await self._reader_task
-            self._reader_task = None
-        self._close_transport()
+        reader_task = self._reader_task
+        self._reader_task = None
+        try:
+            if reader_task is not None:
+                if not reader_task.done():
+                    reader_loop = reader_task.get_loop()
+                    if reader_loop is asyncio.get_running_loop():
+                        reader_task.cancel()
+                        await asyncio.wait({reader_task})
+                    else:
+                        with contextlib.suppress(RuntimeError):
+                            reader_loop.call_soon_threadsafe(reader_task.cancel)
+                        if reader_loop.is_running():
+                            from ..sandbox._lifecycle import _wait_task_done
+
+                            with contextlib.suppress(RuntimeError, TimeoutError):
+                                await asyncio.wait_for(_wait_task_done(reader_task), timeout=1.0)
+                if reader_task.done() and not reader_task.cancelled():
+                    with contextlib.suppress(BaseException):
+                        reader_task.exception()
+        finally:
+            self._close_transport()
 
     async def send_request(
         self,

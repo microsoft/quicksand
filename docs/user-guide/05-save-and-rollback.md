@@ -37,7 +37,9 @@ await sb.execute("pip install sklearn")
 await sb.revert("step-1")  # pandas is gone, sklearn is gone
 ```
 
-Reverting restores the VM completely, including running processes, open files, and everything else. The VM continues from the exact point when `checkpoint()` was called.
+Reverting restores the VM's RAM, disk, and device state completely, including running processes and open local files. The VM continues from the exact point when `checkpoint()` was called.
+
+> **Network state boundary:** `revert()` only rolls back the QEMU VM (`loadvm`) — it does **not** roll back host-side `quicksand-net` state (live network policy rules, runtime ingress listeners, or host-side TCP/UDP connections). If you relaxed `sb.network` policy after taking a checkpoint, reverting leaves the relaxed policy active; re-apply the intended policy with `await sb.network.update(...)` and reconnect network sessions as needed.
 
 ## Saves (persist to disk)
 

@@ -99,7 +99,7 @@ See the [Docker & OCI Images guide](docs/user-guide/docker-images.md) for custom
 Pre-built images (`alpine`, `ubuntu`, [and more](docs/user-guide/01-installation.md#pre-built-images)) work completely offline once installed:
 
 ```python
-async with Sandbox(image="ubuntu", network_mode=NetworkMode.FULL) as sb:
+async with Sandbox(image="ubuntu", network=NetworkPolicy.FULL) as sb:
     result = await sb.execute("apt-get update && apt-get install -y python3")
     print(result.stdout, result.exit_code)
 ```
@@ -124,12 +124,12 @@ await sb.unmount(handle)
 
 ### Configure networking
 
-Sandboxes are network-isolated by default. Opt in to internet access with `NetworkMode.FULL`. Port forwards work in either direction: `Forward(Host(...), Guest(...))` exposes a guest port on the host, and `Forward(Guest(...), Host(...))` exposes a host service inside the guest, even when the sandbox is otherwise offline.
+Sandboxes are network-isolated by default (`NetworkPolicy.MOUNTS_ONLY`). Opt in to unrestricted internet access with `NetworkPolicy.FULL`, disable networking completely with `NetworkPolicy.NONE`, or pass a custom `NetworkPolicy([...])` with ordered `Egress` and `Ingress` firewall rules. Port forwards work in either direction: `Forward(Host(...), Guest(...))` exposes a guest port on the host (TCP or UDP, including ephemeral `Host(0)`), and `Forward(Guest(...), Host(...))` exposes a host service inside the guest, even when the sandbox is otherwise offline.
 
 ```python
 async with Sandbox(
     image="ubuntu",
-    network_mode=NetworkMode.FULL,
+    network=NetworkPolicy.FULL,
     port_forwards=[
         Forward(Host(8080), Guest(80)),    # host:8080 -> guest:80
         Forward(Guest(3128), Host(8080)),  # guest 10.0.2.101:3128 -> host:8080
@@ -209,8 +209,8 @@ Sandbox(
     cpus=4,
     # Host directories shared into the VM at boot
     mounts=[Mount("/host", "/guest")],
-    # NONE, MOUNTS_ONLY (default), or FULL internet access
-    network_mode=NetworkMode.FULL,
+    # NetworkPolicy.NONE, MOUNTS_ONLY (default), FULL, or custom NetworkPolicy([...])
+    network=NetworkPolicy.FULL,
     # Forward TCP ports in either direction (host -> guest, guest -> host)
     port_forwards=[Forward(Host(8080), Guest(80)), Forward(Guest(3128), Host(8080))],
     # Expand the guest filesystem on boot
@@ -253,11 +253,11 @@ uv run uvr build --all-packages
 | Installation | [Installing packages](docs/user-guide/01-installation.md) | [QEMU binaries, kernels, qcow2 disks](docs/under-the-hood/01-installation.md) |
 | Docker & OCI Images | [Container images, custom Dockerfiles, registry auth](docs/user-guide/docker-images.md) | [OCI pull, ext4 builder VM, image caching](docs/under-the-hood/docker-images.md) |
 | Sandbox Lifecycle | [Creating and configuring sandboxes](docs/user-guide/02-sandbox-lifecycle.md) | [`-m`, `-smp`, `-accel`, machine types](docs/under-the-hood/02-sandbox-lifecycle.md) |
-| Running Commands | [`execute()`, streaming, exit codes](docs/user-guide/03-running-commands.md) | [Kernel boot, agent tokens, `hostfwd`](docs/under-the-hood/03-running-commands.md) |
-| File Exchange | [Mounts, hot-mounts, getting data in/out](docs/user-guide/04-file-exchange.md) | [CIFS via `guestfwd`, 9p via `-fsdev`](docs/under-the-hood/04-file-exchange.md) |
+| Running Commands | [`execute()`, streaming, exit codes](docs/user-guide/03-running-commands.md) | [Kernel boot, agent tokens, virtio-serial & HTTP fallback](docs/under-the-hood/03-running-commands.md) |
+| File Exchange | [Mounts, hot-mounts, getting data in/out](docs/user-guide/04-file-exchange.md) | [CIFS via `quicksand-net`, 9p via `-fsdev`](docs/under-the-hood/04-file-exchange.md) |
 | Save and Rollback | [Checkpoints, reverts, persistent saves](docs/user-guide/05-save-and-rollback.md) | [qcow2 overlays, `savevm`, `blockdev-snapshot-sync`](docs/under-the-hood/05-save-and-rollback.md) |
 | Desktop Control | [Screenshots, keyboard, mouse](docs/user-guide/06-desktop-control.md) | [VNC, GPU, USB tablet, QMP input injection](docs/under-the-hood/06-desktop-control.md) |
-| Network and Isolation | [Network modes, port forwarding](docs/user-guide/07-network-and-isolation.md) | [SLIRP NAT, `restrict=on`, `guestfwd`](docs/under-the-hood/07-network-and-isolation.md) |
+| Network and Isolation | [`NetworkPolicy`, egress/ingress rules, port forwarding](docs/user-guide/07-network-and-isolation.md) | [`quicksand-net` (`-netdev stream`), Fake-IP, SNI/Host inspection](docs/under-the-hood/07-network-and-isolation.md) |
 | Performance | [What makes it fast](docs/user-guide/08-performance.md) | [`io_uring`, IOThreads, TCG vs KVM](docs/under-the-hood/08-performance.md) |
 
 ### Contributing

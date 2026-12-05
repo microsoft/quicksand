@@ -28,6 +28,7 @@ quicksand-alpine = [["ubuntu-24.04"], ["ubuntu-24.04-arm"]]
 quicksand-core = [["ubuntu-24.04"]]
 quicksand-image-tools = [["ubuntu-24.04"]]
 quicksand-kernel = [["ubuntu-24.04"], ["ubuntu-24.04-arm"]]
+quicksand-net = [["windows-2025"], ["ubuntu-24.04"], ["macos-15"], ["ubuntu-24.04-arm"], ["windows-11-arm"]]
 quicksand-qemu = [["windows-2025"], ["ubuntu-24.04"], ["macos-15"], ["ubuntu-24.04-arm"], ["windows-11-arm"]]
 quicksand-smb = [["ubuntu-24.04"]]
 quicksand-ubuntu = [["ubuntu-24.04"], ["ubuntu-24.04-arm"]]
@@ -42,6 +43,7 @@ exclude = []
 [tool.uv.sources]
 quicksand = { workspace = true }
 quicksand-core = { workspace = true }
+quicksand-net = { workspace = true }
 quicksand-qemu = { workspace = true }
 quicksand-image-tools = { workspace = true }
 quicksand-ubuntu = { workspace = true }
@@ -63,9 +65,8 @@ dev = [
     "hatchling",
     "uv-release>=0.40.0",
     "pre-commit>=4.6.0",
-    # macOS-only runtime dep of quicksand-core; installed here so `ty` can
-    # resolve it when type-checking on Linux/Windows CI runners.
-    "dnslib>=0.9.24",
+    # Userspace network-policy sidecar package; installed editably in workspace dev.
+    "quicksand-net",
     "wheel>=0.47.0",
 ]
 
@@ -79,17 +80,20 @@ fix = ["fix:format", "fix:code"]
 "fix:code" = "ruff check --fix --unsafe-fixes ."
 "test:unit" = "pytest tests/unit -v --timeout=60"
 "test:smb" = "pytest tests/unit/smb/ -v --timeout=30"
-"test:integration" = "pytest tests/integration -v --timeout=300"
-"test:integration-execution" = "pytest tests/integration/execution -v --timeout=300"
-"test:integration-mounts-readonly" = "pytest tests/integration/mounts/readonly -v --timeout=300"
-"test:integration-mounts-readwrite" = "pytest tests/integration/mounts/readwrite -v --timeout=300"
-"test:integration-mounts-multiple" = "pytest tests/integration/mounts/multiple -v --timeout=300"
-"test:integration-network-unrestricted" = "pytest tests/integration/network/unrestricted -v --timeout=300"
-"test:integration-network-guest-forward" = "pytest tests/integration/network/guest_forward -v --timeout=300"
-"test:integration-checkpoint" = "pytest tests/integration/checkpoint -v --timeout=300"
+"build:net" = "python -c \"import quicksand_net; quicksand_net.build_binary()\""
+"ensure:net" = "python -c \"import os, pathlib, shutil, quicksand_net; quicksand_net.get_binary_path() if os.environ.get('QUICKSAND_NET_BIN') else (quicksand_net.build_binary() if shutil.which('go') and (pathlib.Path(quicksand_net.__file__).parent.parent / 'go.mod').is_file() else quicksand_net.get_binary_path())\""
+"test:integration" = { cmd = "pytest tests/integration -v --timeout=300", deps = ["ensure:net"] }
+"test:integration-execution" = { cmd = "pytest tests/integration/execution -v --timeout=300", deps = ["ensure:net"] }
+"test:integration-mounts-readonly" = { cmd = "pytest tests/integration/mounts/readonly -v --timeout=300", deps = ["ensure:net"] }
+"test:integration-mounts-readwrite" = { cmd = "pytest tests/integration/mounts/readwrite -v --timeout=300", deps = ["ensure:net"] }
+"test:integration-mounts-multiple" = { cmd = "pytest tests/integration/mounts/multiple -v --timeout=300", deps = ["ensure:net"] }
+"test:integration-network-unrestricted" = { cmd = "pytest tests/integration/network/unrestricted -v --timeout=300", deps = ["ensure:net"] }
+"test:integration-network-guest-forward" = { cmd = "pytest tests/integration/network/guest_forward -v --timeout=300", deps = ["ensure:net"] }
+"test:integration-network-policy" = { cmd = "pytest tests/integration/network/policy -v --timeout=300", deps = ["ensure:net"] }
+"test:integration-checkpoint" = { cmd = "pytest tests/integration/checkpoint -v --timeout=300", deps = ["ensure:net"] }
 "test:integration-dev" = "pytest tests/integration/dev -v --timeout=600 -m docker"
-"test:no-docker" = "pytest tests/ -x -v --timeout=120 -k 'not docker'"
-"test" = "pytest tests/ -x -v --timeout=120"
+"test:no-docker" = { cmd = "pytest tests/ -x -v --timeout=120 -k 'not docker'", deps = ["ensure:net"] }
+"test" = { cmd = "pytest tests/ -x -v --timeout=120", deps = ["ensure:net"] }
 ci = ["check:code", "check:format", "check:types", "test:no-docker"]
 clean = "python scripts/clean.py"
 "docs:dev" = { shell = "npx vitepress dev docs" }

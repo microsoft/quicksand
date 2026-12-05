@@ -41,12 +41,12 @@ async with Sandbox(image="ghcr.io/microsoft/quicksand/agent") as sb:
 ### Browser Automation (`cua`)
 
 ```python
-from quicksand import Forward, Guest, Host, NetworkMode, Sandbox
+from quicksand import Forward, Guest, Host, NetworkPolicy, Sandbox
 
 async with Sandbox(
     image="ghcr.io/microsoft/quicksand/cua",
     memory="2G",
-    network_mode=NetworkMode.FULL,
+    network=NetworkPolicy.FULL,
     port_forwards=[Forward(Host(6080), Guest(6080))],  # noVNC
 ) as sb:
     result = await sb.execute("python3 -c 'import playwright; print(playwright.__file__)'")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import os
@@ -10,26 +11,128 @@ import shutil
 import sys
 import tempfile
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .._types import (
     EnvironmentVariables,
     FilePatterns,
-    NetworkMode,
+    NetworkConstants,
     ResolvedAccelerator,
     Timeouts,
 )
 from ..host.quicksand_guest_agent_client import QuicksandGuestAgentClient
 from ..qemu import OverlayManager
-from ..qemu.platform import get_platform_config, get_platform_config_for_arch, get_runtime
+from ..qemu.platform import (
+    check_qemu_stream_netdev,
+    get_platform_config,
+    get_platform_config_for_arch,
+    get_runtime,
+)
 from ._protocol import _SandboxProtocol
 
 if TYPE_CHECKING:
     from ..qemu.platform import PlatformConfig
 
 logger = logging.getLogger("quicksand.sandbox")
+
+
+@contextlib.contextmanager
+def _shield_anyio_cancellation() -> Iterator[None]:
+    """Shield mandatory teardown awaits from AnyIO's per-tick cancel redelivery."""
+    anyio_mod = sys.modules.get("anyio")
+    cancel_scope_cls = getattr(anyio_mod, "CancelScope", None) if anyio_mod is not None else None
+    if cancel_scope_cls is None:
+        yield
+        return
+    with contextlib.ExitStack() as stack:
+        with contextlib.suppress(Exception):
+            stack.enter_context(cancel_scope_cls(shield=True))
+        yield
+
+
+async def _wait_task_done(task: asyncio.Task[Any]) -> None:
+    """Await *task* completion without propagating *task*'s own cancel/exception.
+
+    Bridges thread-safely when *task* belongs to a different event loop.
+    """
+    if task.done():
+        return
+    current_loop = asyncio.get_running_loop()
+    task_loop = task.get_loop()
+    if task_loop is current_loop:
+        await asyncio.wait({task})
+        return
+    done_fut: asyncio.Future[None] = current_loop.create_future()
+
+    def _resolve_local() -> None:
+        if not done_fut.done():
+            done_fut.set_result(None)
+
+    def _on_remote_done(_t: asyncio.Task[Any]) -> None:
+        with contextlib.suppress(RuntimeError):
+            current_loop.call_soon_threadsafe(_resolve_local)
+
+    def _attach() -> None:
+        if task.done():
+            _on_remote_done(task)
+        else:
+            task.add_done_callback(_on_remote_done)
+
+    try:
+        task_loop.call_soon_threadsafe(_attach)
+    except RuntimeError:
+        if task.done():
+            return
+        raise
+    try:
+        await done_fut
+    finally:
+        if not task.done():
+            with contextlib.suppress(RuntimeError):
+                task_loop.call_soon_threadsafe(task.remove_done_callback, _on_remote_done)
+
+
+async def _join_executor_mandatory(
+    fn: Callable[[], Any],
+) -> tuple[Exception | None, asyncio.CancelledError | None]:
+    """Run *fn* on the default executor to completion even under cancellation.
+
+    Returns ``(worker_error, first_caller_cancel)`` so callers can report a
+    worker failure without losing a pending cancellation or deadline.
+    """
+    try:
+        fut = asyncio.get_running_loop().run_in_executor(None, fn)
+    except RuntimeError:
+        try:
+            fn()
+        except Exception as exc:
+            return exc, None
+        return None, None
+    caller_cancel: asyncio.CancelledError | None = None
+    while not fut.done():
+        try:
+            if caller_cancel is not None:
+                with _shield_anyio_cancellation():
+                    await asyncio.wait({fut})
+            else:
+                await asyncio.wait({fut})
+        except asyncio.CancelledError as exc:
+            if caller_cancel is None:
+                caller_cancel = exc
+    worker_error: Exception | None = None
+    if fut.cancelled():
+        try:
+            fn()
+        except Exception as exc:
+            worker_error = exc
+    else:
+        try:
+            fut.result()
+        except Exception as exc:
+            worker_error = exc
+    return worker_error, caller_cancel
 
 
 class _LifecycleMixin(_SandboxProtocol):
@@ -108,11 +211,16 @@ class _LifecycleMixin(_SandboxProtocol):
         )
 
     def _load_runtime(self) -> None:
-        """Fetch the QEMU runtime.
+        """Fetch the QEMU runtime and validate required backends.
 
         For cross-arch saves, resolves the QEMU binary for the guest architecture.
         """
         self._runtime_info = get_runtime(self._get_platform_config())
+        if self.config.network.enabled:
+            check_qemu_stream_netdev(
+                self._runtime_info.qemu_binary,
+                module_dir=self._runtime_info.module_dir,
+            )
         self._overlay_manager = OverlayManager(self._runtime_info.qemu_img)
 
     def _setup_disk(self) -> None:
@@ -131,12 +239,44 @@ class _LifecycleMixin(_SandboxProtocol):
 
         self._check_memory_budget()
 
+        # Reserve any explicitly declared static TCP host_forward host ports so
+        # internal QEMU/agent/VNC host listeners never collide with them.
+        reserved_tcp_ports: set[int] = {
+            f.host.port
+            for f in self.config.host_forwards
+            if f.protocol == "tcp" and f.host.port > 0
+        }
+        # _agent_port is also passed as quicksand_port inside the guest (where
+        # the HTTP fallback listener binds 0.0.0.0:<port>), so exclude declared
+        # TCP host-forward guest ports when allocating it.
+        reserved_agent_ports = reserved_tcp_ports | {
+            f.guest.port for f in self.config.host_forwards if f.protocol == "tcp"
+        }
+
         self._agent_token = secrets.token_hex(16)
-        self._agent_port = find_free_port()
-        self._qmp_port = find_free_port()
+        self._agent_port = find_free_port(exclude=reserved_agent_ports)
+        reserved_tcp_ports.add(self._agent_port)
+
+        # Start the SMB server and host-side userspace network stack before
+        # choosing internal QEMU/VNC/QMP ports so all static and ephemeral
+        # ingress listeners are already bound in the kernel.
+        if self.config.network.enabled:
+            smb = self._ensure_smb_server(exclude_ports=reserved_tcp_ports)
+            if smb.port > 0:
+                reserved_tcp_ports.add(smb.port)
+            if self.config.host_dns_proxy is True:
+                logger.warning(
+                    "host_dns_proxy=True is superseded by quicksand-net, which resolves DNS "
+                    "on the host via the standard OS/Go resolver."
+                )
+            self._start_netstack()
+
+        self._qmp_port = find_free_port(exclude=reserved_tcp_ports)
+        reserved_tcp_ports.add(self._qmp_port)
 
         if self.config.enable_display:
-            self._vnc_port = find_free_vnc_port()
+            self._vnc_port = find_free_vnc_port(exclude=reserved_tcp_ports)
+            reserved_tcp_ports.add(self._vnc_port)
 
         # Create the virtio-serial agent chardev endpoint. On Linux/macOS this
         # is a Unix domain socket addressed by filesystem path. On Windows,
@@ -145,22 +285,10 @@ class _LifecycleMixin(_SandboxProtocol):
         assert self._temp_dir is not None
         if sys.platform == "win32":
             self._agent_socket_path = None
-            self._agent_socket_port = find_free_port()
+            self._agent_socket_port = find_free_port(exclude=reserved_tcp_ports)
         else:
             self._agent_socket_path = self._temp_dir / "agent.sock"
             self._agent_socket_port = None
-
-        # Start the SMB server early so the guestfwd command can be embedded
-        # in the QEMU command line. QuicksandSMBServer uses guestfwd in all
-        # modes (no TCP port), so we always start it when mounts are possible.
-        if self.config.network_mode in (NetworkMode.MOUNTS_ONLY, NetworkMode.FULL):
-            self._ensure_smb_server()
-
-        # Start the host DNS proxy (macOS + FULL networking). The bundled
-        # libslirp is patched to redirect guest DNS to QUICKSAND_DNS_PROXY,
-        # which this proxy answers via the OS resolver — fixing VPN/split-DNS
-        # failures that the stock libslirp hits on macOS.
-        self._maybe_start_dns_proxy()
 
         cmd = self._build_vm_command()
         logger.debug(
@@ -178,12 +306,24 @@ class _LifecycleMixin(_SandboxProtocol):
         ):
             env[EnvironmentVariables.QEMU_MODULE_DIR] = str(self._runtime_info.module_dir)
 
-        if self._dns_proxy is not None:
-            env[EnvironmentVariables.DNS_PROXY] = str(self._dns_proxy.port)
-
         assert self._temp_dir is not None
         console_log_path = self._temp_dir / FilePatterns.CONSOLE_LOG
+        if self._launch_cancelled.is_set():
+            raise RuntimeError("Sandbox launch cancelled")
         self._process_manager.start(cmd, env, console_log_path)
+        if self._launch_cancelled.is_set():
+            self._process_manager.terminate()
+            raise RuntimeError("Sandbox launch cancelled")
+        if self._netstack is not None:
+            reaper_pid = self._process_manager.pid
+            if reaper_pid is None:
+                self._process_manager.terminate()
+                raise RuntimeError("VM reaper process has no PID for quicksand-net peer auth")
+            try:
+                self._netstack.authorize_qemu_peer(reaper_pid)
+            except Exception:
+                self._process_manager.terminate()
+                raise
 
         # Re-verify backing disks after QEMU starts so a concurrent rebuild
         # between digest verification and QEMU opening the backing file
@@ -198,37 +338,51 @@ class _LifecycleMixin(_SandboxProtocol):
                 self._process_manager.terminate()
                 raise
 
-    def _maybe_start_dns_proxy(self) -> None:
-        """Start the host DNS proxy when appropriate.
+    def _start_netstack(self) -> None:
+        """Start the ``quicksand-net`` userspace network stack for policy enforcement."""
+        assert self.config.network.enabled
+        assert self._temp_dir is not None
+        assert self._agent_port is not None
 
-        Auto-enabled on macOS hosts with ``network_mode=FULL`` (the only mode
-        where the guest reaches the internet). ``config.host_dns_proxy`` forces
-        it on or off. The proxy is the host-side endpoint of the patched
-        libslirp's DNS redirect; see :mod:`quicksand_core.host.dns_proxy`.
-        """
-        override = self.config.host_dns_proxy
-        if override is False:
-            return
-        if sys.platform != "darwin":
-            if override is True:
-                logger.warning("host_dns_proxy is only supported on macOS hosts; ignoring")
-            return
-        if override is None and self.config.network_mode is not NetworkMode.FULL:
-            return
+        from ..host.netstack import HostNetStack
 
-        from ..host.dns_proxy import HostDnsProxy
+        internal_smb: dict[str, object] | None = None
+        if self._smb_server is not None:
+            smb_socket_path = getattr(self._smb_server, "socket_path", None)
+            if smb_socket_path is not None:
+                internal_smb = {
+                    "guest_ip": NetworkConstants.GUESTFWD_SMB_IP,
+                    "guest_port": NetworkConstants.GUESTFWD_SMB_PORT,
+                    "host_addr": f"unix:{smb_socket_path}",
+                    "host_port": 0,
+                }
+            elif self._smb_server.port > 0:
+                internal_smb = {
+                    "guest_ip": NetworkConstants.GUESTFWD_SMB_IP,
+                    "guest_port": NetworkConstants.GUESTFWD_SMB_PORT,
+                    "host_addr": NetworkConstants.LOCALHOST,
+                    "host_port": self._smb_server.port,
+                }
 
-        proxy = HostDnsProxy()
-        proxy.start()
-        self._dns_proxy = proxy
+        netstack = HostNetStack(
+            self.config.network,
+            self._temp_dir,
+            agent_port=self._agent_port,
+            internal_smb=internal_smb,
+            forwards=self.config.port_forwards,
+        )
+        self._netstack = netstack
+        if self._launch_cancelled.is_set():
+            netstack.stop()
+            raise RuntimeError("Sandbox launch cancelled")
+        netstack.start()
 
     async def _connect_to_guest_agent(self) -> None:
-        """Wait for the guest agent; clean up and re-raise on failure."""
+        """Wait for the guest agent; wrap failure with console output."""
         try:
             await self._wait_for_guest_agent()
         except Exception as e:
             console_output = self._get_console_output()
-            await self._cleanup()
             error_msg = f"Failed to connect to guest agent: {e}"
             if console_output:
                 error_msg += f"\n\nConsole output (last 2KB):\n{console_output}"
@@ -257,7 +411,6 @@ class _LifecycleMixin(_SandboxProtocol):
             try:
                 await self._mount_shares()
             except Exception as e:
-                await self._cleanup()
                 raise RuntimeError(f"Failed to mount shares: {e}") from e
 
     # ------------------------------------------------------------------
@@ -414,8 +567,6 @@ class _LifecycleMixin(_SandboxProtocol):
 
         platform = self._get_platform_config()
 
-        smb_port = self._smb_server.port if self._smb_server is not None else None
-
         return platform.build_qemu_command(
             config=self.config,
             runtime_info=self._runtime_info,
@@ -428,10 +579,9 @@ class _LifecycleMixin(_SandboxProtocol):
             nested_virt=self._accel.nested_virt,
             qmp_port=self._qmp_port,
             vnc_port=self._vnc_port,
-            smb_port=smb_port,
-            smb_server=self._smb_server,
             agent_socket_path=self._agent_socket_path,
             agent_socket_port=self._agent_socket_port,
+            netstack_endpoint=self._netstack.endpoint if self._netstack is not None else None,
         )
 
     async def _wait_for_guest_agent(self) -> None:
@@ -470,7 +620,7 @@ class _LifecycleMixin(_SandboxProtocol):
                     raise
                 logger.debug("Virtio-serial connection failed, falling back to HTTP: %s", e)
 
-        # Fallback: HTTP via hostfwd
+        # Fallback: HTTP via quicksand-net internal ingress forward
         self._agent_client = QuicksandGuestAgentClient(self._agent_port, self._agent_token)
 
         try:
@@ -497,64 +647,150 @@ class _LifecycleMixin(_SandboxProtocol):
     # ------------------------------------------------------------------
 
     async def _cleanup(self) -> None:
-        """Clean up resources. Logs errors but continues cleanup."""
-        self._is_running = False
-        cleanup_errors: list[tuple[str, Exception]] = []
+        """Clean up resources. Logs errors and completes mandatory teardown even if cancelled."""
+        prev_stopping = self._stopping
+        self._stopping = True
+        caller_cancel: asyncio.CancelledError | None = None
+        try:
+            self._is_running = False
+            self._launch_cancelled.set()
+            cleanup_errors: list[tuple[str, Exception]] = []
 
-        cleanup_errors.extend(await self._cleanup_mounts())
-
-        if self._dns_proxy is not None:
+            self._mount_cleanup_errors = []
             try:
-                self._dns_proxy.stop()
-            except Exception as e:
-                cleanup_errors.append(("DNS proxy", e))
-                logger.warning("Failed to stop DNS proxy: %s", e)
-            self._dns_proxy = None
+                cleanup_errors.extend(await self._cleanup_mounts())
+            except asyncio.CancelledError as exc:
+                if caller_cancel is None:
+                    caller_cancel = exc
+                pending_mount_errors = getattr(self, "_mount_cleanup_errors", None)
+                if pending_mount_errors:
+                    cleanup_errors.extend(pending_mount_errors)
+                    self._mount_cleanup_errors = []
+                # If _cleanup_mounts() was cancelled before stopping SMB (e.g.
+                # during guest unmount or a patched mount cleanup), still ensure
+                # the host SMB server stops before continuing teardown.
+                if self._smb_server is not None:
+                    smb_server = self._smb_server
+                    with _shield_anyio_cancellation():
+                        worker_err, exec_cancel = await _join_executor_mandatory(smb_server.stop)
+                    if exec_cancel is not None and caller_cancel is None:
+                        caller_cancel = exec_cancel
+                    if worker_err is not None:
+                        cleanup_errors.append(("SMB server", worker_err))
+                        logger.warning("Failed to stop SMB server: %s", worker_err)
+                    if self._smb_server is smb_server:
+                        self._smb_server = None
 
-        if self._agent_client:
+            if self._agent_client:
+                agent_client = self._agent_client
+                try:
+                    if caller_cancel is not None:
+                        with _shield_anyio_cancellation():
+                            await agent_client.close()
+                    else:
+                        await agent_client.close()
+                except asyncio.CancelledError as exc:
+                    if caller_cancel is None:
+                        caller_cancel = exc
+                except Exception as e:
+                    cleanup_errors.append(("agent client", e))
+                    logger.warning("Failed to close agent client: %s", e)
+                finally:
+                    if self._agent_client is agent_client:
+                        self._agent_client = None
+
+            if self._qmp_client:
+                qmp_client = self._qmp_client
+                try:
+                    if caller_cancel is not None:
+                        with _shield_anyio_cancellation():
+                            await qmp_client.close()
+                    else:
+                        await qmp_client.close()
+                except asyncio.CancelledError as exc:
+                    if caller_cancel is None:
+                        caller_cancel = exc
+                except Exception:
+                    pass
+                finally:
+                    if self._qmp_client is qmp_client:
+                        self._qmp_client = None
+
+            process_errors = self._process_manager.terminate()
+            cleanup_errors.extend(process_errors)
+
+            if self._netstack is not None:
+                from ..host.netstack import HostNetStack
+
+                netstack = self._netstack
+                try:
+                    if isinstance(netstack, HostNetStack):
+                        if caller_cancel is not None:
+                            with _shield_anyio_cancellation():
+                                await netstack.astop()
+                        else:
+                            await netstack.astop()
+                    else:
+                        if caller_cancel is not None:
+                            with _shield_anyio_cancellation():
+                                worker_err, exec_cancel = await _join_executor_mandatory(
+                                    netstack.stop
+                                )
+                        else:
+                            worker_err, exec_cancel = await _join_executor_mandatory(netstack.stop)
+                        if exec_cancel is not None and caller_cancel is None:
+                            caller_cancel = exec_cancel
+                        if worker_err is not None:
+                            cleanup_errors.append(("network stack", worker_err))
+                            logger.warning("Failed to stop network stack: %s", worker_err)
+                except asyncio.CancelledError as exc:
+                    if caller_cancel is None:
+                        caller_cancel = exc
+                    stop_err = getattr(netstack, "_last_stop_error", None)
+                    if isinstance(stop_err, Exception):
+                        cleanup_errors.append(("network stack", stop_err))
+                        logger.warning("Failed to stop network stack: %s", stop_err)
+                except Exception as e:
+                    cleanup_errors.append(("network stack", e))
+                    logger.warning("Failed to stop network stack: %s", e)
+                if self._netstack is netstack:
+                    self._netstack = None
+
+            temp_dir = self._temp_dir
+            self._temp_dir = None
+            if temp_dir and temp_dir.exists():
+                try:
+                    shutil.rmtree(temp_dir)
+                except Exception as e:
+                    cleanup_errors.append(("temp directory", e))
+                    logger.error(
+                        "Failed to remove temp directory %s: %s. "
+                        "You may need to manually clean up /tmp/quicksand-* directories.",
+                        temp_dir,
+                        e,
+                    )
+
+            self._overlay_path = None
+            self._agent_port = None
+            self._agent_token = None
+            self._agent_socket_path = None
+            self._agent_socket_port = None
+
             try:
-                await self._agent_client.close()
-            except Exception as e:
-                cleanup_errors.append(("agent client", e))
-                logger.warning("Failed to close agent client: %s", e)
+                if cleanup_errors:
+                    error_summary = "; ".join(
+                        f"{resource}: {err}" for resource, err in cleanup_errors
+                    )
+                    warnings.warn(
+                        f"Sandbox cleanup completed with errors: {error_summary}",
+                        ResourceWarning,
+                        stacklevel=2,
+                    )
             finally:
-                self._agent_client = None
-
-        if self._qmp_client:
-            with contextlib.suppress(Exception):
-                await self._qmp_client.close()
-            self._qmp_client = None
-
-        process_errors = self._process_manager.terminate()
-        cleanup_errors.extend(process_errors)
-
-        if self._temp_dir and self._temp_dir.exists():
-            try:
-                shutil.rmtree(self._temp_dir)
-            except Exception as e:
-                cleanup_errors.append(("temp directory", e))
-                logger.error(
-                    "Failed to remove temp directory %s: %s. "
-                    "You may need to manually clean up /tmp/quicksand-* directories.",
-                    self._temp_dir,
-                    e,
-                )
-            finally:
-                self._temp_dir = None
-
-        self._overlay_path = None
-        self._agent_port = None
-        self._agent_token = None
-        self._agent_socket_path = None
-        self._agent_socket_port = None
-
-        if cleanup_errors:
-            error_summary = "; ".join(f"{resource}: {err}" for resource, err in cleanup_errors)
-            warnings.warn(
-                f"Sandbox cleanup completed with errors: {error_summary}",
-                ResourceWarning,
-                stacklevel=2,
-            )
+                if caller_cancel is not None:
+                    raise caller_cancel
+        finally:
+            self._stopping = prev_stopping
 
     async def _guest_sync(self, *, timeout: float = 30.0, trim: bool = False) -> None:
         """Flush guest filesystems through the guest agent.

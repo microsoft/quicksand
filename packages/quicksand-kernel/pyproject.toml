@@ -5,10 +5,10 @@ description = "Pre-built Linux kernel and initramfs for booting any container im
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-dependencies = ["quicksand-core>=0.15.0,<0.17.0"]
+dependencies = ["quicksand-core>=0.15.0,<0.18.0"]
 
 [build-system]
-requires = ["hatchling", "quicksand-image-tools>=0.8.0,<0.9.0", "quicksand-core>=0.15.0,<0.17.0"]
+requires = ["hatchling", "quicksand-image-tools>=0.8.0,<0.9.0", "quicksand-core>=0.15.0,<0.18.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]

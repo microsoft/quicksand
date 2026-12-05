@@ -4,7 +4,7 @@
 
 All examples below assume:
 ```python
-from quicksand import Sandbox, Mount, NetworkMode
+from quicksand import Sandbox, Mount, NetworkPolicy
 ```
 
 ## Boot-time mounts
@@ -105,12 +105,12 @@ for handle in sb.active_mounts:
 
 ## 9p mounts (no network)
 
-If you need file sharing with `NetworkMode.NONE` (no network at all), use 9p:
+If you need file sharing with `NetworkPolicy.NONE` (no network at all), use 9p:
 
 ```python
 sb = Sandbox(
     image="ubuntu",
-    network_mode=NetworkMode.NONE,
+    network=NetworkPolicy.NONE,
     mounts=[Mount("/host/data", "/mnt/data", type="9p")],
 )
 ```

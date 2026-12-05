@@ -21,6 +21,10 @@ class TestExpandRequirement:
         out = _expand_requirement("ubuntu")
         assert [str(r) for r in out] == ["quicksand-ubuntu"]
 
+    def test_net_alias(self):
+        assert [str(r) for r in _expand_requirement("net")] == ["quicksand-net"]
+        assert [str(r) for r in _expand_requirement("net==0.1.0")] == ["quicksand-net==0.1.0"]
+
     def test_alias_with_specifier(self):
         out = _expand_requirement("qemu==0.5.9")
         assert [str(r) for r in out] == ["quicksand-qemu==0.5.9"]
@@ -173,3 +177,25 @@ class TestInstall:
             return_value=_DummyCompleted(0),
         ):
             assert _install_packages([Requirement("quicksand-ubuntu")]) == 0
+
+
+class TestListExtras:
+    def test_list_all_includes_net_alias(self, capsys):
+        import argparse
+
+        from quicksand.cli import list_extras
+
+        with (
+            patch.object(list_extras, "_print_local_images"),
+            patch.object(
+                list_extras,
+                "_pkg_version",
+                side_effect=lambda pkg: "0.1.0" if pkg == "quicksand-net" else None,
+            ),
+        ):
+            rc = list_extras.cmd(argparse.Namespace(all=True))
+
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "net" in out
+        assert "quicksand-net 0.1.0" in out
