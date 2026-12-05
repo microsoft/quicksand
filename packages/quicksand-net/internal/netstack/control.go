@@ -185,7 +185,16 @@ func (c *ControlServer) handleRemoveForward(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	instanceID := r.URL.Query().Get("instance_id")
-	if err := c.engine.RemoveForwardIfInstance(id, instanceID); err != nil {
+	var fenceEpoch uint64
+	if raw := r.URL.Query().Get("fence_epoch"); raw != "" {
+		parsed, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid fence_epoch parameter %q", raw))
+			return
+		}
+		fenceEpoch = parsed
+	}
+	if err := c.engine.RemoveForwardFenced(id, instanceID, fenceEpoch); err != nil {
 		writeEngineError(w, err)
 		return
 	}
@@ -268,8 +277,10 @@ func writeDecodeError(w http.ResponseWriter, err error) {
 
 func writeEngineError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, ErrStalePolicyGeneration), errors.Is(err, ErrForwardIDExists), errors.Is(err, ErrForwardInstanceCanceled):
+	case errors.Is(err, ErrStalePolicyGeneration), errors.Is(err, ErrForwardIDExists):
 		writeJSONError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, ErrStaleForwardEpoch):
+		writeJSONError(w, http.StatusPreconditionFailed, err.Error())
 	case errors.Is(err, ErrForwardNotFound):
 		writeJSONError(w, http.StatusNotFound, err.Error())
 	default:

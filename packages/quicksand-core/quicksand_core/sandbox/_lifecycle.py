@@ -578,9 +578,14 @@ class _LifecycleMixin(_SandboxProtocol):
             cleanup_errors.extend(process_errors)
 
             if self._netstack is not None:
+                from ..host.netstack import HostNetStack
+
                 netstack = self._netstack
                 try:
-                    await asyncio.to_thread(netstack.stop)
+                    if isinstance(netstack, HostNetStack):
+                        await netstack.astop()
+                    else:
+                        await asyncio.to_thread(netstack.stop)
                 except Exception as e:
                     cleanup_errors.append(("network stack", e))
                     logger.warning("Failed to stop network stack: %s", e)

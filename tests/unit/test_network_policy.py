@@ -42,6 +42,7 @@ from quicksand_core.host.netstack import (
     NetStackClient,
     NetStackEndpoint,
     NetStackHTTPError,
+    _PendingForwardRollback,
     _serialize_forward,
     _serialize_policy,
 )
@@ -545,7 +546,7 @@ class TestQemuNetdevStreamArgs:
 
 
 class TestWireSerializationAndSMB:
-    """Protocol v2 wire serialization and bundled SMB server lifecycle/hardening."""
+    """Protocol v3 wire serialization and bundled SMB server lifecycle/hardening."""
 
     def test_wire_serialization_matches_go_protocol_v2_contract(self):
         policy = NetworkPolicy(
@@ -905,7 +906,7 @@ class TestNetworkControllerV2:
 
 
 class TestHostNetStackLive:
-    """Direct sidecar lifecycle, Protocol v2 control API, peer auth, and recovery tests."""
+    """Direct sidecar lifecycle, Protocol v3 control API, peer auth, and recovery tests."""
 
     @pytest.mark.asyncio
     async def test_start_control_api_forwards_state_events_and_stop(
@@ -1803,8 +1804,8 @@ class TestHostNetStackLive:
                 await real_add(fwd, **kwargs)
                 raise httpx.ReadError("lost POST /forwards ack")
 
-            async def _commit_and_drop_del(fid, *, instance_id=None):
-                await real_remove(fid, instance_id=instance_id)
+            async def _commit_and_drop_del(fid, **kwargs):
+                await real_remove(fid, **kwargs)
                 if drop_del_once["armed"]:
                     drop_del_once["armed"] = False
                     raise httpx.ReadError("lost rollback DELETE ack")
@@ -1897,12 +1898,13 @@ class TestHostNetStackLive:
             await b2.close()
 
             # 2. Delayed POST /forwards arriving after rollback DELETE (404) is fenced by
-            #    the sidecar with 409 Conflict and cannot resurrect the canceled forward.
+            #    monotonic forward_epoch (412 Precondition Failed) even after >256
+            #    ordinary forward add/close cycles.
             real_add = stack._client.add_forward
-            captured_post: list[tuple[Forward, str | None]] = []
+            captured_post: list[tuple[Forward, str | None, int]] = []
 
-            async def _delay_post(fwd, *, instance_id=None):
-                captured_post.append((fwd, instance_id))
+            async def _delay_post(fwd, *, instance_id=None, expected_epoch=0):
+                captured_post.append((fwd, instance_id, expected_epoch))
                 raise httpx.ReadError("timed out before reaching sidecar")
 
             monkeypatch.setattr(stack._client, "add_forward", _delay_post)
@@ -1911,11 +1913,18 @@ class TestHostNetStackLive:
                     pytest.fail("body must not run when add_forward times out")
             monkeypatch.setattr(stack._client, "add_forward", real_add)
             assert len(captured_post) == 1
-            delayed_fwd, delayed_inst = captured_post[0]
-            assert delayed_inst is not None
+            delayed_fwd, delayed_inst, delayed_epoch = captured_post[0]
+            assert delayed_inst is not None and delayed_epoch > 0
+            for idx in range(260):
+                tmp_b = await sb.network.forwards.add(
+                    Forward(Host(0), Guest(8200 + (idx % 100)), id=f"churn-{idx}")
+                )
+                await tmp_b.close()
             with pytest.raises(NetStackHTTPError) as exc_info:
-                await other_client.add_forward(delayed_fwd, instance_id=delayed_inst)
-            assert exc_info.value.status_code == 409
+                await other_client.add_forward(
+                    delayed_fwd, instance_id=delayed_inst, expected_epoch=delayed_epoch
+                )
+            assert exc_info.value.status_code == 412
             assert await other_client.list_forwards() == []
 
             # 3. Delayed clear_forwards() committing between two refreshes preserves outer
@@ -2042,4 +2051,90 @@ class TestHostNetStackLive:
                     sb._is_running = False
                     raise ValueError("body boom")
         finally:
-            stack.stop()
+            await stack.astop()
+
+    @pytest.mark.asyncio
+    async def test_round7_exit_409_retry_inflight_fence_and_debug_teardown(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        binary = _require_net_binary()
+        sb = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work", binary_path=binary)
+        stack.start()
+        try:
+            sb._netstack = stack
+            sb._is_running = True
+            monkeypatch.setattr(type(sb._process_manager), "is_running", property(lambda _s: True))
+            assert stack._client is not None
+            other_client = NetStackClient(
+                stack._client.base_url.removeprefix("http://"), stack._token
+            )
+            real_put = stack._client.put_state
+
+            # 1. Scope exit receiving 409 (from a delayed clear_forwards committing right
+            #    after refresh()) syncs, preserves the token, retries, and removes the rule.
+            delayed_exit_clear: list[
+                tuple[NetworkPolicy, int, Sequence[Forward] | None, str | None]
+            ] = []
+
+            async with sb.network.egress.allow("exit-409.example", ports=443):
+                await sb.network.forwards.add(Forward(Host(0), Guest(8301), id="f-exit-409"))
+
+                async def _delay_once(policy, *, generation, forwards=None, mutation_id=None):
+                    delayed_exit_clear.append((policy, generation, forwards, mutation_id))
+                    raise httpx.ReadError("delayed clear")
+
+                monkeypatch.setattr(stack._client, "put_state", _delay_once)
+                with pytest.raises(httpx.ReadError):
+                    await sb.network.forwards.clear()
+                monkeypatch.setattr(stack._client, "put_state", real_put)
+                await sb.network.refresh()
+                # Deliver the delayed clear AFTER refresh() and BEFORE scope exit's PUT!
+                pol, gen, fwds, mid = delayed_exit_clear[0]
+                await other_client.put_state(pol, generation=gen, forwards=fwds, mutation_id=mid)
+
+            assert (await other_client.get_state()).policy.egress == ()
+
+            # 2. Delaying 17 clear_forwards() attempts at the same generation must fence
+            #    at capacity rather than evicting the first live mutation_id.
+            delayed_many: list[tuple[NetworkPolicy, int, Sequence[Forward] | None, str | None]] = []
+
+            async with sb.network.egress.allow("cap-keep.example", ports=443):
+                await sb.network.forwards.add(Forward(Host(0), Guest(8302), id="f-cap"))
+
+                async def _delay_all(policy, *, generation, forwards=None, mutation_id=None):
+                    delayed_many.append((policy, generation, forwards, mutation_id))
+                    raise httpx.ReadError("transport stalled")
+
+                monkeypatch.setattr(stack._client, "put_state", _delay_all)
+                for _ in range(17):
+                    with pytest.raises(httpx.ReadError):
+                        await sb.network.forwards.clear()
+                monkeypatch.setattr(stack._client, "put_state", real_put)
+
+                # Commit the FIRST delayed clear_forwards PUT; its token must NOT be evicted!
+                pol0, gen0, fwds0, mid0 = delayed_many[0]
+                await other_client.put_state(
+                    pol0, generation=gen0, forwards=fwds0, mutation_id=mid0
+                )
+                await sb.network.refresh()
+            assert (await other_client.get_state()).policy.egress == ()
+
+            # 3. Teardown cancels and awaits the sleeping retry task on its owning loop
+            #    even under asyncio debug mode (no pending-task warning or cross-thread error).
+            loop = asyncio.get_running_loop()
+            prev_debug = loop.get_debug()
+            loop.set_debug(True)
+            try:
+                stack._pending_rollbacks.append(
+                    _PendingForwardRollback("never-exists", "qs-inst-teardown")
+                )
+                stack._schedule_rollback_retry()
+                retry_task = stack._rollback_task
+                assert retry_task is not None and not retry_task.done()
+                await stack.astop()
+                assert retry_task.done()
+            finally:
+                loop.set_debug(prev_debug)
+        finally:
+            await stack.astop()

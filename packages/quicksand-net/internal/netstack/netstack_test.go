@@ -2617,31 +2617,62 @@ func TestMutationIDEchoAndClientInstanceIDAndPerBootPrefix(t *testing.T) {
 		t.Fatalf("expected exact instance_id delete to succeed, got %v", err)
 	}
 
-	// 3. Removing a non-existent forward with an instance_id fences delayed POSTs carrying that instance_id.
-	if err := h1.engine.RemoveForwardIfInstance("delayed-fwd", "qs-inst-fenced"); !errors.Is(err, ErrForwardNotFound) {
+	// 3. Fenced delete advances monotonic forward_epoch even on 404, rejecting
+	//    delayed POSTs carrying an older expected_epoch forever (even after >256
+	//    subsequent forward adds/deletes with zero tombstone eviction).
+	epochBefore := h1.engine.StateSnapshot().ForwardEpoch
+	if epochBefore == 0 {
+		t.Fatalf("expected non-zero initial forward_epoch")
+	}
+	if err := h1.engine.RemoveForwardFenced("delayed-fwd", "qs-inst-fenced", epochBefore); !errors.Is(err, ErrForwardNotFound) {
 		t.Fatalf("expected ErrForwardNotFound on fencing delete, got %v", err)
 	}
-	if _, err := h1.engine.AddForward(ForwardSpec{
-		ID:         "delayed-fwd",
-		InstanceID: "qs-inst-fenced",
-		Direction:  ForwardHostToGuest,
-		Protocol:   "tcp",
-		HostAddr:   "127.0.0.1",
-		HostPort:   0,
-		GuestPort:  8082,
-	}); !errors.Is(err, ErrForwardInstanceCanceled) {
-		t.Fatalf("expected ErrForwardInstanceCanceled for delayed POST with fenced instance_id, got %v", err)
+	epochAfter := h1.engine.StateSnapshot().ForwardEpoch
+	if epochAfter != epochBefore+1 {
+		t.Fatalf("expected forward_epoch %d after fence, got %d", epochBefore+1, epochAfter)
+	}
+	for i := 0; i < 270; i++ {
+		fid := fmt.Sprintf("churn-%d", i)
+		inst := fmt.Sprintf("qs-inst-churn-%d", i)
+		if _, err := h1.engine.AddForward(ForwardSpec{
+			ID:            fid,
+			InstanceID:    inst,
+			ExpectedEpoch: epochAfter,
+			Direction:     ForwardHostToGuest,
+			Protocol:      "tcp",
+			HostAddr:      "127.0.0.1",
+			HostPort:      0,
+			GuestPort:     8083,
+		}); err != nil {
+			t.Fatalf("churn add %d: %v", i, err)
+		}
+		if err := h1.engine.RemoveForwardIfInstance(fid, inst); err != nil {
+			t.Fatalf("churn remove %d: %v", i, err)
+		}
 	}
 	if _, err := h1.engine.AddForward(ForwardSpec{
-		ID:         "delayed-fwd",
-		InstanceID: "qs-inst-fresh",
-		Direction:  ForwardHostToGuest,
-		Protocol:   "tcp",
-		HostAddr:   "127.0.0.1",
-		HostPort:   0,
-		GuestPort:  8082,
+		ID:            "delayed-fwd",
+		InstanceID:    "qs-inst-fenced",
+		ExpectedEpoch: epochBefore,
+		Direction:     ForwardHostToGuest,
+		Protocol:      "tcp",
+		HostAddr:      "127.0.0.1",
+		HostPort:      0,
+		GuestPort:     8082,
+	}); !errors.Is(err, ErrStaleForwardEpoch) {
+		t.Fatalf("expected ErrStaleForwardEpoch for delayed POST after 270 churn deletes, got %v", err)
+	}
+	if _, err := h1.engine.AddForward(ForwardSpec{
+		ID:            "delayed-fwd",
+		InstanceID:    "qs-inst-fresh",
+		ExpectedEpoch: epochAfter,
+		Direction:     ForwardHostToGuest,
+		Protocol:      "tcp",
+		HostAddr:      "127.0.0.1",
+		HostPort:      0,
+		GuestPort:     8082,
 	}); err != nil {
-		t.Fatalf("expected fresh instance_id for same forward ID to succeed, got %v", err)
+		t.Fatalf("expected current epoch add to succeed, got %v", err)
 	}
 
 	// 4. Per-boot random instance prefixes differ across independent sidecar instances.

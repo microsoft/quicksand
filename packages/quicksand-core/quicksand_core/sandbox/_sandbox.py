@@ -377,7 +377,14 @@ class Sandbox(
                 self._launch_cancelled.set()
                 netstack = self._netstack
                 if netstack is not None:
-                    stop_fut = asyncio.ensure_future(asyncio.to_thread(netstack.stop))
+                    from ..host.netstack import HostNetStack
+
+                    stop_coro = (
+                        netstack.astop()
+                        if isinstance(netstack, HostNetStack)
+                        else asyncio.to_thread(netstack.stop)
+                    )
+                    stop_fut = asyncio.ensure_future(stop_coro)
                     while not stop_fut.done():
                         with contextlib.suppress(BaseException):
                             await asyncio.shield(stop_fut)

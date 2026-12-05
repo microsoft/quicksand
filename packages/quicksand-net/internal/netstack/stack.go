@@ -25,12 +25,9 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
 
-const (
-	defaultNICID                tcpip.NICID = 1
-	maxCanceledForwardInstances             = 256
-)
+const defaultNICID tcpip.NICID = 1
 
-var ErrForwardInstanceCanceled = errors.New("forward instance canceled")
+var ErrStaleForwardEpoch = errors.New("stale forward epoch")
 
 // EngineOptions allows overriding host dialer, resolver, and custom channel endpoint in tests.
 type EngineOptions struct {
@@ -52,13 +49,12 @@ type Engine struct {
 	Ingress       *IngressManager
 	Control       *ControlServer
 
-	stateMu           sync.Mutex
-	lastMutationID    string
-	canceledInstances map[string]struct{}
-	canceledOrder     []string
-	closeOnce         sync.Once
-	baseCtx           context.Context
-	cancel            context.CancelFunc
+	stateMu        sync.Mutex
+	forwardEpoch   uint64
+	lastMutationID string
+	closeOnce      sync.Once
+	baseCtx        context.Context
+	cancel         context.CancelFunc
 }
 
 func randomInstancePrefix() string {
@@ -259,6 +255,7 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 		GuestForwards: guestForwards,
 		Egress:        egress,
 		Ingress:       ingress,
+		forwardEpoch:  1,
 		baseCtx:       baseCtx,
 		cancel:        baseCancel,
 	}
@@ -301,10 +298,11 @@ func (e *Engine) StateSnapshot() StateSnapshot {
 
 func (e *Engine) stateSnapshotLocked() StateSnapshot {
 	return StateSnapshot{
-		Generation: e.Policy.Generation(),
-		MutationID: e.lastMutationID,
-		Policy:     e.Policy.Config(),
-		Forwards:   e.listForwardsLocked(),
+		Generation:   e.Policy.Generation(),
+		ForwardEpoch: e.forwardEpoch,
+		MutationID:   e.lastMutationID,
+		Policy:       e.Policy.Config(),
+		Forwards:     e.listForwardsLocked(),
 	}
 }
 
@@ -356,30 +354,12 @@ func (e *Engine) ApplyState(update StateUpdate) (StateSnapshot, error) {
 	if update.Forwards != nil {
 		stagedGuest.Commit()
 		stagedIngress.Commit()
+		e.forwardEpoch++
 	}
 
 	e.Egress.RevokeDisallowed()
 	e.Ingress.RevokeDisallowed()
 	return e.stateSnapshotLocked(), nil
-}
-
-func (e *Engine) recordCanceledInstanceLocked(instanceID string) {
-	if instanceID == "" {
-		return
-	}
-	if e.canceledInstances == nil {
-		e.canceledInstances = make(map[string]struct{})
-	}
-	if _, exists := e.canceledInstances[instanceID]; exists {
-		return
-	}
-	if len(e.canceledOrder) >= maxCanceledForwardInstances {
-		evict := e.canceledOrder[0]
-		e.canceledOrder = e.canceledOrder[1:]
-		delete(e.canceledInstances, evict)
-	}
-	e.canceledInstances[instanceID] = struct{}{}
-	e.canceledOrder = append(e.canceledOrder, instanceID)
 }
 
 // AddForward adds a single user Host->Guest or Guest->Host forward.
@@ -392,10 +372,8 @@ func (e *Engine) AddForward(spec ForwardSpec) (ForwardSpec, error) {
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
 
-	if spec.InstanceID != "" {
-		if _, canceled := e.canceledInstances[spec.InstanceID]; canceled {
-			return ForwardSpec{}, fmt.Errorf("%w: %q", ErrForwardInstanceCanceled, spec.InstanceID)
-		}
+	if spec.ExpectedEpoch != 0 && e.forwardEpoch != spec.ExpectedEpoch {
+		return ForwardSpec{}, fmt.Errorf("%w: expected %d, current %d", ErrStaleForwardEpoch, spec.ExpectedEpoch, e.forwardEpoch)
 	}
 
 	dir, err := normalizeForwardDirection(spec.Direction)
@@ -433,14 +411,21 @@ func (e *Engine) AddForward(spec ForwardSpec) (ForwardSpec, error) {
 
 // RemoveForward removes a user forward (either direction) by ID.
 func (e *Engine) RemoveForward(id string) error {
-	return e.RemoveForwardIfInstance(id, "")
+	return e.RemoveForwardFenced(id, "", 0)
 }
 
 // RemoveForwardIfInstance removes a user forward (either direction) by ID,
 // requiring its sidecar-issued or client-supplied InstanceID to match when
-// instanceID is non-empty. Recording instanceID as canceled even on 404 fences
-// any delayed POST /forwards carrying that instanceID.
+// instanceID is non-empty.
 func (e *Engine) RemoveForwardIfInstance(id, instanceID string) error {
+	return e.RemoveForwardFenced(id, instanceID, 0)
+}
+
+// RemoveForwardFenced removes a user forward (matching instanceID when non-empty)
+// and, when fenceEpoch > 0, advances forwardEpoch past fenceEpoch even on 404 so
+// any delayed POST /forwards carrying expected_epoch <= fenceEpoch is rejected
+// forever without retaining per-instance tombstones.
+func (e *Engine) RemoveForwardFenced(id, instanceID string, fenceEpoch uint64) error {
 	if id == "" {
 		return ErrForwardNotFound
 	}
@@ -455,8 +440,8 @@ func (e *Engine) RemoveForwardIfInstance(id, instanceID string) error {
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
 
-	if instanceID != "" {
-		e.recordCanceledInstanceLocked(instanceID)
+	if fenceEpoch > 0 && e.forwardEpoch <= fenceEpoch {
+		e.forwardEpoch = fenceEpoch + 1
 	}
 
 	if err := e.Ingress.RemoveIfInstance(id, instanceID); err == nil {
