@@ -122,13 +122,14 @@ type InternalSMBSpec struct {
 
 // ForwardSpec describes a pure host<->guest port tunnel with no firewall fields.
 type ForwardSpec struct {
-	ID        string `json:"id,omitempty"`
-	Direction string `json:"direction,omitempty"`     // "host_to_guest" (default) or "guest_to_host"
-	Protocol  string `json:"protocol,omitempty"`      // "tcp" (default) or "udp" (host_to_guest only)
-	HostAddr  string `json:"host_address,omitempty"`  // default "127.0.0.1"
-	HostPort  uint16 `json:"host_port"`               // 0 = ephemeral (host_to_guest only)
-	GuestAddr string `json:"guest_address,omitempty"` // default GuestIP (host_to_guest) or DefaultGuestForwardIP (guest_to_host)
-	GuestPort uint16 `json:"guest_port"`
+	ID         string `json:"id,omitempty"`
+	InstanceID string `json:"instance_id,omitempty"`   // read-only sidecar-issued occurrence identity
+	Direction  string `json:"direction,omitempty"`     // "host_to_guest" (default) or "guest_to_host"
+	Protocol   string `json:"protocol,omitempty"`      // "tcp" (default) or "udp" (host_to_guest only)
+	HostAddr   string `json:"host_address,omitempty"`  // default "127.0.0.1"
+	HostPort   uint16 `json:"host_port"`               // 0 = ephemeral (host_to_guest only)
+	GuestAddr  string `json:"guest_address,omitempty"` // default GuestIP (host_to_guest) or DefaultGuestForwardIP (guest_to_host)
+	GuestPort  uint16 `json:"guest_port"`
 }
 
 // StateUpdate is the payload for atomic PUT /state updates.

@@ -142,7 +142,7 @@ func (f *activeIngressForward) untrackTCP(c *activeIngressTCPConn) {
 	f.mu.Unlock()
 }
 
-func (f *activeIngressForward) close() {
+func (f *activeIngressForward) closeResources() {
 	f.mu.Lock()
 	if f.closed {
 		f.mu.Unlock()
@@ -176,6 +176,10 @@ func (f *activeIngressForward) close() {
 	for _, s := range udpSess {
 		s.close()
 	}
+}
+
+func (f *activeIngressForward) close() {
+	f.closeResources()
 	f.wg.Wait()
 }
 
@@ -237,6 +241,7 @@ type IngressManager struct {
 	internalEntries []*activeIngressForward
 	userByID        map[string]*activeIngressForward
 	nextID          atomic.Uint64
+	nextInstance    atomic.Uint64
 }
 
 // NewIngressManager creates an IngressManager targeting guestIP on stack s.
@@ -376,9 +381,15 @@ func (m *IngressManager) HasGuestIP(ip netip.Addr) bool {
 
 // Remove closes and unregisters a user Host->Guest forward by ID.
 func (m *IngressManager) Remove(id string) error {
+	return m.RemoveIfInstance(id, "")
+}
+
+// RemoveIfInstance closes and unregisters a user Host->Guest forward by ID,
+// requiring its sidecar-issued InstanceID to match when instanceID is non-empty.
+func (m *IngressManager) RemoveIfInstance(id, instanceID string) error {
 	m.mu.Lock()
 	entry, ok := m.userByID[id]
-	if !ok {
+	if !ok || (instanceID != "" && entry.spec.InstanceID != instanceID) {
 		m.mu.Unlock()
 		return fmt.Errorf("%w: %q", ErrForwardNotFound, id)
 	}
@@ -647,6 +658,7 @@ func (m *IngressManager) normalizeSpec(spec ForwardSpec) (ForwardSpec, netip.Add
 		guestIP = parsedGuest
 	}
 
+	spec.InstanceID = ""
 	spec.Direction = ForwardHostToGuest
 	spec.Protocol = proto
 	spec.HostAddr = hostIP.String()
@@ -659,6 +671,7 @@ func (m *IngressManager) bindForward(spec ForwardSpec, internal bool) (*activeIn
 	if err != nil {
 		return nil, err
 	}
+	norm.InstanceID = fmt.Sprintf("hi-%d", m.nextInstance.Add(1))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	entry := &activeIngressForward{
@@ -725,7 +738,6 @@ func (m *IngressManager) acceptTCPLoop(entry *activeIngressForward) {
 				return
 			}
 			if errors.Is(err, syscall.EBADF) || errors.Is(err, syscall.EINVAL) {
-				_ = entry.tcpLn.Close()
 				if !entry.internal {
 					m.mu.Lock()
 					if m.userByID[entry.spec.ID] == entry {
@@ -733,6 +745,7 @@ func (m *IngressManager) acceptTCPLoop(entry *activeIngressForward) {
 					}
 					m.mu.Unlock()
 				}
+				entry.closeResources()
 				return
 			}
 			if retryDelay == 0 {

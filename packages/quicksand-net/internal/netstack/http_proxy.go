@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"golang.org/x/net/http/httpguts"
 )
@@ -47,6 +49,7 @@ func (h *EgressHandler) proxyInspectedHTTP(
 
 	ln := newSingleConnListener(&disconnectAwareConn{
 		Conn:         guestConn,
+		writeIdle:    h.httpBodyIdleTimeout,
 		onDisconnect: flowCancel,
 	})
 	defer ln.Close()
@@ -141,6 +144,9 @@ func (h *EgressHandler) proxyInspectedHTTP(
 				closeUpstream()
 				return nil, errors.New("revoked by concurrent policy update")
 			}
+			if h.httpBodyIdleTimeout > 0 {
+				return &idleTimeoutConn{Conn: rawConn, idle: h.httpBodyIdleTimeout}, nil
+			}
 			return rawConn, nil
 		},
 	}
@@ -179,7 +185,9 @@ func (h *EgressHandler) proxyInspectedHTTP(
 			tr.CloseIdleConnections()
 			w.Header().Set("Connection", "close")
 			http.Error(w, "Forbidden", http.StatusForbidden)
-			_ = http.NewResponseController(w).Flush()
+			rc := http.NewResponseController(w)
+			_ = rc.Flush()
+			_ = rc.SetReadDeadline(time.Now())
 		}
 
 		// Reject tunneling / protocol upgrades so inspected HTTP cannot switch to
@@ -294,9 +302,37 @@ func (h *EgressHandler) proxyInspectedHTTP(
 				}
 				rw.Header().Set("Connection", "close")
 				http.Error(rw, "Bad Gateway", http.StatusBadGateway)
+				rc := http.NewResponseController(rw)
+				_ = rc.Flush()
+				_ = rc.SetReadDeadline(time.Now())
 			},
 		}
-		proxy.ServeHTTP(w, r.WithContext(flowCtx))
+		// Bound stalled guest request body uploads without interfering with
+		// bodyless streaming downloads or keep-alive idle periods.
+		if h.httpBodyIdleTimeout > 0 && (r.ContentLength != 0 || len(r.TransferEncoding) > 0) {
+			rc := http.NewResponseController(w)
+			br := &idleBodyReader{
+				ReadCloser: r.Body,
+				rc:         rc,
+				idle:       h.httpBodyIdleTimeout,
+				onAbort:    flow.closeFlow,
+			}
+			r.Body = br
+			defer func() {
+				if !br.aborted.Load() {
+					_ = rc.SetReadDeadline(time.Time{})
+				}
+			}()
+		}
+		// Preserve http.ServerContextKey (required so ReverseProxy aborts truncated
+		// responses with http.ErrAbortHandler instead of writing a clean chunked EOF)
+		// while detaching from net/http's guest-EOF half-close cancellation and
+		// propagating flowCtx cancellation (revocation, shutdown, guest RST).
+		proxyCtx, proxyCancel := context.WithCancel(context.WithoutCancel(r.Context()))
+		defer proxyCancel()
+		stopWatch := context.AfterFunc(flowCtx, proxyCancel)
+		defer stopWatch()
+		proxy.ServeHTTP(w, r.WithContext(proxyCtx))
 	})
 
 	srv := &http.Server{
@@ -323,6 +359,7 @@ func (h *EgressHandler) proxyInspectedHTTP(
 // the upstream HTTP response still finishes normally.
 type disconnectAwareConn struct {
 	net.Conn
+	writeIdle    time.Duration
 	onDisconnect func()
 }
 
@@ -338,11 +375,74 @@ func (c *disconnectAwareConn) Read(p []byte) (int, error) {
 }
 
 func (c *disconnectAwareConn) Write(p []byte) (int, error) {
+	if c.writeIdle > 0 {
+		_ = c.Conn.SetWriteDeadline(time.Now().Add(c.writeIdle))
+	}
 	n, err := c.Conn.Write(p)
 	if err != nil {
 		c.onDisconnect()
 	}
 	return n, err
+}
+
+// idleTimeoutConn applies a rolling per-Read/Write inactivity deadline to an
+// upstream HTTP socket so mid-body stalls terminate promptly while progressing
+// streams remain unrestricted.
+type idleTimeoutConn struct {
+	net.Conn
+	idle time.Duration
+}
+
+func (c *idleTimeoutConn) Read(p []byte) (int, error) {
+	_ = c.Conn.SetReadDeadline(time.Now().Add(c.idle))
+	return c.Conn.Read(p)
+}
+
+func (c *idleTimeoutConn) Write(p []byte) (int, error) {
+	_ = c.Conn.SetWriteDeadline(time.Now().Add(c.idle))
+	return c.Conn.Write(p)
+}
+
+// idleBodyReader refreshes the guest socket read deadline before each request
+// body Read/Close so stalled uploads abort immediately without blocking
+// net/http's post-handler body drain, while clearing the deadline after EOF.
+type idleBodyReader struct {
+	io.ReadCloser
+	rc      *http.ResponseController
+	idle    time.Duration
+	onAbort func()
+	aborted atomic.Bool
+}
+
+func (r *idleBodyReader) Read(p []byte) (int, error) {
+	_ = r.rc.SetReadDeadline(time.Now().Add(r.idle))
+	n, err := r.ReadCloser.Read(p)
+	if errors.Is(err, io.EOF) {
+		_ = r.rc.SetReadDeadline(time.Time{})
+	} else if err != nil {
+		r.aborted.Store(true)
+		if r.onAbort != nil {
+			r.onAbort()
+		}
+	}
+	return n, err
+}
+
+func (r *idleBodyReader) Close() error {
+	if r.aborted.Load() {
+		return r.ReadCloser.Close()
+	}
+	_ = r.rc.SetReadDeadline(time.Now().Add(r.idle))
+	err := r.ReadCloser.Close()
+	if err != nil {
+		r.aborted.Store(true)
+		if r.onAbort != nil {
+			r.onAbort()
+		}
+		return err
+	}
+	_ = r.rc.SetReadDeadline(time.Time{})
+	return nil
 }
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)

@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -684,10 +685,11 @@ func TestEndToEndStdlibHTTPProxyKeepAliveSmugglingAndRevocation(t *testing.T) {
 	if err := h.engine.ApplyPolicy(PolicyConfig{DefaultEgress: "deny"}); err != nil {
 		t.Fatalf("ApplyPolicy revoke HTTP stream: %v", err)
 	}
-	_, err = io.ReadAll(r3.Body)
+	body, err := io.ReadAll(r3.Body)
 	if err == nil {
 		// Chunked stream aborted mid-body must fail with unexpected EOF or read error.
-		t.Fatal("expected aborted HTTP stream body read to return error")
+		t.Fatalf("expected aborted HTTP stream body read to return error (status=%q te=%v cl=%d hdr=%v body=%q)",
+			r3.Status, r3.TransferEncoding, r3.ContentLength, r3.Header, body)
 	}
 }
 
@@ -1832,4 +1834,470 @@ func TestDNSTCPConcurrentConnectionLimit(t *testing.T) {
 	if _, err := io.ReadFull(c3, lenBuf); err != nil {
 		t.Fatalf("expected c3 to succeed after c1 closed: %v", err)
 	}
+}
+
+func TestMixedDNSAnswersFallbackToL7InspectionOrderIndependent(t *testing.T) {
+	// Upstream HTTP server on loopback, dialed only for the inspected public IP.
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	defer upLn.Close()
+	upSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "l7-ok:"+r.Host)
+		}),
+	}
+	go func() { _ = upSrv.Serve(upLn) }()
+	defer upSrv.Close()
+
+	exemptIP := "93.184.216.10"
+	inspectedIP := "93.184.217.20"
+	privateIP := "10.0.0.1"
+
+	cases := []struct {
+		name  string
+		addrs []net.IPAddr
+	}{
+		{
+			name: "inspected_then_private_denied",
+			addrs: []net.IPAddr{
+				{IP: net.ParseIP(inspectedIP)},
+				{IP: net.ParseIP(privateIP)},
+			},
+		},
+		{
+			name: "exempt_refused_then_inspected",
+			addrs: []net.IPAddr{
+				{IP: net.ParseIP(exemptIP)},
+				{IP: net.ParseIP(inspectedIP)},
+			},
+		},
+		{
+			name: "inspected_then_exempt_refused",
+			addrs: []net.IPAddr{
+				{IP: net.ParseIP(inspectedIP)},
+				{IP: net.ParseIP(exemptIP)},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resolver := &stubResolver{addrs: map[string][]net.IPAddr{
+				"mixed.example": tc.addrs,
+			}}
+			h := newTestHarness(t, Config{
+				Policy: PolicyConfig{
+					DefaultEgress: "deny",
+					BlockPrivate:  boolPtr(true),
+					InspectSNI:    boolPtr(true),
+					Egress: []EgressRule{
+						{Action: "allow", CIDRs: []string{exemptIP + "/32"}, Ports: []int{80}, Protocol: "tcp"},
+						{Action: "allow", Domains: []string{"mixed.example"}, Ports: []int{80}, Protocol: "tcp"},
+					},
+				},
+			}, EngineOptions{
+				Resolver: resolver,
+				DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+					host, _, _ := net.SplitHostPort(address)
+					if host == exemptIP {
+						return nil, errors.New("connection refused")
+					}
+					if host == inspectedIP {
+						return (&net.Dialer{}).DialContext(ctx, "tcp", upLn.Addr().String())
+					}
+					return nil, fmt.Errorf("unexpected dial to %s", address)
+				},
+			})
+
+			fakeIP := h.resolveGuestA("mixed.example")
+			c, err := h.guestDialTCP(fakeIP, 80)
+			if err != nil {
+				t.Fatalf("guest dial mixed.example: %v", err)
+			}
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+			if _, err := io.WriteString(c, "GET / HTTP/1.1\r\nHost: mixed.example\r\nConnection: close\r\n\r\n"); err != nil {
+				t.Fatalf("write HTTP request: %v", err)
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+			if err != nil {
+				t.Fatalf("read HTTP response: %v", err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != 200 || string(body) != "l7-ok:mixed.example" {
+				t.Fatalf("unexpected response status=%d body=%q", resp.StatusCode, body)
+			}
+		})
+	}
+}
+
+func TestCrossDirectionForwardIDReconciliationAndInstanceIDDelete(t *testing.T) {
+	h := newTestHarness(t, Config{
+		Policy: PolicyConfig{DefaultEgress: "deny"},
+		Forwards: []ForwardSpec{
+			{
+				ID:        "hfwd-1",
+				Direction: ForwardGuestToHost,
+				Protocol:  "tcp",
+				HostAddr:  "127.0.0.1",
+				HostPort:  9001,
+				GuestAddr: "10.0.2.20",
+				GuestPort: 9001,
+			},
+		},
+	}, EngineOptions{})
+
+	initial := h.engine.ListForwards()
+	if len(initial) != 1 || initial[0].ID != "hfwd-1" || initial[0].InstanceID == "" {
+		t.Fatalf("unexpected initial forwards: %+v", initial)
+	}
+	origG2HInst := initial[0].InstanceID
+
+	// Reconcile with the same g2h forward omitted ID + a new anonymous h2g forward:
+	// the retained g2h forward must keep ID "hfwd-1" and its InstanceID while the
+	// new h2g forward allocates a distinct ID.
+	desiredForwards := []ForwardSpec{
+		{
+			Direction: ForwardGuestToHost,
+			Protocol:  "tcp",
+			HostAddr:  "127.0.0.1",
+			HostPort:  9001,
+			GuestAddr: "10.0.2.20",
+			GuestPort: 9001,
+		},
+		{
+			Direction: ForwardHostToGuest,
+			Protocol:  "tcp",
+			HostAddr:  "127.0.0.1",
+			HostPort:  0,
+			GuestPort: 8080,
+		},
+	}
+	if _, err := h.engine.ApplyState(StateUpdate{
+		Policy:   PolicyConfig{Generation: 2, DefaultEgress: "deny"},
+		Forwards: &desiredForwards,
+	}); err != nil {
+		t.Fatalf("ApplyState cross-direction reconcile: %v", err)
+	}
+
+	after := h.engine.ListForwards()
+	if len(after) != 2 {
+		t.Fatalf("expected 2 forwards after reconcile, got %+v", after)
+	}
+	var g2hSpec, h2gSpec ForwardSpec
+	for _, f := range after {
+		if f.Direction == ForwardGuestToHost {
+			g2hSpec = f
+		} else {
+			h2gSpec = f
+		}
+	}
+	if g2hSpec.ID != "hfwd-1" || g2hSpec.InstanceID != origG2HInst {
+		t.Fatalf("expected g2h forward to retain ID hfwd-1 and InstanceID %q, got %+v", origG2HInst, g2hSpec)
+	}
+	if h2gSpec.ID == "" || h2gSpec.ID == g2hSpec.ID || h2gSpec.InstanceID == "" {
+		t.Fatalf("expected distinct h2g forward ID/InstanceID, got %+v", h2gSpec)
+	}
+
+	// Remove and recreate h2g forward with the same ID: deleting with the stale
+	// InstanceID must return ErrForwardNotFound and keep the replacement alive.
+	oldH2GInst := h2gSpec.InstanceID
+	if err := h.engine.RemoveForwardIfInstance(h2gSpec.ID, oldH2GInst); err != nil {
+		t.Fatalf("remove matching InstanceID: %v", err)
+	}
+	recreated, err := h.engine.AddForward(ForwardSpec{
+		ID:        h2gSpec.ID,
+		Direction: ForwardHostToGuest,
+		Protocol:  "tcp",
+		HostAddr:  "127.0.0.1",
+		HostPort:  0,
+		GuestPort: 8080,
+	})
+	if err != nil {
+		t.Fatalf("recreate forward: %v", err)
+	}
+	if recreated.InstanceID == "" || recreated.InstanceID == oldH2GInst {
+		t.Fatalf("expected fresh InstanceID on recreation, old=%q new=%q", oldH2GInst, recreated.InstanceID)
+	}
+	if err := h.engine.RemoveForwardIfInstance(h2gSpec.ID, oldH2GInst); !errors.Is(err, ErrForwardNotFound) {
+		t.Fatalf("expected ErrForwardNotFound for stale InstanceID, got %v", err)
+	}
+	if len(h.engine.ListForwards()) != 2 {
+		t.Fatalf("stale InstanceID delete must leave replacement forward intact: %+v", h.engine.ListForwards())
+	}
+	if err := h.engine.RemoveForwardIfInstance(h2gSpec.ID, recreated.InstanceID); err != nil {
+		t.Fatalf("expected matching InstanceID delete to succeed, got %v", err)
+	}
+}
+
+type terminalAcceptListener struct {
+	yielded atomic.Bool
+	conn    net.Conn
+	release chan struct{}
+}
+
+func (l *terminalAcceptListener) Accept() (net.Conn, error) {
+	if l.yielded.CompareAndSwap(false, true) {
+		return l.conn, nil
+	}
+	<-l.release
+	return nil, syscall.EBADF
+}
+func (l *terminalAcceptListener) Close() error { return nil }
+func (l *terminalAcceptListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
+}
+
+func TestIngressTerminalAcceptErrorClosesActiveConnections(t *testing.T) {
+	h := newTestHarness(t, Config{
+		Policy: PolicyConfig{DefaultIngress: "allow", DefaultEgress: "deny"},
+	}, EngineOptions{})
+
+	guestLn, err := h.guestListenTCP(4321)
+	if err != nil {
+		t.Fatalf("guest listen tcp: %v", err)
+	}
+	defer guestLn.Close()
+	go func() {
+		c, err := guestLn.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = io.Copy(io.Discard, c)
+	}()
+
+	clientSide, serverSide := net.Pipe()
+	defer clientSide.Close()
+
+	ln := &terminalAcceptListener{conn: serverSide, release: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	entry := &activeIngressForward{
+		spec: ForwardSpec{
+			ID:         "term-ebadf",
+			InstanceID: "hi-999",
+			Direction:  ForwardHostToGuest,
+			Protocol:   "tcp",
+			HostAddr:   "127.0.0.1",
+			HostPort:   12345,
+			GuestAddr:  DefaultGuestIP,
+			GuestPort:  4321,
+		},
+		guestIP: h.engine.Ingress.guestIP,
+		hostIP:  netip.MustParseAddr("127.0.0.1"),
+		tcpLn:   ln,
+		tcpSem:  make(chan struct{}, 4),
+		ctx:     ctx,
+		cancel:  cancel,
+	}
+	h.engine.Ingress.mu.Lock()
+	h.engine.Ingress.userByID[entry.spec.ID] = entry
+	h.engine.Ingress.mu.Unlock()
+	h.engine.Ingress.startLoops(entry)
+
+	// Wait until the accepted connection is tracked on entry.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		entry.mu.Lock()
+		n := len(entry.tcpConns)
+		entry.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Trigger terminal EBADF on Accept; active hostConn must be closed immediately.
+	close(ln.release)
+	_ = clientSide.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 1)
+	if _, err := clientSide.Read(buf); err == nil {
+		t.Fatal("expected established connection to close on terminal EBADF")
+	}
+	entry.wg.Wait()
+	if len(h.engine.Ingress.List()) != 0 {
+		t.Fatalf("expected failed forward to be removed from userByID, got %+v", h.engine.Ingress.List())
+	}
+}
+
+func TestHTTPProxyBodyIdleTimeouts(t *testing.T) {
+	stalledDownstreamRelease := make(chan struct{})
+	defer close(stalledDownstreamRelease)
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	defer upLn.Close()
+	upSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/stall-resp" {
+				w.Header().Set("Content-Type", "text/plain")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "chunk-1\n")
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				select {
+				case <-stalledDownstreamRelease:
+				case <-r.Context().Done():
+				}
+				return
+			}
+			_, _ = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusOK)
+		}),
+	}
+	go func() { _ = upSrv.Serve(upLn) }()
+	defer upSrv.Close()
+
+	h := newTestHarness(t, Config{
+		Policy: PolicyConfig{
+			DefaultEgress: "deny",
+			InspectSNI:    boolPtr(true),
+			Egress: []EgressRule{
+				{Action: "allow", Domains: []string{"slow.example"}, Ports: []int{80}, Protocol: "tcp"},
+			},
+		},
+		MaxTCPEgressFlows: 1,
+	}, EngineOptions{
+		Resolver: &stubResolver{addrs: map[string][]net.IPAddr{
+			"slow.example": {{IP: net.ParseIP("93.184.216.34")}},
+		}},
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", upLn.Addr().String())
+		},
+	})
+	h.engine.Egress.httpBodyIdleTimeout = 150 * time.Millisecond
+	fakeIP := h.resolveGuestA("slow.example")
+
+	// Subtest 1: Stalled upstream mid-body response times out and frees the single TCP slot.
+	c1, err := h.guestDialTCP(fakeIP, 80)
+	if err != nil {
+		t.Fatalf("dial stall-resp: %v", err)
+	}
+	_ = c1.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.WriteString(c1, "GET /stall-resp HTTP/1.1\r\nHost: slow.example\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatalf("write stall-resp: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(c1), nil)
+	if err != nil {
+		t.Fatalf("read stall-resp headers: %v", err)
+	}
+	_, bodyErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	_ = c1.Close()
+	if bodyErr == nil {
+		t.Fatal("expected stalled mid-body response to abort with read error")
+	}
+
+	// Subtest 2: Stalled guest upload times out and frees the single TCP slot.
+	c2, err := h.guestDialTCP(fakeIP, 80)
+	if err != nil {
+		t.Fatalf("dial stall-upload: %v", err)
+	}
+	if _, err := io.WriteString(c2, "POST /upload HTTP/1.1\r\nHost: slow.example\r\nContent-Length: 1000\r\n\r\nhello"); err != nil {
+		t.Fatalf("write partial upload: %v", err)
+	}
+	// Wait until the single TCP flow slot becomes free again.
+	slotFreed := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(h.engine.Egress.tcpSem) == 0 {
+			slotFreed = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	_ = c2.Close()
+	if !slotFreed {
+		t.Fatal("expected stalled guest upload to time out and release TCP egress slot")
+	}
+}
+
+type deadlineTrackingConn struct {
+	net.Conn
+	readErr       error
+	blockWrites   bool
+	writeDeadline atomic.Int64
+}
+
+func (c *deadlineTrackingConn) Read(p []byte) (int, error) {
+	if c.readErr != nil {
+		return 0, c.readErr
+	}
+	return c.Conn.Read(p)
+}
+
+func (c *deadlineTrackingConn) Write(p []byte) (int, error) {
+	if c.blockWrites {
+		dl := time.Unix(0, c.writeDeadline.Load())
+		if !dl.IsZero() {
+			time.Sleep(time.Until(dl))
+			return 0, context.DeadlineExceeded
+		}
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *deadlineTrackingConn) SetWriteDeadline(t time.Time) error {
+	c.writeDeadline.Store(t.UnixNano())
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func TestSpliceErrorClosesPeerUDPWriteDeadlineAndDNSWriteTimeout(t *testing.T) {
+	// 1. spliceBidirectional closes both ends immediately on non-EOF error.
+	a1, a2 := net.Pipe()
+	b1, b2 := net.Pipe()
+	defer a2.Close()
+	defer b2.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		spliceBidirectional(&deadlineTrackingConn{Conn: a1, readErr: errors.New("boom")}, b1)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("spliceBidirectional hung instead of closing peer on Read error")
+	}
+
+	// 2. proxyUDPSession sets write deadline so blocked UDP writes time out promptly.
+	ua1, ua2 := net.Pipe()
+	ub1, ub2 := net.Pipe()
+	defer ua2.Close()
+	defer ub2.Close()
+	blockedDst := &deadlineTrackingConn{Conn: ub1, blockWrites: true}
+	udpDone := make(chan struct{})
+	go func() {
+		defer close(udpDone)
+		proxyUDPSession(ua1, blockedDst, 80*time.Millisecond)
+	}()
+	_, _ = ua2.Write([]byte("pkt"))
+	select {
+	case <-udpDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("proxyUDPSession did not time out blocked UDP write")
+	}
+	if blockedDst.writeDeadline.Load() == 0 {
+		t.Fatal("expected proxyUDPSession to set write deadline on dst")
+	}
+
+	// 3. writeTimeoutConn sets write deadline on TCP DNS writes.
+	dc1, dc2 := net.Pipe()
+	defer dc2.Close()
+	tracker := &deadlineTrackingConn{Conn: dc1}
+	wrapped := &writeTimeoutConn{Conn: tracker, timeout: 500 * time.Millisecond}
+	go func() { _, _ = io.Copy(io.Discard, dc2) }()
+	if _, err := wrapped.Write([]byte("dns")); err != nil {
+		t.Fatalf("writeTimeoutConn Write: %v", err)
+	}
+	if tracker.writeDeadline.Load() == 0 {
+		t.Fatal("expected writeTimeoutConn to set write deadline before Write")
+	}
+	_ = wrapped.Close()
 }

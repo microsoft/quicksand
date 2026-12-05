@@ -38,6 +38,7 @@ from quicksand_core._types import ResolvedImage, SaveManifest
 from quicksand_core.host import Accelerator
 from quicksand_core.host.netstack import (
     HostNetStack,
+    NetStackClient,
     NetStackEndpoint,
     NetStackHTTPError,
     _serialize_forward,
@@ -1613,5 +1614,115 @@ class TestHostNetStackLive:
                     pytest.fail("body must not run when __aenter__ raises")
             monkeypatch.setattr(stack._client, "add_forward", real_add_fwd)
             assert await sb.network.forwards.list() == []
+        finally:
+            stack.stop()
+
+    @pytest.mark.asyncio
+    async def test_round4_conflict_no_rollback_double_fault_and_instance_id(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        binary = _require_net_binary()
+        sb = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work", binary_path=binary)
+        stack.start()
+        try:
+            sb._netstack = stack
+            sb._is_running = True
+            monkeypatch.setattr(type(sb._process_manager), "is_running", property(lambda _s: True))
+            assert stack._client is not None
+            other_client = NetStackClient(
+                stack._client.base_url.removeprefix("http://"), stack._token
+            )
+
+            # 1. A 409 conflict on scoped prepend_rule must NOT roll back the competing winner.
+            winner_rule = Egress.allow("winner.example", ports=443)
+            await other_client.put_state(NetworkPolicy([winner_rule]), generation=2)
+            with pytest.raises(NetStackHTTPError) as exc_info:
+                async with sb.network.egress.allow("loser.example", ports=443):
+                    pytest.fail("body must not execute on 409")
+            assert exc_info.value.status_code == 409
+            snap = await other_client.get_state()
+            assert snap.policy.egress == (winner_rule,)
+            await sb.network.refresh()
+            assert await sb.network.egress.list() == [winner_rule]
+
+            # 2. Consecutive transport failures during scoped rule & forward rollback retain
+            #    the pending rollback and drain it on the next refresh().
+            real_put = stack._client.put_state
+            real_get = stack._client.get_state
+
+            async def _commit_and_drop_put(policy, *, generation, forwards=None):
+                await real_put(policy, generation=generation, forwards=forwards)
+                raise httpx.ReadError("drop 1: put ack lost")
+
+            async def _drop_get():
+                raise httpx.ReadError("drop 2: immediate rollback get_state failed")
+
+            monkeypatch.setattr(stack._client, "put_state", _commit_and_drop_put)
+            monkeypatch.setattr(stack._client, "get_state", _drop_get)
+            with pytest.raises(httpx.ReadError):
+                async with sb.network.egress.allow("sticky-leak.example", ports=443):
+                    pytest.fail("body must not execute on transport error")
+            with pytest.raises(RuntimeError, match="uncertain"):
+                _ = sb.network.policy
+
+            monkeypatch.setattr(stack._client, "put_state", real_put)
+            monkeypatch.setattr(stack._client, "get_state", real_get)
+            await sb.network.refresh()
+            assert await sb.network.egress.list() == [winner_rule]
+
+            real_add = stack._client.add_forward
+            real_remove = stack._client.remove_forward
+
+            async def _commit_and_drop_add(fwd):
+                await real_add(fwd)
+                raise httpx.ReadError("drop 1: add_forward ack lost")
+
+            async def _drop_remove(fid, *, instance_id=None):
+                raise httpx.ReadError("drop 2: immediate rollback delete failed")
+
+            monkeypatch.setattr(stack._client, "add_forward", _commit_and_drop_add)
+            monkeypatch.setattr(stack._client, "remove_forward", _drop_remove)
+            with pytest.raises(httpx.ReadError):
+                async with sb.network.forwards.add(Forward(Host(0), Guest(8091))):
+                    pytest.fail("body must not execute on transport error")
+
+            monkeypatch.setattr(stack._client, "add_forward", real_add)
+            monkeypatch.setattr(stack._client, "remove_forward", real_remove)
+            assert await sb.network.forwards.list() == []
+
+            # 3. Lost forwards.clear() ack inside an active scope preserves outer rule tokens.
+            async with sb.network.egress.allow("outer-scope.example", ports=443):
+                await sb.network.forwards.add(Forward(Host(0), Guest(8092), id="tmp"))
+
+                async def _commit_and_drop_clear(policy, *, generation, forwards=None):
+                    await real_put(policy, generation=generation, forwards=forwards)
+                    raise httpx.ReadError("lost clear_forwards ack")
+
+                monkeypatch.setattr(stack._client, "put_state", _commit_and_drop_clear)
+                with pytest.raises(httpx.ReadError):
+                    await sb.network.forwards.clear()
+                monkeypatch.setattr(stack._client, "put_state", real_put)
+            assert await sb.network.egress.list() == [winner_rule]
+
+            # 4. Sidecar-issued instance_id prevents a stale binding from closing an
+            #    identically configured replacement created by another control client.
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind(("127.0.0.1", 0))
+                shared_port = probe.getsockname()[1]
+            spec = Forward(Host("127.0.0.1", shared_port), Guest(8093), id="shared")
+            b1 = await sb.network.forwards.add(spec)
+            assert isinstance(b1._token, str) and b1._token
+
+            await other_client.remove_forward("shared")
+            b2 = await other_client.add_forward(spec)
+            assert isinstance(b2._token, str) and b2._token != b1._token
+
+            # Closing stale b1 must NOT remove b2 even though ports & ID are identical!
+            await b1.close()
+            live = await other_client.list_forwards()
+            assert len(live) == 1 and live[0].id == "shared" and live[0]._token == b2._token
+            await other_client.remove_forward("shared", instance_id=b2._token)
+            assert await other_client.list_forwards() == []
         finally:
             stack.stop()

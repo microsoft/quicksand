@@ -31,6 +31,7 @@ const (
 	maxHTTPResponseHeaderBytes       = 64 << 10
 	httpKeepAliveTimeout             = 60 * time.Second
 	defaultHTTPResponseHeaderTimeout = 60 * time.Second
+	defaultHTTPBodyIdleTimeout       = 60 * time.Second
 	defaultExpectContinueWait        = 1 * time.Second
 )
 
@@ -168,6 +169,7 @@ type EgressHandler struct {
 
 	upstreamDialTimeout       time.Duration
 	httpResponseHeaderTimeout time.Duration
+	httpBodyIdleTimeout       time.Duration
 	expectContinueTimeout     time.Duration
 
 	flowsMu sync.Mutex
@@ -221,6 +223,7 @@ func NewEgressHandler(
 		udpSem:                    make(chan struct{}, maxUDPFlows),
 		upstreamDialTimeout:       defaultDialTimeout,
 		httpResponseHeaderTimeout: defaultHTTPResponseHeaderTimeout,
+		httpBodyIdleTimeout:       defaultHTTPBodyIdleTimeout,
 		expectContinueTimeout:     defaultExpectContinueWait,
 		flows:                     make(map[*activeFlow]struct{}),
 	}
@@ -532,7 +535,7 @@ func (h *EgressHandler) serveTCPFlow(
 		h.unregisterFlow(flow)
 		flow.closeFlow()
 		flowCancel()
-		if !(reason == errMissingL7InspectionReason && domDec.Allowed) {
+		if !(errors.Is(err, errMissingL7Inspection) && domDec.Allowed) {
 			h.policy.RecordEvent(NetworkEvent{
 				Direction: "egress",
 				Protocol:  "tcp",
@@ -1037,14 +1040,19 @@ func acceptGuestTCP(r *tcp.ForwarderRequest, complete func(bool)) (*gonet.TCPCon
 }
 
 // spliceBidirectional copies data in both directions between a and b, using
-// half-close (CloseWrite) when supported and ensuring both ends close on return.
+// half-close (CloseWrite) on clean EOF and closing both ends immediately on
+// any relay error so the peer copy does not stall holding a flow slot.
 func spliceBidirectional(a, b net.Conn) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 
 	copyOne := func(dst, src net.Conn) {
 		defer wg.Done()
-		_, _ = io.Copy(dst, src)
+		if _, err := io.Copy(dst, src); err != nil {
+			_ = dst.Close()
+			_ = src.Close()
+			return
+		}
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		} else {
@@ -1071,7 +1079,9 @@ func proxyUDPSession(a, b net.Conn, idle time.Duration) {
 			_ = src.SetReadDeadline(time.Now().Add(idle))
 			n, err := src.Read(buf)
 			if n > 0 {
-				_ = dst.SetReadDeadline(time.Now().Add(idle))
+				deadline := time.Now().Add(idle)
+				_ = dst.SetReadDeadline(deadline)
+				_ = dst.SetWriteDeadline(deadline)
 				if _, werr := dst.Write(buf[:n]); werr != nil {
 					break
 				}

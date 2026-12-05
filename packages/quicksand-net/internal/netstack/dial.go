@@ -8,11 +8,14 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 const errMissingL7InspectionReason = "missing required L7 SNI/Host inspection"
+
+var errMissingL7Inspection = errors.New(errMissingL7InspectionReason)
 
 type dialCandidate struct {
 	ip   netip.Addr // unmapped, unzoned IP for policy/CIDR/NAT64 checks
@@ -125,6 +128,7 @@ func (h *EgressHandler) dialDomainSafe(
 	inspected bool,
 	l7Host string,
 ) (net.Conn, netip.Addr, string, error) {
+	var sawMissingL7 atomic.Bool
 	authorizeIP := func(ip netip.Addr, nat64Known bool) (string, bool) {
 		if !nat64Known && needsNAT64Probe(ip) {
 			return "NAT64 prefix discovery failed for IPv6 candidate", false
@@ -141,16 +145,28 @@ func (h *EgressHandler) dialDomainSafe(
 				return "UDP/QUIC on port 80/443 denied while inspect_sni is enabled", false
 			}
 			if proto == "tcp" && (port == 80 || port == 443) && (!inspected || l7Host != domain) {
+				sawMissingL7.Store(true)
 				return errMissingL7InspectionReason, false
 			}
 		}
 		return dec.Reason, true
 	}
 
+	var (
+		conn   net.Conn
+		ip     netip.Addr
+		reason string
+		err    error
+	)
 	if h.useStdlibDialer {
-		return h.dialDomainStdlib(ctx, flow, proto, domain, port, authorizeIP)
+		conn, ip, reason, err = h.dialDomainStdlib(ctx, flow, proto, domain, port, authorizeIP)
+	} else {
+		conn, ip, reason, err = h.dialDomainCustom(ctx, flow, proto, domain, port, authorizeIP)
 	}
-	return h.dialDomainCustom(ctx, flow, proto, domain, port, authorizeIP)
+	if err != nil && sawMissingL7.Load() {
+		err = fmt.Errorf("%w: %w", errMissingL7Inspection, err)
+	}
+	return conn, ip, reason, err
 }
 
 func (h *EgressHandler) dialDomainStdlib(

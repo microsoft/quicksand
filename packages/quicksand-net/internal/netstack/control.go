@@ -184,7 +184,8 @@ func (c *ControlServer) handleRemoveForward(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusBadRequest, "missing forward id")
 		return
 	}
-	if err := c.engine.RemoveForward(id); err != nil {
+	instanceID := r.URL.Query().Get("instance_id")
+	if err := c.engine.RemoveForwardIfInstance(id, instanceID); err != nil {
 		writeEngineError(w, err)
 		return
 	}

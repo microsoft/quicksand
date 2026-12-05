@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -69,6 +70,23 @@ class NetStackSnapshot:
     generation: int
     policy: NetworkPolicy
     forwards: tuple[ForwardBinding, ...]
+
+
+@dataclass(frozen=True)
+class _PendingRuleRollback:
+    """Deferred rollback for an ambiguous scoped ``PUT /state``."""
+
+    expected_gen: int
+    attempted_policy: NetworkPolicy
+    prev_policy: NetworkPolicy
+    prev_tokens: tuple[object, ...]
+
+
+@dataclass(frozen=True)
+class _PendingForwardRollback:
+    """Deferred rollback for an ambiguous scoped ``POST /forwards``."""
+
+    forward_id: str
 
 
 class NetStackHTTPError(RuntimeError):
@@ -184,7 +202,7 @@ def _deserialize_forward(raw: dict[str, Any]) -> ForwardBinding:
     """Deserialize ``quicksand-net`` ``ForwardSpec`` JSON into :class:`ForwardBinding`."""
     direction = raw.get("direction") or "host_to_guest"
     protocol = raw.get("protocol") or "tcp"
-    return ForwardBinding(
+    binding = ForwardBinding(
         id=str(raw["id"]),
         direction=direction,
         protocol=protocol,
@@ -193,6 +211,10 @@ def _deserialize_forward(raw: dict[str, Any]) -> ForwardBinding:
         guest_address=str(raw.get("guest_address") or ""),
         guest_port=int(raw["guest_port"]),
     )
+    instance_id = raw.get("instance_id")
+    if isinstance(instance_id, str) and instance_id:
+        binding._token = instance_id
+    return binding
 
 
 def _deserialize_snapshot(raw: Any) -> NetStackSnapshot:
@@ -617,9 +639,12 @@ class NetStackClient:
             raise RuntimeError(f"Unexpected POST /forwards payload: {data!r}")
         return _deserialize_forward(data)
 
-    async def remove_forward(self, forward_id: str) -> None:
+    async def remove_forward(self, forward_id: str, *, instance_id: str | None = None) -> None:
         encoded = urllib.parse.quote(forward_id, safe="")
-        await self._request("DELETE", f"/forwards/{encoded}")
+        path = f"/forwards/{encoded}"
+        if instance_id:
+            path = f"{path}?instance_id={urllib.parse.quote(instance_id, safe='')}"
+        await self._request("DELETE", path)
 
     async def get_events(self, *, since: int = 0) -> list[NetworkEvent]:
         path = f"/events?since={since}" if since > 0 else "/events"
@@ -663,6 +688,8 @@ class HostNetStack:
         self._forwards: tuple[ForwardBinding, ...] = ()
         self._forward_tokens: dict[str, object] = {}
         self._rule_tokens: list[object] = [object() for _ in self._policy.rules]
+        self._inflight_put: tuple[int, NetworkPolicy, list[object]] | None = None
+        self._pending_rollbacks: deque[_PendingRuleRollback | _PendingForwardRollback] = deque()
         self._needs_sync = False
 
     @property
@@ -752,11 +779,14 @@ class HostNetStack:
         next_tokens: dict[str, object] = {}
         reconciled: list[ForwardBinding] = []
         for binding in forwards:
-            prev = prev_by_id.get(binding.id)
-            if prev is not None and prev == binding and binding.id in self._forward_tokens:
-                tok = self._forward_tokens[binding.id]
+            if isinstance(binding._token, str) and binding._token:
+                tok: object = binding._token
             else:
-                tok = object()
+                prev = prev_by_id.get(binding.id)
+                if prev is not None and prev == binding and binding.id in self._forward_tokens:
+                    tok = self._forward_tokens[binding.id]
+                else:
+                    tok = object()
             next_tokens[binding.id] = tok
             reconciled.append(self._attach_forward_token(binding, tok))
         self._forward_tokens = next_tokens
@@ -769,6 +799,8 @@ class HostNetStack:
         endpoint, control_addr, ready = self._process.start(cfg, timeout=timeout)
         self._client = NetStackClient(control_addr, self._token)
         self._generation = 1
+        self._inflight_put = None
+        self._pending_rollbacks.clear()
         self._needs_sync = False
         raw_forwards = ready.get("forwards")
         if isinstance(raw_forwards, list):
@@ -782,6 +814,9 @@ class HostNetStack:
         self._client = None
         self._forwards = ()
         self._forward_tokens = {}
+        self._inflight_put = None
+        self._pending_rollbacks.clear()
+        self._needs_sync = False
         self._process.stop()
 
     def authorize_qemu_peer(self, pid: int, *, timeout: float = 5.0) -> None:
@@ -797,18 +832,36 @@ class HostNetStack:
     ) -> NetStackSnapshot:
         prev_policy = self._policy
         prev_generation = self._generation
-        candidate = preferred_policy if preferred_policy is not None else prev_policy
+        inflight = self._inflight_put
+        self._inflight_put = None
+
+        adopted_tokens: list[object] | None = None
+        if preferred_policy is not None:
+            candidate = preferred_policy
+            if (
+                rule_tokens is not None
+                and _policy_equivalent(candidate, snap.policy)
+                and len(rule_tokens) == len(candidate.rules)
+            ):
+                adopted_tokens = list(rule_tokens)
+        elif (
+            inflight is not None
+            and snap.generation == inflight[0]
+            and _policy_equivalent(inflight[1], snap.policy)
+            and len(inflight[2]) == len(inflight[1].rules)
+        ):
+            candidate = inflight[1]
+            adopted_tokens = list(inflight[2])
+        else:
+            candidate = prev_policy
+
         adopted_policy = candidate if _policy_equivalent(candidate, snap.policy) else snap.policy
         self._policy = adopted_policy
         self._generation = snap.generation
         self._reconcile_forwards(snap.forwards)
-        self._needs_sync = False
-        if (
-            rule_tokens is not None
-            and adopted_policy is preferred_policy
-            and len(rule_tokens) == len(adopted_policy.rules)
-        ):
-            self._rule_tokens = list(rule_tokens)
+        self._needs_sync = bool(self._pending_rollbacks)
+        if adopted_tokens is not None and adopted_policy is candidate:
+            self._rule_tokens = adopted_tokens
         elif (
             preferred_policy is None
             and snap.generation == prev_generation
@@ -825,12 +878,67 @@ class HostNetStack:
             forwards=self._forwards,
         )
 
+    async def _drain_pending_rollbacks_locked(self) -> None:
+        """Complete any deferred scoped rollbacks before exposing or mutating state."""
+        while self._pending_rollbacks:
+            rb = self._pending_rollbacks[0]
+            if isinstance(rb, _PendingRuleRollback):
+                snap = await self._require_client().get_state()
+                if snap.generation == rb.expected_gen and _policy_equivalent(
+                    snap.policy, rb.attempted_policy
+                ):
+                    undo_gen = snap.generation + 1
+                    self._inflight_put = (undo_gen, rb.prev_policy, list(rb.prev_tokens))
+                    try:
+                        reverted = await self._require_client().put_state(
+                            rb.prev_policy, generation=undo_gen
+                        )
+                    except NetStackHTTPError as exc:
+                        if exc.status_code == 409:
+                            self._inflight_put = None
+                            self._pending_rollbacks.popleft()
+                            self._needs_sync = True
+                            continue
+                        if exc.status_code < 500:
+                            self._inflight_put = None
+                            self._pending_rollbacks.popleft()
+                        self._needs_sync = True
+                        raise
+                    except BaseException:
+                        self._needs_sync = True
+                        raise
+                    self._pending_rollbacks.popleft()
+                    self._adopt_snapshot(
+                        reverted,
+                        preferred_policy=rb.prev_policy,
+                        rule_tokens=rb.prev_tokens,
+                    )
+                else:
+                    self._pending_rollbacks.popleft()
+                    if not self._pending_rollbacks:
+                        self._adopt_snapshot(snap)
+            else:
+                try:
+                    await self._require_client().remove_forward(rb.forward_id)
+                except NetStackHTTPError as exc:
+                    if exc.status_code != 404:
+                        self._needs_sync = True
+                        raise
+                except BaseException:
+                    self._needs_sync = True
+                    raise
+                self._pending_rollbacks.popleft()
+                if not self._pending_rollbacks:
+                    snap = await self._require_client().get_state()
+                    self._adopt_snapshot(snap)
+
     async def _sync_from_sidecar_locked(self) -> NetStackSnapshot:
+        await self._drain_pending_rollbacks_locked()
         snap = await self._require_client().get_state()
         return self._adopt_snapshot(snap)
 
     async def _sync_if_needed_locked(self) -> None:
-        if self._needs_sync:
+        if self._needs_sync or self._pending_rollbacks:
             await self._sync_from_sidecar_locked()
 
     async def refresh(self) -> NetStackSnapshot:
@@ -855,11 +963,16 @@ class HostNetStack:
         rule_tokens: Sequence[object] | None = None,
     ) -> NetStackSnapshot:
         next_gen = self._generation + 1
+        self._inflight_put = (
+            (next_gen, policy, list(rule_tokens)) if rule_tokens is not None else None
+        )
         try:
             snap = await self._require_client().put_state(
                 policy, generation=next_gen, forwards=forwards
             )
         except NetStackHTTPError as exc:
+            if exc.status_code < 500:
+                self._inflight_put = None
             if exc.status_code == 409 or exc.status_code >= 500:
                 self._needs_sync = True
             raise
@@ -887,38 +1000,6 @@ class HostNetStack:
             snap = await self._put_state_locked(updated)
             return snap.policy
 
-    async def _rollback_ambiguous_prepend_locked(
-        self,
-        expected_gen: int,
-        prev_policy: NetworkPolicy,
-        prev_tokens: list[object],
-    ) -> None:
-        """Reconcile after an ambiguous scoped PUT /state; undo if our exact gen committed."""
-        try:
-            snap = await self._require_client().get_state()
-        except BaseException:
-            return
-        if snap.generation == expected_gen:
-            self._generation = snap.generation
-            self._policy = snap.policy
-            self._reconcile_forwards(snap.forwards)
-            try:
-                await self._put_state_locked(prev_policy, rule_tokens=prev_tokens)
-            except BaseException:
-                self._needs_sync = True
-        else:
-            self._adopt_snapshot(snap)
-
-    async def _rollback_ambiguous_forward_locked(self, forward_id: str) -> None:
-        """Reconcile after an ambiguous scoped POST /forwards; delete if committed."""
-        with contextlib.suppress(BaseException):
-            try:
-                await self._require_client().remove_forward(forward_id)
-            except NetStackHTTPError as exc:
-                if exc.status_code != 404:
-                    return
-            await self._sync_from_sidecar_locked()
-
     async def prepend_rule(
         self,
         rule: Egress | Ingress,
@@ -935,11 +1016,20 @@ class HostNetStack:
             updated = prev_policy.model_copy(update={"rules": (rule, *prev_policy.rules)})
             try:
                 await self._put_state_locked(updated, rule_tokens=[token, *prev_tokens])
-            except BaseException:
-                if rollback_on_error and self._needs_sync:
-                    await self._rollback_ambiguous_prepend_locked(
-                        expected_gen, prev_policy, prev_tokens
+            except BaseException as exc:
+                ambiguous = not (isinstance(exc, NetStackHTTPError) and exc.status_code < 500)
+                if rollback_on_error and ambiguous:
+                    self._inflight_put = None
+                    self._pending_rollbacks.append(
+                        _PendingRuleRollback(
+                            expected_gen=expected_gen,
+                            attempted_policy=updated,
+                            prev_policy=prev_policy,
+                            prev_tokens=tuple(prev_tokens),
+                        )
                     )
+                    with contextlib.suppress(BaseException):
+                        await self._drain_pending_rollbacks_locked()
                 raise
             return token
 
@@ -1011,20 +1101,21 @@ class HostNetStack:
             except NetStackHTTPError as exc:
                 if exc.status_code >= 500:
                     self._needs_sync = True
-                if (
-                    rollback_on_error
-                    and self._needs_sync
-                    and wire_forward.id
-                    and not existed_before
-                ):
-                    await self._rollback_ambiguous_forward_locked(wire_forward.id)
+                    if rollback_on_error and wire_forward.id and not existed_before:
+                        self._pending_rollbacks.append(_PendingForwardRollback(wire_forward.id))
+                        with contextlib.suppress(BaseException):
+                            await self._drain_pending_rollbacks_locked()
                 raise
             except BaseException:
                 self._needs_sync = True
                 if rollback_on_error and wire_forward.id and not existed_before:
-                    await self._rollback_ambiguous_forward_locked(wire_forward.id)
+                    self._pending_rollbacks.append(_PendingForwardRollback(wire_forward.id))
+                    with contextlib.suppress(BaseException):
+                        await self._drain_pending_rollbacks_locked()
                 raise
-            tok = object()
+            tok: object = (
+                binding._token if isinstance(binding._token, str) and binding._token else object()
+            )
             self._forward_tokens[binding.id] = tok
             tagged = self._attach_forward_token(binding, tok)
             self._forwards = tuple(
@@ -1067,16 +1158,22 @@ class HostNetStack:
         rid = validate_forward_id(forward_id)
         async with self._control_lock:
             await self._sync_if_needed_locked()
-            if token is not None and self._forward_tokens.get(rid) is not token:
+            if token is not None and self._forward_tokens.get(rid) != token:
                 if missing_ok:
                     return False
                 raise KeyError(rid)
+            instance_id = token if isinstance(token, str) and token else None
             try:
-                await self._require_client().remove_forward(rid)
+                await self._require_client().remove_forward(rid, instance_id=instance_id)
             except NetStackHTTPError as exc:
                 if exc.status_code == 404:
-                    self._forward_tokens.pop(rid, None)
-                    self._forwards = tuple(f for f in self._forwards if f.id != rid)
+                    if instance_id is None or self._forward_tokens.get(rid) == instance_id:
+                        self._forward_tokens.pop(rid, None)
+                        self._forwards = tuple(f for f in self._forwards if f.id != rid)
+                    if instance_id is not None:
+                        with contextlib.suppress(BaseException):
+                            forwards = await self._require_client().list_forwards()
+                            self._reconcile_forwards(forwards)
                     if missing_ok:
                         return False
                     raise KeyError(rid) from exc
@@ -1099,6 +1196,7 @@ class HostNetStack:
     async def list_forwards(self) -> list[ForwardBinding]:
         """List active user forwards from ``quicksand-net``."""
         async with self._control_lock:
+            await self._drain_pending_rollbacks_locked()
             forwards = await self._require_client().list_forwards()
             return list(self._reconcile_forwards(forwards))
 

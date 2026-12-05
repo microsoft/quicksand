@@ -121,7 +121,10 @@ func StartDNSServer(
 		return nil, fmt.Errorf("start UDP DNS server: %w", err)
 	}
 
-	limitedTCPLn := netutil.LimitListener(tcpLn, maxWorkers)
+	limitedTCPLn := &writeTimeoutListener{
+		Listener: netutil.LimitListener(tcpLn, maxWorkers),
+		timeout:  dnsTCPTimeout,
+	}
 	srv.tcpLn = limitedTCPLn
 
 	tcpReady := make(chan struct{})
@@ -604,6 +607,31 @@ func splitTXTStrings(s string) []string {
 		chunks = append(chunks, s)
 	}
 	return chunks
+}
+
+// writeTimeoutListener wraps accepted TCP DNS connections so every Write has a
+// bounded deadline (miekg/dns does not apply Server.WriteTimeout on TCP).
+type writeTimeoutListener struct {
+	net.Listener
+	timeout time.Duration
+}
+
+func (l *writeTimeoutListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &writeTimeoutConn{Conn: c, timeout: l.timeout}, nil
+}
+
+type writeTimeoutConn struct {
+	net.Conn
+	timeout time.Duration
+}
+
+func (c *writeTimeoutConn) Write(p []byte) (int, error) {
+	_ = c.Conn.SetWriteDeadline(time.Now().Add(c.timeout))
+	return c.Conn.Write(p)
 }
 
 func parseReverseDNSName(domain string) (string, bool) {
