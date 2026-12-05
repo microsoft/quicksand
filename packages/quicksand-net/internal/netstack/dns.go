@@ -350,22 +350,29 @@ func (d *DNSServer) handleQuery(ctx context.Context, raw []byte, maxUDPBytes int
 	}
 
 	dec := d.policy.EvaluateDNS(domain)
-	d.policy.RecordEvent(NetworkEvent{
-		Direction: "dns",
-		Protocol:  q.Type.String(),
-		Target:    auditTarget,
-		Port:      53,
-		Allowed:   dec.Allowed,
-		Reason:    dec.Reason,
-	})
-
 	if !dec.Allowed {
+		d.policy.RecordEvent(NetworkEvent{
+			Direction: "dns",
+			Protocol:  q.Type.String(),
+			Target:    auditTarget,
+			Port:      53,
+			Allowed:   false,
+			Reason:    dec.Reason,
+		})
 		return buildDNSResponse(hdr, q, dnsmessage.RCodeRefused, netip.Addr{})
 	}
 
 	// Guest network is IPv4-only: AAAA always returns empty NOERROR so guests
 	// immediately use IPv4 instead of attempting unreachable IPv6 routes.
 	if q.Type == dnsmessage.TypeAAAA {
+		d.policy.RecordEvent(NetworkEvent{
+			Direction: "dns",
+			Protocol:  q.Type.String(),
+			Target:    auditTarget,
+			Port:      53,
+			Allowed:   true,
+			Reason:    dec.Reason,
+		})
 		return buildDNSResponse(hdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
 	}
 
@@ -374,12 +381,49 @@ func (d *DNSServer) handleQuery(ctx context.Context, raw []byte, maxUDPBytes int
 	// host resolver under unrestricted policies such as NetworkPolicy.FULL.
 	if q.Type != dnsmessage.TypeA {
 		if !d.policy.AllowNonAddressDNS() {
+			d.policy.RecordEvent(NetworkEvent{
+				Direction: "dns",
+				Protocol:  q.Type.String(),
+				Target:    auditTarget,
+				Port:      53,
+				Allowed:   true,
+				Reason:    dec.Reason,
+			})
 			return buildDNSResponse(hdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
 		}
 		ext, ok := d.resolver.(ExtendedHostResolver)
 		if !ok {
+			d.policy.RecordEvent(NetworkEvent{
+				Direction: "dns",
+				Protocol:  q.Type.String(),
+				Target:    auditTarget,
+				Port:      53,
+				Allowed:   true,
+				Reason:    dec.Reason,
+			})
 			return buildDNSResponse(hdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
 		}
+		// RFC 1034 §4.3.1: do not perform recursive upstream resolution when the
+		// client explicitly cleared the Recursion Desired (RD) bit.
+		if !hdr.RecursionDesired {
+			d.policy.RecordEvent(NetworkEvent{
+				Direction: "dns",
+				Protocol:  q.Type.String(),
+				Target:    auditTarget,
+				Port:      53,
+				Allowed:   false,
+				Reason:    "non-recursive DNS query refused (RD=0)",
+			})
+			return buildDNSResponse(hdr, q, dnsmessage.RCodeRefused, netip.Addr{})
+		}
+		d.policy.RecordEvent(NetworkEvent{
+			Direction: "dns",
+			Protocol:  q.Type.String(),
+			Target:    auditTarget,
+			Port:      53,
+			Allowed:   true,
+			Reason:    dec.Reason,
+		})
 		resp, err := resolveNonAddressDNS(ctx, ext, hdr, q, domain, lookupFQDN)
 		if err != nil {
 			return nil, err
@@ -392,6 +436,29 @@ func (d *DNSServer) handleQuery(ctx context.Context, raw []byte, maxUDPBytes int
 		}
 		return resp, nil
 	}
+
+	// RFC 1034 §4.3.1: do not perform recursive upstream resolution when the
+	// client explicitly cleared the Recursion Desired (RD) bit.
+	if !hdr.RecursionDesired {
+		d.policy.RecordEvent(NetworkEvent{
+			Direction: "dns",
+			Protocol:  q.Type.String(),
+			Target:    auditTarget,
+			Port:      53,
+			Allowed:   false,
+			Reason:    "non-recursive DNS query refused (RD=0)",
+		})
+		return buildDNSResponse(hdr, q, dnsmessage.RCodeRefused, netip.Addr{})
+	}
+
+	d.policy.RecordEvent(NetworkEvent{
+		Direction: "dns",
+		Protocol:  q.Type.String(),
+		Target:    auditTarget,
+		Port:      53,
+		Allowed:   true,
+		Reason:    dec.Reason,
+	})
 
 	// Verify the domain resolves on the host (honoring OS/VPN/split-DNS) using an
 	// absolute FQDN (trailing root dot) so local search domains cannot silently rewrite it.

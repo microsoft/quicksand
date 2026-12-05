@@ -11281,3 +11281,342 @@ func TestRound48Hardening(t *testing.T) {
 		}
 	})
 }
+
+type r49CountingResolver struct {
+	*stubExtendedResolver
+	ipLookups  atomic.Int32
+	txtLookups atomic.Int32
+}
+
+func (r *r49CountingResolver) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
+	r.ipLookups.Add(1)
+	return r.stubExtendedResolver.LookupIPAddr(ctx, host)
+}
+
+func (r *r49CountingResolver) LookupTXT(ctx context.Context, name string) ([]string, error) {
+	r.txtLookups.Add(1)
+	return r.stubExtendedResolver.LookupTXT(ctx, name)
+}
+
+func TestRound49Hardening(t *testing.T) {
+	t.Run("dns_rd_zero_refuses_upstream_lookup_but_allows_local_answers", func(t *testing.T) {
+		res := &r49CountingResolver{
+			stubExtendedResolver: &stubExtendedResolver{
+				stubResolver: stubResolver{
+					records: map[string][]net.IP{
+						"allowed.test": {net.ParseIP("93.184.216.34")},
+					},
+				},
+				txt: map[string][]string{
+					"allowed.test": {"v=test"},
+				},
+			},
+		}
+		falseVal := false
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r49-dns-token",
+			Policy: PolicyConfig{
+				DefaultEgress: "allow",
+				BlockPrivate:  &falseVal,
+				InspectSNI:    &falseVal,
+			},
+		}, EngineOptions{SkipQemuLink: true, Resolver: res})
+		if err != nil {
+			t.Fatalf("StartEngine: %v", err)
+		}
+		defer eng.Close()
+
+		gs, cleanupGuest := buildMockGuestStack(t, eng.ChEP)
+		defer cleanupGuest()
+
+		sendDNS := func(name string, qtype dnsmessage.Type, rd bool) dnsmessage.Message {
+			t.Helper()
+			if !strings.HasSuffix(name, ".") {
+				name += "."
+			}
+			msg := dnsmessage.Message{
+				Header: dnsmessage.Header{ID: 0x4901, RecursionDesired: rd},
+				Questions: []dnsmessage.Question{{
+					Name:  dnsmessage.MustNewName(name),
+					Type:  qtype,
+					Class: dnsmessage.ClassINET,
+				}},
+			}
+			wire, perr := msg.Pack()
+			if perr != nil {
+				t.Fatalf("pack DNS query: %v", perr)
+			}
+			dnsAddr := tcpip.FullAddress{
+				NIC:  1,
+				Addr: tcpip.AddrFrom4(netip.MustParseAddr(DefaultDNSIP).As4()),
+				Port: 53,
+			}
+			conn, derr := gonet.DialUDP(gs, nil, &dnsAddr, ipv4.ProtocolNumber)
+			if derr != nil {
+				t.Fatalf("DialUDP DNS: %v", derr)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			if _, werr := conn.Write(wire); werr != nil {
+				t.Fatalf("Write DNS: %v", werr)
+			}
+			buf := make([]byte, 2048)
+			n, rerr := conn.Read(buf)
+			if rerr != nil {
+				t.Fatalf("Read DNS: %v", rerr)
+			}
+			var resp dnsmessage.Message
+			if uerr := resp.Unpack(buf[:n]); uerr != nil {
+				t.Fatalf("Unpack DNS: %v", uerr)
+			}
+			return resp
+		}
+
+		// RD=0 on A and TXT must return REFUSED without contacting the host resolver.
+		respA := sendDNS("allowed.test", dnsmessage.TypeA, false)
+		if respA.RCode != dnsmessage.RCodeRefused || respA.RecursionDesired {
+			t.Fatalf("A RD=0: got rcode=%v rd=%v, want REFUSED rd=false", respA.RCode, respA.RecursionDesired)
+		}
+		respTXT := sendDNS("allowed.test", dnsmessage.TypeTXT, false)
+		if respTXT.RCode != dnsmessage.RCodeRefused || respTXT.RecursionDesired {
+			t.Fatalf("TXT RD=0: got rcode=%v rd=%v, want REFUSED rd=false", respTXT.RCode, respTXT.RecursionDesired)
+		}
+		if res.ipLookups.Load() != 0 || res.txtLookups.Load() != 0 {
+			t.Fatalf("RD=0 queries must not touch host resolver: ip=%d txt=%d", res.ipLookups.Load(), res.txtLookups.Load())
+		}
+
+		// Local IPv4-only AAAA answer still succeeds locally with RD=0.
+		respAAAA := sendDNS("allowed.test", dnsmessage.TypeAAAA, false)
+		if respAAAA.RCode != dnsmessage.RCodeSuccess || len(respAAAA.Answers) != 0 {
+			t.Fatalf("AAAA RD=0: got rcode=%v answers=%d, want NOERROR empty", respAAAA.RCode, len(respAAAA.Answers))
+		}
+
+		// Populate synthetic Fake-IP with RD=1, then verify local synthetic PTR works with RD=0.
+		respARD1 := sendDNS("allowed.test", dnsmessage.TypeA, true)
+		if respARD1.RCode != dnsmessage.RCodeSuccess || len(respARD1.Answers) != 1 {
+			t.Fatalf("A RD=1: got rcode=%v answers=%d", respARD1.RCode, len(respARD1.Answers))
+		}
+		fakeIP := netip.AddrFrom4(respARD1.Answers[0].Body.(*dnsmessage.AResource).A)
+		octets := fakeIP.As4()
+		ptrName := fmt.Sprintf("%d.%d.%d.%d.in-addr.arpa", octets[3], octets[2], octets[1], octets[0])
+		respPTR := sendDNS(ptrName, dnsmessage.TypePTR, false)
+		if respPTR.RCode != dnsmessage.RCodeSuccess || len(respPTR.Answers) != 1 {
+			t.Fatalf("fake-IP PTR RD=0: got rcode=%v answers=%d", respPTR.RCode, len(respPTR.Answers))
+		}
+		if got := respPTR.Answers[0].Body.(*dnsmessage.PTRResource).PTR.String(); got != "allowed.test." {
+			t.Fatalf("fake-IP PTR RD=0 = %q, want allowed.test.", got)
+		}
+		if res.ipLookups.Load() != 1 || res.txtLookups.Load() != 0 {
+			t.Fatalf("unexpected upstream lookup counts: ip=%d txt=%d", res.ipLookups.Load(), res.txtLookups.Load())
+		}
+	})
+
+	t.Run("http_status_600_rejected_and_http10_suppresses_1xx", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen upstream: %v", err)
+		}
+		defer ln.Close()
+		upAddr := ln.Addr().String()
+
+		go func() {
+			for {
+				conn, aerr := ln.Accept()
+				if aerr != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+					br := bufio.NewReader(c)
+					req, rerr := http.ReadRequest(br)
+					if rerr != nil {
+						return
+					}
+					switch req.URL.Path {
+					case "/status-600":
+						_, _ = io.WriteString(c, "HTTP/1.1 600 Bogus\r\nContent-Length: 0\r\n\r\n")
+					case "/early-hints":
+						_, _ = io.WriteString(c, "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n")
+						_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nhints-ok")
+					}
+				}(conn)
+			}
+		}()
+
+		inspect := true
+		eng, err := StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r49-http-token",
+			Policy: PolicyConfig{
+				DefaultEgress: "deny",
+				InspectSNI:    &inspect,
+				Egress: []EgressRule{{
+					Action:  "allow",
+					Domains: []string{"r49.example"},
+					Ports:   []int{80},
+				}},
+			},
+		}, EngineOptions{
+			SkipQemuLink: true,
+			Resolver: &stubResolver{records: map[string][]net.IP{
+				"r49.example": {net.ParseIP("93.184.216.34")},
+			}},
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, network, upAddr)
+			},
+		})
+		if err != nil {
+			t.Fatalf("StartEngine: %v", err)
+		}
+		defer eng.Close()
+
+		gs, cleanupGuest := buildMockGuestStack(t, eng.ChEP)
+		defer cleanupGuest()
+
+		rcode, ips := queryGuestDNS(t, gs, "r49.example", dnsmessage.TypeA)
+		if rcode != dnsmessage.RCodeSuccess || len(ips) != 1 {
+			t.Fatalf("DNS r49.example: rcode=%v ips=%v", rcode, ips)
+		}
+		addr80 := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ips[0].As4()), Port: 80}
+
+		// (a) Invalid upstream status 600 (> 599 per RFC 9110 §15) fails closed cleanly.
+		c600, err := gonet.DialTCP(gs, addr80, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("dial /status-600: %v", err)
+		}
+		_ = c600.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = io.WriteString(c600, "GET /status-600 HTTP/1.1\r\nHost: r49.example\r\n\r\n")
+		out600, _ := io.ReadAll(c600)
+		_ = c600.Close()
+		if len(out600) != 0 {
+			t.Fatalf("expected invalid 600 status to fail closed, got %q", string(out600))
+		}
+
+		// (b) HTTP/1.0 client must NOT receive 103 Early Hints; only the final 200 OK.
+		c10, err := gonet.DialTCP(gs, addr80, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("dial /early-hints HTTP/1.0: %v", err)
+		}
+		_ = c10.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = io.WriteString(c10, "GET /early-hints HTTP/1.0\r\nHost: r49.example\r\n\r\n")
+		out10, _ := io.ReadAll(c10)
+		_ = c10.Close()
+		if strings.Contains(string(out10), "103 Early Hints") {
+			t.Fatalf("HTTP/1.0 client must not receive 1xx interim response, got %q", string(out10))
+		}
+		if !strings.HasPrefix(string(out10), "HTTP/1.1 200 OK\r\n") || !strings.HasSuffix(string(out10), "hints-ok") {
+			t.Fatalf("HTTP/1.0 client did not receive expected final 200 response: %q", string(out10))
+		}
+
+		// (c) HTTP/1.1 client still receives 103 Early Hints followed by 200 OK.
+		c11, err := gonet.DialTCP(gs, addr80, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("dial /early-hints HTTP/1.1: %v", err)
+		}
+		_ = c11.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = io.WriteString(c11, "GET /early-hints HTTP/1.1\r\nHost: r49.example\r\nConnection: close\r\n\r\n")
+		out11, _ := io.ReadAll(c11)
+		_ = c11.Close()
+		if !strings.HasPrefix(string(out11), "HTTP/1.1 103 Early Hints\r\n") || !strings.Contains(string(out11), "HTTP/1.1 200 OK\r\n") || !strings.HasSuffix(string(out11), "hints-ok") {
+			t.Fatalf("HTTP/1.1 client should receive 103 + 200 + body, got %q", string(out11))
+		}
+	})
+
+	t.Run("udp_flow_limit_drops_silently_without_icmp_port_unreachable", func(t *testing.T) {
+		upConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP: %v", err)
+		}
+		defer upConn.Close()
+		upAddr := upConn.LocalAddr().String()
+
+		go func() {
+			buf := make([]byte, 2048)
+			for {
+				n, raddr, rerr := upConn.ReadFromUDP(buf)
+				if rerr != nil {
+					return
+				}
+				_, _ = upConn.WriteToUDP(append([]byte("echo:"), buf[:n]...), raddr)
+			}
+		}()
+
+		eng, err := StartEngine(Config{
+			ControlListen:     "tcp:127.0.0.1:0",
+			ControlToken:      "r49-udp-token",
+			MaxUDPEgressFlows: 1,
+			Policy: PolicyConfig{
+				DefaultEgress: "deny",
+				Egress: []EgressRule{{
+					Action:   "allow",
+					CIDRs:    []string{"0.0.0.0/0"},
+					Protocol: "udp",
+				}},
+			},
+		}, EngineOptions{
+			SkipQemuLink: true,
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, network, upAddr)
+			},
+		})
+		if err != nil {
+			t.Fatalf("StartEngine: %v", err)
+		}
+		defer eng.Close()
+
+		gs, cleanupGuest := buildMockGuestStack(t, eng.ChEP)
+		defer cleanupGuest()
+
+		// Occupy the single allowed UDP flow slot.
+		dst1 := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{93, 184, 216, 34}), Port: 9001}
+		u1, err := gonet.DialUDP(gs, nil, &dst1, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("DialUDP flow 1: %v", err)
+		}
+		defer u1.Close()
+		_ = u1.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := u1.Write([]byte("ping-1")); err != nil {
+			t.Fatalf("flow 1 write: %v", err)
+		}
+		buf := make([]byte, 128)
+		n, err := u1.Read(buf)
+		if err != nil || string(buf[:n]) != "echo:ping-1" {
+			t.Fatalf("flow 1 read = %q err=%v, want echo:ping-1", string(buf[:n]), err)
+		}
+
+		// Second connected UDP socket overflows MaxUDPEgressFlows=1 and must time
+		// out silently rather than receiving ICMP Port Unreachable (ECONNREFUSED).
+		dst2 := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{93, 184, 216, 34}), Port: 9002}
+		u2, err := gonet.DialUDP(gs, nil, &dst2, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("DialUDP flow 2: %v", err)
+		}
+		defer u2.Close()
+		if _, err := u2.Write([]byte("ping-2")); err != nil {
+			t.Fatalf("flow 2 write: %v", err)
+		}
+		_ = u2.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		_, err = u2.Read(buf)
+		var netErr net.Error
+		if err == nil || !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("overflow UDP flow expected silent timeout, got err=%v", err)
+		}
+
+		// Verify audit trail recorded the overflow drop.
+		events := eng.Policy.Events()
+		foundOverflow := false
+		for _, ev := range events {
+			if ev.Protocol == "udp" && ev.Port == 9002 && !ev.Allowed && ev.Reason == "egress UDP flow limit reached" {
+				foundOverflow = true
+				break
+			}
+		}
+		if !foundOverflow {
+			t.Fatalf("expected audit event for UDP flow limit overflow on port 9002, got %+v", events)
+		}
+	})
+}

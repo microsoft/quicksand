@@ -1948,10 +1948,11 @@ func (h *EgressHandler) proxyInspectedHTTP(
 		if err != nil {
 			return nil, nil, err
 		}
-		// Reject invalid status codes (< 100 or > 999) before dispatch so the
-		// reader and consumer goroutines never disagree on interim vs final
-		// classification (Go's http.ReadResponse accepts e.g. "099").
-		if resp.StatusCode < 100 || resp.StatusCode > 999 {
+		// Reject invalid status codes (< 100 or > 599 per RFC 9110 §15) before
+		// dispatch so the reader and consumer goroutines never disagree on
+		// interim vs final classification (Go's http.ReadResponse accepts e.g.
+		// "099" and "600").
+		if resp.StatusCode < 100 || resp.StatusCode > 599 {
 			_ = upstream.Close()
 			_ = resp.Body.Close()
 			return nil, nil, fmt.Errorf("invalid upstream HTTP status code %d", resp.StatusCode)
@@ -2334,8 +2335,10 @@ func (h *EgressHandler) proxyInspectedHTTP(
 						_ = r.Body.Close()
 						return
 					}
+					// RFC 9110 §15.2 prohibits sending 1xx informational responses to
+					// HTTP/1.0 clients; consume them and wait for the final response.
 					isDuplicateContinue := r.StatusCode == http.StatusContinue && sentContinue
-					if !isDuplicateContinue {
+					if req.ProtoAtLeast(1, 1) && !isDuplicateContinue {
 						if werr := h.writeBoundedToGuest(guestConn, msg.rawHdr); werr != nil {
 							abortConn()
 							_ = r.Body.Close()
@@ -2682,31 +2685,33 @@ func writeHTTPRequestBody(w io.Writer, req *http.Request) error {
 	return nil
 }
 
-// HandleUDP is the gVisor udp.Forwarder callback for guest-originated UDP flows.
-func (h *EgressHandler) HandleUDP(r *udp.ForwarderRequest) bool {
-	id := r.ID()
+// handleUDPPacket gates guest-originated UDP packets before udp.Forwarder
+// clones pkt, so UDP flow-limit overflow is dropped silently without leaking
+// packet references or emitting ICMP Port Unreachable (ECONNREFUSED).
+func (h *EgressHandler) handleUDPPacket(
+	udpFwd *udp.Forwarder,
+	id stack.TransportEndpointID,
+	pkt *stack.PacketBuffer,
+) bool {
 	dstIP, ok := tcpipAddrToNetip(id.LocalAddress)
 	if !ok {
 		return false
 	}
-	dstPort := id.LocalPort
-
 	// Fail closed for destinations in the guest virtual subnet (including
-	// gateway 10.0.2.2 and IPv6 transition/NAT64 encodings) so traffic never leaks
-	// onto the host's real network even under NetworkPolicy.FULL. (DNS on
-	// 10.0.2.3:53 is handled by the dedicated DNS listener before this forwarder runs.)
+	// gateway 10.0.2.2 and IPv6 transition/NAT64 encodings) so traffic never
+	// leaks onto the host's real network even under NetworkPolicy.FULL.
+	// (DNS on 10.0.2.3:53 is handled by the dedicated DNS listener first.)
 	if h.isGuestSubnetCandidate(dstIP) {
 		h.policy.RecordEvent(NetworkEvent{
 			Direction: "egress",
 			Protocol:  "udp",
 			Target:    dstIP.String(),
-			Port:      dstPort,
+			Port:      id.LocalPort,
 			Allowed:   false,
 			Reason:    "guest virtual subnet destination is not a registered forward",
 		})
 		return false
 	}
-
 	select {
 	case h.udpSem <- struct{}{}:
 	default:
@@ -2714,13 +2719,24 @@ func (h *EgressHandler) HandleUDP(r *udp.ForwarderRequest) bool {
 			Direction: "egress",
 			Protocol:  "udp",
 			Target:    dstIP.String(),
-			Port:      dstPort,
+			Port:      id.LocalPort,
 			Allowed:   false,
 			Reason:    "egress UDP flow limit reached",
 		})
+		return true
+	}
+	return udpFwd.HandlePacket(id, pkt)
+}
+
+func (h *EgressHandler) handleUDPWithAcquiredSlot(r *udp.ForwarderRequest) bool {
+	releaseSem := func() { <-h.udpSem }
+	id := r.ID()
+	dstIP, ok := tcpipAddrToNetip(id.LocalAddress)
+	if !ok {
+		releaseSem()
 		return false
 	}
-	releaseSem := func() { <-h.udpSem }
+	dstPort := id.LocalPort
 
 	var domain string
 	var targetAddr string
@@ -3327,6 +3343,8 @@ func (h *EgressHandler) RegisterForwarders(s *stack.Stack) {
 	tcpFwd := tcp.NewForwarder(s, 0, maxInFlight, h.HandleTCP)
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
 
-	udpFwd := udp.NewForwarder(s, h.HandleUDP)
-	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
+	udpFwd := udp.NewForwarder(s, h.handleUDPWithAcquiredSlot)
+	s.SetTransportProtocolHandler(udp.ProtocolNumber, func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
+		return h.handleUDPPacket(udpFwd, id, pkt)
+	})
 }

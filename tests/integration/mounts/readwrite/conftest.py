@@ -21,6 +21,7 @@ async def _wait_for_network(sandbox: Sandbox, timeout: float = 15.0) -> None:
         if result.exit_code == 0:
             return
         await asyncio.sleep(0.5)
+    raise RuntimeError("guest network did not come up")
 
 
 @pytest_asyncio.fixture(scope="module")

@@ -200,7 +200,7 @@ jobs:
           echo "$CHANGED"
           # Note: for quicksand-alpine, only the Python shim (__init__.py) is overlaid onto the
           # pinned PyPI rootfs wheel in integration-network-policy.
-          if grep -Eq '^(packages/quicksand-net/|packages/quicksand-smb/|packages/quicksand/|packages/quicksand-core/|packages/dev/quicksand-build-tools/|packages/contrib/quicksand-alpine/quicksand_alpine/__init__\.py$|scripts/ci/|tests/integration/(conftest\.py|network/|mounts/|execution/(conftest|test_network_default)\.py)|pyproject\.toml$|uv\.lock$|\.github/workflows/check\.yml$)' <<< "$CHANGED"; then
+          if grep -Eq '^(packages/quicksand-net/|packages/quicksand-smb/|packages/quicksand/|packages/quicksand-core/|packages/dev/quicksand-build-tools/|packages/contrib/quicksand-alpine/quicksand_alpine/__init__\.py$|scripts/ci/|tests/(conftest\.py$|integration/(conftest\.py|network/|mounts/|execution/(conftest|test_network_default)\.py))|pyproject\.toml$|uv\.lock$|\.github/workflows/check\.yml$)' <<< "$CHANGED"; then
             echo "net_changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "net_changed=false" >> "$GITHUB_OUTPUT"
