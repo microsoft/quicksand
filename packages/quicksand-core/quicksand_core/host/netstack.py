@@ -2,7 +2,7 @@
 
 Organized into three focused layers:
 - :class:`NetStackProcess`: subprocess spawn, stdin config delivery, readiness
-  handshake (Protocol v3), private Unix socket ownership & cleanup.
+  handshake (Protocol v4), private Unix socket ownership & cleanup.
 - :class:`NetStackClient`: authenticated loopback HTTP client (``trust_env=False``)
   for ``/qemu-peer``, ``/state``, ``/policy``, ``/forwards``, and ``/events``.
 - :class:`HostNetStack`: serialized runtime coordinator combining the process,
@@ -52,7 +52,7 @@ logger = logging.getLogger("quicksand.netstack")
 
 _INTERNAL_INGRESS_PREFIX = "_quicksand_"
 _STARTUP_TIMEOUT_S = 10.0
-_EXPECTED_PROTOCOL_VERSION = 3
+_EXPECTED_PROTOCOL_VERSION = 4
 _MAX_INFLIGHT_PUTS = 16
 
 
@@ -111,12 +111,12 @@ class NetStackHTTPError(RuntimeError):
 
 
 # ---------------------------------------------------------------------------
-# Wire serialization helpers (Protocol v3)
+# Wire serialization helpers (Protocol v4)
 # ---------------------------------------------------------------------------
 
 
 def _serialize_policy(policy: NetworkPolicy, *, generation: int = 0) -> dict[str, Any]:
-    """Serialize a :class:`NetworkPolicy` to ``quicksand-net`` Protocol v3 JSON."""
+    """Serialize a :class:`NetworkPolicy` to ``quicksand-net`` Protocol v4 JSON."""
     payload: dict[str, Any] = {
         "default_egress": policy.default_egress.value,
         "default_ingress": policy.default_ingress.value,
@@ -885,13 +885,22 @@ class HostNetStack:
             return
         task_loop = task.get_loop()
         current_loop = asyncio.get_running_loop()
-        if task_loop is current_loop:
+
+        async def _cancel_and_join() -> None:
             task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+            with contextlib.suppress(Exception, asyncio.CancelledError):
                 await task
+
+        if task_loop is current_loop:
+            await _cancel_and_join()
         elif not task_loop.is_closed():
-            with contextlib.suppress(RuntimeError):
-                task_loop.call_soon_threadsafe(task.cancel)
+            if task_loop.is_running():
+                with contextlib.suppress(RuntimeError):
+                    fut = asyncio.run_coroutine_threadsafe(_cancel_and_join(), task_loop)
+                    await asyncio.wrap_future(fut)
+            else:
+                with contextlib.suppress(RuntimeError):
+                    task_loop.call_soon_threadsafe(task.cancel)
 
     def _cancel_rollback_task(self) -> None:
         task = self._rollback_task
@@ -1172,6 +1181,7 @@ class HostNetStack:
                 )
             except NetStackHTTPError as exc:
                 if exc.status_code == 409:
+                    self._needs_sync = True
                     snap = await self._require_client().get_state()
                     self._adopt_snapshot(snap)
                     continue
@@ -1369,10 +1379,9 @@ class HostNetStack:
             self._warn_open_forward(forward, self._policy)
             wire_forward = forward
             client_instance_id: str | None = None
-            expected_epoch = 0
+            expected_epoch = self._forward_epoch
             if rollback_on_error:
                 client_instance_id = f"qs-inst-{secrets.token_hex(8)}"
-                expected_epoch = self._forward_epoch
                 if not wire_forward.id:
                     client_id = f"qs-{secrets.token_hex(6)}"
                     while client_id in self._forward_tokens:

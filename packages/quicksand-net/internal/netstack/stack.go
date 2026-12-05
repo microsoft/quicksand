@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"sort"
@@ -344,6 +345,12 @@ func (e *Engine) ApplyState(update StateUpdate) (StateSnapshot, error) {
 		}
 	}
 
+	if update.Forwards != nil && e.forwardEpoch == math.MaxUint64 {
+		stagedGuest.Rollback()
+		stagedIngress.Rollback()
+		return StateSnapshot{}, errors.New("forward_epoch overflow")
+	}
+
 	if err := e.Policy.Commit(prepPolicy); err != nil {
 		stagedGuest.Rollback()
 		stagedIngress.Rollback()
@@ -375,6 +382,7 @@ func (e *Engine) AddForward(spec ForwardSpec) (ForwardSpec, error) {
 	if spec.ExpectedEpoch != 0 && e.forwardEpoch != spec.ExpectedEpoch {
 		return ForwardSpec{}, fmt.Errorf("%w: expected %d, current %d", ErrStaleForwardEpoch, spec.ExpectedEpoch, e.forwardEpoch)
 	}
+	spec.ExpectedEpoch = 0
 
 	dir, err := normalizeForwardDirection(spec.Direction)
 	if err != nil {
@@ -440,8 +448,16 @@ func (e *Engine) RemoveForwardFenced(id, instanceID string, fenceEpoch uint64) e
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
 
-	if fenceEpoch > 0 && e.forwardEpoch <= fenceEpoch {
-		e.forwardEpoch = fenceEpoch + 1
+	if fenceEpoch > 0 {
+		if fenceEpoch > e.forwardEpoch {
+			return fmt.Errorf("fence_epoch %d exceeds current forward_epoch %d", fenceEpoch, e.forwardEpoch)
+		}
+		if fenceEpoch == e.forwardEpoch {
+			if e.forwardEpoch == math.MaxUint64 {
+				return errors.New("forward_epoch overflow")
+			}
+			e.forwardEpoch++
+		}
 	}
 
 	if err := e.Ingress.RemoveIfInstance(id, instanceID); err == nil {

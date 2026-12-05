@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -2662,7 +2663,7 @@ func TestMutationIDEchoAndClientInstanceIDAndPerBootPrefix(t *testing.T) {
 	}); !errors.Is(err, ErrStaleForwardEpoch) {
 		t.Fatalf("expected ErrStaleForwardEpoch for delayed POST after 270 churn deletes, got %v", err)
 	}
-	if _, err := h1.engine.AddForward(ForwardSpec{
+	addedFresh, err := h1.engine.AddForward(ForwardSpec{
 		ID:            "delayed-fwd",
 		InstanceID:    "qs-inst-fresh",
 		ExpectedEpoch: epochAfter,
@@ -2671,8 +2672,21 @@ func TestMutationIDEchoAndClientInstanceIDAndPerBootPrefix(t *testing.T) {
 		HostAddr:      "127.0.0.1",
 		HostPort:      0,
 		GuestPort:     8082,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("expected current epoch add to succeed, got %v", err)
+	}
+	if addedFresh.ExpectedEpoch != 0 {
+		t.Fatalf("expected request-only ExpectedEpoch to be cleared on stored forward, got %d", addedFresh.ExpectedEpoch)
+	}
+	// Future or MaxUint64 fence_epoch must be rejected without mutating/wrapping forward_epoch.
+	for _, badFence := range []uint64{epochAfter + 1, math.MaxUint64} {
+		if err := h1.engine.RemoveForwardFenced("delayed-fwd", "qs-inst-wrong", badFence); err == nil {
+			t.Fatalf("expected error for future/overflow fence_epoch %d", badFence)
+		}
+		if got := h1.engine.StateSnapshot().ForwardEpoch; got != epochAfter {
+			t.Fatalf("expected forward_epoch %d unchanged after rejected fence %d, got %d", epochAfter, badFence, got)
+		}
 	}
 
 	// 4. Per-boot random instance prefixes differ across independent sidecar instances.

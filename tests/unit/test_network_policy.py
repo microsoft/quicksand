@@ -546,7 +546,7 @@ class TestQemuNetdevStreamArgs:
 
 
 class TestWireSerializationAndSMB:
-    """Protocol v3 wire serialization and bundled SMB server lifecycle/hardening."""
+    """Protocol v4 wire serialization and bundled SMB server lifecycle/hardening."""
 
     def test_wire_serialization_matches_go_protocol_v2_contract(self):
         policy = NetworkPolicy(
@@ -906,7 +906,7 @@ class TestNetworkControllerV2:
 
 
 class TestHostNetStackLive:
-    """Direct sidecar lifecycle, Protocol v3 control API, peer auth, and recovery tests."""
+    """Direct sidecar lifecycle, Protocol v4 control API, peer auth, and recovery tests."""
 
     @pytest.mark.asyncio
     async def test_start_control_api_forwards_state_events_and_stop(
@@ -2120,8 +2120,64 @@ class TestHostNetStackLive:
                 await sb.network.refresh()
             assert (await other_client.get_state()).policy.egress == ()
 
-            # 3. Teardown cancels and awaits the sleeping retry task on its owning loop
-            #    even under asyncio debug mode (no pending-task warning or cross-thread error).
+            # 3. Delayed persistent forwards.add() arriving after forwards.clear() is
+            #    rejected with 412 Precondition Failed and cannot reopen the tunnel.
+            real_add = stack._client.add_forward
+            captured_persistent: list[tuple[Forward, str | None, int]] = []
+
+            async def _delay_persistent_add(fwd, *, instance_id=None, expected_epoch=0):
+                captured_persistent.append((fwd, instance_id, expected_epoch))
+                raise httpx.ReadError("persistent add delayed")
+
+            monkeypatch.setattr(stack._client, "add_forward", _delay_persistent_add)
+            with pytest.raises(httpx.ReadError):
+                await sb.network.forwards.add(Forward(Host(0), Guest(8303), id="delayed-persist"))
+            monkeypatch.setattr(stack._client, "add_forward", real_add)
+            await sb.network.forwards.clear()
+            p_fwd, p_inst, p_epoch = captured_persistent[0]
+            assert p_epoch > 0
+            with pytest.raises(NetStackHTTPError) as exc_412:
+                await other_client.add_forward(p_fwd, instance_id=p_inst, expected_epoch=p_epoch)
+            assert exc_412.value.status_code == 412
+            assert await other_client.list_forwards() == []
+
+            # 4. Capacity-fence 409 followed by a failing reconciliation GET must keep
+            #    _needs_sync == True so sb.network.policy does not expose a stale policy.
+            delayed_cap: list[tuple[NetworkPolicy, int, Sequence[Forward] | None, str | None]] = []
+
+            async def _delay_for_cap(policy, *, generation, forwards=None, mutation_id=None):
+                delayed_cap.append((policy, generation, forwards, mutation_id))
+                raise httpx.ReadError("stalled")
+
+            monkeypatch.setattr(stack._client, "put_state", _delay_for_cap)
+            for _ in range(16):
+                with pytest.raises(httpx.ReadError):
+                    await sb.network.forwards.clear()
+            monkeypatch.setattr(stack._client, "put_state", real_put)
+            await sb.network.refresh()
+            # External writer wins next_gen with a different rule, then fence GET fails.
+            await other_client.put_state(
+                NetworkPolicy([Egress.allow("external-winner.example", ports=443)]),
+                generation=stack._generation + 1,
+                mutation_id="ext-win",
+            )
+            real_get = stack._client.get_state
+
+            async def _fail_get():
+                raise httpx.ReadError("get_state failed after fence 409")
+
+            monkeypatch.setattr(stack._client, "get_state", _fail_get)
+            with pytest.raises(httpx.ReadError):
+                await sb.network.forwards.clear()
+            assert stack._needs_sync is True
+            with pytest.raises(RuntimeError, match="uncertain"):
+                _ = sb.network.policy
+            monkeypatch.setattr(stack._client, "get_state", real_get)
+            await sb.network.refresh()
+            await sb.network.update(NetworkPolicy.MOUNTS_ONLY)
+
+            # 5. Teardown cancels and joins the retry task on its owning loop (both
+            #    same-loop debug mode and cross-loop teardown) before stopping the sidecar.
             loop = asyncio.get_running_loop()
             prev_debug = loop.get_debug()
             loop.set_debug(True)
@@ -2136,5 +2192,49 @@ class TestHostNetStackLive:
                 assert retry_task.done()
             finally:
                 loop.set_debug(prev_debug)
+
+            # Cross-loop astop(): retry task lives on a second running event loop thread;
+            # astop() on the caller loop must wait until the foreign task is done.
+            stack2 = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work2", binary_path=binary)
+            stack2.start()
+            foreign_loop = asyncio.new_event_loop()
+            foreign_ready = threading.Event()
+
+            def _run_foreign() -> None:
+                asyncio.set_event_loop(foreign_loop)
+                foreign_ready.set()
+                foreign_loop.run_forever()
+
+            foreign_thread = threading.Thread(target=_run_foreign, daemon=True)
+            foreign_thread.start()
+            assert foreign_ready.wait(timeout=5.0)
+            try:
+                task_started = asyncio.Event()
+
+                async def _spawn_on_foreign() -> asyncio.Task[None]:
+                    async def _slow_cancel() -> None:
+                        task_started.set()
+                        try:
+                            await asyncio.sleep(60.0)
+                        except asyncio.CancelledError:
+                            await asyncio.sleep(0.05)
+                            raise
+
+                    t = asyncio.create_task(_slow_cancel())
+                    await task_started.wait()
+                    stack2._rollback_task = t
+                    return t
+
+                foreign_task = asyncio.run_coroutine_threadsafe(
+                    _spawn_on_foreign(), foreign_loop
+                ).result(timeout=5.0)
+                assert not foreign_task.done()
+                await stack2.astop()
+                assert foreign_task.done()
+            finally:
+                foreign_loop.call_soon_threadsafe(foreign_loop.stop)
+                foreign_thread.join(timeout=5.0)
+                foreign_loop.close()
+                await stack2.astop()
         finally:
             await stack.astop()
