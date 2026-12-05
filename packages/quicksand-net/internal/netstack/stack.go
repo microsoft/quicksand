@@ -1,11 +1,14 @@
 package netstack
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"sort"
 	"strings"
-	"time"
+	"sync"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -19,36 +22,41 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
 
-const nicID tcpip.NICID = 1
+const defaultNICID tcpip.NICID = 1
 
-// Engine owns the full userspace network stack, QEMU link, DNS server,
-// egress/ingress enforcement, and control API.
-type Engine struct {
-	Stack   *stack.Stack
-	ChEP    *channel.Endpoint
-	Policy  *PolicyEngine
-	FakeIPs *FakeIPPool
-	DNS     *DNSServer
-	Egress  *EgressHandler
-	Ingress *IngressManager
-	Link    *QemuStreamLink
-	Control *ControlServer
-}
-
-// EngineOptions allows tests to inject a custom resolver/dialer or skip binding sockets.
+// EngineOptions allows overriding host dialer, resolver, and custom channel endpoint in tests.
 type EngineOptions struct {
-	Resolver                HostResolver
-	DialContext             DialContextFunc
-	ExpectContinueTimeout   time.Duration
-	RequestBodyIdleTimeout  time.Duration
-	ResponseBodyIdleTimeout time.Duration
-	SkipQemuLink            bool
-	SkipControl             bool
+	DialContext     DialContextFunc
+	Resolver        HostResolver
+	ChannelOverride *channel.Endpoint
 }
 
-// StartEngine builds and starts all components from cfg.
+// Engine owns the complete userspace TCP/IP stack and policy/forward services.
+type Engine struct {
+	Stack         *stack.Stack
+	Channel       *channel.Endpoint
+	Link          *QemuStreamLink
+	Policy        *PolicyEngine
+	FakeIP        *FakeIPPool
+	DNS           *DNSServer
+	GuestForwards *GuestForwardManager
+	Egress        *EgressHandler
+	Ingress       *IngressManager
+	Control       *ControlServer
+
+	stateMu   sync.Mutex
+	closeOnce sync.Once
+	baseCtx   context.Context
+	cancel    context.CancelFunc
+}
+
+// StartEngine validates cfg, boots gVisor TCP/IP + DNS + Egress + Guest/Host
+// Forwards + Control HTTP API, and returns the running Engine.
 func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 	cfg.applyDefaults()
+	if err := ValidatePolicyJSONSize(cfg.Policy); err != nil {
+		return nil, err
+	}
 
 	guestIP, err := netip.ParseAddr(cfg.GuestIP)
 	if err != nil || !guestIP.Is4() {
@@ -63,92 +71,71 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 		return nil, fmt.Errorf("invalid dns_ip %q", cfg.DNSIP)
 	}
 
-	if cfg.rawPolicyBytes > MaxPolicyJSONBytes {
-		return nil, fmt.Errorf("policy exceeds maximum size of %d bytes (%d bytes)", MaxPolicyJSONBytes, cfg.rawPolicyBytes)
-	}
-	if err := ValidatePolicyJSONSize(cfg.Policy); err != nil {
-		return nil, err
-	}
 	policy, err := NewPolicyEngine(cfg.Policy)
 	if err != nil {
-		return nil, fmt.Errorf("invalid policy: %w", err)
+		return nil, fmt.Errorf("compile policy: %w", err)
 	}
-	fakeIPs := NewFakeIPPool()
 
-	mac, err := net.ParseMAC(DefaultGatewayMAC)
+	fakeIP := NewFakeIPPool()
+
+	gwMAC, err := net.ParseMAC(DefaultGatewayMAC)
 	if err != nil {
 		return nil, err
 	}
 
-	// channel.Endpoint holds raw Ethernet frames; ethernet.New strips the 14-byte header
-	// so the IP layer sees a standard 1500-byte MTU.
-	chEP := channel.New(1024, DefaultMTU+header.EthernetMinimumSize, tcpip.LinkAddress(mac))
-	ethEP := ethernet.New(chEP)
+	var chEP *channel.Endpoint
+	var qemuLink *QemuStreamLink
+	if opts.ChannelOverride != nil {
+		chEP = opts.ChannelOverride
+	} else {
+		if cfg.QemuListen == "" {
+			return nil, errors.New("qemu_listen is required")
+		}
+		chEP = channel.New(1024, DefaultMTU+header.EthernetMinimumSize, tcpip.LinkAddress(gwMAC))
+		if cfg.QemuDeferPeerAuth {
+			qemuLink, err = ListenQemuStreamDeferred(cfg.QemuListen, chEP)
+		} else {
+			qemuLink, err = ListenQemuStream(cfg.QemuListen, chEP, cfg.QemuExpectedParentPID)
+		}
+		if err != nil {
+			chEP.Close()
+			return nil, fmt.Errorf("create qemu link: %w", err)
+		}
+	}
 
 	s := stack.New(stack.Options{
 		NetworkProtocols: []stack.NetworkProtocolFactory{
-			ipv4.NewProtocol,
 			arp.NewProtocol,
+			ipv4.NewProtocol,
 		},
 		TransportProtocols: []stack.TransportProtocolFactory{
 			tcp.NewProtocol,
 			udp.NewProtocol,
-			// Local stack ICMPv4 (e.g. gateway/DNS reachability). External egress
-			// forwarding is TCP and UDP only; external ICMP echo (ping) is not
-			// forwarded even under NetworkPolicy.FULL.
 			icmp.NewProtocol4,
 		},
 	})
 
-	// Enable TCP SACK and auto-tuned receive buffers for solid throughput.
+	cleanupOnErr := func() {
+		s.Close()
+		if qemuLink != nil {
+			qemuLink.Close()
+		}
+		if opts.ChannelOverride == nil {
+			chEP.Close()
+		}
+	}
+
 	sack := tcpip.TCPSACKEnabled(true)
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &sack)
 	modRecv := tcpip.TCPModerateReceiveBufferOption(true)
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &modRecv)
 
-	if tcpErr := s.CreateNIC(nicID, ethEP); tcpErr != nil {
+	ethEP := ethernet.New(chEP)
+	if tcpErr := s.CreateNIC(defaultNICID, ethEP); tcpErr != nil {
+		cleanupOnErr()
 		return nil, fmt.Errorf("CreateNIC: %s", tcpErr)
 	}
-
-	// Add gateway IP FIRST so gVisor uses it as the primary source IP when
-	// dialing into the guest (ingress). Add DNS IP and every virtual guest_forward
-	// IP so gVisor's ARP layer responds for all local-subnet endpoints automatically.
-	guestSubnet := netip.PrefixFrom(guestIP, DefaultSubnetBits).Masked()
-	localIPs := []netip.Addr{gwIP, dnsIP}
-	seen := map[netip.Addr]struct{}{gwIP: {}, dnsIP: {}}
-	seenEndpoints := make(map[netip.AddrPort]struct{}, len(cfg.GuestForwards))
-	for i, gf := range cfg.GuestForwards {
-		ip, parseErr := netip.ParseAddr(gf.GuestIP)
-		if parseErr != nil || !ip.Is4() {
-			s.Close()
-			return nil, fmt.Errorf("guest_forwards[%d]: invalid IPv4 guest_ip %q", i, gf.GuestIP)
-		}
-		if !guestSubnet.Contains(ip) || ip == guestSubnet.Addr() || ip == ipv4Broadcast(guestSubnet) {
-			s.Close()
-			return nil, fmt.Errorf("guest_forwards[%d]: guest_ip %q must be a host address inside guest subnet %s", i, gf.GuestIP, guestSubnet)
-		}
-		if ip == gwIP || ip == dnsIP || ip == guestIP {
-			s.Close()
-			return nil, fmt.Errorf("guest_forwards[%d]: guest_ip %q is reserved", i, gf.GuestIP)
-		}
-		isUnix := strings.HasPrefix(gf.HostAddr, "unix:")
-		unixPath := strings.TrimPrefix(gf.HostAddr, "unix:")
-		if gf.GuestPort == 0 || gf.HostAddr == "" || (isUnix && (unixPath == "" || gf.HostPort != 0)) || (!isUnix && gf.HostPort == 0) {
-			s.Close()
-			return nil, fmt.Errorf("guest_forwards[%d]: invalid target (expected host_addr+host_port or unix:<path> with host_port=0)", i)
-		}
-		ep := netip.AddrPortFrom(ip, gf.GuestPort)
-		if _, dup := seenEndpoints[ep]; dup {
-			s.Close()
-			return nil, fmt.Errorf("guest_forwards[%d]: duplicate guest endpoint %s", i, ep)
-		}
-		seenEndpoints[ep] = struct{}{}
-		if _, dup := seen[ip]; !dup {
-			seen[ip] = struct{}{}
-			localIPs = append(localIPs, ip)
-		}
-	}
-	for _, ip := range localIPs {
+	for _, ip := range []netip.Addr{gwIP, dnsIP} {
 		addr := tcpip.ProtocolAddress{
 			Protocol: ipv4.ProtocolNumber,
 			AddressWithPrefix: tcpip.AddressWithPrefix{
@@ -156,124 +143,121 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 				PrefixLen: DefaultSubnetBits,
 			},
 		}
-		if tcpErr := s.AddProtocolAddress(nicID, addr, stack.AddressProperties{}); tcpErr != nil {
-			s.Close()
+		if tcpErr := s.AddProtocolAddress(defaultNICID, addr, stack.AddressProperties{}); tcpErr != nil {
+			cleanupOnErr()
 			return nil, fmt.Errorf("AddProtocolAddress(%s): %s", ip, tcpErr)
 		}
 	}
-
-	s.SetRouteTable([]tcpip.Route{
-		{Destination: header.IPv4EmptySubnet, NIC: nicID},
-	})
-	if tcpErr := s.SetPromiscuousMode(nicID, true); tcpErr != nil {
-		s.Close()
+	if tcpErr := s.SetPromiscuousMode(defaultNICID, true); tcpErr != nil {
+		cleanupOnErr()
 		return nil, fmt.Errorf("SetPromiscuousMode: %s", tcpErr)
 	}
-	if tcpErr := s.SetSpoofing(nicID, true); tcpErr != nil {
-		s.Close()
+	if tcpErr := s.SetSpoofing(defaultNICID, true); tcpErr != nil {
+		cleanupOnErr()
 		return nil, fmt.Errorf("SetSpoofing: %s", tcpErr)
 	}
+	s.SetRouteTable([]tcpip.Route{
+		{
+			Destination: tcpip.AddressWithPrefix{
+				Address:   tcpip.AddrFrom4([4]byte{0, 0, 0, 0}),
+				PrefixLen: 0,
+			}.Subnet(),
+			NIC: defaultNICID,
+		},
+	})
 
-	eng := &Engine{
-		Stack:   s,
-		ChEP:    chEP,
-		Policy:  policy,
-		FakeIPs: fakeIPs,
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+
+	dialCtx := opts.DialContext
+	if dialCtx == nil {
+		d := &net.Dialer{Timeout: defaultDialTimeout, KeepAlive: 30_000_000_000}
+		dialCtx = d.DialContext
 	}
 
-	// Egress forwarders (handles internal guest_forwards, FakeIP domains, raw IPs).
-	eng.Egress = NewEgressHandler(
+	guestForwards, err := NewGuestForwardManager(
+		s,
+		defaultNICID,
+		guestIP,
+		gwIP,
+		dnsIP,
+		cfg.InternalSMB,
 		policy,
-		fakeIPs,
-		opts.Resolver,
-		cfg.GuestForwards,
-		EgressOptions{
-			MaxTCPFlows:             cfg.MaxTCPEgressFlows,
-			MaxUDPFlows:             cfg.MaxUDPEgressFlows,
-			MaxGuestFwdFlows:        cfg.MaxGuestFwdFlows,
-			GuestSubnet:             guestSubnet,
-			DialContext:             opts.DialContext,
-			ExpectContinueTimeout:   opts.ExpectContinueTimeout,
-			RequestBodyIdleTimeout:  opts.RequestBodyIdleTimeout,
-			ResponseBodyIdleTimeout: opts.ResponseBodyIdleTimeout,
-		},
+		dialCtx,
+		defaultDialTimeout,
+		cfg.MaxGuestFwdFlows,
+		DefaultMaxSMBFwdFlows,
+		baseCtx,
 	)
-	eng.Egress.RegisterForwarders(s)
-
-	// Built-in DNS server on 10.0.2.3:53 (explicit endpoint takes precedence over forwarders).
-	dnsSrv, err := StartDNSServer(s, nicID, dnsIP, policy, fakeIPs, opts.Resolver, cfg.MaxDNSWorkers)
 	if err != nil {
-		eng.Close()
+		baseCancel()
+		cleanupOnErr()
+		return nil, err
+	}
+
+	dnsSrv, err := StartDNSServer(s, defaultNICID, dnsIP, policy, fakeIP, opts.Resolver, cfg.MaxDNSWorkers)
+	if err != nil {
+		baseCancel()
+		guestForwards.CloseAll()
+		cleanupOnErr()
 		return nil, fmt.Errorf("start DNS server: %w", err)
 	}
-	eng.DNS = dnsSrv
 
-	// Ingress manager (initial rules, including internal _quicksand_* channels, + dynamic runtime updates).
-	eng.Ingress = NewIngressManager(s, nicID, guestIP, policy)
-	eng.Ingress.SetReservedGuestAddrs(gwIP, dnsIP, netip.MustParseAddr(DefaultSMBIP), localIPs[2:]...)
-	if len(cfg.Ingress) > 0 {
-		// Pre-assign auto-generated IDs in declaration order so fixed-first
-		// binding preserves deterministic IDs, then bind fixed host ports
-		// before ephemeral (host_port == 0) ones so an OS-assigned ephemeral
-		// port cannot claim a fixed port requested by a later rule.
-		specs := make([]IngressSpec, len(cfg.Ingress))
-		copy(specs, cfg.Ingress)
-		declaredIDs := make(map[string]struct{}, len(specs))
-		for _, spec := range specs {
-			if spec.ID != "" {
-				declaredIDs[spec.ID] = struct{}{}
-			}
-		}
-		for i := range specs {
-			if specs[i].ID == "" {
-				specs[i].ID = eng.Ingress.nextAutoID(declaredIDs)
-				declaredIDs[specs[i].ID] = struct{}{}
-			}
-		}
-		order := make([]int, 0, len(specs))
-		for i, spec := range specs {
-			if spec.HostPort != 0 {
-				order = append(order, i)
-			}
-		}
-		for i, spec := range specs {
-			if spec.HostPort == 0 {
-				order = append(order, i)
-			}
-		}
-		for _, i := range order {
-			if _, err := eng.Ingress.AddInternal(specs[i]); err != nil {
-				eng.Close()
-				return nil, fmt.Errorf("ingress[%d]: %w", i, err)
-			}
+	egress := NewEgressHandler(
+		policy,
+		fakeIP,
+		guestForwards,
+		guestIP,
+		dialCtx,
+		opts.Resolver,
+		cfg.MaxTCPEgressFlows,
+		cfg.MaxUDPEgressFlows,
+	)
+	installTCPUDPForwarders(s, egress)
+
+	ingress := NewIngressManager(s, defaultNICID, guestIP, policy)
+
+	eng := &Engine{
+		Stack:         s,
+		Channel:       chEP,
+		Link:          qemuLink,
+		Policy:        policy,
+		FakeIP:        fakeIP,
+		DNS:           dnsSrv,
+		GuestForwards: guestForwards,
+		Egress:        egress,
+		Ingress:       ingress,
+		baseCtx:       baseCtx,
+		cancel:        baseCancel,
+	}
+
+	for i, spec := range cfg.InternalIngress {
+		if _, err := ingress.AddInternal(spec); err != nil {
+			eng.Close()
+			return nil, fmt.Errorf("internal_ingress[%d]: %w", i, err)
 		}
 	}
 
-	// QEMU -netdev stream listener.
-	if !opts.SkipQemuLink {
-		var link *QemuStreamLink
-		if cfg.QemuDeferPeerAuth {
-			link, err = ListenQemuStreamDeferred(cfg.QemuListen, chEP)
-		} else {
-			link, err = ListenQemuStream(cfg.QemuListen, chEP, cfg.QemuExpectedParentPID)
-		}
+	if len(cfg.Forwards) > 0 {
+		h2g, g2h, err := splitForwards(cfg.Forwards)
 		if err != nil {
 			eng.Close()
-			return nil, fmt.Errorf("start qemu stream link: %w", err)
+			return nil, err
 		}
-		eng.Link = link
+		staged, err := ingress.StageReconcile(h2g)
+		if err != nil {
+			eng.Close()
+			return nil, err
+		}
+		if _, err := guestForwards.Reconcile(g2h); err != nil {
+			staged.Rollback()
+			eng.Close()
+			return nil, err
+		}
+		staged.Commit()
 	}
 
-	// Control HTTP API.
-	if !opts.SkipControl {
-		ctrl, err := StartControlServer(
-			cfg.ControlListen,
-			cfg.ControlToken,
-			policy,
-			eng.Ingress,
-			eng.Link,
-			eng.Egress.RevokeDisallowed,
-		)
+	if cfg.ControlListen != "" && cfg.ControlListen != "none" {
+		ctrl, err := StartControlServer(cfg.ControlListen, cfg.ControlToken, eng)
 		if err != nil {
 			eng.Close()
 			return nil, fmt.Errorf("start control server: %w", err)
@@ -284,27 +268,205 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 	return eng, nil
 }
 
-// Close tears down every component in reverse startup order.
+// StateSnapshot returns the current committed generation, policy, and user forwards.
+func (e *Engine) StateSnapshot() StateSnapshot {
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+	return e.stateSnapshotLocked()
+}
+
+func (e *Engine) stateSnapshotLocked() StateSnapshot {
+	return StateSnapshot{
+		Generation: e.Policy.Generation(),
+		Policy:     e.Policy.Config(),
+		Forwards:   e.listForwardsLocked(),
+	}
+}
+
+// ApplyPolicy atomically swaps firewall policy (egress + ingress) and revokes
+// any newly disallowed egress or ingress flows.
+func (e *Engine) ApplyPolicy(cfg PolicyConfig) error {
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+	if err := e.Policy.Update(cfg); err != nil {
+		return err
+	}
+	e.Egress.RevokeDisallowed()
+	e.Ingress.RevokeDisallowed()
+	return nil
+}
+
+// ApplyState performs an atomic 2-phase update of firewall policy and (when
+// update.Forwards != nil) desired user forwards. If any validation or socket
+// bind fails, no policy or forward state is mutated.
+func (e *Engine) ApplyState(update StateUpdate) (StateSnapshot, error) {
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+
+	prepPolicy, err := e.Policy.PrepareUpdate(update.Policy)
+	if err != nil {
+		return StateSnapshot{}, err
+	}
+
+	var stagedIngress *StagedIngressReconcile
+	var g2h []ForwardSpec
+	if update.Forwards != nil {
+		var h2g []ForwardSpec
+		h2g, g2h, err = splitForwards(*update.Forwards)
+		if err != nil {
+			return StateSnapshot{}, err
+		}
+		if err := e.GuestForwards.ValidateReconcile(g2h); err != nil {
+			return StateSnapshot{}, err
+		}
+		stagedIngress, err = e.Ingress.StageReconcile(h2g)
+		if err != nil {
+			return StateSnapshot{}, err
+		}
+	}
+
+	if err := e.Policy.Commit(prepPolicy); err != nil {
+		stagedIngress.Rollback()
+		return StateSnapshot{}, err
+	}
+
+	if update.Forwards != nil {
+		if _, err := e.GuestForwards.Reconcile(g2h); err != nil {
+			// Should be unreachable after ValidateReconcile unless NIC address add failed.
+			stagedIngress.Rollback()
+			return StateSnapshot{}, err
+		}
+		stagedIngress.Commit()
+	}
+
+	e.Egress.RevokeDisallowed()
+	e.Ingress.RevokeDisallowed()
+	return e.stateSnapshotLocked(), nil
+}
+
+// AddForward adds a single user Host->Guest or Guest->Host forward.
+func (e *Engine) AddForward(spec ForwardSpec) (ForwardSpec, error) {
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+
+	dir, err := normalizeForwardDirection(spec.Direction)
+	if err != nil {
+		return ForwardSpec{}, err
+	}
+	spec.Direction = dir
+
+	if spec.ID != "" && e.hasForwardIDLocked(spec.ID) {
+		return ForwardSpec{}, fmt.Errorf("%w: %q", ErrForwardIDExists, spec.ID)
+	}
+
+	if dir == ForwardGuestToHost {
+		return e.GuestForwards.Add(spec)
+	}
+	return e.Ingress.Add(spec)
+}
+
+// RemoveForward removes a user forward (either direction) by ID.
+func (e *Engine) RemoveForward(id string) error {
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+
+	if err := e.Ingress.Remove(id); err == nil {
+		return nil
+	} else if !errors.Is(err, ErrForwardNotFound) {
+		return err
+	}
+	return e.GuestForwards.Remove(id)
+}
+
+// ListForwards returns all active user forwards (both directions), sorted by ID.
+func (e *Engine) ListForwards() []ForwardSpec {
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+	return e.listForwardsLocked()
+}
+
+func (e *Engine) listForwardsLocked() []ForwardSpec {
+	h2g := e.Ingress.List()
+	g2h := e.GuestForwards.List()
+	out := make([]ForwardSpec, 0, len(h2g)+len(g2h))
+	out = append(out, h2g...)
+	out = append(out, g2h...)
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+func (e *Engine) hasForwardIDLocked(id string) bool {
+	for _, f := range e.listForwardsLocked() {
+		if f.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// Close shuts down every subsystem cleanly.
 func (e *Engine) Close() {
-	if e.Control != nil {
-		_ = e.Control.Close()
+	e.closeOnce.Do(func() {
+		if e.cancel != nil {
+			e.cancel()
+		}
+		if e.Control != nil {
+			_ = e.Control.Close()
+		}
+		if e.Ingress != nil {
+			e.Ingress.CloseAll()
+		}
+		if e.GuestForwards != nil {
+			e.GuestForwards.CloseAll()
+		}
+		if e.Egress != nil {
+			e.Egress.Close()
+		}
+		if e.DNS != nil {
+			e.DNS.Close()
+		}
+		if e.Stack != nil {
+			e.Stack.Close()
+		}
+		if e.Link != nil {
+			e.Link.Close()
+		}
+		if e.Channel != nil && e.Link != nil {
+			e.Channel.Close()
+		}
+	})
+}
+
+func normalizeForwardDirection(raw string) (string, error) {
+	dir := strings.ToLower(strings.TrimSpace(raw))
+	if dir == "" {
+		return ForwardHostToGuest, nil
 	}
-	if e.Link != nil {
-		_ = e.Link.Close()
+	if dir != ForwardHostToGuest && dir != ForwardGuestToHost {
+		return "", fmt.Errorf("invalid forward direction %q: expected %q or %q", raw, ForwardHostToGuest, ForwardGuestToHost)
 	}
-	if e.Ingress != nil {
-		e.Ingress.CloseAll()
+	return dir, nil
+}
+
+func splitForwards(forwards []ForwardSpec) (h2g []ForwardSpec, g2h []ForwardSpec, err error) {
+	seenIDs := make(map[string]struct{}, len(forwards))
+	for i, f := range forwards {
+		if f.ID != "" {
+			if _, dup := seenIDs[f.ID]; dup {
+				return nil, nil, fmt.Errorf("forwards[%d]: duplicate forward id %q", i, f.ID)
+			}
+			seenIDs[f.ID] = struct{}{}
+		}
+		dir, err := normalizeForwardDirection(f.Direction)
+		if err != nil {
+			return nil, nil, fmt.Errorf("forwards[%d]: %w", i, err)
+		}
+		f.Direction = dir
+		if dir == ForwardGuestToHost {
+			g2h = append(g2h, f)
+		} else {
+			h2g = append(h2g, f)
+		}
 	}
-	if e.Egress != nil {
-		e.Egress.CloseAll()
-	}
-	if e.DNS != nil {
-		e.DNS.Close()
-	}
-	if e.ChEP != nil {
-		e.ChEP.Close()
-	}
-	if e.Stack != nil {
-		e.Stack.Close()
-	}
+	return h2g, g2h, nil
 }

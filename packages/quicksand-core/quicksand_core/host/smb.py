@@ -7,7 +7,6 @@ Provides a base class and platform-specific implementations:
   (Windows default; no Administrator required)
 - WindowsSMBServer: Windows native SMB via PowerShell (opt-in via
   QUICKSAND_WINDOWS_NATIVE_SMB=1)
-- QuicksandSMBServer: Legacy inetd/stdio SMB3 server via QEMU guestfwd
 
 All CIFS mounts (boot-time and dynamic) are relayed through quicksand-net
 (10.0.2.100:445).
@@ -21,7 +20,6 @@ import logging
 import os
 import secrets
 import selectors
-import shlex
 import shutil
 import socket
 import stat
@@ -130,24 +128,15 @@ class SMBServer(ABC):
         """
         ...
 
-    def get_guestfwd_cmd(self) -> str | None:
-        """Return the guestfwd command for QEMU, or None if not supported.
-
-        Implementations that run as inetd-style servers (spawned by QEMU's
-        guestfwd) return the command string. TCP-based implementations
-        return None and use the relay script instead.
-        """
-        return None
-
 
 class _ConfigBackedSMBServer(SMBServer):
     """Shared base for the pure-Python SMB servers.
 
     Holds the share state and the JSON config file that ``quicksand_smb`` reads
     (re-read under a shared lock before every SMB operation). Subclasses add
-    the transport: ``QuicksandSMBServer`` is spawned per
-    connection by QEMU guestfwd; ``QuicksandSMBTCPServer`` runs a persistent
-    loopback TCP listener.
+    the transport: ``QuicksandSMBUnixServer`` runs a dedicated per-sandbox child
+    process over a private Unix socket (macOS/Linux); ``QuicksandSMBTCPServer``
+    runs a persistent loopback TCP listener (Windows).
     """
 
     def __init__(self) -> None:
@@ -307,32 +296,6 @@ class WindowsSMBServer(SMBServer):
             {"share_name": name, "host_path": info["host_path"], "readonly": info["readonly"]}
             for name, info in self._shares.items()
         ]
-
-
-class QuicksandSMBServer(_ConfigBackedSMBServer):
-    """Pure-Python SMB3 server spawned by QEMU guestfwd (macOS/Linux).
-
-    Does NOT start a background process or open a TCP port. Shares are
-    configured in a JSON file; QEMU spawns a new ``python -m quicksand_smb``
-    process per guest TCP connection via guestfwd.
-    """
-
-    @property
-    def port(self) -> int:
-        # No real TCP port — guestfwd uses the virtual IP
-        return 445
-
-    def start(self) -> None:
-        super().start()
-        logger.info("QuicksandSMBServer ready (config=%s)", self._config_path)
-
-    def get_guestfwd_cmd(self) -> str:
-        """Return the command string for QEMU guestfwd to spawn the SMB server."""
-        assert self._config_path is not None
-        return (
-            f"{shlex.quote(sys.executable)} -m quicksand_smb "
-            f"--config {shlex.quote(str(self._config_path))}"
-        )
 
 
 @dataclass(eq=False)
@@ -537,10 +500,6 @@ class QuicksandSMBTCPServer(_ConfigBackedSMBServer):
         else:
             super().stop()
 
-    def get_guestfwd_cmd(self) -> None:
-        # Reached via the quicksand-net internal SMB guest forward (10.0.2.100:445).
-        return None
-
     def _accept_loop(self, sock: socket.socket, gen: _SMBServerGeneration | None = None) -> None:
         from quicksand_smb import SMBConfig, serve_socket
 
@@ -689,9 +648,6 @@ class QuicksandSMBUnixServer(_ConfigBackedSMBServer):
         """PID of the dedicated SMB child process, or None when stopped."""
         proc = self._proc
         return proc.pid if proc is not None else None
-
-    def get_guestfwd_cmd(self) -> None:
-        return None
 
     def _prepare_socket_dir(self) -> tuple[Path, Path]:
         # Use /tmp when available so sun_path stays well under macOS's 104-byte SUN_LEN.
@@ -925,7 +881,6 @@ class QuicksandSMBUnixServer(_ConfigBackedSMBServer):
 
 def create_smb_server(
     *,
-    for_netstack: bool = False,
     exclude_ports: set[int] | frozenset[int] | None = None,
 ) -> SMBServer:
     """Factory: returns the appropriate SMBServer for the current platform.
@@ -933,15 +888,10 @@ def create_smb_server(
     - Windows: returns the pure-Python ``QuicksandSMBTCPServer`` (loopback TCP
       listener) by default, requiring no Administrator rights. The native
       ``WindowsSMBServer`` (PowerShell ``New-SmbShare`` on port 445) is
-      available as an opt-in via ``QUICKSAND_WINDOWS_NATIVE_SMB=1`` in both
-      ``for_netstack=True`` (relayed via ``10.0.2.100:445 -> 127.0.0.1:445``)
-      and legacy modes.
-    - macOS/Linux with ``for_netstack=True``: returns ``QuicksandSMBUnixServer``
-      (dedicated per-sandbox child subprocess serving SMB3 over a private
-      mode-0600 Unix domain socket, zero host TCP ports), relayed by
-      ``quicksand-net``'s SMB guest forward.
-    - macOS/Linux with ``for_netstack=False``: returns ``QuicksandSMBServer``
-      spawned per connection by QEMU guestfwd (no TCP port).
+      available as an opt-in via ``QUICKSAND_WINDOWS_NATIVE_SMB=1``.
+    - macOS/Linux: returns ``QuicksandSMBUnixServer`` (dedicated per-sandbox
+      child subprocess serving SMB3 over a private mode-0600 Unix domain socket,
+      zero host TCP ports), relayed by ``quicksand-net``'s SMB pinhole.
     """
     if sys.platform == "win32":
         if os.environ.get("QUICKSAND_WINDOWS_NATIVE_SMB") == "1":
@@ -957,7 +907,4 @@ def create_smb_server(
             return WindowsSMBServer(username, password)
         return QuicksandSMBTCPServer(exclude_ports=exclude_ports)
 
-    if for_netstack:
-        return QuicksandSMBUnixServer()
-
-    return QuicksandSMBServer()
+    return QuicksandSMBUnixServer()

@@ -98,7 +98,7 @@ def _collect_go_licenses(
     go_bin: str,
     root: Path,
     licenses_dir: Path,
-    env: dict[str, str],
+    envs: list[dict[str, str]],
 ) -> None:
     """Bundle Go stdlib and compiled third-party module licenses plus SOURCES.md."""
     if licenses_dir.exists():
@@ -106,11 +106,12 @@ def _collect_go_licenses(
     licenses_dir.mkdir(parents=True, exist_ok=True)
 
     rows: list[tuple[str, str, str, str]] = []
+    primary_env = envs[0]
 
     goroot = subprocess.run(
         [go_bin, "env", "GOROOT"],
         cwd=root,
-        env=env,
+        env=primary_env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -120,7 +121,7 @@ def _collect_go_licenses(
     go_ver_out = subprocess.run(
         [go_bin, "version"],
         cwd=root,
-        env=env,
+        env=primary_env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -137,34 +138,34 @@ def _collect_go_licenses(
         )
     rows.append(("Go", go_ver, _detect_spdx_hint(go_lic_dir), "https://go.dev/dl/"))
 
-    deps_out = subprocess.run(
-        [go_bin, "list", "-deps", "-json", "./cmd/quicksand-net"],
-        cwd=root,
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=True,
-    ).stdout
-
     decoder = json.JSONDecoder()
-    idx = 0
     modules: dict[str, tuple[str, Path]] = {}
-    while idx < len(deps_out):
-        while idx < len(deps_out) and deps_out[idx].isspace():
-            idx += 1
-        if idx >= len(deps_out):
-            break
-        pkg, idx = decoder.raw_decode(deps_out, idx)
-        mod = pkg.get("Module")
-        if not mod or mod.get("Main"):
-            continue
-        mod_path = mod.get("Path")
-        mod_dir = mod.get("Dir")
-        mod_ver = mod.get("Version", "")
-        if mod_path and mod_dir and mod_path not in modules:
-            modules[mod_path] = (mod_ver, Path(mod_dir))
+    for env in envs:
+        deps_out = subprocess.run(
+            [go_bin, "list", "-deps", "-json", "./cmd/quicksand-net"],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        ).stdout
+        idx = 0
+        while idx < len(deps_out):
+            while idx < len(deps_out) and deps_out[idx].isspace():
+                idx += 1
+            if idx >= len(deps_out):
+                break
+            pkg, idx = decoder.raw_decode(deps_out, idx)
+            mod = pkg.get("Module")
+            if not mod or mod.get("Main"):
+                continue
+            mod_path = mod.get("Path")
+            mod_dir = mod.get("Dir")
+            mod_ver = mod.get("Version", "")
+            if mod_path and mod_dir and mod_path not in modules:
+                modules[mod_path] = (mod_ver, Path(mod_dir))
 
     for mod_path in sorted(modules):
         mod_ver, mod_dir = modules[mod_path]
@@ -342,6 +343,8 @@ class CustomBuildHook(BuildHookInterface):
         goos, goarch = _target_goos_goarch()
         root = Path(self.root)
         bin_dir = root / "quicksand_net" / "bin"
+        if bin_dir.exists():
+            shutil.rmtree(bin_dir)
         bin_dir.mkdir(parents=True, exist_ok=True)
         licenses_dir = root / "quicksand_net" / "licenses"
 
@@ -355,12 +358,14 @@ class CustomBuildHook(BuildHookInterface):
             "GOARCH": goarch,
             "GOTOOLCHAIN": "auto",
         }
+        license_envs: list[dict[str, str]]
         if goos == "darwin":
             # Build a universal2 Mach-O binary combining darwin/arm64 and
             # darwin/amd64 so both Apple Silicon and Intel macOS hosts are
             # supported from a single macOS release wheel.
             arm64_slice = bin_dir / f".{binary_name}.arm64"
             amd64_slice = bin_dir / f".{binary_name}.amd64"
+            license_envs = [{**env, "GOARCH": "arm64"}, {**env, "GOARCH": "amd64"}]
             try:
                 for slice_arch, slice_path in (("arm64", arm64_slice), ("amd64", amd64_slice)):
                     self.app.display_info(
@@ -389,6 +394,7 @@ class CustomBuildHook(BuildHookInterface):
                     if slice_path.exists():
                         slice_path.unlink()
         else:
+            license_envs = [env]
             self.app.display_info(f"Building {binary_name} ({goos}/{goarch}, CGO_ENABLED=0)...")
             subprocess.run(
                 [
@@ -406,7 +412,7 @@ class CustomBuildHook(BuildHookInterface):
             )
 
         self.app.display_info("Collecting third-party Go licenses...")
-        _collect_go_licenses(go_bin, root, licenses_dir, env)
+        _collect_go_licenses(go_bin, root, licenses_dir, license_envs)
 
         bundler = BinaryBundler(self.app)
         bundler.make_executable(bin_dir)

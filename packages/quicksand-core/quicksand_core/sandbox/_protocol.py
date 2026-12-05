@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from .._types import (
     ExecuteResult,
-    Forward,
     MountHandle,
     QuicksandGuestAgentMethod,
     ResolvedAccelerator,
@@ -55,7 +54,6 @@ class _SandboxProtocol(Protocol):
     _process_manager: VMProcessManager
     _smb_server: SMBServer | None
     _netstack: HostNetStack | None
-    _port_forward_ids: list[tuple[str | None, Forward]] | None
     _launch_cancelled: threading.Event
     _dynamic_mounts: list[MountHandle]
     _progress_callback: Callable[[str, int, int], None] | None

@@ -124,7 +124,7 @@ await sb.unmount(handle)
 
 ### Configure networking
 
-Sandboxes are network-isolated by default (`NetworkPolicy.MOUNTS_ONLY`). Opt in to unrestricted internet access with `NetworkPolicy.FULL`, disable networking completely with `NetworkPolicy.NONE`, or pass a custom `NetworkPolicy([...])` with ordered `EgressRule` and `IngressRule` entries. Port forwards work in either direction: `Forward(Host(...), Guest(...))` exposes a guest port on the host, and `Forward(Guest(...), Host(...))` exposes a host service inside the guest, even when the sandbox is otherwise offline.
+Sandboxes are network-isolated by default (`NetworkPolicy.MOUNTS_ONLY`). Opt in to unrestricted internet access with `NetworkPolicy.FULL`, disable networking completely with `NetworkPolicy.NONE`, or pass a custom `NetworkPolicy([...])` with ordered `Egress` and `Ingress` firewall rules. Port forwards work in either direction: `Forward(Host(...), Guest(...))` exposes a guest port on the host (TCP or UDP, including ephemeral `Host(0)`), and `Forward(Guest(...), Host(...))` exposes a host service inside the guest, even when the sandbox is otherwise offline.
 
 ```python
 async with Sandbox(

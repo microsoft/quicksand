@@ -133,10 +133,10 @@ func TestPolicyBlockPrivateAndExplicitCIDR(t *testing.T) {
 	}
 
 	// Post-DNS resolution always blocks private/IMDS when block_private=true (defeats DNS rebinding).
-	if pe.EvaluateResolvedIP(netip.MustParseAddr("127.0.0.1"), "tcp", 443, -1).Allowed {
+	if pe.EvaluateDomainAndIP("example.com", netip.MustParseAddr("127.0.0.1"), "tcp", 443).Allowed {
 		t.Error("expected resolved loopback IP blocked")
 	}
-	if pe.EvaluateResolvedIP(netip.MustParseAddr("169.254.169.254"), "tcp", 80, -1).Allowed {
+	if pe.EvaluateDomainAndIP("example.com", netip.MustParseAddr("169.254.169.254"), "tcp", 80).Allowed {
 		t.Error("expected resolved IMDS IP blocked")
 	}
 
@@ -205,11 +205,11 @@ func TestPolicyResolvedIPRulePrecedence(t *testing.T) {
 		t.Fatalf("EvaluateDomain = %+v, want Allowed with RuleIndex=1", domDec)
 	}
 	// Earlier CIDR deny (rule 0) must override later domain allow (rule 1).
-	if pe.EvaluateResolvedIP(netip.MustParseAddr("93.184.216.34"), "tcp", 443, domDec.RuleIndex).Allowed {
+	if pe.EvaluateDomainAndIP("example.com", netip.MustParseAddr("93.184.216.34"), "tcp", 443).Allowed {
 		t.Error("earlier CIDR deny rule 0 must take precedence over domain allow rule 1")
 	}
 	// Earlier domain allow (rule 1) must win over later CIDR deny (rule 2).
-	if !pe.EvaluateResolvedIP(netip.MustParseAddr("1.2.3.4"), "tcp", 443, domDec.RuleIndex).Allowed {
+	if !pe.EvaluateDomainAndIP("example.com", netip.MustParseAddr("1.2.3.4"), "tcp", 443).Allowed {
 		t.Error("earlier domain allow rule 1 must take precedence over later CIDR deny rule 2")
 	}
 }
@@ -223,7 +223,7 @@ func TestPolicyAuditRingPreservesDenyUnderAllowFlood(t *testing.T) {
 	for i := 0; i < 600; i++ {
 		pe.RecordEvent(NetworkEvent{Direction: "egress", Allowed: true, Target: "allowed.example"})
 	}
-	events := pe.Events()
+	events := pe.Events(0)
 	foundDeny := false
 	for _, ev := range events {
 		if !ev.Allowed && ev.Target == "blocked.example" {
@@ -515,7 +515,7 @@ func TestRound5PolicyPrecedenceGenerationSeqAndUnderscore(t *testing.T) {
 		peGen.RecordEvent(NetworkEvent{Direction: "egress", Protocol: "tcp", Target: "allow.example", Allowed: true, Reason: "ok"})
 	}
 	peGen.RecordEvent(NetworkEvent{Direction: "egress", Protocol: "tcp", Target: "deny.example", Allowed: false, Reason: "blocked"})
-	evs := peGen.Events()
+	evs := peGen.Events(0)
 	if len(evs) == 0 {
 		t.Fatal("expected events")
 	}
@@ -528,6 +528,10 @@ func TestRound5PolicyPrecedenceGenerationSeqAndUnderscore(t *testing.T) {
 	}
 	if prev != 301 {
 		t.Fatalf("last event seq = %d, want 301", prev)
+	}
+	since := peGen.Events(300)
+	if len(since) != 1 || since[0].Seq != 301 {
+		t.Fatalf("Events(300) = %+v, want single event with seq=301", since)
 	}
 }
 
@@ -599,13 +603,13 @@ func TestRound6NAT64PrefixClassification(t *testing.T) {
 		privAddr := netip.MustParseAddr(tc.privIPv6)
 		pubAddr := netip.MustParseAddr(tc.pubIPv6)
 		pfx := netip.MustParsePrefix(tc.prefix).Masked()
-		if !isPrivateAddrWithNAT64(privAddr, []netip.Prefix{pfx}, nil) {
+		if !isPrivateWithNAT64(privAddr, []netip.Prefix{pfx}, nil) {
 			t.Errorf("%s: expected %s (embedded IMDS) to be private under nat64_prefixes=[%s]", tc.name, tc.privIPv6, tc.prefix)
 		}
 		if pe.EvaluateIP(privAddr, "tcp", 80).Allowed {
 			t.Errorf("%s: expected %s to be blocked by block_private", tc.name, tc.privIPv6)
 		}
-		if isPrivateAddrWithNAT64(pubAddr, []netip.Prefix{pfx}, nil) {
+		if isPrivateWithNAT64(pubAddr, []netip.Prefix{pfx}, nil) {
 			t.Errorf("%s: expected %s (embedded public IPv4) NOT to be private", tc.name, tc.pubIPv6)
 		}
 		if !pe.EvaluateIP(pubAddr, "tcp", 80).Allowed {
@@ -652,5 +656,38 @@ func TestRound6NAT64PrefixClassification(t *testing.T) {
 		if _, err := NewPolicyEngine(PolicyConfig{NAT64Prefixes: []string{bad}}); err == nil {
 			t.Errorf("expected invalid NAT64 prefix %q to fail validation", bad)
 		}
+	}
+}
+
+func TestPolicyIngressEvaluation(t *testing.T) {
+	pe, err := NewPolicyEngine(PolicyConfig{
+		DefaultIngress: "deny",
+		Ingress: []IngressRule{
+			{Action: "deny", CIDRs: []string{"10.0.0.5/32"}, Ports: []int{8080}, Protocol: "tcp"},
+			{Action: "allow", CIDRs: []string{"10.0.0.0/24", "127.0.0.1/32"}, Ports: []int{8080}, Protocol: "tcp"},
+			{Action: "allow", Ports: []int{5353}, Protocol: "udp"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine: %v", err)
+	}
+
+	if pe.EvaluateIngress(netip.MustParseAddr("10.0.0.5"), 8080, "tcp").Allowed {
+		t.Error("expected 10.0.0.5 denied by rule 0 before subnet allow")
+	}
+	if !pe.EvaluateIngress(netip.MustParseAddr("10.0.0.9"), 8080, "tcp").Allowed {
+		t.Error("expected 10.0.0.9 allowed by rule 1")
+	}
+	if !pe.EvaluateIngress(netip.MustParseAddr("::ffff:127.0.0.1"), 8080, "tcp").Allowed {
+		t.Error("expected IPv4-mapped loopback allowed by 127.0.0.1/32 rule")
+	}
+	if pe.EvaluateIngress(netip.MustParseAddr("127.0.0.1"), 9000, "tcp").Allowed {
+		t.Error("expected non-matching port denied by default_ingress=deny")
+	}
+	if !pe.EvaluateIngress(netip.MustParseAddr("203.0.113.7"), 5353, "udp").Allowed {
+		t.Error("expected any-CIDR UDP rule to allow 203.0.113.7:5353")
+	}
+	if pe.EvaluateIngress(netip.MustParseAddr("203.0.113.7"), 5353, "tcp").Allowed {
+		t.Error("expected TCP denied by UDP-only rule")
 	}
 }

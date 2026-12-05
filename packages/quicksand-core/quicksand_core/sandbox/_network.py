@@ -1,19 +1,282 @@
-"""Network policy controller & mixin — live policy updates, dynamic ingress, and audit events."""
+"""Network policy controller & mixin — live egress, ingress, forwards, and audit events."""
 
 from __future__ import annotations
 
+import builtins
 import contextlib
+from collections.abc import Awaitable, Callable, Generator, Sequence
+from types import TracebackType
+from typing import Generic, Literal, TypeVar, overload
 
-from .._types import IngressBinding, IngressRule, NetworkEvent, NetworkPolicy
-from ..host.netstack import HostNetStack
+from .._types import (
+    Egress,
+    Endpoint,
+    Forward,
+    ForwardBinding,
+    Ingress,
+    NetworkEvent,
+    NetworkPolicy,
+    NetworkProtocol,
+)
+from ..host.netstack import HostNetStack, NetStackSnapshot
 from ._protocol import _SandboxProtocol
+
+_T = TypeVar("_T")
+
+
+class _ScopedMutation(Generic[_T]):
+    """Awaitable + async context manager returned by ``allow`` / ``deny`` / ``add``.
+
+    - ``val = await controller.allow(...)`` applies the change permanently (until
+      explicitly removed or cleared).
+    - ``async with controller.allow(...) as val:`` applies on entry and removes
+      on exit (ignoring already-removed entries if the user removed/cleared them
+      inside the block).
+    """
+
+    def __init__(
+        self,
+        apply_fn: Callable[[], Awaitable[_T]],
+        revert_fn: Callable[[_T], Awaitable[None]],
+    ) -> None:
+        self._apply = apply_fn
+        self._revert = revert_fn
+        self._value: _T | None = None
+
+    def __await__(self) -> Generator[object, None, _T]:
+        return self._apply().__await__()
+
+    async def __aenter__(self) -> _T:
+        self._value = await self._apply()
+        return self._value
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        if self._value is not None:
+            val = self._value
+            self._value = None
+            await self._revert(val)
+
+
+def _remove_first(
+    rules: tuple[Egress | Ingress, ...],
+    target: Egress | Ingress,
+) -> tuple[Egress | Ingress, ...]:
+    out = list(rules)
+    try:
+        out.remove(target)
+    except ValueError as exc:
+        raise ValueError(f"Rule is not present in policy: {target!r}") from exc
+    return tuple(out)
+
+
+class EgressController:
+    """Live outbound firewall controller (``sb.network.egress``)."""
+
+    def __init__(self, require_netstack: Callable[[], HostNetStack]) -> None:
+        self._require_netstack = require_netstack
+
+    def _add(self, rule: Egress) -> _ScopedMutation[Egress]:
+        async def _apply() -> Egress:
+            await self._require_netstack().mutate_policy(
+                lambda p: p.model_copy(update={"rules": (rule, *p.rules)})
+            )
+            return rule
+
+        async def _revert(added: Egress) -> None:
+            with contextlib.suppress(ValueError):
+                await self.remove(added)
+
+        return _ScopedMutation(_apply, _revert)
+
+    def allow(
+        self,
+        *targets: str,
+        domains: Sequence[str] = (),
+        cidrs: Sequence[str] = (),
+        ports: int | Sequence[int] = (),
+        protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
+    ) -> _ScopedMutation[Egress]:
+        """Allow outbound traffic matching *targets* (supports ``await`` and ``async with``)."""
+        rule = Egress.allow(*targets, domains=domains, cidrs=cidrs, ports=ports, protocol=protocol)
+        return self._add(rule)
+
+    def deny(
+        self,
+        *targets: str,
+        domains: Sequence[str] = (),
+        cidrs: Sequence[str] = (),
+        ports: int | Sequence[int] = (),
+        protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
+    ) -> _ScopedMutation[Egress]:
+        """Deny outbound traffic matching *targets* (supports ``await`` and ``async with``)."""
+        rule = Egress.deny(*targets, domains=domains, cidrs=cidrs, ports=ports, protocol=protocol)
+        return self._add(rule)
+
+    async def list(self) -> builtins.list[Egress]:
+        """Return currently active :class:`Egress` rules in evaluation order."""
+        snap = await self._require_netstack().refresh()
+        return builtins.list(snap.policy.egress)
+
+    async def remove(self, rule: Egress) -> None:
+        """Remove a matching :class:`Egress` rule by value (raises ``ValueError`` if absent)."""
+        if not isinstance(rule, Egress):
+            raise TypeError(f"Expected Egress rule, got {type(rule).__name__}")
+        await self._require_netstack().mutate_policy(
+            lambda p: p.model_copy(update={"rules": _remove_first(p.rules, rule)})
+        )
+
+    async def clear(self) -> None:
+        """Remove all :class:`Egress` rules while preserving :class:`Ingress` rules."""
+        await self._require_netstack().mutate_policy(
+            lambda p: p.model_copy(
+                update={"rules": tuple(r for r in p.rules if not isinstance(r, Egress))}
+            )
+        )
+
+
+class IngressController:
+    """Live inbound caller-CIDR firewall controller (``sb.network.ingress``)."""
+
+    def __init__(self, require_netstack: Callable[[], HostNetStack]) -> None:
+        self._require_netstack = require_netstack
+
+    def _add(self, rule: Ingress) -> _ScopedMutation[Ingress]:
+        async def _apply() -> Ingress:
+            await self._require_netstack().mutate_policy(
+                lambda p: p.model_copy(update={"rules": (rule, *p.rules)})
+            )
+            return rule
+
+        async def _revert(added: Ingress) -> None:
+            with contextlib.suppress(ValueError):
+                await self.remove(added)
+
+        return _ScopedMutation(_apply, _revert)
+
+    def allow(
+        self,
+        *cidrs: str,
+        ports: int | Sequence[int] = (),
+        protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
+    ) -> _ScopedMutation[Ingress]:
+        """Allow inbound callers matching *cidrs* (supports ``await`` and ``async with``)."""
+        rule = Ingress.allow(*cidrs, ports=ports, protocol=protocol)
+        return self._add(rule)
+
+    def deny(
+        self,
+        *cidrs: str,
+        ports: int | Sequence[int] = (),
+        protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
+    ) -> _ScopedMutation[Ingress]:
+        """Deny inbound callers matching *cidrs* (supports ``await`` and ``async with``)."""
+        rule = Ingress.deny(*cidrs, ports=ports, protocol=protocol)
+        return self._add(rule)
+
+    async def list(self) -> builtins.list[Ingress]:
+        """Return currently active :class:`Ingress` rules in evaluation order."""
+        snap = await self._require_netstack().refresh()
+        return builtins.list(snap.policy.ingress)
+
+    async def remove(self, rule: Ingress) -> None:
+        """Remove a matching :class:`Ingress` rule by value (raises ``ValueError`` if absent)."""
+        if not isinstance(rule, Ingress):
+            raise TypeError(f"Expected Ingress rule, got {type(rule).__name__}")
+        await self._require_netstack().mutate_policy(
+            lambda p: p.model_copy(update={"rules": _remove_first(p.rules, rule)})
+        )
+
+    async def clear(self) -> None:
+        """Remove all :class:`Ingress` rules while preserving :class:`Egress` rules."""
+        await self._require_netstack().mutate_policy(
+            lambda p: p.model_copy(
+                update={"rules": tuple(r for r in p.rules if not isinstance(r, Ingress))}
+            )
+        )
+
+
+class ForwardsController:
+    """Live host <-> guest port forwarding controller (``sb.network.forwards``)."""
+
+    def __init__(self, require_netstack: Callable[[], HostNetStack]) -> None:
+        self._require_netstack = require_netstack
+
+    def _bind(self, binding: ForwardBinding) -> ForwardBinding:
+        return binding._bind_closer(self.remove)
+
+    @overload
+    def add(self, forward: Forward, /) -> _ScopedMutation[ForwardBinding]: ...
+
+    @overload
+    def add(
+        self,
+        src: Endpoint,
+        dst: Endpoint,
+        /,
+        *,
+        protocol: Literal["tcp", "udp"] = "tcp",
+        id: str = "",
+    ) -> _ScopedMutation[ForwardBinding]: ...
+
+    def add(
+        self,
+        first: Forward | Endpoint,
+        dst: Endpoint | None = None,
+        /,
+        *,
+        protocol: Literal["tcp", "udp"] = "tcp",
+        id: str = "",
+    ) -> _ScopedMutation[ForwardBinding]:
+        """Add a live host <-> guest port forward (supports ``await`` and ``async with``)."""
+        if isinstance(first, Forward):
+            if dst is not None:
+                raise TypeError("Pass either Forward(...) or (src, dst), not both")
+            fwd = first
+        else:
+            if dst is None:
+                raise TypeError("forwards.add(src, dst) requires both src and dst endpoints")
+            fwd = Forward(first, dst, protocol=protocol, id=id)
+
+        async def _apply() -> ForwardBinding:
+            binding = await self._require_netstack().add_forward(fwd)
+            return self._bind(binding)
+
+        async def _revert(added: ForwardBinding) -> None:
+            with contextlib.suppress(KeyError):
+                await self.remove(added)
+
+        return _ScopedMutation(_apply, _revert)
+
+    async def list(self) -> builtins.list[ForwardBinding]:
+        """Return currently active user forwards (both host->guest and guest->host)."""
+        bindings = await self._require_netstack().list_forwards()
+        return [self._bind(b) for b in bindings]
+
+    async def remove(self, binding_or_id: ForwardBinding | str) -> None:
+        """Close and remove a forward by :class:`ForwardBinding` or ID."""
+        forward_id = (
+            binding_or_id.id if isinstance(binding_or_id, ForwardBinding) else binding_or_id
+        )
+        await self._require_netstack().remove_forward(forward_id)
+
+    async def clear(self) -> None:
+        """Atomically remove all user forwards (preserving internal SMB/agent channels)."""
+        await self._require_netstack().clear_forwards()
 
 
 class NetworkController:
-    """Runtime controller for a sandbox's host-enforced network policy (``sb.network``)."""
+    """Runtime controller for a sandbox's host-enforced networking (``sb.network``)."""
 
     def __init__(self, sandbox: _SandboxProtocol) -> None:
         self._sandbox = sandbox
+        self.egress = EgressController(self._require_netstack)
+        self.ingress = IngressController(self._require_netstack)
+        self.forwards = ForwardsController(self._require_netstack)
 
     def _require_netstack(self) -> HostNetStack:
         if not self._sandbox.config.network.enabled:
@@ -25,86 +288,29 @@ class NetworkController:
             raise RuntimeError("Network API requires the sandbox to be running.")
         return self._sandbox._netstack
 
-    def _sync_config_network(self) -> None:
-        """Keep ``sandbox.config.network`` and ``port_forwards`` aligned with live state."""
-        netstack = self._sandbox._netstack
-        if netstack is None:
-            return
-        updates: dict[str, object] = {}
-        with contextlib.suppress(RuntimeError):
-            updates["network"] = netstack.policy
-        port_forward_ids = getattr(self._sandbox, "_port_forward_ids", None)
-        active_extra_ids = getattr(netstack, "active_extra_ingress_ids", None)
-        if (
-            port_forward_ids is not None
-            and active_extra_ids is not None
-            and getattr(netstack, "has_uncertain_extra_ingress", False) is not True
-        ):
-            updates["port_forwards"] = [
-                fwd for rid, fwd in port_forward_ids if rid is None or rid in active_extra_ids
-            ]
-        if updates:
-            self._sandbox.config = self._sandbox.config.model_copy(update=updates)
-
     @property
     def policy(self) -> NetworkPolicy:
-        """The currently active :class:`NetworkPolicy`.
-
-        Raises :class:`RuntimeError` if a prior update did not receive a
-        definitive response from ``quicksand-net``; await
-        :meth:`refresh_policy` or :meth:`update` to reconcile.
-        """
+        """The currently active :class:`NetworkPolicy`."""
         if self._sandbox._netstack is not None:
             return self._sandbox._netstack.policy
         return self._sandbox.config.network
 
-    async def refresh_policy(self) -> NetworkPolicy:
-        """Query ``quicksand-net`` and reconcile local policy state (read-only)."""
-        try:
-            return await self._require_netstack().refresh_policy()
-        finally:
-            self._sync_config_network()
+    async def refresh(self) -> NetStackSnapshot:
+        """Query ``quicksand-net`` and reconcile local policy and forward state."""
+        return await self._require_netstack().refresh()
 
     async def update(self, policy: NetworkPolicy) -> None:
-        """Replace active egress rules (revoking disallowed flows) and reconcile policy ingress.
-
-        Egress rules are swapped atomically first; policy-declared ingress
-        changes are reconciled afterward. If an ingress bind or transport step
-        fails mid-update, the new egress rules remain active and removed
-        listeners are not automatically restored — inspect :meth:`list_ingress`
-        or :meth:`refresh_policy` and re-apply :meth:`update` to converge.
-        """
+        """Atomically replace active egress and ingress firewall rules."""
         if not policy.enabled:
             raise ValueError(
                 "Cannot switch a running sandbox to NetworkPolicy.NONE (the VM NIC cannot be "
                 "unplugged at runtime); use NetworkPolicy.MOUNTS_ONLY to block all egress."
             )
-        try:
-            await self._require_netstack().update_policy(policy)
-        finally:
-            self._sync_config_network()
+        await self._require_netstack().update_policy(policy)
 
-    async def add_ingress(self, rule: IngressRule) -> IngressBinding:
-        """Bind a new host-to-guest ingress port forward at runtime."""
-        try:
-            return await self._require_netstack().add_ingress(rule)
-        finally:
-            self._sync_config_network()
-
-    async def remove_ingress(self, rule_id: str) -> None:
-        """Close and remove a dynamic or static ingress listener by ID."""
-        try:
-            await self._require_netstack().remove_ingress(rule_id)
-        finally:
-            self._sync_config_network()
-
-    async def list_ingress(self) -> list[IngressBinding]:
-        """List active host-to-guest ingress listeners."""
-        return await self._require_netstack().list_ingress()
-
-    async def events(self) -> list[NetworkEvent]:
-        """Return recent policy decision audit events recorded by ``quicksand-net``."""
-        return await self._require_netstack().get_events()
+    async def events(self, *, since: int = 0) -> list[NetworkEvent]:
+        """Return policy decision audit events with ``seq > since``."""
+        return await self._require_netstack().get_events(since=since)
 
 
 class _NetworkMixin(_SandboxProtocol):

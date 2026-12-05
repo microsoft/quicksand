@@ -1276,21 +1276,17 @@ class TestPlatformFixes:
         assert sb._starting is False
         assert sb._boot_task is None
 
-    def test_agent_port_allocation_excludes_tcp_ingress_and_host_forward_guest_ports(
-        self, tmp_path: Path
-    ):
-        """_agent_port must not collide with declared TCP ingress or host-forward guest ports."""
-        from quicksand_core._types import Forward, Guest, Host, IngressRule, NetworkPolicy
+    def test_agent_port_allocation_excludes_tcp_host_forward_ports(self, tmp_path: Path):
+        """_agent_port must not collide with declared TCP host-forward host or guest ports."""
+        from quicksand_core._types import Forward, Guest, Host
 
         sb = Sandbox(
             image="alpine",
-            network=NetworkPolicy(
-                [
-                    IngressRule(guest_port=8080, host_port=0, protocol="tcp"),
-                    IngressRule(guest_port=9090, host_port=0, protocol="udp"),
-                ]
-            ),
-            port_forwards=[Forward(Host(18081), Guest(8081))],
+            port_forwards=[
+                Forward(Host(0), Guest(8080), protocol="tcp"),
+                Forward(Host(0), Guest(9090), protocol="udp"),
+                Forward(Host(18081), Guest(8081)),
+            ],
         )
         sb._temp_dir = tmp_path
 

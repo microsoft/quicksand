@@ -5,11 +5,11 @@
 All examples below assume:
 ```python
 from quicksand import (
-    EgressRule,
+    Egress,
     Forward,
     Guest,
     Host,
-    IngressRule,
+    Ingress,
     NetworkPolicy,
     RuleAction,
     Sandbox,
@@ -41,7 +41,7 @@ async with Sandbox(image="ubuntu", network=NetworkPolicy.FULL) as sb:
 
 ## Network policy presets
 
-`NetworkPolicy` is an ordered container of `EgressRule | IngressRule` rules, with three built-in presets:
+`NetworkPolicy` is an ordered container of `Egress | Ingress` firewall rules, with three built-in presets:
 
 | Preset | Internet | File mounts (CIFS) | File mounts (9p) |
 |--------|----------|-------------------|------------------|
@@ -116,48 +116,57 @@ Each guest connection becomes its own connection on the host, so concurrent requ
 
 ## Custom network policies (host-enforced egress and ingress)
 
-Pass a `NetworkPolicy` containing `EgressRule` and `IngressRule` items to enforce fine-grained egress and ingress rules outside the VM using the bundled `quicksand-net` userspace network stack (included by default in `quick-sandbox`). Prebuilt `quicksand-net` wheels are published for Linux (`x86_64`, `aarch64` — `manylinux_2_17` + `musllinux_1_1`), macOS (`arm64` and `x86_64` `universal2`, macOS 13.0+), and Windows (`AMD64`, `ARM64`). Releases publish wheels only; on supported x86_64/ARM64 Linux, macOS 13.0+, or Windows environments without a matching prebuilt wheel, you can build from a source checkout with Go 1.27.3 installed (or Go 1.21+ with network access so `GOTOOLCHAIN=auto` downloads Go 1.27.3 automatically; source builds carry the same macOS 13.0+ minimum): `pip install 'git+https://github.com/microsoft/quicksand.git#subdirectory=packages/quicksand-net'`. Network packet routing, DNS resolution, IP/port/protocol enforcement, and ingress filtering all run in the host sidecar outside the guest kernel, so code inside the VM (including root) cannot tamper with the policy engine or bypass L3/L4 rules, and no proxy environment variables or host root privileges are required.
+Pass a `NetworkPolicy` containing `Egress` and `Ingress` firewall rules to enforce fine-grained outbound and inbound filtering outside the VM using the bundled `quicksand-net` userspace network stack (included by default in `quick-sandbox`). Port wiring itself is always configured separately with `Forward` (either at boot via `port_forwards=[...]` or dynamically via `sb.network.forwards`). Prebuilt `quicksand-net` wheels are published for Linux (`x86_64`, `aarch64` — `manylinux_2_17` + `musllinux_1_1`), macOS (`arm64` and `x86_64` `universal2`, macOS 13.0+), and Windows (`AMD64`, `ARM64`). Releases publish wheels only; on supported x86_64/ARM64 Linux, macOS 13.0+, or Windows environments without a matching prebuilt wheel, you can build from a source checkout with Go 1.27.3 installed (or Go 1.21+ with network access so `GOTOOLCHAIN=auto` downloads Go 1.27.3 automatically; source builds carry the same macOS 13.0+ minimum): `pip install 'git+https://github.com/microsoft/quicksand.git#subdirectory=packages/quicksand-net'`. Network packet routing, DNS resolution, IP/port/protocol enforcement, and ingress filtering all run in the host sidecar outside the guest kernel, so code inside the VM (including root) cannot tamper with the policy engine or bypass L3/L4 rules, and no proxy environment variables or host root privileges are required.
 
 ```python
-from quicksand import EgressRule, IngressRule, NetworkPolicy, Sandbox
+from quicksand import Egress, Forward, Guest, Host, Ingress, NetworkPolicy, RuleAction, Sandbox
 
-policy = NetworkPolicy([
-    EgressRule(domains=["pypi.org", "*.pythonhosted.org"], ports=[443]),
-    EgressRule(domains=["api.github.com"], ports=[443]),
-    IngressRule(
-        id="web",
-        guest_port=8000,
-        host_port=0,  # OS-assigned ephemeral host port
-        allow_from=["127.0.0.1/32"],
-    ),
-])
+policy = NetworkPolicy(
+    [
+        Egress.allow("pypi.org", "*.pythonhosted.org", ports=443),
+        Egress.allow("api.github.com", ports=443),
+        Ingress.allow("127.0.0.1/32", ports=8000),
+    ],
+    default_ingress=RuleAction.DENY,
+)
 
-async with Sandbox(image="alpine", network=policy) as sb:
+async with Sandbox(
+    image="alpine",
+    network=policy,
+    port_forwards=[Forward(Host(0), Guest(8000), id="web")],  # Host(0) = ephemeral port
+) as sb:
     # Allowed domain on port 443 succeeds; other domains, raw IPs, and
     # private/IMDS addresses (169.254.169.254, RFC1918, loopback) are blocked.
-    bindings = await sb.network.list_ingress()
+    bindings = await sb.network.forwards.list()
     web = next(b for b in bindings if b.id == "web")
     print(f"Guest port 8000 exposed on 127.0.0.1:{web.host_port}")
 
-    # Rules and ingress bindings can be updated live while the VM runs;
-    # existing connections that violate the new policy are terminated.
-    await sb.network.update(
-        NetworkPolicy([EgressRule(domains=["example.com"], ports=[80, 443])])
-    )
+    # Add a persistent egress rule (prepended at highest precedence) or scope it
+    # temporarily with `async with` (automatically removed on block exit):
+    async with sb.network.egress.allow("example.com", ports=[80, 443]):
+        await sb.execute("curl -sS https://example.com >/dev/null")
+
+    # Dynamically expose another guest port for the duration of a block:
+    async with sb.network.forwards.add(Forward(Host(0), Guest(9000))) as binding:
+        print(f"Temporary forward on 127.0.0.1:{binding.host_port}")
+
+    # Replace the entire policy atomically; existing flows violating the new
+    # policy are revoked immediately.
+    await sb.network.update(NetworkPolicy([Egress.allow("example.com", ports=[80, 443])]))
     events = await sb.network.events()
 ```
 
-You can also pass rules variadically (`NetworkPolicy(rule1, rule2)`) and inspect a policy with standard container operations (`len(policy)`, `iter(policy)`, `policy[0]`, `rule in policy`, `policy.egress`, `policy.ingress`).
+You can also pass rules variadically (`NetworkPolicy(rule1, rule2)`) and inspect a policy with standard container operations (`len(policy)`, `iter(policy)`, `policy[0]`, `rule in policy`, `policy.egress`, `policy.ingress`). `sb.network` exposes three focused controllers — `sb.network.egress`, `sb.network.ingress`, and `sb.network.forwards` — each supporting `list()`, `remove(...)`, `clear()`, and both persistent (`await`) and scoped (`async with`) mutations.
 
 What is enforced by default:
-- **Default-deny L3/L4 egress** (`default_egress=RuleAction.DENY`): rules evaluate top-to-bottom (first match wins) across domains (`example.com`, `*.example.com`, `*`), CIDRs, ports, and TCP/UDP protocols. Direct real-IP connections cannot match domain-only allow rules. Host address (`A`/`AAAA`) lookups use the OS resolver on macOS and Windows; on macOS, non-address wire DNS queries (`TXT`, `SRV`, `MX`, `NS`, `CNAME`, `PTR`) are sent to unicast nameservers selected from `scutil --dns` (skipping mDNS-only resolvers, so Bonjour `.local` service lookups return `SERVFAIL` even under `NetworkPolicy.FULL`). On Linux, because `quicksand-net` wheels are compiled with `CGO_ENABLED=0`, Go's pure-Go resolver reads `/etc/hosts` and `/etc/resolv.conf` directly rather than dynamically loaded libc NSS modules (such as Avahi/mDNS).
-- **Fake-IP DNS binding & DNS filtering**: only domains permitted by a matching domain rule (or `default_egress=RuleAction.ALLOW`) resolve, returning synthetic `198.18.0.0/15` addresses; disallowed queries — including on CIDR-only allowlists, by design to prevent DNS exfiltration — return `REFUSED`. To allow public hostnames on specific ports while keeping private/IMDS networks blocked, use `EgressRule(domains=["*"], ports=[...])` with `block_private=True`. Unallocated synthetic addresses in `198.18.0.0/15` are rejected fail-closed; connections to an allocated synthetic IP are looked up in the per-sandbox pool by destination address (the sidecar does not attribute DNS queries to individual guest processes) and re-evaluated against the live policy for that mapped domain, port, protocol, and (with `inspect_sni=True`) TLS SNI / HTTP `Host`.
-- **TLS SNI and HTTP `Host` inspection (`inspect_sni=True`)**: on connections to port 443 that rely on domain authorization, the sidecar parses the TLS `ClientHello` SNI (failing closed if missing, unparsable, mismatched against the resolved domain, or carrying TLS Encrypted ClientHello / ECH extension `0xfe0d` — including ECH GREASE sent by modern browsers/clients such as Chrome/BoringSSL, since `quicksand-net` cannot distinguish real ECH from ECH GREASE without terminating TLS) and blocks UDP/QUIC on ports 80 and 443 for flows requiring domain inspection. Flows permitted by an applicable CIDR allow rule (including mixed domain/CIDR allow rules) bypass L7 domain inspection — add an explicit UDP deny rule if you also want to block UDP to CIDR-allowed destinations. Disabling `inspect_sni=False` allows ECH / ECH GREASE and QUIC clients, but reduces enforcement from L7 SNI/`Host` verification to Fake-IP DNS-to-connection binding (a guest can send a mismatched SNI or HTTP `Host` header over an allowed Fake-IP). On port 80, `inspect_sni=True` verifies HTTP/1.x `Host` headers on every request (including keep-alive requests) and fails closed on `CONNECT`, `Upgrade`, or malformed/ambiguously framed requests. Because `quicksand-net` does not perform TLS MITM, it cannot inspect HTTP `Host`/`:authority` headers inside an encrypted TLS stream — do not treat domain allowlists as a defense against classic inside-TLS CDN domain fronting across hosts sharing an allowed TLS certificate/SNI.
-- **SSRF & DNS-rebinding defense (`block_private=True`)**: blocks loopback, RFC1918, link-local / cloud IMDS (`169.254.169.254`), CGNAT, and IPv6 ULA/link-local targets after host DNS resolution and dials the validated IP directly. For DNS64/NAT64 networks, embedded private IPv4 destinations are blocked under the well-known prefix (`64:ff9b::/96`), automatically discovered RFC 7050 (`ipv4only.arpa.`) prefixes, and any explicitly configured `nat64_prefixes=[...]` (RFC 6052 `/32`, `/40`, `/48`, `/56`, `/64`, `/96`); hosts on restricted DNS64 networks without `ipv4only.arpa.` or a known translation prefix can also enforce IPv4-only upstream dialing with a leading `EgressRule(action=RuleAction.DENY, cidrs=["::/0"])`.
-- **Live policy updates & active-flow revocation**: `sb.network.update(...)` atomically replaces egress rules and terminates active egress flows that are no longer permitted, then reconciles `policy.ingress` bindings (removing stale policy-managed rules and adding new ones while preserving `Forward(Host, Guest)` bindings). If an ingress bind or transport step fails partway through, the new egress rules remain active and callers can inspect `list_ingress()` / `refresh_policy()` and re-apply `update()`.
-- **Checkpoints (`checkpoint()` / `revert()`) do not roll back host network state**: `revert()` only issues QEMU `loadvm` for guest RAM, disk, and device state — it does **not** restore host-side `quicksand-net` policy rules, runtime ingress listeners (`add_ingress()` / `remove_ingress()`), or host TCP/UDP connections. In particular, if you relax policy after creating a checkpoint, reverting the VM leaves the relaxed policy active; re-apply the intended policy with `await sb.network.update(...)` and re-establish network connections after reverting.
-- **Per-sandbox concurrency limits**: To prevent a guest from exhausting host sockets/file descriptors, `quicksand-net` enforces per-sandbox flow caps across all networked presets (including `NetworkPolicy.FULL`): 512 concurrent TCP egress flows (excess connections receive TCP RST; `sb.network.events()` reason `"egress TCP flow limit reached"`), 256 concurrent UDP egress 5-tuples held for a 30 s idle timeout (excess packets dropped; `"egress UDP flow limit reached"`), 128 concurrent `Forward(Guest, Host)` flows (`"guest forward flow limit reached"`), 64 dedicated internal SMB mount flows (`"SMB forward flow limit reached"`), 64 concurrent built-in DNS workers on `10.0.2.3:53` (excess UDP queries receive `SERVFAIL`, excess TCP connections close), and 256 concurrent TCP connections / 256 UDP peer sessions per ingress listener (`"ingress TCP connection limit reached"` / `"ingress UDP session limit reached"`).
-- **Source-filtered dynamic ingress**: `IngressRule(allow_from=[...])` restricts which client CIDRs may reach forwarded guest ports, with runtime `sb.network.add_ingress(...)`, `sb.network.remove_ingress(...)`, and `sb.network.list_ingress()`. Leaving `allow_from` empty (`allow_from=()`) permits any source IP reachable by `host_address` (safe for the default `127.0.0.1` loopback bind, but open to all remote peers on `0.0.0.0` or `::` — Quicksand logs a warning when a non-loopback `IngressRule` has an empty `allow_from`). IPv4 binds (`0.0.0.0`, `127.0.0.1`) use `tcp4`/`udp4` and IPv6 binds (`::`, `::1`) use `tcp6`/`udp6` (`IPV6_V6ONLY`), so `0.0.0.0` and `::` can coexist on the same port when dual-family listening is needed.
+- **Default-deny L3/L4 egress** (`default_egress=RuleAction.DENY`): rules evaluate top-to-bottom (first match wins) across domains (`example.com`, `*.example.com`, `*`), CIDRs, ports, and TCP/UDP protocols. `Egress.allow(...)` / `Egress.deny(...)` auto-classify positional arguments into domains vs. IPs/CIDRs. Direct real-IP connections cannot match domain-only allow rules. DNS lookups use Go's standard `net.DefaultResolver` on the host (OS resolver on macOS/Windows; pure-Go `/etc/hosts` + `/etc/resolv.conf` on Linux because wheels are built with `CGO_ENABLED=0`).
+- **Fake-IP DNS binding & DNS filtering**: only domains permitted by a matching domain rule (or `default_egress=RuleAction.ALLOW`) resolve, returning synthetic `198.18.0.0/15` addresses; disallowed queries — including on CIDR-only allowlists, by design to prevent DNS exfiltration — return `REFUSED`. To allow public hostnames on specific ports while keeping private/IMDS networks blocked, use `Egress.allow("*", ports=[...])` with `block_private=True`. Unallocated synthetic addresses in `198.18.0.0/15` are rejected fail-closed; connections to an allocated synthetic IP are looked up in the per-sandbox pool by destination address (the sidecar does not attribute DNS queries to individual guest processes) and re-evaluated against the live policy for that mapped domain, port, protocol, and (with `inspect_sni=True`) TLS SNI / HTTP `Host`.
+- **TLS SNI and HTTP `Host` inspection (`inspect_sni=True`)**: on connections to port 443 that rely on domain authorization, the sidecar parses the TLS `ClientHello` SNI using Go's standard `crypto/tls` handshake parser (failing closed if missing, unparsable, mismatched against the resolved domain, or carrying TLS Encrypted ClientHello / ECH extension `0xfe0d` — including ECH GREASE sent by modern browsers/clients such as Chrome/BoringSSL, since `quicksand-net` cannot distinguish real ECH from ECH GREASE without terminating TLS) and blocks UDP/QUIC on ports 80 and 443 for flows requiring domain inspection. Flows permitted by an applicable CIDR allow rule (including mixed domain/CIDR allow rules) bypass L7 domain inspection — add an explicit UDP deny rule if you also want to block UDP to CIDR-allowed destinations. Disabling `inspect_sni=False` allows ECH / ECH GREASE and QUIC clients, but reduces enforcement from L7 SNI/`Host` verification to Fake-IP DNS-to-connection binding (a guest can send a mismatched SNI or HTTP `Host` header over an allowed Fake-IP). On port 80, `inspect_sni=True` uses Go's standard `net/http` `http.ReadRequest` / `http.Request.Write` to verify HTTP/1.1 `Host` headers on every request (including keep-alive requests) and fails closed on `CONNECT`, `Upgrade`, or malformed requests. Because `quicksand-net` does not perform TLS MITM, it cannot inspect HTTP `Host`/`:authority` headers inside an encrypted TLS stream — do not treat domain allowlists as a defense against classic inside-TLS CDN domain fronting across hosts sharing an allowed TLS certificate/SNI.
+- **SSRF & DNS-rebinding defense (`block_private=True`)**: blocks loopback, RFC1918, link-local / cloud IMDS (`169.254.169.254`), CGNAT, and IPv6 ULA/link-local targets after host DNS resolution and dials the validated IP directly. For DNS64/NAT64 networks, embedded private IPv4 destinations are blocked under the well-known prefix (`64:ff9b::/96`), automatically discovered RFC 7050 (`ipv4only.arpa.`) prefixes, and any explicitly configured `nat64_prefixes=[...]` (RFC 6052 `/32`, `/40`, `/48`, `/56`, `/64`, `/96`); hosts on restricted DNS64 networks without `ipv4only.arpa.` or a known translation prefix can also enforce IPv4-only upstream dialing with a leading `Egress.deny("::/0")`.
+- **Live atomic policy updates & active-flow revocation**: `sb.network.update(...)` and `sb.network.{egress, ingress}.*` atomically commit the full policy snapshot over `PUT /state` and immediately revoke active egress and ingress connections that violate the updated policy. `sb.config` remains immutable; `sb.save()` captures the live policy and active forwards atomically from the sidecar.
+- **Checkpoints (`checkpoint()` / `revert()`) do not roll back host network state**: `revert()` only issues QEMU `loadvm` for guest RAM, disk, and device state — it does **not** restore host-side `quicksand-net` policy rules, runtime forwards (`sb.network.forwards`), or host TCP/UDP connections. In particular, if you relax policy after creating a checkpoint, reverting the VM leaves the relaxed policy active; re-apply the intended policy with `await sb.network.update(...)` and re-establish network connections after reverting.
+- **Per-sandbox concurrency limits**: To prevent a guest from exhausting host sockets/file descriptors, `quicksand-net` enforces per-sandbox flow caps across all networked presets (including `NetworkPolicy.FULL`): 512 concurrent TCP egress flows (excess connections receive TCP RST; `sb.network.events()` reason `"egress TCP flow limit reached"`), 256 concurrent UDP egress 5-tuples held for a 30 s idle timeout (excess packets dropped; `"egress UDP flow limit reached"`), 128 concurrent `Forward(Guest, Host)` flows (`"guest forward flow limit reached"`), 64 dedicated internal SMB mount flows (`"SMB forward flow limit reached"`), 64 concurrent built-in DNS workers on `10.0.2.3:53` (excess UDP queries receive `SERVFAIL`, excess TCP connections close), and 256 concurrent TCP connections / 256 UDP peer sessions per host-to-guest forward listener (`"ingress TCP connection limit reached"` / `"ingress UDP session limit reached"`).
+- **Source-filtered ingress firewall & dynamic forwards**: `Ingress.allow(...)` / `Ingress.deny(...)` rules filter which remote caller CIDRs may reach forwarded guest ports (evaluated top-to-bottom with `default_ingress=RuleAction.ALLOW` by default, or `default_ingress=RuleAction.DENY` for default-deny ingress). Leaving `default_ingress=RuleAction.ALLOW` with no `Ingress` rules is safe for loopback binds (`127.0.0.1` / `::1`), while binding a non-loopback `Forward(Host("0.0.0.0", ...), Guest(...))` without `Ingress` rules logs a warning. IPv4 binds (`0.0.0.0`, `127.0.0.1`) use `tcp4`/`udp4` and IPv6 binds (`::`, `::1`) use `tcp6`/`udp6` (`IPV6_V6ONLY`), so `0.0.0.0` and `::` can coexist on the same port when dual-family listening is needed.
 - **Mounts & guest forwards preserved**: CIFS mounts (relayed by `quicksand-net` to a dedicated per-sandbox `quicksand-smb` subprocess over a private Unix domain socket on macOS/Linux with zero host TCP ports, or an in-process loopback TCP listener on Windows) and `Forward(Guest, Host)` tunnels continue to work seamlessly under any enabled `NetworkPolicy` (including `NetworkPolicy.MOUNTS_ONLY`). On Windows, where `quicksand-smb` runs in-process inside the host Python process (bounded by per-server connection, frame-size, and open-FD caps), opt into native Windows SMB (`QUICKSAND_WINDOWS_NATIVE_SMB=1`) if strict out-of-process filesystem serving is required.
 
 ## Security boundary

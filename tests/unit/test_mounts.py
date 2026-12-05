@@ -14,8 +14,8 @@ from quicksand_core._types import (
     QuicksandGuestAgentMethod,
 )
 from quicksand_core.host.smb import (
-    QuicksandSMBServer,
     QuicksandSMBTCPServer,
+    QuicksandSMBUnixServer,
     SMBServer,
     WindowsSMBServer,
 )
@@ -354,7 +354,7 @@ class TestCleanupMounts:
 
 
 class TestCifsLocking:
-    @pytest.mark.parametrize("server", [QuicksandSMBServer(), QuicksandSMBTCPServer()])
+    @pytest.mark.parametrize("server", [QuicksandSMBUnixServer(), QuicksandSMBTCPServer()])
     def test_bundled_servers_require_local_locks(self, server):
         assert not server.supports_byte_range_locks
 
@@ -374,7 +374,6 @@ class TestCifsLocking:
         server = MagicMock(spec=SMBServer)
         server.credentials = ("guest", "")
         server.supports_byte_range_locks = supports_locks
-        server.get_guestfwd_cmd.return_value = "python -m quicksand_smb"
 
         sb = _MockSandbox(mock_send)
         sb._smb_server = server
@@ -419,7 +418,6 @@ class TestCifsOpts:
         server.credentials = ("guest", "")
         server.port = 54321
         server.supports_byte_range_locks = False
-        server.get_guestfwd_cmd.return_value = None
 
         sb = _MockSandbox(mock_send, network=network)
         sb._smb_server = server

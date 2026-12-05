@@ -6,7 +6,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
-from quicksand import EgressRule, NetworkPolicy
+from quicksand import NetworkPolicy
 
 _FETCH = (
     'fetch() { if command -v curl >/dev/null 2>&1; then curl -sS --max-time 5 "$1"; '
@@ -83,20 +83,14 @@ class TestNetworkDefault:
                 e.direction == "dns" and e.target == "localhost" and not e.allowed for e in events
             ), f"expected denied DNS audit event for localhost, got {events}"
 
-            # 3. Positive control: temporarily allowing localhost:<port> proves the
-            # guest TCP/DNS path through quicksand-net is live and healthy.
-            await shared_sandbox.network.update(
-                NetworkPolicy(
-                    [
-                        EgressRule(cidrs=["127.0.0.1/32"], ports=[port]),
-                        EgressRule(domains=["localhost"], ports=[port]),
-                    ]
+            # 3. Positive control: temporarily allowing localhost:<port> via scoped
+            #    egress controller proves the guest TCP/DNS path through quicksand-net
+            #    is live and healthy.
+            async with shared_sandbox.network.egress.allow("127.0.0.1/32", "localhost", ports=port):
+                ok_res = await shared_sandbox.execute(
+                    f'{_FETCH} {_RESOLVE_FAKE_IP} ip=$(resolve_fake_ip localhost) && fetch "http://$ip:{port}/"',
+                    timeout=10.0,
                 )
-            )
-            ok_res = await shared_sandbox.execute(
-                f'{_FETCH} {_RESOLVE_FAKE_IP} ip=$(resolve_fake_ip localhost) && fetch "http://$ip:{port}/"',
-                timeout=10.0,
-            )
             assert ok_res.exit_code == 0, ok_res.stderr
             assert ok_res.stdout.strip() == "default-net-control"
         finally:

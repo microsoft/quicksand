@@ -7,7 +7,7 @@ import socket
 from pathlib import Path
 
 import pytest
-from quicksand import EgressRule, IngressRule, NetworkPolicy, RuleAction
+from quicksand import Egress, Forward, Guest, Host, Ingress, NetworkPolicy, RuleAction
 from quicksand_core._types import NetworkConstants
 
 from .conftest import GUEST_FWD_PORT, GUEST_INGRESS_PORT, initial_policy
@@ -121,6 +121,7 @@ class TestNetworkPolicyVM:
                 NetworkPolicy(
                     initial_policy().ingress,
                     default_egress=RuleAction.ALLOW,
+                    default_ingress=RuleAction.DENY,
                     block_private=True,
                 )
             )
@@ -158,11 +159,11 @@ class TestNetworkPolicyVM:
             await policy_sandbox.network.update(
                 NetworkPolicy(
                     [
-                        EgressRule(cidrs=["127.0.0.1/32"], ports=[target_port]),
-                        EgressRule(domains=["localhost"], ports=[target_port]),
+                        Egress.allow("127.0.0.1/32", "localhost", ports=target_port),
                         *initial_policy().ingress,
                     ],
                     default_egress=RuleAction.DENY,
+                    default_ingress=RuleAction.DENY,
                     block_private=True,
                 )
             )
@@ -208,10 +209,10 @@ class TestNetworkPolicyVM:
             await policy_sandbox.network.update(
                 NetworkPolicy(
                     [
-                        EgressRule(domains=["localhost"], ports=[allowed_port]),
-                        EgressRule(cidrs=["127.0.0.1/32"], ports=[allowed_port]),
+                        Egress.allow("localhost", "127.0.0.1/32", ports=allowed_port),
                         *initial_policy().ingress,
                     ],
+                    default_ingress=RuleAction.DENY,
                     block_private=False,
                 )
             )
@@ -260,6 +261,7 @@ class TestNetworkPolicyVM:
                 NetworkPolicy(
                     initial_policy().ingress,
                     default_egress=RuleAction.ALLOW,
+                    default_ingress=RuleAction.DENY,
                     block_private=False,
                     inspect_sni=False,
                 )
@@ -288,10 +290,11 @@ class TestNetworkPolicyVM:
             await policy_sandbox.network.update(
                 NetworkPolicy(
                     [
-                        EgressRule(domains=["localhost"], ports=[80]),
-                        EgressRule(cidrs=["127.0.0.1/32"], ports=[80]),
+                        Egress.allow("localhost", ports=80),
+                        Egress.allow("127.0.0.1/32", ports=80),
                         *initial_policy().ingress,
                     ],
+                    default_ingress=RuleAction.DENY,
                     block_private=False,
                 )
             )
@@ -357,57 +360,54 @@ class TestNetworkPolicyVM:
         assert "example" in ok_res.stdout.lower()
 
     @pytest.mark.asyncio
-    async def test_ingress_allow_from_and_dynamic_lifecycle(self, policy_sandbox):
-        bindings = await policy_sandbox.network.list_ingress()
+    async def test_ingress_firewall_and_dynamic_forwards_lifecycle(self, policy_sandbox):
+        bindings = await policy_sandbox.network.forwards.list()
         boot_web = next(b for b in bindings if b.id == "boot-web")
         assert boot_web.host_port > 0
 
-        # Allowed loopback client succeeds.
+        # Allowed loopback client succeeds under initial Ingress.allow("127.0.0.1/32").
         with socket.create_connection(("127.0.0.1", boot_web.host_port), timeout=5) as sock:
             data = sock.recv(1024)
         assert data.strip() == b"guest-ingress-ok"
 
-        # Dynamically add an ingress rule whose allow_from excludes 127.0.0.1.
-        denied_binding = await policy_sandbox.network.add_ingress(
-            IngressRule(
-                id="denied-src",
-                guest_port=GUEST_INGRESS_PORT,
-                host_port=0,
-                allow_from=["203.0.113.0/24"],
-            )
-        )
-        try:
-            with socket.create_connection(
-                ("127.0.0.1", denied_binding.host_port), timeout=5
-            ) as sock:
+        # Dynamically deny 127.0.0.1/32 via scoped Ingress rule; listener stays open
+        # while connections from 127.0.0.1 are immediately rejected, then restored on exit.
+        async with policy_sandbox.network.ingress.deny("127.0.0.1/32", ports=GUEST_INGRESS_PORT):
+            with socket.create_connection(("127.0.0.1", boot_web.host_port), timeout=5) as sock:
                 sock.settimeout(2.0)
                 try:
                     data = sock.recv(1024)
                 except (ConnectionResetError, TimeoutError):
                     data = b""
             assert data == b"", f"expected denied source CIDR to receive nothing, got {data!r}"
-        finally:
-            await policy_sandbox.network.remove_ingress(denied_binding.id)
 
-        # Listener must be closed after remove_ingress().
+        # After exiting the scoped deny, 127.0.0.1 is allowed again.
+        with socket.create_connection(("127.0.0.1", boot_web.host_port), timeout=5) as sock:
+            assert sock.recv(1024).strip() == b"guest-ingress-ok"
+
+        # Dynamically open a scoped host->guest Forward and verify it closes on exit.
+        async with policy_sandbox.network.forwards.add(
+            Forward(Host(0), Guest(GUEST_INGRESS_PORT), id="dyn-web")
+        ) as dyn_binding:
+            assert dyn_binding.host_port > 0
+            with socket.create_connection(("127.0.0.1", dyn_binding.host_port), timeout=5) as sock:
+                assert sock.recv(1024).strip() == b"guest-ingress-ok"
+            closed_port = dyn_binding.host_port
+
         with pytest.raises(OSError):
-            socket.create_connection(("127.0.0.1", denied_binding.host_port), timeout=2)
+            socket.create_connection(("127.0.0.1", closed_port), timeout=2)
 
     @pytest.mark.asyncio
     async def test_live_policy_hot_update_and_audit_events(self, policy_sandbox):
         try:
-            # Swap policy to deny example.com and replace ingress boot-web -> hot-web.
+            # Swap policy to deny example.com while allowing iana.org and scoped ingress.
             await policy_sandbox.network.update(
                 NetworkPolicy(
                     [
-                        EgressRule(domains=["iana.org"], ports=[80]),
-                        IngressRule(
-                            id="hot-web",
-                            guest_port=GUEST_INGRESS_PORT,
-                            host_port=0,
-                            allow_from=["127.0.0.1/32"],
-                        ),
-                    ]
+                        Egress.allow("iana.org", ports=80),
+                        Ingress.allow("127.0.0.1/32", ports=GUEST_INGRESS_PORT),
+                    ],
+                    default_ingress=RuleAction.DENY,
                 )
             )
             blocked = await policy_sandbox.execute(
@@ -415,17 +415,18 @@ class TestNetworkPolicyVM:
             )
             assert blocked.exit_code != 0
 
-            bindings = await policy_sandbox.network.list_ingress()
-            ids = {b.id for b in bindings}
-            assert "hot-web" in ids and "boot-web" not in ids
-            hot_web = next(b for b in bindings if b.id == "hot-web")
-            with socket.create_connection(("127.0.0.1", hot_web.host_port), timeout=5) as sock:
-                assert sock.recv(1024).strip() == b"guest-ingress-ok"
+            # Replace boot-web forward dynamically via forwards API and verify traffic flows.
+            async with policy_sandbox.network.forwards.add(
+                Forward(Host(0), Guest(GUEST_INGRESS_PORT), id="hot-web")
+            ) as hot_web:
+                with socket.create_connection(("127.0.0.1", hot_web.host_port), timeout=5) as sock:
+                    assert sock.recv(1024).strip() == b"guest-ingress-ok"
 
-            # And audit events captured both allow and deny decisions.
+            # And audit events captured both allow and deny decisions, and since= works.
             events = await policy_sandbox.network.events()
             assert len(events) > 0
             assert any(e.allowed for e in events)
             assert any(not e.allowed for e in events)
+            assert await policy_sandbox.network.events(since=events[-1].seq) == []
         finally:
             await policy_sandbox.network.update(initial_policy())

@@ -13,13 +13,14 @@ from typing import Any
 import pytest
 import pytest_asyncio
 from quicksand import (
-    EgressRule,
+    Egress,
     Forward,
     Guest,
     Host,
-    IngressRule,
+    Ingress,
     Mount,
     NetworkPolicy,
+    RuleAction,
     Sandbox,
 )
 
@@ -89,14 +90,10 @@ def policy_mount_dir(integration_tmp_dir: Path) -> Path:
 def initial_policy() -> NetworkPolicy:
     return NetworkPolicy(
         [
-            EgressRule(domains=["example.com"], ports=[80, 443]),
-            IngressRule(
-                id="boot-web",
-                guest_port=GUEST_INGRESS_PORT,
-                host_port=0,
-                allow_from=["127.0.0.1/32"],
-            ),
-        ]
+            Egress.allow("example.com", ports=[80, 443]),
+            Ingress.allow("127.0.0.1/32", ports=GUEST_INGRESS_PORT),
+        ],
+        default_ingress=RuleAction.DENY,
     )
 
 
@@ -117,6 +114,7 @@ async def policy_sandbox(real_image, real_kernel, host_http_server, policy_mount
         mounts=[Mount(host=policy_mount_dir, guest="/mnt/policy-host")],
         port_forwards=[
             Forward(Guest(GUEST_FWD_PORT), Host(host_http_server.server_port)),
+            Forward(Host(0), Guest(GUEST_INGRESS_PORT), id="boot-web"),
         ],
         network=initial_policy(),
     )

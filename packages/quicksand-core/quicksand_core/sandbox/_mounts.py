@@ -76,7 +76,7 @@ class _MountMixin(_SandboxProtocol):
     def _ensure_smb_server(self, *, exclude_ports: set[int] | None = None) -> SMBServer:
         """Start the per-sandbox SMB server if not already running."""
         if self._smb_server is None:
-            self._smb_server = create_smb_server(for_netstack=True, exclude_ports=exclude_ports)
+            self._smb_server = create_smb_server(exclude_ports=exclude_ports)
             self._smb_server.start()
         return self._smb_server
 

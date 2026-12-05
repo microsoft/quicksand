@@ -17,7 +17,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import AsyncIterable, Iterator, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -33,7 +33,15 @@ from typing import (
 )
 
 import idna
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    StrictInt,
+    field_validator,
+    model_validator,
+)
 
 from .host import Accelerator
 
@@ -235,26 +243,26 @@ def _normalize_domain_pattern(raw: str) -> str:
     return _to_idna_ascii(d, raw)
 
 
-_INGRESS_ID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
+_FORWARD_ID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
 _INTERNAL_INGRESS_PREFIX = "_quicksand_"
 
 
-def validate_ingress_id(rule_id: str, *, allow_empty: bool = False) -> str:
-    """Validate a user-facing ingress rule ID (path-safe and non-reserved)."""
-    if not rule_id:
+def validate_forward_id(forward_id: str, *, allow_empty: bool = False) -> str:
+    """Validate a user-facing forward ID (path-safe and non-reserved)."""
+    if not forward_id:
         if allow_empty:
             return ""
-        raise ValueError("Ingress rule id must not be empty")
-    if rule_id.startswith(_INTERNAL_INGRESS_PREFIX):
+        raise ValueError("Forward id must not be empty")
+    if forward_id.startswith(_INTERNAL_INGRESS_PREFIX):
         raise ValueError(
-            f"Ingress rule id {rule_id!r} uses reserved prefix {_INTERNAL_INGRESS_PREFIX!r}"
+            f"Forward id {forward_id!r} uses reserved prefix {_INTERNAL_INGRESS_PREFIX!r}"
         )
-    if rule_id == "." or ".." in rule_id or not _INGRESS_ID_RE.fullmatch(rule_id):
+    if forward_id == "." or ".." in forward_id or not _FORWARD_ID_RE.fullmatch(forward_id):
         raise ValueError(
-            f"Invalid ingress rule id {rule_id!r}: "
+            f"Invalid forward id {forward_id!r}: "
             "must match [A-Za-z0-9._-]{1,64} without '.' or '..'"
         )
-    return rule_id
+    return forward_id
 
 
 def _normalize_cidr(raw: str) -> str:
@@ -278,26 +286,101 @@ def _normalize_cidr(raw: str) -> str:
     return str(net)
 
 
-class EgressRule(BaseModel):
-    """Host-enforced egress rule evaluated top-to-bottom (first match wins).
+def _coerce_ports(ports: int | Sequence[int]) -> tuple[int, ...]:
+    if isinstance(ports, bool):
+        raise ValueError("Port must be an integer in 1..65535, not bool")
+    if isinstance(ports, int):
+        return (ports,)
+    return tuple(ports)
 
-    Specify ``domains`` (exact hostnames, ``*.example.com``, or ``*``) and/or
-    ``cidrs`` (IP addresses or CIDR ranges). When ``ports`` is empty, all
-    destination ports match.
+
+def _split_egress_targets(targets: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Classify positional egress targets into ``(domains, cidrs)``."""
+    domains: list[str] = []
+    cidrs: list[str] = []
+    for raw in targets:
+        if not isinstance(raw, str):
+            raise TypeError(f"Egress target must be str, got {type(raw).__name__}")
+        s = raw.strip()
+        if not s:
+            raise ValueError("Egress target must not be empty")
+        if "%" in s:
+            raise ValueError(
+                f"Invalid egress target {raw!r}: IPv6 zone identifiers are not allowed"
+            )
+        try:
+            ipaddress.ip_network(s, strict=False)
+        except ValueError:
+            domains.append(raw)
+        else:
+            cidrs.append(raw)
+    return domains, cidrs
+
+
+class Egress(BaseModel):
+    """Host-enforced outbound firewall rule evaluated top-to-bottom (first match wins).
+
+    Use :meth:`Egress.allow` and :meth:`Egress.deny` with positional targets
+    (auto-classified into domains vs IP/CIDRs) or explicit ``domains=`` /
+    ``cidrs=``::
+
+        Egress.allow("pypi.org", "*.pythonhosted.org", ports=443)
+        Egress.deny("internal.example.com")
+        Egress.allow("10.0.0.0/8", ports=[80, 443], protocol="tcp")
 
     CIDR-only allow rules authorize direct IP connections only and do not permit
     guest DNS resolution (preventing DNS exfiltration on IP-allowlisted
     sandboxes). To allow public hostnames by port while keeping private/IMDS
-    networks blocked, use ``domains=["*"]`` with ``block_private=True``.
+    networks blocked, use ``Egress.allow("*", ports=443)`` with
+    ``block_private=True``.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    kind: Literal["egress"] = Field(default="egress", repr=False)
     action: RuleAction = RuleAction.ALLOW
     domains: Sequence[str] = ()
     cidrs: Sequence[str] = ()
     ports: Sequence[StrictInt] = ()
     protocol: NetworkProtocol = NetworkProtocol.ANY
+
+    @classmethod
+    def allow(
+        cls,
+        *targets: str,
+        domains: Sequence[str] = (),
+        cidrs: Sequence[str] = (),
+        ports: int | Sequence[int] = (),
+        protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
+    ) -> Egress:
+        """Create an allow :class:`Egress` rule."""
+        target_domains, target_cidrs = _split_egress_targets(targets)
+        return cls(
+            action=RuleAction.ALLOW,
+            domains=(*target_domains, *domains),
+            cidrs=(*target_cidrs, *cidrs),
+            ports=_coerce_ports(ports),
+            protocol=NetworkProtocol(protocol),
+        )
+
+    @classmethod
+    def deny(
+        cls,
+        *targets: str,
+        domains: Sequence[str] = (),
+        cidrs: Sequence[str] = (),
+        ports: int | Sequence[int] = (),
+        protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
+    ) -> Egress:
+        """Create a deny :class:`Egress` rule."""
+        target_domains, target_cidrs = _split_egress_targets(targets)
+        return cls(
+            action=RuleAction.DENY,
+            domains=(*target_domains, *domains),
+            cidrs=(*target_cidrs, *cidrs),
+            ports=_coerce_ports(ports),
+            protocol=NetworkProtocol(protocol),
+        )
 
     @field_validator("domains")
     @classmethod
@@ -315,117 +398,114 @@ class EgressRule(BaseModel):
         ports = tuple(v)
         for port in ports:
             if not 1 <= port <= 65535:
-                raise ValueError(f"EgressRule port must be in 1..65535, got {port}")
+                raise ValueError(f"Egress port must be in 1..65535, got {port}")
         return ports
 
     @model_validator(mode="after")
-    def _validate_selector(self) -> EgressRule:
+    def _validate_selector(self) -> Egress:
         if not self.domains and not self.cidrs:
-            raise ValueError("EgressRule must specify at least one domain or CIDR")
+            raise ValueError("Egress rule must specify at least one domain or CIDR")
         return self
 
 
-class IngressRule(BaseModel):
-    """Host-enforced ingress port forward into the guest with source-CIDR filtering.
+class Ingress(BaseModel):
+    """Host-enforced inbound firewall rule evaluated top-to-bottom (first match wins).
 
-    Set ``host_port=0`` to bind an OS-assigned ephemeral host port (retrieve the
-    allocated port via :meth:`NetworkController.list_ingress` or the
-    :class:`IngressBinding` returned by :meth:`NetworkController.add_ingress`).
+    Controls which remote caller CIDRs may connect through user-declared
+    ``Forward(Host(...), Guest(...))`` listeners to guest destination ports.
+    Port binding/wiring itself is configured separately with :class:`Forward`.
 
-    ``allow_from`` restricts which remote client CIDRs are accepted. An empty
-    ``allow_from`` (the default) permits any source address reachable by
-    ``host_address`` — safe for the default ``127.0.0.1`` loopback bind, but
-    open to all remote peers if ``host_address`` is a non-loopback address such
-    as ``0.0.0.0`` or ``::``. Always set explicit ``allow_from`` CIDRs when
-    binding non-loopback interfaces unless open network access is intentional.
+    Use :meth:`Ingress.allow` and :meth:`Ingress.deny`::
 
-    IPv4 addresses bind ``tcp4``/``udp4`` and IPv6 addresses bind
-    ``tcp6``/``udp6`` (IPv6-only, ``IPV6_V6ONLY``). Use ``host_address="0.0.0.0"``
-    for all IPv4 interfaces, ``host_address="::"`` for all IPv6 interfaces, or
-    pair both rules on the same port for dual-family access.
+        Ingress.allow("10.0.0.0/8", ports=8000)
+        Ingress.deny("0.0.0.0/0", ports=8000)
+
+    When ``cidrs`` is empty, all source addresses (IPv4 and IPv6) match.
+    When ``ports`` is empty, all guest destination ports match.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    guest_port: StrictInt
-    host_port: StrictInt = 0
-    host_address: str = "127.0.0.1"
-    guest_address: str | None = None
-    protocol: Literal["tcp", "udp"] = "tcp"
-    allow_from: Sequence[str] = ()
-    id: str = ""
+    kind: Literal["ingress"] = Field(default="ingress", repr=False)
+    action: RuleAction = RuleAction.ALLOW
+    cidrs: Sequence[str] = ()
+    ports: Sequence[StrictInt] = ()
+    protocol: NetworkProtocol = NetworkProtocol.ANY
 
-    @field_validator("guest_port")
     @classmethod
-    def _validate_guest_port(cls, v: int) -> int:
-        if not 1 <= v <= 65535:
-            raise ValueError(f"IngressRule guest_port must be in 1..65535, got {v}")
-        return v
+    def allow(
+        cls,
+        *cidrs: str,
+        ports: int | Sequence[int] = (),
+        protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
+    ) -> Ingress:
+        """Create an allow :class:`Ingress` rule."""
+        return cls(
+            action=RuleAction.ALLOW,
+            cidrs=cidrs,
+            ports=_coerce_ports(ports),
+            protocol=NetworkProtocol(protocol),
+        )
 
-    @field_validator("host_port")
     @classmethod
-    def _validate_host_port(cls, v: int) -> int:
-        if not 0 <= v <= 65535:
-            raise ValueError(f"IngressRule host_port must be in 0..65535, got {v}")
-        return v
+    def deny(
+        cls,
+        *cidrs: str,
+        ports: int | Sequence[int] = (),
+        protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
+    ) -> Ingress:
+        """Create a deny :class:`Ingress` rule."""
+        return cls(
+            action=RuleAction.DENY,
+            cidrs=cidrs,
+            ports=_coerce_ports(ports),
+            protocol=NetworkProtocol(protocol),
+        )
 
-    @field_validator("host_address")
+    @field_validator("cidrs")
     @classmethod
-    def _validate_host_address(cls, v: str) -> str:
-        return str(canonical_bind_ip(v))
-
-    @field_validator("guest_address")
-    @classmethod
-    def _validate_guest_address(cls, v: str | None) -> str | None:
-        if v is None:
-            return None
-        return _validate_guest_host_address(v, "IngressRule guest_address")
-
-    @field_validator("allow_from")
-    @classmethod
-    def _validate_allow_from(cls, v: Sequence[str]) -> tuple[str, ...]:
+    def _validate_cidrs(cls, v: Sequence[str]) -> tuple[str, ...]:
         return tuple(_normalize_cidr(item) for item in v)
 
-    @field_validator("id")
+    @field_validator("ports")
     @classmethod
-    def _validate_id(cls, v: str) -> str:
-        return validate_ingress_id(v, allow_empty=True)
+    def _validate_ports(cls, v: Sequence[int]) -> tuple[int, ...]:
+        ports = tuple(v)
+        for port in ports:
+            if not 1 <= port <= 65535:
+                raise ValueError(f"Ingress port must be in 1..65535, got {port}")
+        return ports
 
 
-NetworkRule = EgressRule | IngressRule
-"""A rule entry inside a :class:`NetworkPolicy` (egress or ingress)."""
+NetworkRule = Annotated[Egress | Ingress, Field(discriminator="kind")]
+"""A firewall rule entry inside a :class:`NetworkPolicy` (:class:`Egress` or :class:`Ingress`)."""
 
 
 class NetworkPolicy(BaseModel):
-    """Host-enforced network policy — an ordered container of ``EgressRule | IngressRule``.
+    """Host-enforced network firewall policy — an ordered container of ``Egress | Ingress``.
 
     All networked sandboxes run on the host-side ``quicksand-net`` userspace
-    network stack, enforcing egress, DNS, and ingress rules outside the VM so
-    even root inside the guest cannot bypass policy.
+    network stack, enforcing egress, DNS, and ingress firewall rules outside the
+    VM so even root inside the guest cannot bypass policy. Host <-> guest port
+    wiring is configured separately with :class:`Forward` (``port_forwards`` or
+    ``sb.network.forwards``).
 
-    Built-in presets replace the former ``NetworkMode`` enum:
+    Built-in presets:
 
     - :attr:`NetworkPolicy.NONE`: No guest NIC at all (air-gapped; 9p mounts only).
-    - :attr:`NetworkPolicy.MOUNTS_ONLY`: Default — mounts and ``Forward(Guest, Host)``
-      work, all internet egress is denied, and ``sb.network.update(...)`` can
-      modify rules at runtime.
-    - :attr:`NetworkPolicy.FULL`: Unrestricted internet access (``default_egress=ALLOW``,
-      ``block_private=False``, ``inspect_sni=False``), including non-address DNS
-      record types (SRV, TXT, MX, NS, CNAME, PTR). Host loopback/unspecified
-      destinations (``127.0.0.0/8``, ``0.0.0.0/8``, ``::1``, ``::``, and their
-      mapped/NAT64 forms) and unregistered destinations inside the virtual guest
-      subnet ``10.0.2.0/24`` (including gateway ``10.0.2.2``) always fail closed
-      unless explicitly permitted via a loopback CIDR rule or registered via
-      :class:`Forward` (``Forward(Guest(...), Host(...))``) / the SMB mount
-      pinhole (``10.0.2.100:445``).
+    - :attr:`NetworkPolicy.MOUNTS_ONLY`: Default — mounts and forwards work, all
+      internet egress is denied, and ``sb.network`` can update rules at runtime.
+    - :attr:`NetworkPolicy.FULL`: Unrestricted internet access
+      (``default_egress=ALLOW``, ``block_private=False``, ``inspect_sni=False``),
+      including non-address DNS record types (SRV, TXT, MX, NS, CNAME, PTR).
 
     Custom policies accept an ordered sequence or variadic list of rules::
 
         policy = NetworkPolicy(
-            [
-                EgressRule(domains=["pypi.org", "*.pythonhosted.org"], ports=[443]),
-                IngressRule(id="web", guest_port=8000, host_port=0, allow_from=["127.0.0.1/32"]),
-            ]
+            Egress.deny("internal.example.com"),
+            Egress.allow("pypi.org", "*.pythonhosted.org", ports=443),
+            Ingress.allow("10.0.0.0/8", ports=8000),
+            Ingress.deny("0.0.0.0/0", ports=8000),
         )
     """
 
@@ -436,24 +516,17 @@ class NetworkPolicy(BaseModel):
     MOUNTS_ONLY: ClassVar[NetworkPolicy]
     """Default-deny egress with virtual NIC enabled for SMB mounts and explicit forwards."""
     FULL: ClassVar[NetworkPolicy]
-    """Unrestricted TCP/UDP egress and full host DNS resolution.
-
-    Note: ``quicksand-net`` forwards TCP and UDP egress (including DNS) in userspace
-    and responds to guest-local ICMP, but does not proxy external ICMP echo (``ping``).
-    Even under ``FULL``, guest DNS answers for ``A`` queries return synthetic
-    ``198.18.0.0/15`` Fake-IP addresses and ``AAAA`` queries return empty ``NOERROR``
-    answers (while the host dials the real resolved IPv4/IPv6 addresses transparently),
-    so live policy switches can still attribute and revoke flows by domain.
-    Host loopback/unspecified targets (``127.0.0.0/8``, ``0.0.0.0/8``, ``::1``,
-    ``::``, including via DNS such as ``localhost`` or NAT64) and unregistered
-    destinations inside the virtual guest subnet ``10.0.2.0/24`` (including virtual
-    gateway ``10.0.2.2``) always fail closed — use ``Forward(Guest(...), Host(...))``
-    to expose specific host services to the guest."""
+    """Unrestricted TCP/UDP egress and full host DNS resolution."""
 
     rules: tuple[NetworkRule, ...] = ()
     enabled: bool = True
     """When ``False`` (:attr:`NetworkPolicy.NONE`), the VM boots without a NIC."""
     default_egress: RuleAction = RuleAction.DENY
+    default_ingress: RuleAction = RuleAction.ALLOW
+    """Default action for inbound traffic through user ``Forward(Host, Guest)``
+    listeners when no :class:`Ingress` rule matches. Defaults to ``ALLOW``
+    (loopback-bound forwards work out of the box); set ``DENY`` with explicit
+    :class:`Ingress.allow` rules for strict inbound allowlisting."""
     block_private: bool = True
     """Block loopback, RFC1918, link-local / cloud IMDS (169.254.169.254),
     Azure WireServer (168.63.129.16), CGNAT, NAT64, multicast, and IPv6
@@ -463,16 +536,11 @@ class NetworkPolicy(BaseModel):
     """Optional RFC 6052 IPv6 NAT64 translation prefixes (``/32``, ``/40``,
     ``/48``, ``/56``, ``/64``, or ``/96``) used by the host's DNS64/NAT64
     network in addition to ``64:ff9b::/96`` and automatic RFC 7050
-    (``ipv4only.arpa.``) discovery. Embedded private IPv4 destinations under
-    these prefixes are classified as private when ``block_private=True``."""
+    (``ipv4only.arpa.``) discovery."""
     inspect_sni: bool = True
     """Verify TLS ClientHello SNI on port 443 and HTTP/1.x Host headers on
-    port 80 match the resolved domain (outer SNI and plaintext Host only;
-    inside-TLS domain fronting is not prevented without TLS interception), and
-    block UDP/QUIC on ports 80 and 443 for flows that rely on domain
-    authorization. Flows allowed by a matching CIDR rule (including mixed
-    domain/CIDR allow rules) bypass L7 domain inspection; add an explicit UDP
-    deny rule if UDP must also be blocked for CIDR-allowed destinations."""
+    port 80 match the resolved domain, and block UDP/QUIC on ports 80 and 443
+    for flows that rely on domain authorization."""
 
     @overload
     def __init__(
@@ -482,6 +550,7 @@ class NetworkPolicy(BaseModel):
         *,
         enabled: bool = True,
         default_egress: RuleAction = RuleAction.DENY,
+        default_ingress: RuleAction = RuleAction.ALLOW,
         block_private: bool = True,
         nat64_prefixes: Sequence[str] = (),
         inspect_sni: bool = True,
@@ -494,6 +563,7 @@ class NetworkPolicy(BaseModel):
         *rules: NetworkRule,
         enabled: bool = True,
         default_egress: RuleAction = RuleAction.DENY,
+        default_ingress: RuleAction = RuleAction.ALLOW,
         block_private: bool = True,
         nat64_prefixes: Sequence[str] = (),
         inspect_sni: bool = True,
@@ -507,6 +577,7 @@ class NetworkPolicy(BaseModel):
         rules: Sequence[NetworkRule] = (),
         enabled: bool = True,
         default_egress: RuleAction = RuleAction.DENY,
+        default_ingress: RuleAction = RuleAction.ALLOW,
         block_private: bool = True,
         nat64_prefixes: Sequence[str] = (),
         inspect_sni: bool = True,
@@ -520,7 +591,7 @@ class NetworkPolicy(BaseModel):
             if (
                 len(args) == 1
                 and isinstance(args[0], Sequence)
-                and not isinstance(args[0], (str, bytes, EgressRule, IngressRule))
+                and not isinstance(args[0], (str, bytes, Egress, Ingress))
             ):
                 kwargs["rules"] = args[0]
             else:
@@ -538,22 +609,19 @@ class NetworkPolicy(BaseModel):
         return tuple(_normalize_nat64_prefix(item) for item in v)
 
     @property
-    def egress(self) -> tuple[EgressRule, ...]:
-        """Ordered :class:`EgressRule` entries in this policy."""
-        return tuple(r for r in self.rules if isinstance(r, EgressRule))
+    def egress(self) -> tuple[Egress, ...]:
+        """Ordered :class:`Egress` rules in this policy."""
+        return tuple(r for r in self.rules if isinstance(r, Egress))
 
     @property
-    def ingress(self) -> tuple[IngressRule, ...]:
-        """Ordered :class:`IngressRule` entries in this policy."""
-        return tuple(r for r in self.rules if isinstance(r, IngressRule))
+    def ingress(self) -> tuple[Ingress, ...]:
+        """Ordered :class:`Ingress` rules in this policy."""
+        return tuple(r for r in self.rules if isinstance(r, Ingress))
 
     def __len__(self) -> int:
         return len(self.rules)
 
     def __bool__(self) -> bool:
-        # Policy objects are always truthy even when they have zero explicit
-        # rules (e.g. NetworkPolicy.FULL, MOUNTS_ONLY, NONE), so idioms like
-        # ``policy or NetworkPolicy.MOUNTS_ONLY`` never discard a preset.
         return True
 
     def __iter__(self) -> Iterator[NetworkRule]:  # type: ignore[override]  # ty: ignore[invalid-method-override]
@@ -575,29 +643,15 @@ class NetworkPolicy(BaseModel):
 
     @model_validator(mode="after")
     def _validate_policy(self) -> NetworkPolicy:
-        if not self.enabled:
-            if self.rules or self.default_egress is not RuleAction.DENY or self.nat64_prefixes:
-                raise ValueError(
-                    "NetworkPolicy with enabled=False (NetworkPolicy.NONE) cannot "
-                    "specify rules, nat64_prefixes, or default_egress=ALLOW."
-                )
-            return self
-
-        seen: set[str] = set()
-        for rule in self.ingress:
-            if rule.id:
-                if rule.id in seen:
-                    raise ValueError(f"Duplicate ingress rule id {rule.id!r} in NetworkPolicy")
-                seen.add(rule.id)
-        conflict = check_fixed_bind_conflicts(
-            [(r.host_address, r.host_port, r.protocol) for r in self.ingress]
-        )
-        if conflict is not None:
-            (prev_addr, prev_port, prev_proto), (addr, port, proto) = conflict
+        if not self.enabled and (
+            self.rules
+            or self.default_egress is not RuleAction.DENY
+            or self.default_ingress is not RuleAction.ALLOW
+            or self.nat64_prefixes
+        ):
             raise ValueError(
-                f"Duplicate ingress listener on {proto}://{addr}:{port} "
-                f"(conflicts with {prev_proto}://{prev_addr}:{prev_port}); "
-                "each host address/port/protocol may be bound only once."
+                "NetworkPolicy with enabled=False (NetworkPolicy.NONE) cannot "
+                "specify rules, nat64_prefixes, or non-default actions."
             )
         return self
 
@@ -611,23 +665,52 @@ NetworkPolicy.FULL = NetworkPolicy(
 )
 
 
-class IngressBinding(BaseModel):
-    """Active host-to-guest ingress listener managed by ``quicksand-net``."""
+class ForwardBinding(BaseModel):
+    """Active host <-> guest port forward managed by ``quicksand-net``."""
 
     model_config = ConfigDict(frozen=True)
 
     id: str
+    direction: Literal["host_to_guest", "guest_to_host"]
+    protocol: Literal["tcp", "udp"] = "tcp"
     host_address: str
     host_port: int
     guest_address: str = ""
     guest_port: int
-    protocol: Literal["tcp", "udp"]
-    allow_from: Sequence[str] = ()
+    _closer: Callable[[str], Awaitable[None]] | None = PrivateAttr(default=None)
 
-    @field_validator("allow_from")
-    @classmethod
-    def _freeze_allow_from(cls, v: Sequence[str]) -> tuple[str, ...]:
-        return tuple(v)
+    def _bind_closer(self, closer: Callable[[str], Awaitable[None]]) -> ForwardBinding:
+        self._closer = closer
+        return self
+
+    async def close(self) -> None:
+        """Close and remove this forward from the running sandbox."""
+        if self._closer is None:
+            raise RuntimeError("ForwardBinding is not attached to a running sandbox.")
+        await self._closer(self.id)
+
+    def to_forward(self) -> Forward:
+        """Convert this live binding back to a :class:`Forward` specification."""
+        if self.direction == "host_to_guest":
+            guest_addr = (
+                None
+                if not self.guest_address
+                or self.guest_address == NetworkConstants.QEMU_SLIRP_GUEST_IP
+                else self.guest_address
+            )
+            return Forward(
+                Host(self.host_address, self.host_port),
+                Guest(self.guest_port, guest_addr),
+                protocol=self.protocol,
+                id=self.id,
+            )
+        guest_addr = self.guest_address or _GUESTFWD_DEFAULT_IP
+        return Forward(
+            Guest(guest_addr, self.guest_port),
+            Host(self.host_address, self.host_port),
+            protocol="tcp",
+            id=self.id,
+        )
 
 
 class NetworkEvent(BaseModel):
@@ -651,7 +734,7 @@ class NetworkEvent(BaseModel):
 # =============================================================================
 
 
-# Virtual IP inside the slirp network that guest-to-host forwards listen on by
+# Virtual IP inside the VM network that guest-to-host forwards listen on by
 # default. Kept separate from the SMB tunnel IP (10.0.2.100) so the two never
 # collide. Mirrored as ``NetworkConstants.GUESTFWD_DEFAULT_IP``.
 _GUESTFWD_DEFAULT_IP = "10.0.2.101"
@@ -664,8 +747,8 @@ def _endpoint_args(
     """Normalise the flexible endpoint constructor forms to ``(port, address)``.
 
     Accepted: ``(port)``, ``("addr", port)``, ``(port, "addr")``,
-    ``("addr:port")``, and the keywords ``port=``/``address=``. A positional
-    ``None`` address is ignored so callers can pass an optional address through.
+    ``("addr:port")``, ``("[ipv6]:port")``, and the keywords ``port=``/``address=``.
+    A positional ``None`` address is ignored so callers can pass an optional address through.
     """
     if len(args) > 2:
         raise TypeError(f"{owner}() takes at most 2 positional arguments ({len(args)} given)")
@@ -684,7 +767,17 @@ def _endpoint_args(
             continue
         if address is not None:
             raise TypeError(f"{owner}() got multiple values for address")
-        if ":" in arg:
+        if arg.startswith("[") and "]:" in arg:
+            addr, _, port_str = arg[1:].partition("]:")
+            if port is not None:
+                raise TypeError(f"{owner}() got multiple values for port")
+            if not addr or not port_str.isdigit():
+                raise ValueError(f"{owner}: expected '[address]:port', got {arg!r}")
+            port = int(port_str)
+            address = addr
+        elif arg.startswith("[") and arg.endswith("]"):
+            address = arg[1:-1]
+        elif arg.count(":") == 1:
             addr, _, port_str = arg.rpartition(":")
             if port is not None:
                 raise TypeError(f"{owner}() got multiple values for port")
@@ -704,20 +797,22 @@ def _endpoint_args(
 
 @dataclass(init=False)
 class Host:
-    """A TCP endpoint on the host machine.
+    """An endpoint on the host machine.
 
     Construct with any of::
 
         Host(8080)                  # 127.0.0.1:8080
+        Host(0)                     # 127.0.0.1:<ephemeral> (for Forward(Host, Guest))
         Host("0.0.0.0", 8080)
         Host("0.0.0.0:8080")
+        Host("::1", 8080)
+        Host("[::1]:8080")
         Host(port=8080, address="0.0.0.0")
 
-    As the source of a :class:`Forward`, ``address`` is the interface
-    ``quicksand-net`` listens on. The default ``127.0.0.1`` keeps the port
-    reachable only from the host itself; ``0.0.0.0`` exposes it to the network.
-    As the destination, ``address`` is where the tunnel connects and may be a
-    hostname.
+    As the source of a :class:`Forward`, ``address`` is the IPv4 or IPv6
+    interface ``quicksand-net`` listens on (``port=0`` requests an OS-assigned
+    ephemeral port). As the destination, ``address`` is where the tunnel
+    connects and may be a hostname (``port`` must be ``1..65535``).
     """
 
     port: int
@@ -745,12 +840,12 @@ class Host:
         self.__post_init__()
 
     def __post_init__(self) -> None:
-        _check_port("Host", self.port)
+        _check_port("Host", self.port, allow_zero=True)
 
 
 @dataclass(init=False)
 class Guest:
-    """A TCP endpoint inside the guest VM.
+    """An endpoint inside the guest VM.
 
     Construct with any of::
 
@@ -763,9 +858,7 @@ class Guest:
     guest's own IP (filled in by ``quicksand-net``) and rarely needs setting.
     As the source, it is a virtual address on the private VM network
     (``10.0.2.0/24``) that the guest dials to reach the host; the default
-    ``10.0.2.101`` is filled in by
-    :class:`Forward`. Pick a different address only to run several forwards on
-    the same guest port.
+    ``10.0.2.101`` is filled in by :class:`Forward`.
     """
 
     port: int
@@ -801,22 +894,21 @@ Endpoint = Annotated[Host | Guest, Field(discriminator="kind")]
 
 @dataclass
 class Forward:
-    """Forward TCP connections between the host and the guest, in either direction.
+    """Pure host <-> guest port wiring (no firewall rules; use :class:`Ingress` for filtering).
 
-    ``src`` is where connections are accepted and ``dst`` is where they are
-    delivered. One end must be a :class:`Host` and the other a :class:`Guest`.
+    ``src`` is where connections/packets are accepted and ``dst`` is where they
+    are delivered. One end must be a :class:`Host` and the other a :class:`Guest`.
 
-    Host to guest (ingress via ``quicksand-net``) exposes a service running in
-    the VM on a host port::
+    Host to guest (TCP or UDP) exposes a guest service on the host::
 
-        Forward(Host(8080), Guest(80))             # host:8080 -> guest:80
-        Forward(Host("0.0.0.0:8080"), Guest(80))   # also reachable from the LAN
+        Forward(Host(8080), Guest(80))             # 127.0.0.1:8080 -> guest:80 (TCP)
+        Forward(Host(0), Guest(80))                # OS-assigned ephemeral host port
+        Forward(Host("0.0.0.0:8080"), Guest(80))   # bind all IPv4 interfaces
+        Forward(Host("::1", 8080), Guest(80))      # bind IPv6 loopback
+        Forward(Host(0), Guest(5353), protocol="udp")
 
-    Guest to host (pinhole via ``quicksand-net``) exposes a host service inside
-    the VM. It works under every enabled :class:`NetworkPolicy`, including
-    ``NetworkPolicy.MOUNTS_ONLY`` where all other outbound traffic is blocked,
-    so a host-side HTTP proxy or API can be offered to an otherwise offline
-    sandbox::
+    Guest to host (TCP only) exposes a host service inside the VM, even under
+    :attr:`NetworkPolicy.MOUNTS_ONLY`::
 
         Forward(Guest(3128), Host(8080))                 # guest 10.0.2.101:3128 -> host:8080
         Forward(Guest("10.0.2.102:80"), Host(5001))      # a second service on guest port 80
@@ -825,11 +917,21 @@ class Forward:
 
     src: Endpoint
     dst: Endpoint
+    protocol: Literal["tcp", "udp"] = "tcp"
+    id: str = ""
 
     def __post_init__(self) -> None:
+        if self.protocol not in ("tcp", "udp"):
+            raise ValueError(f"Forward protocol must be 'tcp' or 'udp', got {self.protocol!r}")
+        self.id = validate_forward_id(self.id, allow_empty=True)
         if isinstance(self.src, Host) and isinstance(self.dst, Guest):
             self._validate_host_to_guest(self.src, self.dst)
         elif isinstance(self.src, Guest) and isinstance(self.dst, Host):
+            if self.protocol != "tcp":
+                raise ValueError(
+                    "Forward(Guest, Host) only supports protocol='tcp', "
+                    f"got protocol={self.protocol!r}"
+                )
             if self.src.address is None:
                 self.src = Guest(self.src.port, _GUESTFWD_DEFAULT_IP)
             self._validate_guest_to_host(self.src, self.dst)
@@ -858,9 +960,20 @@ class Forward:
         """True for ``Forward(Host, Guest)``, False for ``Forward(Guest, Host)``."""
         return isinstance(self.src, Host)
 
+    @property
+    def direction(self) -> Literal["host_to_guest", "guest_to_host"]:
+        """Wire direction string matching ``quicksand-net``."""
+        return "host_to_guest" if self.host_to_guest else "guest_to_host"
+
     @staticmethod
     def _validate_host_to_guest(src: Host, dst: Guest) -> None:
-        _check_ipv4("Host.address", src.address, "when the host is the source (bind address)")
+        try:
+            src.address = str(canonical_bind_ip(src.address))
+        except ValueError as e:
+            raise ValueError(
+                "Host.address must be an IP address when the host is the source "
+                f"(bind address), got {src.address!r}"
+            ) from e
         if dst.address is not None:
             dst.address = _validate_guest_host_address(dst.address, "Guest.address")
 
@@ -888,16 +1001,33 @@ class Forward:
             NetworkConstants.QEMU_SLIRP_GATEWAY: "the virtual gateway",
             NetworkConstants.QEMU_SLIRP_DNS: "the DNS forwarder",
             NetworkConstants.QEMU_SLIRP_GUEST_IP: "the guest itself",
+            NetworkConstants.GUESTFWD_SMB_IP: "the CIFS mount tunnel",
         }
         if canonical in reserved:
             raise ValueError(f"Guest.address {canonical} is reserved for {reserved[canonical]}")
         src.address = canonical
-        del dst  # any host address or hostname is fine as a connect target
+        if dst.port < 1:
+            raise ValueError(
+                f"Host.port must be in 1..65535 when the host is the destination, got {dst.port}"
+            )
+        if not dst.address.strip():
+            raise ValueError("Host.address must not be empty when the host is the destination")
+        if dst.address.strip().lower().startswith("unix:"):
+            raise ValueError(
+                "Forward(Guest, Host) does not allow unix: targets; "
+                "use a TCP host address and port."
+            )
 
 
-def _check_port(owner: str, port: int) -> None:
-    if not 1 <= port <= 65535:
-        raise ValueError(f"{owner}.port must be in 1..65535, got {port}")
+def iter_host_binds(forwards: Sequence[Forward]) -> list[tuple[str, int, str]]:
+    """Return ``(host_address, host_port, protocol)`` for all host-to-guest forwards."""
+    return [(f.host.address, f.host.port, f.protocol) for f in forwards if f.host_to_guest]
+
+
+def _check_port(owner: str, port: int, *, allow_zero: bool = False) -> None:
+    lo = 0 if allow_zero else 1
+    if isinstance(port, bool) or not lo <= port <= 65535:
+        raise ValueError(f"{owner}.port must be in {lo}..65535, got {port}")
 
 
 def _check_ipv4(name: str, value: str, context: str) -> ipaddress.IPv4Address:
@@ -1521,38 +1651,21 @@ class SandboxConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_port_forwards(self) -> SandboxConfig:
-        host_binds: list[tuple[str, int, str]] = []
-        for f in self.host_forwards:
-            candidate = (f.host.address, f.host.port, "tcp")
-            for prev_addr, prev_port, prev_proto in host_binds:
-                if (
-                    prev_port == candidate[1]
-                    and prev_proto == candidate[2]
-                    and bind_addresses_overlap(prev_addr, candidate[0])
-                ):
-                    raise ValueError(
-                        f"Duplicate host-to-guest Forward listening on {f.host.address}:"
-                        f"{f.host.port} (conflicts with {prev_addr}:{prev_port}); "
-                        "each host address/port may be forwarded only once."
-                    )
-            host_binds.append(candidate)
+        seen_ids: set[str] = set()
+        for f in self.port_forwards:
+            if f.id:
+                if f.id in seen_ids:
+                    raise ValueError(f"Duplicate forward id {f.id!r} in port_forwards")
+                seen_ids.add(f.id)
 
-        for rule in self.network.ingress:
-            if rule.host_port == 0:
-                continue
-            for prev_addr, prev_port, prev_proto in host_binds:
-                if (
-                    prev_port == rule.host_port
-                    and prev_proto == rule.protocol
-                    and bind_addresses_overlap(prev_addr, rule.host_address)
-                ):
-                    raise ValueError(
-                        f"Duplicate ingress listener on {rule.protocol}://"
-                        f"{rule.host_address}:{rule.host_port} "
-                        f"(conflicts with {prev_proto}://{prev_addr}:{prev_port}); "
-                        "each host address/port/protocol may be bound only once."
-                    )
-            host_binds.append((rule.host_address, rule.host_port, rule.protocol))
+        conflict = check_fixed_bind_conflicts(iter_host_binds(self.port_forwards))
+        if conflict is not None:
+            (prev_addr, prev_port, prev_proto), (addr, port, proto) = conflict
+            raise ValueError(
+                f"Duplicate host-to-guest Forward listening on {proto}://{addr}:{port} "
+                f"(conflicts with {prev_proto}://{prev_addr}:{prev_port}); "
+                "each host address/port/protocol may be forwarded only once."
+            )
 
         guest_forwards = self.guest_forwards
         if not guest_forwards:
@@ -1564,37 +1677,24 @@ class SandboxConfig(BaseModel):
                 "NetworkPolicy.NONE has no network device to tunnel through."
             )
 
-        smb_tunnel = (NetworkConstants.GUESTFWD_SMB_IP, NetworkConstants.GUESTFWD_SMB_PORT)
-        seen: set[tuple[str, int]] = set()
+        seen_guest: set[tuple[str, int]] = set()
         guest_fwd_ips: set[str] = set()
         for f in guest_forwards:
             assert f.guest.address is not None  # filled in by Forward.__post_init__
             guest_fwd_ips.add(f.guest.address)
             key = (f.guest.address, f.guest.port)
-            if key == smb_tunnel:
-                raise ValueError(
-                    f"Forward from Guest {f.guest.address}:{f.guest.port} collides with the "
-                    "CIFS mount tunnel; choose another guest address or port."
-                )
-            if key in seen:
+            if key in seen_guest:
                 raise ValueError(
                     f"Duplicate guest-to-host Forward from {f.guest.address}:{f.guest.port}; "
                     "each guest address/port may be forwarded only once."
                 )
-            seen.add(key)
+            seen_guest.add(key)
 
         for f in self.host_forwards:
             if f.guest.address is not None and f.guest.address in guest_fwd_ips:
                 raise ValueError(
                     f"Host-to-guest Forward targeting Guest {f.guest.address} conflicts with "
                     f"Forward(Guest, Host) using {f.guest.address}; that address is owned by "
-                    "the sidecar."
-                )
-        for rule in self.network.ingress:
-            if rule.guest_address is not None and rule.guest_address in guest_fwd_ips:
-                raise ValueError(
-                    f"IngressRule guest_address {rule.guest_address} conflicts with "
-                    f"Forward(Guest, Host) using {rule.guest_address}; that address is owned by "
                     "the sidecar."
                 )
         return self
@@ -1672,28 +1772,22 @@ class SaveManifest(BaseModel):
         if not isinstance(data, dict):
             return data
         raw_config = data.get("config")
-        if not isinstance(raw_config, dict):
-            return data
-        if "network_mode" not in raw_config and "network_policy" not in raw_config:
+        if not isinstance(raw_config, dict) or "network_mode" not in raw_config:
             return data
 
         migrated = dict(raw_config)
         legacy_mode = migrated.pop("network_mode", None)
-        legacy_policy = migrated.pop("network_policy", None)
-        if migrated.get("network") is None:
-            if legacy_policy is not None:
-                migrated["network"] = legacy_policy
-            elif legacy_mode is not None:
-                mapped = (
-                    _LEGACY_NETWORK_MODE_TO_POLICY.get(legacy_mode.lower())
-                    if isinstance(legacy_mode, str)
-                    else None
+        if migrated.get("network") is None and legacy_mode is not None:
+            mapped = (
+                _LEGACY_NETWORK_MODE_TO_POLICY.get(legacy_mode.lower())
+                if isinstance(legacy_mode, str)
+                else None
+            )
+            if mapped is None:
+                raise ValueError(
+                    f"Unsupported legacy config.network_mode {legacy_mode!r} in SaveManifest"
                 )
-                if mapped is None:
-                    raise ValueError(
-                        f"Unsupported legacy config.network_mode {legacy_mode!r} in SaveManifest"
-                    )
-                migrated["network"] = mapped
+            migrated["network"] = mapped
         return {**data, "config": migrated}
 
 

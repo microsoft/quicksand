@@ -83,7 +83,6 @@ class TestNativeMounts:
         server.add_share.return_value = "SHARE0"
         server.credentials = ("guest", "")
         server.supports_byte_range_locks = False
-        server.get_guestfwd_cmd.return_value = "cmd"
         server.port = 445
         return server
 

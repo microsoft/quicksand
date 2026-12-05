@@ -28,7 +28,6 @@ from ..host.os_ import (
     BaseOSConfig,
     OSConfig,
 )
-from ..host.smb import SMBServer
 from .arch import (
     Architecture,
     ArchitectureConfig,
@@ -154,8 +153,6 @@ class PlatformConfig:
         nested_virt: bool = False,
         qmp_port: int | None = None,
         vnc_port: int | None = None,
-        smb_port: int | None = None,
-        smb_server: SMBServer | None = None,
         agent_socket_path: Path | None = None,
         agent_socket_port: int | None = None,
         netstack_endpoint: NetStackEndpoint | None = None,

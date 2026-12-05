@@ -35,35 +35,19 @@ logger = logging.getLogger("quicksand.sandbox")
 async def _capture_save_network(
     netstack: Any,
     config: SandboxConfig,
-    port_forward_ids: list[tuple[str | None, Forward]] | None,
     *,
     locked: bool,
 ) -> tuple[NetworkPolicy, list[Forward]]:
-    """Snapshot the active network policy and port forwards for a save manifest."""
-    if netstack is not None and getattr(netstack, "has_uncertain_extra_ingress", False) is True:
-        refresh_fn = (
-            netstack._refresh_policy_locked
-            if locked and hasattr(netstack, "_refresh_policy_locked")
-            else netstack.refresh_policy
-        )
-        await refresh_fn()
-        if getattr(netstack, "has_uncertain_extra_ingress", False) is True:
-            raise RuntimeError(
-                "Active host port forwards are uncertain after an unacknowledged "
-                "remove_ingress(); await sb.network.update(...) or retry "
-                "remove_ingress() to fence before saving."
-            )
-    active_network = netstack.policy if netstack is not None else config.network
-    active_extra_ids = (
-        getattr(netstack, "active_extra_ingress_ids", None) if netstack is not None else None
+    """Snapshot the active network policy and forwards from ``quicksand-net``."""
+    if netstack is None:
+        return config.network, list(config.port_forwards)
+    snapshot_fn = (
+        netstack._snapshot_locked
+        if locked and hasattr(netstack, "_snapshot_locked")
+        else netstack.snapshot
     )
-    if active_extra_ids is not None and port_forward_ids is not None:
-        active_port_forwards = [
-            fwd for rid, fwd in port_forward_ids if rid is None or rid in active_extra_ids
-        ]
-    else:
-        active_port_forwards = list(config.port_forwards)
-    return active_network, active_port_forwards
+    snap = await snapshot_fn()
+    return snap.policy, [b.to_forward() for b in snap.forwards]
 
 
 def _verify_live_base_unchanged(
@@ -173,27 +157,15 @@ class _SaveMixin(_SandboxProtocol):
         expected_base_stats = getattr(self, "_base_disk_stats", None)
         _verify_live_base_unchanged(self._image, expected_base_stats)
 
-        # Pre-flight check under the netstack mutation lock before touching guest
-        # state so a sandbox whose runtime policy or port forwards are already
-        # uncertain fails cleanly without running guest sync/TRIM. Release the
-        # lock during _guest_sync() so urgent policy updates are not blocked.
+        # Pre-flight check against the sidecar before touching guest state so
+        # an unreachable sidecar fails cleanly without running guest sync/TRIM.
         netstack = getattr(self, "_netstack", None)
         preflight_lock = getattr(netstack, "_control_lock", None) if netstack is not None else None
         if isinstance(preflight_lock, asyncio.Lock):
             async with preflight_lock:
-                await _capture_save_network(
-                    netstack,
-                    self.config,
-                    getattr(self, "_port_forward_ids", None),
-                    locked=True,
-                )
+                await _capture_save_network(netstack, self.config, locked=True)
         else:
-            await _capture_save_network(
-                netstack,
-                self.config,
-                getattr(self, "_port_forward_ids", None),
-                locked=False,
-            )
+            await _capture_save_network(netstack, self.config, locked=False)
 
         # 1. Sync guest filesystem buffers and TRIM freed blocks so QEMU can
         #    deallocate qcow2 clusters.
@@ -213,11 +185,11 @@ class _SaveMixin(_SandboxProtocol):
                 )
             self._qmp_checkpoints.clear()
 
-        # Capture the live network policy and port forwards under the netstack
+        # Capture the live network policy and forwards under the netstack
         # mutation lock and hold it across block flush and the QMP disk pivot
-        # so concurrent network updates/removals during sync or checkpoint
-        # deletion are reflected in the manifest and mutations after capture
-        # cannot race ahead of the snapshot pivot.
+        # so concurrent network mutations during sync or checkpoint deletion are
+        # reflected in the manifest and mutations after capture cannot race
+        # ahead of the snapshot pivot.
         netstack = getattr(self, "_netstack", None)
         pivot_lock = getattr(netstack, "_control_lock", None) if netstack is not None else None
         pivot_locked = isinstance(pivot_lock, asyncio.Lock)
@@ -226,10 +198,7 @@ class _SaveMixin(_SandboxProtocol):
         )
         async with lock_cm:
             active_network, active_port_forwards = await _capture_save_network(
-                netstack,
-                self.config,
-                getattr(self, "_port_forward_ids", None),
-                locked=pivot_locked,
+                netstack, self.config, locked=pivot_locked
             )
 
             # 3. Flush QEMU block layer.

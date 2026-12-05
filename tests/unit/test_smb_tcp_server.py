@@ -15,7 +15,6 @@ from unittest.mock import patch
 
 import pytest
 from quicksand_core.host.smb import (
-    QuicksandSMBServer,
     QuicksandSMBTCPServer,
     QuicksandSMBUnixServer,
     WindowsSMBServer,
@@ -83,10 +82,6 @@ class TestLifecycle:
 
     def test_credentials_are_guest(self, tcp_server):
         assert tcp_server.credentials == ("guest", "")
-
-    def test_get_guestfwd_cmd_is_none(self, tcp_server):
-        # None routes mounts through the slirp gateway, not a guestfwd tunnel.
-        assert tcp_server.get_guestfwd_cmd() is None
 
     def test_stop_closes_listener(self):
         srv = QuicksandSMBTCPServer()
@@ -184,10 +179,10 @@ class TestServeSocket:
 
 
 class TestFactory:
-    def test_non_windows_returns_guestfwd_server(self):
+    def test_non_windows_returns_unix_server(self):
         with patch("quicksand_core.host.smb.sys.platform", "linux"):
             srv = create_smb_server()
-        assert isinstance(srv, QuicksandSMBServer)
+        assert isinstance(srv, QuicksandSMBUnixServer)
         assert not isinstance(srv, QuicksandSMBTCPServer)
 
     def test_windows_default_returns_tcp_server(self):
@@ -205,28 +200,6 @@ class TestFactory:
             patch.dict(os.environ, {"QUICKSAND_WINDOWS_NATIVE_SMB": "1"}, clear=False),
         ):
             srv = create_smb_server()
-        assert isinstance(srv, WindowsSMBServer)
-
-    def test_for_netstack_non_windows_returns_unix_server(self):
-        with patch("quicksand_core.host.smb.sys.platform", "linux"):
-            srv = create_smb_server(for_netstack=True)
-        assert isinstance(srv, QuicksandSMBUnixServer)
-
-    def test_for_netstack_windows_default_returns_tcp_server(self):
-        with (
-            patch("quicksand_core.host.smb.sys.platform", "win32"),
-            patch.dict(os.environ, {}, clear=False),
-        ):
-            os.environ.pop("QUICKSAND_WINDOWS_NATIVE_SMB", None)
-            srv = create_smb_server(for_netstack=True)
-        assert isinstance(srv, QuicksandSMBTCPServer)
-
-    def test_for_netstack_windows_native_opt_in(self):
-        with (
-            patch("quicksand_core.host.smb.sys.platform", "win32"),
-            patch.dict(os.environ, {"QUICKSAND_WINDOWS_NATIVE_SMB": "1"}, clear=False),
-        ):
-            srv = create_smb_server(for_netstack=True)
         assert isinstance(srv, WindowsSMBServer)
 
 

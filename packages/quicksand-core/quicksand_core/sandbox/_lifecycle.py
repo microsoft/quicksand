@@ -18,8 +18,6 @@ from typing import TYPE_CHECKING
 from .._types import (
     EnvironmentVariables,
     FilePatterns,
-    Forward,
-    IngressRule,
     NetworkConstants,
     ResolvedAccelerator,
     Timeouts,
@@ -144,21 +142,19 @@ class _LifecycleMixin(_SandboxProtocol):
 
         self._check_memory_budget()
 
-        # Reserve any explicitly declared static TCP ingress/host_forward host
-        # ports so internal QEMU/agent/VNC host listeners never collide with them.
+        # Reserve any explicitly declared static TCP host_forward host ports so
+        # internal QEMU/agent/VNC host listeners never collide with them.
         reserved_tcp_ports: set[int] = {
-            r.host_port
-            for r in self.config.network.ingress
-            if r.protocol == "tcp" and r.host_port > 0
-        } | {f.host.port for f in self.config.host_forwards if f.host.port > 0}
+            f.host.port
+            for f in self.config.host_forwards
+            if f.protocol == "tcp" and f.host.port > 0
+        }
         # _agent_port is also passed as quicksand_port inside the guest (where
         # the HTTP fallback listener binds 0.0.0.0:<port>), so exclude declared
-        # TCP ingress and host-forward guest ports when allocating it.
-        reserved_agent_ports = (
-            reserved_tcp_ports
-            | {r.guest_port for r in self.config.network.ingress if r.protocol == "tcp"}
-            | {f.guest.port for f in self.config.host_forwards}
-        )
+        # TCP host-forward guest ports when allocating it.
+        reserved_agent_ports = reserved_tcp_ports | {
+            f.guest.port for f in self.config.host_forwards if f.protocol == "tcp"
+        }
 
         self._agent_token = secrets.token_hex(16)
         self._agent_port = find_free_port(exclude=reserved_agent_ports)
@@ -174,8 +170,7 @@ class _LifecycleMixin(_SandboxProtocol):
             if self.config.host_dns_proxy is True:
                 logger.warning(
                     "host_dns_proxy=True is superseded by quicksand-net, which resolves DNS "
-                    "on the host (OS resolver on macOS/Windows, pure-Go /etc/hosts + "
-                    "/etc/resolv.conf resolver on Linux)."
+                    "on the host via the standard OS/Go resolver."
                 )
             self._start_netstack()
 
@@ -254,64 +249,30 @@ class _LifecycleMixin(_SandboxProtocol):
 
         from ..host.netstack import HostNetStack
 
-        internal_guest_forwards: list[tuple[str, int, str, int]] = []
+        internal_smb: dict[str, object] | None = None
         if self._smb_server is not None:
             smb_socket_path = getattr(self._smb_server, "socket_path", None)
             if smb_socket_path is not None:
-                internal_guest_forwards.append(
-                    (
-                        NetworkConstants.GUESTFWD_SMB_IP,
-                        NetworkConstants.GUESTFWD_SMB_PORT,
-                        f"unix:{smb_socket_path}",
-                        0,
-                    )
-                )
+                internal_smb = {
+                    "guest_ip": NetworkConstants.GUESTFWD_SMB_IP,
+                    "guest_port": NetworkConstants.GUESTFWD_SMB_PORT,
+                    "host_addr": f"unix:{smb_socket_path}",
+                    "host_port": 0,
+                }
             elif self._smb_server.port > 0:
-                internal_guest_forwards.append(
-                    (
-                        NetworkConstants.GUESTFWD_SMB_IP,
-                        NetworkConstants.GUESTFWD_SMB_PORT,
-                        NetworkConstants.LOCALHOST,
-                        self._smb_server.port,
-                    )
-                )
-        guest_forwards: list[tuple[str, int, str, int]] = []
-        for f in self.config.guest_forwards:
-            assert f.guest.address is not None
-            guest_forwards.append((f.guest.address, f.guest.port, f.host.address, f.host.port))
+                internal_smb = {
+                    "guest_ip": NetworkConstants.GUESTFWD_SMB_IP,
+                    "guest_port": NetworkConstants.GUESTFWD_SMB_PORT,
+                    "host_addr": NetworkConstants.LOCALHOST,
+                    "host_port": self._smb_server.port,
+                }
 
-        explicit_policy_ids = {r.id for r in self.config.network.ingress if r.id}
-        extra_ingress: list[IngressRule] = []
-        port_forward_ids: list[tuple[str | None, Forward]] = []
-        host_idx = 0
-        for f in self.config.port_forwards:
-            if f.host_to_guest:
-                while f"hostfwd-{host_idx}" in explicit_policy_ids:
-                    host_idx += 1
-                rid = f"hostfwd-{host_idx}"
-                host_idx += 1
-                port_forward_ids.append((rid, f))
-                extra_ingress.append(
-                    IngressRule(
-                        id=rid,
-                        host_address=f.host.address,
-                        host_port=f.host.port,
-                        guest_address=f.guest.address,
-                        guest_port=f.guest.port,
-                        protocol="tcp",
-                    )
-                )
-            else:
-                port_forward_ids.append((None, f))
-
-        self._port_forward_ids = port_forward_ids
         netstack = HostNetStack(
             self.config.network,
             self._temp_dir,
             agent_port=self._agent_port,
-            guest_forwards=guest_forwards,
-            internal_guest_forwards=internal_guest_forwards,
-            extra_ingress=extra_ingress,
+            internal_smb=internal_smb,
+            forwards=self.config.port_forwards,
         )
         self._netstack = netstack
         if self._launch_cancelled.is_set():
@@ -509,8 +470,6 @@ class _LifecycleMixin(_SandboxProtocol):
 
         platform = self._get_platform_config()
 
-        smb_port = self._smb_server.port if self._smb_server is not None else None
-
         return platform.build_qemu_command(
             config=self.config,
             runtime_info=self._runtime_info,
@@ -523,8 +482,6 @@ class _LifecycleMixin(_SandboxProtocol):
             nested_virt=self._accel.nested_virt,
             qmp_port=self._qmp_port,
             vnc_port=self._vnc_port,
-            smb_port=smb_port,
-            smb_server=self._smb_server,
             agent_socket_path=self._agent_socket_path,
             agent_socket_port=self._agent_socket_port,
             netstack_endpoint=self._netstack.endpoint if self._netstack is not None else None,
@@ -629,7 +586,6 @@ class _LifecycleMixin(_SandboxProtocol):
                     logger.warning("Failed to stop network stack: %s", e)
                 if self._netstack is netstack:
                     self._netstack = None
-            self._port_forward_ids = None
 
             temp_dir = self._temp_dir
             self._temp_dir = None

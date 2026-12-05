@@ -75,11 +75,12 @@ QEMU is larger than minimal single-OS VMMs (~15–44 MB wheel download depending
 
 ## Package Structure
 
-The project is a monorepo with 9 Python packages plus 4 GHCR OCI images under `images/`:
+The project is a monorepo with 10 Python packages plus 4 GHCR OCI images under `images/`:
 
 ```
 packages/
 ├── quicksand-core/                 # Core VM sandbox implementation
+├── quicksand-net/                  # Bundled host-side userspace network stack (Go / gVisor netstack)
 ├── quicksand-qemu/                 # Bundled QEMU binaries (per-platform)
 ├── quicksand-kernel/               # Kernel + initramfs for unmodified container images
 ├── quicksand-smb/                  # Pure-Python SMB3 server for host-guest mounts
@@ -166,7 +167,7 @@ All configuration is passed as keyword arguments to `Sandbox(...)`:
 | `port_forwards` | List of `Forward(src, dst)` objects. `Forward(Host(port), Guest(port))` exposes a guest port on the host; `Forward(Guest(port), Host(port))` exposes a host service inside the guest. |
 | `save` | Auto-save name on stop (on `Sandbox.__init__`, not `SandboxConfig`) |
 | `workspace` | Workspace root for saves and local images (default: current working directory; on `Sandbox.__init__`, not `SandboxConfig`) |
-| `network` | `NetworkPolicy`: `NetworkPolicy.NONE`, `NetworkPolicy.MOUNTS_ONLY` (default), `NetworkPolicy.FULL`, or a custom `NetworkPolicy([EgressRule(...), IngressRule(...)])` |
+| `network` | `NetworkPolicy`: `NetworkPolicy.NONE`, `NetworkPolicy.MOUNTS_ONLY` (default), `NetworkPolicy.FULL`, or a custom `NetworkPolicy([Egress.allow(...), Ingress.allow(...)])` |
 | `extra_qemu_args` | Additional QEMU command line arguments |
 | `boot_timeout` | VM boot timeout in seconds (default: auto; 60s HW-accelerated, 300s TCG) |
 | `accel` | Hardware accelerator (`"auto"`, specific `Accelerator`, or `None`) |
@@ -362,7 +363,7 @@ Host                                                Guest (10.0.2.15)
 - `QuicksandSMBUnixServer` — macOS/Linux default: pure-Python SMB3 server (`quicksand-smb`) running in a dedicated per-sandbox child subprocess on a private Unix domain socket relayed by `quicksand-net`. No TCP port opened on the host, no external dependencies.
 - `QuicksandSMBTCPServer` — Windows default: the same pure-Python SMB3 server run in-process on a loopback-only (127.0.0.1) TCP listener relayed by `quicksand-net`. Requires no Administrator rights.
 - `WindowsSMBServer` — Windows opt-in (`QUICKSAND_WINDOWS_NATIVE_SMB=1`): uses native `New-SmbShare` / `Remove-SmbShare` via PowerShell (port 445, relayed by `quicksand-net`).
-- `create_smb_server(for_netstack=...)` — factory that returns the appropriate implementation.
+- `create_smb_server()` — factory that returns the appropriate implementation.
 
 ### Boot-time mounts
 
@@ -665,8 +666,8 @@ Starts the QMP server on a random free port alongside QEMU. TCP transport is use
 | `quicksand_core/sandbox/_input.py` | `screenshot`, `type_text`, `press_key`, `mouse_move`, `mouse_click` |
 | `quicksand_core/sandbox/_mounts.py` | CIFS/9p mount orchestration (boot-time + dynamic hot-mounts) |
 | `quicksand_core/sandbox/_protocol.py` | `_SandboxProtocol` — shared mixin interface |
-| `quicksand_core/_types.py` | Type definitions, constants, `SandboxConfig`, `Key`, `NetworkPolicy`, `EgressRule`, `IngressRule` |
-| `quicksand_core/sandbox/_network.py` | `NetworkController` (`sb.network`) for live policy updates, dynamic ingress, and audit events |
+| `quicksand_core/_types.py` | Type definitions, constants, `SandboxConfig`, `Key`, `NetworkPolicy`, `Egress`, `Ingress`, `Forward`, `ForwardBinding` |
+| `quicksand_core/sandbox/_network.py` | `NetworkController` (`sb.network.{egress, ingress, forwards}`) for live policy updates, dynamic forwards, and audit events |
 | `quicksand_core/host/netstack.py` | `HostNetStack` supervisor and control client for the `quicksand-net` sidecar |
 | `quicksand_core/host/arch.py` | `Architecture` enum and host CPU detection |
 | `quicksand_core/host/os_.py` | OS configs, accelerator detection |

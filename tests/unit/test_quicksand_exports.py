@@ -15,15 +15,21 @@ class TestQuicksandExports:
         assert quicksand.Mount is not None
         assert quicksand.ExecuteResult is not None
         assert quicksand.NetworkController is not None
+        assert quicksand.EgressController is not None
+        assert quicksand.IngressController is not None
+        assert quicksand.ForwardsController is not None
         assert quicksand.NetworkPolicy is not None
         assert quicksand.NetworkRule is not None
-        assert quicksand.EgressRule is not None
-        assert quicksand.IngressRule is not None
-        assert quicksand.IngressBinding is not None
+        assert quicksand.Egress is not None
+        assert quicksand.Ingress is not None
+        assert quicksand.ForwardBinding is not None
         assert quicksand.NetworkEvent is not None
         assert quicksand.RuleAction is not None
         assert quicksand.NetworkProtocol is not None
         assert not hasattr(quicksand, "NetworkMode")
+        assert not hasattr(quicksand, "EgressRule")
+        assert not hasattr(quicksand, "IngressRule")
+        assert not hasattr(quicksand, "IngressBinding")
 
     def test_runtime_exports(self):
         """Test runtime functions are exported."""
