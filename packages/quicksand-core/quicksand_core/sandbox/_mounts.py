@@ -252,26 +252,37 @@ class _MountMixin(_SandboxProtocol):
 
     async def _cleanup_mounts(self) -> list[tuple[str, Exception]]:
         """Stop SMB server if running. Returns list of (component, error) pairs."""
-        errors: list[tuple[str, Exception]] = []
+        from ._lifecycle import _join_executor_mandatory
 
-        # Unmount dynamic mounts in guest
+        errors: list[tuple[str, Exception]] = []
+        cancelled = False
+
+        # Unmount dynamic mounts in guest (best-effort; stop early if cancelled
+        # because QEMU is about to be terminated anyway).
         for handle in reversed(self._dynamic_mounts):
-            with contextlib.suppress(Exception):
+            try:
                 await self._guest_unmount(handle.guest)
+            except asyncio.CancelledError:
+                cancelled = True
+                break
+            except Exception:
+                pass
         self._dynamic_mounts.clear()
 
         # Stop SMB server off-loop so worker thread joins cannot stall the
-        # asyncio event loop for other sandboxes or timers. Keep ownership of
-        # self._smb_server until the worker finishes so cancellation before
-        # stop() runs cannot drop the handle.
+        # asyncio event loop for other sandboxes or timers. Use a shielded
+        # executor future so direct task cancellation cannot drop SMB teardown.
         if self._smb_server is not None:
             smb_server = self._smb_server
             try:
-                await asyncio.to_thread(smb_server.stop)
+                if await _join_executor_mandatory(smb_server.stop):
+                    cancelled = True
             except Exception as e:
                 errors.append(("SMB server", e))
                 logger.warning("Failed to stop SMB server: %s", e)
             if self._smb_server is smb_server:
                 self._smb_server = None
 
+        if cancelled:
+            raise asyncio.CancelledError
         return errors

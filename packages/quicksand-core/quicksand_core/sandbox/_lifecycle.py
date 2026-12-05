@@ -13,7 +13,7 @@ import tempfile
 import warnings
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .._types import (
     EnvironmentVariables,
@@ -36,6 +36,22 @@ if TYPE_CHECKING:
     from ..qemu.platform import PlatformConfig
 
 logger = logging.getLogger("quicksand.sandbox")
+
+
+async def _join_executor_mandatory(fn: Callable[[], Any]) -> bool:
+    """Run *fn* on the default executor to completion even under cancellation.
+
+    Returns ``True`` if cancellation arrived while waiting, ``False`` otherwise.
+    """
+    fut = asyncio.get_running_loop().run_in_executor(None, fn)
+    cancelled = False
+    while not fut.done():
+        try:
+            await asyncio.shield(fut)
+        except asyncio.CancelledError:
+            cancelled = True
+    fut.result()
+    return cancelled
 
 
 class _LifecycleMixin(_SandboxProtocol):
@@ -550,29 +566,56 @@ class _LifecycleMixin(_SandboxProtocol):
     # ------------------------------------------------------------------
 
     async def _cleanup(self) -> None:
-        """Clean up resources. Logs errors but continues cleanup."""
+        """Clean up resources. Logs errors and completes mandatory teardown even if cancelled."""
         prev_stopping = self._stopping
         self._stopping = True
+        cancelled = False
         try:
             self._is_running = False
             self._launch_cancelled.set()
             cleanup_errors: list[tuple[str, Exception]] = []
 
-            cleanup_errors.extend(await self._cleanup_mounts())
+            try:
+                cleanup_errors.extend(await self._cleanup_mounts())
+            except asyncio.CancelledError:
+                cancelled = True
+                # If _cleanup_mounts() was cancelled before stopping SMB (e.g.
+                # during guest unmount or a patched mount cleanup), still ensure
+                # the host SMB server stops before continuing teardown.
+                if self._smb_server is not None:
+                    smb_server = self._smb_server
+                    try:
+                        await _join_executor_mandatory(smb_server.stop)
+                    except Exception as e:
+                        cleanup_errors.append(("SMB server", e))
+                        logger.warning("Failed to stop SMB server: %s", e)
+                    if self._smb_server is smb_server:
+                        self._smb_server = None
 
             if self._agent_client:
+                agent_client = self._agent_client
                 try:
-                    await self._agent_client.close()
+                    await agent_client.close()
+                except asyncio.CancelledError:
+                    cancelled = True
                 except Exception as e:
                     cleanup_errors.append(("agent client", e))
                     logger.warning("Failed to close agent client: %s", e)
                 finally:
-                    self._agent_client = None
+                    if self._agent_client is agent_client:
+                        self._agent_client = None
 
             if self._qmp_client:
-                with contextlib.suppress(Exception):
-                    await self._qmp_client.close()
-                self._qmp_client = None
+                qmp_client = self._qmp_client
+                try:
+                    await qmp_client.close()
+                except asyncio.CancelledError:
+                    cancelled = True
+                except Exception:
+                    pass
+                finally:
+                    if self._qmp_client is qmp_client:
+                        self._qmp_client = None
 
             process_errors = self._process_manager.terminate()
             cleanup_errors.extend(process_errors)
@@ -585,7 +628,10 @@ class _LifecycleMixin(_SandboxProtocol):
                     if isinstance(netstack, HostNetStack):
                         await netstack.astop()
                     else:
-                        await asyncio.to_thread(netstack.stop)
+                        if await _join_executor_mandatory(netstack.stop):
+                            cancelled = True
+                except asyncio.CancelledError:
+                    cancelled = True
                 except Exception as e:
                     cleanup_errors.append(("network stack", e))
                     logger.warning("Failed to stop network stack: %s", e)
@@ -619,6 +665,8 @@ class _LifecycleMixin(_SandboxProtocol):
                     ResourceWarning,
                     stacklevel=2,
                 )
+            if cancelled:
+                raise asyncio.CancelledError
         finally:
             self._stopping = prev_stopping
 

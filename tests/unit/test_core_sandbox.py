@@ -905,21 +905,26 @@ class TestPlatformFixes:
                 patch.object(sb, "_wait_for_guest_agent", side_effect=_failing_wait_for_agent),
             ):
                 # Bypass _run_thread_step's executor usage for the early sync steps by
-                # mocking asyncio.to_thread only for non-stop callables while letting
-                # cleanup's to_thread(smb.stop / netstack.stop) queue behind blocker.
-                real_to_thread = asyncio.to_thread
+                # intercepting run_in_executor only for non-stop callables while letting
+                # cleanup's run_in_executor(smb.stop / netstack.stop) queue behind blocker.
+                real_run_in_executor = loop.run_in_executor
 
-                async def _selective_to_thread(func, /, *args, **kwargs):
+                def _selective_run_in_executor(exec_, func, *args):
                     if func in (
                         sb._resolve_image,
                         sb._load_runtime,
                         sb._setup_disk,
                         sb._launch_process,
                     ):
-                        return func(*args, **kwargs)
-                    return await real_to_thread(func, *args, **kwargs)
+                        fut = loop.create_future()
+                        try:
+                            fut.set_result(func(*args))
+                        except BaseException as exc:
+                            fut.set_exception(exc)
+                        return fut
+                    return real_run_in_executor(exec_, func, *args)
 
-                with patch("asyncio.to_thread", side_effect=_selective_to_thread):
+                with patch.object(loop, "run_in_executor", side_effect=_selective_run_in_executor):
                     t_start = asyncio.create_task(sb.start())
                     await agent_failed.wait()
                     await asyncio.sleep(0.02)

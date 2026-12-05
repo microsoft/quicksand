@@ -2553,5 +2553,178 @@ class TestHostNetStackLive:
 
                 await asyncio.to_thread(_cleanup_lock_loop)
                 await stack8.astop()
+
+            # 9. Direct cancellation of _stop_task during SMB shutdown (e.g., two stop()
+            #    waiters where cancelling main exits asyncio.run()) must STILL stop SMB,
+            #    terminate QEMU, and stop the live sidecar before asyncio.run() returns.
+            def _run_two_waiters_cancel_main_during_smb() -> tuple[bool, bool, bool]:
+                stack9 = HostNetStack(
+                    NetworkPolicy.MOUNTS_ONLY, tmp_path / "work9", binary_path=binary
+                )
+                stack9.start()
+                smb_entered = threading.Event()
+                release_smb = threading.Event()
+                smb_stopped = False
+                qemu_terminated = False
+
+                def _slow_smb_stop() -> None:
+                    nonlocal smb_stopped
+                    smb_entered.set()
+                    release_smb.wait(timeout=5.0)
+                    smb_stopped = True
+
+                def _record_terminate() -> list[tuple[str, Exception]]:
+                    nonlocal qemu_terminated
+                    qemu_terminated = True
+                    return []
+
+                sb9 = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb9._netstack = stack9
+                sb9._smb_server = MagicMock(stop=_slow_smb_stop)
+                sb9._process_manager.terminate = _record_terminate  # type: ignore[method-assign]
+                sb9._is_running = True
+
+                async def _main() -> None:
+                    loop9 = asyncio.get_running_loop()
+                    other_waiter = asyncio.create_task(sb9.stop())
+                    while not smb_entered.is_set():
+                        await asyncio.sleep(0.005)
+                    main_waiter = asyncio.create_task(sb9.stop())
+                    await asyncio.sleep(0.01)
+                    main_waiter.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await main_waiter
+                    # Exit _main() while other_waiter & _stop_task are still pending;
+                    # asyncio.run() cancels both directly while SMB stop is in flight.
+                    loop9.call_later(0.05, release_smb.set)
+                    assert not other_waiter.done()
+
+                try:
+                    asyncio.run(_main())
+                    return smb_stopped, qemu_terminated, stack9.is_running
+                finally:
+                    release_smb.set()
+                    stack9.stop()
+
+            smb_done9, qemu_done9, still_running9 = await asyncio.to_thread(
+                _run_two_waiters_cancel_main_during_smb
+            )
+            assert smb_done9 is True
+            assert qemu_done9 is True
+            assert still_running9 is False
+
+            # 10. Foreign loop resuming and releasing _control_lock while auto-save is
+            #     waiting must wake auto-save thread-safely under asyncio debug mode
+            #     (no cross-loop Future RuntimeError) and complete teardown cleanly.
+            stack10 = HostNetStack(
+                NetworkPolicy.MOUNTS_ONLY, tmp_path / "work10", binary_path=binary
+            )
+            stack10.start()
+            foreign_loop10 = asyncio.new_event_loop()
+            release_foreign10 = threading.Event()
+            foreign_held10 = threading.Event()
+            foreign_errors10: list[BaseException] = []
+
+            def _run_foreign_lock_holder() -> None:
+                asyncio.set_event_loop(foreign_loop10)
+                foreign_loop10.set_debug(True)
+
+                async def _hold_then_release() -> None:
+                    try:
+                        async with stack10._control_lock:
+                            foreign_held10.set()
+                            await asyncio.to_thread(release_foreign10.wait, 5.0)
+                    except BaseException as exc:
+                        foreign_errors10.append(exc)
+
+                try:
+                    foreign_loop10.run_until_complete(_hold_then_release())
+                finally:
+                    foreign_loop10.close()
+
+            foreign_thread10 = threading.Thread(target=_run_foreign_lock_holder, daemon=True)
+            foreign_thread10.start()
+            assert foreign_held10.wait(timeout=5.0)
+            try:
+                sb10 = Sandbox(
+                    image="alpine",
+                    network=NetworkPolicy.MOUNTS_ONLY,
+                    save="autosave-foreign-release",
+                    workspace=tmp_path / "saves10",
+                )
+                sb10._netstack = stack10
+                sb10._is_running = True
+                sb10._overlay_path = tmp_path / "overlay10.qcow2"
+                sb10._temp_dir = tmp_path / "temp10"
+                sb10._temp_dir.mkdir()
+                base10 = tmp_path / "base10.qcow2"
+                base10.write_bytes(b"base")
+                sb10._image = ResolvedImage(name="alpine", chain=[base10], source="cache")
+                sb10._qmp_client = MagicMock()
+                sb10._qmp_client.close = AsyncMock()
+                monkeypatch.setattr(
+                    type(sb10._process_manager), "is_running", property(lambda _s: True)
+                )
+                # Let _guest_sync raise after preflight acquires the lock cleanly.
+                monkeypatch.setattr(
+                    sb10, "_guest_sync", AsyncMock(side_effect=RuntimeError("no guest"))
+                )
+                asyncio.get_running_loop().call_later(0.05, release_foreign10.set)
+                await asyncio.wait_for(sb10.stop(), timeout=5.0)
+                assert not stack10.is_running
+                foreign_thread10.join(timeout=5.0)
+                assert foreign_errors10 == []
+            finally:
+                release_foreign10.set()
+                foreign_thread10.join(timeout=5.0)
+                await stack10.astop()
+
+            # 11. Cancelling stop() during a delayed _setup_disk boot step when
+            #     asyncio.run() exits must wait for the _setup_disk worker thread
+            #     to return BEFORE cleanup runs so _temp_dir/_overlay_path stay None.
+            def _run_cancel_stop_during_delayed_setup_disk() -> tuple[object, object, bool]:
+                disk_dir = tmp_path / "delayed-disk-work"
+                disk_entered = threading.Event()
+                release_disk = threading.Event()
+                sb11 = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+
+                def _delayed_setup_disk() -> None:
+                    disk_entered.set()
+                    release_disk.wait(timeout=5.0)
+                    disk_dir.mkdir(exist_ok=True)
+                    sb11._temp_dir = disk_dir
+                    sb11._overlay_path = disk_dir / "overlay.qcow2"
+                    sb11._overlay_path.write_bytes(b"disk")
+
+                async def _main() -> None:
+                    loop11 = asyncio.get_running_loop()
+                    sb11._resolve_image = lambda: None  # type: ignore[method-assign]
+                    sb11._detect_accelerator = lambda: None  # type: ignore[method-assign]
+                    sb11._load_runtime = lambda: None  # type: ignore[method-assign]
+                    sb11._setup_disk = _delayed_setup_disk  # type: ignore[method-assign]
+
+                    start_task = asyncio.create_task(sb11.start())
+                    while not disk_entered.is_set():
+                        await asyncio.sleep(0.005)
+                    stop_task = asyncio.create_task(sb11.stop())
+                    await asyncio.sleep(0.01)
+                    stop_task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await stop_task
+                    loop11.call_later(0.05, release_disk.set)
+                    assert not start_task.done()
+
+                try:
+                    asyncio.run(_main())
+                    return sb11._temp_dir, sb11._overlay_path, disk_dir.exists()
+                finally:
+                    release_disk.set()
+
+            td11, ov11, exists11 = await asyncio.to_thread(
+                _run_cancel_stop_during_delayed_setup_disk
+            )
+            assert td11 is None
+            assert ov11 is None
+            assert exists11 is False
         finally:
             await stack.astop()

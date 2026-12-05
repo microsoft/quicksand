@@ -85,8 +85,8 @@ __all__ = ["ExecuteResult", "Sandbox", "SandboxConfig"]
 
 
 async def _run_thread_step(fn: Callable[[], Any]) -> Any:
-    """Run *fn* in a worker thread, joining it on cancellation before returning."""
-    fut = asyncio.ensure_future(asyncio.to_thread(fn))
+    """Run *fn* on the default executor, joining the worker thread even under cancellation."""
+    fut = asyncio.get_running_loop().run_in_executor(None, fn)
     try:
         return await asyncio.shield(fut)
     except BaseException:
@@ -402,7 +402,7 @@ class Sandbox(
             timing.setup_disk_s = round(time.perf_counter() - t, 4)
 
             t = time.perf_counter()
-            launch_fut = asyncio.ensure_future(asyncio.to_thread(self._launch_process))
+            launch_fut = asyncio.get_running_loop().run_in_executor(None, self._launch_process)
             try:
                 await asyncio.shield(launch_fut)
             except BaseException:

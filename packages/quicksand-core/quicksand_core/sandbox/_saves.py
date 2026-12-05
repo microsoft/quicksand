@@ -48,9 +48,13 @@ async def _acquire_network_lock(lock: Any, timeout: float | None) -> AsyncIterat
         async with lock:
             yield True
         return
+    acquire_timed = getattr(lock, "acquire_with_timeout", None)
     try:
-        async with asyncio.timeout(timeout):
-            await lock.acquire()
+        if acquire_timed is not None:
+            await acquire_timed(timeout)
+        else:
+            async with asyncio.timeout(timeout):
+                await lock.acquire()
     except TimeoutError as exc:
         raise TimeoutError(
             "Timed out waiting for active network mutation to finish before saving"

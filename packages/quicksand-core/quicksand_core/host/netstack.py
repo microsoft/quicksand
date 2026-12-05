@@ -705,6 +705,93 @@ class NetStackClient:
 # ---------------------------------------------------------------------------
 
 
+class _LoopTrackedLock(asyncio.Lock):
+    """Loop-safe ``asyncio.Lock`` that wakes each waiter on its own event loop."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._guard = threading.Lock()
+        self._held = False
+        self._waiters_by_loop: deque[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = (
+            deque()
+        )
+
+    def locked(self) -> bool:
+        with self._guard:
+            return self._held
+
+    async def acquire(self) -> Literal[True]:
+        return await self.acquire_with_timeout(None)
+
+    async def acquire_with_timeout(self, timeout: float | None) -> Literal[True]:
+        loop = asyncio.get_running_loop()
+        with self._guard:
+            if not self._held and not self._waiters_by_loop:
+                self._held = True
+                self._locked = True
+                return True
+            fut: asyncio.Future[None] = loop.create_future()
+            self._waiters_by_loop.append((loop, fut))
+
+        try:
+            if timeout is None:
+                await fut
+            else:
+                async with asyncio.timeout(timeout):
+                    await fut
+            return True
+        except BaseException:
+            release_handoff = False
+            with self._guard:
+                try:
+                    self._waiters_by_loop.remove((loop, fut))
+                except ValueError:
+                    if fut.done() and not fut.cancelled():
+                        release_handoff = True
+            if release_handoff:
+                self.release()
+            raise
+
+    def release(self) -> None:
+        wake: tuple[asyncio.AbstractEventLoop, asyncio.Future[None]] | None = None
+        with self._guard:
+            if not self._held:
+                raise RuntimeError("Lock is not acquired.")
+            while self._waiters_by_loop:
+                w_loop, w_fut = self._waiters_by_loop.popleft()
+                if not w_loop.is_closed() and not w_fut.done():
+                    wake = (w_loop, w_fut)
+                    break
+            if wake is None:
+                self._held = False
+                self._locked = False
+                return
+
+        w_loop, w_fut = wake
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+
+        if running is w_loop:
+            if not w_fut.done():
+                w_fut.set_result(None)
+            else:
+                self.release()
+            return
+
+        def _complete_on_owner_loop() -> None:
+            if not w_fut.done():
+                w_fut.set_result(None)
+            else:
+                self.release()
+
+        try:
+            w_loop.call_soon_threadsafe(_complete_on_owner_loop)
+        except RuntimeError:
+            self.release()
+
+
 class HostNetStack:
     """Supervises one ``quicksand-net`` sidecar and serializes live state mutations."""
 
@@ -729,7 +816,7 @@ class HostNetStack:
         self._token = secrets.token_hex(24)
         self._process = NetStackProcess(work_dir, binary_path=binary_path)
         self._client: NetStackClient | None = None
-        self._control_lock = asyncio.Lock()
+        self._control_lock: asyncio.Lock = _LoopTrackedLock()
         self._generation = 1
         self._forward_epoch = 1
         self._forwards: tuple[ForwardBinding, ...] = ()
