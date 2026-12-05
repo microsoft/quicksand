@@ -8,8 +8,8 @@ Measured with `quicksand benchmark -n 5` on macOS ARM64 (Apple M3 Max, HVF):
 
 | Image | Boot p50 | Boot p95 |
 |-------|----------|----------|
-| `alpine` | 0.37s | 0.45s |
-| `ubuntu` | 0.88s | 0.91s |
+| `pypi://quicksand-alpine` | 0.37s | 0.45s |
+| `pypi://quicksand-ubuntu` | 0.88s | 0.91s |
 | `ghcr.io/microsoft/quicksand/alpine-desktop` (warm) | 0.47s | 0.54s |
 | `ghcr.io/microsoft/quicksand/ubuntu-desktop` (warm) | 0.90s | 0.96s |
 | `ghcr.io/microsoft/quicksand/agent` (warm) | 0.91s | 0.92s |

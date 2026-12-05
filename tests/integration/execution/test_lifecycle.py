@@ -16,7 +16,7 @@ class TestSandboxLifecycle:
     @pytest.mark.asyncio
     async def test_sandbox_start_requires_image(self, tmp_dir):
         """Test that starting sandbox without image fails gracefully."""
-        sandbox = Sandbox(image="nonexistent-image-that-does-not-exist")
+        sandbox = Sandbox(image=str(tmp_dir / "nonexistent-image"))
 
         with pytest.raises(RuntimeError, match="Image not found"):
             await sandbox.start()
@@ -24,7 +24,7 @@ class TestSandboxLifecycle:
     @skip_no_qemu
     def test_sandbox_not_running_initially(self, fake_qcow2):
         """Test sandbox is not running after creation."""
-        sandbox = Sandbox(image="ubuntu")
+        sandbox = Sandbox(image="pypi://quicksand-ubuntu")
 
         assert sandbox.is_running is False
 
@@ -32,7 +32,7 @@ class TestSandboxLifecycle:
     @pytest.mark.asyncio
     async def test_sandbox_stop_when_not_running(self, fake_qcow2):
         """Test that stopping a non-running sandbox is safe."""
-        sandbox = Sandbox(image="ubuntu")
+        sandbox = Sandbox(image="pypi://quicksand-ubuntu")
 
         # Should not raise
         await sandbox.stop()

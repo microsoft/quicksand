@@ -276,10 +276,11 @@ jobs:
     if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'publish-oci') }}
     runs-on: ubuntu-24.04
     outputs:
-      version: ${{ steps.plan.outputs.version }}
       sha_tag: ${{ steps.plan.outputs.sha_tag }}
-      is_stable: ${{ steps.plan.outputs.is_stable }}
-      tags: ${{ steps.plan.outputs.tags }}
+      has_images: ${{ steps.plan.outputs.has_images }}
+      images_json: ${{ steps.plan.outputs.images_json }}
+      plan_json: ${{ steps.plan.outputs.plan_json }}
+      matrix_json: ${{ steps.plan.outputs.matrix_json }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -287,17 +288,18 @@ jobs:
         enable-cache: false
         python-version: ${{ fromJSON(inputs.plan).python_version }}
     - id: plan
-      name: Resolve OCI release tags
+      name: Resolve per-package OCI release plan
       env:
         UVR_PLAN: ${{ inputs.plan }}
       run: |
         uv run --no-project --with packaging python scripts/ci/build_oci_image.py resolve-plan \
           --github-output "$GITHUB_OUTPUT"
-    - name: Verify reused run has all OCI digest artifacts
-      if: ${{ contains(fromJSON(inputs.plan).skip, 'build-oci') }}
+    - name: Verify reused run has all planned OCI digest artifacts
+      if: ${{ steps.plan.outputs.has_images == 'true' && contains(fromJSON(inputs.plan).skip, 'build-oci') }}
       env:
         GH_TOKEN: ${{ github.token }}
         REUSE_RUN: ${{ fromJSON(inputs.plan).reuse_run }}
+        IMAGES_JSON: ${{ steps.plan.outputs.images_json }}
       run: |
         if [ -z "$REUSE_RUN" ]; then
           echo "::error::build-oci was skipped without reuse_run; cannot locate per-arch OCI digests."
@@ -311,14 +313,15 @@ jobs:
         artifacts=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${REUSE_RUN}/artifacts" \
           --jq '.artifacts[] | select(.expired == false) | .name')
         missing=()
-        for img in alpine-desktop ubuntu-desktop agent cua; do
+        while IFS= read -r img; do
+          [ -z "$img" ] && continue
           for arch in amd64 arm64; do
             expected="oci-digest-${img}-${arch}"
             if ! printf '%s\n' "$artifacts" | grep -Fxq "$expected"; then
               missing+=("$expected")
             fi
           done
-        done
+        done < <(python3 -c 'import json, os; print("\n".join(json.loads(os.environ["IMAGES_JSON"])))')
         if [ "${#missing[@]}" -gt 0 ]; then
           echo "::error::Reused run $REUSE_RUN is missing unexpired OCI digest artifacts: ${missing[*]}"
           exit 1
@@ -326,7 +329,7 @@ jobs:
 
   build-oci:
     needs: [plan-oci]
-    if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'publish-oci') && !contains(fromJSON(inputs.plan).skip, 'build-oci') }}
+    if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'publish-oci') && !contains(fromJSON(inputs.plan).skip, 'build-oci') && needs.plan-oci.outputs.has_images == 'true' }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     permissions:
@@ -334,9 +337,7 @@ jobs:
       packages: write
     strategy:
       fail-fast: false
-      matrix:
-        image: [alpine-desktop, ubuntu-desktop, agent, cua]
-        arch: [amd64, arm64]
+      matrix: ${{ fromJSON(needs.plan-oci.outputs.matrix_json) }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -358,7 +359,7 @@ jobs:
         OCI_ARCH: ${{ matrix.arch }}
         OCI_REGISTRY: ghcr.io/${{ github.repository }}
         OCI_REVISION: ${{ github.sha }}
-        OCI_VERSION: ${{ needs.plan-oci.outputs.version }}
+        OCI_VERSION: ${{ matrix.version }}
       run: |
         uv venv --seed --clear
         source .venv/bin/activate
@@ -383,7 +384,7 @@ jobs:
   # --------------------------------------------------------------------------
   publish-oci:
     needs: [validate, check, build, verify-licenses, plan-oci, build-oci]
-    if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'publish-oci') }}
+    if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'publish-oci') && needs.plan-oci.outputs.has_images == 'true' }}
     runs-on: ubuntu-24.04
     concurrency:
       group: publish-oci-ghcr
@@ -439,13 +440,13 @@ jobs:
         GHCR_ACTOR: ${{ github.actor }}
         OCI_REGISTRY: ghcr.io/${{ github.repository }}
         OCI_SHA_TAG: ${{ needs.plan-oci.outputs.sha_tag }}
-        OCI_TAGS: ${{ needs.plan-oci.outputs.tags }}
+        OCI_PLAN_JSON: ${{ needs.plan-oci.outputs.plan_json }}
       run: |
         git fetch --tags --prune origin
-        uv run --no-project --with packaging python scripts/ci/build_oci_image.py filter-tags \
+        uv run --no-project --with packaging python scripts/ci/build_oci_image.py filter-plan \
           --registry "$OCI_REGISTRY" \
           --sha-tag "$OCI_SHA_TAG" \
-          --tags "$OCI_TAGS" \
+          --plan-json "$OCI_PLAN_JSON" \
           --github-output "$GITHUB_OUTPUT"
     - name: Log in to GHCR
       env:
@@ -455,39 +456,38 @@ jobs:
         printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_ACTOR" --password-stdin
     - name: Publish multi-arch OCI manifests to GHCR
       env:
+        GHCR_TOKEN: ${{ github.token }}
+        GHCR_ACTOR: ${{ github.actor }}
         OCI_REGISTRY: ghcr.io/${{ github.repository }}
-        OCI_TAGS: ${{ steps.guard.outputs.tags }}
+        OCI_PLAN_JSON: ${{ steps.guard.outputs.plan_json }}
       run: |
-        TAG_ARGS=()
-        for tag in $OCI_TAGS; do
-          TAG_ARGS+=(--tag "$tag")
-        done
-        uv run --no-project --with packaging python scripts/ci/build_oci_image.py merge \
-          --all \
+        uv run --no-project --with packaging python scripts/ci/build_oci_image.py merge-plan \
+          --plan-json "$OCI_PLAN_JSON" \
           --registry "$OCI_REGISTRY" \
-          --digest-dir oci-digests \
-          "${TAG_ARGS[@]}"
+          --digest-dir oci-digests
     - name: Verify GHCR images are publicly pullable
       env:
         OCI_REGISTRY: ghcr.io/${{ github.repository }}
-        OCI_SHA_TAG: ${{ needs.plan-oci.outputs.sha_tag }}
+        OCI_PLAN_JSON: ${{ steps.guard.outputs.plan_json }}
       run: |
-        uv run --no-project --with packaging python scripts/ci/build_oci_image.py verify-public \
-          --all \
-          --registry "$OCI_REGISTRY" \
-          --tag "$OCI_SHA_TAG"
-    - name: Record published OCI commit tag
-      if: ${{ needs.plan-oci.outputs.is_stable == 'true' && steps.guard.outputs.promote == 'true' }}
+        uv run --no-project --with packaging python scripts/ci/build_oci_image.py verify-plan \
+          --plan-json "$OCI_PLAN_JSON" \
+          --registry "$OCI_REGISTRY"
+    - name: Record published OCI commit tags
       env:
         OCI_SHA_TAG: ${{ needs.plan-oci.outputs.sha_tag }}
+        PROMOTED_IMAGES_JSON: ${{ steps.guard.outputs.promoted_images_json }}
       run: |
         git config user.name "github-actions[bot]"
         git config user.email "github-actions[bot]@users.noreply.github.com"
-        marker="oci-images/${OCI_SHA_TAG}"
-        if ! git rev-parse -q --verify "refs/tags/${marker}" >/dev/null; then
-          git tag "$marker" HEAD
-          git push origin "refs/tags/${marker}"
-        fi
+        while IFS= read -r img; do
+          [ -z "$img" ] && continue
+          marker="oci-images/${img}/${OCI_SHA_TAG}"
+          if ! git rev-parse -q --verify "refs/tags/${marker}" >/dev/null; then
+            git tag "$marker" HEAD
+            git push origin "refs/tags/${marker}"
+          fi
+        done < <(python3 -c 'import json, os; print("\n".join(json.loads(os.environ["PROMOTED_IMAGES_JSON"])))')
 
   # --------------------------------------------------------------------------
   # Release — create per-package GitHub releases (after GHCR publish & verify)
@@ -495,7 +495,7 @@ jobs:
   release:
     needs: [build, verify-licenses, plan-oci, build-oci, publish-oci]
     runs-on: ubuntu-latest
-    if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'release') && (needs.publish-oci.result == 'success' || (needs.publish-oci.result == 'skipped' && contains(fromJSON(inputs.plan).skip, 'publish-oci'))) }}
+    if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'release') && (needs.publish-oci.result == 'success' || (needs.publish-oci.result == 'skipped' && (contains(fromJSON(inputs.plan).skip, 'publish-oci') || needs.plan-oci.outputs.has_images == 'false'))) }}
     steps:
     - id: checkout
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -510,6 +510,15 @@ jobs:
       run: |
         git config user.name "github-actions[bot]"
         git config user.email "github-actions[bot]@users.noreply.github.com"
+    - name: Verify planned GHCR OCI images are publicly pullable
+      if: ${{ needs.publish-oci.result != 'success' }}
+      env:
+        UVR_PLAN: ${{ inputs.plan }}
+        OCI_REGISTRY: ghcr.io/${{ github.repository }}
+      run: |
+        uv run --no-project --with packaging python scripts/ci/build_oci_image.py verify-plan \
+          --from-uvr-plan \
+          --registry "$OCI_REGISTRY"
     - id: release
       name: Tag and publish releases
       env:
@@ -527,8 +536,8 @@ jobs:
   # Publish — upload wheels to PyPI (after GHCR OCI images are published & verified)
   # --------------------------------------------------------------------------
   publish:
-    needs: [validate, check, build, verify-licenses, release, publish-oci]
-    if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'publish') && (needs.publish-oci.result == 'success' || (needs.publish-oci.result == 'skipped' && contains(fromJSON(inputs.plan).skip, 'publish-oci'))) }}
+    needs: [validate, check, build, verify-licenses, plan-oci, release, publish-oci]
+    if: ${{ always() && !failure() && !cancelled() && !contains(fromJSON(inputs.plan).skip, 'publish') && (needs.publish-oci.result == 'success' || (needs.publish-oci.result == 'skipped' && (contains(fromJSON(inputs.plan).skip, 'publish-oci') || needs.plan-oci.outputs.has_images == 'false'))) }}
     runs-on: ubuntu-latest
     environment: ${{ fromJSON(inputs.plan).publish_environment || null }}
     permissions:
@@ -545,6 +554,15 @@ jobs:
       with:
         enable-cache: false
         python-version: ${{ fromJSON(inputs.plan).python_version }}
+    - name: Verify planned GHCR OCI images are publicly pullable
+      if: ${{ needs.publish-oci.result != 'success' }}
+      env:
+        UVR_PLAN: ${{ inputs.plan }}
+        OCI_REGISTRY: ghcr.io/${{ github.repository }}
+      run: |
+        uv run --no-project --with packaging python scripts/ci/build_oci_image.py verify-plan \
+          --from-uvr-plan \
+          --registry "$OCI_REGISTRY"
     - id: publish
       name: Publish to PyPI
       env:

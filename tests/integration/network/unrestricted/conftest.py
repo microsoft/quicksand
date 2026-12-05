@@ -19,7 +19,7 @@ async def shared_sandbox(real_image, real_kernel):
         pytest.skip("QEMU not installed")
 
     sandbox = Sandbox(
-        image="ubuntu",
+        image="pypi://quicksand-ubuntu",
         network_mode=NetworkMode.FULL,
     )
     await sandbox.start()

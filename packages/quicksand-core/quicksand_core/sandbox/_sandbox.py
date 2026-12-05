@@ -52,8 +52,16 @@ def _is_legacy_desktop_base(image: ResolvedImage | None) -> bool:
     """Return True if *image* originates from a legacy desktop wheel package."""
     if image is None:
         return False
-    if image.source == "package" and image.name in _LEGACY_DESKTOP_PACKAGE_IMAGES:
-        return True
+    if image.source == "package":
+        if image.name in _LEGACY_DESKTOP_PACKAGE_IMAGES:
+            return True
+        from ..qemu.pypi import is_pypi_ref, parse_pypi_ref
+
+        if is_pypi_ref(image.name):
+            try:
+                return parse_pypi_ref(image.name).package in _LEGACY_DESKTOP_WHEEL_PACKAGES
+            except ValueError:
+                return False
     local_dir = getattr(image, "local_dir", None)
     if image.source == "local" and local_dir is not None:
         from ..qemu.image_resolver import load_local_image_manifest
@@ -88,9 +96,9 @@ class Sandbox(
     Manages a single VM sandbox.
 
     ``image`` accepts an OCI reference (``"python:3.12-slim"``,
-    ``"ghcr.io/org/app:v1"``, ``"docker://..."``, ``"oci://..."``), a PyPI
-    image package (``"pypi://quicksand-alpine"``), an installed or local built
-    image name (``"alpine"``, ``"ubuntu"``), or a save name/path.
+    ``"ghcr.io/org/app:v1"``, ``"ubuntu"``, ``"docker://..."``, ``"oci://..."``),
+    a PyPI image package (``"pypi://quicksand-alpine"``), a local built image
+    name (``"my-app"``), or a save name/path.
 
     Start modes:
 
@@ -239,7 +247,7 @@ class Sandbox(
                 is_legacy_pkg_desktop = (
                     not self._image.is_save
                     and self._image.source == "package"
-                    and self._image.name in _LEGACY_DESKTOP_PACKAGE_IMAGES
+                    and _is_legacy_desktop_base(self._image)
                 )
                 await self._wait_for_shipped_desktop(
                     check_boot_hook=not is_legacy_pkg_desktop,

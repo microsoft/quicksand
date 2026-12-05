@@ -411,6 +411,60 @@ def _latest_pointer_path(cache_root: Path, package: str, target_arch: str) -> Pa
     return cache_root / package / f"latest-{target_arch}.json"
 
 
+def find_cached_pypi_dirs(
+    package: str,
+    *,
+    version: str | None = None,
+    arch: str | None = None,
+    cache_dir: Path | None = None,
+) -> list[Path]:
+    """Return already-extracted PyPI cache directories for *package* without hitting the network."""
+    norm_pkg = _normalize_package_name(package)
+    target_arch = _normalize_target_arch(arch)
+    root = cache_dir if cache_dir is not None else default_pypi_cache_dir()
+    pkg_dir = root / norm_pkg
+    if not pkg_dir.is_dir():
+        return []
+
+    if version is not None:
+        try:
+            candidate = _safe_cached_dir(root, norm_pkg, version, target_arch)
+        except RuntimeError:
+            return []
+        return (
+            [candidate] if _is_cached_pypi_dir_ready(candidate, expected_arch=target_arch) else []
+        )
+
+    ready: list[Path] = []
+    seen: set[Path] = set()
+    ptr = _latest_pointer_path(root, norm_pkg, target_arch)
+    if ptr.is_file():
+        try:
+            pinned = json.loads(ptr.read_text(encoding="utf-8")).get("version")
+            if isinstance(pinned, str) and pinned:
+                candidate = _safe_cached_dir(root, norm_pkg, pinned, target_arch)
+                if _is_cached_pypi_dir_ready(candidate, expected_arch=target_arch):
+                    ready.append(candidate)
+                    seen.add(candidate.resolve())
+        except (OSError, ValueError, RuntimeError):
+            pass
+
+    ver_dirs = [d for d in pkg_dir.iterdir() if d.is_dir() and not d.name.startswith(".")]
+    ver_dirs.sort(key=lambda d: _version_sort_key(d.name), reverse=True)
+    for ver_dir in ver_dirs:
+        try:
+            candidate = _safe_cached_dir(root, norm_pkg, ver_dir.name, target_arch)
+        except RuntimeError:
+            continue
+        if not _is_cached_pypi_dir_ready(candidate, expected_arch=target_arch):
+            continue
+        resolved = candidate.resolve()
+        if resolved not in seen:
+            ready.append(candidate)
+            seen.add(resolved)
+    return ready
+
+
 def _write_latest_pointer(ptr: Path, version: str) -> None:
     _mkdir_private(ptr.parent, parents=True, exist_ok=True)
     tmp = ptr.parent / f".{ptr.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"

@@ -28,7 +28,7 @@ quicksand install dev
 ```
 
 **For desktop examples:**
-No extra install needed — desktop images pull automatically from GHCR (`ghcr.io/microsoft/quicksand/ubuntu-desktop` and `ghcr.io/microsoft/quicksand/alpine-desktop`).
+Install the desktop wrapper (`quicksand install ubuntu-desktop`) or let `Sandbox(image="ghcr.io/microsoft/quicksand/ubuntu-desktop")` pull directly from GHCR.
 
 ## Examples
 
@@ -40,7 +40,7 @@ No extra install needed — desktop images pull automatically from GHCR (`ghcr.i
 | `mounts.py` | Boot-time and hot mounts | qemu + ubuntu |
 | `checkpoint_revert.py` | In-session snapshots with revert | qemu + ubuntu |
 | `save.py` | Save and reload sandbox state | qemu + ubuntu |
-| `save_load_large.py` | Save/load stress test with large packages | qemu + ubuntu or alpine |
+| `save_load_large.py` | Save/load stress test with large packages | qemu + alpine (or GHCR ubuntu-desktop with `--desktop`) |
 | `error_handling.py` | Exit codes, stderr, timeouts | qemu + ubuntu |
 | `custom_image.py` | Use a custom image from Dockerfile | qemu + dev (Docker) |
 | `gui_input.py` | Desktop GUI automation (keyboard, mouse) | qemu (pulls `ghcr.io/microsoft/quicksand/ubuntu-desktop`) |

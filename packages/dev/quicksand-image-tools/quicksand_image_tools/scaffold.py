@@ -230,6 +230,7 @@ except Exception:
     __version__ = "0.0.0"
 
 _IMAGES_DIR = Path(__file__).parent / "images"
+DEFAULT_IMAGE = "pypi://{name}"
 
 image = PackagedImageProvider("{image_name}", "{name}", _IMAGES_DIR)
 
@@ -240,7 +241,7 @@ class {class_name}(Sandbox):
     def __init__(
         self,
         *,
-        image: str = "{image_name}",
+        image: str = DEFAULT_IMAGE,
         progress_callback: Callable[[str, int, int], None] | None = None,
         save: str | None = None,
         workspace: str | Path | None = None,
@@ -256,6 +257,7 @@ class {class_name}(Sandbox):
 
 
 __all__ = [
+    "DEFAULT_IMAGE",
     "{class_name}",
     "__version__",
     "image",

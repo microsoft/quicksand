@@ -5,18 +5,17 @@ Resolution order for string image references:
 0. Explicit scheme:
    - ``docker://...`` or ``oci://...`` — pull directly from an OCI registry via
      :mod:`quicksand_core.qemu.oci` into ``~/.quicksand/cache/oci/``
-   - ``pypi://<package>[==<version>]`` — use the installed entry point when
-     matching, otherwise download and cache the wheel via
+   - ``pypi://<package>[==<version>]`` — use the installed ``quicksand.images``
+     entry point when matching, otherwise download and cache the wheel via
      :mod:`quicksand_core.qemu.pypi` into ``~/.quicksand/cache/pypi/``
 1. Explicit filesystem path (file or directory on disk) — load as save or local image
 2. ``$CWD/.quicksand/sandboxes/{name}/`` — local save
 3. ``~/.quicksand/sandboxes/{name}/`` — global save
 4. ``$CWD/.quicksand/images/{name}/`` — local image (built from Docker)
 5. ``~/.quicksand/images/{name}/`` — global image (built from Docker)
-6. Entry points (``quicksand.images`` group) — installed image packages
-7. Schemeless OCI registry fallback (e.g. ``python:3.12-slim``,
+6. Schemeless OCI registry fallback (e.g. ``python:3.12-slim``,
    ``ghcr.io/org/app:v1``, or bare ``alpine`` -> Docker Hub ``library/alpine:latest``)
-8. Error
+7. Error
 """
 
 from __future__ import annotations
@@ -602,9 +601,9 @@ class ImageResolver:
 
         Args:
             image: OCI reference (``"python:3.12-slim"``, ``"ghcr.io/org/app:v1"``,
-                ``"docker://..."``, ``"oci://..."``), PyPI image package
-                (``"pypi://quicksand-alpine"``), installed/local image name
-                (``"ubuntu"``), save name, or filesystem path.
+                ``"alpine"``, ``"docker://..."``, ``"oci://..."``), PyPI image
+                package (``"pypi://quicksand-alpine"``), local image name,
+                save name, or filesystem path.
             arch: Force a specific image architecture (e.g. ``"amd64"``).
                   When set, the sandbox will use TCG emulation if the host
                   architecture differs.
@@ -636,7 +635,27 @@ class ImageResolver:
                 return installed
             logger.info("Resolving PyPI image wheel: %s", image)
             cached_dir = pull_pypi_image(image, arch=arch)
-            return self._resolve_local_image(cached_dir, arch=arch)
+            resolved_cached = self._resolve_local_image(cached_dir, arch=arch)
+            cached_ver = parsed_pypi.version
+            if cached_ver is None:
+                prefix = f"{parsed_pypi.package}-"
+                if resolved_cached.name.startswith(prefix) and len(resolved_cached.name) > len(
+                    prefix
+                ):
+                    cached_ver = resolved_cached.name[len(prefix) :]
+                elif cached_dir.parent.parent.name == parsed_pypi.package:
+                    cached_ver = cached_dir.parent.name
+            canonical_name = (
+                f"pypi://{parsed_pypi.package}=={cached_ver}"
+                if cached_ver
+                else f"pypi://{parsed_pypi.package}"
+            )
+            return dataclasses.replace(
+                resolved_cached,
+                name=canonical_name,
+                source="package",
+                local_dir=None,
+            )
 
         # 1. Explicit filesystem path (save or local image) always takes
         #    priority over named stores, and unambiguous filesystem paths never
@@ -666,47 +685,9 @@ class ImageResolver:
             # 4-5. Named local images: workspace store, global store
             image_dir = self._find_local_image_dir(image)
             if image_dir is not None:
-                try:
-                    cwd_root = local_images_root(Path.cwd()).resolve()
-                    if image_dir.parent.resolve() == cwd_root:
-                        shadows_pkg = bool(
-                            self._matching_package_entry_points(image, raise_on_ambiguous=False)
-                        ) or (
-                            not image.startswith("quicksand-")
-                            and bool(
-                                self._matching_package_entry_points(
-                                    f"quicksand-{image}",
-                                    match_dist=False,
-                                    raise_on_ambiguous=False,
-                                )
-                            )
-                        )
-                        if shadows_pkg:
-                            logger.warning(
-                                "Workspace local image %s shadows installed package image %r.",
-                                image_dir,
-                                image,
-                            )
-                except Exception as exc:
-                    logger.debug("Skipping workspace-shadowing check for %s: %s", image, exc)
                 return self._resolve_local_image(image_dir, arch=arch)
 
-            # 6. Entry points (quicksand.images)
-            result = self._resolve_package_by_name(image, arch=arch)
-            if result is None and not image.startswith("quicksand-"):
-                result = self._resolve_package_by_name(
-                    f"quicksand-{image}", arch=arch, match_dist=False
-                )
-            if result is not None:
-                # Tag with guest_arch when cross-building
-                if arch is not None:
-                    host_arch = _detect_architecture()
-                    image_arch = Architecture.from_str(arch).image_arch
-                    if image_arch != host_arch.image_arch:
-                        result = dataclasses.replace(result, guest_arch=image_arch)
-                return result
-
-        # 7. Schemeless OCI fallback (e.g. "python:3.12-slim", "ghcr.io/org/app:v1",
+        # 6. Schemeless OCI fallback (e.g. "python:3.12-slim", "ghcr.io/org/app:v1",
         #    or bare "alpine" -> Docker Hub library/alpine:latest). Explicit
         #    filesystem paths and invalid OCI refs never hit the network.
         if not _is_filesystem_path(image):
@@ -727,22 +708,22 @@ class ImageResolver:
                     )
                     raise RuntimeError(
                         f"Image not found: '{image}'\n"
-                        f"Not a save, a local image, an installed image package, or an OCI "
-                        f"registry image ({parsed_oci.registry}/{parsed_oci.repository}:"
+                        f"Not a save, a local image, or an OCI registry image "
+                        f"({parsed_oci.registry}/{parsed_oci.repository}:"
                         f"{parsed_oci.reference}){auth_hint}.\n"
-                        f"Install a packaged image with:  quicksand install {image}\n"
+                        f"For bundled PyPI images, use 'pypi://quicksand-alpine' or "
+                        f"AlpineSandbox().\n"
                         f"Or build one from a Dockerfile with:\n"
                         f"  quicksand dev build-image <Dockerfile> --name {image}"
                     ) from exc
                 return self._resolve_local_image(cached_dir, arch=arch)
 
-        # 8. Fail
+        # 7. Fail
         raise RuntimeError(
             f"Image not found: '{image}'\n"
-            f"Not a save, a local image, or an installed image package.\n"
+            f"Not a save or a local image.\n"
             f"Pass an OCI reference (e.g. python:3.12-slim or ghcr.io/org/app:v1),\n"
-            f"a PyPI package (e.g. pypi://quicksand-alpine),\n"
-            f"install a packaged image with:  quicksand install {image}\n"
+            f"a PyPI image package (e.g. pypi://quicksand-alpine),\n"
             f"or build one from a Dockerfile with:\n"
             f"  quicksand dev build-image <Dockerfile> --name {image}"
         )
@@ -838,6 +819,11 @@ class ImageResolver:
                     "Restore the matching local backing disk (or rebuild the identical base "
                     f"image with: quicksand dev build-image <source> --name {parent_name})."
                 )
+            from .pypi import is_pypi_ref, parse_pypi_ref
+
+            install_target = (
+                parse_pypi_ref(parent_name).package if is_pypi_ref(parent_name) else parent_name
+            )
             retired_dists = {
                 "alpine-desktop": "quicksand-alpine-desktop",
                 "quicksand-alpine-desktop": "quicksand-alpine-desktop",
@@ -848,7 +834,7 @@ class ImageResolver:
                 "cua": "quicksand-cua",
                 "quicksand-cua": "quicksand-cua",
             }
-            dist_name = retired_dists.get(parent_name)
+            dist_name = retired_dists.get(install_target)
             if dist_name is not None:
                 install_hint = (
                     f"Install the original {image_arch} wheel for '{dist_name}' "
@@ -859,10 +845,10 @@ class ImageResolver:
                 )
             else:
                 install_hint = (
-                    f"Install the {image_arch} wheel for '{parent_name}' "
+                    f"Install the {image_arch} wheel for '{install_target}' "
                     f"(or run on a {image_arch} host)"
                     if image_arch
-                    else f"Install it with: quicksand install {parent_name}"
+                    else f"Install it with: quicksand install {install_target}"
                 )
             raise RuntimeError(
                 f"Base image '{parent_name}'{arch_msg} not installed.\n"
@@ -920,10 +906,99 @@ class ImageResolver:
         parent_name = manifest.config.image
 
         # Legacy saves (no base_source and no base_sha256) and explicit
-        # package saves must only resolve via installed entry points.
+        # package saves resolve via installed entry points, and for pypi://
+        # saves also check already-cached PyPI wheels offline.
         if manifest.base_source == "package" or (
             manifest.base_source is None and manifest.base_sha256 is None
         ):
+            from .pypi import find_cached_pypi_dirs, is_pypi_ref, parse_pypi_ref
+
+            if is_pypi_ref(parent_name):
+                parsed_pypi = parse_pypi_ref(parent_name)
+                has_digest = manifest.base_sha256 is not None
+                first_pkg_mismatch: tuple[ResolvedImage, str] | None = None
+                first_pkg_error: Exception | None = None
+
+                def _check_pkg_cand(
+                    cand: ResolvedImage | None,
+                ) -> tuple[ResolvedImage, dict[Path, tuple[int, int, int, int]]] | None:
+                    nonlocal first_pkg_mismatch
+                    if cand is None:
+                        return None
+                    if not has_digest:
+                        return cand, {}
+                    err, stats = _verify_manifest_digests_with_stats(cand, manifest)
+                    if err is None:
+                        return cand, stats
+                    if first_pkg_mismatch is None:
+                        first_pkg_mismatch = (cand, err)
+                    return None
+
+                try:
+                    installed = self._resolve_installed_pypi_package(
+                        parsed_pypi.package, version=parsed_pypi.version, arch=arch
+                    )
+                except FileNotFoundError as exc:
+                    logger.warning("Failed to resolve package parent %r: %s", parent_name, exc)
+                    installed = None
+                except (RuntimeError, ValueError, OSError) as exc:
+                    logger.warning(
+                        "Installed package parent %r failed validation: %s", parent_name, exc
+                    )
+                    first_pkg_error = exc
+                    installed = None
+                matched_pkg = _check_pkg_cand(installed)
+                if matched_pkg is not None:
+                    return matched_pkg[0], matched_pkg[1], None
+
+                for cached_dir in find_cached_pypi_dirs(
+                    parsed_pypi.package, version=parsed_pypi.version, arch=arch
+                ):
+                    try:
+                        cached_cand = self._resolve_local_image(cached_dir, arch=arch)
+                    except (RuntimeError, ValueError, OSError) as exc:
+                        logger.debug("Skipping cached PyPI dir %s: %s", cached_dir, exc)
+                        continue
+                    # Preserve package source + pinned PyPI ref so re-saving
+                    # does not bind the save to one machine's cache path.
+                    cached_ver = parsed_pypi.version or cached_dir.parent.name
+                    cached_name = (
+                        f"pypi://{parsed_pypi.package}=={cached_ver}"
+                        if cached_ver
+                        else f"pypi://{parsed_pypi.package}"
+                    )
+                    cached_cand = dataclasses.replace(
+                        cached_cand,
+                        name=cached_name,
+                        source="package",
+                        local_dir=None,
+                    )
+                    matched_pkg = _check_pkg_cand(cached_cand)
+                    if matched_pkg is not None:
+                        return matched_pkg[0], matched_pkg[1], None
+
+                # If pinned version was not found installed or cached, check any
+                # installed version of the same package so a digest match succeeds
+                # (or an upgraded package surfaces a clear digest-mismatch error).
+                if parsed_pypi.version is not None and has_digest:
+                    try:
+                        any_installed = self._resolve_installed_pypi_package(
+                            parsed_pypi.package, version=None, arch=arch
+                        )
+                    except (FileNotFoundError, RuntimeError, ValueError, OSError) as exc:
+                        if first_pkg_error is None and not isinstance(exc, FileNotFoundError):
+                            first_pkg_error = exc
+                        any_installed = None
+                    matched_pkg = _check_pkg_cand(any_installed)
+                    if matched_pkg is not None:
+                        return matched_pkg[0], matched_pkg[1], None
+
+                if first_pkg_mismatch is not None:
+                    return first_pkg_mismatch[0], {}, first_pkg_mismatch[1]
+                if first_pkg_error is not None:
+                    raise first_pkg_error
+                return None, {}, None
+
             try:
                 cand = self._resolve_package_by_name(parent_name, arch=arch)
             except FileNotFoundError as exc:
@@ -1137,7 +1212,8 @@ class ImageResolver:
                     ep_names = ", ".join(sorted(ep.name for ep in dist_matches))
                     raise RuntimeError(
                         f"Ambiguous installed package '{name}': multiple quicksand.images "
-                        f"entry points found ({ep_names}). Pass the entry-point name directly."
+                        f"entry points found ({ep_names}). Each package must expose a single "
+                        "quicksand.images entry point."
                     )
                 candidates = dist_matches
         return candidates
@@ -1190,18 +1266,23 @@ class ImageResolver:
             names = ", ".join(sorted(ep.name for ep in matches))
             raise RuntimeError(
                 f"Ambiguous installed package '{package}': multiple quicksand.images "
-                f"entry points found ({names}). Pass the entry-point name directly."
+                f"entry points found ({names}). Each package must expose a single "
+                "quicksand.images entry point."
             )
 
         ep = matches[0]
         provider = ep.load()
+        installed_ver = cls._entry_point_dist_attr(ep, "version")
+        canonical_name = (
+            f"pypi://{package}=={installed_ver}" if installed_ver else f"pypi://{package}"
+        )
         try:
             if isinstance(provider, PackagedImageProvider):
                 result = provider.resolve(arch=arch, allow_auto_install=False)
             else:
                 result = provider.resolve(arch=arch)
-            if result.name != ep.name or result.source != "package":
-                result = dataclasses.replace(result, name=ep.name, source="package")
+            if result.name != canonical_name or result.source != "package":
+                result = dataclasses.replace(result, name=canonical_name, source="package")
             logger.info("Resolved pypi://%s via installed entry point: %s", package, ep.name)
             return result
         except FileNotFoundError:

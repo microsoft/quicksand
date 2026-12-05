@@ -100,11 +100,10 @@ When `Sandbox(image=...)` resolves an image in `packages/quicksand-core/quicksan
 | Priority | Form / Location | Description |
 |----------|----------------|-------------|
 | 0a | `docker://...` or `oci://...` | Pulls/reuses OCI image via `pull_oci_image()` under `~/.quicksand/cache/oci/` (bypasses local stores) |
-| 0b | `pypi://<pkg>[==<ver>]` | Uses installed entry point when matching, otherwise caches wheel via `pull_pypi_image()` under `~/.quicksand/cache/pypi/` |
+| 0b | `pypi://<pkg>[==<ver>]` | Uses installed `quicksand.images` entry point when matching (zero network), otherwise caches wheel via `pull_pypi_image()` under `~/.quicksand/cache/pypi/` |
 | 1 | Existing path on disk | Save or local image directory. Explicit paths never fall back to OCI. |
 | 2 | `$CWD/.quicksand/sandboxes/<name>/` | Workspace-local saved sandbox |
 | 3 | `~/.quicksand/sandboxes/<name>/` | Global saved sandbox |
 | 4 | `$CWD/.quicksand/images/<name>/` | Workspace-local built image |
 | 5 | `~/.quicksand/images/<name>/` | Global built image (`quicksand dev build-image`) |
-| 6 | `quicksand.images` entry points | Installed Python image packages (`quicksand-alpine`, `quicksand-ubuntu`, etc.) |
-| 7 | Schemeless OCI fallback | Registry pull (bare `alpine` -> `library/alpine:latest`) |
+| 6 | Schemeless OCI ref | Registry pull (`python:3.12-slim`, `ghcr.io/microsoft/quicksand/agent`, bare `alpine` -> `library/alpine:latest`). Bare names never intercept installed `quicksand.images` entry points. |

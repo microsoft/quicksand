@@ -50,6 +50,7 @@ logger = logging.getLogger("quicksand.oci")
 
 OCI_REF_PREFIX = "docker://"
 OCI_REF_PREFIXES = ("docker://", "oci://")
+QUICKSAND_GHCR_REGISTRY = "ghcr.io/microsoft/quicksand"
 
 _DOCKER_HUB_REGISTRY = "registry-1.docker.io"
 _DOCKER_HUB_ALIASES = frozenset({"docker.io", "index.docker.io", _DOCKER_HUB_REGISTRY})
@@ -59,8 +60,52 @@ _REGISTRY_RE = re.compile(
 )
 _REPO_SEGMENT_RE = re.compile(r"^[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*$")
 _TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
+_VERSION_TAG_RE = re.compile(
+    r"^(?:[1-9]\d*|0)(?:\.(?:[1-9]\d*|0))*(?:(?:a|b|rc)(?:[1-9]\d*|0))?"
+    r"(?:\.post(?:[1-9]\d*|0))?(?:\.dev(?:[1-9]\d*|0))?$"
+)
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _WWW_AUTH_PARAM_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_-]*)="((?:\\.|[^"\\])*)"')
+
+
+def _is_editable_distribution(package_name: str) -> bool:
+    """Return True if *package_name* is installed as a PEP 610 editable package."""
+    from importlib.metadata import PackageNotFoundError, distribution
+
+    try:
+        raw = distribution(package_name).read_text("direct_url.json")
+    except (PackageNotFoundError, OSError):
+        return False
+    if not raw:
+        return False
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return False
+    dir_info = data.get("dir_info")
+    return isinstance(dir_info, dict) and dir_info.get("editable") is True
+
+
+def ghcr_image_ref(
+    image_name: str, package_version: str, *, package_name: str | None = None
+) -> str:
+    """Return the GHCR OCI reference for a Quicksand image package.
+
+    Published versions (stable, prerelease, post-release, or published ``.devN``
+    wheels) pin to the exact matching tag
+    ``ghcr.io/microsoft/quicksand/<image_name>:<version>``. Local editable
+    ``.devN`` checkouts, local ``+...`` versions, or uninstalled (``"0.0.0"``)
+    versions fall back to ``:latest``.
+    """
+    ver = package_version.strip()
+    if ver and ver != "0.0.0" and _VERSION_TAG_RE.match(ver):
+        if ".dev" in ver and package_name is not None and _is_editable_distribution(package_name):
+            tag = "latest"
+        else:
+            tag = ver
+    else:
+        tag = "latest"
+    return f"{QUICKSAND_GHCR_REGISTRY}/{image_name}:{tag}"
 
 
 class OciImageNotFoundError(RuntimeError):

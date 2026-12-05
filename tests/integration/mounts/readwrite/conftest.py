@@ -28,7 +28,7 @@ async def shared_sandbox(real_image, real_kernel, integration_tmp_dir):
     mount_dir.mkdir(exist_ok=True)
 
     sandbox = Sandbox(
-        image="ubuntu",
+        image="pypi://quicksand-ubuntu",
         mounts=[Mount(str(mount_dir), "/mnt/host", readonly=False)],
         network_mode=NetworkMode.FULL,
     )
