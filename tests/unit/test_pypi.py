@@ -714,6 +714,24 @@ class TestImageResolverPypi:
         assert restored_corrupt.chain == [cached_disk, overlay]
         assert restored_corrupt.source == "package"
 
+        # Fresh PyPI resolution via cache (not installed in venv) must ALSO
+        # produce a portable package identity (source="package", local_dir=None,
+        # pinned pypi:// ref) so saves created from it do not hardcode a machine's
+        # cache directory.
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver.entry_points",
+            lambda group="": [],
+        )
+        monkeypatch.setattr(
+            "quicksand_core.qemu.pypi.pull_pypi_image",
+            lambda ref, arch=None, **kw: cached_dir,
+        )
+        fresh_cached = ImageResolver().resolve("pypi://quicksand-alpine")
+        assert fresh_cached.source == "package"
+        assert fresh_cached.local_dir is None
+        assert fresh_cached.name == "pypi://quicksand-alpine==0.11.1"
+        assert fresh_cached.chain == [cached_disk]
+
         # Restore back to upgraded 0.12.0; if the cached 0.11.1 disk is gone,
         # restore fails with a clear mismatch against 0.12.0.
         monkeypatch.setattr(

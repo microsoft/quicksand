@@ -120,12 +120,37 @@ class TestSymmetricContribSandboxes:
             == "ghcr.io/microsoft/quicksand/agent:0.6.0"
         )
 
-    def test_incompatible_legacy_bundled_sandbox_raises_upgrade_hint(self):
+    def test_incompatible_legacy_bundled_and_ghcr_sandboxes_raise_upgrade_hint(self, monkeypatch):
+        import importlib
+        import sys
+        from types import ModuleType
+
+        import quicksand
         from quicksand import _IncompatibleOptionalSandbox
 
-        stub = _IncompatibleOptionalSandbox("alpine", "quicksand-alpine", "AlpineSandbox")
+        stub = _IncompatibleOptionalSandbox(
+            "alpine", "quicksand-alpine", "AlpineSandbox", "pypi://"
+        )
         with pytest.raises(ImportError, match=r"quick-sandbox\[alpine\]"):
             stub()
+
+        # Legacy GHCR-migrated wrapper without DEFAULT_IMAGE starting with ghcr.io/
+        # must be rejected at re-export instead of pulling from Docker Hub.
+        legacy_mod = ModuleType("quicksand_ubuntu_desktop")
+
+        class _LegacyUbuntuDesktop:
+            pass
+
+        monkeypatch.setattr(legacy_mod, "UbuntuDesktopSandbox", _LegacyUbuntuDesktop, raising=False)
+        monkeypatch.setitem(sys.modules, "quicksand_ubuntu_desktop", legacy_mod)
+        try:
+            reloaded = importlib.reload(quicksand)
+            assert isinstance(reloaded.UbuntuDesktopSandbox, reloaded._IncompatibleOptionalSandbox)
+            with pytest.raises(ImportError, match=r"quick-sandbox\[ubuntu-desktop\]"):
+                reloaded.UbuntuDesktopSandbox()
+        finally:
+            monkeypatch.undo()
+            importlib.reload(quicksand)
 
     def test_all_six_contrib_sandboxes_and_reexports(self):
         import quicksand

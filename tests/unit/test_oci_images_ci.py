@@ -295,6 +295,11 @@ def test_merge_planned_images_uses_per_image_tags(tmp_path):
         },
     ]
     with (
+        patch.object(
+            build_oci_image,
+            "_validate_planned_source_digests",
+            side_effect=lambda *, digests_by_arch, **_kw: set(digests_by_arch.values()),
+        ),
         patch.object(build_oci_image, "_resolve_ref_platform_digests", return_value=None),
         patch.object(build_oci_image.subprocess, "run") as mock_run,
     ):
@@ -756,18 +761,16 @@ def test_merge_planned_images_enforces_immutable_version_tags(tmp_path):
     # Buildx exports single-arch indexes (containing platform manifest + provenance
     # attestation) that `imagetools create` flattens to child platform digests.
     # Comparing at runnable platform digest level must match on retry and fail on drift.
-    def _resolve_mismatch(*, reference, **_kw):
-        if reference == "0.6.0":
-            return {other_leaf, leaf_arm}
-        if reference == idx_amd:
-            return {leaf_amd}
-        if reference == idx_arm:
-            return {leaf_arm}
-        return None
-
     with (
         patch.object(
-            build_oci_image, "_resolve_ref_platform_digests", side_effect=_resolve_mismatch
+            build_oci_image,
+            "_validate_planned_source_digests",
+            return_value={leaf_amd, leaf_arm},
+        ),
+        patch.object(
+            build_oci_image,
+            "_resolve_ref_platform_digests",
+            return_value={other_leaf, leaf_arm},
         ),
         patch.object(build_oci_image.subprocess, "run") as mock_run,
         pytest.raises(RuntimeError, match="Refusing to overwrite existing immutable OCI version"),
@@ -775,17 +778,17 @@ def test_merge_planned_images_enforces_immutable_version_tags(tmp_path):
         build_oci_image.merge_planned_images(plan=plan, digest_dir=tmp_path)
     mock_run.assert_not_called()
 
-    def _resolve_match(*, reference, **_kw):
-        if reference == "0.6.0":
-            return {leaf_amd, leaf_arm}
-        if reference == idx_amd:
-            return {leaf_amd}
-        if reference == idx_arm:
-            return {leaf_arm}
-        return None
-
     with (
-        patch.object(build_oci_image, "_resolve_ref_platform_digests", side_effect=_resolve_match),
+        patch.object(
+            build_oci_image,
+            "_validate_planned_source_digests",
+            return_value={leaf_amd, leaf_arm},
+        ),
+        patch.object(
+            build_oci_image,
+            "_resolve_ref_platform_digests",
+            return_value={leaf_amd, leaf_arm},
+        ),
         patch.object(build_oci_image.subprocess, "run") as mock_run,
     ):
         published = build_oci_image.merge_planned_images(plan=plan, digest_dir=tmp_path)
@@ -796,9 +799,15 @@ def test_merge_planned_images_enforces_immutable_version_tags(tmp_path):
     assert "ghcr.io/microsoft/quicksand/agent:latest" in cmd
     assert "ghcr.io/microsoft/quicksand/agent:0.6.0" in published
 
-    # Verify _resolve_ref_platform_digests itself unpacks a Buildx single-arch
-    # index with an unknown/unknown provenance attestation manifest.
+    # Pre-push validation rejects mismatched OCI version/revision/arch BEFORE
+    # writing any immutable version tag (e.g. accidental reuse of a standalone
+    # oci-images.yml build whose version label is sha-abc1234 instead of 0.6.0).
+    import email.message
+    import urllib.error
+
     attestation = "sha256:" + "9" * 64
+    cfg_amd = "sha256:" + "d" * 64
+    cfg_arm = "sha256:" + "e" * 64
 
     class _IndexResp:
         def __init__(self, payload: dict) -> None:
@@ -814,26 +823,109 @@ def test_merge_planned_images_enforces_immutable_version_tags(tmp_path):
         def __exit__(self, *args):
             return False
 
-    def _fake_index_open(req, *, timeout=30.0):
-        url = req if isinstance(req, str) else req.full_url
-        if "/token?" in url:
-            return _IndexResp({"token": "tok"})
-        return _IndexResp(
-            {
-                "manifests": [
+    def _make_prepush_open(*, version_label: str = "0.6.0", revision_label: str = "abc1234"):
+        def _open(req, *, timeout=30.0):
+            url = req if isinstance(req, str) else req.full_url
+            if "/token?" in url:
+                return _IndexResp({"token": "tok"})
+            if url.endswith(f"/manifests/{idx_amd}"):
+                return _IndexResp(
                     {
-                        "digest": leaf_amd,
-                        "platform": {"os": "linux", "architecture": "amd64"},
-                    },
+                        "manifests": [
+                            {
+                                "digest": leaf_amd,
+                                "platform": {"os": "linux", "architecture": "amd64"},
+                            },
+                            {
+                                "digest": attestation,
+                                "platform": {"os": "unknown", "architecture": "unknown"},
+                            },
+                        ]
+                    }
+                )
+            if url.endswith(f"/manifests/{idx_arm}"):
+                return _IndexResp(
                     {
-                        "digest": attestation,
-                        "platform": {"os": "unknown", "architecture": "unknown"},
-                    },
-                ]
-            }
-        )
+                        "manifests": [
+                            {
+                                "digest": leaf_arm,
+                                "platform": {"os": "linux", "architecture": "arm64"},
+                            }
+                        ]
+                    }
+                )
+            if url.endswith(f"/manifests/{leaf_amd}"):
+                return _IndexResp({"config": {"digest": cfg_amd}})
+            if url.endswith(f"/manifests/{leaf_arm}"):
+                return _IndexResp({"config": {"digest": cfg_arm}})
+            if url.endswith(f"/blobs/{cfg_amd}"):
+                return _IndexResp(
+                    {
+                        "os": "linux",
+                        "architecture": "amd64",
+                        "config": {
+                            "Labels": {
+                                "org.opencontainers.image.version": version_label,
+                                "org.opencontainers.image.revision": revision_label,
+                            }
+                        },
+                    }
+                )
+            if url.endswith(f"/blobs/{cfg_arm}"):
+                return _IndexResp(
+                    {
+                        "os": "linux",
+                        "architecture": "arm64",
+                        "config": {
+                            "Labels": {
+                                "org.opencontainers.image.version": version_label,
+                                "org.opencontainers.image.revision": revision_label,
+                            }
+                        },
+                    }
+                )
+            raise urllib.error.HTTPError(url, 404, "Not Found", email.message.Message(), None)
 
-    with patch.object(build_oci_image, "_urlopen", side_effect=_fake_index_open):
+        return _open
+
+    with (
+        patch.object(
+            build_oci_image, "_urlopen", side_effect=_make_prepush_open(version_label="sha-abc1234")
+        ),
+        patch.object(build_oci_image.subprocess, "run") as mock_run,
+        pytest.raises(RuntimeError, match=r"org\.opencontainers\.image\.version"),
+    ):
+        build_oci_image.merge_planned_images(
+            plan=plan, digest_dir=tmp_path, expected_revision="abc1234"
+        )
+    mock_run.assert_not_called()
+
+    with (
+        patch.object(
+            build_oci_image, "_urlopen", side_effect=_make_prepush_open(revision_label="deadbeef")
+        ),
+        patch.object(build_oci_image.subprocess, "run") as mock_run,
+        pytest.raises(RuntimeError, match=r"org\.opencontainers\.image\.revision"),
+    ):
+        build_oci_image.merge_planned_images(
+            plan=plan, digest_dir=tmp_path, expected_revision="abc1234"
+        )
+    mock_run.assert_not_called()
+
+    # Valid labels + Buildx attestation index -> succeeds and publishes all tags.
+    with (
+        patch.object(build_oci_image, "_urlopen", side_effect=_make_prepush_open()),
+        patch.object(build_oci_image.subprocess, "run") as mock_run,
+    ):
+        published_fresh = build_oci_image.merge_planned_images(
+            plan=plan, digest_dir=tmp_path, expected_revision="abc1234"
+        )
+    mock_run.assert_called_once()
+    assert "ghcr.io/microsoft/quicksand/agent:0.6.0" in published_fresh
+
+    # Verify _resolve_ref_platform_digests itself unpacks a Buildx single-arch
+    # index with an unknown/unknown provenance attestation manifest.
+    with patch.object(build_oci_image, "_urlopen", side_effect=_make_prepush_open()):
         assert build_oci_image._resolve_ref_platform_digests(
             registry="ghcr.io/microsoft/quicksand",
             name="agent",
@@ -1191,25 +1283,29 @@ async def test_legacy_desktop_wheel_and_save_readiness_behavior(tmp_path, monkey
         monkeypatch.setattr(sb, "_post_boot_setup", _noop)
         return sb
 
-    # 1. Legacy installed desktop wheel waits directly without opt-in probe.
-    pkg_sb = _make_sb("package", "ubuntu-desktop", [disk])
-    pkg_cmds: list[object] = []
+    # 1. Legacy installed desktop wheel (bare or canonical pypi:// ref) waits
+    # directly without opt-in probe.
+    for legacy_name in ("ubuntu-desktop", "pypi://quicksand-ubuntu-desktop==0.10.1"):
+        pkg_sb = _make_sb("package", legacy_name, [disk])
+        pkg_cmds: list[object] = []
 
-    async def _pkg_exec(cmd, *a, **kw):
-        pkg_cmds.append(cmd)
-        return SimpleNamespace(exit_code=0, stdout="", stderr="")
+        async def _pkg_exec(cmd, *a, _cmds=pkg_cmds, **kw):
+            _cmds.append(cmd)
+            return SimpleNamespace(exit_code=0, stdout="", stderr="")
 
-    monkeypatch.setattr(pkg_sb, "execute", _pkg_exec)
-    await pkg_sb.start()
-    assert len(pkg_cmds) == 1
-    assert isinstance(pkg_cmds[0], str)
-    assert "while [ ! -f /run/quicksand/desktop-ready ]" in pkg_cmds[0]
+        monkeypatch.setattr(pkg_sb, "execute", _pkg_exec)
+        await pkg_sb.start()
+        assert len(pkg_cmds) == 1
+        assert isinstance(pkg_cmds[0], str)
+        assert "while [ ! -f /run/quicksand/desktop-ready ]" in pkg_cmds[0]
 
-    # 2. Restored save from a legacy desktop package verifies
-    # /etc/quicksand/desktop-readiness if present and falls back to exact
+    # 2. Restored save from a legacy desktop package (bare or canonical pypi:// ref)
+    # verifies /etc/quicksand/desktop-readiness if present and falls back to exact
     # shipped legacy desktop boot-hook SHA-256 digests when absent. Both probe
     # and wait run with cwd="/" and an explicit system PATH.
-    legacy_save_sb = _make_sb("package", "ubuntu-desktop", [disk, overlay], is_save=True)
+    legacy_save_sb = _make_sb(
+        "package", "pypi://quicksand-ubuntu-desktop==0.10.1", [disk, overlay], is_save=True
+    )
     save_calls: list[tuple[object, dict[str, Any]]] = []
 
     async def _save_exec(cmd, *a, **kw):

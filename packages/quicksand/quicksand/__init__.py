@@ -96,17 +96,25 @@ class _MissingOptionalSandbox:
 
 
 class _IncompatibleOptionalSandbox:
-    """Placeholder raised when an outdated bundled-image package is installed."""
+    """Placeholder raised when an outdated contrib sandbox package is installed."""
 
-    def __init__(self, install_extra: str, package_name: str, sandbox_type: str):
+    def __init__(
+        self,
+        install_extra: str,
+        package_name: str,
+        sandbox_type: str,
+        expected_prefix: str,
+    ):
         self._install_extra = install_extra
         self._package_name = package_name
         self._sandbox_type = sandbox_type
+        self._expected_prefix = expected_prefix
 
     def __call__(self, *args, **kwargs):
         raise ImportError(
             f"Installed {self._package_name} is incompatible with this version of quicksand "
-            f"(older releases default to bare image names instead of 'pypi://{self._package_name}').\n"
+            f"(older releases default to bare image names instead of "
+            f"'{self._expected_prefix}...').\n"
             f"Upgrade with: pip install --upgrade 'quick-sandbox[{self._install_extra}]'"
         )
 
@@ -120,7 +128,7 @@ try:
 
     if not str(getattr(_quicksand_ubuntu, "DEFAULT_IMAGE", "")).startswith("pypi://"):
         UbuntuSandbox = _IncompatibleOptionalSandbox(  # type: ignore[misc, assignment]
-            "ubuntu", "quicksand-ubuntu", "UbuntuSandbox"
+            "ubuntu", "quicksand-ubuntu", "UbuntuSandbox", "pypi://"
         )
     else:
         UbuntuSandbox = _quicksand_ubuntu.UbuntuSandbox
@@ -132,7 +140,7 @@ try:
 
     if not str(getattr(_quicksand_alpine, "DEFAULT_IMAGE", "")).startswith("pypi://"):
         AlpineSandbox = _IncompatibleOptionalSandbox(  # type: ignore[misc, assignment]
-            "alpine", "quicksand-alpine", "AlpineSandbox"
+            "alpine", "quicksand-alpine", "AlpineSandbox", "pypi://"
         )
     else:
         AlpineSandbox = _quicksand_alpine.AlpineSandbox
@@ -140,24 +148,52 @@ except ImportError:
     AlpineSandbox = _MissingOptionalSandbox("alpine", "AlpineSandbox")  # type: ignore[misc, assignment]
 
 try:
-    from quicksand_alpine_desktop import AlpineDesktopSandbox
+    import quicksand_alpine_desktop as _quicksand_alpine_desktop
+
+    if not str(getattr(_quicksand_alpine_desktop, "DEFAULT_IMAGE", "")).startswith("ghcr.io/"):
+        AlpineDesktopSandbox = _IncompatibleOptionalSandbox(  # type: ignore[misc, assignment]
+            "alpine-desktop", "quicksand-alpine-desktop", "AlpineDesktopSandbox", "ghcr.io/"
+        )
+    else:
+        AlpineDesktopSandbox = _quicksand_alpine_desktop.AlpineDesktopSandbox
 except ImportError:
-    AlpineDesktopSandbox = _MissingOptionalSandbox("alpine-desktop", "AlpineDesktopSandbox")  # type: ignore[misc, assignment]  # ty: ignore[invalid-assignment]
+    AlpineDesktopSandbox = _MissingOptionalSandbox("alpine-desktop", "AlpineDesktopSandbox")  # type: ignore[misc, assignment]
 
 try:
-    from quicksand_ubuntu_desktop import UbuntuDesktopSandbox
+    import quicksand_ubuntu_desktop as _quicksand_ubuntu_desktop
+
+    if not str(getattr(_quicksand_ubuntu_desktop, "DEFAULT_IMAGE", "")).startswith("ghcr.io/"):
+        UbuntuDesktopSandbox = _IncompatibleOptionalSandbox(  # type: ignore[misc, assignment]
+            "ubuntu-desktop", "quicksand-ubuntu-desktop", "UbuntuDesktopSandbox", "ghcr.io/"
+        )
+    else:
+        UbuntuDesktopSandbox = _quicksand_ubuntu_desktop.UbuntuDesktopSandbox
 except ImportError:
-    UbuntuDesktopSandbox = _MissingOptionalSandbox("ubuntu-desktop", "UbuntuDesktopSandbox")  # type: ignore[misc, assignment]  # ty: ignore[invalid-assignment]
+    UbuntuDesktopSandbox = _MissingOptionalSandbox("ubuntu-desktop", "UbuntuDesktopSandbox")  # type: ignore[misc, assignment]
 
 try:
-    from quicksand_agent import AgentSandbox
+    import quicksand_agent as _quicksand_agent
+
+    if not str(getattr(_quicksand_agent, "DEFAULT_IMAGE", "")).startswith("ghcr.io/"):
+        AgentSandbox = _IncompatibleOptionalSandbox(  # type: ignore[misc, assignment]
+            "agent", "quicksand-agent", "AgentSandbox", "ghcr.io/"
+        )
+    else:
+        AgentSandbox = _quicksand_agent.AgentSandbox
 except ImportError:
-    AgentSandbox = _MissingOptionalSandbox("agent", "AgentSandbox")  # type: ignore[misc, assignment]  # ty: ignore[invalid-assignment]
+    AgentSandbox = _MissingOptionalSandbox("agent", "AgentSandbox")  # type: ignore[misc, assignment]
 
 try:
-    from quicksand_cua import CuaSandbox
+    import quicksand_cua as _quicksand_cua
+
+    if not str(getattr(_quicksand_cua, "DEFAULT_IMAGE", "")).startswith("ghcr.io/"):
+        CuaSandbox = _IncompatibleOptionalSandbox(  # type: ignore[misc, assignment]
+            "cua", "quicksand-cua", "CuaSandbox", "ghcr.io/"
+        )
+    else:
+        CuaSandbox = _quicksand_cua.CuaSandbox
 except ImportError:
-    CuaSandbox = _MissingOptionalSandbox("cua", "CuaSandbox")  # type: ignore[misc, assignment]  # ty: ignore[invalid-assignment]
+    CuaSandbox = _MissingOptionalSandbox("cua", "CuaSandbox")  # type: ignore[misc, assignment]
 
 __all__ = [  # noqa: RUF022
     # Core

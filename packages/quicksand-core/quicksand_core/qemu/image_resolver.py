@@ -635,7 +635,27 @@ class ImageResolver:
                 return installed
             logger.info("Resolving PyPI image wheel: %s", image)
             cached_dir = pull_pypi_image(image, arch=arch)
-            return self._resolve_local_image(cached_dir, arch=arch)
+            resolved_cached = self._resolve_local_image(cached_dir, arch=arch)
+            cached_ver = parsed_pypi.version
+            if cached_ver is None:
+                prefix = f"{parsed_pypi.package}-"
+                if resolved_cached.name.startswith(prefix) and len(resolved_cached.name) > len(
+                    prefix
+                ):
+                    cached_ver = resolved_cached.name[len(prefix) :]
+                elif cached_dir.parent.parent.name == parsed_pypi.package:
+                    cached_ver = cached_dir.parent.name
+            canonical_name = (
+                f"pypi://{parsed_pypi.package}=={cached_ver}"
+                if cached_ver
+                else f"pypi://{parsed_pypi.package}"
+            )
+            return dataclasses.replace(
+                resolved_cached,
+                name=canonical_name,
+                source="package",
+                local_dir=None,
+            )
 
         # 1. Explicit filesystem path (save or local image) always takes
         #    priority over named stores, and unambiguous filesystem paths never
