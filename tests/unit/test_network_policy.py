@@ -14,8 +14,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -42,6 +43,7 @@ from quicksand_core.host.netstack import (
     NetStackClient,
     NetStackEndpoint,
     NetStackHTTPError,
+    _LoopTrackedLock,
     _PendingForwardRollback,
     _serialize_forward,
     _serialize_policy,
@@ -2726,5 +2728,163 @@ class TestHostNetStackLive:
             assert td11 is None
             assert ov11 is None
             assert exists11 is False
+
+            # 12. If asyncio.run() cancels _stop_task BEFORE its first step ever
+            #     enters _run(), the waiter must take over mandatory cleanup inline
+            #     and clear _stopping/_stop_task so resources never leak and a later
+            #     stop() does not raise CancelledError.
+            def _run_cancel_unstarted_stop_task() -> tuple[bool, bool, bool, bool, object, bool]:
+                stack12 = HostNetStack(
+                    NetworkPolicy.MOUNTS_ONLY, tmp_path / "work12", binary_path=binary
+                )
+                stack12.start()
+                smb_stopped12 = False
+                qemu_terminated12 = False
+                saw_unstarted = False
+
+                def _smb_stop12() -> None:
+                    nonlocal smb_stopped12
+                    smb_stopped12 = True
+
+                def _term12() -> list[tuple[str, Exception]]:
+                    nonlocal qemu_terminated12
+                    qemu_terminated12 = True
+                    return []
+
+                sb12 = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb12._netstack = stack12
+                sb12._smb_server = MagicMock(stop=_smb_stop12)
+                sb12._process_manager.terminate = _term12  # type: ignore[method-assign]
+                sb12._is_running = True
+
+                async def _main() -> None:
+                    nonlocal saw_unstarted
+                    worker = asyncio.create_task(sb12.stop())
+                    # Yield once: worker enters sb12.stop(), creates _stop_task,
+                    # and suspends on shield(_stop_task) BEFORE _stop_task's first step.
+                    await asyncio.sleep(0)
+                    assert sb12._stop_task is not None
+                    state = sb12._stop_task_states.get(sb12._stop_task)
+                    saw_unstarted = state is not None and not state.started
+                    assert not worker.done()
+                    # Return immediately so asyncio.run() cancels both worker and
+                    # the unstarted _stop_task before _run() ever enters try:.
+
+                try:
+                    asyncio.run(_main())
+                    # A subsequent stop() must succeed cleanly (no stale CancelledError).
+                    asyncio.run(sb12.stop())
+                    return (
+                        saw_unstarted,
+                        smb_stopped12,
+                        qemu_terminated12,
+                        stack12.is_running,
+                        sb12._stop_task,
+                        sb12._stopping,
+                    )
+                finally:
+                    stack12.stop()
+
+            (
+                saw_unstarted12,
+                smb_done12,
+                qemu_done12,
+                still_running12,
+                stop_task12,
+                stopping12,
+            ) = await asyncio.to_thread(_run_cancel_unstarted_stop_task)
+            assert saw_unstarted12 is True
+            assert smb_done12 is True
+            assert qemu_done12 is True
+            assert still_running12 is False
+            assert stop_task12 is None
+            assert stopping12 is False
+
+            # 13. _LoopTrackedLock: cancelling a foreign waiter AFTER release() hands
+            #     off to it and closing the foreign loop before its queued callback
+            #     runs must immediately release the lock (and if the callback does
+            #     later run on an open loop, it must be a no-op that does not steal a
+            #     subsequent holder's lock).
+            lock13 = stack._control_lock
+            assert isinstance(lock13, _LoopTrackedLock)
+            for close_before_callback in (True, False):
+                await lock13.acquire()
+                loop13 = asyncio.new_event_loop()
+                queued_cb: list[tuple[Callable[..., Any], tuple[Any, ...]]] = []
+                orig_cst = loop13.call_soon_threadsafe
+
+                def _defer_cst(
+                    cb: Callable[..., Any],
+                    *args: Any,
+                    _q: list[tuple[Callable[..., Any], tuple[Any, ...]]] = queued_cb,
+                ) -> Any:
+                    _q.append((cb, args))
+                    return MagicMock()
+
+                loop13.call_soon_threadsafe = _defer_cst  # type: ignore[method-assign]
+                waiter_ready = threading.Event()
+                release_done = threading.Event()
+                cancel_done = threading.Event()
+                holder_reacquired = threading.Event()
+                foreign_err13: list[BaseException] = []
+
+                def _foreign_cancel_race(
+                    _loop: asyncio.AbstractEventLoop = loop13,
+                    _close_first: bool = close_before_callback,
+                    _orig_cst: Any = orig_cst,
+                    _q: list[tuple[Callable[..., Any], tuple[Any, ...]]] = queued_cb,
+                    _ready: threading.Event = waiter_ready,
+                    _rel: threading.Event = release_done,
+                    _can: threading.Event = cancel_done,
+                    _reacq: threading.Event = holder_reacquired,
+                    _errs: list[BaseException] = foreign_err13,
+                ) -> None:
+                    asyncio.set_event_loop(_loop)
+                    _loop.set_debug(True)
+                    try:
+                        waiter_task = _loop.create_task(lock13.acquire_with_timeout(5.0))
+                        _loop.run_until_complete(asyncio.sleep(0))
+                        _ready.set()
+                        assert _rel.wait(timeout=5.0)
+                        # Cancel waiter after release() transitioned it to handed_off
+                        # but before the cross-loop handoff callback executes.
+                        waiter_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            _loop.run_until_complete(waiter_task)
+                        _can.set()
+                        assert _reacq.wait(timeout=5.0)
+                        for cb, cb_args in _q:
+                            _orig_cst(cb, *cb_args)
+                        if not _close_first:
+                            # Run the late callback while the main loop holds the lock;
+                            # it must be an idempotent no-op.
+                            _loop.run_until_complete(asyncio.sleep(0))
+                    except BaseException as exc:
+                        _errs.append(exc)
+                    finally:
+                        _loop.close()
+
+                t13 = threading.Thread(target=_foreign_cancel_race, daemon=True)
+                t13.start()
+                try:
+                    assert waiter_ready.wait(timeout=5.0)
+                    lock13.release()
+                    release_done.set()
+                    assert cancel_done.wait(timeout=5.0)
+                    assert len(queued_cb) == 1
+                    assert not lock13.locked()
+                    # Lock must be immediately acquirable even though the foreign
+                    # loop has not executed the handoff callback.
+                    await asyncio.wait_for(lock13.acquire(), timeout=1.0)
+                    holder_reacquired.set()
+                    t13.join(timeout=5.0)
+                    assert foreign_err13 == []
+                    assert lock13.locked()
+                finally:
+                    release_done.set()
+                    holder_reacquired.set()
+                    t13.join(timeout=5.0)
+                    if lock13.locked():
+                        lock13.release()
         finally:
             await stack.astop()

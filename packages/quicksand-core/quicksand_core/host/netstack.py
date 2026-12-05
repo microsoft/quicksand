@@ -705,6 +705,13 @@ class NetStackClient:
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class _LockWaiter:
+    loop: asyncio.AbstractEventLoop
+    fut: asyncio.Future[None]
+    state: Literal["queued", "handed_off", "acquired", "cancelled"] = "queued"
+
+
 class _LoopTrackedLock(asyncio.Lock):
     """Loop-safe ``asyncio.Lock`` that wakes each waiter on its own event loop."""
 
@@ -712,9 +719,7 @@ class _LoopTrackedLock(asyncio.Lock):
         super().__init__()
         self._guard = threading.Lock()
         self._held = False
-        self._waiters_by_loop: deque[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = (
-            deque()
-        )
+        self._waiters_by_loop: deque[_LockWaiter] = deque()
 
     def locked(self) -> bool:
         with self._guard:
@@ -730,65 +735,86 @@ class _LoopTrackedLock(asyncio.Lock):
                 self._held = True
                 self._locked = True
                 return True
-            fut: asyncio.Future[None] = loop.create_future()
-            self._waiters_by_loop.append((loop, fut))
+            waiter = _LockWaiter(loop=loop, fut=loop.create_future())
+            self._waiters_by_loop.append(waiter)
 
         try:
             if timeout is None:
-                await fut
+                await waiter.fut
             else:
                 async with asyncio.timeout(timeout):
-                    await fut
+                    await waiter.fut
             return True
         except BaseException:
-            release_handoff = False
+            need_release = False
             with self._guard:
-                try:
-                    self._waiters_by_loop.remove((loop, fut))
-                except ValueError:
-                    if fut.done() and not fut.cancelled():
-                        release_handoff = True
-            if release_handoff:
+                if waiter.state == "queued":
+                    waiter.state = "cancelled"
+                    with contextlib.suppress(ValueError):
+                        self._waiters_by_loop.remove(waiter)
+                elif waiter.state in ("handed_off", "acquired"):
+                    waiter.state = "cancelled"
+                    need_release = True
+            if need_release:
                 self.release()
             raise
 
     def release(self) -> None:
-        wake: tuple[asyncio.AbstractEventLoop, asyncio.Future[None]] | None = None
-        with self._guard:
-            if not self._held:
-                raise RuntimeError("Lock is not acquired.")
-            while self._waiters_by_loop:
-                w_loop, w_fut = self._waiters_by_loop.popleft()
-                if not w_loop.is_closed() and not w_fut.done():
-                    wake = (w_loop, w_fut)
-                    break
-            if wake is None:
-                self._held = False
-                self._locked = False
+        while True:
+            wake: _LockWaiter | None = None
+            with self._guard:
+                if not self._held:
+                    raise RuntimeError("Lock is not acquired.")
+                while self._waiters_by_loop:
+                    candidate = self._waiters_by_loop.popleft()
+                    if (
+                        candidate.state == "queued"
+                        and not candidate.loop.is_closed()
+                        and not candidate.fut.done()
+                    ):
+                        candidate.state = "handed_off"
+                        wake = candidate
+                        break
+                    candidate.state = "cancelled"
+                if wake is None:
+                    self._held = False
+                    self._locked = False
+                    return
+
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+
+            if running is wake.loop:
+                if self._complete_handoff(wake):
+                    continue
                 return
 
-        w_loop, w_fut = wake
-        try:
-            running = asyncio.get_running_loop()
-        except RuntimeError:
-            running = None
+            try:
+                wake.loop.call_soon_threadsafe(self._complete_handoff_and_release, wake)
+                return
+            except RuntimeError:
+                with self._guard:
+                    if wake.state != "handed_off":
+                        return
+                    wake.state = "cancelled"
+                continue
 
-        if running is w_loop:
-            if not w_fut.done():
-                w_fut.set_result(None)
-            else:
-                self.release()
-            return
+    def _complete_handoff(self, waiter: _LockWaiter) -> bool:
+        """Complete handoff on ``waiter.loop``; return True if caller must release."""
+        with self._guard:
+            if waiter.state != "handed_off":
+                return False
+            if waiter.fut.done():
+                waiter.state = "cancelled"
+                return True
+            waiter.state = "acquired"
+            waiter.fut.set_result(None)
+            return False
 
-        def _complete_on_owner_loop() -> None:
-            if not w_fut.done():
-                w_fut.set_result(None)
-            else:
-                self.release()
-
-        try:
-            w_loop.call_soon_threadsafe(_complete_on_owner_loop)
-        except RuntimeError:
+    def _complete_handoff_and_release(self, waiter: _LockWaiter) -> None:
+        if self._complete_handoff(waiter):
             self.release()
 
 
