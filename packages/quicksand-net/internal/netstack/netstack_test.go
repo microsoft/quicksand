@@ -6360,6 +6360,73 @@ func TestRound16Hardening(t *testing.T) {
 			ips = append(ips, net.IPv4(93, 184, 216, byte(i)))
 		}
 		res := &stubResolver{records: map[string][]net.IP{"many.example": ips}}
+
+		// Exercise 20-candidate budget splitting and non-starvation deterministically
+		// without sleeping on 19 real timers (which can starve a live loopback dial
+		// under CI -race load).
+		const overallBudget = 10 * time.Second
+		var attempted []string
+		var firstSubBudget time.Duration
+		var lastSubBudget time.Duration
+		var pipePeer net.Conn
+		h := NewEgressHandler(pol, NewFakeIPPool(), res, nil, EgressOptions{
+			UpstreamDialTimeout: overallBudget,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				attempted = append(attempted, addr)
+				dl, ok := ctx.Deadline()
+				if !ok {
+					t.Errorf("candidate %s dialed without deadline", addr)
+					return nil, context.DeadlineExceeded
+				}
+				rem := time.Until(dl)
+				if len(attempted) == 1 {
+					firstSubBudget = rem
+				}
+				if strings.HasPrefix(addr, "93.184.216.20:") {
+					lastSubBudget = rem
+					c1, c2 := net.Pipe()
+					pipePeer = c2
+					return c1, nil
+				}
+				// Each non-final candidate must receive a strictly bounded sub-deadline
+				// so stalled initial records cannot consume the full dial timeout.
+				if rem > overallBudget/2+500*time.Millisecond {
+					t.Errorf("candidate %d (%s) received unbounded sub-deadline %v out of %v", len(attempted), addr, rem, overallBudget)
+				}
+				return nil, context.DeadlineExceeded
+			},
+		})
+		defer h.CloseAll()
+
+		flow := &activeFlow{proto: "tcp", domain: "many.example", dstPort: 443, inspected: true, l7Host: "many.example"}
+		conn, ip, reason, derr := h.dialDomainSafe(context.Background(), flow, "tcp", "many.example", 443, true, "many.example")
+		if derr != nil || conn == nil || ip != netip.MustParseAddr("93.184.216.20") {
+			if conn != nil {
+				_ = conn.Close()
+			}
+			if pipePeer != nil {
+				_ = pipePeer.Close()
+			}
+			t.Fatalf("expected 20th candidate to succeed without starvation, got ip=%v reason=%q err=%v", ip, reason, derr)
+		}
+		_ = conn.Close()
+		if pipePeer != nil {
+			_ = pipePeer.Close()
+		}
+		if len(attempted) != 20 {
+			t.Fatalf("expected 20 candidate dial attempts, got %d", len(attempted))
+		}
+		// Candidate 1 out of 20 should get ~1/20 of the 10s budget (~500ms), while
+		// candidate 20 receives the remaining multi-second budget once fast failures return it.
+		if firstSubBudget > 2*time.Second {
+			t.Fatalf("expected candidate 1 sub-deadline to be capped (~500ms), got %v", firstSubBudget)
+		}
+		if lastSubBudget < overallBudget/2 {
+			t.Fatalf("expected candidate 20 to retain ample remaining budget, got %v", lastSubBudget)
+		}
+
+		// Also verify a live loopback TCP dial through dialDomainSafe with a generous
+		// budget isolated from multi-candidate timer races.
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatalf("listen: %v", err)
@@ -6374,29 +6441,23 @@ func TestRound16Hardening(t *testing.T) {
 				_ = c.Close()
 			}
 		}()
-
-		h := NewEgressHandler(pol, NewFakeIPPool(), res, nil, EgressOptions{
-			UpstreamDialTimeout: 500 * time.Millisecond,
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				if strings.HasPrefix(addr, "93.184.216.20:") {
-					var d net.Dialer
-					return d.DialContext(ctx, network, ln.Addr().String())
-				}
-				<-ctx.Done()
-				return nil, ctx.Err()
+		liveRes := &stubResolver{records: map[string][]net.IP{"many.example": {net.IPv4(93, 184, 216, 20)}}}
+		liveH := NewEgressHandler(pol, NewFakeIPPool(), liveRes, nil, EgressOptions{
+			UpstreamDialTimeout: 5 * time.Second,
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, network, ln.Addr().String())
 			},
 		})
-		defer h.CloseAll()
-
-		flow := &activeFlow{proto: "tcp", domain: "many.example", dstPort: 443, inspected: true, l7Host: "many.example"}
-		conn, ip, reason, derr := h.dialDomainSafe(context.Background(), flow, "tcp", "many.example", 443, true, "many.example")
-		if derr != nil || conn == nil || ip != netip.MustParseAddr("93.184.216.20") {
-			if conn != nil {
-				_ = conn.Close()
+		defer liveH.CloseAll()
+		liveConn, liveIP, liveReason, liveErr := liveH.dialDomainSafe(context.Background(), flow, "tcp", "many.example", 443, true, "many.example")
+		if liveErr != nil || liveConn == nil || liveIP != netip.MustParseAddr("93.184.216.20") {
+			if liveConn != nil {
+				_ = liveConn.Close()
 			}
-			t.Fatalf("expected 20th candidate to succeed without starvation, got ip=%v reason=%q err=%v", ip, reason, derr)
+			t.Fatalf("live loopback dialDomainSafe failed: ip=%v reason=%q err=%v", liveIP, liveReason, liveErr)
 		}
-		_ = conn.Close()
+		_ = liveConn.Close()
 
 		// Verify family interleaving puts IPv4 right after the first IPv6 candidate.
 		mixed := []dialCandidate{
@@ -11052,6 +11113,108 @@ func TestRound46Hardening(t *testing.T) {
 		txt, ok := answers[0].Body.(*dnsmessage.TXTResource)
 		if !ok || len(txt.TXT) != 1 || txt.TXT[0] != "hello-r46" {
 			t.Fatalf("unexpected TXT answer: %+v", answers[0].Body)
+		}
+	})
+}
+
+func TestRound47Hardening(t *testing.T) {
+	t.Run("absolute_form_http_target_authority_preserves_target_port", func(t *testing.T) {
+		// Unit check: per RFC 9112 §3.2.2, absolute-form request-target authority
+		// supersedes the Host header when the hostname matches but ports differ.
+		h1, a1, err := parseHTTPHeaderBlockAuthority([]byte("GET http://example.test:8080/a HTTP/1.1\r\nHost: example.test\r\n\r\n"))
+		if err != nil || h1 != "example.test" || a1 != "example.test:8080" {
+			t.Fatalf("absolute-form with port: got host=%q auth=%q err=%v", h1, a1, err)
+		}
+		h2, a2, err := parseHTTPHeaderBlockAuthority([]byte("GET http://example.test/b HTTP/1.1\r\nHost: example.test:8080\r\n\r\n"))
+		if err != nil || h2 != "example.test" || a2 != "example.test" {
+			t.Fatalf("absolute-form without port: got host=%q auth=%q err=%v", h2, a2, err)
+		}
+
+		// End-to-end inspected HTTP forwarding check across two requests on the
+		// same keep-alive connection.
+		upLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen upstream: %v", err)
+		}
+		defer upLn.Close()
+		upAddr := upLn.Addr().String()
+
+		go func() {
+			for {
+				c, err := upLn.Accept()
+				if err != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					br := bufio.NewReader(conn)
+					for {
+						req, err := http.ReadRequest(br)
+						if err != nil {
+							return
+						}
+						_, _ = io.Copy(io.Discard, req.Body)
+						_ = req.Body.Close()
+						body := fmt.Sprintf("uri=%s host=%s\n", req.RequestURI, req.Host)
+						resp := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+						if _, err := io.WriteString(conn, resp); err != nil {
+							return
+						}
+					}
+				}(c)
+			}
+		}()
+
+		inspect := true
+		cfg := Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "http-r47-token",
+			Policy: PolicyConfig{
+				DefaultEgress: "deny",
+				InspectSNI:    &inspect,
+				Egress:        []EgressRule{{Action: "allow", Domains: []string{"example.test"}, Ports: []int{80}}},
+			},
+		}
+		eng, err := StartEngine(cfg, EngineOptions{
+			SkipQemuLink: true,
+			Resolver: &stubResolver{records: map[string][]net.IP{
+				"example.test": {net.ParseIP("93.184.216.34")},
+			}},
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, network, upAddr)
+			},
+		})
+		if err != nil {
+			t.Fatalf("StartEngine: %v", err)
+		}
+		defer eng.Close()
+
+		gs, cleanupGuest := buildMockGuestStack(t, eng.ChEP)
+		defer cleanupGuest()
+
+		rcode, ips := queryGuestDNS(t, gs, "example.test", dnsmessage.TypeA)
+		if rcode != dnsmessage.RCodeSuccess || len(ips) != 1 {
+			t.Fatalf("DNS example.test: rcode=%v ips=%v", rcode, ips)
+		}
+		fakeAddr := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(ips[0].As4()), Port: 80}
+
+		c, err := gonet.DialTCP(gs, fakeAddr, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("dial example.test: %v", err)
+		}
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		_, _ = io.WriteString(c,
+			"GET http://example.test:8080/a HTTP/1.1\r\nHost: example.test\r\n\r\n"+
+				"GET http://example.test/b HTTP/1.1\r\nHost: example.test:8080\r\nConnection: close\r\n\r\n")
+		out, _ := io.ReadAll(c)
+		_ = c.Close()
+		got := string(out)
+		if !strings.Contains(got, "uri=/a host=example.test:8080\n") {
+			t.Fatalf("expected absolute-form port to be preserved in forwarded Host header, got %q", got)
+		}
+		if !strings.Contains(got, "uri=/b host=example.test\n") {
+			t.Fatalf("expected absolute-form port omission to supersede Host header port, got %q", got)
 		}
 	})
 }

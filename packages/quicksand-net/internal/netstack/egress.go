@@ -267,7 +267,7 @@ func NewEgressHandler(
 	}
 	dialFn := opt.DialContext
 	if dialFn == nil {
-		d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+		d := &net.Dialer{Timeout: upstreamDialTimeout, KeepAlive: 30 * time.Second}
 		dialFn = d.DialContext
 	}
 
@@ -2004,6 +2004,9 @@ func (h *EgressHandler) proxyInspectedHTTP(
 				return
 			}
 			req.URL.Host = canonURLAuth
+			if req.URL.Scheme != "" {
+				req.Host = canonURLAuth
+			}
 		}
 
 		// Reject HTTP protocol upgrades (such as h2c) under inspect_sni so

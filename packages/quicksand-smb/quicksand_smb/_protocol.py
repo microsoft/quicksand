@@ -278,7 +278,13 @@ def split_compound(data: bytes) -> list[bytes]:
         if next_command == 0:
             messages.append(data[offset:])
             break
-        if next_command < SMB2_HEADER_SIZE or offset + next_command > len(data):
+        # MS-SMB2 §3.2.4.1.4: NextCommand must point to an 8-byte-aligned
+        # subsequent SMB2 header within the compound frame.
+        if (
+            next_command < SMB2_HEADER_SIZE
+            or next_command % 8 != 0
+            or offset + next_command + SMB2_HEADER_SIZE > len(data)
+        ):
             raise ValueError(
                 f"Invalid SMB2 NextCommand offset {next_command} at offset {offset} "
                 f"(frame length {len(data)})"

@@ -750,12 +750,17 @@ func parseHTTPHeaderBlockAuthority(data []byte) (string, string, error) {
 			if u.User != nil {
 				return "", "", errors.New("userinfo not allowed in HTTP target")
 			}
-			targetHost, _, err := parseAuthorityHost(u.Host)
+			targetHost, targetAuth, err := parseAuthorityHost(u.Host)
 			if err != nil {
 				return "", "", err
 			}
 			if targetHost != normHost {
 				return "", "", fmt.Errorf("request target host %q conflicts with Host %q", targetHost, normHost)
+			}
+			if u.Scheme != "" {
+				// Per RFC 9112 §3.2.2, an absolute-form request-target's
+				// authority supersedes the Host header when forwarding.
+				canonAuth = targetAuth
 			}
 		}
 	}
