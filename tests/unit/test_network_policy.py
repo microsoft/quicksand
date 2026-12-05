@@ -4106,6 +4106,213 @@ class TestHostNetStackLive:
             assert to_n is True
             assert any("netstack-stop-boom" in m for m in warns_n)
 
+            # 12n. Eager task factory stop(), _ScopedMutation body-cancel precedence
+            #      under AnyIO, cancelled executor future fallback in astop(),
+            #      promoted ResourceWarning preserving inline auto-save cancel, and
+            #      paused/running foreign-loop VirtioSerialAgentClient.close().
+            def _run_eager_factory_stop() -> tuple[bool, bool, object]:
+                sb_ef = Sandbox(image="alpine", network=NetworkPolicy.NONE)
+                sb_ef._process_manager = _FakePM(running=False)  # type: ignore[assignment]
+                sb_ef._is_running = True
+
+                async def _main() -> None:
+                    asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
+                    await sb_ef.stop()
+
+                asyncio.run(_main())
+                return sb_ef._is_running, sb_ef._stopping, sb_ef._stop_task
+
+            assert await asyncio.to_thread(_run_eager_factory_stop) == (False, False, None)
+
+            def _run_scoped_body_cancel_precedence() -> tuple[bool, tuple[object, ...], list[str]]:
+                from quicksand_core.sandbox._network import _ScopedMutation
+
+                reverted: list[str] = []
+                got_cancel = False
+                cancel_args: tuple[object, ...] = ()
+
+                async def _apply(_scoped: bool) -> tuple[str, str]:
+                    return "v", "h"
+
+                async def _revert(h: str) -> None:
+                    await asyncio.sleep(0.08)
+                    reverted.append(h)
+
+                async def _main() -> None:
+                    nonlocal got_cancel, cancel_args
+                    entered = asyncio.Event()
+
+                    async def _runner() -> None:
+                        with anyio.move_on_after(0.04):
+                            async with _ScopedMutation(_apply, _revert):
+                                entered.set()
+                                await asyncio.Event().wait()
+
+                    t = asyncio.create_task(_runner())
+                    await asyncio.wait_for(entered.wait(), timeout=2.0)
+                    t.cancel("external-first")
+                    try:
+                        await t
+                    except asyncio.CancelledError as exc:
+                        got_cancel = True
+                        cancel_args = exc.args
+
+                asyncio.run(_main())
+                return got_cancel, cancel_args, reverted
+
+            assert await asyncio.to_thread(_run_scoped_body_cancel_precedence) == (
+                True,
+                ("external-first",),
+                ["h"],
+            )
+
+            def _run_cancelled_executor_future_stops_netstack() -> bool:
+                import concurrent.futures
+
+                stack_cf = HostNetStack(
+                    NetworkPolicy.MOUNTS_ONLY, tmp_path / "work_cf", binary_path=binary
+                )
+                stack_cf.start()
+                pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                gate = threading.Event()
+                pool.submit(gate.wait, 2.0)
+
+                async def _main() -> None:
+                    asyncio.get_running_loop().set_default_executor(pool)
+                    stop_t = asyncio.create_task(stack_cf.astop())
+                    await asyncio.sleep(0.01)
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    gate.set()
+                    await stop_t
+
+                try:
+                    asyncio.run(_main())
+                    return not stack_cf.is_running
+                finally:
+                    gate.set()
+                    pool.shutdown(wait=False)
+                    stack_cf.stop()
+
+            assert await asyncio.to_thread(_run_cancelled_executor_future_stops_netstack) is True
+
+            def _run_promoted_warning_preserves_inline_autosave_cancel() -> tuple[
+                bool, tuple[object, ...], bool
+            ]:
+                sb_pw = Sandbox(
+                    image="alpine",
+                    network=NetworkPolicy.MOUNTS_ONLY,
+                    save="pw-env",
+                    workspace=tmp_path / "ws_pw",
+                )
+                pm_pw = _FakePM(running=True)
+                sb_pw._process_manager = pm_pw  # type: ignore[assignment]
+                sb_pw._is_running = True
+
+                def _boom_smb() -> None:
+                    raise OSError("promoted-smb-boom")
+
+                sb_pw._smb_server = MagicMock(stop=_boom_smb)
+                orig_ss = sb_pw._start_stop_task
+                save_entered = asyncio.Event()
+                got_cancel = False
+                cancel_args: tuple[object, ...] = ()
+
+                async def _block_save(name: str, *, workspace: Any = None, **_kw: Any) -> Any:
+                    save_entered.set()
+                    await asyncio.Event().wait()
+
+                cancelled_once = False
+
+                def _cancel_w(*, auto_save: bool) -> asyncio.Task[None]:
+                    nonlocal cancelled_once
+                    t = orig_ss(auto_save=auto_save)
+                    if not cancelled_once:
+                        cancelled_once = True
+                        t.cancel()
+                    return t
+
+                sb_pw.save = _block_save  # type: ignore[method-assign]
+                sb_pw._start_stop_task = _cancel_w  # type: ignore[method-assign]
+
+                async def _main() -> None:
+                    nonlocal got_cancel, cancel_args
+                    t = asyncio.create_task(sb_pw.stop())
+                    await asyncio.wait_for(save_entered.wait(), timeout=2.0)
+                    t.cancel("external-autosave")
+                    try:
+                        await t
+                    except asyncio.CancelledError as exc:
+                        got_cancel = True
+                        cancel_args = exc.args
+
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", ResourceWarning)
+                    asyncio.run(_main())
+                return got_cancel, cancel_args, pm_pw.terminated
+
+            assert await asyncio.to_thread(
+                _run_promoted_warning_preserves_inline_autosave_cancel
+            ) == (
+                True,
+                ("external-autosave",),
+                True,
+            )
+
+            def _run_virtio_paused_and_running_foreign_loop() -> tuple[bool, bool]:
+                from quicksand_core.host.virtio_serial_agent_client import VirtioSerialAgentClient
+
+                # Paused foreign loop with pending reader must not block close().
+                loop_p = asyncio.new_event_loop()
+                pending_reader = loop_p.create_task(asyncio.Event().wait())
+                loop_p.run_until_complete(asyncio.sleep(0))
+                client_p = VirtioSerialAgentClient(socket_path=tmp_path / "p.sock", token="tok")
+                client_p._reader_task = pending_reader
+                asyncio.run(asyncio.wait_for(client_p.close(), timeout=1.0))
+                with contextlib.suppress(asyncio.CancelledError):
+                    loop_p.run_until_complete(pending_reader)
+                loop_p.close()
+
+                # Running foreign debug loop must close socket and deliver peer EOF.
+                s1, s2 = socket.socketpair()
+                loop_r = asyncio.new_event_loop()
+                loop_r.set_debug(True)
+                ready_r = threading.Event()
+                release_r = threading.Event()
+                client_r = VirtioSerialAgentClient(socket_path=tmp_path / "r.sock", token="tok")
+
+                async def _setup_r() -> None:
+                    r, w = await asyncio.open_connection(sock=s1)
+                    client_r._reader, client_r._writer = r, w
+                    client_r._reader_task = asyncio.create_task(asyncio.Event().wait())
+                    ready_r.set()
+                    await asyncio.to_thread(release_r.wait, 5.0)
+                    with contextlib.suppress(Exception):
+                        await w.wait_closed()
+
+                def _thread_r() -> None:
+                    asyncio.set_event_loop(loop_r)
+                    loop_r.run_until_complete(_setup_r())
+
+                th_r = threading.Thread(target=_thread_r, daemon=True)
+                th_r.start()
+                got_eof = False
+                try:
+                    assert ready_r.wait(timeout=5.0)
+                    asyncio.run(asyncio.wait_for(client_r.close(), timeout=2.0))
+                    s2.settimeout(1.0)
+                    got_eof = s2.recv(16) == b""
+                finally:
+                    release_r.set()
+                    th_r.join(timeout=5.0)
+                    s2.close()
+                    loop_r.close()
+                return True, got_eof
+
+            assert await asyncio.to_thread(_run_virtio_paused_and_running_foreign_loop) == (
+                True,
+                True,
+            )
+
             # 13. _LoopTrackedLock: cancelling a foreign waiter AFTER release() hands
             #     off to it and closing the foreign loop before its queued callback
             #     runs must immediately release the lock (and if the callback does

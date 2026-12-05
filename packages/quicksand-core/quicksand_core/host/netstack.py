@@ -1021,7 +1021,12 @@ class HostNetStack:
                 except asyncio.CancelledError as exc:
                     if first_cancel is None:
                         first_cancel = exc
-            if not stop_fut.cancelled():
+            if stop_fut.cancelled():
+                try:
+                    self.stop()
+                except BaseException as exc:
+                    stop_error = exc
+            else:
                 stop_error = stop_fut.exception()
 
         if isinstance(stop_error, Exception):

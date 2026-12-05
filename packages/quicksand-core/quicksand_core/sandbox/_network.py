@@ -27,9 +27,13 @@ _T = TypeVar("_T")
 _H = TypeVar("_H")
 
 
-async def _await_shielded(task: asyncio.Task[Any]) -> Any:
+async def _await_shielded(
+    task: asyncio.Task[Any],
+    *,
+    initial_cancel: asyncio.CancelledError | None = None,
+) -> Any:
     """Await *task* to completion even under AnyIO or repeated cancellations."""
-    first_cancel: asyncio.CancelledError | None = None
+    first_cancel: asyncio.CancelledError | None = initial_cancel
     while not task.done():
         try:
             if first_cancel is not None:
@@ -128,7 +132,10 @@ class _ScopedMutation(Generic[_T, _H]):
         handle = self._handle
         revert_task = asyncio.create_task(self._revert(handle))
         try:
-            await _await_shielded(revert_task)
+            await _await_shielded(
+                revert_task,
+                initial_cancel=exc if isinstance(exc, asyncio.CancelledError) else None,
+            )
         finally:
             self._active = False
             if (

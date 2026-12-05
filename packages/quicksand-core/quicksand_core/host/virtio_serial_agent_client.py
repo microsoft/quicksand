@@ -294,11 +294,22 @@ class VirtioSerialAgentClient:
     def _close_transport(self) -> None:
         self._supports_stdin = False
         self._capabilities = frozenset()
-        if self._writer:
-            with contextlib.suppress(Exception):
-                self._writer.close()
+        writer = self._writer
         self._reader = None
         self._writer = None
+        if writer is None:
+            return
+        writer_loop = getattr(writer, "_loop", None)
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+        if writer_loop is not None and writer_loop is not current_loop and writer_loop.is_running():
+            with contextlib.suppress(Exception):
+                writer_loop.call_soon_threadsafe(writer.close)
+                return
+        with contextlib.suppress(Exception):
+            writer.close()
 
     async def close(self) -> None:
         reader_task = self._reader_task
@@ -313,10 +324,11 @@ class VirtioSerialAgentClient:
                     else:
                         with contextlib.suppress(RuntimeError):
                             reader_loop.call_soon_threadsafe(reader_task.cancel)
-                        from ..sandbox._lifecycle import _wait_task_done
+                        if reader_loop.is_running():
+                            from ..sandbox._lifecycle import _wait_task_done
 
-                        with contextlib.suppress(RuntimeError):
-                            await _wait_task_done(reader_task)
+                            with contextlib.suppress(RuntimeError, TimeoutError):
+                                await asyncio.wait_for(_wait_task_done(reader_task), timeout=1.0)
                 if reader_task.done() and not reader_task.cancelled():
                     with contextlib.suppress(BaseException):
                         reader_task.exception()

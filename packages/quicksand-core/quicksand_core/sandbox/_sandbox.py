@@ -260,8 +260,9 @@ class Sandbox(
             except asyncio.CancelledError as exc:
                 if first_cancel is None:
                     first_cancel = exc
-        if first_cancel is not None:
-            raise first_cancel
+            finally:
+                if first_cancel is not None:
+                    raise first_cancel
 
     def _start_stop_task(self, *, auto_save: bool) -> asyncio.Task[None]:
         """Ensure a single shielded teardown task owns cleanup until completion."""
@@ -278,7 +279,7 @@ class Sandbox(
                 finally:
                     with self._teardown_lock:
                         self._stopping = False
-                        if self._stop_task is task:
+                        if self._stop_task is asyncio.current_task():
                             self._stop_task = None
 
             try:

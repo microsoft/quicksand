@@ -122,10 +122,16 @@ async def _join_executor_mandatory(
             if caller_cancel is None:
                 caller_cancel = exc
     worker_error: Exception | None = None
-    try:
-        fut.result()
-    except Exception as exc:
-        worker_error = exc
+    if fut.cancelled():
+        try:
+            fn()
+        except Exception as exc:
+            worker_error = exc
+    else:
+        try:
+            fut.result()
+        except Exception as exc:
+            worker_error = exc
     return worker_error, caller_cancel
 
 
