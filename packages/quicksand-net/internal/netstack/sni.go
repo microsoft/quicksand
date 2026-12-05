@@ -1,7 +1,6 @@
 package netstack
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -86,16 +85,6 @@ func PeekTLSClientHello(conn net.Conn, maxBytes int, timeout time.Duration) ([]b
 	return pconn.recorded, sni, nil
 }
 
-// ExtractTLSSNI parses a TLS ClientHello byte slice using Go stdlib crypto/tls
-// and returns the normalized SNI hostname, if valid.
-func ExtractTLSSNI(data []byte) (string, bool) {
-	_, sni, err := PeekTLSClientHello(&bytesConn{Reader: bytes.NewReader(data)}, len(data)+1, 0)
-	if err != nil {
-		return "", false
-	}
-	return sni, true
-}
-
 type tlsPeekConn struct {
 	net.Conn
 	remaining int
@@ -124,18 +113,6 @@ func (c *tlsPeekConn) Read(p []byte) (int, error) {
 func (c *tlsPeekConn) Write(p []byte) (int, error) {
 	return len(p), nil
 }
-
-type bytesConn struct {
-	*bytes.Reader
-}
-
-func (b *bytesConn) Write(p []byte) (int, error)      { return len(p), nil }
-func (b *bytesConn) Close() error                     { return nil }
-func (b *bytesConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
-func (b *bytesConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
-func (b *bytesConn) SetDeadline(time.Time) error      { return nil }
-func (b *bytesConn) SetReadDeadline(time.Time) error  { return nil }
-func (b *bytesConn) SetWriteDeadline(time.Time) error { return nil }
 
 // normalizeWireHostname validates a non-empty ASCII DNS hostname (no trailing
 // dot, no IP literals) and returns its lowercase form.

@@ -264,6 +264,12 @@ func (m *GuestForwardManager) validateSpec(spec ForwardSpec) (ForwardSpec, netip
 
 // Add registers a new dynamic user Guest->Host forward.
 func (m *GuestForwardManager) Add(spec ForwardSpec) (ForwardSpec, error) {
+	return m.AddWithReserved(spec, nil)
+}
+
+// AddWithReserved registers a new dynamic user Guest->Host forward while
+// avoiding any ID collision with reservedIDs (e.g. active Host->Guest IDs).
+func (m *GuestForwardManager) AddWithReserved(spec ForwardSpec, reservedIDs map[string]struct{}) (ForwardSpec, error) {
 	norm, ip, err := m.validateSpec(spec)
 	if err != nil {
 		return ForwardSpec{}, err
@@ -277,13 +283,22 @@ func (m *GuestForwardManager) Add(spec ForwardSpec) (ForwardSpec, error) {
 	if norm.ID == "" {
 		for {
 			cand := fmt.Sprintf("gfwd-%d", m.nextID.Add(1))
-			if _, exists := m.byID[cand]; !exists {
-				norm.ID = cand
-				break
+			if _, exists := m.byID[cand]; exists {
+				continue
 			}
+			if _, reserved := reservedIDs[cand]; reserved {
+				continue
+			}
+			norm.ID = cand
+			break
 		}
-	} else if _, exists := m.byID[norm.ID]; exists {
-		return ForwardSpec{}, fmt.Errorf("%w: %q", ErrForwardIDExists, norm.ID)
+	} else {
+		if _, exists := m.byID[norm.ID]; exists {
+			return ForwardSpec{}, fmt.Errorf("%w: %q", ErrForwardIDExists, norm.ID)
+		}
+		if _, reserved := reservedIDs[norm.ID]; reserved {
+			return ForwardSpec{}, fmt.Errorf("%w: %q", ErrForwardIDExists, norm.ID)
+		}
 	}
 
 	key := guestFwdKey{ip: ip, port: norm.GuestPort}
@@ -300,6 +315,18 @@ func (m *GuestForwardManager) Add(spec ForwardSpec) (ForwardSpec, error) {
 	m.byID[norm.ID] = entry
 	m.byEndpoint[key] = entry
 	return norm, nil
+}
+
+// OwnsVirtualIP reports whether ip is currently owned by InternalSMB or an
+// active user Guest->Host forward.
+func (m *GuestForwardManager) OwnsVirtualIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if m.smbSpec != nil && ip == m.smbIP {
+		return true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ipRefCount[ip] > 0
 }
 
 // Remove deletes a user Guest->Host forward by ID and immediately closes its active connections.
@@ -323,34 +350,59 @@ func (m *GuestForwardManager) Remove(id string) error {
 	return nil
 }
 
-// ValidateReconcile checks all desired Guest->Host specs for validity and
-// duplicates without mutating manager state.
-func (m *GuestForwardManager) ValidateReconcile(desired []ForwardSpec) error {
-	seenEP := make(map[guestFwdKey]struct{}, len(desired))
-	seenID := make(map[string]struct{}, len(desired))
-	for i, raw := range desired {
-		norm, ip, err := m.validateSpec(raw)
-		if err != nil {
-			return fmt.Errorf("forwards[%d]: %w", i, err)
-		}
-		key := guestFwdKey{ip: ip, port: norm.GuestPort}
-		if _, dup := seenEP[key]; dup {
-			return fmt.Errorf("forwards[%d]: duplicate guest endpoint %s:%d", i, ip, norm.GuestPort)
-		}
-		seenEP[key] = struct{}{}
-		if norm.ID != "" {
-			if _, dup := seenID[norm.ID]; dup {
-				return fmt.Errorf("forwards[%d]: duplicate forward id %q", i, norm.ID)
-			}
-			seenID[norm.ID] = struct{}{}
-		}
-	}
-	return nil
+// StagedGuestReconcile holds staged Guest->Host forward entries and newly added
+// NIC addresses ready for atomic Commit() or clean Rollback().
+type StagedGuestReconcile struct {
+	mgr          *GuestForwardManager
+	nextByID     map[string]*activeGuestForward
+	nextByEP     map[guestFwdKey]*activeGuestForward
+	nextRefCount map[netip.Addr]int
+	addedIPs     []netip.Addr
+	removedIPs   []netip.Addr
+	toClose      []*activeGuestForward
 }
 
-// Reconcile atomically replaces the active user Guest->Host forwards with desired,
-// keeping unchanged forwards (and their active connections) alive and closing removed ones.
-func (m *GuestForwardManager) Reconcile(desired []ForwardSpec) ([]ForwardSpec, error) {
+// Rollback removes any NIC virtual IPs added during staging without touching
+// active Guest->Host forwards.
+func (s *StagedGuestReconcile) Rollback() {
+	if s == nil {
+		return
+	}
+	for _, ip := range s.addedIPs {
+		s.mgr.removeNICAddr(ip)
+	}
+	s.addedIPs = nil
+}
+
+// Commit swaps the active Guest->Host forward maps, removes unused NIC IPs, and
+// closes connections belonging to removed forwards.
+func (s *StagedGuestReconcile) Commit() []ForwardSpec {
+	if s == nil {
+		return nil
+	}
+	s.mgr.mu.Lock()
+	for _, oldIP := range s.removedIPs {
+		s.mgr.removeNICAddr(oldIP)
+	}
+	s.mgr.byID = s.nextByID
+	s.mgr.byEndpoint = s.nextByEP
+	s.mgr.ipRefCount = s.nextRefCount
+	out := s.mgr.listLocked()
+	s.mgr.mu.Unlock()
+
+	for _, old := range s.toClose {
+		old.closeAll()
+	}
+	s.addedIPs = nil
+	s.removedIPs = nil
+	s.toClose = nil
+	return out
+}
+
+// StageReconcile validates desired Guest->Host forwards, stages any new NIC
+// virtual IPs, and returns a StagedGuestReconcile that must be finalized with
+// either Commit() or Rollback().
+func (m *GuestForwardManager) StageReconcile(desired []ForwardSpec, reservedIDs map[string]struct{}) (*StagedGuestReconcile, error) {
 	type validated struct {
 		spec ForwardSpec
 		ip   netip.Addr
@@ -373,14 +425,17 @@ func (m *GuestForwardManager) Reconcile(desired []ForwardSpec) ([]ForwardSpec, e
 			if _, dup := seenID[norm.ID]; dup {
 				return nil, fmt.Errorf("forwards[%d]: duplicate forward id %q", i, norm.ID)
 			}
+			if _, res := reservedIDs[norm.ID]; res {
+				return nil, fmt.Errorf("forwards[%d]: duplicate forward id %q", i, norm.ID)
+			}
 			seenID[norm.ID] = struct{}{}
 		}
 		parsed = append(parsed, validated{spec: norm, ip: ip, key: key})
 	}
 
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.closed {
-		m.mu.Unlock()
 		return nil, errors.New("guest forward manager closed")
 	}
 
@@ -394,13 +449,22 @@ func (m *GuestForwardManager) Reconcile(desired []ForwardSpec) ([]ForwardSpec, e
 		v := &parsed[i]
 		if existing, ok := m.byEndpoint[v.key]; ok &&
 			existing.spec.HostAddr == v.spec.HostAddr &&
-			existing.spec.HostPort == v.spec.HostPort &&
-			(v.spec.ID == "" || v.spec.ID == existing.spec.ID) {
-			keep[existing] = struct{}{}
-			nextByID[existing.spec.ID] = existing
-			nextByEP[v.key] = existing
-			nextRefCount[v.ip]++
-			continue
+			existing.spec.HostPort == v.spec.HostPort {
+			reusable := false
+			if v.spec.ID != "" {
+				reusable = v.spec.ID == existing.spec.ID
+			} else {
+				_, inReserved := reservedIDs[existing.spec.ID]
+				_, inSeen := seenID[existing.spec.ID]
+				reusable = !inReserved && !inSeen
+			}
+			if reusable {
+				keep[existing] = struct{}{}
+				nextByID[existing.spec.ID] = existing
+				nextByEP[v.key] = existing
+				nextRefCount[v.ip]++
+				continue
+			}
 		}
 		id := v.spec.ID
 		if id == "" {
@@ -410,6 +474,9 @@ func (m *GuestForwardManager) Reconcile(desired []ForwardSpec) ([]ForwardSpec, e
 					continue
 				}
 				if _, used := seenID[cand]; used {
+					continue
+				}
+				if _, used := reservedIDs[cand]; used {
 					continue
 				}
 				id = cand
@@ -422,7 +489,6 @@ func (m *GuestForwardManager) Reconcile(desired []ForwardSpec) ([]ForwardSpec, e
 				for _, rollbackIP := range addedIPs {
 					m.removeNICAddr(rollbackIP)
 				}
-				m.mu.Unlock()
 				return nil, err
 			}
 			addedIPs = append(addedIPs, v.ip)
@@ -439,22 +505,22 @@ func (m *GuestForwardManager) Reconcile(desired []ForwardSpec) ([]ForwardSpec, e
 			toClose = append(toClose, old)
 		}
 	}
+	var removedIPs []netip.Addr
 	for oldIP := range m.ipRefCount {
 		if nextRefCount[oldIP] == 0 {
-			m.removeNICAddr(oldIP)
+			removedIPs = append(removedIPs, oldIP)
 		}
 	}
-	m.byID = nextByID
-	m.byEndpoint = nextByEP
-	m.ipRefCount = nextRefCount
 
-	out := m.listLocked()
-	m.mu.Unlock()
-
-	for _, old := range toClose {
-		old.closeAll()
-	}
-	return out, nil
+	return &StagedGuestReconcile{
+		mgr:          m,
+		nextByID:     nextByID,
+		nextByEP:     nextByEP,
+		nextRefCount: nextRefCount,
+		addedIPs:     addedIPs,
+		removedIPs:   removedIPs,
+		toClose:      toClose,
+	}, nil
 }
 
 // List returns active user Guest->Host forwards sorted by ID (never includes InternalSMB).
@@ -471,13 +537,6 @@ func (m *GuestForwardManager) listLocked() []ForwardSpec {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
-}
-
-// IsActiveIP reports whether ip is currently bound as a user Guest->Host forward virtual IP.
-func (m *GuestForwardManager) IsActiveIP(ip netip.Addr) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.ipRefCount[ip.Unmap()] > 0
 }
 
 // CloseAll shuts down all active user Guest->Host forwards.

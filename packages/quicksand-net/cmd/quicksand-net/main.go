@@ -20,9 +20,9 @@ const maxStdinConfigBytes = netstack.MaxPolicyJSONBytes + (1 << 20) // 4 MiB pol
 
 type readyPayload struct {
 	ProtocolVersion int                    `json:"protocol_version"`
-	QemuNetwork     string                 `json:"qemu_network"` // "unix" or "tcp"
-	QemuAddr        string                 `json:"qemu_addr"`    // socket path or "127.0.0.1:port"
-	ControlAddr     string                 `json:"control_addr"` // "127.0.0.1:port"
+	QemuNetwork     string                 `json:"qemu_network,omitempty"` // "unix" or "tcp"
+	QemuAddr        string                 `json:"qemu_addr,omitempty"`    // socket path or "127.0.0.1:port"
+	ControlAddr     string                 `json:"control_addr,omitempty"` // "127.0.0.1:port"
 	InternalIngress []netstack.ForwardSpec `json:"internal_ingress,omitempty"`
 	Forwards        []netstack.ForwardSpec `json:"forwards,omitempty"`
 }
@@ -48,54 +48,47 @@ func readBoundedLine(br *bufio.Reader, maxBytes int) ([]byte, error) {
 	}
 }
 
-func main() {
-	configPath := flag.String("config", "", "path to JSON configuration file (or '-' to read a single JSON line from stdin)")
-	flag.Parse()
-
-	if *configPath == "" {
-		fmt.Fprintln(os.Stderr, "usage: quicksand-net -config <path|->")
-		os.Exit(2)
-	}
-
+func run(configPath string) error {
 	var raw []byte
 	var err error
 	var stdinWatcher io.Reader
-	if *configPath == "-" {
+	if configPath == "-" {
 		// Read one newline-terminated JSON object from stdin so secrets such as
 		// control_token never touch disk, while keeping the same buffered reader
 		// open for parent-death EOF detection below.
 		br := bufio.NewReader(os.Stdin)
 		raw, err = readBoundedLine(br, maxStdinConfigBytes)
 		if err != nil {
-			log.Fatalf("quicksand-net: read stdin config: %v", err)
+			return fmt.Errorf("read stdin config: %w", err)
 		}
 		stdinWatcher = br
 	} else {
-		raw, err = os.ReadFile(*configPath)
+		raw, err = os.ReadFile(configPath)
 		if err != nil {
-			log.Fatalf("quicksand-net: read config: %v", err)
+			return fmt.Errorf("read config: %w", err)
 		}
 	}
 
 	var cfg netstack.Config
 	if err := netstack.DecodeStrictJSON(bytes.NewReader(raw), &cfg); err != nil {
-		log.Fatalf("quicksand-net: parse config: %v", err)
+		return fmt.Errorf("parse config: %w", err)
 	}
 
 	// Register signal handling before StartEngine binds the QEMU Unix socket so
 	// SIGTERM/SIGINT during startup still runs defer eng.Close() and unlinks it.
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 
 	eng, err := netstack.StartEngine(cfg, netstack.EngineOptions{})
 	if err != nil {
-		log.Fatalf("quicksand-net: start engine: %v", err)
+		return fmt.Errorf("start engine: %w", err)
 	}
 	defer eng.Close()
 
 	select {
 	case <-sigCh:
-		return
+		return nil
 	default:
 	}
 
@@ -103,15 +96,19 @@ func main() {
 	// stream socket and control HTTP server are bound before spawning QEMU.
 	ready := readyPayload{
 		ProtocolVersion: netstack.ProtocolVersion,
-		QemuNetwork:     eng.Link.Addr().Network(),
-		QemuAddr:        eng.Link.Addr().String(),
-		ControlAddr:     eng.Control.Addr(),
 		InternalIngress: eng.Ingress.InternalList(),
 		Forwards:        eng.ListForwards(),
 	}
+	if eng.Link != nil {
+		ready.QemuNetwork = eng.Link.Addr().Network()
+		ready.QemuAddr = eng.Link.Addr().String()
+	}
+	if eng.Control != nil {
+		ready.ControlAddr = eng.Control.Addr()
+	}
 	line, err := json.Marshal(ready)
 	if err != nil {
-		log.Fatalf("quicksand-net: marshal ready: %v", err)
+		return fmt.Errorf("marshal ready: %w", err)
 	}
 	fmt.Println(string(line))
 
@@ -137,5 +134,20 @@ func main() {
 	case <-sigCh:
 	case <-stdinEOF:
 	case <-linkDone:
+	}
+	return nil
+}
+
+func main() {
+	configPath := flag.String("config", "", "path to JSON configuration file (or '-' to read a single JSON line from stdin)")
+	flag.Parse()
+
+	if *configPath == "" {
+		fmt.Fprintln(os.Stderr, "usage: quicksand-net -config <path|->")
+		os.Exit(2)
+	}
+	if err := run(*configPath); err != nil {
+		log.Printf("quicksand-net: %v", err)
+		os.Exit(1)
 	}
 }

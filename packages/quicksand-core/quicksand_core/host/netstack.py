@@ -661,6 +661,7 @@ class HostNetStack:
         self._control_lock = asyncio.Lock()
         self._generation = 1
         self._forwards: tuple[ForwardBinding, ...] = ()
+        self._rule_tokens: list[object] = [object() for _ in self._policy.rules]
         self._needs_sync = False
 
     @property
@@ -764,14 +765,38 @@ class HostNetStack:
         self._require_client().authorize_qemu_peer(pid, timeout=timeout)
 
     def _adopt_snapshot(
-        self, snap: NetStackSnapshot, *, preferred_policy: NetworkPolicy | None = None
+        self,
+        snap: NetStackSnapshot,
+        *,
+        preferred_policy: NetworkPolicy | None = None,
+        rule_tokens: Sequence[object] | None = None,
     ) -> NetStackSnapshot:
-        candidate = preferred_policy if preferred_policy is not None else self._policy
+        was_unsynced = self._needs_sync
+        prev_policy = self._policy
+        prev_generation = self._generation
+        candidate = preferred_policy if preferred_policy is not None else prev_policy
         adopted_policy = candidate if _policy_equivalent(candidate, snap.policy) else snap.policy
         self._policy = adopted_policy
         self._generation = snap.generation
         self._forwards = snap.forwards
         self._needs_sync = False
+        if (
+            rule_tokens is not None
+            and adopted_policy is preferred_policy
+            and len(rule_tokens) == len(adopted_policy.rules)
+        ):
+            self._rule_tokens = list(rule_tokens)
+        elif (
+            preferred_policy is None
+            and not was_unsynced
+            and snap.generation == prev_generation
+            and adopted_policy is prev_policy
+            and len(self._rule_tokens) == len(adopted_policy.rules)
+        ):
+            # Read-only refresh observed unchanged sidecar state; keep active scoped tokens.
+            pass
+        else:
+            self._rule_tokens = [object() for _ in adopted_policy.rules]
         return NetStackSnapshot(
             generation=self._generation,
             policy=self._policy,
@@ -805,18 +830,21 @@ class HostNetStack:
         policy: NetworkPolicy,
         *,
         forwards: Sequence[Forward] | None = None,
+        rule_tokens: Sequence[object] | None = None,
     ) -> NetStackSnapshot:
         next_gen = self._generation + 1
         try:
             snap = await self._require_client().put_state(
                 policy, generation=next_gen, forwards=forwards
             )
-        except NetStackHTTPError:
+        except NetStackHTTPError as exc:
+            if exc.status_code == 409 or exc.status_code >= 500:
+                self._needs_sync = True
             raise
         except BaseException:
             self._needs_sync = True
             raise
-        return self._adopt_snapshot(snap, preferred_policy=policy)
+        return self._adopt_snapshot(snap, preferred_policy=policy, rule_tokens=rule_tokens)
 
     async def update_policy(self, policy: NetworkPolicy) -> NetworkPolicy:
         """Atomically replace active firewall policy (egress + ingress) on ``quicksand-net``."""
@@ -837,6 +865,59 @@ class HostNetStack:
             snap = await self._put_state_locked(updated)
             return snap.policy
 
+    async def prepend_rule(self, rule: Egress | Ingress) -> object:
+        """Prepend *rule* at index 0 and return an occurrence token for scoped removal."""
+        async with self._control_lock:
+            await self._sync_if_needed_locked()
+            token = object()
+            updated = self._policy.model_copy(update={"rules": (rule, *self._policy.rules)})
+            await self._put_state_locked(updated, rule_tokens=[token, *self._rule_tokens])
+            return token
+
+    async def remove_rule(self, rule: Egress | Ingress) -> None:
+        """Remove the first occurrence of *rule* by value (raises ``ValueError`` if absent)."""
+        async with self._control_lock:
+            await self._sync_if_needed_locked()
+            rules = list(self._policy.rules)
+            tokens = list(self._rule_tokens)
+            try:
+                idx = rules.index(rule)
+            except ValueError as exc:
+                raise ValueError(f"Rule is not present in policy: {rule!r}") from exc
+            rules.pop(idx)
+            tokens.pop(idx)
+            updated = self._policy.model_copy(update={"rules": tuple(rules)})
+            await self._put_state_locked(updated, rule_tokens=tokens)
+
+    async def remove_rule_token(self, token: object) -> bool:
+        """Remove the specific rule occurrence identified by *token* (no-op if gone)."""
+        async with self._control_lock:
+            await self._sync_if_needed_locked()
+            try:
+                idx = self._rule_tokens.index(token)
+            except ValueError:
+                return False
+            rules = list(self._policy.rules)
+            tokens = list(self._rule_tokens)
+            rules.pop(idx)
+            tokens.pop(idx)
+            updated = self._policy.model_copy(update={"rules": tuple(rules)})
+            await self._put_state_locked(updated, rule_tokens=tokens)
+            return True
+
+    async def clear_rules(self, rule_type: type[Egress] | type[Ingress]) -> None:
+        """Remove all rules of *rule_type* while preserving all other rule occurrences."""
+        async with self._control_lock:
+            await self._sync_if_needed_locked()
+            kept_rules: list[Egress | Ingress] = []
+            kept_tokens: list[object] = []
+            for r, tok in zip(self._policy.rules, self._rule_tokens, strict=True):
+                if not isinstance(r, rule_type):
+                    kept_rules.append(r)
+                    kept_tokens.append(tok)
+            updated = self._policy.model_copy(update={"rules": tuple(kept_rules)})
+            await self._put_state_locked(updated, rule_tokens=kept_tokens)
+
     async def add_forward(self, forward: Forward) -> ForwardBinding:
         """Add a single host <-> guest port forward at runtime."""
         async with self._control_lock:
@@ -844,7 +925,9 @@ class HostNetStack:
             self._warn_open_forward(forward, self._policy)
             try:
                 binding = await self._require_client().add_forward(forward)
-            except NetStackHTTPError:
+            except NetStackHTTPError as exc:
+                if exc.status_code >= 500:
+                    self._needs_sync = True
                 raise
             except BaseException:
                 self._needs_sync = True
@@ -868,6 +951,8 @@ class HostNetStack:
                 if exc.status_code == 404:
                     self._forwards = tuple(f for f in self._forwards if f.id != rid)
                     raise KeyError(rid) from exc
+                if exc.status_code >= 500:
+                    self._needs_sync = True
                 raise
             except BaseException:
                 self._needs_sync = True
@@ -878,7 +963,7 @@ class HostNetStack:
         """Atomically close all user forwards (preserving internal SMB/agent channels)."""
         async with self._control_lock:
             await self._sync_if_needed_locked()
-            await self._put_state_locked(self._policy, forwards=())
+            await self._put_state_locked(self._policy, forwards=(), rule_tokens=self._rule_tokens)
 
     async def list_forwards(self) -> list[ForwardBinding]:
         """List active user forwards from ``quicksand-net``."""

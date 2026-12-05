@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -168,10 +169,10 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 
-	dialCtx := opts.DialContext
-	if dialCtx == nil {
-		d := &net.Dialer{Timeout: defaultDialTimeout, KeepAlive: 30_000_000_000}
-		dialCtx = d.DialContext
+	guestDialCtx := opts.DialContext
+	if guestDialCtx == nil {
+		d := &net.Dialer{Timeout: defaultDialTimeout, KeepAlive: 30 * time.Second}
+		guestDialCtx = d.DialContext
 	}
 
 	guestForwards, err := NewGuestForwardManager(
@@ -182,7 +183,7 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 		dnsIP,
 		cfg.InternalSMB,
 		policy,
-		dialCtx,
+		guestDialCtx,
 		defaultDialTimeout,
 		cfg.MaxGuestFwdFlows,
 		DefaultMaxSMBFwdFlows,
@@ -202,12 +203,14 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 		return nil, fmt.Errorf("start DNS server: %w", err)
 	}
 
+	// Pass raw opts.DialContext (nil in production) so EgressHandler uses Go's
+	// stdlib net.Dialer{ControlContext} with native Happy Eyeballs in production.
 	egress := NewEgressHandler(
 		policy,
 		fakeIP,
 		guestForwards,
 		guestIP,
-		dialCtx,
+		opts.DialContext,
 		opts.Resolver,
 		cfg.MaxTCPEgressFlows,
 		cfg.MaxUDPEgressFlows,
@@ -238,22 +241,13 @@ func StartEngine(cfg Config, opts EngineOptions) (*Engine, error) {
 	}
 
 	if len(cfg.Forwards) > 0 {
-		h2g, g2h, err := splitForwards(cfg.Forwards)
+		stagedIngress, stagedGuest, err := stageForwards(ingress, guestForwards, cfg.Forwards)
 		if err != nil {
 			eng.Close()
 			return nil, err
 		}
-		staged, err := ingress.StageReconcile(h2g)
-		if err != nil {
-			eng.Close()
-			return nil, err
-		}
-		if _, err := guestForwards.Reconcile(g2h); err != nil {
-			staged.Rollback()
-			eng.Close()
-			return nil, err
-		}
-		staged.Commit()
+		stagedGuest.Commit()
+		stagedIngress.Commit()
 	}
 
 	if cfg.ControlListen != "" && cfg.ControlListen != "none" {
@@ -297,8 +291,8 @@ func (e *Engine) ApplyPolicy(cfg PolicyConfig) error {
 }
 
 // ApplyState performs an atomic 2-phase update of firewall policy and (when
-// update.Forwards != nil) desired user forwards. If any validation or socket
-// bind fails, no policy or forward state is mutated.
+// update.Forwards != nil) desired user forwards. If any validation, socket
+// bind, or NIC address registration fails, no policy or forward state is mutated.
 func (e *Engine) ApplyState(update StateUpdate) (StateSnapshot, error) {
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
@@ -309,33 +303,22 @@ func (e *Engine) ApplyState(update StateUpdate) (StateSnapshot, error) {
 	}
 
 	var stagedIngress *StagedIngressReconcile
-	var g2h []ForwardSpec
+	var stagedGuest *StagedGuestReconcile
 	if update.Forwards != nil {
-		var h2g []ForwardSpec
-		h2g, g2h, err = splitForwards(*update.Forwards)
-		if err != nil {
-			return StateSnapshot{}, err
-		}
-		if err := e.GuestForwards.ValidateReconcile(g2h); err != nil {
-			return StateSnapshot{}, err
-		}
-		stagedIngress, err = e.Ingress.StageReconcile(h2g)
+		stagedIngress, stagedGuest, err = stageForwards(e.Ingress, e.GuestForwards, *update.Forwards)
 		if err != nil {
 			return StateSnapshot{}, err
 		}
 	}
 
 	if err := e.Policy.Commit(prepPolicy); err != nil {
+		stagedGuest.Rollback()
 		stagedIngress.Rollback()
 		return StateSnapshot{}, err
 	}
 
 	if update.Forwards != nil {
-		if _, err := e.GuestForwards.Reconcile(g2h); err != nil {
-			// Should be unreachable after ValidateReconcile unless NIC address add failed.
-			stagedIngress.Rollback()
-			return StateSnapshot{}, err
-		}
+		stagedGuest.Commit()
 		stagedIngress.Commit()
 	}
 
@@ -355,14 +338,31 @@ func (e *Engine) AddForward(spec ForwardSpec) (ForwardSpec, error) {
 	}
 	spec.Direction = dir
 
-	if spec.ID != "" && e.hasForwardIDLocked(spec.ID) {
-		return ForwardSpec{}, fmt.Errorf("%w: %q", ErrForwardIDExists, spec.ID)
+	reservedIDs := e.allForwardIDsLocked()
+	if spec.ID != "" {
+		if _, exists := reservedIDs[spec.ID]; exists {
+			return ForwardSpec{}, fmt.Errorf("%w: %q", ErrForwardIDExists, spec.ID)
+		}
 	}
 
 	if dir == ForwardGuestToHost {
-		return e.GuestForwards.Add(spec)
+		_, ip, err := e.GuestForwards.validateSpec(spec)
+		if err != nil {
+			return ForwardSpec{}, err
+		}
+		if e.Ingress.HasGuestIP(ip) {
+			return ForwardSpec{}, fmt.Errorf("guest_address %s is already used by a host_to_guest forward", ip)
+		}
+		return e.GuestForwards.AddWithReserved(spec, reservedIDs)
 	}
-	return e.Ingress.Add(spec)
+	_, _, guestIP, err := e.Ingress.normalizeSpec(spec)
+	if err != nil {
+		return ForwardSpec{}, err
+	}
+	if e.GuestForwards.OwnsVirtualIP(guestIP) {
+		return ForwardSpec{}, fmt.Errorf("guest_address %s is already used by a guest_to_host or internal forward", guestIP)
+	}
+	return e.Ingress.AddWithReserved(spec, reservedIDs)
 }
 
 // RemoveForward removes a user forward (either direction) by ID.
@@ -395,13 +395,13 @@ func (e *Engine) listForwardsLocked() []ForwardSpec {
 	return out
 }
 
-func (e *Engine) hasForwardIDLocked(id string) bool {
-	for _, f := range e.listForwardsLocked() {
-		if f.ID == id {
-			return true
-		}
+func (e *Engine) allForwardIDsLocked() map[string]struct{} {
+	all := e.listForwardsLocked()
+	ids := make(map[string]struct{}, len(all))
+	for _, f := range all {
+		ids[f.ID] = struct{}{}
 	}
-	return false
+	return ids
 }
 
 // Close shuts down every subsystem cleanly.
@@ -446,6 +446,59 @@ func normalizeForwardDirection(raw string) (string, error) {
 		return "", fmt.Errorf("invalid forward direction %q: expected %q or %q", raw, ForwardHostToGuest, ForwardGuestToHost)
 	}
 	return dir, nil
+}
+
+func stageForwards(
+	ingress *IngressManager,
+	guestForwards *GuestForwardManager,
+	forwards []ForwardSpec,
+) (*StagedIngressReconcile, *StagedGuestReconcile, error) {
+	h2g, g2h, err := splitForwards(forwards)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Validate cross-direction guest-IP disjointness before binding any host sockets.
+	h2gGuestIPs := make(map[netip.Addr]struct{}, len(h2g))
+	for i, f := range h2g {
+		_, _, guestIP, err := ingress.normalizeSpec(f)
+		if err != nil {
+			return nil, nil, fmt.Errorf("forwards[%d]: %w", i, err)
+		}
+		if guestForwards.smbSpec != nil && guestIP == guestForwards.smbIP {
+			return nil, nil, fmt.Errorf("forwards[%d]: guest_address %s is reserved for internal SMB", i, guestIP)
+		}
+		h2gGuestIPs[guestIP] = struct{}{}
+	}
+	reservedForH2G := make(map[string]struct{}, len(g2h))
+	for i, f := range g2h {
+		_, ip, err := guestForwards.validateSpec(f)
+		if err != nil {
+			return nil, nil, fmt.Errorf("forwards[%d]: %w", i, err)
+		}
+		if _, clash := h2gGuestIPs[ip]; clash {
+			return nil, nil, fmt.Errorf("forwards[%d]: guest_address %s cannot be shared by both host_to_guest and guest_to_host forwards", i, ip)
+		}
+		if f.ID != "" {
+			reservedForH2G[f.ID] = struct{}{}
+		}
+	}
+
+	stagedIngress, err := ingress.StageReconcile(h2g, reservedForH2G)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	reservedForG2H := make(map[string]struct{}, len(stagedIngress.nextByID))
+	for id := range stagedIngress.nextByID {
+		reservedForG2H[id] = struct{}{}
+	}
+	stagedGuest, err := guestForwards.StageReconcile(g2h, reservedForG2H)
+	if err != nil {
+		stagedIngress.Rollback()
+		return nil, nil, err
+	}
+	return stagedIngress, stagedGuest, nil
 }
 
 func splitForwards(forwards []ForwardSpec) (h2g []ForwardSpec, g2h []ForwardSpec, err error) {

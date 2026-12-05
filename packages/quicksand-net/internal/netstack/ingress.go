@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"sort"
@@ -19,11 +18,10 @@ import (
 )
 
 const (
-	ingressDialTimeout  = 10 * time.Second
-	ingressUDPIdle      = 30 * time.Second
-	maxIngressUDPSess   = 256
-	maxIngressTCPConns  = 512
-	ingressUDPOOBBuffer = 256
+	ingressDialTimeout = 10 * time.Second
+	ingressUDPIdle     = 30 * time.Second
+	maxIngressUDPSess  = 256
+	maxIngressTCPConns = 512
 )
 
 var (
@@ -34,28 +32,55 @@ var (
 type activeIngressTCPConn struct {
 	remoteIP  netip.Addr
 	guestPort uint16
+	cancel    context.CancelFunc
+
+	mu        sync.Mutex
+	closed    bool
 	hostConn  net.Conn
 	guestConn net.Conn
-	cancel    context.CancelFunc
-	closed    atomic.Bool
+}
+
+func (c *activeIngressTCPConn) attachGuestConn(gc net.Conn) bool {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return false
+	}
+	c.guestConn = gc
+	c.mu.Unlock()
+	return true
 }
 
 func (c *activeIngressTCPConn) close() {
-	if !c.closed.CompareAndSwap(false, true) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
 		return
 	}
+	c.closed = true
+	hc := c.hostConn
+	gc := c.guestConn
+	c.mu.Unlock()
+
 	if c.cancel != nil {
 		c.cancel()
 	}
-	if c.hostConn != nil {
-		_ = c.hostConn.Close()
+	if hc != nil {
+		_ = hc.Close()
 	}
-	if c.guestConn != nil {
-		_ = c.guestConn.Close()
+	if gc != nil {
+		_ = gc.Close()
 	}
 }
 
+type ingressUDPSessionKey struct {
+	peer      netip.AddrPort
+	localAddr netip.Addr
+	ifIndex   uint32
+}
+
 type ingressUDPSession struct {
+	key       ingressUDPSessionKey
 	peer      netip.AddrPort
 	remoteIP  netip.Addr
 	guestPort uint16
@@ -89,7 +114,7 @@ type activeIngressForward struct {
 	mu          sync.Mutex
 	closed      bool
 	tcpConns    map[*activeIngressTCPConn]struct{}
-	udpSessions map[netip.AddrPort]*ingressUDPSession
+	udpSessions map[ingressUDPSessionKey]*ingressUDPSession
 	wg          sync.WaitGroup
 }
 
@@ -258,6 +283,12 @@ func (m *IngressManager) InternalList() []ForwardSpec {
 
 // Add binds and starts a user Host->Guest forward.
 func (m *IngressManager) Add(spec ForwardSpec) (ForwardSpec, error) {
+	return m.AddWithReserved(spec, nil)
+}
+
+// AddWithReserved binds and starts a user Host->Guest forward while avoiding
+// any ID collision with reservedIDs (e.g. active Guest->Host forward IDs).
+func (m *IngressManager) AddWithReserved(spec ForwardSpec, reservedIDs map[string]struct{}) (ForwardSpec, error) {
 	if err := ValidateForwardID(spec.ID); err != nil {
 		return ForwardSpec{}, err
 	}
@@ -268,6 +299,10 @@ func (m *IngressManager) Add(spec ForwardSpec) (ForwardSpec, error) {
 	}
 	if spec.ID != "" {
 		if _, exists := m.userByID[spec.ID]; exists {
+			m.mu.Unlock()
+			return ForwardSpec{}, fmt.Errorf("%w: %q", ErrForwardIDExists, spec.ID)
+		}
+		if _, reserved := reservedIDs[spec.ID]; reserved {
 			m.mu.Unlock()
 			return ForwardSpec{}, fmt.Errorf("%w: %q", ErrForwardIDExists, spec.ID)
 		}
@@ -288,21 +323,50 @@ func (m *IngressManager) Add(spec ForwardSpec) (ForwardSpec, error) {
 	if entry.spec.ID == "" {
 		for {
 			cand := fmt.Sprintf("hfwd-%d", m.nextID.Add(1))
-			if _, exists := m.userByID[cand]; !exists {
-				entry.spec.ID = cand
-				break
+			if _, exists := m.userByID[cand]; exists {
+				continue
 			}
+			if _, reserved := reservedIDs[cand]; reserved {
+				continue
+			}
+			entry.spec.ID = cand
+			break
 		}
-	} else if _, exists := m.userByID[entry.spec.ID]; exists {
-		m.mu.Unlock()
-		entry.close()
-		return ForwardSpec{}, fmt.Errorf("%w: %q", ErrForwardIDExists, entry.spec.ID)
+	} else {
+		if _, exists := m.userByID[entry.spec.ID]; exists {
+			m.mu.Unlock()
+			entry.close()
+			return ForwardSpec{}, fmt.Errorf("%w: %q", ErrForwardIDExists, entry.spec.ID)
+		}
+		if _, reserved := reservedIDs[entry.spec.ID]; reserved {
+			m.mu.Unlock()
+			entry.close()
+			return ForwardSpec{}, fmt.Errorf("%w: %q", ErrForwardIDExists, entry.spec.ID)
+		}
 	}
 	m.userByID[entry.spec.ID] = entry
 	m.mu.Unlock()
 
 	m.startLoops(entry)
 	return entry.spec, nil
+}
+
+// HasGuestIP reports whether any active user or internal Host->Guest forward targets ip.
+func (m *IngressManager) HasGuestIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, f := range m.userByID {
+		if f.guestIP == ip {
+			return true
+		}
+	}
+	for _, f := range m.internalEntries {
+		if f.guestIP == ip {
+			return true
+		}
+	}
+	return false
 }
 
 // Remove closes and unregisters a user Host->Guest forward by ID.
@@ -324,7 +388,7 @@ func (m *IngressManager) Remove(id string) error {
 // converge to desired while preserving unchanged active forwards (and their
 // bound ephemeral ports and active connections). Must be followed by either
 // Commit() or Rollback().
-func (m *IngressManager) StageReconcile(desired []ForwardSpec) (*StagedIngressReconcile, error) {
+func (m *IngressManager) StageReconcile(desired []ForwardSpec, reservedIDs map[string]struct{}) (*StagedIngressReconcile, error) {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -338,9 +402,38 @@ func (m *IngressManager) StageReconcile(desired []ForwardSpec) (*StagedIngressRe
 	}
 	m.mu.Unlock()
 
-	used := make(map[*activeIngressForward]struct{})
-	nextByID := make(map[string]*activeIngressForward, len(desired))
+	// Pre-validate all specs and collect explicit IDs before matching anonymous
+	// entries so an anonymous entry never reuses an ID explicitly claimed later
+	// in desired or in reservedIDs.
+	type parsedSpec struct {
+		norm    ForwardSpec
+		hostIP  netip.Addr
+		guestIP netip.Addr
+	}
+	parsed := make([]parsedSpec, 0, len(desired))
 	seenIDs := make(map[string]struct{}, len(desired))
+	for i, raw := range desired {
+		if err := ValidateForwardID(raw.ID); err != nil {
+			return nil, fmt.Errorf("forwards[%d]: %w", i, err)
+		}
+		if raw.ID != "" {
+			if _, dup := seenIDs[raw.ID]; dup {
+				return nil, fmt.Errorf("forwards[%d]: duplicate forward id %q", i, raw.ID)
+			}
+			if _, res := reservedIDs[raw.ID]; res {
+				return nil, fmt.Errorf("forwards[%d]: duplicate forward id %q", i, raw.ID)
+			}
+			seenIDs[raw.ID] = struct{}{}
+		}
+		norm, hostIP, guestIP, err := m.normalizeSpec(raw)
+		if err != nil {
+			return nil, fmt.Errorf("forwards[%d]: %w", i, err)
+		}
+		parsed = append(parsed, parsedSpec{norm: norm, hostIP: hostIP, guestIP: guestIP})
+	}
+
+	used := make(map[*activeIngressForward]struct{})
+	nextByID := make(map[string]*activeIngressForward, len(parsed))
 	var newlyNew []*activeIngressForward
 
 	rollback := func() {
@@ -349,23 +442,8 @@ func (m *IngressManager) StageReconcile(desired []ForwardSpec) (*StagedIngressRe
 		}
 	}
 
-	for i, raw := range desired {
-		if err := ValidateForwardID(raw.ID); err != nil {
-			rollback()
-			return nil, fmt.Errorf("forwards[%d]: %w", i, err)
-		}
-		if raw.ID != "" {
-			if _, dup := seenIDs[raw.ID]; dup {
-				rollback()
-				return nil, fmt.Errorf("forwards[%d]: duplicate forward id %q", i, raw.ID)
-			}
-			seenIDs[raw.ID] = struct{}{}
-		}
-		norm, hostIP, guestIP, err := m.normalizeSpec(raw)
-		if err != nil {
-			rollback()
-			return nil, fmt.Errorf("forwards[%d]: %w", i, err)
-		}
+	for i, item := range parsed {
+		norm, hostIP, guestIP := item.norm, item.hostIP, item.guestIP
 
 		// Reuse unchanged active forward when ID matches (including HostPort==0
 		// keeping the already-bound ephemeral port!) or when exact tuple matches.
@@ -378,7 +456,16 @@ func (m *IngressManager) StageReconcile(desired []ForwardSpec) (*StagedIngressRe
 			}
 		} else {
 			for _, cand := range existingSnapshot {
-				if _, taken := used[cand]; !taken && forwardReusable(cand, norm, hostIP, guestIP) {
+				if _, taken := used[cand]; taken {
+					continue
+				}
+				if _, reserved := reservedIDs[cand.spec.ID]; reserved {
+					continue
+				}
+				if _, claimed := seenIDs[cand.spec.ID]; claimed {
+					continue
+				}
+				if forwardReusable(cand, norm, hostIP, guestIP) {
 					match = cand
 					break
 				}
@@ -403,6 +490,9 @@ func (m *IngressManager) StageReconcile(desired []ForwardSpec) (*StagedIngressRe
 					continue
 				}
 				if _, exists := seenIDs[cand]; exists {
+					continue
+				}
+				if _, exists := reservedIDs[cand]; exists {
 					continue
 				}
 				bound.spec.ID = cand
@@ -567,7 +657,7 @@ func (m *IngressManager) bindForward(spec ForwardSpec, internal bool) (*activeIn
 		hostIP:      hostIP,
 		ctx:         ctx,
 		cancel:      cancel,
-		udpSessions: make(map[netip.AddrPort]*ingressUDPSession),
+		udpSessions: make(map[ingressUDPSessionKey]*ingressUDPSession),
 	}
 
 	bindAddr := netip.AddrPortFrom(hostIP, norm.HostPort)
@@ -696,8 +786,7 @@ func (m *IngressManager) acceptTCPLoop(entry *activeIngressForward) {
 			}
 			defer guestConn.Close()
 
-			rec.guestConn = guestConn
-			if rec.closed.Load() {
+			if !rec.attachGuestConn(guestConn) {
 				return
 			}
 			if !entry.internal {
@@ -724,7 +813,7 @@ func (m *IngressManager) serveUDPLoop(entry *activeIngressForward) {
 	defer entry.wg.Done()
 
 	buf := make([]byte, 65535)
-	oob := make([]byte, ingressUDPOOBBuffer)
+	oob := make([]byte, udpOOBBufSize)
 	usePktInfo := entry.hostIP.IsUnspecified()
 
 	for {
@@ -756,8 +845,13 @@ func (m *IngressManager) serveUDPLoop(entry *activeIngressForward) {
 		if usePktInfo && oobn > 0 {
 			pktInfo = parseUDPPacketInfo(oob[:oobn])
 		}
+		key := ingressUDPSessionKey{
+			peer:      peer,
+			localAddr: pktInfo.localAddr,
+			ifIndex:   pktInfo.ifIndex,
+		}
 
-		sess := m.getOrCreateUDPSession(entry, peer, srcIP, pktInfo)
+		sess := m.getOrCreateUDPSession(entry, key, srcIP, pktInfo)
 		if sess == nil {
 			continue
 		}
@@ -768,7 +862,7 @@ func (m *IngressManager) serveUDPLoop(entry *activeIngressForward) {
 
 func (m *IngressManager) getOrCreateUDPSession(
 	entry *activeIngressForward,
-	peer netip.AddrPort,
+	key ingressUDPSessionKey,
 	srcIP netip.Addr,
 	pktInfo udpPacketInfo,
 ) *ingressUDPSession {
@@ -777,7 +871,7 @@ func (m *IngressManager) getOrCreateUDPSession(
 		entry.mu.Unlock()
 		return nil
 	}
-	if sess, ok := entry.udpSessions[peer]; ok && !sess.closed.Load() {
+	if sess, ok := entry.udpSessions[key]; ok && !sess.closed.Load() {
 		entry.mu.Unlock()
 		return sess
 	}
@@ -808,7 +902,8 @@ func (m *IngressManager) getOrCreateUDPSession(
 	}
 
 	sess := &ingressUDPSession{
-		peer:      peer,
+		key:       key,
+		peer:      key.peer,
 		remoteIP:  srcIP,
 		guestPort: entry.spec.GuestPort,
 		replyInfo: pktInfo,
@@ -822,12 +917,19 @@ func (m *IngressManager) getOrCreateUDPSession(
 		sess.close()
 		return nil
 	}
-	if existing, ok := entry.udpSessions[peer]; ok && !existing.closed.Load() {
+	// Re-check policy under entry.mu so a concurrent RevokeDisallowed cannot
+	// race past insertion and leave a newly disallowed UDP session active.
+	if !entry.internal && !m.policy.EvaluateIngress(srcIP, entry.spec.GuestPort, "udp").Allowed {
+		entry.mu.Unlock()
+		sess.close()
+		return nil
+	}
+	if existing, ok := entry.udpSessions[key]; ok && !existing.closed.Load() {
 		entry.mu.Unlock()
 		sess.close()
 		return existing
 	}
-	entry.udpSessions[peer] = sess
+	entry.udpSessions[key] = sess
 	entry.mu.Unlock()
 
 	if !entry.internal {
@@ -850,15 +952,14 @@ func (m *IngressManager) pumpUDPReply(entry *activeIngressForward, sess *ingress
 	defer entry.wg.Done()
 	defer func() {
 		entry.mu.Lock()
-		if entry.udpSessions[sess.peer] == sess {
-			delete(entry.udpSessions, sess.peer)
+		if entry.udpSessions[sess.key] == sess {
+			delete(entry.udpSessions, sess.key)
 		}
 		entry.mu.Unlock()
 		sess.close()
 	}()
 
 	buf := make([]byte, 65535)
-	replyOOB := marshalUDPPacketInfo(sess.replyInfo, sess.peer)
 	for {
 		_ = sess.guestConn.SetReadDeadline(time.Now().Add(ingressUDPIdle))
 		n, err := sess.guestConn.Read(buf)
@@ -868,21 +969,13 @@ func (m *IngressManager) pumpUDPReply(entry *activeIngressForward, sess *ingress
 					continue
 				}
 			}
-			if !errors.Is(err, io.EOF) {
-				return
-			}
 			return
 		}
 		if !entry.internal && !m.policy.EvaluateIngress(sess.remoteIP, sess.guestPort, "udp").Allowed {
 			return
 		}
 		sess.lastSeen.Store(time.Now().UnixNano())
-		if len(replyOOB) > 0 {
-			_, _, err = entry.udpCon.WriteMsgUDPAddrPort(buf[:n], replyOOB, sess.peer)
-		} else {
-			_, err = entry.udpCon.WriteToUDPAddrPort(buf[:n], sess.peer)
-		}
-		if err != nil {
+		if err := writeUDPReply(entry.udpCon, buf[:n], sess.peer, sess.replyInfo); err != nil {
 			return
 		}
 	}

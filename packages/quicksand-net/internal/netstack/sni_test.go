@@ -2,6 +2,8 @@ package netstack
 
 import (
 	"bytes"
+	"crypto/ecdh"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
@@ -10,21 +12,18 @@ import (
 	"time"
 )
 
-func captureClientHello(t *testing.T, serverName string) []byte {
+func captureClientHello(t *testing.T, cfg *tls.Config) []byte {
 	t.Helper()
 	clientConn, serverConn := net.Pipe()
 	defer clientConn.Close()
 	defer serverConn.Close()
 
 	go func() {
-		tc := tls.Client(clientConn, &tls.Config{
-			ServerName:         serverName,
-			InsecureSkipVerify: true,
-		})
+		tc := tls.Client(clientConn, cfg)
 		_ = tc.Handshake()
 	}()
 
-	buf := make([]byte, 8192)
+	buf := make([]byte, 16*1024)
 	_ = serverConn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	n, err := serverConn.Read(buf)
 	if err != nil {
@@ -33,60 +32,69 @@ func captureClientHello(t *testing.T, serverName string) []byte {
 	return buf[:n]
 }
 
-func buildRawClientHelloRecord(exts []byte, extDeclaredLen int, trailingBody []byte) []byte {
-	var body bytes.Buffer
-	body.Write([]byte{0x03, 0x03})             // legacy_version TLS 1.2
-	body.Write(make([]byte, 32))               // random
-	body.WriteByte(0)                          // session_id
-	body.Write([]byte{0x00, 0x02, 0x13, 0x01}) // cipher_suites (TLS_AES_128_GCM_SHA256)
-	body.Write([]byte{0x01, 0x00})             // compression_methods
-	if extDeclaredLen < 0 {
-		extDeclaredLen = len(exts)
+// buildTestECHConfigList constructs a minimal RFC 9849 ECHConfigList for
+// crypto/tls.Client so stdlib itself generates a real TLS 1.3 ECH ClientHello.
+func buildTestECHConfigList(t *testing.T, publicName string) []byte {
+	t.Helper()
+	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate X25519 key: %v", err)
 	}
-	_ = binary.Write(&body, binary.BigEndian, uint16(extDeclaredLen))
-	body.Write(exts)
-	body.Write(trailingBody)
+	pub := key.PublicKey().Bytes()
 
-	var hs bytes.Buffer
-	hs.WriteByte(0x01)
-	hsLen := body.Len()
-	hs.Write([]byte{byte(hsLen >> 16), byte(hsLen >> 8), byte(hsLen)})
-	hs.Write(body.Bytes())
+	var contents bytes.Buffer
+	contents.WriteByte(0x42)                                 // config_id
+	_ = binary.Write(&contents, binary.BigEndian, uint16(0x0020)) // KEM: DHKEM(X25519, HKDF-SHA256)
+	_ = binary.Write(&contents, binary.BigEndian, uint16(len(pub)))
+	contents.Write(pub)
+	_ = binary.Write(&contents, binary.BigEndian, uint16(4))      // cipher_suites length
+	_ = binary.Write(&contents, binary.BigEndian, uint16(0x0001)) // KDF: HKDF-SHA256
+	_ = binary.Write(&contents, binary.BigEndian, uint16(0x0001)) // AEAD: AES-128-GCM
+	contents.WriteByte(64)                                        // maximum_name_length
+	contents.WriteByte(byte(len(publicName)))
+	contents.WriteString(publicName)
+	_ = binary.Write(&contents, binary.BigEndian, uint16(0)) // extensions length
 
-	var rec bytes.Buffer
-	rec.Write([]byte{0x16, 0x03, 0x01})
-	_ = binary.Write(&rec, binary.BigEndian, uint16(hs.Len()))
-	rec.Write(hs.Bytes())
-	return rec.Bytes()
+	var config bytes.Buffer
+	_ = binary.Write(&config, binary.BigEndian, uint16(0xfe0d)) // ECHConfig version
+	_ = binary.Write(&config, binary.BigEndian, uint16(contents.Len()))
+	config.Write(contents.Bytes())
+
+	var list bytes.Buffer
+	_ = binary.Write(&list, binary.BigEndian, uint16(config.Len()))
+	list.Write(config.Bytes())
+	return list.Bytes()
 }
 
-func buildSNIExt(host string) []byte {
-	var sni bytes.Buffer
-	_ = binary.Write(&sni, binary.BigEndian, uint16(1+2+len(host)))
-	sni.WriteByte(0x00)
-	_ = binary.Write(&sni, binary.BigEndian, uint16(len(host)))
-	sni.WriteString(host)
-	var ext bytes.Buffer
-	_ = binary.Write(&ext, binary.BigEndian, uint16(0x0000))
-	_ = binary.Write(&ext, binary.BigEndian, uint16(sni.Len()))
-	ext.Write(sni.Bytes())
-	return ext.Bytes()
-}
+func TestPeekTLSClientHelloExtractsSNI(t *testing.T) {
+	c, s := net.Pipe()
+	defer c.Close()
+	defer s.Close()
 
-func TestExtractTLSSNI(t *testing.T) {
-	raw := captureClientHello(t, "api.Example.COM")
+	go func() {
+		_ = tls.Client(c, &tls.Config{
+			ServerName:         "api.Example.COM",
+			InsecureSkipVerify: true,
+		}).Handshake()
+	}()
 
-	sni, ok := ExtractTLSSNI(raw)
-	if !ok {
-		t.Fatal("expected SNI to be extracted")
+	raw, sni, err := PeekTLSClientHello(s, maxInspectBytes, inspectReadTimeout)
+	if err != nil {
+		t.Fatalf("PeekTLSClientHello: %v", err)
 	}
 	if sni != "api.example.com" {
 		t.Fatalf("got SNI %q, want %q", sni, "api.example.com")
 	}
+	if len(raw) == 0 || raw[0] != 0x16 {
+		t.Fatalf("expected recorded TLS ClientHello bytes, got len=%d", len(raw))
+	}
 }
 
 func TestPeekTLSClientHelloFragmentedRecordsAndReads(t *testing.T) {
-	raw := captureClientHello(t, "fragmented.Example.ORG")
+	raw := captureClientHello(t, &tls.Config{
+		ServerName:         "fragmented.Example.ORG",
+		InsecureSkipVerify: true,
+	})
 	if len(raw) < 5 || raw[0] != 0x16 {
 		t.Fatalf("unexpected TLS record header")
 	}
@@ -130,7 +138,7 @@ func TestPeekTLSClientHelloFragmentedRecordsAndReads(t *testing.T) {
 }
 
 func TestPeekTLSClientHelloRejectsMissingSNIAndNonTLS(t *testing.T) {
-	noSNI := captureClientHello(t, "")
+	noSNI := captureClientHello(t, &tls.Config{InsecureSkipVerify: true})
 	c, s := net.Pipe()
 	go func() {
 		_, _ = c.Write(noSNI)
@@ -153,31 +161,26 @@ func TestPeekTLSClientHelloRejectsMissingSNIAndNonTLS(t *testing.T) {
 }
 
 func TestPeekTLSClientHelloRejectsECH(t *testing.T) {
-	var exts bytes.Buffer
-	exts.Write(buildSNIExt("allowed.example"))
-	echPayload := []byte{0x00, 0x01, 0x02, 0x03, 0x04}
-	_ = binary.Write(&exts, binary.BigEndian, uint16(tlsExtEncryptedClientHello))
-	_ = binary.Write(&exts, binary.BigEndian, uint16(len(echPayload)))
-	exts.Write(echPayload)
-
-	rec := buildRawClientHelloRecord(exts.Bytes(), -1, nil)
-	if sni, ok := ExtractTLSSNI(rec); ok {
-		t.Fatalf("expected ECH ClientHello to be rejected by ExtractTLSSNI, got %q", sni)
-	}
-
+	echList := buildTestECHConfigList(t, "public.example")
 	c, s := net.Pipe()
+	defer c.Close()
+	defer s.Close()
+
 	go func() {
-		_, _ = c.Write(rec)
-		_ = c.Close()
+		_ = tls.Client(c, &tls.Config{
+			ServerName:                     "secret.example",
+			EncryptedClientHelloConfigList: echList,
+			InsecureSkipVerify:             true,
+		}).Handshake()
 	}()
+
 	_, _, err := PeekTLSClientHello(s, maxInspectBytes, inspectReadTimeout)
-	_ = s.Close()
 	if !errors.Is(err, errTLSClientHelloECH) {
 		t.Fatalf("PeekTLSClientHello ECH err = %v, want %v", err, errTLSClientHelloECH)
 	}
 }
 
-func TestPeekTLSClientHelloStrictWireValidation(t *testing.T) {
+func TestNormalizeWireHostnameStrictValidation(t *testing.T) {
 	for _, tc := range []struct {
 		in   string
 		want string
@@ -186,14 +189,14 @@ func TestPeekTLSClientHelloStrictWireValidation(t *testing.T) {
 		{"_dmarc.example.com", "_dmarc.example.com"},
 		{"foo_bar.example.com", "foo_bar.example.com"},
 	} {
-		rec := buildRawClientHelloRecord(buildSNIExt(tc.in), -1, nil)
-		sni, ok := ExtractTLSSNI(rec)
-		if !ok || sni != tc.want {
-			t.Errorf("ExtractTLSSNI(%q) = (%q, %v), want (%q, true)", tc.in, sni, ok, tc.want)
+		got, err := normalizeWireHostname(tc.in)
+		if err != nil || got != tc.want {
+			t.Errorf("normalizeWireHostname(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
 		}
 	}
 
 	for _, bad := range []string{
+		"",
 		" good.example",
 		"good.example ",
 		"good.example.",
@@ -204,20 +207,12 @@ func TestPeekTLSClientHelloStrictWireValidation(t *testing.T) {
 		"bad-.example",
 		"good.example\x00",
 		"good\texample.com",
+		"127.0.0.1",
+		"::1",
 	} {
-		rec := buildRawClientHelloRecord(buildSNIExt(bad), -1, nil)
-		if sni, ok := ExtractTLSSNI(rec); ok {
-			t.Errorf("ExtractTLSSNI(%q) succeeded with %q; expected rejection", bad, sni)
+		if got, err := normalizeWireHostname(bad); err == nil {
+			t.Errorf("normalizeWireHostname(%q) succeeded with %q; expected rejection", bad, got)
 		}
-	}
-
-	validSNI := buildSNIExt("good.example")
-	if sni, ok := ExtractTLSSNI(buildRawClientHelloRecord(validSNI, len(validSNI), []byte{0xaa, 0xbb})); ok {
-		t.Errorf("expected trailing ClientHello bytes rejected, got %q", sni)
-	}
-	dupExt := append(append([]byte(nil), validSNI...), validSNI...)
-	if sni, ok := ExtractTLSSNI(buildRawClientHelloRecord(dupExt, -1, nil)); ok {
-		t.Errorf("expected duplicate SNI extension rejected, got %q", sni)
 	}
 }
 

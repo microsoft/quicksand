@@ -29,28 +29,22 @@ func needsInterfaceScope(localAddr, peerAddr netip.Addr) bool {
 	return localAddr.IsLinkLocalUnicast() || peerAddr.IsLinkLocalUnicast()
 }
 
-func writeUDPReply(
-	pc net.PacketConn,
-	uc *net.UDPConn,
-	payload []byte,
-	peer net.Addr,
-	peerAP netip.AddrPort,
-	pktInfo udpPacketInfo,
-) {
-	if uc == nil || !peerAP.IsValid() {
-		_, _ = pc.WriteTo(payload, peer)
-		return
-	}
+func writeUDPReply(uc *net.UDPConn, payload []byte, peerAP netip.AddrPort, pktInfo udpPacketInfo) error {
 	if !pktInfo.localAddr.IsValid() {
-		_, _, _ = uc.WriteMsgUDPAddrPort(payload, nil, peerAP)
-		return
+		_, _, err := uc.WriteMsgUDPAddrPort(payload, nil, peerAP)
+		return err
 	}
 	oob := marshalUDPPacketInfo(pktInfo, peerAP)
-	_, _, err := uc.WriteMsgUDPAddrPort(payload, oob, peerAP)
-	if err != nil {
-		// Fall back to kernel default source selection if the OS rejects the
-		// pinned source address (e.g., an interface IP removed mid-session or
-		// an unconfigured 127/8 loopback alias on Windows).
-		_, _, _ = uc.WriteMsgUDPAddrPort(payload, nil, peerAP)
+	if len(oob) == 0 {
+		_, _, err := uc.WriteMsgUDPAddrPort(payload, nil, peerAP)
+		return err
 	}
+	if _, _, err := uc.WriteMsgUDPAddrPort(payload, oob, peerAP); err == nil {
+		return nil
+	}
+	// Fall back to kernel default source selection if the OS rejects the
+	// pinned source address (e.g., an interface IP removed mid-session or
+	// an unconfigured 127/8 loopback alias on Windows).
+	_, _, err := uc.WriteMsgUDPAddrPort(payload, nil, peerAP)
+	return err
 }

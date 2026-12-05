@@ -24,8 +24,6 @@ import (
 const (
 	udpIdleTimeout             = 30 * time.Second
 	defaultDialTimeout         = 10 * time.Second
-	happyEyeballsDelay         = 150 * time.Millisecond
-	maxConcurrentTCPDials      = 4
 	nat64ProbeTimeout          = 1500 * time.Millisecond
 	nat64ProbeSuccessTTL       = 5 * time.Minute
 	nat64ProbeErrTTL           = 30 * time.Second
@@ -36,11 +34,6 @@ const (
 
 // DialContextFunc abstracts host-side outbound dialing for testing.
 type DialContextFunc func(ctx context.Context, network, address string) (net.Conn, error)
-
-type pendingDial struct {
-	ip     netip.Addr
-	cancel context.CancelFunc
-}
 
 type nat64ProbeCall struct {
 	done  chan struct{}
@@ -57,13 +50,12 @@ type activeFlow struct {
 	httpKeepAlv bool // true when every HTTP request re-checks Host on the same flow
 	cancel      context.CancelFunc
 
-	mu           sync.Mutex
-	dstIP        netip.Addr
-	l7Host       string
-	pendingDials map[uint64]pendingDial
-	nextDialID   uint64
-	closers      []io.Closer
-	revoked      bool
+	mu       sync.Mutex
+	dstIP    netip.Addr
+	l7Host   string
+	closers  []io.Closer
+	upstream io.Closer
+	revoked  bool
 }
 
 func (f *activeFlow) isRevoked() bool {
@@ -86,7 +78,7 @@ func (f *activeFlow) attachConn(c io.Closer) bool {
 	return true
 }
 
-func (f *activeFlow) attachUpstream(c io.Closer, ip netip.Addr) bool {
+func (f *activeFlow) setUpstream(c io.Closer, ip netip.Addr) bool {
 	f.mu.Lock()
 	if f.revoked {
 		f.mu.Unlock()
@@ -95,9 +87,7 @@ func (f *activeFlow) attachUpstream(c io.Closer, ip netip.Addr) bool {
 	if ip.IsValid() {
 		f.dstIP = ip
 	}
-	if c != nil {
-		f.closers = append(f.closers, c)
-	}
+	f.upstream = c
 	f.mu.Unlock()
 	return true
 }
@@ -111,27 +101,6 @@ func (f *activeFlow) setDstIP(ip netip.Addr) {
 func (f *activeFlow) setL7Host(host string) {
 	f.mu.Lock()
 	f.l7Host = host
-	f.mu.Unlock()
-}
-
-func (f *activeFlow) addPendingDial(ip netip.Addr, cancel context.CancelFunc) (uint64, bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.revoked {
-		return 0, false
-	}
-	if f.pendingDials == nil {
-		f.pendingDials = make(map[uint64]pendingDial)
-	}
-	f.nextDialID++
-	id := f.nextDialID
-	f.pendingDials[id] = pendingDial{ip: ip, cancel: cancel}
-	return id, true
-}
-
-func (f *activeFlow) removePendingDial(id uint64) {
-	f.mu.Lock()
-	delete(f.pendingDials, id)
 	f.mu.Unlock()
 }
 
@@ -154,18 +123,16 @@ func (f *activeFlow) closeFlow() {
 	f.revoked = true
 	closers := f.closers
 	f.closers = nil
-	pending := f.pendingDials
-	f.pendingDials = nil
+	upstream := f.upstream
+	f.upstream = nil
 	cancel := f.cancel
 	f.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
-	for _, p := range pending {
-		if p.cancel != nil {
-			p.cancel()
-		}
+	if upstream != nil {
+		_ = upstream.Close()
 	}
 	for _, c := range closers {
 		if c != nil {
@@ -174,29 +141,22 @@ func (f *activeFlow) closeFlow() {
 	}
 }
 
-func (f *activeFlow) snapshot() (dstIP netip.Addr, l7Host string, pending []pendingDial) {
+func (f *activeFlow) snapshot() (dstIP netip.Addr, l7Host string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	dstIP = f.dstIP
-	l7Host = f.l7Host
-	if len(f.pendingDials) > 0 {
-		pending = make([]pendingDial, 0, len(f.pendingDials))
-		for _, p := range f.pendingDials {
-			pending = append(pending, p)
-		}
-	}
-	return dstIP, l7Host, pending
+	return f.dstIP, f.l7Host
 }
 
 // EgressHandler intercepts outbound TCP and UDP connections from the guest via
 // gVisor promiscuous-mode forwarders and enforces PolicyEngine rules.
 type EgressHandler struct {
-	policy        *PolicyEngine
-	fakeIP        *FakeIPPool
-	guestForwards *GuestForwardManager
-	dialCtx       DialContextFunc
-	resolver      HostResolver
-	guestSubnet   netip.Prefix
+	policy          *PolicyEngine
+	fakeIP          *FakeIPPool
+	guestForwards   *GuestForwardManager
+	dialCtx         DialContextFunc
+	resolver        HostResolver
+	useStdlibDialer bool
+	guestSubnet     netip.Prefix
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -205,7 +165,6 @@ type EgressHandler struct {
 	udpSem chan struct{}
 
 	upstreamDialTimeout   time.Duration
-	happyEyeballsDelay    time.Duration
 	expectContinueTimeout time.Duration
 
 	flowsMu sync.Mutex
@@ -230,6 +189,7 @@ func NewEgressHandler(
 	resolver HostResolver,
 	maxTCPFlows, maxUDPFlows int,
 ) *EgressHandler {
+	useStdlib := dialCtx == nil && resolver == nil
 	if dialCtx == nil {
 		d := &net.Dialer{Timeout: defaultDialTimeout, KeepAlive: 30 * time.Second}
 		dialCtx = d.DialContext
@@ -250,13 +210,13 @@ func NewEgressHandler(
 		guestForwards:         guestForwards,
 		dialCtx:               dialCtx,
 		resolver:              resolver,
+		useStdlibDialer:       useStdlib,
 		guestSubnet:           netip.PrefixFrom(guestIP.Unmap(), DefaultSubnetBits).Masked(),
 		baseCtx:               ctx,
 		baseCancel:            cancel,
 		tcpSem:                make(chan struct{}, maxTCPFlows),
 		udpSem:                make(chan struct{}, maxUDPFlows),
 		upstreamDialTimeout:   defaultDialTimeout,
-		happyEyeballsDelay:    happyEyeballsDelay,
 		expectContinueTimeout: defaultExpectContinueWait,
 		flows:                 make(map[*activeFlow]struct{}),
 	}
@@ -304,25 +264,38 @@ func (h *EgressHandler) isGuestSubnetCandidate(ip netip.Addr) bool {
 }
 
 func (h *EgressHandler) isFlowAllowed(f *activeFlow) bool {
-	dstIP, l7Host, _ := f.snapshot()
-	host := f.domain
-	if l7Host != "" {
-		host = l7Host
-	}
+	dstIP, l7Host := f.snapshot()
 
 	var dec Decision
 	switch {
+	case f.domain != "":
+		if dstIP.IsValid() {
+			if h.isGuestSubnetCandidate(dstIP) {
+				return false
+			}
+			dec = h.policy.EvaluateDomainAndIP(f.domain, dstIP, f.proto, f.port)
+		} else {
+			dec = h.policy.EvaluateDomain(f.domain, f.proto, f.port)
+			if !dec.Allowed && dec.HasEarlierCIDRAllow {
+				return true
+			}
+		}
 	case dstIP.IsValid():
 		if h.isGuestSubnetCandidate(dstIP) {
 			return false
 		}
-		if host != "" {
-			dec = h.policy.EvaluateDomainAndIP(host, dstIP, f.proto, f.port)
-		} else {
-			dec = h.policy.EvaluateIP(dstIP, f.proto, f.port)
+		// Direct-IP flows MUST remain authorized by IP policy even when L7
+		// Host/SNI was inspected; a domain-only rule cannot keep a direct-IP
+		// flow alive after IP authorization is revoked.
+		ipDec := h.policy.EvaluateIP(dstIP, f.proto, f.port)
+		if !ipDec.Allowed {
+			return false
 		}
-	case host != "":
-		dec = h.policy.EvaluateDomain(host, f.proto, f.port)
+		if l7Host != "" {
+			dec = h.policy.EvaluateDirectIPWithHost(dstIP, l7Host, f.proto, f.port)
+		} else {
+			dec = ipDec
+		}
 	default:
 		return false
 	}
@@ -357,14 +330,9 @@ func (h *EgressHandler) revokeDisallowedWithoutProbe(skipProbe bool) {
 	if !skipProbe {
 		var v6IPs []netip.Addr
 		for _, f := range flows {
-			dstIP, _, pending := f.snapshot()
+			dstIP, _ := f.snapshot()
 			if dstIP.IsValid() && needsNAT64Probe(dstIP) {
 				v6IPs = append(v6IPs, dstIP)
-			}
-			for _, p := range pending {
-				if p.ip.IsValid() && needsNAT64Probe(p.ip) {
-					v6IPs = append(v6IPs, p.ip)
-				}
 			}
 		}
 		if len(v6IPs) > 0 {
@@ -373,33 +341,6 @@ func (h *EgressHandler) revokeDisallowedWithoutProbe(skipProbe bool) {
 	}
 
 	for _, f := range flows {
-		dstIP, l7Host, pending := f.snapshot()
-		for _, p := range pending {
-			if h.isGuestSubnetCandidate(p.ip) {
-				p.cancel()
-				continue
-			}
-			host := f.domain
-			if l7Host != "" {
-				host = l7Host
-			}
-			var dec Decision
-			if host != "" {
-				dec = h.policy.EvaluateDomainAndIP(host, p.ip, f.proto, f.port)
-			} else {
-				dec = h.policy.EvaluateIP(p.ip, f.proto, f.port)
-			}
-			if !dec.Allowed {
-				p.cancel()
-			}
-		}
-		if !dstIP.IsValid() && len(pending) > 0 && f.domain != "" {
-			domDec := h.policy.EvaluateDomain(f.domain, f.proto, f.port)
-			if !domDec.Allowed && !domDec.HasEarlierCIDRAllow {
-				f.closeFlow()
-			}
-			continue
-		}
 		if !h.isFlowAllowed(f) {
 			f.closeFlow()
 		}
@@ -436,11 +377,31 @@ func (h *EgressHandler) HandleTCP(r *tcp.ForwarderRequest) {
 	}
 
 	// 3. Classify Fake-IP domain vs direct-IP target and pre-authorize before SYN-ACK.
-	domain, isFakeIP := h.fakeIP.Lookup(dstIP)
+	// Any destination inside 198.18.0.0/15 is exclusively owned by FakeIPPool and
+	// MUST fail closed if unallocated (even under NetworkPolicy.FULL), pinning the
+	// slot's refcount for the entire flow lifetime.
+	var domain string
+	var releaseFakeIP func()
+	isFakeIP := IsFakeIP(dstIP)
 	var domDec, ipDec Decision
 	if isFakeIP {
+		var acquired bool
+		domain, releaseFakeIP, acquired = h.fakeIP.Acquire(dstIP)
+		if !acquired {
+			h.policy.RecordEvent(NetworkEvent{
+				Direction: "egress",
+				Protocol:  "tcp",
+				Target:    dstIP.String(),
+				Port:      dstPort,
+				Allowed:   false,
+				Reason:    "blocked unallocated synthetic fake-IP destination",
+			})
+			r.Complete(true)
+			return
+		}
 		domDec = h.policy.EvaluateDomain(domain, "tcp", dstPort)
 		if !domDec.Allowed && !domDec.HasEarlierCIDRAllow {
+			releaseFakeIP()
 			h.policy.RecordEvent(NetworkEvent{
 				Direction: "egress",
 				Protocol:  "tcp",
@@ -471,6 +432,9 @@ func (h *EgressHandler) HandleTCP(r *tcp.ForwarderRequest) {
 	select {
 	case h.tcpSem <- struct{}{}:
 	default:
+		if releaseFakeIP != nil {
+			releaseFakeIP()
+		}
 		target := dstIP.String()
 		if isFakeIP {
 			target = domain
@@ -489,6 +453,9 @@ func (h *EgressHandler) HandleTCP(r *tcp.ForwarderRequest) {
 
 	go func() {
 		defer func() { <-h.tcpSem }()
+		if releaseFakeIP != nil {
+			defer releaseFakeIP()
+		}
 		h.serveTCPFlow(r, dstIP, dstPort, domain, isFakeIP, domDec, ipDec)
 	}()
 }
@@ -774,6 +741,7 @@ func (h *EgressHandler) dialTCPTarget(
 }
 
 // HandleUDP handles an intercepted outbound guest UDP session.
+// Returning false before CreateEndpoint lets gVisor release the cloned packet ref.
 func (h *EgressHandler) HandleUDP(r *udp.ForwarderRequest) bool {
 	id := r.ID()
 	dstIP, ok := tcpipAddrToNetip(id.LocalAddress)
@@ -791,13 +759,29 @@ func (h *EgressHandler) HandleUDP(r *udp.ForwarderRequest) bool {
 			Allowed:   false,
 			Reason:    "blocked reserved guest virtual subnet destination",
 		})
-		return true
+		return false
 	}
 
-	domain, isFakeIP := h.fakeIP.Lookup(dstIP)
+	var domain string
+	var releaseFakeIP func()
+	isFakeIP := IsFakeIP(dstIP)
 	if isFakeIP {
+		var acquired bool
+		domain, releaseFakeIP, acquired = h.fakeIP.Acquire(dstIP)
+		if !acquired {
+			h.policy.RecordEvent(NetworkEvent{
+				Direction: "egress",
+				Protocol:  "udp",
+				Target:    dstIP.String(),
+				Port:      dstPort,
+				Allowed:   false,
+				Reason:    "blocked unallocated synthetic fake-IP destination",
+			})
+			return false
+		}
 		domDec := h.policy.EvaluateDomain(domain, "udp", dstPort)
 		if !domDec.Allowed && !domDec.HasEarlierCIDRAllow {
+			releaseFakeIP()
 			h.policy.RecordEvent(NetworkEvent{
 				Direction: "egress",
 				Protocol:  "udp",
@@ -806,9 +790,10 @@ func (h *EgressHandler) HandleUDP(r *udp.ForwarderRequest) bool {
 				Allowed:   false,
 				Reason:    domDec.Reason,
 			})
-			return true
+			return false
 		}
 		if h.policy.InspectSNI() && (dstPort == 80 || dstPort == 443) && !domDec.HasUninspectedCIDRAllow {
+			releaseFakeIP()
 			h.policy.RecordEvent(NetworkEvent{
 				Direction: "egress",
 				Protocol:  "udp",
@@ -817,7 +802,7 @@ func (h *EgressHandler) HandleUDP(r *udp.ForwarderRequest) bool {
 				Allowed:   false,
 				Reason:    "UDP/QUIC on port 80/443 denied while inspect_sni is enabled",
 			})
-			return true
+			return false
 		}
 	} else {
 		ipDec := h.policy.EvaluateIP(dstIP, "udp", dstPort)
@@ -830,7 +815,7 @@ func (h *EgressHandler) HandleUDP(r *udp.ForwarderRequest) bool {
 				Allowed:   false,
 				Reason:    ipDec.Reason,
 			})
-			return true
+			return false
 		}
 		if h.policy.InspectSNI() && (dstPort == 80 || dstPort == 443) && !ipDec.UninspectedCIDRAllow {
 			h.policy.RecordEvent(NetworkEvent{
@@ -841,13 +826,16 @@ func (h *EgressHandler) HandleUDP(r *udp.ForwarderRequest) bool {
 				Allowed:   false,
 				Reason:    "UDP/QUIC on port 80/443 denied while inspect_sni is enabled",
 			})
-			return true
+			return false
 		}
 	}
 
 	select {
 	case h.udpSem <- struct{}{}:
 	default:
+		if releaseFakeIP != nil {
+			releaseFakeIP()
+		}
 		target := dstIP.String()
 		if isFakeIP {
 			target = domain
@@ -860,12 +848,15 @@ func (h *EgressHandler) HandleUDP(r *udp.ForwarderRequest) bool {
 			Allowed:   false,
 			Reason:    "UDP egress flow limit reached",
 		})
-		return true
+		return false
 	}
 
 	var wq waiter.Queue
 	ep, tcpErr := r.CreateEndpoint(&wq)
 	if tcpErr != nil {
+		if releaseFakeIP != nil {
+			releaseFakeIP()
+		}
 		<-h.udpSem
 		return true
 	}
@@ -873,6 +864,9 @@ func (h *EgressHandler) HandleUDP(r *udp.ForwarderRequest) bool {
 
 	go func() {
 		defer func() { <-h.udpSem }()
+		if releaseFakeIP != nil {
+			defer releaseFakeIP()
+		}
 		defer guestConn.Close()
 
 		flowCtx, flowCancel := context.WithCancel(h.baseCtx)

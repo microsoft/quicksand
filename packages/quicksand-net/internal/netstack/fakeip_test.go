@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/net/dns/dnsmessage"
+	"github.com/miekg/dns"
 )
 
 func TestFakeIPPool(t *testing.T) {
@@ -138,31 +138,18 @@ func TestFakeIPPoolLookupWithTTLAndPTRBounding(t *testing.T) {
 		t.Helper()
 		b := ip.As4()
 		ptrQName := fmt.Sprintf("%d.%d.%d.%d.in-addr.arpa.", b[3], b[2], b[1], b[0])
-		name, err := toDNSName(ptrQName)
-		if err != nil {
-			t.Fatalf("toDNSName(%q): %v", ptrQName, err)
+		req := new(dns.Msg)
+		req.SetQuestion(ptrQName, dns.TypePTR)
+		req.Id = 7
+		resp := buildFakeIPPTRMsg(req, req.Question[0], pool, ip)
+		if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+			t.Fatalf("PTR answers = %d, rcode = %d; want 1 NOERROR", len(resp.Answer), resp.Rcode)
 		}
-		q := dnsmessage.Question{Name: name, Type: dnsmessage.TypePTR, Class: dnsmessage.ClassINET}
-		raw, err := buildFakeIPPTRResponse(dnsmessage.Header{ID: 7}, q, pool, ip)
-		if err != nil {
-			t.Fatalf("buildFakeIPPTRResponse: %v", err)
-		}
-		var p dnsmessage.Parser
-		if _, err := p.Start(raw); err != nil {
-			t.Fatalf("parse response: %v", err)
-		}
-		if err := p.SkipAllQuestions(); err != nil {
-			t.Fatalf("skip questions: %v", err)
-		}
-		ans, err := p.AllAnswers()
-		if err != nil || len(ans) != 1 {
-			t.Fatalf("PTR answers = %d, err = %v; want 1", len(ans), err)
-		}
-		ptrBody, ok := ans[0].Body.(*dnsmessage.PTRResource)
+		ptrRR, ok := resp.Answer[0].(*dns.PTR)
 		if !ok {
-			t.Fatalf("expected PTRResource, got %T", ans[0].Body)
+			t.Fatalf("expected *dns.PTR, got %T", resp.Answer[0])
 		}
-		return ptrBody.PTR.String(), ans[0].Header.TTL
+		return ptrRR.Ptr, ptrRR.Hdr.Ttl
 	}
 
 	// Fresh allocation (remaining=70s) caps PTR TTL at FakeIPDNSTTLSeconds (60s).

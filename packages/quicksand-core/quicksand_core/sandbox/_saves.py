@@ -196,9 +196,37 @@ class _SaveMixin(_SandboxProtocol):
         lock_cm: contextlib.AbstractAsyncContextManager[Any] = (
             pivot_lock if pivot_locked else contextlib.nullcontext()
         )
+        save_arch = (
+            str(Architecture.from_str(self._image.guest_arch))
+            if self._image.guest_arch
+            else str(_detect_architecture())
+        )
+        base = self._image.chain[0]
+        base_path = str(self._image.local_dir) if self._image.local_dir is not None else None
+
         async with lock_cm:
             active_network, active_port_forwards = await _capture_save_network(
                 netstack, self.config, locked=pivot_locked
+            )
+
+            # Validate the materialized save config and manifest BEFORE flushing
+            # or pivoting the VM disk so validation errors never leave QEMU pivoted.
+            save_config = SandboxConfig.model_validate(
+                {
+                    **{name: getattr(self.config, name) for name in SandboxConfig.model_fields},
+                    "image": self._image.name,
+                    "mounts": [],
+                    "network": active_network,
+                    "port_forwards": active_port_forwards,
+                }
+            )
+            draft_manifest = SaveManifest(
+                version=SAVE_VERSION,
+                config=save_config,
+                arch=save_arch,
+                base_sha256="0" * 64,
+                base_source=self._image.source,
+                base_path=base_path,
             )
 
             # 3. Flush QEMU block layer.
@@ -227,36 +255,15 @@ class _SaveMixin(_SandboxProtocol):
         #    backing file so compress can pass -B to qemu-img convert (preserving
         #    the chain instead of flattening it).
         assert self._overlay_manager is not None
-        base = self._image.chain[0]
         chain = self._overlay_manager.get_overlay_chain(snapshot_overlay, base)
         backing_files = [base, *chain[:-1]] if chain else []
 
-        save_config = self.config.model_copy(
-            update={
-                "image": self._image.name,
-                "mounts": [],
-                "network": active_network,
-                "port_forwards": active_port_forwards,
-            }
-        )
-        save_arch = (
-            str(Architecture.from_str(self._image.guest_arch))
-            if self._image.guest_arch
-            else str(_detect_architecture())
-        )
         base_sha256 = await asyncio.to_thread(_sha256_disk, base)
         # Re-check the base disk after hashing so a concurrent rebuild or
         # package replacement during save cannot slip in.
         _verify_live_base_unchanged(self._image, expected_base_stats)
 
-        manifest = SaveManifest(
-            version=SAVE_VERSION,
-            config=save_config,
-            arch=save_arch,
-            base_sha256=base_sha256,
-            base_source=self._image.source,
-            base_path=str(self._image.local_dir) if self._image.local_dir is not None else None,
-        )
+        manifest = draft_manifest.model_copy(update={"base_sha256": base_sha256})
 
         writer = SaveWriter(name, workspace=workspace)
         qemu_img = self._overlay_manager._qemu_img if compress else None

@@ -399,11 +399,6 @@ class TestCifsOpts:
         assert result == "username=guest,sec=none,vers=3.0,nosharesock"
         assert "password" not in result
 
-    def test_cifs_opts_shared_socket(self):
-        """Shared-socket mode omits nosharesock for single-stream chardev tunnels."""
-        result = MountOptions.cifs_opts("guest", "", share_socket=True)
-        assert result == "username=guest,sec=none,vers=3.0"
-
     @pytest.mark.parametrize("network", [NetworkPolicy.MOUNTS_ONLY, NetworkPolicy.FULL])
     @pytest.mark.asyncio
     async def test_cifs_always_uses_netstack_gateway_and_nosharesock(self, network):

@@ -100,7 +100,7 @@ class _MountMixin(_SandboxProtocol):
         port = NetworkConstants.GUESTFWD_SMB_PORT
 
         username, password = self._smb_server.credentials
-        cifs_opts = MountOptions.cifs_opts(username, password, share_socket=False)
+        cifs_opts = MountOptions.cifs_opts(username, password)
         if not self._smb_server.supports_byte_range_locks:
             cifs_opts += ",nobrl"
         source = f"//{gateway}/{share_name}"

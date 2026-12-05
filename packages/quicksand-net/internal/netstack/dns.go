@@ -2,18 +2,14 @@ package netstack
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
-	"log"
 	"net"
 	"net/netip"
 	"strings"
-	"sync"
 	"time"
 
-	"golang.org/x/net/dns/dnsmessage"
+	"github.com/miekg/dns"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
@@ -44,19 +40,20 @@ const (
 	dnsTCPMaxPayload = 65535
 )
 
-// DNSServer answers guest DNS queries on 10.0.2.3:53 (UDP + TCP), enforcing
-// egress domain policy and returning synthetic 198.18.x.y A records.
+// DNSServer answers guest DNS queries on 10.0.2.3:53 (UDP + TCP) using
+// github.com/miekg/dns, enforcing egress domain policy and returning synthetic
+// 198.18.x.y A records.
 type DNSServer struct {
-	policy     *PolicyEngine
-	fakeIPs    *FakeIPPool
-	resolver   HostResolver
-	udpConn    *gonet.UDPConn
-	tcpLn      *gonet.TCPListener
-	sem        chan struct{}
-	cancel     context.CancelFunc
-	tcpConnsMu sync.Mutex
-	tcpConns   map[net.Conn]struct{}
-	closed     bool
+	policy   *PolicyEngine
+	fakeIPs  *FakeIPPool
+	resolver HostResolver
+	udpSrv   *dns.Server
+	tcpSrv   *dns.Server
+	udpConn  *gonet.UDPConn
+	tcpLn    *gonet.TCPListener
+	sem      chan struct{}
+	ctx      context.Context
+	cancel   context.CancelFunc
 }
 
 // StartDNSServer starts UDP and TCP DNS listeners inside s at dnsIP:53.
@@ -99,186 +96,141 @@ func StartDNSServer(
 		udpConn:  udpConn,
 		tcpLn:    tcpLn,
 		sem:      make(chan struct{}, maxWorkers),
+		ctx:      ctx,
 		cancel:   cancel,
-		tcpConns: make(map[net.Conn]struct{}),
 	}
-	go srv.serveUDP(ctx)
-	go srv.serveTCP(ctx)
+
+	udpReady := make(chan struct{})
+	udpErrCh := make(chan error, 1)
+	srv.udpSrv = &dns.Server{
+		PacketConn:        udpConn,
+		Handler:           srv,
+		UDPSize:           dnsUDPMaxPayload,
+		NotifyStartedFunc: func() { close(udpReady) },
+	}
+	go func() {
+		udpErrCh <- srv.udpSrv.ActivateAndServe()
+	}()
+	select {
+	case <-udpReady:
+	case err := <-udpErrCh:
+		cancel()
+		_ = udpConn.Close()
+		_ = tcpLn.Close()
+		return nil, fmt.Errorf("start UDP DNS server: %w", err)
+	}
+
+	tcpReady := make(chan struct{})
+	tcpErrCh := make(chan error, 1)
+	srv.tcpSrv = &dns.Server{
+		Listener:          tcpLn,
+		Handler:           srv,
+		ReadTimeout:       dnsTCPTimeout,
+		WriteTimeout:      dnsTCPTimeout,
+		IdleTimeout:       func() time.Duration { return dnsTCPTimeout },
+		NotifyStartedFunc: func() { close(tcpReady) },
+	}
+	go func() {
+		tcpErrCh <- srv.tcpSrv.ActivateAndServe()
+	}()
+	select {
+	case <-tcpReady:
+	case err := <-tcpErrCh:
+		srv.Close()
+		return nil, fmt.Errorf("start TCP DNS server: %w", err)
+	}
+
 	return srv, nil
 }
 
 // Close shuts down both DNS listeners and terminates active TCP DNS sessions.
 func (d *DNSServer) Close() {
 	d.cancel()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if d.udpSrv != nil {
+		_ = d.udpSrv.ShutdownContext(shutdownCtx)
+	}
+	if d.tcpSrv != nil {
+		_ = d.tcpSrv.ShutdownContext(shutdownCtx)
+	}
 	if d.udpConn != nil {
 		_ = d.udpConn.Close()
 	}
 	if d.tcpLn != nil {
 		_ = d.tcpLn.Close()
 	}
-	d.tcpConnsMu.Lock()
-	d.closed = true
-	conns := make([]net.Conn, 0, len(d.tcpConns))
-	for c := range d.tcpConns {
-		conns = append(conns, c)
-	}
-	d.tcpConns = make(map[net.Conn]struct{})
-	d.tcpConnsMu.Unlock()
-	for _, c := range conns {
-		_ = c.Close()
-	}
 }
 
-func (d *DNSServer) serveUDP(ctx context.Context) {
-	buf := make([]byte, 4096)
-	for {
-		n, remoteAddr, err := d.udpConn.ReadFrom(buf)
-		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			log.Printf("quicksand-net: dns udp read error: %v", err)
-			return
-		}
-		query := make([]byte, n)
-		copy(query, buf[:n])
-		select {
-		case d.sem <- struct{}{}:
-			go func(q []byte, peer net.Addr) {
-				defer func() { <-d.sem }()
-				resp, err := d.handleQuery(ctx, q, dnsUDPMaxPayload)
-				if err != nil || len(resp) == 0 {
-					return
-				}
-				_, _ = d.udpConn.WriteTo(resp, peer)
-			}(query, remoteAddr)
-		default:
-			if resp, err := buildDNSServFail(query); err == nil && len(resp) > 0 {
-				_, _ = d.udpConn.WriteTo(resp, remoteAddr)
-			}
-		}
-	}
-}
-
-func (d *DNSServer) serveTCP(ctx context.Context) {
-	for {
-		conn, err := d.tcpLn.Accept()
-		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			log.Printf("quicksand-net: dns tcp accept error: %v", err)
-			return
-		}
-		select {
-		case d.sem <- struct{}{}:
-			go func(c net.Conn) {
-				defer func() { <-d.sem }()
-				d.handleTCPConn(ctx, c)
-			}(conn)
-		default:
-			_ = conn.Close()
-		}
-	}
-}
-
-func (d *DNSServer) handleTCPConn(ctx context.Context, conn net.Conn) {
-	d.tcpConnsMu.Lock()
-	if d.closed {
-		d.tcpConnsMu.Unlock()
-		_ = conn.Close()
+// ServeDNS implements dns.Handler for both UDP and TCP guest DNS requests.
+func (d *DNSServer) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
+	if r == nil || r.Response {
 		return
 	}
-	d.tcpConns[conn] = struct{}{}
-	d.tcpConnsMu.Unlock()
+	select {
+	case d.sem <- struct{}{}:
+		defer func() { <-d.sem }()
+	default:
+		resp := new(dns.Msg)
+		resp.SetRcode(r, dns.RcodeServerFailure)
+		resp.RecursionAvailable = true
+		_ = w.WriteMsg(resp)
+		return
+	}
 
-	defer func() {
-		d.tcpConnsMu.Lock()
-		delete(d.tcpConns, conn)
-		d.tcpConnsMu.Unlock()
-		_ = conn.Close()
-	}()
+	maxUDPBytes := 0
+	if w.LocalAddr() != nil && strings.HasPrefix(w.LocalAddr().Network(), "udp") {
+		maxUDPBytes = dnsUDPMaxPayload
+		if opt := r.IsEdns0(); opt != nil && int(opt.UDPSize()) > maxUDPBytes {
+			maxUDPBytes = min(int(opt.UDPSize()), 4096)
+		}
+	}
 
-	var lenBuf [2]byte
-	for {
-		_ = conn.SetReadDeadline(time.Now().Add(dnsTCPTimeout))
-		if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
-			return
-		}
-		msgLen := int(binary.BigEndian.Uint16(lenBuf[:]))
-		if msgLen == 0 || msgLen > dnsTCPMaxPayload {
-			return
-		}
-		query := make([]byte, msgLen)
-		if _, err := io.ReadFull(conn, query); err != nil {
-			return
-		}
-		resp, err := d.HandleQuery(ctx, query)
-		if err != nil || len(resp) == 0 {
-			return
-		}
-		if len(resp) > dnsTCPMaxPayload {
-			fallback, ferr := buildDNSServFail(query)
-			if ferr != nil || len(fallback) == 0 || len(fallback) > dnsTCPMaxPayload {
-				return
-			}
-			resp = fallback
-		}
-		binary.BigEndian.PutUint16(lenBuf[:], uint16(len(resp)))
-		_ = conn.SetWriteDeadline(time.Now().Add(dnsTCPTimeout))
-		if _, err := conn.Write(lenBuf[:]); err != nil {
-			return
-		}
-		if _, err := conn.Write(resp); err != nil {
-			return
-		}
+	if resp := d.handleMsg(d.ctx, r, maxUDPBytes); resp != nil {
+		_ = w.WriteMsg(resp)
 	}
 }
 
-// HandleQuery processes a single raw DNS wire query and returns the raw wire response.
-func (d *DNSServer) HandleQuery(ctx context.Context, raw []byte) ([]byte, error) {
-	return d.handleQuery(ctx, raw, 0)
-}
-
-func (d *DNSServer) handleQuery(ctx context.Context, raw []byte, maxUDPBytes int) ([]byte, error) {
-	var p dnsmessage.Parser
-	hdr, err := p.Start(raw)
-	if err != nil {
-		return nil, err
-	}
-	if hdr.Response {
-		return nil, nil
-	}
-	if hdr.OpCode != 0 {
+func (d *DNSServer) handleMsg(ctx context.Context, r *dns.Msg, maxUDPBytes int) *dns.Msg {
+	if r.Opcode != dns.OpcodeQuery {
 		d.policy.RecordEvent(NetworkEvent{
 			Direction: "dns",
-			Protocol:  fmt.Sprintf("opcode:%d", hdr.OpCode),
+			Protocol:  fmt.Sprintf("opcode:%d", r.Opcode),
 			Port:      53,
 			Allowed:   false,
-			Reason:    fmt.Sprintf("unsupported DNS opcode %d", hdr.OpCode),
+			Reason:    fmt.Sprintf("unsupported DNS opcode %d", r.Opcode),
 		})
-		return buildDNSHeaderError(hdr, dnsmessage.RCodeNotImplemented)
+		resp := new(dns.Msg)
+		resp.SetRcode(r, dns.RcodeNotImplemented)
+		resp.RecursionAvailable = true
+		resp.Question = nil
+		return resp
 	}
-	q, err := p.Question()
-	if err != nil {
-		if errors.Is(err, dnsmessage.ErrSectionDone) {
-			return buildDNSHeaderError(hdr, dnsmessage.RCodeFormatError)
-		}
-		return nil, err
+	if len(r.Question) == 0 {
+		resp := new(dns.Msg)
+		resp.SetRcode(r, dns.RcodeFormatError)
+		resp.RecursionAvailable = true
+		return resp
 	}
-	if _, nextErr := p.Question(); !errors.Is(nextErr, dnsmessage.ErrSectionDone) {
+	q := r.Question[0]
+	qTypeName := dnsTypeName(q.Qtype)
+	if len(r.Question) > 1 {
 		d.policy.RecordEvent(NetworkEvent{
 			Direction: "dns",
-			Protocol:  q.Type.String(),
-			Target:    normalizeDomain(q.Name.String()),
+			Protocol:  qTypeName,
+			Target:    normalizeDomain(q.Name),
 			Port:      53,
 			Allowed:   false,
 			Reason:    "multiple DNS questions not supported",
 		})
-		return buildDNSHeaderError(hdr, dnsmessage.RCodeFormatError)
+		resp := new(dns.Msg)
+		resp.SetRcode(r, dns.RcodeFormatError)
+		resp.RecursionAvailable = true
+		resp.Question = nil
+		return resp
 	}
 
-	rawName := q.Name.String()
+	rawName := q.Name
 	domain := normalizeDomain(rawName)
 	lookupFQDN := toFQDN(domain)
 	if lookupFQDN == "" && rawName == "." {
@@ -289,36 +241,40 @@ func (d *DNSServer) handleQuery(ctx context.Context, raw []byte, maxUDPBytes int
 		auditTarget = "."
 	}
 
-	if q.Class != dnsmessage.ClassINET {
+	reply := func(rcode int) *dns.Msg {
+		resp := new(dns.Msg)
+		resp.SetRcode(r, rcode)
+		resp.RecursionAvailable = true
+		resp.Compress = true
+		return resp
+	}
+
+	if q.Qclass != dns.ClassINET {
 		d.policy.RecordEvent(NetworkEvent{
 			Direction: "dns",
-			Protocol:  q.Type.String(),
+			Protocol:  qTypeName,
 			Target:    auditTarget,
 			Port:      53,
 			Allowed:   false,
-			Reason:    fmt.Sprintf("unsupported DNS class %s", q.Class),
+			Reason:    fmt.Sprintf("unsupported DNS class %s", dns.Class(q.Qclass)),
 		})
-		return buildDNSResponse(hdr, q, dnsmessage.RCodeNotImplemented, netip.Addr{})
+		return reply(dns.RcodeNotImplemented)
 	}
 
 	// Answer reverse lookups for synthetic Fake-IPs (198.18.0.0/15) locally
 	// without touching host DNS.
-	if q.Type == dnsmessage.TypePTR {
+	if q.Qtype == dns.TypePTR {
 		if ipStr, ok := parseReverseDNSName(domain); ok {
 			if ip, perr := netip.ParseAddr(ipStr); perr == nil && IsFakeIP(ip) {
 				d.policy.RecordEvent(NetworkEvent{
 					Direction: "dns",
-					Protocol:  q.Type.String(),
+					Protocol:  qTypeName,
 					Target:    auditTarget,
 					Port:      53,
 					Allowed:   true,
 					Reason:    "local fake-IP reverse lookup",
 				})
-				resp, err := buildFakeIPPTRResponse(hdr, q, d.fakeIPs, ip)
-				if err != nil {
-					return nil, err
-				}
-				return boundDNSResponse(hdr, q, resp, maxUDPBytes)
+				return boundDNSMsg(r, buildFakeIPPTRMsg(r, q, d.fakeIPs, ip), maxUDPBytes)
 			}
 		}
 	}
@@ -327,95 +283,92 @@ func (d *DNSServer) handleQuery(ctx context.Context, raw []byte, maxUDPBytes int
 	if !dec.Allowed {
 		d.policy.RecordEvent(NetworkEvent{
 			Direction: "dns",
-			Protocol:  q.Type.String(),
+			Protocol:  qTypeName,
 			Target:    auditTarget,
 			Port:      53,
 			Allowed:   false,
 			Reason:    dec.Reason,
 		})
-		return buildDNSResponse(hdr, q, dnsmessage.RCodeRefused, netip.Addr{})
+		return reply(dns.RcodeRefused)
 	}
 
 	// Guest network is IPv4-only: return empty NOERROR for AAAA.
-	if q.Type == dnsmessage.TypeAAAA {
+	if q.Qtype == dns.TypeAAAA {
 		d.policy.RecordEvent(NetworkEvent{
 			Direction: "dns",
-			Protocol:  q.Type.String(),
+			Protocol:  qTypeName,
 			Target:    auditTarget,
 			Port:      53,
 			Allowed:   true,
 			Reason:    dec.Reason,
 		})
-		return buildDNSResponse(hdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
+		return reply(dns.RcodeSuccess)
 	}
 
 	// Non-A records: suppressed on restricted policies to prevent DNS tunneling,
 	// forwarded via Go stdlib net.Resolver under unrestricted policies (FULL).
-	if q.Type != dnsmessage.TypeA {
+	if q.Qtype != dns.TypeA {
 		if !d.policy.AllowNonAddressDNS() {
 			d.policy.RecordEvent(NetworkEvent{
 				Direction: "dns",
-				Protocol:  q.Type.String(),
+				Protocol:  qTypeName,
 				Target:    auditTarget,
 				Port:      53,
 				Allowed:   true,
 				Reason:    dec.Reason,
 			})
-			return buildDNSResponse(hdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
+			return reply(dns.RcodeSuccess)
 		}
 		ext, ok := d.resolver.(ExtendedHostResolver)
 		if !ok {
 			d.policy.RecordEvent(NetworkEvent{
 				Direction: "dns",
-				Protocol:  q.Type.String(),
+				Protocol:  qTypeName,
 				Target:    auditTarget,
 				Port:      53,
 				Allowed:   true,
 				Reason:    dec.Reason,
 			})
-			return buildDNSResponse(hdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
+			return reply(dns.RcodeSuccess)
 		}
-		if !hdr.RecursionDesired {
+		if !r.RecursionDesired {
 			d.policy.RecordEvent(NetworkEvent{
 				Direction: "dns",
-				Protocol:  q.Type.String(),
+				Protocol:  qTypeName,
 				Target:    auditTarget,
 				Port:      53,
 				Allowed:   false,
 				Reason:    "non-recursive DNS query refused (RD=0)",
 			})
-			return buildDNSResponse(hdr, q, dnsmessage.RCodeRefused, netip.Addr{})
+			return reply(dns.RcodeRefused)
 		}
 		d.policy.RecordEvent(NetworkEvent{
 			Direction: "dns",
-			Protocol:  q.Type.String(),
+			Protocol:  qTypeName,
 			Target:    auditTarget,
 			Port:      53,
 			Allowed:   true,
 			Reason:    dec.Reason,
 		})
-		resp, err := resolveNonAddressDNS(ctx, ext, hdr, q, domain, lookupFQDN)
-		if err != nil {
-			return nil, err
-		}
-		return boundDNSResponse(hdr, q, resp, maxUDPBytes)
+		resp := resolveNonAddressDNS(ctx, ext, r, q, domain, lookupFQDN)
+		return boundDNSMsg(r, resp, maxUDPBytes)
 	}
 
-	if !hdr.RecursionDesired {
+	if !r.RecursionDesired {
 		d.policy.RecordEvent(NetworkEvent{
 			Direction: "dns",
-			Protocol:  q.Type.String(),
+			Protocol:  qTypeName,
 			Target:    auditTarget,
 			Port:      53,
 			Allowed:   false,
 			Reason:    "non-recursive DNS query refused (RD=0)",
 		})
-		return buildDNSResponse(hdr, q, dnsmessage.RCodeRefused, netip.Addr{})
+		return reply(dns.RcodeRefused)
 	}
 
 	d.policy.RecordEvent(NetworkEvent{
 		Direction: "dns",
-		Protocol:  q.Type.String(),
+		Protocol:  qTypeName,
 		Target:    auditTarget,
 		Port:      53,
 		Allowed:   true,
@@ -423,279 +376,215 @@ func (d *DNSServer) handleQuery(ctx context.Context, raw []byte, maxUDPBytes int
 	})
 
 	if domain == "" {
-		return buildDNSResponse(hdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
+		return reply(dns.RcodeSuccess)
 	}
 	fakeIP, err := d.fakeIPs.Allocate(domain)
 	if err != nil {
-		return buildDNSResponse(hdr, q, dnsmessage.RCodeServerFailure, netip.Addr{})
+		return reply(dns.RcodeServerFailure)
 	}
-	return buildDNSResponse(hdr, q, dnsmessage.RCodeSuccess, fakeIP)
+	resp := reply(dns.RcodeSuccess)
+	resp.Answer = []dns.RR{
+		&dns.A{
+			Hdr: dns.RR_Header{
+				Name:   q.Name,
+				Rrtype: dns.TypeA,
+				Class:  dns.ClassINET,
+				Ttl:    FakeIPDNSTTLSeconds,
+			},
+			A: fakeIP.AsSlice(),
+		},
+	}
+	return resp
 }
 
-func boundDNSResponse(reqHdr dnsmessage.Header, q dnsmessage.Question, resp []byte, maxUDPBytes int) ([]byte, error) {
-	if maxUDPBytes > 0 && len(resp) > maxUDPBytes {
-		return buildTruncatedDNSResponse(reqHdr, q)
+func dnsTypeName(qtype uint16) string {
+	if s, ok := dns.TypeToString[qtype]; ok {
+		return s
 	}
-	if maxUDPBytes == 0 && len(resp) > dnsTCPMaxPayload {
-		return buildDNSResponse(reqHdr, q, dnsmessage.RCodeServerFailure, netip.Addr{})
+	return fmt.Sprintf("TYPE%d", qtype)
+}
+
+func boundDNSMsg(req, resp *dns.Msg, maxUDPBytes int) *dns.Msg {
+	if maxUDPBytes > 0 {
+		resp.Truncate(maxUDPBytes)
+		return resp
 	}
-	return resp, nil
+	if resp.Len() > dnsTCPMaxPayload {
+		fail := new(dns.Msg)
+		fail.SetRcode(req, dns.RcodeServerFailure)
+		fail.RecursionAvailable = true
+		return fail
+	}
+	return resp
 }
 
 func resolveNonAddressDNS(
 	ctx context.Context,
 	ext ExtendedHostResolver,
-	reqHdr dnsmessage.Header,
-	q dnsmessage.Question,
+	req *dns.Msg,
+	q dns.Question,
 	domain string,
 	fqdn string,
-) ([]byte, error) {
+) *dns.Msg {
 	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	mapLookupErr := func(err error) ([]byte, error) {
+	reply := func(rcode int) *dns.Msg {
+		resp := new(dns.Msg)
+		resp.SetRcode(req, rcode)
+		resp.RecursionAvailable = true
+		resp.Compress = true
+		return resp
+	}
+
+	mapLookupErr := func(err error) *dns.Msg {
 		var dnsErr *net.DNSError
 		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
-			return buildDNSResponse(reqHdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
+			return reply(dns.RcodeSuccess)
 		}
-		return buildDNSResponse(reqHdr, q, dnsmessage.RCodeServerFailure, netip.Addr{})
+		return reply(dns.RcodeServerFailure)
 	}
 
-	startBuilder := func() (*dnsmessage.Builder, error) {
-		respHdr := dnsmessage.Header{
-			ID:                 reqHdr.ID,
-			Response:           true,
-			RecursionDesired:   reqHdr.RecursionDesired,
-			RecursionAvailable: true,
-			RCode:              dnsmessage.RCodeSuccess,
-		}
-		b := dnsmessage.NewBuilder(nil, respHdr)
-		b.EnableCompression()
-		if err := b.StartQuestions(); err != nil {
-			return nil, err
-		}
-		if err := b.Question(q); err != nil {
-			return nil, err
-		}
-		if err := b.StartAnswers(); err != nil {
-			return nil, err
-		}
-		return &b, nil
-	}
-
-	rrHdr := func(t dnsmessage.Type) dnsmessage.ResourceHeader {
-		return dnsmessage.ResourceHeader{
-			Name:  q.Name,
-			Type:  t,
-			Class: dnsmessage.ClassINET,
-			TTL:   0,
+	rrHdr := func(t uint16) dns.RR_Header {
+		return dns.RR_Header{
+			Name:   q.Name,
+			Rrtype: t,
+			Class:  dns.ClassINET,
+			Ttl:    0,
 		}
 	}
 
-	switch q.Type {
-	case dnsmessage.TypeTXT:
+	switch q.Qtype {
+	case dns.TypeTXT:
 		records, err := ext.LookupTXT(lookupCtx, fqdn)
 		if err != nil {
 			return mapLookupErr(err)
 		}
-		b, err := startBuilder()
-		if err != nil {
-			return nil, err
-		}
+		resp := reply(dns.RcodeSuccess)
 		for _, rec := range records {
-			if err := b.TXTResource(rrHdr(dnsmessage.TypeTXT), dnsmessage.TXTResource{
-				TXT: splitTXTStrings(rec),
-			}); err != nil {
-				return nil, err
-			}
+			resp.Answer = append(resp.Answer, &dns.TXT{
+				Hdr: rrHdr(dns.TypeTXT),
+				Txt: splitTXTStrings(rec),
+			})
 		}
-		return b.Finish()
+		return resp
 
-	case dnsmessage.TypeMX:
+	case dns.TypeMX:
 		records, err := ext.LookupMX(lookupCtx, fqdn)
 		if err != nil {
 			return mapLookupErr(err)
 		}
-		b, err := startBuilder()
-		if err != nil {
-			return nil, err
-		}
+		resp := reply(dns.RcodeSuccess)
 		for _, rec := range records {
 			if rec == nil {
 				continue
 			}
-			mxName, err := toDNSName(rec.Host)
-			if err != nil {
-				continue
-			}
-			if err := b.MXResource(rrHdr(dnsmessage.TypeMX), dnsmessage.MXResource{
-				Pref: rec.Pref,
-				MX:   mxName,
-			}); err != nil {
-				return nil, err
-			}
+			resp.Answer = append(resp.Answer, &dns.MX{
+				Hdr:        rrHdr(dns.TypeMX),
+				Preference: rec.Pref,
+				Mx:         dns.Fqdn(strings.TrimSpace(rec.Host)),
+			})
 		}
-		return b.Finish()
+		return resp
 
-	case dnsmessage.TypeSRV:
+	case dns.TypeSRV:
 		_, records, err := ext.LookupSRV(lookupCtx, "", "", fqdn)
 		if err != nil {
 			return mapLookupErr(err)
 		}
-		b, err := startBuilder()
-		if err != nil {
-			return nil, err
-		}
+		resp := reply(dns.RcodeSuccess)
 		for _, rec := range records {
 			if rec == nil {
 				continue
 			}
-			targetName, err := toDNSName(rec.Target)
-			if err != nil {
-				continue
-			}
-			if err := b.SRVResource(rrHdr(dnsmessage.TypeSRV), dnsmessage.SRVResource{
+			resp.Answer = append(resp.Answer, &dns.SRV{
+				Hdr:      rrHdr(dns.TypeSRV),
 				Priority: rec.Priority,
 				Weight:   rec.Weight,
 				Port:     rec.Port,
-				Target:   targetName,
-			}); err != nil {
-				return nil, err
-			}
+				Target:   dns.Fqdn(strings.TrimSpace(rec.Target)),
+			})
 		}
-		return b.Finish()
+		return resp
 
-	case dnsmessage.TypeNS:
+	case dns.TypeNS:
 		records, err := ext.LookupNS(lookupCtx, fqdn)
 		if err != nil {
 			return mapLookupErr(err)
 		}
-		b, err := startBuilder()
-		if err != nil {
-			return nil, err
-		}
+		resp := reply(dns.RcodeSuccess)
 		for _, rec := range records {
 			if rec == nil {
 				continue
 			}
-			nsName, err := toDNSName(rec.Host)
-			if err != nil {
-				continue
-			}
-			if err := b.NSResource(rrHdr(dnsmessage.TypeNS), dnsmessage.NSResource{
-				NS: nsName,
-			}); err != nil {
-				return nil, err
-			}
+			resp.Answer = append(resp.Answer, &dns.NS{
+				Hdr: rrHdr(dns.TypeNS),
+				Ns:  dns.Fqdn(strings.TrimSpace(rec.Host)),
+			})
 		}
-		return b.Finish()
+		return resp
 
-	case dnsmessage.TypeCNAME:
+	case dns.TypeCNAME:
 		cname, err := ext.LookupCNAME(lookupCtx, fqdn)
 		if err != nil {
 			return mapLookupErr(err)
 		}
-		b, err := startBuilder()
-		if err != nil {
-			return nil, err
-		}
+		resp := reply(dns.RcodeSuccess)
 		if normalizeDomain(cname) != domain {
-			if cn, err := toDNSName(cname); err == nil {
-				if err := b.CNAMEResource(rrHdr(dnsmessage.TypeCNAME), dnsmessage.CNAMEResource{
-					CNAME: cn,
-				}); err != nil {
-					return nil, err
-				}
-			}
+			resp.Answer = append(resp.Answer, &dns.CNAME{
+				Hdr:    rrHdr(dns.TypeCNAME),
+				Target: dns.Fqdn(strings.TrimSpace(cname)),
+			})
 		}
-		return b.Finish()
+		return resp
 
-	case dnsmessage.TypePTR:
+	case dns.TypePTR:
 		ipStr, ok := parseReverseDNSName(domain)
 		if !ok {
-			return buildDNSResponse(reqHdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
+			return reply(dns.RcodeSuccess)
 		}
 		names, err := ext.LookupAddr(lookupCtx, ipStr)
 		if err != nil {
 			return mapLookupErr(err)
 		}
-		b, err := startBuilder()
-		if err != nil {
-			return nil, err
-		}
+		resp := reply(dns.RcodeSuccess)
 		for _, name := range names {
-			ptrName, err := toDNSName(name)
-			if err != nil {
-				continue
-			}
-			if err := b.PTRResource(rrHdr(dnsmessage.TypePTR), dnsmessage.PTRResource{
-				PTR: ptrName,
-			}); err != nil {
-				return nil, err
-			}
+			resp.Answer = append(resp.Answer, &dns.PTR{
+				Hdr: rrHdr(dns.TypePTR),
+				Ptr: dns.Fqdn(strings.TrimSpace(name)),
+			})
 		}
-		return b.Finish()
+		return resp
 
 	default:
-		return buildDNSResponse(reqHdr, q, dnsmessage.RCodeSuccess, netip.Addr{})
+		return reply(dns.RcodeSuccess)
 	}
 }
 
-func buildFakeIPPTRResponse(
-	reqHdr dnsmessage.Header,
-	q dnsmessage.Question,
-	fakeIPs *FakeIPPool,
-	ip netip.Addr,
-) ([]byte, error) {
+func buildFakeIPPTRMsg(req *dns.Msg, q dns.Question, fakeIPs *FakeIPPool, ip netip.Addr) *dns.Msg {
+	resp := new(dns.Msg)
 	mappedDomain, ttl, found := fakeIPs.LookupWithTTL(ip)
 	if !found {
-		return buildDNSResponse(reqHdr, q, dnsmessage.RCodeNameError, netip.Addr{})
+		resp.SetRcode(req, dns.RcodeNameError)
+		resp.RecursionAvailable = true
+		return resp
 	}
-	ptrName, err := toDNSName(mappedDomain)
-	if err != nil {
-		return buildDNSResponse(reqHdr, q, dnsmessage.RCodeServerFailure, netip.Addr{})
-	}
-	respHdr := dnsmessage.Header{
-		ID:                 reqHdr.ID,
-		Response:           true,
-		Authoritative:      true,
-		RecursionDesired:   reqHdr.RecursionDesired,
-		RecursionAvailable: true,
-		RCode:              dnsmessage.RCodeSuccess,
-	}
-	b := dnsmessage.NewBuilder(nil, respHdr)
-	if err := b.StartQuestions(); err != nil {
-		return nil, err
-	}
-	if err := b.Question(q); err != nil {
-		return nil, err
-	}
-	if err := b.StartAnswers(); err != nil {
-		return nil, err
-	}
-	if err := b.PTRResource(
-		dnsmessage.ResourceHeader{
-			Name:  q.Name,
-			Type:  dnsmessage.TypePTR,
-			Class: dnsmessage.ClassINET,
-			TTL:   ttl,
+	resp.SetReply(req)
+	resp.Authoritative = true
+	resp.RecursionAvailable = true
+	resp.Compress = true
+	resp.Answer = []dns.RR{
+		&dns.PTR{
+			Hdr: dns.RR_Header{
+				Name:   q.Name,
+				Rrtype: dns.TypePTR,
+				Class:  dns.ClassINET,
+				Ttl:    ttl,
+			},
+			Ptr: dns.Fqdn(mappedDomain),
 		},
-		dnsmessage.PTRResource{PTR: ptrName},
-	); err != nil {
-		return nil, err
 	}
-	return b.Finish()
-}
-
-func toDNSName(host string) (dnsmessage.Name, error) {
-	host = strings.TrimSpace(host)
-	if host == "" || host == "." {
-		return dnsmessage.NewName(".")
-	}
-	if !strings.HasSuffix(host, ".") {
-		host += "."
-	}
-	return dnsmessage.NewName(host)
+	return resp
 }
 
 func splitTXTStrings(s string) []string {
@@ -758,91 +647,4 @@ func parseReverseDNSName(domain string) (string, bool) {
 		return netip.AddrFrom16(b).String(), true
 	}
 	return "", false
-}
-
-func buildTruncatedDNSResponse(reqHdr dnsmessage.Header, q dnsmessage.Question) ([]byte, error) {
-	respHdr := dnsmessage.Header{
-		ID:                 reqHdr.ID,
-		Response:           true,
-		Truncated:          true,
-		RecursionDesired:   reqHdr.RecursionDesired,
-		RecursionAvailable: true,
-		RCode:              dnsmessage.RCodeSuccess,
-	}
-	b := dnsmessage.NewBuilder(nil, respHdr)
-	if err := b.StartQuestions(); err != nil {
-		return nil, err
-	}
-	if err := b.Question(q); err != nil {
-		return nil, err
-	}
-	return b.Finish()
-}
-
-func buildDNSHeaderError(reqHdr dnsmessage.Header, rcode dnsmessage.RCode) ([]byte, error) {
-	respHdr := dnsmessage.Header{
-		ID:                 reqHdr.ID,
-		Response:           true,
-		OpCode:             reqHdr.OpCode,
-		RecursionDesired:   reqHdr.RecursionDesired,
-		RecursionAvailable: true,
-		RCode:              rcode,
-	}
-	b := dnsmessage.NewBuilder(nil, respHdr)
-	return b.Finish()
-}
-
-func buildDNSServFail(raw []byte) ([]byte, error) {
-	var p dnsmessage.Parser
-	hdr, err := p.Start(raw)
-	if err != nil {
-		return nil, err
-	}
-	if hdr.Response {
-		return nil, nil
-	}
-	q, err := p.Question()
-	if err != nil {
-		return buildDNSHeaderError(hdr, dnsmessage.RCodeServerFailure)
-	}
-	return buildDNSResponse(hdr, q, dnsmessage.RCodeServerFailure, netip.Addr{})
-}
-
-func buildDNSResponse(
-	reqHdr dnsmessage.Header,
-	q dnsmessage.Question,
-	rcode dnsmessage.RCode,
-	aAddr netip.Addr,
-) ([]byte, error) {
-	respHdr := dnsmessage.Header{
-		ID:                 reqHdr.ID,
-		Response:           true,
-		RecursionDesired:   reqHdr.RecursionDesired,
-		RecursionAvailable: true,
-		RCode:              rcode,
-	}
-	b := dnsmessage.NewBuilder(nil, respHdr)
-	if err := b.StartQuestions(); err != nil {
-		return nil, err
-	}
-	if err := b.Question(q); err != nil {
-		return nil, err
-	}
-	if aAddr.Is4() {
-		if err := b.StartAnswers(); err != nil {
-			return nil, err
-		}
-		if err := b.AResource(
-			dnsmessage.ResourceHeader{
-				Name:  q.Name,
-				Type:  dnsmessage.TypeA,
-				Class: dnsmessage.ClassINET,
-				TTL:   FakeIPDNSTTLSeconds,
-			},
-			dnsmessage.AResource{A: aAddr.As4()},
-		); err != nil {
-			return nil, err
-		}
-	}
-	return b.Finish()
 }

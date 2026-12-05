@@ -10,7 +10,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -24,7 +23,7 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/net/dns/dnsmessage"
+	"github.com/miekg/dns"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -136,6 +135,9 @@ func newTestHarness(t *testing.T, cfg Config, opts EngineOptions) *testHarness {
 	opts.ChannelOverride = hostCh
 	if cfg.ControlListen == "" {
 		cfg.ControlListen = "tcp:127.0.0.1:0"
+	}
+	if cfg.ControlListen != "none" && cfg.ControlToken == "" {
+		cfg.ControlToken = "test-control-token"
 	}
 
 	eng, err := StartEngine(cfg, opts)
@@ -249,7 +251,7 @@ func (h *testHarness) guestListenUDP(port uint16) (*gonet.UDPConn, error) {
 	}, nil, ipv4.ProtocolNumber)
 }
 
-func (h *testHarness) guestDNSQuery(name string, qtype dnsmessage.Type, rd bool) (dnsmessage.Message, error) {
+func (h *testHarness) guestDNSQuery(name string, qtype uint16, rd bool) (*dns.Msg, error) {
 	dnsAddr := tcpip.FullAddress{
 		NIC:  1,
 		Addr: tcpip.AddrFrom4(netip.MustParseAddr(DefaultDNSIP).As4()),
@@ -257,87 +259,37 @@ func (h *testHarness) guestDNSQuery(name string, qtype dnsmessage.Type, rd bool)
 	}
 	conn, err := gonet.DialUDP(h.guestStack, nil, &dnsAddr, ipv4.ProtocolNumber)
 	if err != nil {
-		return dnsmessage.Message{}, err
+		return nil, err
 	}
 	defer conn.Close()
 
-	if !strings.HasSuffix(name, ".") {
-		name += "."
-	}
-	qname, err := dnsmessage.NewName(name)
-	if err != nil {
-		return dnsmessage.Message{}, err
-	}
-	msg := dnsmessage.Message{
-		Header: dnsmessage.Header{ID: 0x1234, RecursionDesired: rd},
-		Questions: []dnsmessage.Question{{
-			Name:  qname,
-			Type:  qtype,
-			Class: dnsmessage.ClassINET,
-		}},
-	}
-	wire, err := msg.Pack()
-	if err != nil {
-		return dnsmessage.Message{}, err
-	}
+	req := new(dns.Msg)
+	req.SetQuestion(dns.Fqdn(name), qtype)
+	req.RecursionDesired = rd
 	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-	if _, err := conn.Write(wire); err != nil {
-		return dnsmessage.Message{}, err
+	dc := &dns.Conn{Conn: conn}
+	if err := dc.WriteMsg(req); err != nil {
+		return nil, err
 	}
-	buf := make([]byte, 4096)
-	n, err := conn.Read(buf)
-	if err != nil {
-		return dnsmessage.Message{}, err
-	}
-	var resp dnsmessage.Message
-	if err := resp.Unpack(buf[:n]); err != nil {
-		return dnsmessage.Message{}, err
-	}
-	return resp, nil
+	return dc.ReadMsg()
 }
 
-func (h *testHarness) guestDNSQueryTCP(name string, qtype dnsmessage.Type) (dnsmessage.Message, error) {
+func (h *testHarness) guestDNSQueryTCP(name string, qtype uint16) (*dns.Msg, error) {
 	conn, err := h.guestDialTCP(netip.MustParseAddr(DefaultDNSIP), 53)
 	if err != nil {
-		return dnsmessage.Message{}, err
+		return nil, err
 	}
 	defer conn.Close()
-	if !strings.HasSuffix(name, ".") {
-		name += "."
-	}
-	qname, err := dnsmessage.NewName(name)
-	if err != nil {
-		return dnsmessage.Message{}, err
-	}
-	wire, err := (&dnsmessage.Message{
-		Header: dnsmessage.Header{ID: 0x2222, RecursionDesired: true},
-		Questions: []dnsmessage.Question{{
-			Name:  qname,
-			Type:  qtype,
-			Class: dnsmessage.ClassINET,
-		}},
-	}).Pack()
-	if err != nil {
-		return dnsmessage.Message{}, err
-	}
+
+	req := new(dns.Msg)
+	req.SetQuestion(dns.Fqdn(name), qtype)
+	req.RecursionDesired = true
 	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-	var lenBuf [2]byte
-	binary.BigEndian.PutUint16(lenBuf[:], uint16(len(wire)))
-	if _, err := conn.Write(append(lenBuf[:], wire...)); err != nil {
-		return dnsmessage.Message{}, err
+	dc := &dns.Conn{Conn: conn}
+	if err := dc.WriteMsg(req); err != nil {
+		return nil, err
 	}
-	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
-		return dnsmessage.Message{}, err
-	}
-	respWire := make([]byte, binary.BigEndian.Uint16(lenBuf[:]))
-	if _, err := io.ReadFull(conn, respWire); err != nil {
-		return dnsmessage.Message{}, err
-	}
-	var resp dnsmessage.Message
-	if err := resp.Unpack(respWire); err != nil {
-		return dnsmessage.Message{}, err
-	}
-	return resp, nil
+	return dc.ReadMsg()
 }
 
 func generateSelfSignedCert(t *testing.T, dnsNames ...string) tls.Certificate {
@@ -405,67 +357,67 @@ func TestEndToEndDNSFakeIPPTRAndNonAddress(t *testing.T) {
 	}, EngineOptions{Resolver: res})
 
 	// Allowed A query allocates Fake-IP.
-	resp, err := h.guestDNSQuery("allowed.example", dnsmessage.TypeA, true)
+	resp, err := h.guestDNSQuery("allowed.example", dns.TypeA, true)
 	if err != nil {
 		t.Fatalf("DNS A allowed.example: %v", err)
 	}
-	if resp.Header.RCode != dnsmessage.RCodeSuccess || len(resp.Answers) != 1 {
-		t.Fatalf("expected 1 A answer, got rcode=%v answers=%d", resp.Header.RCode, len(resp.Answers))
+	if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+		t.Fatalf("expected 1 A answer, got rcode=%v answers=%d", resp.Rcode, len(resp.Answer))
 	}
-	aRec := resp.Answers[0].Body.(*dnsmessage.AResource)
-	fakeIP := netip.AddrFrom4(aRec.A)
-	if !IsFakeIP(fakeIP) {
-		t.Fatalf("expected FakeIP in 198.18.0.0/15, got %s", fakeIP)
+	aRec := resp.Answer[0].(*dns.A)
+	fakeIP, ok := netip.AddrFromSlice(aRec.A.To4())
+	if !ok || !IsFakeIP(fakeIP) {
+		t.Fatalf("expected FakeIP in 198.18.0.0/15, got %s", aRec.A)
 	}
 
 	// Local Fake-IP PTR answers authoritatively without touching host DNS.
 	oct := fakeIP.As4()
 	ptrName := fmt.Sprintf("%d.%d.%d.%d.in-addr.arpa", oct[3], oct[2], oct[1], oct[0])
-	ptrResp, err := h.guestDNSQuery(ptrName, dnsmessage.TypePTR, true)
+	ptrResp, err := h.guestDNSQuery(ptrName, dns.TypePTR, true)
 	if err != nil {
 		t.Fatalf("DNS PTR fakeIP: %v", err)
 	}
-	if ptrResp.Header.RCode != dnsmessage.RCodeSuccess || len(ptrResp.Answers) != 1 {
-		t.Fatalf("expected 1 PTR answer, got rcode=%v answers=%d", ptrResp.Header.RCode, len(ptrResp.Answers))
+	if ptrResp.Rcode != dns.RcodeSuccess || len(ptrResp.Answer) != 1 {
+		t.Fatalf("expected 1 PTR answer, got rcode=%v answers=%d", ptrResp.Rcode, len(ptrResp.Answer))
 	}
-	if got := ptrResp.Answers[0].Body.(*dnsmessage.PTRResource).PTR.String(); got != "allowed.example." {
+	if got := ptrResp.Answer[0].(*dns.PTR).Ptr; got != "allowed.example." {
 		t.Fatalf("PTR = %q, want allowed.example.", got)
 	}
 
 	// Denied domain returns REFUSED.
-	denied, err := h.guestDNSQuery("evil.example", dnsmessage.TypeA, true)
+	denied, err := h.guestDNSQuery("evil.example", dns.TypeA, true)
 	if err != nil {
 		t.Fatalf("DNS A evil.example: %v", err)
 	}
-	if denied.Header.RCode != dnsmessage.RCodeRefused {
-		t.Fatalf("evil.example rcode = %v, want REFUSED", denied.Header.RCode)
+	if denied.Rcode != dns.RcodeRefused {
+		t.Fatalf("evil.example rcode = %v, want REFUSED", denied.Rcode)
 	}
 
 	// RD=0 is refused.
-	rd0, err := h.guestDNSQuery("allowed.example", dnsmessage.TypeA, false)
+	rd0, err := h.guestDNSQuery("allowed.example", dns.TypeA, false)
 	if err != nil {
 		t.Fatalf("DNS RD=0: %v", err)
 	}
-	if rd0.Header.RCode != dnsmessage.RCodeRefused {
-		t.Fatalf("RD=0 rcode = %v, want REFUSED", rd0.Header.RCode)
+	if rd0.Rcode != dns.RcodeRefused {
+		t.Fatalf("RD=0 rcode = %v, want REFUSED", rd0.Rcode)
 	}
 
 	// AAAA returns empty NOERROR.
-	aaaa, err := h.guestDNSQuery("allowed.example", dnsmessage.TypeAAAA, true)
+	aaaa, err := h.guestDNSQuery("allowed.example", dns.TypeAAAA, true)
 	if err != nil {
 		t.Fatalf("DNS AAAA: %v", err)
 	}
-	if aaaa.Header.RCode != dnsmessage.RCodeSuccess || len(aaaa.Answers) != 0 {
-		t.Fatalf("AAAA got rcode=%v answers=%d, want empty NOERROR", aaaa.Header.RCode, len(aaaa.Answers))
+	if aaaa.Rcode != dns.RcodeSuccess || len(aaaa.Answer) != 0 {
+		t.Fatalf("AAAA got rcode=%v answers=%d, want empty NOERROR", aaaa.Rcode, len(aaaa.Answer))
 	}
 
 	// Restricted policy suppresses TXT records (anti-tunneling).
-	txtRestricted, err := h.guestDNSQuery("txt.example", dnsmessage.TypeTXT, true)
+	txtRestricted, err := h.guestDNSQuery("txt.example", dns.TypeTXT, true)
 	if err != nil {
 		t.Fatalf("DNS TXT restricted: %v", err)
 	}
-	if txtRestricted.Header.RCode != dnsmessage.RCodeSuccess || len(txtRestricted.Answers) != 0 {
-		t.Fatalf("restricted TXT got answers=%d, want 0", len(txtRestricted.Answers))
+	if txtRestricted.Rcode != dns.RcodeSuccess || len(txtRestricted.Answer) != 0 {
+		t.Fatalf("restricted TXT got answers=%d, want 0", len(txtRestricted.Answer))
 	}
 
 	// Switching to FULL policy (default_allow, block_private=false, inspect_sni=false) enables TXT & MX over UDP/TCP.
@@ -476,19 +428,19 @@ func TestEndToEndDNSFakeIPPTRAndNonAddress(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("ApplyPolicy FULL: %v", err)
 	}
-	txtFull, err := h.guestDNSQueryTCP("txt.example", dnsmessage.TypeTXT)
+	txtFull, err := h.guestDNSQueryTCP("txt.example", dns.TypeTXT)
 	if err != nil {
 		t.Fatalf("DNS TXT FULL TCP: %v", err)
 	}
-	if len(txtFull.Answers) != 2 {
-		t.Fatalf("FULL TXT answers = %d, want 2", len(txtFull.Answers))
+	if len(txtFull.Answer) != 2 {
+		t.Fatalf("FULL TXT answers = %d, want 2", len(txtFull.Answer))
 	}
-	mxFull, err := h.guestDNSQuery("mx.example", dnsmessage.TypeMX, true)
+	mxFull, err := h.guestDNSQuery("mx.example", dns.TypeMX, true)
 	if err != nil {
 		t.Fatalf("DNS MX FULL: %v", err)
 	}
-	if len(mxFull.Answers) != 1 || mxFull.Answers[0].Body.(*dnsmessage.MXResource).MX.String() != "mail.mx.example." {
-		t.Fatalf("FULL MX unexpected: %+v", mxFull.Answers)
+	if len(mxFull.Answer) != 1 || mxFull.Answer[0].(*dns.MX).Mx != "mail.mx.example." {
+		t.Fatalf("FULL MX unexpected: %+v", mxFull.Answer)
 	}
 }
 
@@ -536,11 +488,11 @@ func TestEndToEndTLSSNIPassthroughRejectionAndLiveRevocation(t *testing.T) {
 		},
 	}, EngineOptions{Resolver: res, DialContext: dialer})
 
-	dnsResp, err := h.guestDNSQuery("allowed.example", dnsmessage.TypeA, true)
+	dnsResp, err := h.guestDNSQuery("allowed.example", dns.TypeA, true)
 	if err != nil {
 		t.Fatalf("DNS: %v", err)
 	}
-	fakeIP := netip.AddrFrom4(dnsResp.Answers[0].Body.(*dnsmessage.AResource).A)
+	fakeIP, _ := netip.AddrFromSlice(dnsResp.Answer[0].(*dns.A).A.To4())
 
 	// 1. Mismatched SNI must be rejected before touching upstream.
 	rawBad, err := h.guestDialTCP(fakeIP, 443)
@@ -643,11 +595,11 @@ func TestEndToEndStdlibHTTPProxyKeepAliveSmugglingAndRevocation(t *testing.T) {
 		},
 	}, EngineOptions{Resolver: res, DialContext: dialer})
 
-	dnsResp, err := h.guestDNSQuery("good.example", dnsmessage.TypeA, true)
+	dnsResp, err := h.guestDNSQuery("good.example", dns.TypeA, true)
 	if err != nil {
 		t.Fatalf("DNS: %v", err)
 	}
-	fakeIP := netip.AddrFrom4(dnsResp.Answers[0].Body.(*dnsmessage.AResource).A)
+	fakeIP, _ := netip.AddrFromSlice(dnsResp.Answer[0].(*dns.A).A.To4())
 
 	// 1. Keep-alive request #1 (valid Host, absent User-Agent preserved) succeeds;
 	// keep-alive request #2 on same socket with mismatched Host fails with 403!
@@ -673,14 +625,15 @@ func TestEndToEndStdlibHTTPProxyKeepAliveSmugglingAndRevocation(t *testing.T) {
 		t.Fatalf("User-Agent was injected as %v, expected <absent>", gotUA)
 	}
 
-	// Second keep-alive request tries Host smuggling to evil.example -> 403!
+	// Second keep-alive request tries Host smuggling to evil.example -> deterministic 403!
 	_, _ = io.WriteString(conn, "GET /two HTTP/1.1\r\nHost: evil.example\r\n\r\n")
 	resp2, err := http.ReadResponse(br, nil)
-	if err == nil {
-		resp2.Body.Close()
-		if resp2.StatusCode != http.StatusForbidden {
-			t.Fatalf("expected 403 on mismatched keep-alive Host, got %d", resp2.StatusCode)
-		}
+	if err != nil {
+		t.Fatalf("ReadResponse 2: %v (expected flushed 403 Forbidden)", err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on mismatched keep-alive Host, got %d", resp2.StatusCode)
 	}
 
 	// 2. CONNECT, Upgrade, conflicting Content-Length, unknown Transfer-Encoding,
@@ -1115,5 +1068,303 @@ func TestControlServerAtomicStateRollbackAndAuth(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("second DELETE status = %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestEndToEndHTTPProxyHalfCloseEOF(t *testing.T) {
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer upLn.Close()
+	upSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "half-close-ok")
+		}),
+	}
+	go func() { _ = upSrv.Serve(upLn) }()
+	defer upSrv.Close()
+
+	res := &stubResolver{
+		addrs: map[string][]net.IPAddr{"good.example": {{IP: net.ParseIP("93.184.216.34")}}},
+	}
+	dialer := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr == "93.184.216.34:80" {
+			return (&net.Dialer{}).DialContext(ctx, network, upLn.Addr().String())
+		}
+		return nil, fmt.Errorf("unexpected dial %s", addr)
+	}
+
+	h := newTestHarness(t, Config{
+		Policy: PolicyConfig{
+			DefaultEgress: "deny",
+			InspectSNI:    boolPtr(true),
+			Egress:        []EgressRule{{Action: "allow", Domains: []string{"good.example"}, Ports: []int{80}}},
+		},
+	}, EngineOptions{Resolver: res, DialContext: dialer})
+
+	dnsResp, err := h.guestDNSQuery("good.example", dns.TypeA, true)
+	if err != nil {
+		t.Fatalf("DNS: %v", err)
+	}
+	fakeIP, _ := netip.AddrFromSlice(dnsResp.Answer[0].(*dns.A).A.To4())
+
+	conn, err := h.guestDialTCP(fakeIP, 80)
+	if err != nil {
+		t.Fatalf("guestDialTCP: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	// Write HTTP request and immediately half-close guest write side (like `printf ... | nc`).
+	_, _ = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: good.example\r\nConnection: close\r\n\r\n")
+	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("ReadResponse after half-close: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "half-close-ok" {
+		t.Fatalf("half-close resp = %d %q, want 200 half-close-ok", resp.StatusCode, body)
+	}
+}
+
+func TestEndToEndDirectIPRevocationWithRemainingDomainRule(t *testing.T) {
+	cert := generateSelfSignedCert(t, "good.example")
+	tlsLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer tlsLn.Close()
+	go func() {
+		for {
+			c, err := tlsLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	dialer := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr == "93.184.216.34:443" {
+			return (&net.Dialer{}).DialContext(ctx, network, tlsLn.Addr().String())
+		}
+		return nil, fmt.Errorf("unexpected dial %s", addr)
+	}
+
+	h := newTestHarness(t, Config{
+		Policy: PolicyConfig{
+			DefaultEgress: "deny",
+			InspectSNI:    boolPtr(true),
+			Egress: []EgressRule{
+				{Action: "allow", CIDRs: []string{"93.184.216.34/32"}, Ports: []int{443}},
+				{Action: "allow", Domains: []string{"good.example"}, Ports: []int{443}},
+			},
+		},
+	}, EngineOptions{DialContext: dialer})
+
+	// Establish direct-IP TLS flow with SNI good.example.
+	raw, err := h.guestDialTCP(netip.MustParseAddr("93.184.216.34"), 443)
+	if err != nil {
+		t.Fatalf("guestDialTCP direct IP: %v", err)
+	}
+	defer raw.Close()
+	tc := tls.Client(raw, &tls.Config{ServerName: "good.example", InsecureSkipVerify: true})
+	_ = tc.SetDeadline(time.Now().Add(3 * time.Second))
+	if err := tc.Handshake(); err != nil {
+		t.Fatalf("direct-IP TLS handshake: %v", err)
+	}
+	if _, err := tc.Write([]byte("ok")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	buf := make([]byte, 2)
+	if _, err := io.ReadFull(tc, buf); err != nil || string(buf) != "ok" {
+		t.Fatalf("echo = %q err=%v", buf, err)
+	}
+
+	// Remove CIDR allow while keeping domain allow for good.example:
+	// the direct-IP flow MUST be revoked immediately.
+	if err := h.engine.ApplyPolicy(PolicyConfig{
+		DefaultEgress: "deny",
+		InspectSNI:    boolPtr(true),
+		Egress: []EgressRule{
+			{Action: "allow", Domains: []string{"good.example"}, Ports: []int{443}},
+		},
+	}); err != nil {
+		t.Fatalf("ApplyPolicy remove CIDR: %v", err)
+	}
+	_ = tc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := tc.Read(buf); err == nil {
+		t.Fatal("expected direct-IP flow to be revoked after removing CIDR rule")
+	}
+}
+
+func TestEndToEndUnallocatedFakeIPDeniedUnderFullPolicy(t *testing.T) {
+	var dialed atomic.Int32
+	dialer := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialed.Add(1)
+		return nil, fmt.Errorf("should not dial %s", addr)
+	}
+
+	h := newTestHarness(t, Config{
+		Policy: PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  boolPtr(false),
+			InspectSNI:    boolPtr(false),
+		},
+	}, EngineOptions{DialContext: dialer})
+
+	if c, err := h.guestDialTCP(netip.MustParseAddr("198.18.99.99"), 80); err == nil {
+		_ = c.Close()
+		t.Fatal("expected unallocated Fake-IP TCP dial to be denied even under FULL policy")
+	}
+	if dialed.Load() != 0 {
+		t.Fatalf("upstream dialer was called %d times for unallocated Fake-IP", dialed.Load())
+	}
+
+	// Also verify UDP to an unallocated Fake-IP is denied and does not dial upstream.
+	uaddr := tcpip.FullAddress{
+		NIC:  1,
+		Addr: tcpip.AddrFrom4([4]byte{198, 18, 99, 99}),
+		Port: 5353,
+	}
+	uconn, err := gonet.DialUDP(h.guestStack, nil, &uaddr, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("guest DialUDP: %v", err)
+	}
+	defer uconn.Close()
+	_, _ = uconn.Write([]byte("probe"))
+	time.Sleep(50 * time.Millisecond)
+	if dialed.Load() != 0 {
+		t.Fatalf("upstream dialer was called %d times for unallocated Fake-IP UDP", dialed.Load())
+	}
+}
+
+func TestStartControlServerRejectsEmptyToken(t *testing.T) {
+	if _, err := StartControlServer("tcp:127.0.0.1:0", "", nil); err == nil {
+		t.Fatal("expected empty control token to be rejected")
+	}
+	if _, err := StartControlServer("tcp:127.0.0.1:0", "   ", nil); err == nil {
+		t.Fatal("expected whitespace control token to be rejected")
+	}
+}
+
+func TestCrossDirectionForwardConflictsAndAtomicRollback(t *testing.T) {
+	h := newTestHarness(t, Config{
+		Policy: PolicyConfig{Generation: 2, DefaultEgress: "deny"},
+	}, EngineOptions{})
+
+	// 1. ApplyState rejects h2g and g2h sharing the same guest_address.
+	conflictIP := []ForwardSpec{
+		{ID: "h1", Direction: ForwardHostToGuest, Protocol: "tcp", HostAddr: "127.0.0.1", HostPort: 0, GuestAddr: "10.0.2.101", GuestPort: 8080},
+		{ID: "g1", Direction: ForwardGuestToHost, Protocol: "tcp", HostAddr: "127.0.0.1", HostPort: 9000, GuestAddr: "10.0.2.101", GuestPort: 9000},
+	}
+	if _, err := h.engine.ApplyState(StateUpdate{
+		Policy:   PolicyConfig{Generation: 3, DefaultEgress: "deny"},
+		Forwards: &conflictIP,
+	}); err == nil {
+		t.Fatal("expected cross-direction shared guest_address to be rejected")
+	}
+
+	// 2. AddForward rejects adding h2g on a guest_address already owned by g2h and vice versa.
+	if _, err := h.engine.AddForward(ForwardSpec{
+		ID:        "g1",
+		Direction: ForwardGuestToHost,
+		Protocol:  "tcp",
+		HostAddr:  "127.0.0.1",
+		HostPort:  9000,
+		GuestAddr: "10.0.2.102",
+		GuestPort: 9000,
+	}); err != nil {
+		t.Fatalf("AddForward g1: %v", err)
+	}
+	if _, err := h.engine.AddForward(ForwardSpec{
+		ID:        "h1",
+		Direction: ForwardHostToGuest,
+		Protocol:  "tcp",
+		HostAddr:  "127.0.0.1",
+		HostPort:  0,
+		GuestAddr: "10.0.2.102",
+		GuestPort: 8080,
+	}); err == nil {
+		t.Fatal("expected h2g on active g2h virtual IP to be rejected")
+	}
+
+	// 3. Stale generation in ApplyState rolls back staged guest NIC IP and host socket cleanly.
+	stagedFwds := []ForwardSpec{
+		{ID: "g1", Direction: ForwardGuestToHost, Protocol: "tcp", HostAddr: "127.0.0.1", HostPort: 9000, GuestAddr: "10.0.2.102", GuestPort: 9000},
+		{ID: "g2", Direction: ForwardGuestToHost, Protocol: "tcp", HostAddr: "127.0.0.1", HostPort: 9001, GuestAddr: "10.0.2.105", GuestPort: 9001},
+		{ID: "h2", Direction: ForwardHostToGuest, Protocol: "tcp", HostAddr: "127.0.0.1", HostPort: 0, GuestPort: 8081},
+	}
+	if _, err := h.engine.ApplyState(StateUpdate{
+		Policy:   PolicyConfig{Generation: 1, DefaultEgress: "deny"}, // stale (< 2)
+		Forwards: &stagedFwds,
+	}); err == nil {
+		t.Fatal("expected stale generation ApplyState to fail")
+	}
+	if got := h.engine.ListForwards(); len(got) != 1 || got[0].ID != "g1" {
+		t.Fatalf("expected rollback to preserve only g1, got %+v", got)
+	}
+	if h.engine.GuestForwards.OwnsVirtualIP(netip.MustParseAddr("10.0.2.105")) {
+		t.Fatal("expected rolled-back g2 virtual IP 10.0.2.105 not to remain owned")
+	}
+}
+
+func TestEndToEndUDPIngressWildcardReplyAndRevocation(t *testing.T) {
+	h := newTestHarness(t, Config{
+		Policy: PolicyConfig{DefaultIngress: "allow"},
+		Forwards: []ForwardSpec{
+			{ID: "wild-udp", Direction: ForwardHostToGuest, Protocol: "udp", HostAddr: "0.0.0.0", HostPort: 0, GuestPort: 8089},
+		},
+	}, EngineOptions{})
+
+	guestUDP, err := h.guestListenUDP(8089)
+	if err != nil {
+		t.Fatalf("guestListenUDP: %v", err)
+	}
+	t.Cleanup(func() { _ = guestUDP.Close() })
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, addr, err := guestUDP.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = guestUDP.WriteTo(buf[:n], addr)
+		}
+	}()
+
+	hostPort := h.engine.ListForwards()[0].HostPort
+	client, err := net.DialTimeout("udp4", fmt.Sprintf("127.0.0.1:%d", hostPort), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial wildcard UDP ingress: %v", err)
+	}
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := client.Write([]byte("wild-ok")); err != nil {
+		t.Fatalf("write UDP: %v", err)
+	}
+	buf := make([]byte, 32)
+	n, err := client.Read(buf)
+	if err != nil || string(buf[:n]) != "wild-ok" {
+		t.Fatalf("wildcard UDP echo = %q err=%v", buf[:n], err)
+	}
+
+	if err := h.engine.ApplyPolicy(PolicyConfig{DefaultIngress: "deny"}); err != nil {
+		t.Fatalf("ApplyPolicy deny: %v", err)
+	}
+	_ = client.SetDeadline(time.Now().Add(200 * time.Millisecond))
+	_, _ = client.Write([]byte("denied"))
+	if _, err := client.Read(buf); err == nil {
+		t.Fatal("expected wildcard UDP packet dropped after ingress deny")
 	}
 }

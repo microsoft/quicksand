@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
+	"syscall"
 	"time"
 )
 
@@ -20,39 +22,6 @@ func (c dialCandidate) dialHost() string {
 		return c.ip.WithZone(c.zone).String()
 	}
 	return c.ip.String()
-}
-
-// interleaveAddressFamilies alternates IPv4 and IPv6 candidates so unreachable
-// addresses in one family cannot starve reachable candidates in the other.
-func interleaveAddressFamilies(candidates []dialCandidate) []dialCandidate {
-	if len(candidates) <= 2 {
-		return candidates
-	}
-	var v4, v6 []dialCandidate
-	for _, c := range candidates {
-		if c.ip.Is4() {
-			v4 = append(v4, c)
-		} else {
-			v6 = append(v6, c)
-		}
-	}
-	if len(v4) == 0 || len(v6) == 0 {
-		return candidates
-	}
-	first, second := v4, v6
-	if !candidates[0].ip.Is4() {
-		first, second = v6, v4
-	}
-	out := make([]dialCandidate, 0, len(candidates))
-	for i := 0; i < max(len(first), len(second)); i++ {
-		if i < len(first) {
-			out = append(out, first[i])
-		}
-		if i < len(second) {
-			out = append(out, second[i])
-		}
-	}
-	return out
 }
 
 // needsNAT64Probe reports whether ip could be a DNS64/NAT64-synthesized IPv6
@@ -141,9 +110,10 @@ func (h *EgressHandler) probeNAT64Prefixes(ctx context.Context, candidates []net
 	}
 }
 
-// dialDomainSafe resolves domain via the host OS resolver, validates every
-// candidate IP against PolicyEngine (SSRF/private/loopback/guest-subnet/NAT64),
-// and dials authorized candidates using staggered dual-family racing.
+// dialDomainSafe resolves domain and dials an authorized IP. In production it
+// delegates resolution and RFC 6555 Happy Eyeballs directly to Go stdlib
+// net.Dialer with a pre-connect ControlContext policy gate; when tests inject a
+// custom DialContext or HostResolver it falls back to a simple sequential loop.
 func (h *EgressHandler) dialDomainSafe(
 	ctx context.Context,
 	flow *activeFlow,
@@ -152,6 +122,116 @@ func (h *EgressHandler) dialDomainSafe(
 	port uint16,
 	inspected bool,
 	l7Host string,
+) (net.Conn, netip.Addr, string, error) {
+	authorizeIP := func(ip netip.Addr, nat64Known bool) (string, bool) {
+		if !nat64Known && needsNAT64Probe(ip) {
+			return "NAT64 prefix discovery failed for IPv6 candidate", false
+		}
+		if h.isGuestSubnetCandidate(ip) {
+			return "resolved IP targets reserved guest virtual subnet", false
+		}
+		dec := h.policy.EvaluateDomainAndIP(domain, ip, proto, port)
+		if !dec.Allowed {
+			return dec.Reason, false
+		}
+		if h.policy.InspectSNI() && !dec.UninspectedCIDRAllow {
+			if proto == "udp" && (port == 80 || port == 443) {
+				return "UDP/QUIC on port 80/443 denied while inspect_sni is enabled", false
+			}
+			if proto == "tcp" && (port == 80 || port == 443) && (!inspected || l7Host != domain) {
+				return "missing required L7 SNI/Host inspection", false
+			}
+		}
+		return dec.Reason, true
+	}
+
+	if h.useStdlibDialer {
+		return h.dialDomainStdlib(ctx, flow, proto, domain, port, authorizeIP)
+	}
+	return h.dialDomainCustom(ctx, flow, proto, domain, port, authorizeIP)
+}
+
+func (h *EgressHandler) dialDomainStdlib(
+	ctx context.Context,
+	flow *activeFlow,
+	proto string,
+	domain string,
+	port uint16,
+	authorizeIP func(netip.Addr, bool) (string, bool),
+) (net.Conn, netip.Addr, string, error) {
+	var denyMu sync.Mutex
+	var lastDenyReason string
+	var anyDenied, anyAllowed bool
+
+	dialer := &net.Dialer{
+		Timeout:   h.upstreamDialTimeout,
+		KeepAlive: 30 * time.Second,
+		ControlContext: func(cctx context.Context, _, address string, _ syscall.RawConn) error {
+			if flow != nil && flow.isRevoked() {
+				return errors.New("revoked by concurrent policy update")
+			}
+			ap, err := netip.ParseAddrPort(address)
+			if err != nil {
+				return err
+			}
+			ip := ap.Addr().Unmap().WithZone("")
+			nat64Known := h.probeNAT64Prefixes(cctx, []netip.Addr{ip})
+			reason, ok := authorizeIP(ip, nat64Known)
+			if !ok {
+				denyMu.Lock()
+				lastDenyReason = reason
+				anyDenied = true
+				denyMu.Unlock()
+				return errors.New(reason)
+			}
+			denyMu.Lock()
+			anyAllowed = true
+			denyMu.Unlock()
+			return nil
+		},
+	}
+
+	target := net.JoinHostPort(toFQDN(domain), strconv.Itoa(int(port)))
+	conn, err := dialer.DialContext(ctx, proto, target)
+	if err != nil {
+		if ctx.Err() != nil || (flow != nil && flow.isRevoked()) {
+			return nil, netip.Addr{}, "revoked by concurrent policy update", err
+		}
+		denyMu.Lock()
+		denied := anyDenied
+		allowed := anyAllowed
+		denyReason := lastDenyReason
+		denyMu.Unlock()
+		if denied && !allowed && denyReason != "" {
+			return nil, netip.Addr{}, denyReason, err
+		}
+		return nil, netip.Addr{}, fmt.Sprintf("dial failed: %v", err), err
+	}
+
+	remoteIP := remoteAddrIP(conn.RemoteAddr())
+	if !remoteIP.IsValid() {
+		_ = conn.Close()
+		return nil, netip.Addr{}, "invalid resolved remote address", errors.New("invalid remote address")
+	}
+	nat64Known := h.probeNAT64Prefixes(ctx, []netip.Addr{remoteIP})
+	reason, ok := authorizeIP(remoteIP, nat64Known)
+	if !ok || ctx.Err() != nil || (flow != nil && (!flow.commitDialIP(remoteIP) || !h.isFlowAllowed(flow))) {
+		_ = conn.Close()
+		if !ok {
+			return nil, netip.Addr{}, reason, errors.New(reason)
+		}
+		return nil, netip.Addr{}, "revoked by concurrent policy update", errors.New("revoked")
+	}
+	return conn, remoteIP, reason, nil
+}
+
+func (h *EgressHandler) dialDomainCustom(
+	ctx context.Context,
+	flow *activeFlow,
+	proto string,
+	domain string,
+	port uint16,
+	authorizeIP func(netip.Addr, bool) (string, bool),
 ) (net.Conn, netip.Addr, string, error) {
 	resolveCtx, cancelResolve := context.WithTimeout(ctx, 5*time.Second)
 	addrs, err := h.resolver.LookupIPAddr(resolveCtx, toFQDN(domain))
@@ -166,7 +246,7 @@ func (h *EgressHandler) dialDomainSafe(
 		return nil, netip.Addr{}, "DNS returned no addresses", errors.New("no addresses")
 	}
 
-	rawCandidates := make([]dialCandidate, 0, len(addrs))
+	candidates := make([]dialCandidate, 0, len(addrs))
 	rawIPs := make([]netip.Addr, 0, len(addrs))
 	seen := make(map[dialCandidate]struct{}, len(addrs))
 	for _, a := range addrs {
@@ -184,38 +264,16 @@ func (h *EgressHandler) dialDomainSafe(
 			continue
 		}
 		seen[cand] = struct{}{}
-		rawCandidates = append(rawCandidates, cand)
+		candidates = append(candidates, cand)
 		rawIPs = append(rawIPs, ip)
 	}
 
 	nat64Known := h.probeNAT64Prefixes(ctx, rawIPs)
 
-	authorize := func(cand dialCandidate) (string, bool) {
-		if !nat64Known && needsNAT64Probe(cand.ip) {
-			return "NAT64 prefix discovery failed for IPv6 candidate", false
-		}
-		if h.isGuestSubnetCandidate(cand.ip) {
-			return "resolved IP targets reserved guest virtual subnet", false
-		}
-		dec := h.policy.EvaluateDomainAndIP(domain, cand.ip, proto, port)
-		if !dec.Allowed {
-			return dec.Reason, false
-		}
-		if h.policy.InspectSNI() && !dec.UninspectedCIDRAllow {
-			if proto == "udp" && (port == 80 || port == 443) {
-				return "UDP/QUIC on port 80/443 denied while inspect_sni is enabled", false
-			}
-			if proto == "tcp" && (port == 80 || port == 443) && (!inspected || l7Host != domain) {
-				return "missing required L7 SNI/Host inspection", false
-			}
-		}
-		return dec.Reason, true
-	}
-
 	var allowed []dialCandidate
 	lastDenyReason := "all resolved IPs blocked by policy"
-	for _, c := range rawCandidates {
-		if reason, ok := authorize(c); ok {
+	for _, c := range candidates {
+		if reason, ok := authorizeIP(c.ip, nat64Known); ok {
 			allowed = append(allowed, c)
 		} else {
 			lastDenyReason = reason
@@ -225,158 +283,43 @@ func (h *EgressHandler) dialDomainSafe(
 		return nil, netip.Addr{}, lastDenyReason, errors.New(lastDenyReason)
 	}
 
-	allowed = interleaveAddressFamilies(allowed)
-	if proto == "udp" {
-		// UDP dial is local socket creation; iterate candidates directly.
-		var lastErr error
-		for _, c := range allowed {
-			reason, ok := authorize(c)
-			if !ok {
-				lastDenyReason = reason
-				continue
-			}
-			target := net.JoinHostPort(c.dialHost(), strconv.Itoa(int(port)))
-			attemptCtx, cancel := context.WithTimeout(ctx, h.upstreamDialTimeout)
-			conn, dialErr := h.dialCtx(attemptCtx, "udp", target)
-			cancel()
-			if dialErr == nil {
-				return conn, c.ip, reason, nil
-			}
-			lastErr = dialErr
-		}
-		if ctx.Err() != nil {
-			return nil, netip.Addr{}, "revoked by concurrent policy update", ctx.Err()
-		}
-		if lastErr == nil {
-			return nil, netip.Addr{}, lastDenyReason, errors.New(lastDenyReason)
-		}
-		return nil, netip.Addr{}, fmt.Sprintf("dial failed: %v", lastErr), lastErr
-	}
-
-	return h.raceDialTCP(ctx, flow, allowed, port, authorize)
-}
-
-// raceDialTCP performs bounded, staggered dual-family TCP dialing over
-// policy-authorized IP literals, cancelling losing dials immediately and
-// re-checking live policy on the winning candidate before returning.
-func (h *EgressHandler) raceDialTCP(
-	ctx context.Context,
-	flow *activeFlow,
-	candidates []dialCandidate,
-	port uint16,
-	authorize func(dialCandidate) (string, bool),
-) (net.Conn, netip.Addr, string, error) {
-	raceCtx, cancelRace := context.WithTimeout(ctx, h.upstreamDialTimeout)
-	defer cancelRace()
-
-	type dialRes struct {
-		cand dialCandidate
-		conn net.Conn
-		err  error
-	}
-	results := make(chan dialRes, len(candidates))
-
-	nextIdx := 0
-	inFlight := 0
-
-	launchNext := func() bool {
-		for nextIdx < len(candidates) {
-			cand := candidates[nextIdx]
-			nextIdx++
-			if _, ok := authorize(cand); !ok {
-				continue
-			}
-			candCtx, candCancel := context.WithCancel(raceCtx)
-			var pendingID uint64
-			if flow != nil {
-				var ok bool
-				pendingID, ok = flow.addPendingDial(cand.ip, candCancel)
-				if !ok {
-					candCancel()
-					return false
-				}
-			}
-			inFlight++
-			target := net.JoinHostPort(cand.dialHost(), strconv.Itoa(int(port)))
-			go func(c dialCandidate, id uint64, cctx context.Context, ccancel context.CancelFunc, addr string) {
-				defer ccancel()
-				if flow != nil {
-					defer flow.removePendingDial(id)
-				}
-				conn, err := h.dialCtx(cctx, "tcp", addr)
-				select {
-				case results <- dialRes{cand: c, conn: conn, err: err}:
-				case <-raceCtx.Done():
-					if conn != nil {
-						_ = conn.Close()
-					}
-				}
-			}(cand, pendingID, candCtx, candCancel, target)
-			return true
-		}
-		return true
-	}
-
-	if !launchNext() {
-		return nil, netip.Addr{}, "revoked by concurrent policy update", errors.New("revoked")
-	}
-
 	var lastErr error
-	for inFlight > 0 {
-		var staggerCh <-chan time.Time
-		var timer *time.Timer
-		if inFlight < maxConcurrentTCPDials && nextIdx < len(candidates) {
-			timer = time.NewTimer(h.happyEyeballsDelay)
-			staggerCh = timer.C
+	for _, c := range allowed {
+		reason, ok := authorizeIP(c.ip, nat64Known)
+		if !ok {
+			lastDenyReason = reason
+			continue
 		}
-
-		select {
-		case res := <-results:
-			if timer != nil {
-				timer.Stop()
+		target := net.JoinHostPort(c.dialHost(), strconv.Itoa(int(port)))
+		attemptCtx, cancel := context.WithTimeout(ctx, h.upstreamDialTimeout)
+		conn, dialErr := h.dialCtx(attemptCtx, proto, target)
+		cancel()
+		if dialErr != nil {
+			lastErr = dialErr
+			if ctx.Err() != nil || (flow != nil && flow.isRevoked()) {
+				return nil, netip.Addr{}, "revoked by concurrent policy update", dialErr
 			}
-			inFlight--
-			if res.err == nil && res.conn != nil {
-				reason, ok := authorize(res.cand)
-				if ok && ctx.Err() == nil && (flow == nil || (flow.commitDialIP(res.cand.ip) && h.isFlowAllowed(flow))) {
-					return res.conn, res.cand.ip, reason, nil
-				}
-				_ = res.conn.Close()
-				if flow != nil && !flow.isRevoked() {
-					flow.setDstIP(netip.Addr{})
-				}
-				if ctx.Err() != nil || (flow != nil && flow.isRevoked()) {
-					return nil, netip.Addr{}, "revoked by concurrent policy update", errors.New("revoked")
-				}
-				lastErr = errors.New("candidate revoked by concurrent policy update")
-			} else if res.err != nil {
-				lastErr = res.err
-			}
-			if inFlight < maxConcurrentTCPDials && nextIdx < len(candidates) {
-				if !launchNext() {
-					return nil, netip.Addr{}, "revoked by concurrent policy update", errors.New("revoked")
-				}
-			}
-		case <-staggerCh:
-			if !launchNext() {
-				return nil, netip.Addr{}, "revoked by concurrent policy update", errors.New("revoked")
-			}
-		case <-raceCtx.Done():
-			if timer != nil {
-				timer.Stop()
-			}
-			if ctx.Err() != nil {
-				return nil, netip.Addr{}, "revoked by concurrent policy update", ctx.Err()
-			}
-			return nil, netip.Addr{}, fmt.Sprintf("dial failed: %v", raceCtx.Err()), raceCtx.Err()
+			continue
 		}
+		reason, ok = authorizeIP(c.ip, nat64Known)
+		if ok && ctx.Err() == nil && (flow == nil || (flow.commitDialIP(c.ip) && h.isFlowAllowed(flow))) {
+			return conn, c.ip, reason, nil
+		}
+		_ = conn.Close()
+		if flow != nil && !flow.isRevoked() {
+			flow.setDstIP(netip.Addr{})
+		}
+		if ctx.Err() != nil || (flow != nil && flow.isRevoked()) {
+			return nil, netip.Addr{}, "revoked by concurrent policy update", errors.New("revoked")
+		}
+		lastErr = errors.New("candidate revoked by concurrent policy update")
 	}
 
 	if ctx.Err() != nil {
 		return nil, netip.Addr{}, "revoked by concurrent policy update", ctx.Err()
 	}
 	if lastErr == nil {
-		lastErr = errors.New("all dial candidates denied or failed")
+		return nil, netip.Addr{}, lastDenyReason, errors.New(lastDenyReason)
 	}
 	return nil, netip.Addr{}, fmt.Sprintf("dial failed: %v", lastErr), lastErr
 }

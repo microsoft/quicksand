@@ -34,6 +34,9 @@ type ControlServer struct {
 
 // StartControlServer binds the control HTTP API on listenAddr (e.g. "tcp:127.0.0.1:0").
 func StartControlServer(listenAddr, token string, engine *Engine) (*ControlServer, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("control_token is required when control server is enabled")
+	}
 	if !strings.HasPrefix(listenAddr, "tcp:") {
 		return nil, fmt.Errorf("unsupported control_listen %q (expected tcp:host:port)", listenAddr)
 	}
@@ -97,13 +100,11 @@ func (c *ControlServer) Close() error {
 
 func (c *ControlServer) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if c.token != "" {
-			got := r.Header.Get("Authorization")
-			want := "Bearer " + c.token
-			if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
-				writeJSONError(w, http.StatusUnauthorized, "unauthorized")
-				return
-			}
+		got := r.Header.Get("Authorization")
+		want := "Bearer " + c.token
+		if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
 		}
 		next.ServeHTTP(w, r)
 	})

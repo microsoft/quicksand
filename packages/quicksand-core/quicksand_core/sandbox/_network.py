@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import builtins
 import contextlib
-from collections.abc import Awaitable, Callable, Generator, Sequence
+from collections.abc import Callable, Coroutine, Generator, Sequence
 from types import TracebackType
-from typing import Generic, Literal, TypeVar, overload
+from typing import Any, Generic, Literal, TypeVar, overload
 
 from .._types import (
     Egress,
@@ -22,33 +23,67 @@ from ..host.netstack import HostNetStack, NetStackSnapshot
 from ._protocol import _SandboxProtocol
 
 _T = TypeVar("_T")
+_H = TypeVar("_H")
 
 
-class _ScopedMutation(Generic[_T]):
+async def _await_shielded(task: asyncio.Task[Any]) -> Any:
+    """Await *task* shielded from cancellation, waiting once on cancel before re-raising."""
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with contextlib.suppress(BaseException):
+            await asyncio.shield(task)
+        raise
+
+
+class _ScopedMutation(Generic[_T, _H]):
     """Awaitable + async context manager returned by ``allow`` / ``deny`` / ``add``.
 
     - ``val = await controller.allow(...)`` applies the change permanently (until
       explicitly removed or cleared).
     - ``async with controller.allow(...) as val:`` applies on entry and removes
-      on exit (ignoring already-removed entries if the user removed/cleared them
-      inside the block).
+      only the specific occurrence added on entry (ignoring entries already
+      removed/cleared/replaced inside the block). Both entry and exit are
+      cancellation-safe so an ``asyncio.CancelledError`` cannot leak a rule or
+      forward on the sidecar.
     """
 
     def __init__(
         self,
-        apply_fn: Callable[[], Awaitable[_T]],
-        revert_fn: Callable[[_T], Awaitable[None]],
+        apply_fn: Callable[[], Coroutine[Any, Any, tuple[_T, _H]]],
+        revert_fn: Callable[[_H], Coroutine[Any, Any, None]],
     ) -> None:
         self._apply = apply_fn
         self._revert = revert_fn
-        self._value: _T | None = None
+        self._handle: _H | None = None
+
+    async def _run_permanent(self) -> _T:
+        val, _ = await self._apply()
+        return val
 
     def __await__(self) -> Generator[object, None, _T]:
-        return self._apply().__await__()
+        return self._run_permanent().__await__()
 
     async def __aenter__(self) -> _T:
-        self._value = await self._apply()
-        return self._value
+        apply_task = asyncio.create_task(self._apply())
+        try:
+            val, handle = await asyncio.shield(apply_task)
+        except asyncio.CancelledError:
+
+            async def _rollback() -> None:
+                try:
+                    _, handle = await apply_task
+                except BaseException:
+                    return
+                with contextlib.suppress(BaseException):
+                    await self._revert(handle)
+
+            rb_task = asyncio.create_task(_rollback())
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(rb_task)
+            raise
+        self._handle = handle
+        return val
 
     async def __aexit__(
         self,
@@ -56,22 +91,19 @@ class _ScopedMutation(Generic[_T]):
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        if self._value is not None:
-            val = self._value
-            self._value = None
-            await self._revert(val)
-
-
-def _remove_first(
-    rules: tuple[Egress | Ingress, ...],
-    target: Egress | Ingress,
-) -> tuple[Egress | Ingress, ...]:
-    out = list(rules)
-    try:
-        out.remove(target)
-    except ValueError as exc:
-        raise ValueError(f"Rule is not present in policy: {target!r}") from exc
-    return tuple(out)
+        if self._handle is None:
+            return
+        handle = self._handle
+        revert_task = asyncio.create_task(self._revert(handle))
+        try:
+            await _await_shielded(revert_task)
+        finally:
+            if (
+                revert_task.done()
+                and not revert_task.cancelled()
+                and revert_task.exception() is None
+            ):
+                self._handle = None
 
 
 class EgressController:
@@ -80,16 +112,13 @@ class EgressController:
     def __init__(self, require_netstack: Callable[[], HostNetStack]) -> None:
         self._require_netstack = require_netstack
 
-    def _add(self, rule: Egress) -> _ScopedMutation[Egress]:
-        async def _apply() -> Egress:
-            await self._require_netstack().mutate_policy(
-                lambda p: p.model_copy(update={"rules": (rule, *p.rules)})
-            )
-            return rule
+    def _add(self, rule: Egress) -> _ScopedMutation[Egress, object]:
+        async def _apply() -> tuple[Egress, object]:
+            token = await self._require_netstack().prepend_rule(rule)
+            return rule, token
 
-        async def _revert(added: Egress) -> None:
-            with contextlib.suppress(ValueError):
-                await self.remove(added)
+        async def _revert(token: object) -> None:
+            await self._require_netstack().remove_rule_token(token)
 
         return _ScopedMutation(_apply, _revert)
 
@@ -100,7 +129,7 @@ class EgressController:
         cidrs: Sequence[str] = (),
         ports: int | Sequence[int] = (),
         protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
-    ) -> _ScopedMutation[Egress]:
+    ) -> _ScopedMutation[Egress, object]:
         """Allow outbound traffic matching *targets* (supports ``await`` and ``async with``)."""
         rule = Egress.allow(*targets, domains=domains, cidrs=cidrs, ports=ports, protocol=protocol)
         return self._add(rule)
@@ -112,7 +141,7 @@ class EgressController:
         cidrs: Sequence[str] = (),
         ports: int | Sequence[int] = (),
         protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
-    ) -> _ScopedMutation[Egress]:
+    ) -> _ScopedMutation[Egress, object]:
         """Deny outbound traffic matching *targets* (supports ``await`` and ``async with``)."""
         rule = Egress.deny(*targets, domains=domains, cidrs=cidrs, ports=ports, protocol=protocol)
         return self._add(rule)
@@ -126,17 +155,11 @@ class EgressController:
         """Remove a matching :class:`Egress` rule by value (raises ``ValueError`` if absent)."""
         if not isinstance(rule, Egress):
             raise TypeError(f"Expected Egress rule, got {type(rule).__name__}")
-        await self._require_netstack().mutate_policy(
-            lambda p: p.model_copy(update={"rules": _remove_first(p.rules, rule)})
-        )
+        await self._require_netstack().remove_rule(rule)
 
     async def clear(self) -> None:
         """Remove all :class:`Egress` rules while preserving :class:`Ingress` rules."""
-        await self._require_netstack().mutate_policy(
-            lambda p: p.model_copy(
-                update={"rules": tuple(r for r in p.rules if not isinstance(r, Egress))}
-            )
-        )
+        await self._require_netstack().clear_rules(Egress)
 
 
 class IngressController:
@@ -145,16 +168,13 @@ class IngressController:
     def __init__(self, require_netstack: Callable[[], HostNetStack]) -> None:
         self._require_netstack = require_netstack
 
-    def _add(self, rule: Ingress) -> _ScopedMutation[Ingress]:
-        async def _apply() -> Ingress:
-            await self._require_netstack().mutate_policy(
-                lambda p: p.model_copy(update={"rules": (rule, *p.rules)})
-            )
-            return rule
+    def _add(self, rule: Ingress) -> _ScopedMutation[Ingress, object]:
+        async def _apply() -> tuple[Ingress, object]:
+            token = await self._require_netstack().prepend_rule(rule)
+            return rule, token
 
-        async def _revert(added: Ingress) -> None:
-            with contextlib.suppress(ValueError):
-                await self.remove(added)
+        async def _revert(token: object) -> None:
+            await self._require_netstack().remove_rule_token(token)
 
         return _ScopedMutation(_apply, _revert)
 
@@ -163,7 +183,7 @@ class IngressController:
         *cidrs: str,
         ports: int | Sequence[int] = (),
         protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
-    ) -> _ScopedMutation[Ingress]:
+    ) -> _ScopedMutation[Ingress, object]:
         """Allow inbound callers matching *cidrs* (supports ``await`` and ``async with``)."""
         rule = Ingress.allow(*cidrs, ports=ports, protocol=protocol)
         return self._add(rule)
@@ -173,7 +193,7 @@ class IngressController:
         *cidrs: str,
         ports: int | Sequence[int] = (),
         protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
-    ) -> _ScopedMutation[Ingress]:
+    ) -> _ScopedMutation[Ingress, object]:
         """Deny inbound callers matching *cidrs* (supports ``await`` and ``async with``)."""
         rule = Ingress.deny(*cidrs, ports=ports, protocol=protocol)
         return self._add(rule)
@@ -187,17 +207,11 @@ class IngressController:
         """Remove a matching :class:`Ingress` rule by value (raises ``ValueError`` if absent)."""
         if not isinstance(rule, Ingress):
             raise TypeError(f"Expected Ingress rule, got {type(rule).__name__}")
-        await self._require_netstack().mutate_policy(
-            lambda p: p.model_copy(update={"rules": _remove_first(p.rules, rule)})
-        )
+        await self._require_netstack().remove_rule(rule)
 
     async def clear(self) -> None:
         """Remove all :class:`Ingress` rules while preserving :class:`Egress` rules."""
-        await self._require_netstack().mutate_policy(
-            lambda p: p.model_copy(
-                update={"rules": tuple(r for r in p.rules if not isinstance(r, Ingress))}
-            )
-        )
+        await self._require_netstack().clear_rules(Ingress)
 
 
 class ForwardsController:
@@ -210,7 +224,7 @@ class ForwardsController:
         return binding._bind_closer(self.remove)
 
     @overload
-    def add(self, forward: Forward, /) -> _ScopedMutation[ForwardBinding]: ...
+    def add(self, forward: Forward, /) -> _ScopedMutation[ForwardBinding, ForwardBinding]: ...
 
     @overload
     def add(
@@ -221,7 +235,7 @@ class ForwardsController:
         *,
         protocol: Literal["tcp", "udp"] = "tcp",
         id: str = "",
-    ) -> _ScopedMutation[ForwardBinding]: ...
+    ) -> _ScopedMutation[ForwardBinding, ForwardBinding]: ...
 
     def add(
         self,
@@ -231,7 +245,7 @@ class ForwardsController:
         *,
         protocol: Literal["tcp", "udp"] = "tcp",
         id: str = "",
-    ) -> _ScopedMutation[ForwardBinding]:
+    ) -> _ScopedMutation[ForwardBinding, ForwardBinding]:
         """Add a live host <-> guest port forward (supports ``await`` and ``async with``)."""
         if isinstance(first, Forward):
             if dst is not None:
@@ -242,9 +256,10 @@ class ForwardsController:
                 raise TypeError("forwards.add(src, dst) requires both src and dst endpoints")
             fwd = Forward(first, dst, protocol=protocol, id=id)
 
-        async def _apply() -> ForwardBinding:
+        async def _apply() -> tuple[ForwardBinding, ForwardBinding]:
             binding = await self._require_netstack().add_forward(fwd)
-            return self._bind(binding)
+            bound = self._bind(binding)
+            return bound, bound
 
         async def _revert(added: ForwardBinding) -> None:
             with contextlib.suppress(KeyError):

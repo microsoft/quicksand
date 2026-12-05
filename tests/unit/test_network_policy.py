@@ -531,7 +531,8 @@ class TestQemuNetdevStreamArgs:
         # QUICKSAND_NET_BIN returns an absolute path; missing binary never falls back to PATH.
         fake_bin = tmp_path / "quicksand-net"
         fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
-        monkeypatch.setenv("QUICKSAND_NET_BIN", os.path.relpath(fake_bin))
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("QUICKSAND_NET_BIN", os.path.relpath(fake_bin, tmp_path))
         assert quicksand_net.get_binary_path() == fake_bin.resolve()
 
         monkeypatch.delenv("QUICKSAND_NET_BIN", raising=False)
@@ -1111,18 +1112,26 @@ class TestHostNetStackLive:
             assert sock_path.read_text(encoding="utf-8") == "foreign-inode"
 
     def test_start_rejects_mismatched_protocol_version_and_reads_large_log_tail(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
+        import quicksand_core.host.netstack as netstack_mod
+
         stub = tmp_path / "bad_proto.py"
         stub.write_text(
-            f"#!{sys.executable}\n"
             "import json, sys\n"
             "sys.stdin.readline()\n"
             "print(json.dumps({'protocol_version': 999, 'qemu_network': 'tcp', "
             "'qemu_addr': '127.0.0.1:1', 'control_addr': '127.0.0.1:2'}), flush=True)\n",
             encoding="utf-8",
         )
-        os.chmod(stub, 0o755)
+        real_popen = subprocess.Popen
+
+        def _fake_popen(cmd, *args, **kwargs):
+            if cmd and str(cmd[0]) == str(stub):
+                return real_popen([sys.executable, *cmd], *args, **kwargs)
+            return real_popen(cmd, *args, **kwargs)
+
+        monkeypatch.setattr(netstack_mod.subprocess, "Popen", _fake_popen)
         stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work", binary_path=stub)
         with pytest.raises(RuntimeError, match="protocol_version"):
             stack.start(timeout=5.0)
@@ -1341,3 +1350,188 @@ class TestHostNetStackLive:
             await start_task
         assert worker_exited.is_set()
         assert cleanup_saw_worker_exited == [True]
+
+    def test_forward_binding_equality_hash_and_frozen_endpoints(self):
+        unbound = ForwardBinding(
+            id="web",
+            direction="host_to_guest",
+            protocol="tcp",
+            host_address="127.0.0.1",
+            host_port=8080,
+            guest_address="10.0.2.15",
+            guest_port=80,
+        )
+
+        async def _noop_closer(_id: str) -> None:
+            return None
+
+        bound = unbound._bind_closer(_noop_closer)
+        assert bound is not unbound
+        assert unbound._closer is None
+        assert bound == unbound
+        assert hash(bound) == hash(unbound)
+        assert len({bound, unbound}) == 1
+
+        h = Host(8080)
+        g = Guest(80)
+        f = Forward(h, g, id="web")
+        assert hash(h) and hash(g) and hash(f)
+        with pytest.raises(AttributeError):
+            h.port = 9090  # ty:ignore[invalid-assignment]
+        with pytest.raises(AttributeError):
+            g.port = 90  # ty:ignore[invalid-assignment]
+        with pytest.raises(AttributeError):
+            f.id = "other"  # ty:ignore[invalid-assignment]
+
+    @pytest.mark.asyncio
+    async def test_scoped_rule_occurrence_identity_and_cancellation_safety(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        binary = _require_net_binary()
+        perm_rule = Egress.allow("dup.example", ports=443)
+        init_policy = NetworkPolicy([perm_rule])
+        sb = Sandbox(image="alpine", network=init_policy)
+        stack = HostNetStack(init_policy, tmp_path / "work", binary_path=binary)
+        stack.start()
+        try:
+            sb._netstack = stack
+            sb._is_running = True
+            monkeypatch.setattr(type(sb._process_manager), "is_running", property(lambda _s: True))
+
+            # 1. Manual removal of the scoped rule inside async with must NOT delete
+            #    the pre-existing equal permanent rule on exit.
+            async with sb.network.egress.allow("dup.example", ports=443) as scoped:
+                assert await sb.network.egress.list() == [perm_rule, perm_rule]
+                await sb.network.egress.remove(scoped)
+                assert await sb.network.egress.list() == [perm_rule]
+            assert await sb.network.egress.list() == [perm_rule]
+
+            # 2. clear() + re-adding an equal permanent rule inside async with must NOT
+            #    have that new permanent rule removed when exiting the old scope.
+            async with sb.network.egress.allow("dup.example", ports=443):
+                await sb.network.egress.clear()
+                await sb.network.egress.allow("dup.example", ports=443)
+            assert await sb.network.egress.list() == [perm_rule]
+
+            # 3. Normal exit after list()/forwards.clear() removes ONLY the scoped entry.
+            async with sb.network.egress.allow("dup.example", ports=443):
+                assert len(await sb.network.egress.list()) == 2
+                await sb.network.forwards.clear()
+            assert await sb.network.egress.list() == [perm_rule]
+
+            # 4. Cancelling during __aenter__ after sidecar commit rolls back cleanly.
+            assert stack._client is not None
+            real_put = stack._client.put_state
+            entered_put = asyncio.Event()
+            release_put = asyncio.Event()
+
+            async def _slow_put(policy, *, generation, forwards=None):
+                res = await real_put(policy, generation=generation, forwards=forwards)
+                if any("cancel-enter.example" in r.domains for r in policy.egress):
+                    entered_put.set()
+                    await release_put.wait()
+                return res
+
+            monkeypatch.setattr(stack._client, "put_state", _slow_put)
+
+            async def _enter_cancelled() -> None:
+                async with sb.network.egress.allow("cancel-enter.example", ports=443):
+                    pytest.fail("body should not execute when __aenter__ is cancelled")
+
+            task = asyncio.create_task(_enter_cancelled())
+            await asyncio.wait_for(entered_put.wait(), timeout=5.0)
+            task.cancel()
+            await asyncio.sleep(0.02)
+            release_put.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert await sb.network.egress.list() == [perm_rule]
+        finally:
+            stack.stop()
+
+    @pytest.mark.asyncio
+    async def test_needs_sync_marks_409_and_500_http_errors_and_recovers(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        binary = _require_net_binary()
+        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work", binary_path=binary)
+        stack.start()
+        try:
+            assert stack._client is not None
+            real_put = stack._client.put_state
+
+            async def _conflict_put(*args, **kwargs):
+                raise NetStackHTTPError("stale generation", status_code=409)
+
+            monkeypatch.setattr(stack._client, "put_state", _conflict_put)
+            with pytest.raises(NetStackHTTPError) as exc_info:
+                await stack.update_policy(NetworkPolicy([Egress.allow("a.example")]))
+            assert exc_info.value.status_code == 409
+            assert stack._needs_sync is True
+
+            # Restore real put_state; next mutation refreshes cleanly.
+            monkeypatch.setattr(stack._client, "put_state", real_put)
+            await stack.update_policy(NetworkPolicy([Egress.allow("recovered.example")]))
+            assert stack._needs_sync is False
+            assert stack.policy.egress == (Egress.allow("recovered.example"),)
+
+            # 500 on add_forward also marks _needs_sync.
+            async def _err_add_forward(*args, **kwargs):
+                raise NetStackHTTPError("internal error", status_code=500)
+
+            monkeypatch.setattr(stack._client, "add_forward", _err_add_forward)
+            with pytest.raises(NetStackHTTPError):
+                await stack.add_forward(Forward(Host(0), Guest(8080), id="boom"))
+            assert stack._needs_sync is True
+        finally:
+            stack.stop()
+
+    @pytest.mark.asyncio
+    async def test_hot_save_validates_manifest_before_qmp_pivot(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Manifest/config validation failure must abort before QMP snapshot pivot."""
+        sb = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+        base_disk = tmp_path / "base.qcow2"
+        base_disk.write_bytes(b"fake-base")
+        overlay_disk = tmp_path / "overlay.qcow2"
+        overlay_disk.write_bytes(b"fake-overlay")
+        st = base_disk.stat()
+
+        sb._is_running = True
+        sb._temp_dir = tmp_path
+        sb._overlay_path = overlay_disk
+        sb._image = ResolvedImage(
+            name="alpine",
+            chain=[base_disk],
+            kernel=tmp_path / "vmlinuz",
+            source="local",
+            local_dir=None,
+            guest_arch="arm64",
+        )
+        sb._base_disk_stats = {base_disk: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)}
+        sb._overlay_manager = MagicMock()
+        monkeypatch.setattr(type(sb._process_manager), "is_running", property(lambda _s: True))
+        monkeypatch.setattr(sb, "_guest_sync", AsyncMock(return_value=None))
+
+        qmp_calls: list[str] = []
+
+        async def _record_qmp(command: str, **kwargs: object) -> dict[str, object]:
+            qmp_calls.append(command)
+            return {}
+
+        qmp = MagicMock()
+        qmp.execute = AsyncMock(side_effect=_record_qmp)
+        sb._qmp_client = qmp
+
+        # Force duplicate forward IDs in the captured network state so SandboxConfig
+        # validation fails; verify QMP flush/pivot was never invoked!
+        dup = Forward(Host(0), Guest(8000), id="dup")
+        monkeypatch.setattr(
+            "quicksand_core.sandbox._saves._capture_save_network",
+            AsyncMock(return_value=(NetworkPolicy.MOUNTS_ONLY, [dup, dup])),
+        )
+        with pytest.raises(ValueError, match="Duplicate forward id"):
+            await sb.save(str(tmp_path / "aborted-save"))
+        assert qmp_calls == []
+        assert sb._overlay_path == overlay_disk

@@ -317,9 +317,10 @@ func normalizeDomain(d string) string {
 }
 
 // toFQDN returns an absolute DNS name ending with a root dot so OS resolvers do not
-// apply local search domains / ndots expansion.
+// apply local search domains / ndots expansion. "localhost" is kept unqualified so
+// Go's pure-Go resolver still matches /etc/hosts entries when CGO_ENABLED=0.
 func toFQDN(normDomain string) string {
-	if normDomain == "" || strings.HasSuffix(normDomain, ".") {
+	if normDomain == "" || normDomain == "localhost" || strings.HasSuffix(normDomain, ".") {
 		return normDomain
 	}
 	return normDomain + "."

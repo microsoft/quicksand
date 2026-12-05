@@ -13,12 +13,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 // proxyInspectedHTTP inspects every HTTP/1.x request on guestConn (including
 // keep-alive requests) using Go stdlib net/http.Server, httputil.ReverseProxy,
-// and a single flow-owned (*http.Transport).NewClientConn pinned to the
-// policy-validated upstream IP.
+// and a single flow-owned *http.Transport pinned to the policy-validated target.
 func (h *EgressHandler) proxyInspectedHTTP(
 	guestConn net.Conn,
 	expectedDomain string,
@@ -47,116 +48,115 @@ func (h *EgressHandler) proxyInspectedHTTP(
 	ln := newSingleConnListener(guestConn)
 	defer ln.Close()
 
-	// Closing flowCtx (on live policy revocation or engine shutdown) tears down
-	// the single-connection listener and upstream client conn immediately.
-	go func() {
-		<-flowCtx.Done()
-		ln.Close()
-	}()
-
 	var upMu sync.Mutex
-	var upCC *http.ClientConn
+	var currentHost string
+	var activeUpstream net.Conn
 	closeUpstream := func() {
 		upMu.Lock()
-		cc := upCC
-		upCC = nil
+		c := activeUpstream
+		activeUpstream = nil
 		upMu.Unlock()
-		if cc != nil {
-			_ = cc.Close()
+		if c != nil {
+			_ = c.Close()
 		}
 	}
-	defer closeUpstream()
 
 	http1Only := new(http.Protocols)
 	http1Only.SetHTTP1(true)
 
-	ensureClientConn := func(reqCtx context.Context, host string) (*http.ClientConn, error) {
-		upMu.Lock()
-		if upCC != nil && upCC.Err() == nil && upCC.Available() > 0 {
-			cc := upCC
+	tr := &http.Transport{
+		Protocols:             http1Only,
+		DisableCompression:    true,
+		Proxy:                 nil,
+		MaxIdleConns:          1,
+		MaxIdleConnsPerHost:   1,
+		MaxConnsPerHost:       1,
+		IdleConnTimeout:       httpKeepAliveTimeout,
+		ExpectContinueTimeout: h.expectContinueTimeout,
+		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			// Always dial under flowCtx (canceled on revocation or shutdown),
+			// never under r.Context(), because net/http.Server cancels r.Context()
+			// on guest TCP half-close (e.g. `printf ... | nc`).
+			if flow.isRevoked() {
+				return nil, errors.New("revoked by concurrent policy update")
+			}
+			upMu.Lock()
+			host := currentHost
 			upMu.Unlock()
-			return cc, nil
-		}
-		stale := upCC
-		upCC = nil
-		upMu.Unlock()
-		if stale != nil {
-			_ = stale.Close()
-		}
 
-		var resolvedIP netip.Addr
-		var rawConn net.Conn
-		var dialReason string
-		var err error
-		if expectedDomain != "" {
-			rawConn, resolvedIP, dialReason, err = h.dialDomainSafe(
-				flowCtx, flow, "tcp", expectedDomain, dstPort, true, host,
-			)
-		} else {
-			resolvedIP = directIP
-			attemptCtx, cancelAttempt := context.WithTimeout(reqCtx, h.upstreamDialTimeout)
-			rawConn, err = h.dialCtx(attemptCtx, "tcp", net.JoinHostPort(directIP.String(), strconv.Itoa(int(dstPort))))
-			cancelAttempt()
+			var rawConn net.Conn
+			var resolvedIP netip.Addr
+			var dialReason string
+			var err error
+			if expectedDomain != "" {
+				rawConn, resolvedIP, dialReason, err = h.dialDomainSafe(
+					flowCtx, flow, "tcp", expectedDomain, dstPort, true, host,
+				)
+			} else {
+				resolvedIP = directIP
+				rawConn, _, dialReason, err = h.dialTCPTarget(
+					flowCtx, flow, "", directIP, false, dstPort, true, host,
+				)
+			}
 			if err != nil {
-				dialReason = fmt.Sprintf("dial failed: %v", err)
-			}
-		}
-		if err != nil {
-			if flowCtx.Err() != nil {
-				dialReason = "revoked by concurrent policy update"
-			}
-			target := expectedDomain
-			if target == "" {
-				target = directIP.String()
-			}
-			h.policy.RecordEvent(NetworkEvent{
-				Direction: "egress",
-				Protocol:  "tcp",
-				Target:    target,
-				Port:      dstPort,
-				Allowed:   false,
-				Reason:    dialReason,
-			})
-			return nil, err
-		}
-
-		var dialOnce sync.Once
-		tr := &http.Transport{
-			Protocols:             http1Only,
-			DisableCompression:    true,
-			Proxy:                 nil,
-			ExpectContinueTimeout: h.expectContinueTimeout,
-			DialContext: func(context.Context, string, string) (net.Conn, error) {
-				var c net.Conn
-				dialOnce.Do(func() { c = rawConn })
-				if c == nil {
-					return nil, errors.New("single-use upstream connection already consumed")
+				if flowCtx.Err() != nil {
+					dialReason = "revoked by concurrent policy update"
 				}
-				return c, nil
-			},
-		}
-		cc, err := tr.NewClientConn(reqCtx, "http", net.JoinHostPort(resolvedIP.String(), strconv.Itoa(int(dstPort))))
-		if err != nil {
-			_ = rawConn.Close()
-			return nil, err
-		}
-		if !flow.attachUpstream(cc, resolvedIP) || !h.isFlowAllowed(flow) {
-			_ = cc.Close()
-			return nil, errors.New("revoked by concurrent policy update")
-		}
+				target := expectedDomain
+				if target == "" {
+					target = directIP.String()
+				}
+				h.policy.RecordEvent(NetworkEvent{
+					Direction: "egress",
+					Protocol:  "tcp",
+					Target:    target,
+					Port:      dstPort,
+					Allowed:   false,
+					Reason:    dialReason,
+				})
+				return nil, err
+			}
 
-		upMu.Lock()
-		if flow.isRevoked() {
+			upMu.Lock()
+			if flow.isRevoked() {
+				upMu.Unlock()
+				_ = rawConn.Close()
+				return nil, errors.New("revoked by concurrent policy update")
+			}
+			prev := activeUpstream
+			activeUpstream = rawConn
 			upMu.Unlock()
-			_ = cc.Close()
-			return nil, errors.New("revoked by concurrent policy update")
-		}
-		upCC = cc
-		upMu.Unlock()
-		return cc, nil
+			if prev != nil {
+				_ = prev.Close()
+			}
+
+			if !flow.setUpstream(rawConn, resolvedIP) || !h.isFlowAllowed(flow) {
+				closeUpstream()
+				return nil, errors.New("revoked by concurrent policy update")
+			}
+			return rawConn, nil
+		},
 	}
+	defer func() {
+		closeUpstream()
+		tr.CloseIdleConnections()
+	}()
+
+	// Closing flowCtx (on live policy revocation or engine shutdown) tears down
+	// the single-connection listener and any idle/active upstream connection.
+	go func() {
+		<-flowCtx.Done()
+		ln.Close()
+		closeUpstream()
+		tr.CloseIdleConnections()
+	}()
 
 	portStr := strconv.Itoa(int(dstPort))
+	auditTarget := expectedDomain
+	if auditTarget == "" {
+		auditTarget = directIP.String()
+	}
+	transportHost := net.JoinHostPort(auditTarget, portStr)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		deny := func(target, reason string) {
@@ -169,14 +169,10 @@ func (h *EgressHandler) proxyInspectedHTTP(
 				Reason:    reason,
 			})
 			closeUpstream()
+			tr.CloseIdleConnections()
 			w.Header().Set("Connection", "close")
 			http.Error(w, "Forbidden", http.StatusForbidden)
-			flow.closeFlow()
-		}
-
-		auditTarget := expectedDomain
-		if auditTarget == "" {
-			auditTarget = directIP.String()
+			_ = http.NewResponseController(w).Flush()
 		}
 
 		// Reject tunneling / protocol upgrades so inspected HTTP cannot switch to
@@ -185,7 +181,7 @@ func (h *EgressHandler) proxyInspectedHTTP(
 			deny(auditTarget, "HTTP CONNECT method rejected while inspect_sni is enabled")
 			return
 		}
-		if r.Header.Get("Upgrade") != "" || hasHeaderToken(r.Header["Connection"], "upgrade") {
+		if r.Header.Get("Upgrade") != "" || httpguts.HeaderValuesContainsToken(r.Header["Connection"], "upgrade") {
 			deny(auditTarget, "HTTP protocol Upgrade rejected while inspect_sni is enabled")
 			return
 		}
@@ -219,6 +215,11 @@ func (h *EgressHandler) proxyInspectedHTTP(
 				return
 			}
 		} else {
+			ipDec := h.policy.EvaluateIP(directIP, "tcp", dstPort)
+			if !ipDec.Allowed {
+				deny(directIP.String(), ipDec.Reason)
+				return
+			}
 			l7Dec := h.policy.EvaluateDirectIPWithHost(directIP, host, "tcp", dstPort)
 			if !l7Dec.Allowed {
 				deny(host, fmt.Sprintf("direct-IP HTTP Host denied (%s): %s", host, l7Dec.Reason))
@@ -231,39 +232,22 @@ func (h *EgressHandler) proxyInspectedHTTP(
 			}
 		}
 
-		cc, err := ensureClientConn(r.Context(), host)
-		if err != nil {
-			if flow.isRevoked() {
-				flow.closeFlow()
-				return
-			}
-			w.Header().Set("Connection", "close")
-			http.Error(w, "Bad Gateway", http.StatusBadGateway)
-			return
-		}
-
-		// Record allowed audit event for this request.
-		h.policy.RecordEvent(NetworkEvent{
-			Direction: "egress",
-			Protocol:  "tcp",
-			Target:    host,
-			Port:      dstPort,
-			Allowed:   true,
-			Reason:    "HTTP Host inspected and allowed",
-		})
+		upMu.Lock()
+		currentHost = host
+		upMu.Unlock()
 
 		proxy := &httputil.ReverseProxy{
 			FlushInterval: -1,
 			ErrorLog:      log.New(io.Discard, "", 0),
 			Transport: roundTripperFunc(func(outReq *http.Request) (*http.Response, error) {
-				if flow.isRevoked() {
+				if flow.isRevoked() || !h.isFlowAllowed(flow) {
 					return nil, errors.New("flow revoked")
 				}
-				return cc.RoundTrip(outReq)
+				return tr.RoundTrip(outReq)
 			}),
 			Rewrite: func(pr *httputil.ProxyRequest) {
 				pr.Out.URL.Scheme = "http"
-				pr.Out.URL.Host = pr.In.Host
+				pr.Out.URL.Host = transportHost
 				pr.Out.Host = pr.In.Host
 				// Prevent net/http from injecting Go-http-client/1.1 when the guest omitted User-Agent.
 				if _, hasUA := pr.In.Header["User-Agent"]; !hasUA {
@@ -272,13 +256,31 @@ func (h *EgressHandler) proxyInspectedHTTP(
 			},
 			ModifyResponse: func(resp *http.Response) error {
 				if resp.StatusCode == http.StatusSwitchingProtocols {
+					h.policy.RecordEvent(NetworkEvent{
+						Direction: "egress",
+						Protocol:  "tcp",
+						Target:    host,
+						Port:      dstPort,
+						Allowed:   false,
+						Reason:    "upstream 101 Switching Protocols rejected while inspect_sni is enabled",
+					})
 					closeUpstream()
+					tr.CloseIdleConnections()
 					return errors.New("upstream 101 Switching Protocols rejected while inspect_sni is enabled")
 				}
+				h.policy.RecordEvent(NetworkEvent{
+					Direction: "egress",
+					Protocol:  "tcp",
+					Target:    host,
+					Port:      dstPort,
+					Allowed:   true,
+					Reason:    "HTTP Host inspected and allowed",
+				})
 				return nil
 			},
 			ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {
 				closeUpstream()
+				tr.CloseIdleConnections()
 				if flow.isRevoked() {
 					flow.closeFlow()
 					return
@@ -287,7 +289,7 @@ func (h *EgressHandler) proxyInspectedHTTP(
 				http.Error(rw, "Bad Gateway", http.StatusBadGateway)
 			},
 		}
-		proxy.ServeHTTP(w, r)
+		proxy.ServeHTTP(w, r.WithContext(flowCtx))
 	})
 
 	srv := &http.Server{
@@ -306,17 +308,6 @@ func (h *EgressHandler) proxyInspectedHTTP(
 		},
 	}
 	_ = srv.Serve(ln)
-}
-
-func hasHeaderToken(values []string, token string) bool {
-	for _, v := range values {
-		for part := range strings.SplitSeq(v, ",") {
-			if strings.EqualFold(strings.TrimSpace(part), token) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)

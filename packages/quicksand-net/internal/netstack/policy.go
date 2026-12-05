@@ -652,26 +652,6 @@ func (pe *PolicyEngine) EvaluateIngress(srcIP netip.Addr, guestPort uint16, prot
 	return Decision{Allowed: false, Reason: "default ingress deny", RuleIndex: -1}
 }
 
-// HasPrecedingDomainDeny reports whether any domain-based deny rule applicable
-// to (proto, port) precedes beforeRuleIdx (pass -1 to inspect all rules).
-func (pe *PolicyEngine) HasPrecedingDomainDeny(proto string, port uint16, beforeRuleIdx int) bool {
-	proto = strings.ToLower(proto)
-	pe.mu.RLock()
-	defer pe.mu.RUnlock()
-
-	limit := len(pe.egressRules)
-	if beforeRuleIdx >= 0 && beforeRuleIdx < limit {
-		limit = beforeRuleIdx
-	}
-	for i := 0; i < limit; i++ {
-		r := pe.egressRules[i]
-		if !r.allow && len(r.domains) > 0 && matchesProtoPort(r.protocol, r.ports, proto, port) {
-			return true
-		}
-	}
-	return false
-}
-
 // EvaluateDomainAndIP evaluates an outbound flow targeting both a known domain
 // and a resolved upstream IP against the ordered rule list (first match wins).
 func (pe *PolicyEngine) EvaluateDomainAndIP(

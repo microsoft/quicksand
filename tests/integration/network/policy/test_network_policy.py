@@ -320,9 +320,9 @@ class TestNetworkPolicyVM:
                 )
             else:
                 ok_events = [e for e in await policy_sandbox.network.events() if e.seq > after_ok]
-                assert not any(not e.allowed and "host" in e.reason.lower() for e in ok_events), (
-                    f"matching Host should not fail L7 Host check: {ok_events}"
-                )
+                assert not any(
+                    not e.allowed and "http host" in e.reason.lower() for e in ok_events
+                ), f"matching Host should not fail L7 Host check: {ok_events}"
 
             after_spoof = max((e.seq for e in await policy_sandbox.network.events()), default=0)
 
@@ -334,9 +334,13 @@ class TestNetworkPolicyVM:
                 f"| send_raw_tcp {fake_ip} 80"
             )
             spoof_res = await policy_sandbox.execute(spoof_script, timeout=15.0)
-            assert "HTTP/" not in spoof_res.stdout, (
+            assert "host-ok:" not in spoof_res.stdout, (
                 f"spoofed Host reached upstream: {spoof_res.stdout}"
             )
+            if "HTTP/" in spoof_res.stdout:
+                assert "403" in spoof_res.stdout.splitlines()[0], (
+                    f"expected 403 Forbidden for spoofed Host, got: {spoof_res.stdout}"
+                )
 
             new_events = [e for e in await policy_sandbox.network.events() if e.seq > after_spoof]
             assert any(

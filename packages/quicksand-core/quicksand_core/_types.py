@@ -679,9 +679,29 @@ class ForwardBinding(BaseModel):
     guest_port: int
     _closer: Callable[[str], Awaitable[None]] | None = PrivateAttr(default=None)
 
+    def _public_key(self) -> tuple[str, str, str, str, int, str, int]:
+        return (
+            self.id,
+            self.direction,
+            self.protocol,
+            self.host_address,
+            self.host_port,
+            self.guest_address,
+            self.guest_port,
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, ForwardBinding):
+            return NotImplemented
+        return self._public_key() == other._public_key()
+
+    def __hash__(self) -> int:
+        return hash(self._public_key())
+
     def _bind_closer(self, closer: Callable[[str], Awaitable[None]]) -> ForwardBinding:
-        self._closer = closer
-        return self
+        bound = self.model_copy()
+        bound._closer = closer
+        return bound
 
     async def close(self) -> None:
         """Close and remove this forward from the running sandbox."""
@@ -795,7 +815,7 @@ def _endpoint_args(
     return port, address
 
 
-@dataclass(init=False)
+@dataclass(frozen=True, init=False)
 class Host:
     """An endpoint on the host machine.
 
@@ -834,16 +854,17 @@ class Host:
     def __init__(
         self, *args: int | str | None, port: int | None = None, address: str | None = None
     ) -> None:
-        self.port, addr = _endpoint_args("Host", args, port, address)
-        self.address = addr if addr is not None else _LOOPBACK
-        self.kind = "host"
+        parsed_port, addr = _endpoint_args("Host", args, port, address)
+        object.__setattr__(self, "port", parsed_port)
+        object.__setattr__(self, "address", addr if addr is not None else _LOOPBACK)
+        object.__setattr__(self, "kind", "host")
         self.__post_init__()
 
     def __post_init__(self) -> None:
         _check_port("Host", self.port, allow_zero=True)
 
 
-@dataclass(init=False)
+@dataclass(frozen=True, init=False)
 class Guest:
     """An endpoint inside the guest VM.
 
@@ -880,8 +901,10 @@ class Guest:
     def __init__(
         self, *args: int | str | None, port: int | None = None, address: str | None = None
     ) -> None:
-        self.port, self.address = _endpoint_args("Guest", args, port, address)
-        self.kind = "guest"
+        parsed_port, parsed_addr = _endpoint_args("Guest", args, port, address)
+        object.__setattr__(self, "port", parsed_port)
+        object.__setattr__(self, "address", parsed_addr)
+        object.__setattr__(self, "kind", "guest")
         self.__post_init__()
 
     def __post_init__(self) -> None:
@@ -892,7 +915,7 @@ Endpoint = Annotated[Host | Guest, Field(discriminator="kind")]
 """Either end of a :class:`Forward`."""
 
 
-@dataclass
+@dataclass(frozen=True)
 class Forward:
     """Pure host <-> guest port wiring (no firewall rules; use :class:`Ingress` for filtering).
 
@@ -923,18 +946,22 @@ class Forward:
     def __post_init__(self) -> None:
         if self.protocol not in ("tcp", "udp"):
             raise ValueError(f"Forward protocol must be 'tcp' or 'udp', got {self.protocol!r}")
-        self.id = validate_forward_id(self.id, allow_empty=True)
+        object.__setattr__(self, "id", validate_forward_id(self.id, allow_empty=True))
         if isinstance(self.src, Host) and isinstance(self.dst, Guest):
-            self._validate_host_to_guest(self.src, self.dst)
+            norm_src, norm_dst = self._validate_host_to_guest(self.src, self.dst)
+            object.__setattr__(self, "src", norm_src)
+            object.__setattr__(self, "dst", norm_dst)
         elif isinstance(self.src, Guest) and isinstance(self.dst, Host):
             if self.protocol != "tcp":
                 raise ValueError(
                     "Forward(Guest, Host) only supports protocol='tcp', "
                     f"got protocol={self.protocol!r}"
                 )
-            if self.src.address is None:
-                self.src = Guest(self.src.port, _GUESTFWD_DEFAULT_IP)
-            self._validate_guest_to_host(self.src, self.dst)
+            src = self.src
+            if src.address is None:
+                src = Guest(src.port, _GUESTFWD_DEFAULT_IP)
+            norm_src = self._validate_guest_to_host(src, self.dst)
+            object.__setattr__(self, "src", norm_src)
         else:
             raise ValueError(
                 "Forward must connect a Host endpoint to a Guest endpoint, got "
@@ -966,19 +993,24 @@ class Forward:
         return "host_to_guest" if self.host_to_guest else "guest_to_host"
 
     @staticmethod
-    def _validate_host_to_guest(src: Host, dst: Guest) -> None:
+    def _validate_host_to_guest(src: Host, dst: Guest) -> tuple[Host, Guest]:
         try:
-            src.address = str(canonical_bind_ip(src.address))
+            canon_src = str(canonical_bind_ip(src.address))
         except ValueError as e:
             raise ValueError(
                 "Host.address must be an IP address when the host is the source "
                 f"(bind address), got {src.address!r}"
             ) from e
+        norm_src = Host(src.port, canon_src) if canon_src != src.address else src
+        norm_dst = dst
         if dst.address is not None:
-            dst.address = _validate_guest_host_address(dst.address, "Guest.address")
+            canon_dst = _validate_guest_host_address(dst.address, "Guest.address")
+            if canon_dst != dst.address:
+                norm_dst = Guest(dst.port, canon_dst)
+        return norm_src, norm_dst
 
     @staticmethod
-    def _validate_guest_to_host(src: Guest, dst: Host) -> None:
+    def _validate_guest_to_host(src: Guest, dst: Host) -> Guest:
         assert src.address is not None
         addr = _check_ipv4("Guest.address", src.address, "when the guest is the source")
 
@@ -1005,7 +1037,7 @@ class Forward:
         }
         if canonical in reserved:
             raise ValueError(f"Guest.address {canonical} is reserved for {reserved[canonical]}")
-        src.address = canonical
+        norm_src = Guest(src.port, canonical) if canonical != src.address else src
         if dst.port < 1:
             raise ValueError(
                 f"Host.port must be in 1..65535 when the host is the destination, got {dst.port}"
@@ -1017,6 +1049,7 @@ class Forward:
                 "Forward(Guest, Host) does not allow unix: targets; "
                 "use a TCP host address and port."
             )
+        return norm_src
 
 
 def iter_host_binds(forwards: Sequence[Forward]) -> list[tuple[str, int, str]]:
@@ -1433,27 +1466,19 @@ class MountOptions:
     RETRY_DELAY = 1.0  # seconds between mount retries
 
     @staticmethod
-    def cifs_opts(username: str, password: str, *, share_socket: bool = False) -> str:
+    def cifs_opts(username: str, password: str) -> str:
         """Return CIFS mount options string.
 
-        Uses sec=none for guest/anonymous access, sec=ntlmssp for authenticated.
-
-        By default (``share_socket=False``), includes ``nosharesock`` to force a
-        dedicated TCP connection per mount instead of reusing one keyed by
-        server address. When ``share_socket=True``, omits ``nosharesock`` so
-        multiple mounts can multiplex over one SMB TCP connection.
+        Uses sec=none for guest/anonymous access, sec=ntlmssp for authenticated,
+        and ``nosharesock`` so each mount uses a dedicated SMB TCP connection.
         """
         # An empty ``password=`` is rejected by the kernel's own option parser
         # ("Bad value for 'password'"). The mount.cifs helper and busybox strip
         # it, but util-linux mount without a helper (and native mount(2)) do
         # not, so omit the option entirely for anonymous access.
         if password:
-            opts = f"username={username},password={password},sec=ntlmssp,vers=3.0"
-        else:
-            opts = f"username={username},sec=none,vers=3.0"
-        if not share_socket:
-            opts += ",nosharesock"
-        return opts
+            return f"username={username},password={password},sec=ntlmssp,vers=3.0,nosharesock"
+        return f"username={username},sec=none,vers=3.0,nosharesock"
 
 
 # =============================================================================
