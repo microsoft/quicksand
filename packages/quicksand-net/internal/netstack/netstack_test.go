@@ -12339,3 +12339,122 @@ func TestRound51Hardening(t *testing.T) {
 		}
 	})
 }
+
+func TestRound52Hardening(t *testing.T) {
+	t.Run("mid_launch_single_ip_deny_continues_to_allowed_candidate_and_preserves_inflight", func(t *testing.T) {
+		// Regression test: if a policy update between authorize(cand) and
+		// isFlowCandidateIPAllowed(flow, cand.ip) denies only cand's IP while
+		// the domain and other candidate IPs remain allowed, dialCandidatesTCP
+		// must skip only that candidate without aborting already-running dials
+		// or queued permitted candidates.
+		ip0 := netip.MustParseAddr("93.184.216.10")
+		ip1 := netip.MustParseAddr("93.184.216.11")
+		ip2 := netip.MustParseAddr("93.184.216.12")
+
+		pe, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "deny",
+			BlockPrivate:  boolPtr(true),
+			Egress: []EgressRule{
+				{Action: "allow", Domains: []string{"multi.example.com"}, Ports: []int{443}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+
+		ip0Started := make(chan struct{}, 1)
+		ip0Release := make(chan struct{})
+		var dialedIP1 atomic.Bool
+		var dialedIP2 atomic.Bool
+
+		eg := NewEgressHandler(pe, NewFakeIPPool(), nil, nil, EgressOptions{
+			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				host, _, _ := net.SplitHostPort(address)
+				switch host {
+				case ip0.String():
+					select {
+					case ip0Started <- struct{}{}:
+					default:
+					}
+					select {
+					case <-ip0Release:
+						return nil, errors.New("ip0 failed after ip2 launched")
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				case ip1.String():
+					dialedIP1.Store(true)
+					return nil, errors.New("ip1 should not have been dialed")
+				case ip2.String():
+					dialedIP2.Store(true)
+					c1, c2 := net.Pipe()
+					go func() {
+						_, _ = io.Copy(io.Discard, c2)
+						_ = c2.Close()
+					}()
+					return c1, nil
+				default:
+					return nil, fmt.Errorf("unexpected host %s", host)
+				}
+			},
+		})
+		eg.upstreamDialTimeout = 3 * time.Second
+		eg.happyEyeballsDelay = 20 * time.Millisecond
+
+		flow := &activeFlow{
+			proto:     "tcp",
+			dstPort:   443,
+			domain:    "multi.example.com",
+			inspected: true,
+			l7Host:    "multi.example.com",
+		}
+		attemptCtx, cancelAttempt := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancelAttempt()
+
+		conn, chosenIP, _, attempted, revoked, derr := eg.dialCandidatesTCP(
+			context.Background(),
+			attemptCtx,
+			flow,
+			[]dialCandidate{{ip: ip0}, {ip: ip1}, {ip: ip2}},
+			443,
+			func(cand dialCandidate) (string, bool) {
+				if cand.ip == ip1 {
+					// Wait until ip0 is definitely in flight, then deny ONLY ip1
+					// right before returning ok=true so launchNext hits the
+					// !isFlowCandidateIPAllowed check for ip1 while ip0 is active
+					// and ip2 is still queued.
+					<-ip0Started
+					if uerr := pe.Update(PolicyConfig{
+						DefaultEgress: "deny",
+						BlockPrivate:  boolPtr(true),
+						Egress: []EgressRule{
+							{Action: "deny", CIDRs: []string{"93.184.216.11/32"}, Ports: []int{443}},
+							{Action: "allow", Domains: []string{"multi.example.com"}, Ports: []int{443}},
+						},
+					}); uerr != nil {
+						t.Errorf("PolicyEngine.Update: %v", uerr)
+					}
+					return "allowed", true
+				}
+				dec := pe.EvaluateDomainAndIP("multi.example.com", cand.ip, "tcp", 443)
+				return dec.Reason, dec.Allowed
+			},
+		)
+		close(ip0Release)
+		if conn != nil {
+			defer conn.Close()
+		}
+		if derr != nil || revoked || !attempted || conn == nil {
+			t.Fatalf("expected fallback to ip2 without revoking race, got conn=%v ip=%s attempted=%v revoked=%v err=%v", conn != nil, chosenIP, attempted, revoked, derr)
+		}
+		if chosenIP != ip2 {
+			t.Fatalf("expected chosenIP=%s, got %s", ip2, chosenIP)
+		}
+		if dialedIP1.Load() {
+			t.Fatalf("denied candidate ip1 must not be dialed")
+		}
+		if !dialedIP2.Load() {
+			t.Fatalf("expected queued permitted candidate ip2 to be dialed")
+		}
+	})
+}

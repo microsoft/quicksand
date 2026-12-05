@@ -2173,6 +2173,51 @@ class TestRound6Hardening:
         ep2 = find_free_port(exclude={ep1})
         assert ep2 != ep1
 
+    def test_build_binary_forces_host_goos_goarch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        import subprocess
+        from types import SimpleNamespace
+
+        import quicksand_net
+
+        src_root = tmp_path / "pkg"
+        pkg_dir = src_root / "quicksand_net"
+        bin_dir = pkg_dir / "bin"
+        pkg_dir.mkdir(parents=True)
+        (src_root / "go.mod").write_text("module example.com/test\n", encoding="utf-8")
+
+        monkeypatch.setattr(quicksand_net, "_PACKAGE_DIR", pkg_dir)
+        monkeypatch.setattr(quicksand_net, "_BIN_DIR", bin_dir)
+        monkeypatch.setattr(quicksand_net.shutil, "which", lambda _name: "/usr/bin/go")
+        monkeypatch.setenv("GOOS", "plan9")
+        monkeypatch.setenv("GOARCH", "386")
+
+        seen_calls: list[tuple[list[str], dict[str, str]]] = []
+
+        def fake_run(cmd, *, cwd=None, env=None, **_kw):
+            seen_calls.append((list(cmd), dict(env or {})))
+            if cmd[1:3] == ["env", "GOHOSTOS"]:
+                return SimpleNamespace(returncode=0, stdout="darwin\narm64\n", stderr="")
+            out_idx = cmd.index("-o") + 1
+            Path(cmd[out_idx]).write_bytes(b"fake-host-binary")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+
+        built = quicksand_net.build_binary()
+        assert built == bin_dir / quicksand_net._BINARY_NAME
+        assert built.read_bytes() == b"fake-host-binary"
+        assert len(seen_calls) == 2
+        env_cmd, env_query_env = seen_calls[0]
+        assert env_cmd == ["/usr/bin/go", "env", "GOHOSTOS", "GOHOSTARCH"]
+        assert "GOOS" not in env_query_env and "GOARCH" not in env_query_env
+        build_cmd, build_env = seen_calls[1]
+        assert build_cmd[:2] == ["/usr/bin/go", "build"]
+        assert build_env["GOOS"] == "darwin"
+        assert build_env["GOARCH"] == "arm64"
+        assert build_env["CGO_ENABLED"] == "0"
+
     @pytest.mark.asyncio
     async def test_update_policy_binds_fixed_ingress_before_ephemeral(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

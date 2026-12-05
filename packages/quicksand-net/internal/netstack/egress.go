@@ -102,6 +102,12 @@ func (f *activeFlow) getState() (string, netip.Addr) {
 	return f.l7Host, f.dstIP
 }
 
+func (f *activeFlow) isRevoked() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.revoked
+}
+
 func (f *activeFlow) addPendingDial(ip netip.Addr, cancel context.CancelFunc) (uint64, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -3367,10 +3373,18 @@ func (h *EgressHandler) dialCandidatesTCP(
 					cancelCand()
 					return false, true
 				}
-				if !h.isFlowCandidateIPAllowed(flow, cand.ip) || ctx.Err() != nil {
+				if ctx.Err() != nil || flow.isRevoked() {
 					flow.removePendingDial(dialID)
 					cancelCand()
 					return false, true
+				}
+				if !h.isFlowCandidateIPAllowed(flow, cand.ip) {
+					flow.removePendingDial(dialID)
+					cancelCand()
+					if ctx.Err() != nil || flow.isRevoked() {
+						return false, true
+					}
+					continue
 				}
 			}
 
@@ -3460,9 +3474,9 @@ func (h *EgressHandler) dialCandidatesTCP(
 						_ = res.conn.Close()
 						return nil, netip.Addr{}, "", attempted, true, revokedErr()
 					}
-					if !h.isFlowAllowed(flow) || ctx.Err() != nil {
+					if !h.isFlowAllowed(flow) || ctx.Err() != nil || flow.isRevoked() {
 						_ = res.conn.Close()
-						if ctx.Err() != nil {
+						if ctx.Err() != nil || flow.isRevoked() {
 							return nil, netip.Addr{}, "", attempted, true, revokedErr()
 						}
 						// Candidate became disallowed concurrently while dialing; clear

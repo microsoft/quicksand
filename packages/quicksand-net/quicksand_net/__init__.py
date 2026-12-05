@@ -67,7 +67,29 @@ def build_binary() -> Path:
 
     _BIN_DIR.mkdir(parents=True, exist_ok=True)
     dest = _BIN_DIR / _BINARY_NAME
-    env = {**os.environ, "CGO_ENABLED": "0", "GOTOOLCHAIN": "auto"}
+    # Always build for the Go toolchain's native host OS/arch so inherited
+    # cross-compilation env vars (or persistent `go env -w` GOOS/GOARCH) cannot
+    # replace the host sidecar with an executable for another platform.
+    host_env = {**os.environ, "CGO_ENABLED": "0", "GOTOOLCHAIN": "auto"}
+    host_env.pop("GOOS", None)
+    host_env.pop("GOARCH", None)
+    host_target = [
+        line.strip()
+        for line in subprocess.run(
+            [go_bin, "env", "GOHOSTOS", "GOHOSTARCH"],
+            cwd=source_root,
+            env=host_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        if line.strip()
+    ]
+    if len(host_target) != 2:
+        raise RuntimeError(
+            f"Unable to determine Go host target from `go env GOHOSTOS GOHOSTARCH`: {host_target!r}"
+        )
+    env = {**host_env, "GOOS": host_target[0], "GOARCH": host_target[1]}
     # Build into a sibling temporary directory then atomically replace dest so Go
     # never refuses to overwrite an existing macOS universal2 fat binary.
     with tempfile.TemporaryDirectory(prefix=".quicksand-net-build-", dir=_BIN_DIR) as tmp_dir:
