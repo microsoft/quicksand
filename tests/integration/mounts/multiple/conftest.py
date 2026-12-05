@@ -32,7 +32,7 @@ async def shared_sandbox(real_image, real_kernel, integration_tmp_dir):
     (dir2 / "file2.txt").write_text("content2")
 
     sandbox = Sandbox(
-        image="ubuntu",
+        image="pypi://quicksand-ubuntu",
         mounts=[
             Mount(str(dir1), "/mnt/one"),
             Mount(str(dir2), "/mnt/two"),

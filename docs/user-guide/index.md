@@ -22,6 +22,6 @@ async with Sandbox(image="python:3.12-slim") as sb:
     print(result.stdout)
 ```
 
-Or boot an offline pre-built base image (`image="alpine"` or `image="ubuntu"`). With hardware acceleration, warm boots take ~0.4–0.9s. When the `async with` block exits, the VM is gone.
+Or use one of Quicksand's pre-built sandbox packages (`AlpineSandbox()`, `UbuntuSandbox()`, `UbuntuDesktopSandbox()`, `AgentSandbox()`, `CuaSandbox()`). With hardware acceleration, warm boots take ~0.4–0.9s. When the `async with` block exits, the VM is gone.
 
 Start with [Installation](01-installation.md) or jump straight into [Docker & OCI Images](docker-images.md). For the QEMU machinery underneath, see [Under the Hood](../under-the-hood/).

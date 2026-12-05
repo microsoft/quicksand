@@ -47,9 +47,8 @@ sb = Sandbox(
 Most fields have sensible defaults. The minimal call is `Sandbox(image="alpine:3.23")` or `Sandbox(image="ubuntu")`.
 
 `image` accepts any of:
-- An OCI reference (`"python:3.12-slim"`, `"ghcr.io/org/app:v1"`, or explicit `"oci://..."`), pulled without Docker
+- An OCI reference (`"python:3.12-slim"`, `"ghcr.io/org/app:v1"`, `"ubuntu"`, or explicit `"oci://..."`), pulled without Docker
 - A PyPI image package (`"pypi://quicksand-alpine"`, optionally pinned with `==0.11.1`)
-- An installed image name (`"alpine"`, `"ubuntu"`, ...)
 - A local built image name (`quicksand dev build-image ... --name my-app`)
 - A saved sandbox name or path (e.g. `"my-env"`)
 

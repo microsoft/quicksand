@@ -64,6 +64,6 @@ async def main():
 asyncio.run(main())
 ```
 
-Prefer an offline pre-built base image instead? Install `quick-sandbox[alpine]` (~8 MB) or `quick-sandbox[ubuntu]` (~48 MB) and pass `image="alpine"` or `image="ubuntu"`.
+Prefer an offline pre-built base image instead? Install `quick-sandbox[alpine]` (~8 MB) or `quick-sandbox[ubuntu]` (~48 MB) and use `AlpineSandbox()` / `UbuntuSandbox()` (or `Sandbox(image="pypi://quicksand-alpine")`).
 
 No cloud account or host setup — just a normal user process with hypervisor-level isolation.

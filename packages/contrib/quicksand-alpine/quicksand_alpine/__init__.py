@@ -18,9 +18,9 @@ Quick start:
     asyncio.run(main())
 
 Or with custom configuration:
-    from quicksand import Sandbox
+    from quicksand import AlpineSandbox
 
-    async with Sandbox(image="alpine", memory="512M", cpus=2) as sb:
+    async with AlpineSandbox(memory="512M", cpus=2) as sb:
         result = await sb.execute("cat /etc/os-release")
 """
 
@@ -41,6 +41,7 @@ except Exception:
     __version__ = "0.0.0"
 
 DISTRO_VERSION = "3.23"
+DEFAULT_IMAGE = "pypi://quicksand-alpine"
 
 _IMAGES_DIR = Path(__file__).parent / "images"
 
@@ -69,7 +70,7 @@ class AlpineSandbox(Sandbox):
     def __init__(
         self,
         *,
-        image: str = "alpine",
+        image: str = DEFAULT_IMAGE,
         progress_callback: Callable[[str, int, int], None] | None = None,
         save: str | None = None,
         workspace: str | Path | None = None,
@@ -85,6 +86,7 @@ class AlpineSandbox(Sandbox):
 
 
 __all__ = [
+    "DEFAULT_IMAGE",
     "DISTRO_VERSION",
     "AlpineSandbox",
     "__version__",

@@ -6,8 +6,6 @@ The initramfs carries quicksand's own init (`quicksand-init`), the guest agent, 
 
 ```bash
 pip install quicksand-kernel
-# or
-quicksand install kernel
 ```
 
 ```python

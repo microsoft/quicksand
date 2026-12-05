@@ -5,14 +5,18 @@ requires-python = ">=3.11"
 [manifest]
 members = [
     "quick-sandbox",
+    "quicksand-agent",
     "quicksand-alpine",
+    "quicksand-alpine-desktop",
     "quicksand-build-tools",
     "quicksand-core",
+    "quicksand-cua",
     "quicksand-image-tools",
     "quicksand-kernel",
     "quicksand-qemu",
     "quicksand-smb",
     "quicksand-ubuntu",
+    "quicksand-ubuntu-desktop",
 ]
 constraints = [
     { name = "certifi", specifier = ">=2026.10.19" },
@@ -696,22 +700,37 @@ name = "quick-sandbox"
 version = "0.15.1.dev0"
 source = { editable = "packages/quicksand" }
 dependencies = [
-    { name = "packaging" },
     { name = "quicksand-core" },
     { name = "quicksand-kernel" },
     { name = "quicksand-qemu", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32'" },
 ]
 
 [package.optional-dependencies]
+agent = [
+    { name = "quicksand-agent" },
+]
 all = [
+    { name = "quicksand-agent" },
     { name = "quicksand-alpine" },
+    { name = "quicksand-alpine-desktop" },
+    { name = "quicksand-cua" },
     { name = "quicksand-image-tools" },
     { name = "quicksand-kernel" },
     { name = "quicksand-qemu" },
     { name = "quicksand-ubuntu" },
+    { name = "quicksand-ubuntu-desktop" },
 ]
 alpine = [
     { name = "quicksand-alpine" },
+]
+alpine-desktop = [
+    { name = "quicksand-alpine-desktop" },
+]
+cua = [
+    { name = "quicksand-cua" },
+]
+desktop = [
+    { name = "quicksand-alpine-desktop" },
 ]
 dev = [
     { name = "quicksand-image-tools" },
@@ -725,13 +744,22 @@ qemu = [
 ubuntu = [
     { name = "quicksand-ubuntu" },
 ]
+ubuntu-desktop = [
+    { name = "quicksand-ubuntu-desktop" },
+]
 
 [package.metadata]
 requires-dist = [
-    { name = "packaging", specifier = ">=23" },
+    { name = "quicksand-agent", marker = "extra == 'agent'", editable = "packages/contrib/quicksand-agent" },
+    { name = "quicksand-agent", marker = "extra == 'all'", editable = "packages/contrib/quicksand-agent" },
     { name = "quicksand-alpine", marker = "extra == 'all'", editable = "packages/contrib/quicksand-alpine" },
     { name = "quicksand-alpine", marker = "extra == 'alpine'", editable = "packages/contrib/quicksand-alpine" },
+    { name = "quicksand-alpine-desktop", marker = "extra == 'all'", editable = "packages/contrib/quicksand-alpine-desktop" },
+    { name = "quicksand-alpine-desktop", marker = "extra == 'alpine-desktop'", editable = "packages/contrib/quicksand-alpine-desktop" },
+    { name = "quicksand-alpine-desktop", marker = "extra == 'desktop'", editable = "packages/contrib/quicksand-alpine-desktop" },
     { name = "quicksand-core", editable = "packages/quicksand-core" },
+    { name = "quicksand-cua", marker = "extra == 'all'", editable = "packages/contrib/quicksand-cua" },
+    { name = "quicksand-cua", marker = "extra == 'cua'", editable = "packages/contrib/quicksand-cua" },
     { name = "quicksand-image-tools", marker = "extra == 'all'", editable = "packages/dev/quicksand-image-tools" },
     { name = "quicksand-image-tools", marker = "extra == 'dev'", editable = "packages/dev/quicksand-image-tools" },
     { name = "quicksand-kernel", editable = "packages/quicksand-kernel" },
@@ -742,8 +770,25 @@ requires-dist = [
     { name = "quicksand-qemu", marker = "extra == 'qemu'", editable = "packages/quicksand-qemu" },
     { name = "quicksand-ubuntu", marker = "extra == 'all'", editable = "packages/contrib/quicksand-ubuntu" },
     { name = "quicksand-ubuntu", marker = "extra == 'ubuntu'", editable = "packages/contrib/quicksand-ubuntu" },
+    { name = "quicksand-ubuntu-desktop", marker = "extra == 'all'", editable = "packages/contrib/quicksand-ubuntu-desktop" },
+    { name = "quicksand-ubuntu-desktop", marker = "extra == 'ubuntu-desktop'", editable = "packages/contrib/quicksand-ubuntu-desktop" },
 ]
-provides-extras = ["qemu", "kernel", "ubuntu", "alpine", "dev", "all"]
+provides-extras = ["qemu", "kernel", "ubuntu", "alpine", "desktop", "alpine-desktop", "ubuntu-desktop", "agent", "cua", "dev", "all"]
+
+[[package]]
+name = "quicksand-agent"
+version = "0.6.0.dev0"
+source = { editable = "packages/contrib/quicksand-agent" }
+dependencies = [
+    { name = "quicksand-core" },
+    { name = "quicksand-kernel" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "quicksand-core", editable = "packages/quicksand-core" },
+    { name = "quicksand-kernel", editable = "packages/quicksand-kernel" },
+]
 
 [[package]]
 name = "quicksand-alpine"
@@ -769,6 +814,21 @@ requires-dist = [
 dev = [{ name = "quicksand-image-tools", editable = "packages/dev/quicksand-image-tools" }]
 
 [[package]]
+name = "quicksand-alpine-desktop"
+version = "0.11.0.dev0"
+source = { editable = "packages/contrib/quicksand-alpine-desktop" }
+dependencies = [
+    { name = "quicksand-core" },
+    { name = "quicksand-kernel" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "quicksand-core", editable = "packages/quicksand-core" },
+    { name = "quicksand-kernel", editable = "packages/quicksand-kernel" },
+]
+
+[[package]]
 name = "quicksand-build-tools"
 version = "0.6.2.dev0"
 source = { editable = "packages/dev/quicksand-build-tools" }
@@ -792,6 +852,21 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.27,<1.0" },
     { name = "pydantic", specifier = ">=2.0" },
     { name = "quicksand-smb", editable = "packages/quicksand-smb" },
+]
+
+[[package]]
+name = "quicksand-cua"
+version = "0.5.0.dev0"
+source = { editable = "packages/contrib/quicksand-cua" }
+dependencies = [
+    { name = "quicksand-core" },
+    { name = "quicksand-kernel" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "quicksand-core", editable = "packages/quicksand-core" },
+    { name = "quicksand-kernel", editable = "packages/quicksand-kernel" },
 ]
 
 [[package]]
@@ -848,6 +923,21 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [{ name = "quicksand-image-tools", editable = "packages/dev/quicksand-image-tools" }]
+
+[[package]]
+name = "quicksand-ubuntu-desktop"
+version = "0.11.0.dev0"
+source = { editable = "packages/contrib/quicksand-ubuntu-desktop" }
+dependencies = [
+    { name = "quicksand-core" },
+    { name = "quicksand-kernel" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "quicksand-core", editable = "packages/quicksand-core" },
+    { name = "quicksand-kernel", editable = "packages/quicksand-kernel" },
+]
 
 [[package]]
 name = "rich"

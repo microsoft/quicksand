@@ -35,12 +35,12 @@ KERNEL_PKG = REPO / "packages" / "quicksand-kernel"
 
 _DESKTOP_SPECS = {
     "ubuntu-desktop": (
-        REPO / "images" / "ubuntu-desktop",
+        REPO / "packages" / "contrib" / "quicksand-ubuntu-desktop" / "docker",
         5 * 1024,
         firefox_ca_distrust_files,
     ),
     "alpine-desktop": (
-        REPO / "images" / "alpine-desktop",
+        REPO / "packages" / "contrib" / "quicksand-alpine-desktop" / "docker",
         5 * 1024,
         chromium_ca_distrust_files,
     ),

@@ -50,6 +50,7 @@ On first launch, Quicksand pulls the matching `linux/amd64` or `linux/arm64` var
 | `oci://alpine` / `docker://alpine` | Docker Hub, skipping local images named `alpine` |
 | `pypi://quicksand-alpine` | PyPI image package, cached in `~/.quicksand/cache/pypi/` |
 | `pypi://quicksand-alpine==0.11.1` | Version-pinned PyPI image package |
+| `pypi://my-index.example.com/simple/my-img==1.0.0` | Custom PEP 503 index (HTTPS by default; HTTP for loopback) |
 
 ::: tip Offline and deterministic runs
 Pinning a platform manifest digest (`alpine@sha256:...`) skips registry checks completely once the image is in `~/.quicksand/cache/oci/`. For tag or multi-arch index references, if the registry cannot be reached, Quicksand falls back to the last cached digest. Version-pinned `pypi://...==x.y.z` refs also boot offline once cached.
@@ -72,12 +73,20 @@ Container images do not need a shell, init system, `sudo`, or guest utilities:
 - **Image metadata (`ENV` and `WORKDIR`)**: OCI `ENV` entries and `WORKDIR` are imported automatically into every `execute()` call and exposed on `sb.image_config`.
 - **Mounts, disk resize, and saves**: host mounts (`cifs`, plus `9p` on macOS/Linux), disk resizing (`disk_size`), `checkpoint()`, and `save()` work out of the box even without `mount`, `resize2fs`, or other guest utilities.
 
-### Pre-pulling from Python
+### Pre-pulling from the CLI or Python
 
-Pull and cache images ahead of time with helpers from `quicksand`:
+Pre-pull and cache OCI or PyPI images ahead of time without booting them:
+
+```bash
+quicksand pull python:3.12-slim
+quicksand pull pypi://quicksand-alpine
+quicksand pull pypi://my-index.example.com/simple/my-img==1.0.0
+```
+
+Or from Python with helpers from `quicksand`:
 
 ```python
-from quicksand import parse_oci_ref, pull_oci_image, pull_pypi_image
+from quicksand import parse_oci_ref, parse_pypi_ref, pull_oci_image, pull_pypi_image
 
 ref = parse_oci_ref("python:3.12-slim")
 print(ref.registry, ref.repository, ref.tag)

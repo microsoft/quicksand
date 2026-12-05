@@ -208,10 +208,10 @@ class TestBuildImageFromDocker:
         calls, _ = fake_docker
 
         def missing(platform):
-            raise RuntimeError("quicksand install kernel")
+            raise RuntimeError("pip install quicksand-kernel")
 
         monkeypatch.setattr(from_docker, "_require_quicksand_kernel", missing)
-        with pytest.raises(RuntimeError, match="quicksand install kernel"):
+        with pytest.raises(RuntimeError, match="pip install quicksand-kernel"):
             build_image_from_docker("alpine:3.21", "alp", workspace=tmp_path)
         assert calls["export"] == []
 

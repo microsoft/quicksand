@@ -487,7 +487,7 @@ def _require_quicksand_kernel_package():
     except ImportError as e:
         raise RuntimeError(
             "Pristine images boot with the quicksand-kernel package, which is not "
-            "installed.\nInstall it with:  quicksand install kernel"
+            "installed.\nInstall it with:  pip install quicksand-kernel"
         ) from e
     return get_kernel
 

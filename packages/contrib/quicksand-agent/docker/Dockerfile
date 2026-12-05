@@ -3,7 +3,7 @@
 #
 # Ubuntu 24.04 rootfs with uv, Python 3.12 venv at /opt/python, build-essential,
 # and common Python agent packages. Booted with quicksand-kernel.
-# Note: keep base Ubuntu/Python security pins in sync with quicksand-ubuntu and images/cua.
+# Note: keep base Ubuntu/Python security pins in sync with quicksand-ubuntu and quicksand-cua.
 
 FROM ubuntu:24.04
 

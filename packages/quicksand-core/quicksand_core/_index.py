@@ -1,7 +1,7 @@
-"""Package index URLs used by ``quicksand install`` and auto-install.
+"""Package index URLs used by ``pypi://`` image wheel resolution.
 
-Single source of truth so the CLI and the fat-wheel fallback agree on
-where wheels live.
+Single source of truth for the default PyPI and Quicksand PEP 503 simple
+indexes.
 """
 
 from __future__ import annotations

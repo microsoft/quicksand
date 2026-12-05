@@ -9,20 +9,28 @@ dependencies = [
     "quicksand-core>=0.16.1.dev0,<0.17.0",
     "quicksand-kernel>=0.1.1,<0.2.0",
     "quicksand-qemu>=0.4.3; (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'ARM64'))",
-    "packaging>=23",
 ]
 
 [project.optional-dependencies]
 # Backwards-compatibility extras (qemu and kernel are included by default)
 qemu = ["quicksand-qemu>=0.4.3"]
 kernel = ["quicksand-kernel>=0.1.1,<0.2.0"]
-ubuntu = ["quicksand-ubuntu>=0.11.1"]
-alpine = ["quicksand-alpine>=0.11.1"]
+ubuntu = ["quicksand-ubuntu>=0.11.2.dev0"]
+alpine = ["quicksand-alpine>=0.11.2.dev0"]
+desktop = ["quicksand-alpine-desktop>=0.11.0.dev0"]
+alpine-desktop = ["quicksand-alpine-desktop>=0.11.0.dev0"]
+ubuntu-desktop = ["quicksand-ubuntu-desktop>=0.11.0.dev0"]
+agent = ["quicksand-agent>=0.6.0.dev0"]
+cua = ["quicksand-cua>=0.5.0.dev0"]
 dev = ["quicksand-image-tools>=0.8.0"]
 all = [
     "quicksand-qemu>=0.4.3",
-    "quicksand-ubuntu>=0.11.1",
-    "quicksand-alpine>=0.11.1",
+    "quicksand-ubuntu>=0.11.2.dev0",
+    "quicksand-alpine>=0.11.2.dev0",
+    "quicksand-alpine-desktop>=0.11.0.dev0",
+    "quicksand-ubuntu-desktop>=0.11.0.dev0",
+    "quicksand-agent>=0.6.0.dev0",
+    "quicksand-cua>=0.5.0.dev0",
     "quicksand-image-tools>=0.8.0",
     "quicksand-kernel>=0.1.1,<0.2.0",
 ]

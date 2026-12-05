@@ -19,7 +19,7 @@ class TestSaveLoad:
     @pytest.mark.asyncio
     async def test_save_load_cycle(self, real_image, real_kernel, tmp_dir):
         """Test full save and load cycle."""
-        async with Sandbox(image="ubuntu") as sb:
+        async with Sandbox(image="pypi://quicksand-ubuntu") as sb:
             await sb.execute("echo 'save test' > /root/marker.txt")
             await sb.save("my-save", workspace=tmp_dir)
 
@@ -44,7 +44,7 @@ class TestSaveLoad:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             async with Sandbox(
-                image="ubuntu",
+                image="pypi://quicksand-ubuntu",
                 mounts=[Mount(str(mount_dir), "/mnt/test")],
                 network_mode=NetworkMode.FULL,
             ) as sb:
@@ -57,7 +57,7 @@ class TestSaveLoad:
     @pytest.mark.asyncio
     async def test_load_with_config_overrides(self, real_image, real_kernel, tmp_dir):
         """Test that config overrides work when loading a save."""
-        async with Sandbox(image="ubuntu", memory="512M") as sb:
+        async with Sandbox(image="pypi://quicksand-ubuntu", memory="512M") as sb:
             await sb.save("my-save", workspace=tmp_dir)
 
         loaded = Sandbox(image=str(tmp_dir / "my-save"), memory="1G")
@@ -76,7 +76,7 @@ class TestSaveLoad:
         mount_dir.mkdir()
         (mount_dir / "testfile.txt").write_text("from host")
 
-        async with Sandbox(image="ubuntu") as sb:
+        async with Sandbox(image="pypi://quicksand-ubuntu") as sb:
             await sb.save("my-save", workspace=tmp_dir)
 
         loaded = Sandbox(
@@ -95,11 +95,11 @@ class TestSaveLoad:
     @pytest.mark.asyncio
     async def test_multiple_saves(self, real_image, real_kernel, tmp_dir):
         """Test creating and loading multiple saves."""
-        async with Sandbox(image="ubuntu") as sb:
+        async with Sandbox(image="pypi://quicksand-ubuntu") as sb:
             await sb.execute("echo 'state1' > /root/state.txt")
             await sb.save("save1", workspace=tmp_dir)
 
-        async with Sandbox(image="ubuntu") as sb:
+        async with Sandbox(image="pypi://quicksand-ubuntu") as sb:
             await sb.execute("echo 'state2' > /root/state.txt")
             await sb.save("save2", workspace=tmp_dir)
 
@@ -118,7 +118,7 @@ class TestSaveLoad:
     async def test_save_load_save_cycle(self, real_image, real_kernel, tmp_dir):
         """Test that data persists across load -> write -> save (same name) -> load."""
         # First save: create a file on rootfs
-        async with Sandbox(image="ubuntu") as sb:
+        async with Sandbox(image="pypi://quicksand-ubuntu") as sb:
             await sb.execute("echo 'round1' > /root/persist.txt")
             await sb.save("reusable", workspace=tmp_dir)
 
@@ -145,7 +145,7 @@ class TestSaveLoad:
     @pytest.mark.asyncio
     async def test_multi_save_in_session(self, real_image, real_kernel, tmp_dir):
         """Test two save() calls on the same running sandbox produce valid saves."""
-        async with Sandbox(image="ubuntu") as sb:
+        async with Sandbox(image="pypi://quicksand-ubuntu") as sb:
             await sb.execute("echo 'first' > /root/state.txt")
             await sb.save("snap-a", workspace=tmp_dir)
 
