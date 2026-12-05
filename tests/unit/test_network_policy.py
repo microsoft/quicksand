@@ -4104,7 +4104,7 @@ class TestRound45Hardening:
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX AF_UNIX peer credential test")
     def test_pre_ready_probe_refuses_socket_owned_by_different_process(self, tmp_path: Path):
-        from quicksand_core.host.netstack import _probe_listening_socket_identity
+        from quicksand_core.host._unix_socket import probe_listening_socket_identity
 
         with tempfile.TemporaryDirectory(prefix="qs-r45-", dir="/tmp") as short_dir:
             sock_path = Path(short_dir) / "other.sock"
@@ -4130,12 +4130,60 @@ class TestRound45Hardening:
                 assert other.stdout.readline().strip() == "OK"
                 # Matching PID returns the exact (st_dev, st_ino) identity.
                 st = os.lstat(sock_path)
-                assert _probe_listening_socket_identity(sock_path, other.pid) == (
+                assert probe_listening_socket_identity(sock_path, other.pid) == (
                     st.st_dev,
                     st.st_ino,
                 )
                 # Mismatched PID (another process's socket) returns None -> never unlinked.
-                assert _probe_listening_socket_identity(sock_path, os.getpid()) is None
+                assert probe_listening_socket_identity(sock_path, os.getpid()) is None
             finally:
                 other.kill()
                 other.wait(timeout=5)
+
+
+class TestRound46Hardening:
+    """Regression tests for Round 46 hardening fixes."""
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX AF_UNIX SMB child test")
+    def test_smb_unix_server_pre_ready_stall_cleans_up_socket_and_dir(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from quicksand_core.host import smb as smb_mod
+
+        marker = tmp_path / "smb_bound.txt"
+        stub = tmp_path / "fake_smb_child.py"
+        stub.write_text(
+            "import pathlib, signal, socket, sys, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "idx = sys.argv.index('--unix-socket')\n"
+            "sock_path = sys.argv[idx + 1]\n"
+            "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "s.bind(sock_path)\n"
+            "s.listen(1)\n"
+            f"pathlib.Path({str(marker)!r}).write_text(sock_path, encoding='utf-8')\n"
+            "# Stall before printing READY and ignore stdin EOF + SIGTERM so parent must SIGKILL.\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+
+        real_popen = subprocess.Popen
+
+        def _fake_popen(cmd, *args, **kwargs):
+            # Rewrite `-m quicksand_smb ...` to invoke our stalling stub with the same flags.
+            idx = cmd.index("quicksand_smb")
+            rewritten = [sys.executable, str(stub), *cmd[idx + 1 :]]
+            return real_popen(rewritten, *args, **kwargs)
+
+        monkeypatch.setattr(smb_mod.subprocess, "Popen", _fake_popen)
+        monkeypatch.setattr(smb_mod.QuicksandSMBUnixServer, "_STARTUP_TIMEOUT_S", 0.6)
+
+        srv = smb_mod.QuicksandSMBUnixServer()
+        with pytest.raises(TimeoutError, match="did not become ready"):
+            srv.start()
+
+        assert marker.exists(), "stalling SMB stub did not reach bind+listen before timeout"
+        bound_sock = Path(marker.read_text(encoding="utf-8").strip())
+        sock_dir = bound_sock.parent
+        assert sock_dir.name.startswith("qs-smb-")
+        assert not bound_sock.exists(), f"leaked pre-READY SMB Unix socket: {bound_sock}"
+        assert not sock_dir.exists(), f"leaked qs-smb-* dir: {sock_dir}"

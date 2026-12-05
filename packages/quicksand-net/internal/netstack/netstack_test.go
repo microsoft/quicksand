@@ -10717,20 +10717,46 @@ func TestRound45Hardening(t *testing.T) {
 				wantAnswers: 1,
 			},
 		}
-		byName := make(map[string]testCase, len(cases)+1)
+		byName := make(map[string]testCase, len(cases)+2)
 		for _, tc := range cases {
 			byName[tc.qname] = tc
 		}
-		// Second-hop target for alias-nodata.soa.example. (returns NOERROR/NODATA + SOA).
-		byName["target.soa.example."] = testCase{
-			qname:     "target.soa.example.",
+		// Cross-zone incomplete CNAME case: corp.example. SOA does NOT cover
+		// target.other.example., so the resolver MUST chase target.other.example.
+		// and return the terminal other.example. SOA.
+		byName["alias-chase.corp.example."] = testCase{
+			qname:     "alias-chase.corp.example.",
 			qtype:     dnsmessage.TypeTXT,
 			wantRCode: dnsmessage.RCodeSuccess,
-			soaName:   "soa.example.",
-			soaTTL:    60,
-			soaMinTTL: 25,
-			soaSerial: 2026041203,
+			wantCNAME: "target.other.example.",
+			soaName:   "corp.example.",
+			soaTTL:    180,
+			soaMinTTL: 90,
+			soaSerial: 2026041299,
 		}
+		byName["target.other.example."] = testCase{
+			qname:     "target.other.example.",
+			qtype:     dnsmessage.TypeTXT,
+			wantRCode: dnsmessage.RCodeSuccess,
+			soaName:   "other.example.",
+			soaTTL:    50,
+			soaMinTTL: 20,
+			soaSerial: 2026041205,
+		}
+		cases = append(cases, testCase{
+			qname:       "alias-chase.corp.example.",
+			qtype:       dnsmessage.TypeTXT,
+			wantRCode:   dnsmessage.RCodeSuccess,
+			wantCNAME:   "target.other.example.",
+			soaName:     "other.example.",
+			soaTTL:      50,
+			soaMinTTL:   20,
+			soaSerial:   2026041205,
+			wantAnswers: 1,
+		})
+
+		var queryMu sync.Mutex
+		queried := make(map[string]int)
 
 		go func() {
 			buf := make([]byte, 2048)
@@ -10748,7 +10774,11 @@ func TestRound45Hardening(t *testing.T) {
 				if qerr != nil {
 					continue
 				}
-				tc, ok := byName[strings.ToLower(q.Name.String())]
+				qname := strings.ToLower(q.Name.String())
+				queryMu.Lock()
+				queried[qname]++
+				queryMu.Unlock()
+				tc, ok := byName[qname]
 				if !ok {
 					continue
 				}
@@ -10886,6 +10916,142 @@ func TestRound45Hardening(t *testing.T) {
 				soaBody.NS.String() != "ns1.soa.example." || soaBody.MBox.String() != "hostmaster.soa.example." {
 				t.Fatalf("%s: unexpected SOA body %+v", tc.qname, soaBody)
 			}
+		}
+
+		// Verify RFC 2308 §2.2 complete CNAME+SOA NODATA did NOT send a second
+		// query for target.soa.example., while cross-zone alias-chase DID chase
+		// target.other.example. because corp.example. SOA does not cover it.
+		queryMu.Lock()
+		gotCompleteTarget := queried["target.soa.example."]
+		gotChasedTarget := queried["target.other.example."]
+		queryMu.Unlock()
+		if gotCompleteTarget != 0 {
+			t.Fatalf("expected 0 target queries for complete CNAME+SOA NODATA, got %d", gotCompleteTarget)
+		}
+		if gotChasedTarget != 1 {
+			t.Fatalf("expected 1 target query for cross-zone incomplete CNAME, got %d", gotChasedTarget)
+		}
+	})
+}
+
+func TestRound46Hardening(t *testing.T) {
+	t.Run("MalformedAuthorityRecordDoesNotFailPositiveAnswer", func(t *testing.T) {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen upstream DNS: %v", err)
+		}
+		defer pc.Close()
+
+		go func() {
+			buf := make([]byte, 2048)
+			for {
+				n, addr, rerr := pc.ReadFrom(buf)
+				if rerr != nil {
+					return
+				}
+				var p dnsmessage.Parser
+				hdr, serr := p.Start(buf[:n])
+				if serr != nil {
+					continue
+				}
+				q, qerr := p.Question()
+				if qerr != nil {
+					continue
+				}
+				b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+					ID:                 hdr.ID,
+					Response:           true,
+					RecursionDesired:   hdr.RecursionDesired,
+					RecursionAvailable: true,
+					RCode:              dnsmessage.RCodeSuccess,
+				})
+				_ = b.StartQuestions()
+				_ = b.Question(q)
+				_ = b.StartAnswers()
+				_ = b.TXTResource(
+					dnsmessage.ResourceHeader{
+						Name:  q.Name,
+						Type:  dnsmessage.TypeTXT,
+						Class: dnsmessage.ClassINET,
+						TTL:   60,
+					},
+					dnsmessage.TXTResource{TXT: []string{"hello-r46"}},
+				)
+				resp, ferr := b.Finish()
+				if ferr != nil {
+					continue
+				}
+				// Claim 1 authority record in NSCOUNT (bytes 8..9) and append a
+				// truncated/garbled authority record after the valid TXT answer.
+				resp[8] = 0
+				resp[9] = 1
+				resp = append(resp, 0x03, 'b', 'a', 'd', 0x00, 0x00, 0x06)
+				_, _ = pc.WriteTo(resp, addr)
+			}
+		}()
+
+		upstreamAddr := pc.LocalAddr().String()
+		wireRes := &r16WireResolver{
+			wireFn: func(ctx context.Context, name string, qtype dnsmessage.Type) (*wireDNSAnswer, error) {
+				return queryWireDNS(ctx, func(string) ([]string, error) {
+					return []string{upstreamAddr}, nil
+				}, name, qtype)
+			},
+		}
+
+		pol, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  boolPtr(false),
+			InspectSNI:    boolPtr(false),
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		srv := &DNSServer{
+			policy:   pol,
+			fakeIPs:  NewFakeIPPool(),
+			resolver: wireRes,
+		}
+
+		q := dnsmessage.Question{
+			Name:  dnsmessage.MustNewName("good-txt.malformed-auth.example."),
+			Type:  dnsmessage.TypeTXT,
+			Class: dnsmessage.ClassINET,
+		}
+		qb := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x4601, RecursionDesired: true})
+		_ = qb.StartQuestions()
+		_ = qb.Question(q)
+		rawQuery, err := qb.Finish()
+		if err != nil {
+			t.Fatalf("build query: %v", err)
+		}
+
+		rawResp, err := srv.handleQuery(context.Background(), rawQuery, dnsUDPMaxPayload)
+		if err != nil {
+			t.Fatalf("handleQuery: %v", err)
+		}
+
+		var rp dnsmessage.Parser
+		rhdr, err := rp.Start(rawResp)
+		if err != nil {
+			t.Fatalf("parse response header: %v", err)
+		}
+		if rhdr.RCode != dnsmessage.RCodeSuccess {
+			t.Fatalf("RCode=%v, want RCodeSuccess", rhdr.RCode)
+		}
+		if _, err := rp.AllQuestions(); err != nil {
+			t.Fatalf("AllQuestions: %v", err)
+		}
+		answers, err := rp.AllAnswers()
+		if err != nil {
+			t.Fatalf("AllAnswers: %v", err)
+		}
+		if len(answers) != 1 {
+			t.Fatalf("got %d answers, want 1", len(answers))
+		}
+		txt, ok := answers[0].Body.(*dnsmessage.TXTResource)
+		if !ok || len(txt.TXT) != 1 || txt.TXT[0] != "hello-r46" {
+			t.Fatalf("unexpected TXT answer: %+v", answers[0].Body)
 		}
 	})
 }

@@ -44,6 +44,8 @@ from quicksand_smb import (
     create_server_fd_budget,
 )
 
+from ._unix_socket import probe_listening_socket_identity
+
 if TYPE_CHECKING:
     pass
 
@@ -846,8 +848,26 @@ class QuicksandSMBUnixServer(_ConfigBackedSMBServer):
     def stop(self) -> None:
         proc = self._proc
         self._proc = None
+        socket_path = self._socket_path
+        socket_identity = self._socket_identity
+        socket_dir = self._socket_dir
+        self._socket_path = None
+        self._socket_identity = None
+        self._socket_dir = None
         proc_exited = True
         if proc is not None:
+            # If startup timed out or was cancelled after the SMB child bound
+            # the Unix socket but before READY recorded its inode, verify
+            # ownership via kernel peer credentials while the child is alive so
+            # we can safely unlink it afterwards without risking an unverified path.
+            proc_pid = getattr(proc, "pid", None)
+            if (
+                socket_path is not None
+                and socket_identity is None
+                and isinstance(proc_pid, int)
+                and proc.poll() is None
+            ):
+                socket_identity = probe_listening_socket_identity(socket_path, proc_pid)
             if proc.stdin is not None:
                 with contextlib.suppress(OSError):
                     proc.stdin.close()
@@ -880,15 +900,9 @@ class QuicksandSMBUnixServer(_ConfigBackedSMBServer):
             with contextlib.suppress(OSError):
                 proc.stderr.close()
 
-        socket_path = self._socket_path
-        socket_identity = self._socket_identity
-        socket_dir = self._socket_dir
-        self._socket_path = None
-        self._socket_identity = None
-        self._socket_dir = None
-
-        # Only unlink the exact socket inode we observed at readiness so a
-        # replaced path or pre-existing file is never deleted.
+        # Only unlink the exact socket inode we observed at readiness (or
+        # verified via peer credentials before teardown) so a replaced path or
+        # pre-existing file is never deleted.
         if socket_path is not None and socket_identity is not None:
             with contextlib.suppress(OSError):
                 st = os.lstat(socket_path)

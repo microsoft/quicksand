@@ -682,21 +682,19 @@ func parseWireAnswer(raw []byte, expectedID uint16, fqdn string, qtype dnsmessag
 		}
 	}
 
-	// Preserve the first IN SOA in the authority section so forwarded NXDOMAIN
-	// and NOERROR/NODATA replies retain their upstream negative-cache lifetime
-	// (RFC 2308 §5).
+	// Preserve the first IN SOA in the authority section on a best-effort basis
+	// so forwarded NXDOMAIN and NOERROR/NODATA replies retain their upstream
+	// negative-cache lifetime (RFC 2308 §5) without failing already-parsed
+	// answers when an authority record is malformed or truncated.
 	for {
 		rh, err := p.AuthorityHeader()
-		if errors.Is(err, dnsmessage.ErrSectionDone) {
-			break
-		}
 		if err != nil {
-			return nil, false, err
+			break
 		}
 		if rh.Class == dnsmessage.ClassINET && rh.Type == dnsmessage.TypeSOA && ans.AuthoritySOA == nil {
 			r, err := p.SOAResource()
 			if err != nil {
-				return nil, false, err
+				break
 			}
 			ans.AuthoritySOA = &wireSOA{
 				Name:    rh.Name.String(),
@@ -712,7 +710,7 @@ func parseWireAnswer(raw []byte, expectedID uint16, fqdn string, qtype dnsmessag
 			continue
 		}
 		if err := p.SkipAuthority(); err != nil {
-			return nil, false, err
+			break
 		}
 	}
 
@@ -975,18 +973,23 @@ func queryWireDNSWithTransport(
 			return nil, lastErr
 		}
 		if qtype != dnsmessage.TypeCNAME && hopAns.count(qtype) == 0 && hopAns.TerminalCNAME != "" {
-			if hopAns.HasCNAMEChain && (!hasHopCNAME || hopAns.CNAMEChainTTL < hopMinTTL) {
-				hopMinTTL = hopAns.CNAMEChainTTL
-				hasHopCNAME = true
-			}
-			accumulatedCNAMEs = append(accumulatedCNAMEs, hopAns.CNAMEChain...)
 			nextNorm := normalizeDomain(hopAns.TerminalCNAME)
 			if _, seen := visited[nextNorm]; seen {
 				return nil, fmt.Errorf("CNAME loop detected resolving %s", name)
 			}
-			visited[nextNorm] = struct{}{}
-			curFQDN = toFQDNOrRoot(nextNorm)
-			continue
+			// Only chase incomplete CNAME chains. Per RFC 2308 §2.2, a NOERROR reply
+			// with a CNAME chain, no matching terminal RRset, and an authority SOA
+			// covering the terminal CNAME is already a complete NODATA answer.
+			if hopAns.AuthoritySOA == nil || !domainCoveredByZone(hopAns.TerminalCNAME, hopAns.AuthoritySOA.Name) {
+				if hopAns.HasCNAMEChain && (!hasHopCNAME || hopAns.CNAMEChainTTL < hopMinTTL) {
+					hopMinTTL = hopAns.CNAMEChainTTL
+					hasHopCNAME = true
+				}
+				accumulatedCNAMEs = append(accumulatedCNAMEs, hopAns.CNAMEChain...)
+				visited[nextNorm] = struct{}{}
+				curFQDN = toFQDNOrRoot(nextNorm)
+				continue
+			}
 		}
 		if len(accumulatedCNAMEs) > 0 {
 			hopAns.CNAMEChain = append(append([]wireCNAMEHop(nil), accumulatedCNAMEs...), hopAns.CNAMEChain...)
@@ -1014,6 +1017,17 @@ func queryWireDNSWithTransport(
 		return hopAns, nil
 	}
 	return nil, fmt.Errorf("too many CNAME hops resolving %s", name)
+}
+
+// domainCoveredByZone reports whether domain lies at or beneath zone in the
+// DNS hierarchy (both inputs may include trailing root dots).
+func domainCoveredByZone(domain, zone string) bool {
+	d := normalizeDomain(domain)
+	z := normalizeDomain(zone)
+	if z == "" {
+		return true
+	}
+	return d == z || strings.HasSuffix(d, "."+z)
 }
 
 func reverseDNSName(addr string) (string, error) {
