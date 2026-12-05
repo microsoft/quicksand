@@ -140,11 +140,18 @@ def _find_package_baseline_ref(root: Path, pkg_name: str) -> str | None:
     """Return the git baseline tag for *pkg_name* (matching uvr's diff anchor)."""
     import tomllib
 
+    from packaging.version import InvalidVersion, Version
+
     pyproject = root / "packages" / "contrib" / pkg_name / "pyproject.toml"
+    target_version: Version | None = None
     if pyproject.is_file():
         try:
-            ver = str(tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"])
-            base = ver.split(".dev", 1)[0]
+            ver_str = str(
+                tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"]
+            )
+            parsed = Version(ver_str)
+            base = ver_str.split(".dev", 1)[0]
+            target_version = Version(base) if parsed.is_devrelease else parsed
             baseline_tag = f"{pkg_name}/v{base}.dev0-base"
             probe = subprocess.run(
                 ["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{baseline_tag}"],
@@ -155,11 +162,11 @@ def _find_package_baseline_ref(root: Path, pkg_name: str) -> str | None:
             )
             if probe.returncode == 0 and probe.stdout.strip():
                 return baseline_tag
-        except (OSError, KeyError, ValueError):
+        except (OSError, KeyError, ValueError, InvalidVersion):
             pass
 
     tags = subprocess.run(
-        ["git", "tag", "--list", f"{pkg_name}/v*", "--merged", "HEAD", "--sort=-v:refname"],
+        ["git", "tag", "--list", f"{pkg_name}/v*", "--merged", "HEAD"],
         cwd=root,
         capture_output=True,
         text=True,
@@ -167,11 +174,23 @@ def _find_package_baseline_ref(root: Path, pkg_name: str) -> str | None:
     )
     if tags.returncode != 0:
         return None
-    for tag in tags.stdout.splitlines():
-        tag = tag.strip()
-        if tag and not tag.endswith("-base"):
-            return tag
-    return None
+    prefix = f"{pkg_name}/v"
+    candidates: list[tuple[Version, str]] = []
+    for raw_tag in tags.stdout.splitlines():
+        tag = raw_tag.strip()
+        if not tag or tag.endswith("-base") or not tag.startswith(prefix):
+            continue
+        try:
+            parsed_tag = Version(tag[len(prefix) :])
+        except InvalidVersion:
+            continue
+        if target_version is not None and parsed_tag >= target_version:
+            continue
+        candidates.append((parsed_tag, tag))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
 
 
 def _check_shared_oci_inputs(root: Path, changed: set[str]) -> None:
@@ -220,16 +239,15 @@ class Hooks(ReleaseHook):
     def post_plan(self, root: Path, command: str, plan: Plan) -> Plan:
         """Customize the release plan."""
         changed = {r.name for r in plan.releases}
+        _check_shared_oci_inputs(root, changed)
         if "test" not in plan.skip and not (changed & _TEST_PACKAGES):
             plan.skip.append("test")
         if "verify-licenses" not in plan.skip and not (changed & _LICENSE_VERIFIED_PACKAGES):
             plan.skip.append("verify-licenses")
-        if "publish-oci" not in plan.skip:
-            _check_shared_oci_inputs(root, changed)
-            if not (changed & _OCI_IMAGE_PACKAGES):
-                for job_name in ("plan-oci", "build-oci", "publish-oci"):
-                    if job_name not in plan.skip:
-                        plan.skip.append(job_name)
+        if "publish-oci" not in plan.skip and not (changed & _OCI_IMAGE_PACKAGES):
+            for job_name in ("plan-oci", "build-oci", "publish-oci"):
+                if job_name not in plan.skip:
+                    plan.skip.append(job_name)
 
         # Inject a platform-filter command after dep downloads.  uv
         # incorrectly picks linux_aarch64 over macosx_arm64 from find-links

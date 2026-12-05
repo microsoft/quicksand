@@ -897,6 +897,7 @@ class ImageResolver:
                 parsed_pypi = parse_pypi_ref(parent_name)
                 has_digest = manifest.base_sha256 is not None
                 first_pkg_mismatch: tuple[ResolvedImage, str] | None = None
+                first_pkg_error: Exception | None = None
 
                 def _check_pkg_cand(
                     cand: ResolvedImage | None,
@@ -920,6 +921,12 @@ class ImageResolver:
                 except FileNotFoundError as exc:
                     logger.warning("Failed to resolve package parent %r: %s", parent_name, exc)
                     installed = None
+                except (RuntimeError, ValueError, OSError) as exc:
+                    logger.warning(
+                        "Installed package parent %r failed validation: %s", parent_name, exc
+                    )
+                    first_pkg_error = exc
+                    installed = None
                 matched_pkg = _check_pkg_cand(installed)
                 if matched_pkg is not None:
                     return matched_pkg[0], matched_pkg[1], None
@@ -932,6 +939,20 @@ class ImageResolver:
                     except (RuntimeError, ValueError, OSError) as exc:
                         logger.debug("Skipping cached PyPI dir %s: %s", cached_dir, exc)
                         continue
+                    # Preserve package source + pinned PyPI ref so re-saving
+                    # does not bind the save to one machine's cache path.
+                    cached_ver = parsed_pypi.version or cached_dir.parent.name
+                    cached_name = (
+                        f"pypi://{parsed_pypi.package}=={cached_ver}"
+                        if cached_ver
+                        else f"pypi://{parsed_pypi.package}"
+                    )
+                    cached_cand = dataclasses.replace(
+                        cached_cand,
+                        name=cached_name,
+                        source="package",
+                        local_dir=None,
+                    )
                     matched_pkg = _check_pkg_cand(cached_cand)
                     if matched_pkg is not None:
                         return matched_pkg[0], matched_pkg[1], None
@@ -944,7 +965,9 @@ class ImageResolver:
                         any_installed = self._resolve_installed_pypi_package(
                             parsed_pypi.package, version=None, arch=arch
                         )
-                    except FileNotFoundError:
+                    except (FileNotFoundError, RuntimeError, ValueError, OSError) as exc:
+                        if first_pkg_error is None and not isinstance(exc, FileNotFoundError):
+                            first_pkg_error = exc
                         any_installed = None
                     matched_pkg = _check_pkg_cand(any_installed)
                     if matched_pkg is not None:
@@ -952,6 +975,8 @@ class ImageResolver:
 
                 if first_pkg_mismatch is not None:
                     return first_pkg_mismatch[0], {}, first_pkg_mismatch[1]
+                if first_pkg_error is not None:
+                    raise first_pkg_error
                 return None, {}, None
 
             try:

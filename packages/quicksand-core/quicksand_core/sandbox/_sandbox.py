@@ -88,9 +88,9 @@ class Sandbox(
     Manages a single VM sandbox.
 
     ``image`` accepts an OCI reference (``"python:3.12-slim"``,
-    ``"ghcr.io/org/app:v1"``, ``"docker://..."``, ``"oci://..."``), a PyPI
-    image package (``"pypi://quicksand-alpine"``), an installed or local built
-    image name (``"alpine"``, ``"ubuntu"``), or a save name/path.
+    ``"ghcr.io/org/app:v1"``, ``"ubuntu"``, ``"docker://..."``, ``"oci://..."``),
+    a PyPI image package (``"pypi://quicksand-alpine"``), a local built image
+    name (``"my-app"``), or a save name/path.
 
     Start modes:
 

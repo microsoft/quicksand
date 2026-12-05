@@ -688,12 +688,38 @@ class TestImageResolverPypi:
             lambda manifest, arch: (kernel, initrd),
         )
 
-        # Restore finds the exact matching 0.11.1 disk in the PyPI cache offline.
+        # Restore finds the exact matching 0.11.1 disk in the PyPI cache offline,
+        # preserving package source + pinned PyPI ref (portable across cache paths).
         restored = ImageResolver().resolve(str(save_dir))
         assert restored.is_save is True
         assert restored.chain == [cached_disk, overlay]
+        assert restored.source == "package"
+        assert restored.local_dir is None
+        assert restored.name == "pypi://quicksand-alpine==0.11.1"
 
-        # If the cached 0.11.1 disk is gone, restore fails with a clear mismatch against 0.12.0.
+        # A corrupt installed package provider (raising RuntimeError) still falls
+        # back to a digest-matching offline cached wheel.
+        ep_corrupt = SimpleNamespace(
+            name="alpine",
+            dist=SimpleNamespace(name="quicksand-alpine", version="0.11.1"),
+            load=lambda: SimpleNamespace(
+                resolve=lambda arch=None: (_ for _ in ()).throw(RuntimeError("corrupt disk"))
+            ),
+        )
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver.entry_points",
+            lambda group="": [ep_corrupt] if group == "quicksand.images" else [],
+        )
+        restored_corrupt = ImageResolver().resolve(str(save_dir))
+        assert restored_corrupt.chain == [cached_disk, overlay]
+        assert restored_corrupt.source == "package"
+
+        # Restore back to upgraded 0.12.0; if the cached 0.11.1 disk is gone,
+        # restore fails with a clear mismatch against 0.12.0.
+        monkeypatch.setattr(
+            "quicksand_core.qemu.image_resolver.entry_points",
+            lambda group="": [ep_v2] if group == "quicksand.images" else [],
+        )
         cached_disk.unlink()
         with pytest.raises(RuntimeError, match="does not match"):
             ImageResolver().resolve(str(save_dir))

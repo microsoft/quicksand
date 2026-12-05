@@ -109,7 +109,9 @@ async def benchmark(
     """Measure boot time over *iterations* runs.
 
     Args:
-        image: Image name to benchmark (e.g. ``"ubuntu"``).
+        image: Image reference to benchmark (e.g. ``"pypi://quicksand-ubuntu"``
+            for the installed Ubuntu wheel, or ``"ubuntu"`` for the Docker Hub
+            OCI image).
         iterations: Number of boot cycles.
         install_extras: Extras to ``quicksand.install()`` before benchmarking.
             Pass an explicit list to install packages (e.g. ``["qemu", "ubuntu"]``).

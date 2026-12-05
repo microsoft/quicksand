@@ -295,7 +295,7 @@ def test_merge_planned_images_uses_per_image_tags(tmp_path):
         },
     ]
     with (
-        patch.object(build_oci_image, "_get_existing_tag_platform_digests", return_value=None),
+        patch.object(build_oci_image, "_resolve_ref_platform_digests", return_value=None),
         patch.object(build_oci_image.subprocess, "run") as mock_run,
     ):
         published = build_oci_image.merge_planned_images(
@@ -705,13 +705,43 @@ def test_uvr_hooks_fails_when_browser_trust_changed_without_browser_packages(tmp
             {"quicksand-alpine-desktop", "quicksand-ubuntu-desktop", "quicksand-cua"},
         )
 
+    # PEP 440 ordering: stable v0.10.0 must be selected ahead of prerelease v0.10.0a3,
+    # and versions above pyproject.toml's target release version are excluded.
+    def _fake_pep440_tags(cmd, **kwargs):
+        if cmd[:2] == ["git", "tag"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout="quicksand-cua/v0.10.0a3\nquicksand-cua/v0.10.0\nquicksand-cua/v0.9.0\n",
+                stderr="",
+            )
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+    with patch.object(uvr_hooks.subprocess, "run", side_effect=_fake_pep440_tags):
+        assert (
+            uvr_hooks._find_package_baseline_ref(tmp_path, "quicksand-cua")
+            == "quicksand-cua/v0.10.0"
+        )
+        cua_dir = tmp_path / "packages" / "contrib" / "quicksand-cua"
+        cua_dir.mkdir(parents=True)
+        (cua_dir / "pyproject.toml").write_text(
+            '[project]\nname = "quicksand-cua"\nversion = "0.10.0a4.dev0"\n',
+            encoding="utf-8",
+        )
+        assert (
+            uvr_hooks._find_package_baseline_ref(tmp_path, "quicksand-cua")
+            == "quicksand-cua/v0.10.0a3"
+        )
+
 
 def test_merge_planned_images_enforces_immutable_version_tags(tmp_path):
-    amd = "sha256:" + "a" * 64
-    arm = "sha256:" + "b" * 64
-    other = "sha256:" + "c" * 64
-    (tmp_path / "agent-amd64.digest").write_text(f"{amd}\n", encoding="utf-8")
-    (tmp_path / "agent-arm64.digest").write_text(f"{arm}\n", encoding="utf-8")
+    idx_amd = "sha256:" + "a" * 64
+    idx_arm = "sha256:" + "b" * 64
+    leaf_amd = "sha256:" + "1" * 64
+    leaf_arm = "sha256:" + "2" * 64
+    other_leaf = "sha256:" + "c" * 64
+    (tmp_path / "agent-amd64.digest").write_text(f"{idx_amd}\n", encoding="utf-8")
+    (tmp_path / "agent-arm64.digest").write_text(f"{idx_arm}\n", encoding="utf-8")
 
     plan = [
         {
@@ -723,12 +753,21 @@ def test_merge_planned_images_enforces_immutable_version_tags(tmp_path):
         }
     ]
 
-    # Existing tag with DIFFERENT digests -> refuse before running docker buildx imagetools.
+    # Buildx exports single-arch indexes (containing platform manifest + provenance
+    # attestation) that `imagetools create` flattens to child platform digests.
+    # Comparing at runnable platform digest level must match on retry and fail on drift.
+    def _resolve_mismatch(*, reference, **_kw):
+        if reference == "0.6.0":
+            return {other_leaf, leaf_arm}
+        if reference == idx_amd:
+            return {leaf_amd}
+        if reference == idx_arm:
+            return {leaf_arm}
+        return None
+
     with (
         patch.object(
-            build_oci_image,
-            "_get_existing_tag_platform_digests",
-            return_value={other, arm},
+            build_oci_image, "_resolve_ref_platform_digests", side_effect=_resolve_mismatch
         ),
         patch.object(build_oci_image.subprocess, "run") as mock_run,
         pytest.raises(RuntimeError, match="Refusing to overwrite existing immutable OCI version"),
@@ -736,13 +775,17 @@ def test_merge_planned_images_enforces_immutable_version_tags(tmp_path):
         build_oci_image.merge_planned_images(plan=plan, digest_dir=tmp_path)
     mock_run.assert_not_called()
 
-    # Existing tag with IDENTICAL digests -> idempotent retry skips re-pushing version tag.
+    def _resolve_match(*, reference, **_kw):
+        if reference == "0.6.0":
+            return {leaf_amd, leaf_arm}
+        if reference == idx_amd:
+            return {leaf_amd}
+        if reference == idx_arm:
+            return {leaf_arm}
+        return None
+
     with (
-        patch.object(
-            build_oci_image,
-            "_get_existing_tag_platform_digests",
-            return_value={amd, arm},
-        ),
+        patch.object(build_oci_image, "_resolve_ref_platform_digests", side_effect=_resolve_match),
         patch.object(build_oci_image.subprocess, "run") as mock_run,
     ):
         published = build_oci_image.merge_planned_images(plan=plan, digest_dir=tmp_path)
@@ -753,15 +796,60 @@ def test_merge_planned_images_enforces_immutable_version_tags(tmp_path):
     assert "ghcr.io/microsoft/quicksand/agent:latest" in cmd
     assert "ghcr.io/microsoft/quicksand/agent:0.6.0" in published
 
+    # Verify _resolve_ref_platform_digests itself unpacks a Buildx single-arch
+    # index with an unknown/unknown provenance attestation manifest.
+    attestation = "sha256:" + "9" * 64
+
+    class _IndexResp:
+        def __init__(self, payload: dict) -> None:
+            self.headers: dict[str, str] = {}
+            self._data = json.dumps(payload).encode()
+
+        def read(self) -> bytes:
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _fake_index_open(req, *, timeout=30.0):
+        url = req if isinstance(req, str) else req.full_url
+        if "/token?" in url:
+            return _IndexResp({"token": "tok"})
+        return _IndexResp(
+            {
+                "manifests": [
+                    {
+                        "digest": leaf_amd,
+                        "platform": {"os": "linux", "architecture": "amd64"},
+                    },
+                    {
+                        "digest": attestation,
+                        "platform": {"os": "unknown", "architecture": "unknown"},
+                    },
+                ]
+            }
+        )
+
+    with patch.object(build_oci_image, "_urlopen", side_effect=_fake_index_open):
+        assert build_oci_image._resolve_ref_platform_digests(
+            registry="ghcr.io/microsoft/quicksand",
+            name="agent",
+            reference=idx_amd,
+        ) == {leaf_amd}
+
 
 def test_verify_plan_from_uvr_plan_recovery_guard(monkeypatch):
-    calls: list[list[dict]] = []
+    calls: list[tuple[list[dict], str | None]] = []
 
-    def _fake_verify_planned(*, plan, registry, timeout=30.0):
-        calls.append(plan)
+    def _fake_verify_planned(*, plan, registry, timeout=30.0, expected_revision=None):
+        calls.append((plan, expected_revision))
         return [f"{registry}/{e['name']}:{e['version']}" for e in plan]
 
     monkeypatch.setattr(build_oci_image, "verify_planned_images", _fake_verify_planned)
+    monkeypatch.setenv("GITHUB_SHA", "deadbeef" * 5)
 
     # No GHCR packages -> exits 0 without calling registry.
     monkeypatch.setenv(
@@ -773,7 +861,7 @@ def test_verify_plan_from_uvr_plan_recovery_guard(monkeypatch):
     assert build_oci_image.main(["verify-plan", "--from-uvr-plan"]) == 0
     assert calls == []
 
-    # GHCR package present -> verifies exact version tag.
+    # GHCR package present -> verifies exact version tag + GITHUB_SHA revision.
     monkeypatch.setenv(
         "UVR_PLAN",
         json.dumps(
@@ -782,8 +870,104 @@ def test_verify_plan_from_uvr_plan_recovery_guard(monkeypatch):
     )
     assert build_oci_image.main(["verify-plan", "--from-uvr-plan"]) == 0
     assert len(calls) == 1
-    assert calls[0][0]["name"] == "agent"
-    assert calls[0][0]["tags"] == ["0.6.0"]
+    assert calls[0][0][0]["name"] == "agent"
+    assert calls[0][0][0]["tags"] == ["0.6.0"]
+    assert calls[0][1] == "deadbeef" * 5
+
+
+def test_verify_public_images_checks_arches_and_revision_labels():
+    amd_digest = "sha256:" + "a" * 64
+    arm_digest = "sha256:" + "b" * 64
+    cfg_amd = "sha256:" + "1" * 64
+    cfg_arm = "sha256:" + "2" * 64
+
+    class _Resp:
+        def __init__(self, payload: dict) -> None:
+            self.status = 200
+            self._data = json.dumps(payload).encode()
+
+        def read(self) -> bytes:
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _make_urlopen(
+        *, include_arm: bool = True, revision: str = "abc123", version: str = "0.6.0"
+    ):
+        manifests = [
+            {
+                "digest": amd_digest,
+                "platform": {"os": "linux", "architecture": "amd64"},
+            }
+        ]
+        if include_arm:
+            manifests.append(
+                {
+                    "digest": arm_digest,
+                    "platform": {"os": "linux", "architecture": "arm64"},
+                }
+            )
+
+        def _fake(req, *, timeout=30.0):
+            url = req if isinstance(req, str) else req.full_url
+            if "/token?" in url:
+                return _Resp({"token": "anon"})
+            if url.endswith("/manifests/0.6.0"):
+                return _Resp({"manifests": manifests})
+            if url.endswith(f"/manifests/{amd_digest}"):
+                return _Resp({"config": {"digest": cfg_amd}})
+            if url.endswith(f"/manifests/{arm_digest}"):
+                return _Resp({"config": {"digest": cfg_arm}})
+            if url.endswith(f"/blobs/{cfg_amd}") or url.endswith(f"/blobs/{cfg_arm}"):
+                return _Resp(
+                    {
+                        "config": {
+                            "Labels": {
+                                "org.opencontainers.image.revision": revision,
+                                "org.opencontainers.image.version": version,
+                            }
+                        }
+                    }
+                )
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        return _fake
+
+    with patch.object(build_oci_image, "_urlopen", side_effect=_make_urlopen()):
+        verified = build_oci_image.verify_public_images(
+            names=["agent"],
+            tag="0.6.0",
+            require_all_arches=True,
+            expected_revision="abc123",
+            expected_version="0.6.0",
+        )
+    assert verified == ["ghcr.io/microsoft/quicksand/agent:0.6.0"]
+
+    with (
+        patch.object(build_oci_image, "_urlopen", side_effect=_make_urlopen(include_arm=False)),
+        pytest.raises(RuntimeError, match="missing required architectures"),
+    ):
+        build_oci_image.verify_public_images(names=["agent"], tag="0.6.0", require_all_arches=True)
+
+    with (
+        patch.object(build_oci_image, "_urlopen", side_effect=_make_urlopen(revision="wrong")),
+        pytest.raises(RuntimeError, match="revision"),
+    ):
+        build_oci_image.verify_public_images(
+            names=["agent"], tag="0.6.0", require_all_arches=True, expected_revision="abc123"
+        )
+
+    with (
+        patch.object(build_oci_image, "_urlopen", side_effect=_make_urlopen(version="0.5.0")),
+        pytest.raises(RuntimeError, match="version"),
+    ):
+        build_oci_image.verify_public_images(
+            names=["agent"], tag="0.6.0", require_all_arches=True, expected_version="0.6.0"
+        )
 
 
 def test_filter_release_plan_tags_guards_latest_per_image():
@@ -836,20 +1020,33 @@ def test_verify_planned_images_checks_each_planned_image_version_tag():
             "tags": ["0.5.0a1", "sha-abc1234"],
         },
     ]
-    calls: list[tuple[list[str], str, str]] = []
+    calls: list[tuple[list[str], str, str, bool, str | None, str | None]] = []
 
-    def _fake_verify(*, names, tag, registry, timeout=30.0):
-        calls.append((list(names), tag, registry))
+    def _fake_verify(
+        *,
+        names,
+        tag,
+        registry,
+        timeout=30.0,
+        require_all_arches=False,
+        expected_revision=None,
+        expected_version=None,
+    ):
+        calls.append(
+            (list(names), tag, registry, require_all_arches, expected_revision, expected_version)
+        )
         return [f"{registry}/{names[0]}:{tag}"]
 
     with patch.object(build_oci_image, "verify_public_images", side_effect=_fake_verify):
         verified = build_oci_image.verify_planned_images(
-            plan=plan, registry="ghcr.io/microsoft/quicksand"
+            plan=plan,
+            registry="ghcr.io/microsoft/quicksand",
+            expected_revision="abc1234",
         )
 
     assert calls == [
-        (["agent"], "0.6.0", "ghcr.io/microsoft/quicksand"),
-        (["cua"], "0.5.0a1", "ghcr.io/microsoft/quicksand"),
+        (["agent"], "0.6.0", "ghcr.io/microsoft/quicksand", True, "abc1234", "0.6.0"),
+        (["cua"], "0.5.0a1", "ghcr.io/microsoft/quicksand", True, "abc1234", "0.5.0a1"),
     ]
     assert verified == [
         "ghcr.io/microsoft/quicksand/agent:0.6.0",

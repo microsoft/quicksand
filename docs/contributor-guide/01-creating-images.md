@@ -54,10 +54,10 @@ To boot the wheel in a smoke test, make sure QEMU is installed (`quicksand insta
 
 ```python
 import asyncio
-from quicksand_mylinux import MylinuxSandbox
+from quicksand_mylinux import QuicksandMylinuxSandbox
 
 async def main():
-    async with MylinuxSandbox() as sb:  # or Sandbox(image="pypi://quicksand-mylinux")
+    async with QuicksandMylinuxSandbox() as sb:  # or Sandbox(image="pypi://quicksand-mylinux")
         print((await sb.execute("cat /etc/os-release")).stdout)
 
 asyncio.run(main())

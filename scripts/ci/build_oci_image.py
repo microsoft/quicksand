@@ -586,16 +586,23 @@ def resolve_release_plan(
     }
 
 
-def _get_existing_tag_platform_digests(
+def _resolve_ref_platform_digests(
     *,
     registry: str,
     name: str,
-    tag: str,
+    reference: str,
     auth_user: str | None = None,
     auth_credential: str | None = None,
     timeout: float = 30.0,
 ) -> set[str] | None:
-    """Return runnable platform digests for ``<registry>/<name>:<tag>``, or ``None`` if 404."""
+    """Resolve a tag or digest to runnable ``linux/{amd64,arm64}`` manifest digests.
+
+    Returns ``None`` if *reference* returns HTTP 404. If *reference* points to
+    an OCI image index (such as a multi-arch manifest list or a Buildx
+    single-arch index containing a platform manifest plus provenance
+    attestation), returns the set of runnable child platform digests. If
+    *reference* points directly to a leaf manifest, returns ``{digest}``.
+    """
     host, _, namespace = registry.strip().rstrip("/").partition("/")
     if not host or not namespace:
         raise ValueError(f"Invalid OCI registry {registry!r}; expected '<host>/<namespace>'")
@@ -618,7 +625,8 @@ def _get_existing_tag_platform_digests(
     if not isinstance(bearer, str) or not bearer:
         raise RuntimeError(f"Failed to acquire registry pull token for {host}/{repo}")
 
-    manifest_url = f"https://{host}/v2/{repo}/manifests/{urllib.parse.quote(tag, safe='')}"
+    quoted_ref = urllib.parse.quote(reference, safe=":")
+    manifest_url = f"https://{host}/v2/{repo}/manifests/{quoted_ref}"
     req = urllib.request.Request(
         manifest_url,
         headers={
@@ -628,25 +636,33 @@ def _get_existing_tag_platform_digests(
     )
     try:
         with _urlopen(req, timeout=timeout) as resp:
+            content_digest = resp.headers.get("Docker-Content-Digest", "").strip()
             manifest = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return None
-        raise RuntimeError(f"Failed to inspect {host}/{repo}:{tag} (HTTP {exc.code})") from exc
+        raise RuntimeError(
+            f"Failed to inspect {host}/{repo}:{reference} (HTTP {exc.code})"
+        ) from exc
 
-    if not isinstance(manifest.get("manifests"), list):
-        return set()
-    digests: set[str] = set()
-    for entry in manifest["manifests"]:
-        if (
-            isinstance(entry, dict)
-            and (entry.get("platform") or {}).get("os") == "linux"
-            and (entry.get("platform") or {}).get("architecture") in REQUIRED_ARCHES
-        ):
-            sub_digest = entry.get("digest", "")
-            if _DIGEST_RE.match(sub_digest):
-                digests.add(sub_digest)
-    return digests
+    if isinstance(manifest.get("manifests"), list):
+        digests: set[str] = set()
+        for entry in manifest["manifests"]:
+            if (
+                isinstance(entry, dict)
+                and (entry.get("platform") or {}).get("os") == "linux"
+                and (entry.get("platform") or {}).get("architecture") in REQUIRED_ARCHES
+            ):
+                sub_digest = entry.get("digest", "")
+                if _DIGEST_RE.match(sub_digest):
+                    digests.add(sub_digest)
+        return digests
+
+    if _DIGEST_RE.match(reference):
+        return {reference}
+    if _DIGEST_RE.match(content_digest):
+        return {content_digest}
+    return set()
 
 
 def merge_planned_images(
@@ -661,10 +677,11 @@ def merge_planned_images(
     """Validate all digests/tags for *plan* and publish each image's multi-arch index.
 
     Package-version tags are immutable: if ``<registry>/<name>:<version>``
-    already exists on the registry with different platform digests, this
-    refuses to overwrite it before publishing any tags. If it already points to
-    the exact same platform digests (an idempotent retry), the version tag is
-    preserved without re-pushing.
+    already exists on the registry with different runnable platform digests
+    than the planned Buildx exports, this refuses to overwrite it before
+    publishing any tags. If it already points to the exact same runnable
+    platform digests (an idempotent retry), the version tag is preserved
+    without re-pushing.
     """
     if not plan:
         raise ValueError("Release OCI plan is empty")
@@ -685,20 +702,34 @@ def merge_planned_images(
         tags_to_push = list(tags)
         version_tag = entry.get("version")
         if version_tag and version_tag in tags_to_push:
-            existing_digests = _get_existing_tag_platform_digests(
+            existing_digests = _resolve_ref_platform_digests(
                 registry=base_registry,
                 name=name,
-                tag=version_tag,
+                reference=version_tag,
                 auth_user=auth_user,
                 auth_credential=auth_credential,
             )
             if existing_digests is not None:
-                if existing_digests != set(digests):
+                planned_platform_digests: set[str] = set()
+                for src_digest in digests:
+                    resolved = _resolve_ref_platform_digests(
+                        registry=base_registry,
+                        name=name,
+                        reference=src_digest,
+                        auth_user=auth_user,
+                        auth_credential=auth_credential,
+                    )
+                    if resolved is None:
+                        raise RuntimeError(
+                            f"Planned source digest {image_repo}@{src_digest} not found in registry"
+                        )
+                    planned_platform_digests.update(resolved)
+                if existing_digests != planned_platform_digests:
                     raise RuntimeError(
                         f"Refusing to overwrite existing immutable OCI version tag "
                         f"{image_repo}:{version_tag} "
                         f"(existing digests {sorted(existing_digests)} != "
-                        f"planned digests {sorted(digests)}). "
+                        f"planned digests {sorted(planned_platform_digests)}). "
                         "Bump the package version or reuse the original build run."
                     )
                 print(
@@ -809,13 +840,26 @@ def verify_public_images(
     tag: str,
     registry: str = DEFAULT_REGISTRY,
     timeout: float = 30.0,
+    require_all_arches: bool = False,
+    expected_revision: str | None = None,
+    expected_version: str | None = None,
 ) -> list[str]:
-    """Verify each image/tag is anonymously pullable from GHCR (public visibility)."""
+    """Verify each image/tag is anonymously pullable from GHCR (public visibility).
+
+    When *require_all_arches* is ``True`` (or *expected_revision* /
+    *expected_version* is provided), fetches the manifest anonymously via
+    ``GET``, verifies runnable ``linux/{amd64,arm64}`` manifests exist, and
+    checks each platform's OCI revision/version labels.
+    """
     _validate_oci_tag(tag)
     reg_clean = registry.strip().rstrip("/").lower()
     if "/" not in reg_clean:
         raise ValueError(f"Expected '<host>/<namespace>' registry, got {registry!r}")
     host, namespace = reg_clean.split("/", 1)
+    need_inspect = (
+        require_all_arches or expected_revision is not None or expected_version is not None
+    )
+    expected_rev_clean = expected_revision.strip().lower() if expected_revision else None
     verified: list[str] = []
     failed: list[str] = []
     for name in names:
@@ -832,18 +876,84 @@ def verify_public_images(
             token = token_data.get("token") or token_data.get("access_token")
             if not isinstance(token, str) or not token:
                 raise RuntimeError("empty anonymous bearer token")
+            auth_headers = {
+                "Authorization": f"Bearer {token}",
+                "Accept": _MANIFEST_ACCEPT,
+            }
             manifest_url = f"https://{host}/v2/{repo}/manifests/{urllib.parse.quote(tag, safe='')}"
-            req = urllib.request.Request(
-                manifest_url,
-                method="HEAD",
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Accept": _MANIFEST_ACCEPT,
-                },
-            )
-            with _urlopen(req, timeout=timeout) as resp:
-                if resp.status != 200:
-                    raise RuntimeError(f"HTTP {resp.status}")
+            if not need_inspect:
+                req = urllib.request.Request(manifest_url, method="HEAD", headers=auth_headers)
+                with _urlopen(req, timeout=timeout) as resp:
+                    if resp.status != 200:
+                        raise RuntimeError(f"HTTP {resp.status}")
+            else:
+                req = urllib.request.Request(manifest_url, headers=auth_headers)
+                with _urlopen(req, timeout=timeout) as resp:
+                    if resp.status != 200:
+                        raise RuntimeError(f"HTTP {resp.status}")
+                    manifest = json.loads(resp.read().decode("utf-8"))
+                entries = manifest.get("manifests")
+                if not isinstance(entries, list):
+                    raise RuntimeError("expected a multi-arch OCI manifest index")
+                by_arch: dict[str, str] = {}
+                for entry in entries:
+                    if (
+                        isinstance(entry, dict)
+                        and (entry.get("platform") or {}).get("os") == "linux"
+                    ):
+                        arch = (entry.get("platform") or {}).get("architecture")
+                        digest = entry.get("digest", "")
+                        if arch in REQUIRED_ARCHES and _DIGEST_RE.match(digest):
+                            by_arch[arch] = digest
+                missing_arches = [a for a in REQUIRED_ARCHES if a not in by_arch]
+                if missing_arches:
+                    raise RuntimeError(f"missing required architectures: {missing_arches}")
+                if expected_rev_clean is not None or expected_version is not None:
+                    for arch in REQUIRED_ARCHES:
+                        sub_url = (
+                            f"https://{host}/v2/{repo}/manifests/"
+                            f"{urllib.parse.quote(by_arch[arch], safe=':')}"
+                        )
+                        with _urlopen(
+                            urllib.request.Request(sub_url, headers=auth_headers),
+                            timeout=timeout,
+                        ) as resp:
+                            leaf = json.loads(resp.read().decode("utf-8"))
+                        cfg_digest = (leaf.get("config") or {}).get("digest", "")
+                        if not _DIGEST_RE.match(cfg_digest):
+                            raise RuntimeError(f"{arch} manifest missing config digest")
+                        blob_url = (
+                            f"https://{host}/v2/{repo}/blobs/"
+                            f"{urllib.parse.quote(cfg_digest, safe=':')}"
+                        )
+                        with _urlopen(
+                            urllib.request.Request(
+                                blob_url, headers={"Authorization": f"Bearer {token}"}
+                            ),
+                            timeout=timeout,
+                        ) as resp:
+                            cfg = json.loads(resp.read().decode("utf-8"))
+                        labels = (cfg.get("config") or {}).get("Labels") or {}
+                        if expected_rev_clean is not None:
+                            actual_rev = (
+                                str(labels.get("org.opencontainers.image.revision") or "")
+                                .strip()
+                                .lower()
+                            )
+                            if actual_rev != expected_rev_clean:
+                                raise RuntimeError(
+                                    f"{arch} revision {actual_rev!r} != expected "
+                                    f"{expected_rev_clean!r}"
+                                )
+                        if expected_version is not None:
+                            actual_ver = str(
+                                labels.get("org.opencontainers.image.version") or ""
+                            ).strip()
+                            if actual_ver != expected_version:
+                                raise RuntimeError(
+                                    f"{arch} version {actual_ver!r} != expected "
+                                    f"{expected_version!r}"
+                                )
             verified.append(ref)
         except (urllib.error.HTTPError, urllib.error.URLError, RuntimeError, ValueError) as exc:
             failed.append(f"{ref} ({exc})")
@@ -1136,8 +1246,9 @@ def verify_planned_images(
     plan: list[PlannedOciImage],
     registry: str = DEFAULT_REGISTRY,
     timeout: float = 30.0,
+    expected_revision: str | None = None,
 ) -> list[str]:
-    """Verify every planned image's version tag is anonymously pullable from GHCR."""
+    """Verify every planned image's version tag is publicly pullable with both arches."""
     verified: list[str] = []
     for entry in plan:
         verified.extend(
@@ -1146,6 +1257,9 @@ def verify_planned_images(
                 tag=entry["version"],
                 registry=registry,
                 timeout=timeout,
+                require_all_arches=True,
+                expected_revision=expected_revision,
+                expected_version=entry["version"],
             )
         )
     return verified
@@ -1229,23 +1343,32 @@ def _cmd_merge_plan(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify_plan(args: argparse.Namespace) -> int:
+    expected_revision = (
+        args.expected_revision
+        if args.expected_revision is not None
+        else (os.environ.get("GITHUB_SHA") or None)
+    )
     if args.from_uvr_plan:
         raw_plan = os.environ.get("UVR_PLAN", "{}")
         resolved = resolve_release_plan(
             json.loads(raw_plan),
-            git_sha=os.environ.get("GITHUB_SHA", ""),
+            git_sha=expected_revision or "",
         )
         if not resolved["has_images"]:
             print("No GHCR OCI images in release plan; skipping verification.")
             return 0
         # For skipped-OCI recovery runs, verify every planned package's exact
-        # version tag exists and is publicly pullable anonymously.
+        # version tag exists with both arches and matches the release commit.
         plan: list[PlannedOciImage] = [
             {**entry, "tags": [entry["version"]]} for entry in resolved["plan"]
         ]
     else:
         plan = json.loads(args.plan_json)
-    verified = verify_planned_images(plan=plan, registry=args.registry)
+    verified = verify_planned_images(
+        plan=plan,
+        registry=args.registry,
+        expected_revision=expected_revision,
+    )
     for ref in verified:
         print(f"Verified public pull: {ref}")
     return 0
@@ -1392,6 +1515,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Read UVR_PLAN from environment and verify each planned package's version tag",
     )
     p_verify_plan.add_argument("--registry", default=DEFAULT_REGISTRY)
+    p_verify_plan.add_argument(
+        "--expected-revision",
+        default=None,
+        help="Require org.opencontainers.image.revision to match this SHA (defaults to GITHUB_SHA)",
+    )
     p_verify_plan.set_defaults(func=_cmd_verify_plan)
 
     args = parser.parse_args(argv)

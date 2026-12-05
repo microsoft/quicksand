@@ -496,20 +496,21 @@ Both start Xfce4 directly as the `quicksand` user (no display manager), use Mesa
 
 ### Installing Images
 
-All shipped Python packages (`quicksand-alpine`, `quicksand-ubuntu`, `quicksand-kernel`, `quicksand-qemu`) fit under PyPI's 100 MB limit and publish platform wheels directly to PyPI:
+All six pre-built environment packages follow one symmetric packaging pattern (`pip install 'quick-sandbox[<name>]'` or `quicksand install <name>`), with two backing strategies chosen strictly by image size:
+
 ```bash
 quicksand install qemu            # bundled QEMU binaries
 quicksand install kernel          # shared kernel + initramfs (unlocks OCI container images)
-quicksand install ubuntu          # Ubuntu 24.04 headless (~48 MB wheel)
-quicksand install alpine          # Alpine 3.23 headless (~8 MB wheel)
+quicksand install ubuntu          # Ubuntu 24.04 headless (~48 MB bundled wheel)
+quicksand install alpine          # Alpine 3.23 headless (~8 MB bundled wheel)
+quicksand install alpine-desktop  # Alpine Xfce4 + Chromium (~3 KB wrapper -> GHCR OCI)
+quicksand install ubuntu-desktop  # Ubuntu Xfce4 + Firefox (~3 KB wrapper -> GHCR OCI)
+quicksand install agent           # Python 3.12 agent (~3 KB wrapper -> GHCR OCI)
+quicksand install cua             # Playwright + Chromium (~3 KB wrapper -> GHCR OCI)
 quicksand install dev             # quicksand-image-tools + quicksand-kernel
 ```
 
-Larger (>100 MB) pre-built environments (`alpine-desktop`, `ubuntu-desktop`, `agent`, `cua`) are published to GHCR at `ghcr.io/microsoft/quicksand/<name>` and require no Python package installation.
-
-Each image package provides:
-- `<Distro>Sandbox` — Sandbox subclass with pre-configured defaults (accepts `**kwargs`)
-- An `ImageProvider` (a `typing.Protocol`) registered as an entry point
+Every contrib package provides a `<Name>Sandbox` subclass with pre-configured defaults (accepting `**kwargs`). Bundled-wheel packages (`quicksand-alpine`, `quicksand-ubuntu`) also register an `ImageProvider` (`typing.Protocol`) via `quicksand.images` entry points and default to `pypi://quicksand-<name>`. The four >100 MB packages (`quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`, `quicksand-agent`, `quicksand-cua`) are pure-Python wheels that pin `ghcr.io/microsoft/quicksand/<name>:<version>` directly (no `quicksand.images` entry point needed, and users can also pass the GHCR reference directly to `Sandbox(image=...)` without installing the wrapper).
 
 ### Image Discovery
 
