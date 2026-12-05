@@ -1146,33 +1146,25 @@ class TestPlatformFixes:
             raise RuntimeError("retry aborted for test")
 
         t2: asyncio.Task[None] | None = None
+        callback_ran = False
+
+        def _on_first_boot_done(_fut: asyncio.Task[None]) -> None:
+            nonlocal t2, callback_ran
+            callback_ran = True
+            # Simulate a retry that starts right as the old boot finishes,
+            # before start() #1's finally/unwind runs.
+            if t2 is None and sb._starting is False:
+                t2 = asyncio.create_task(sb.start())
 
         async def _fake_cleanup() -> None:
-            return None
-
-        orig_shield = asyncio.shield
-
-        def _spawn_retry_on_first_boot_done(arg):
-            shielded = orig_shield(arg)
-            if isinstance(arg, asyncio.Task) and arg is sb._boot_task and attempt == 0:
-
-                def _on_first_boot_done(_fut: asyncio.Future[object]) -> None:
-                    nonlocal t2
-                    # Simulate a retry that starts right as the old boot finishes,
-                    # before start() #1's finally/unwind runs.
-                    if t2 is None and sb._starting is False:
-                        t2 = asyncio.create_task(sb.start())
-
-                arg.add_done_callback(_on_first_boot_done)
-            return shielded
+            if attempt == 1:
+                boot1 = sb._boot_task
+                assert boot1 is not None
+                boot1.add_done_callback(_on_first_boot_done)
 
         with (
             patch.object(sb, "_resolve_image", side_effect=_fake_resolve_image),
             patch.object(sb, "_cleanup", side_effect=_fake_cleanup),
-            patch(
-                "quicksand_core.sandbox._sandbox.asyncio.shield",
-                side_effect=_spawn_retry_on_first_boot_done,
-            ),
         ):
             t1 = asyncio.create_task(sb.start())
             with pytest.raises(RuntimeError, match="transient boot failure"):
@@ -1180,6 +1172,7 @@ class TestPlatformFixes:
 
             # Old boot must NOT have released _starting until start() #1 unwound,
             # so t2 could not race in prematurely.
+            assert callback_ran is True
             assert t2 is None
             assert sb._starting is False
             assert sb._boot_task is None

@@ -281,30 +281,33 @@ class Sandbox(
             self._stop_task = task
         return task
 
-    async def _run_inline_cleanup(self) -> bool:
+    async def _run_inline_cleanup(self) -> asyncio.CancelledError | None:
         """Complete mandatory ``_cleanup()`` inline when no other teardown owns it.
 
-        Returns True if cancellation arrived while completing or joining cleanup.
+        Returns the first ``CancelledError`` delivered to this caller while
+        completing or joining cleanup, or ``None`` if the caller was not cancelled.
         """
-        cancelled = False
+        caller_cancel: asyncio.CancelledError | None = None
         while True:
             if self._inline_cleanup_done is not None:
                 evt = self._inline_cleanup_done
                 while not evt.is_set():
                     try:
                         await evt.wait()
-                    except asyncio.CancelledError:
-                        cancelled = True
-                return cancelled
+                    except asyncio.CancelledError as exc:
+                        if caller_cancel is None:
+                            caller_cancel = exc
+                return caller_cancel
             if self._stop_task is not None and not self._stop_task.done():
                 active = self._stop_task
                 self._stop_task_waiters[active] = self._stop_task_waiters.get(active, 0) + 1
                 try:
                     while not active.done():
                         try:
-                            await asyncio.shield(active)
-                        except asyncio.CancelledError:
-                            cancelled = True
+                            await asyncio.wait({active})
+                        except asyncio.CancelledError as exc:
+                            if caller_cancel is None:
+                                caller_cancel = exc
                     with contextlib.suppress(BaseException):
                         active.exception()
                     if self._stop_task is active:
@@ -325,7 +328,7 @@ class Sandbox(
                     and not self._stop_task_waiters
                 ):
                     self._stopping = False
-                return cancelled
+                return caller_cancel
             break
 
         evt = asyncio.Event()
@@ -335,15 +338,16 @@ class Sandbox(
             self._stop_task = None
         try:
             await self._cleanup()
-        except asyncio.CancelledError:
-            cancelled = True
+        except asyncio.CancelledError as exc:
+            if caller_cancel is None:
+                caller_cancel = exc
         finally:
             if self._inline_cleanup_done is evt:
                 self._inline_cleanup_done = None
             if self._stop_task is None:
                 self._stopping = False
             evt.set()
-        return cancelled
+        return caller_cancel
 
     async def _await_stop_task(
         self,
@@ -353,13 +357,14 @@ class Sandbox(
     ) -> None:
         """Await *task*, keeping the last remaining waiter joined on cancellation."""
         self._stop_task_waiters[task] = self._stop_task_waiters.get(task, 0) + 1
-        cancelled = False
+        caller_cancel: asyncio.CancelledError | None = None
         try:
             while not task.done():
                 try:
-                    await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    cancelled = True
+                    await asyncio.wait({task})
+                except asyncio.CancelledError as exc:
+                    if caller_cancel is None:
+                        caller_cancel = exc
                     if (
                         not always_join
                         and not task.done()
@@ -369,15 +374,19 @@ class Sandbox(
             if self._stop_task is task:
                 self._stop_task = None
             state = self._stop_task_states.get(task)
-            if state is not None and not state.started and await self._run_inline_cleanup():
+            if state is not None and not state.started:
                 # _stop_task was cancelled before its first step entered _run(),
                 # so neither finally block inside _run() executed. Join any active
                 # replacement teardown or finish mandatory cleanup inline.
-                cancelled = True
-            if cancelled:
+                inline_cancel = await self._run_inline_cleanup()
+                if inline_cancel is not None and caller_cancel is None:
+                    caller_cancel = inline_cancel
+            if caller_cancel is not None:
                 with contextlib.suppress(BaseException):
                     task.exception()
-                raise asyncio.CancelledError
+                raise caller_cancel
+            if task.cancelled():
+                return
             task.result()
         finally:
             remaining = self._stop_task_waiters.get(task, 1) - 1
@@ -444,7 +453,7 @@ class Sandbox(
             except asyncio.CancelledError as exc:
                 caught_cancel = exc
 
-            if caught_cancel is None and not boot_task.cancelled():
+            if caught_cancel is None and not boot_task.cancelled() and not stop_requested.is_set():
                 boot_task.result()
                 return
 
@@ -490,8 +499,9 @@ class Sandbox(
                     pass
             elif self._boot_task is None and self._inline_cleanup_done is not None:
                 try:
-                    if await self._run_inline_cleanup() and caught_cancel is None:
-                        caught_cancel = asyncio.CancelledError()
+                    inline_cancel = await self._run_inline_cleanup()
+                    if inline_cancel is not None and caught_cancel is None:
+                        caught_cancel = inline_cancel
                 except asyncio.CancelledError as exc:
                     if caught_cancel is None:
                         caught_cancel = exc
@@ -726,8 +736,9 @@ class Sandbox(
                 await self._await_stop_task(self._stop_task)
                 return
             if self._inline_cleanup_done is not None:
-                if await self._run_inline_cleanup():
-                    raise asyncio.CancelledError
+                inline_cancel = await self._run_inline_cleanup()
+                if inline_cancel is not None:
+                    raise inline_cancel
                 return
             if not self._has_active_resources():
                 return
@@ -738,8 +749,9 @@ class Sandbox(
             await self._await_stop_task(self._stop_task)
             return
         if self._inline_cleanup_done is not None:
-            if await self._run_inline_cleanup():
-                raise asyncio.CancelledError
+            inline_cancel = await self._run_inline_cleanup()
+            if inline_cancel is not None:
+                raise inline_cancel
             return
         if not self._has_active_resources():
             return

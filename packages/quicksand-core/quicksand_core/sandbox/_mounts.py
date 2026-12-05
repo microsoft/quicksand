@@ -255,15 +255,16 @@ class _MountMixin(_SandboxProtocol):
         from ._lifecycle import _join_executor_mandatory
 
         errors: list[tuple[str, Exception]] = []
-        cancelled = False
+        caller_cancel: asyncio.CancelledError | None = None
 
         # Unmount dynamic mounts in guest (best-effort; stop early if cancelled
         # because QEMU is about to be terminated anyway).
         for handle in reversed(self._dynamic_mounts):
             try:
                 await self._guest_unmount(handle.guest)
-            except asyncio.CancelledError:
-                cancelled = True
+            except asyncio.CancelledError as exc:
+                if caller_cancel is None:
+                    caller_cancel = exc
                 break
             except Exception:
                 pass
@@ -275,14 +276,15 @@ class _MountMixin(_SandboxProtocol):
         if self._smb_server is not None:
             smb_server = self._smb_server
             try:
-                if await _join_executor_mandatory(smb_server.stop):
-                    cancelled = True
+                exec_cancel = await _join_executor_mandatory(smb_server.stop)
+                if exec_cancel is not None and caller_cancel is None:
+                    caller_cancel = exec_cancel
             except Exception as e:
                 errors.append(("SMB server", e))
                 logger.warning("Failed to stop SMB server: %s", e)
             if self._smb_server is smb_server:
                 self._smb_server = None
 
-        if cancelled:
-            raise asyncio.CancelledError
+        if caller_cancel is not None:
+            raise caller_cancel
         return errors

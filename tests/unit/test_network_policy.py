@@ -3202,6 +3202,262 @@ class TestHostNetStackLive:
                 assert starting12c is False
                 assert stopping12c is False
 
+            # 12d. Post-boot stop() accepted after boot_task finishes but before
+            #      start() resumes: if stop() sets stop_requested and is then
+            #      cancelled (e.g. asyncio.timeout(0)) at await asyncio.wait({boot_task}),
+            #      start() must NOT take the success fast path; it must tear down
+            #      the booted resources before raising RuntimeError.
+            def _run_post_boot_stop_timeout() -> tuple[
+                bool, bool, int, bool, bool, object, object, bool, bool
+            ]:
+                smb12d = QuicksandSMBTCPServer()
+                smb12d.start()
+                smb_port12d = smb12d.port
+                sb12d = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb12d._process_manager = _FakePM(running=False)  # type: ignore[assignment]
+                orig_cleanup12d = sb12d._cleanup
+                cleanup_calls12d = 0
+                watchdog_timed_out = False
+                start_err_matched = False
+                smb_still_accepting = True
+                snap_running = True
+                snap_boot: object = object()
+                snap_stop: object = object()
+                snap_starting = True
+                snap_stopping = True
+
+                async def _main() -> None:
+                    nonlocal cleanup_calls12d, watchdog_timed_out, start_err_matched
+                    nonlocal smb_still_accepting, snap_running, snap_boot, snap_stop
+                    nonlocal snap_starting, snap_stopping
+                    boot_finishing = asyncio.Event()
+
+                    async def _fake_start_impl() -> None:
+                        sb12d._smb_server = smb12d
+                        sb12d._is_running = True
+                        # Wake watchdog right before boot_task resolves so watchdog
+                        # runs sb12d.stop() before start() resumes from asyncio.wait.
+                        boot_finishing.set()
+
+                    async def _counting_cleanup() -> None:
+                        nonlocal cleanup_calls12d
+                        cleanup_calls12d += 1
+                        await orig_cleanup12d()
+
+                    sb12d._start_impl = _fake_start_impl  # type: ignore[method-assign]
+                    sb12d._cleanup = _counting_cleanup  # type: ignore[method-assign]
+
+                    async def _watchdog() -> None:
+                        nonlocal watchdog_timed_out
+                        await boot_finishing.wait()
+                        try:
+                            async with asyncio.timeout(0):
+                                await sb12d.stop()
+                        except TimeoutError:
+                            watchdog_timed_out = True
+
+                    wd = asyncio.create_task(_watchdog())
+                    await asyncio.sleep(0)
+                    starter = asyncio.create_task(sb12d.start())
+                    try:
+                        await starter
+                    except RuntimeError as exc:
+                        start_err_matched = "Sandbox was stopped during start()" in str(exc)
+                    await wd
+
+                    try:
+                        with socket.create_connection(("127.0.0.1", smb_port12d), timeout=0.5):
+                            smb_still_accepting = True
+                    except OSError:
+                        smb_still_accepting = False
+                    snap_running = sb12d._is_running
+                    snap_boot = sb12d._boot_task
+                    snap_stop = sb12d._stop_task
+                    snap_starting = sb12d._starting
+                    snap_stopping = sb12d._stopping
+
+                try:
+                    asyncio.run(_main())
+                    return (
+                        watchdog_timed_out,
+                        start_err_matched,
+                        cleanup_calls12d,
+                        smb_still_accepting,
+                        snap_running,
+                        snap_boot,
+                        snap_stop,
+                        snap_starting,
+                        snap_stopping,
+                    )
+                finally:
+                    with contextlib.suppress(Exception):
+                        smb12d.stop()
+
+            (
+                wd_timeout12d,
+                start_err12d,
+                cleanup_calls12d,
+                smb_open12d,
+                running12d,
+                boot12d,
+                stop12d,
+                starting12d,
+                stopping12d,
+            ) = await asyncio.to_thread(_run_post_boot_stop_timeout)
+            assert wd_timeout12d is True
+            assert start_err12d is True
+            assert cleanup_calls12d == 1
+            assert smb_open12d is False
+            assert running12d is False
+            assert boot12d is None
+            assert stop12d is None
+            assert starting12d is False
+            assert stopping12d is False
+
+            # 12e. Teardown-join cancellation fidelity:
+            #      (a) Cancelling only the pre-start _stop_task worker (leaving
+            #          starter uncancelled) must finish inline cleanup and raise
+            #          RuntimeError("Sandbox was stopped during start()"), NOT
+            #          CancelledError.
+            #      (b) Cancelling starter itself during the teardown join with a
+            #          custom message (e.g. AnyIO cancel-scope sentinel) must join
+            #          cleanup to completion and preserve exc.args verbatim.
+            def _run_teardown_join_cancel_fidelity(
+                *, mode: str
+            ) -> tuple[bool, tuple[object, ...], int, bool, object, object, bool, bool]:
+                smb12e = QuicksandSMBTCPServer()
+                smb12e.start()
+                smb_port12e = smb12e.port
+                sb12e = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb12e._process_manager = _FakePM(running=False)  # type: ignore[assignment]
+                sb12e._smb_server = smb12e
+                orig_cleanup12e = sb12e._cleanup
+                orig_start_stop12e = sb12e._start_stop_task
+                cleanup_calls12e = 0
+                start_err_matched = False
+                cancel_args: tuple[object, ...] = ()
+                smb_still_accepting = True
+                snap_stop: object = object()
+                snap_inline: object = object()
+                snap_starting = True
+                snap_stopping = True
+
+                async def _main() -> None:
+                    nonlocal cleanup_calls12e, start_err_matched, cancel_args
+                    nonlocal smb_still_accepting, snap_stop, snap_inline
+                    nonlocal snap_starting, snap_stopping
+                    cleanup_entered = asyncio.Event()
+                    cleanup_release = asyncio.Event()
+
+                    async def _gated_cleanup() -> None:
+                        nonlocal cleanup_calls12e
+                        cleanup_calls12e += 1
+                        cleanup_entered.set()
+                        await cleanup_release.wait()
+                        await orig_cleanup12e()
+
+                    sb12e._cleanup = _gated_cleanup  # type: ignore[method-assign]
+                    if mode == "worker_only_cancel":
+                        cancelled_once = False
+
+                        def _cancel_worker_prestart(*, auto_save: bool) -> asyncio.Task[None]:
+                            nonlocal cancelled_once
+                            task = orig_start_stop12e(auto_save=auto_save)
+                            if not cancelled_once:
+                                cancelled_once = True
+                                task.cancel()
+                            return task
+
+                        sb12e._start_stop_task = _cancel_worker_prestart  # type: ignore[method-assign]
+
+                    starter = asyncio.create_task(sb12e.start())
+                    stopper = asyncio.create_task(sb12e.stop())
+                    await asyncio.sleep(0)
+                    stopper.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await stopper
+
+                    await asyncio.wait_for(cleanup_entered.wait(), timeout=2.0)
+                    if mode == "caller_cancel_preserves_args":
+                        starter.cancel("cancel-scope-sentinel")
+                        await asyncio.sleep(0)
+                    cleanup_release.set()
+
+                    try:
+                        await starter
+                    except RuntimeError as exc:
+                        start_err_matched = "Sandbox was stopped during start()" in str(exc)
+                    except asyncio.CancelledError as exc:
+                        cancel_args = exc.args
+
+                    try:
+                        with socket.create_connection(("127.0.0.1", smb_port12e), timeout=0.5):
+                            smb_still_accepting = True
+                    except OSError:
+                        smb_still_accepting = False
+                    snap_stop = sb12e._stop_task
+                    snap_inline = sb12e._inline_cleanup_done
+                    snap_starting = sb12e._starting
+                    snap_stopping = sb12e._stopping
+
+                try:
+                    asyncio.run(_main())
+                    return (
+                        start_err_matched,
+                        cancel_args,
+                        cleanup_calls12e,
+                        smb_still_accepting,
+                        snap_stop,
+                        snap_inline,
+                        snap_starting,
+                        snap_stopping,
+                    )
+                finally:
+                    with contextlib.suppress(Exception):
+                        smb12e.stop()
+
+            (
+                err12e_a,
+                args12e_a,
+                calls12e_a,
+                smb12e_a,
+                stop12e_a,
+                inline12e_a,
+                starting12e_a,
+                stopping12e_a,
+            ) = await asyncio.to_thread(
+                _run_teardown_join_cancel_fidelity, mode="worker_only_cancel"
+            )
+            assert err12e_a is True
+            assert args12e_a == ()
+            assert calls12e_a == 1
+            assert smb12e_a is False
+            assert stop12e_a is None
+            assert inline12e_a is None
+            assert starting12e_a is False
+            assert stopping12e_a is False
+
+            (
+                err12e_b,
+                args12e_b,
+                calls12e_b,
+                smb12e_b,
+                stop12e_b,
+                inline12e_b,
+                starting12e_b,
+                stopping12e_b,
+            ) = await asyncio.to_thread(
+                _run_teardown_join_cancel_fidelity, mode="caller_cancel_preserves_args"
+            )
+            assert err12e_b is False
+            assert args12e_b == ("cancel-scope-sentinel",)
+            assert calls12e_b == 1
+            assert smb12e_b is False
+            assert stop12e_b is None
+            assert inline12e_b is None
+            assert starting12e_b is False
+            assert stopping12e_b is False
+
             # 13. _LoopTrackedLock: cancelling a foreign waiter AFTER release() hands
             #     off to it and closing the foreign loop before its queued callback
             #     runs must immediately release the lock (and if the callback does

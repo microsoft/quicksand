@@ -993,16 +993,17 @@ class HostNetStack:
         finally:
             loop = asyncio.get_running_loop()
             stop_fut = loop.run_in_executor(None, self.stop)
-            cancelled = False
+            caller_cancel: asyncio.CancelledError | None = None
             while not stop_fut.done():
                 try:
                     await asyncio.shield(stop_fut)
-                except asyncio.CancelledError:
-                    cancelled = True
-            if cancelled:
+                except asyncio.CancelledError as exc:
+                    if caller_cancel is None:
+                        caller_cancel = exc
+            if caller_cancel is not None:
                 with contextlib.suppress(BaseException):
                     stop_fut.exception()
-                raise asyncio.CancelledError
+                raise caller_cancel
             stop_fut.result()
 
     async def _acancel_rollback_task(self, *, cross_loop_timeout: float = 2.0) -> None:

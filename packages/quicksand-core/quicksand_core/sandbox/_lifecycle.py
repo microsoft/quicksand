@@ -38,20 +38,21 @@ if TYPE_CHECKING:
 logger = logging.getLogger("quicksand.sandbox")
 
 
-async def _join_executor_mandatory(fn: Callable[[], Any]) -> bool:
+async def _join_executor_mandatory(fn: Callable[[], Any]) -> asyncio.CancelledError | None:
     """Run *fn* on the default executor to completion even under cancellation.
 
-    Returns ``True`` if cancellation arrived while waiting, ``False`` otherwise.
+    Returns the first ``CancelledError`` delivered while waiting, or ``None``.
     """
     fut = asyncio.get_running_loop().run_in_executor(None, fn)
-    cancelled = False
+    caller_cancel: asyncio.CancelledError | None = None
     while not fut.done():
         try:
             await asyncio.shield(fut)
-        except asyncio.CancelledError:
-            cancelled = True
+        except asyncio.CancelledError as exc:
+            if caller_cancel is None:
+                caller_cancel = exc
     fut.result()
-    return cancelled
+    return caller_cancel
 
 
 class _LifecycleMixin(_SandboxProtocol):
@@ -569,7 +570,7 @@ class _LifecycleMixin(_SandboxProtocol):
         """Clean up resources. Logs errors and completes mandatory teardown even if cancelled."""
         prev_stopping = self._stopping
         self._stopping = True
-        cancelled = False
+        caller_cancel: asyncio.CancelledError | None = None
         try:
             self._is_running = False
             self._launch_cancelled.set()
@@ -577,8 +578,9 @@ class _LifecycleMixin(_SandboxProtocol):
 
             try:
                 cleanup_errors.extend(await self._cleanup_mounts())
-            except asyncio.CancelledError:
-                cancelled = True
+            except asyncio.CancelledError as exc:
+                if caller_cancel is None:
+                    caller_cancel = exc
                 # If _cleanup_mounts() was cancelled before stopping SMB (e.g.
                 # during guest unmount or a patched mount cleanup), still ensure
                 # the host SMB server stops before continuing teardown.
@@ -596,8 +598,9 @@ class _LifecycleMixin(_SandboxProtocol):
                 agent_client = self._agent_client
                 try:
                     await agent_client.close()
-                except asyncio.CancelledError:
-                    cancelled = True
+                except asyncio.CancelledError as exc:
+                    if caller_cancel is None:
+                        caller_cancel = exc
                 except Exception as e:
                     cleanup_errors.append(("agent client", e))
                     logger.warning("Failed to close agent client: %s", e)
@@ -609,8 +612,9 @@ class _LifecycleMixin(_SandboxProtocol):
                 qmp_client = self._qmp_client
                 try:
                     await qmp_client.close()
-                except asyncio.CancelledError:
-                    cancelled = True
+                except asyncio.CancelledError as exc:
+                    if caller_cancel is None:
+                        caller_cancel = exc
                 except Exception:
                     pass
                 finally:
@@ -628,10 +632,12 @@ class _LifecycleMixin(_SandboxProtocol):
                     if isinstance(netstack, HostNetStack):
                         await netstack.astop()
                     else:
-                        if await _join_executor_mandatory(netstack.stop):
-                            cancelled = True
-                except asyncio.CancelledError:
-                    cancelled = True
+                        exec_cancel = await _join_executor_mandatory(netstack.stop)
+                        if exec_cancel is not None and caller_cancel is None:
+                            caller_cancel = exec_cancel
+                except asyncio.CancelledError as exc:
+                    if caller_cancel is None:
+                        caller_cancel = exc
                 except Exception as e:
                     cleanup_errors.append(("network stack", e))
                     logger.warning("Failed to stop network stack: %s", e)
@@ -665,8 +671,8 @@ class _LifecycleMixin(_SandboxProtocol):
                     ResourceWarning,
                     stacklevel=2,
                 )
-            if cancelled:
-                raise asyncio.CancelledError
+            if caller_cancel is not None:
+                raise caller_cancel
         finally:
             self._stopping = prev_stopping
 
