@@ -2356,5 +2356,202 @@ class TestHostNetStackLive:
 
                 await asyncio.to_thread(_drain_stopping_loop)
                 await stack5.astop()
+
+            # 6. Same-loop astop() invoked inside a cancelled caller's finally block
+            #    must NOT re-raise the retry task's CancelledError and abort cleanup.
+            stack6 = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work6", binary_path=binary)
+            stack6.start()
+            after_astop_ran = False
+            try:
+                entered = asyncio.Event()
+
+                async def _cancelled_caller() -> None:
+                    nonlocal after_astop_ran
+
+                    async def _retry() -> None:
+                        await asyncio.sleep(60.0)
+
+                    stack6._rollback_task = asyncio.create_task(_retry())
+                    await asyncio.sleep(0)
+                    try:
+                        entered.set()
+                        await asyncio.sleep(60.0)
+                    finally:
+                        await stack6.astop()
+                        after_astop_ran = True
+
+                caller_task = asyncio.create_task(_cancelled_caller())
+                await entered.wait()
+                caller_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await caller_task
+                assert after_astop_ran is True
+                assert not stack6.is_running
+                assert stack6._rollback_task is None
+            finally:
+                await stack6.astop()
+
+            # 7. Cancelling the last Sandbox.stop() waiter while astop()'s self.stop()
+            #    is queued on an occupied 1-worker executor must keep teardown joined
+            #    until the sidecar stops (even when asyncio.run() unwinds).
+            def _run_cancel_last_stop_waiter() -> tuple[bool, bool, object]:
+                import concurrent.futures
+
+                stack7 = HostNetStack(
+                    NetworkPolicy.MOUNTS_ONLY, tmp_path / "work7", binary_path=binary
+                )
+                stack7.start()
+                sb7 = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb7._netstack = stack7
+                sb7._is_running = True
+                blocker_started = threading.Event()
+                release_blocker = threading.Event()
+                running_after_cancel = True
+
+                def _occupy_worker() -> None:
+                    blocker_started.set()
+                    release_blocker.wait(timeout=5.0)
+
+                async def _main() -> None:
+                    nonlocal running_after_cancel
+                    loop7 = asyncio.get_running_loop()
+                    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                    loop7.set_default_executor(pool)
+                    blocker_fut = loop7.run_in_executor(None, _occupy_worker)
+                    while not blocker_started.is_set():
+                        await asyncio.sleep(0.005)
+                    stop_task = asyncio.create_task(sb7.stop())
+                    # Give stop() time to reach astop() and queue self.stop on the busy pool.
+                    await asyncio.sleep(0.05)
+                    stop_task.cancel()
+                    # Release the occupied worker shortly after cancelling stop().
+                    loop7.call_later(0.05, release_blocker.set)
+                    with pytest.raises(asyncio.CancelledError):
+                        await stop_task
+                    running_after_cancel = stack7.is_running
+                    await blocker_fut
+
+                try:
+                    asyncio.run(_main())
+                    still_running = stack7.is_running
+                    leftover_task = sb7._stop_task
+                finally:
+                    release_blocker.set()
+                    stack7.stop()
+                return running_after_cancel, still_running, leftover_task
+
+            # Run the nested asyncio.run() scenario on a worker thread.
+            running_after_cancel, is_still_running, leftover_stop_task = await asyncio.to_thread(
+                _run_cancel_last_stop_waiter
+            )
+            assert running_after_cancel is False
+            assert is_still_running is False
+            assert leftover_stop_task is None
+
+            # Also verify standalone astop() cancelled by asyncio.run() shutdown while
+            # its executor future is queued on a busy 1-worker pool still stops sidecar.
+            def _run_astop_queued_during_runner_shutdown() -> bool:
+                import concurrent.futures
+
+                stack7b = HostNetStack(
+                    NetworkPolicy.MOUNTS_ONLY, tmp_path / "work7b", binary_path=binary
+                )
+                stack7b.start()
+                blocker_started = threading.Event()
+                release_blocker = threading.Event()
+                detached: list[asyncio.Task[None]] = []
+
+                def _occupy_worker() -> None:
+                    blocker_started.set()
+                    release_blocker.wait(timeout=5.0)
+
+                async def _main() -> None:
+                    loop7b = asyncio.get_running_loop()
+                    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                    loop7b.set_default_executor(pool)
+                    loop7b.run_in_executor(None, _occupy_worker)
+                    while not blocker_started.is_set():
+                        await asyncio.sleep(0.005)
+                    # Detached astop() queues self.stop behind blocker; runner shutdown
+                    # cancels the detached task while the executor future is still queued.
+                    detached.append(asyncio.create_task(stack7b.astop()))
+                    await asyncio.sleep(0.05)
+                    loop7b.call_later(0.05, release_blocker.set)
+
+                try:
+                    asyncio.run(_main())
+                    return stack7b.is_running
+                finally:
+                    release_blocker.set()
+                    stack7b.stop()
+
+            assert await asyncio.to_thread(_run_astop_queued_during_runner_shutdown) is False
+
+            # 8. Auto-save on Sandbox.stop() must bound waiting on _control_lock when a
+            #    foreign loop pauses while holding it, log auto-save failure, and still
+            #    reach astop() to stop the sidecar cleanly.
+            stack8 = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work8", binary_path=binary)
+            stack8.start()
+            lock_loop = asyncio.new_event_loop()
+
+            def _hold_lock_on_paused_loop() -> asyncio.Task[None]:
+                async def _holder() -> None:
+                    async with stack8._control_lock:
+                        await asyncio.sleep(60.0)
+
+                async def _start_holder() -> asyncio.Task[None]:
+                    t = asyncio.create_task(_holder())
+                    await asyncio.sleep(0)
+                    return t
+
+                return lock_loop.run_until_complete(_start_holder())
+
+            holder_task: asyncio.Task[None] | None = None
+            try:
+                holder_task = await asyncio.to_thread(_hold_lock_on_paused_loop)
+                assert stack8._control_lock.locked()
+                stack8._rollback_task = holder_task
+
+                sb8 = Sandbox(
+                    image="alpine",
+                    network=NetworkPolicy.MOUNTS_ONLY,
+                    save="autosave-blocked",
+                    workspace=tmp_path / "saves8",
+                )
+                sb8._netstack = stack8
+                sb8._is_running = True
+                sb8._overlay_path = tmp_path / "overlay8.qcow2"
+                sb8._temp_dir = tmp_path / "temp8"
+                sb8._temp_dir.mkdir()
+                base8 = tmp_path / "base8.qcow2"
+                base8.write_bytes(b"base")
+                from unittest.mock import MagicMock
+
+                from quicksand_core._types import ResolvedImage
+
+                sb8._image = ResolvedImage(name="alpine", chain=[base8], source="cache")
+                sb8._qmp_client = MagicMock()
+                sb8._qmp_client.close = AsyncMock()
+                monkeypatch.setattr(
+                    type(sb8._process_manager), "is_running", property(lambda _s: True)
+                )
+
+                await asyncio.wait_for(sb8.stop(), timeout=5.0)
+                assert not stack8.is_running
+                assert not (tmp_path / "saves8" / "autosave-blocked").exists()
+                # Resuming lock_loop delivers the queued cancel to the holder task.
+                await asyncio.to_thread(lambda: lock_loop.run_until_complete(asyncio.sleep(0)))
+                assert holder_task.cancelled()
+            finally:
+
+                def _cleanup_lock_loop() -> None:
+                    if holder_task is not None and not holder_task.done():
+                        holder_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            lock_loop.run_until_complete(holder_task)
+                    lock_loop.close()
+
+                await asyncio.to_thread(_cleanup_lock_loop)
+                await stack8.astop()
         finally:
             await stack.astop()

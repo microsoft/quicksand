@@ -878,7 +878,8 @@ class HostNetStack:
         try:
             await self._acancel_rollback_task()
         finally:
-            stop_fut = asyncio.ensure_future(asyncio.to_thread(self.stop))
+            loop = asyncio.get_running_loop()
+            stop_fut = loop.run_in_executor(None, self.stop)
             cancelled = False
             while not stop_fut.done():
                 try:
@@ -905,13 +906,9 @@ class HostNetStack:
             if not task.cancelling():
                 task.cancel()
             try:
-                await task
-            except asyncio.CancelledError:
-                cur = asyncio.current_task()
-                if cur is not None and cur.cancelling() > 0:
-                    raise
-            except Exception:
-                pass
+                await asyncio.wait({task})
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    task.result()
             finally:
                 if task.done() and self._rollback_task is task:
                     self._rollback_task = None

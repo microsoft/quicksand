@@ -185,6 +185,7 @@ class Sandbox(
         self._boot_stop_requested: threading.Event | None = None
         self._stopping: bool = False
         self._stop_task: asyncio.Task[None] | None = None
+        self._stop_task_waiters: dict[asyncio.Task[None], int] = {}
 
     def _finish_boot_task(self, task: asyncio.Task[None]) -> bool:
         """Clear boot ownership only if *task* is still the active boot."""
@@ -220,19 +221,26 @@ class Sandbox(
 
         async def _run() -> None:
             try:
-                if auto_save and self._save_name is not None and self.is_running:
-                    try:
-                        await self.save(
-                            self._save_name,
-                            workspace=self._workspace,
-                        )
-                    except Exception as e:
-                        logger.warning(
-                            "Auto-save for '%s' failed: %s",
-                            self._save_name,
-                            e,
-                        )
-                await self._cleanup()
+                try:
+                    if auto_save and self._save_name is not None and self.is_running:
+                        from ._saves import _AUTO_SAVE_NETWORK_LOCK_TIMEOUT
+
+                        token = _AUTO_SAVE_NETWORK_LOCK_TIMEOUT.set(2.0)
+                        try:
+                            await self.save(
+                                self._save_name,
+                                workspace=self._workspace,
+                            )
+                        except Exception as e:
+                            logger.warning(
+                                "Auto-save for '%s' failed: %s",
+                                self._save_name,
+                                e,
+                            )
+                        finally:
+                            _AUTO_SAVE_NETWORK_LOCK_TIMEOUT.reset(token)
+                finally:
+                    await self._cleanup()
             finally:
                 self._stopping = False
                 self._stop_task = None
@@ -245,6 +253,30 @@ class Sandbox(
         if not task.done():
             self._stop_task = task
         return task
+
+    async def _await_stop_task(self, task: asyncio.Task[None]) -> None:
+        """Await *task*, keeping the last remaining waiter joined on cancellation."""
+        self._stop_task_waiters[task] = self._stop_task_waiters.get(task, 0) + 1
+        cancelled = False
+        try:
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    cancelled = True
+                    if self._stop_task_waiters.get(task, 0) > 1:
+                        raise
+            if cancelled:
+                with contextlib.suppress(BaseException):
+                    task.exception()
+                raise asyncio.CancelledError
+            task.result()
+        finally:
+            remaining = self._stop_task_waiters.get(task, 1) - 1
+            if remaining <= 0:
+                self._stop_task_waiters.pop(task, None)
+            else:
+                self._stop_task_waiters[task] = remaining
 
     @property
     def image_config(self) -> ImageConfig | None:
@@ -379,17 +411,16 @@ class Sandbox(
                 if netstack is not None:
                     from ..host.netstack import HostNetStack
 
-                    stop_coro = (
-                        netstack.astop()
-                        if isinstance(netstack, HostNetStack)
-                        else asyncio.to_thread(netstack.stop)
-                    )
-                    stop_fut = asyncio.ensure_future(stop_coro)
-                    while not stop_fut.done():
+                    if isinstance(netstack, HostNetStack):
                         with contextlib.suppress(BaseException):
-                            await asyncio.shield(stop_fut)
-                    with contextlib.suppress(BaseException):
-                        stop_fut.exception()
+                            await netstack.astop()
+                    else:
+                        stop_fut = asyncio.get_running_loop().run_in_executor(None, netstack.stop)
+                        while not stop_fut.done():
+                            with contextlib.suppress(BaseException):
+                                await asyncio.shield(stop_fut)
+                        with contextlib.suppress(BaseException):
+                            stop_fut.exception()
                 while not launch_fut.done():
                     with contextlib.suppress(BaseException):
                         await asyncio.shield(launch_fut)
@@ -547,34 +578,27 @@ class Sandbox(
                 self._boot_stop_requested.set()
             self._launch_cancelled.set()
             boot_task.cancel()
-            try:
-                await asyncio.shield(boot_task)
-            except asyncio.CancelledError:
-                cur = asyncio.current_task()
-                stopper_cancelled = cur is not None and cur.cancelling() > 0
-                if stopper_cancelled or not boot_task.done():
-                    raise
-            except Exception:
-                # Boot failed with a non-cancellation error; teardown still runs below.
-                pass
+            await asyncio.wait({boot_task})
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                boot_task.result()
             self._finish_boot_task(boot_task)
             if self._boot_task is not None:
                 return
             if self._stop_task is not None:
-                await asyncio.shield(self._stop_task)
+                await self._await_stop_task(self._stop_task)
                 return
             if not self._has_active_resources():
                 return
             task = self._start_stop_task(auto_save=False)
-            await asyncio.shield(task)
+            await self._await_stop_task(task)
             return
         if self._stop_task is not None:
-            await asyncio.shield(self._stop_task)
+            await self._await_stop_task(self._stop_task)
             return
         if not self._has_active_resources():
             return
         task = self._start_stop_task(auto_save=True)
-        await asyncio.shield(task)
+        await self._await_stop_task(task)
 
     async def _send_request(
         self,

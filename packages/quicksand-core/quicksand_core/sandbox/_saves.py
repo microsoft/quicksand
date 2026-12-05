@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import logging
 import time
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +32,33 @@ from .._types import (
 from ._protocol import _SandboxProtocol
 
 logger = logging.getLogger("quicksand.sandbox")
+
+_AUTO_SAVE_NETWORK_LOCK_TIMEOUT: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "_auto_save_network_lock_timeout", default=None
+)
+
+
+@contextlib.asynccontextmanager
+async def _acquire_network_lock(lock: Any, timeout: float | None) -> AsyncIterator[bool]:
+    """Acquire an optional ``asyncio.Lock`` with an optional shutdown timeout."""
+    if not isinstance(lock, asyncio.Lock):
+        yield False
+        return
+    if timeout is None:
+        async with lock:
+            yield True
+        return
+    try:
+        async with asyncio.timeout(timeout):
+            await lock.acquire()
+    except TimeoutError as exc:
+        raise TimeoutError(
+            "Timed out waiting for active network mutation to finish before saving"
+        ) from exc
+    try:
+        yield True
+    finally:
+        lock.release()
 
 
 async def _capture_save_network(
@@ -159,13 +188,11 @@ class _SaveMixin(_SandboxProtocol):
 
         # Pre-flight check against the sidecar before touching guest state so
         # an unreachable sidecar fails cleanly without running guest sync/TRIM.
+        lock_timeout = _AUTO_SAVE_NETWORK_LOCK_TIMEOUT.get()
         netstack = getattr(self, "_netstack", None)
         preflight_lock = getattr(netstack, "_control_lock", None) if netstack is not None else None
-        if isinstance(preflight_lock, asyncio.Lock):
-            async with preflight_lock:
-                await _capture_save_network(netstack, self.config, locked=True)
-        else:
-            await _capture_save_network(netstack, self.config, locked=False)
+        async with _acquire_network_lock(preflight_lock, lock_timeout) as locked:
+            await _capture_save_network(netstack, self.config, locked=locked)
 
         # 1. Sync guest filesystem buffers and TRIM freed blocks so QEMU can
         #    deallocate qcow2 clusters.
@@ -192,10 +219,6 @@ class _SaveMixin(_SandboxProtocol):
         # ahead of the snapshot pivot.
         netstack = getattr(self, "_netstack", None)
         pivot_lock = getattr(netstack, "_control_lock", None) if netstack is not None else None
-        pivot_locked = isinstance(pivot_lock, asyncio.Lock)
-        lock_cm: contextlib.AbstractAsyncContextManager[Any] = (
-            pivot_lock if pivot_locked else contextlib.nullcontext()
-        )
         save_arch = (
             str(Architecture.from_str(self._image.guest_arch))
             if self._image.guest_arch
@@ -204,7 +227,7 @@ class _SaveMixin(_SandboxProtocol):
         base = self._image.chain[0]
         base_path = str(self._image.local_dir) if self._image.local_dir is not None else None
 
-        async with lock_cm:
+        async with _acquire_network_lock(pivot_lock, lock_timeout) as pivot_locked:
             active_network, active_port_forwards = await _capture_save_network(
                 netstack, self.config, locked=pivot_locked
             )
