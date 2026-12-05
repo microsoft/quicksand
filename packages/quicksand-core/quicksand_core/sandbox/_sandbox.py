@@ -265,7 +265,13 @@ class Sandbox(
         def _on_stop_task_done(done_task: asyncio.Task[None]) -> None:
             if self._stop_task is done_task:
                 self._stop_task = None
-                self._stopping = False
+                has_pending_takeover = (
+                    not state.started
+                    and self._stop_task_waiters.get(done_task, 0) > 0
+                    and self._has_active_resources()
+                )
+                if self._inline_cleanup_done is None and not has_pending_takeover:
+                    self._stopping = False
             if self._stop_task_waiters.get(done_task, 0) <= 0:
                 self._stop_task_states.pop(done_task, None)
 
@@ -294,14 +300,17 @@ class Sandbox(
         evt = asyncio.Event()
         self._inline_cleanup_done = evt
         self._stopping = True
+        if self._stop_task is not None and self._stop_task.done():
+            self._stop_task = None
         try:
             await self._cleanup()
         except asyncio.CancelledError:
             cancelled = True
         finally:
-            self._stopping = False
             if self._inline_cleanup_done is evt:
                 self._inline_cleanup_done = None
+            if self._stop_task is None:
+                self._stopping = False
             evt.set()
         return cancelled
 
@@ -326,6 +335,8 @@ class Sandbox(
                         and self._stop_task_waiters.get(task, 0) > 1
                     ):
                         raise
+            if self._stop_task is task:
+                self._stop_task = None
             state = self._stop_task_states.get(task)
             if state is not None and not state.started:
                 # _stop_task was cancelled before its first step entered _run(),
@@ -356,6 +367,12 @@ class Sandbox(
                 self._stop_task_waiters.pop(task, None)
                 if task.done():
                     self._stop_task_states.pop(task, None)
+                if (
+                    self._stop_task is None
+                    and self._inline_cleanup_done is None
+                    and not self._stop_task_waiters
+                ):
+                    self._stopping = False
             else:
                 self._stop_task_waiters[task] = remaining
 
@@ -386,7 +403,13 @@ class Sandbox(
 
     async def start(self) -> None:
         """Start the sandbox VM."""
-        if self.is_running or self._starting or self._stopping or self._stop_task is not None:
+        if (
+            self.is_running
+            or self._starting
+            or self._stopping
+            or self._stop_task is not None
+            or self._inline_cleanup_done is not None
+        ):
             raise RuntimeError("Sandbox is already running, starting, or stopping")
 
         self._starting = True

@@ -2729,18 +2729,43 @@ class TestHostNetStackLive:
             assert ov11 is None
             assert exists11 is False
 
-            # 12. If asyncio.run() cancels _stop_task BEFORE its first step ever
-            #     enters _run(), the waiter must take over mandatory cleanup inline
-            #     and clear _stopping/_stop_task so resources never leak and a later
-            #     stop() does not raise CancelledError.
-            def _run_cancel_unstarted_stop_task() -> tuple[bool, bool, bool, bool, object, bool]:
+            # 12. If _stop_task is cancelled BEFORE its first step ever enters _run(),
+            #     the waking waiter must take over mandatory cleanup inline, keep
+            #     _stopping=True continuously so a concurrent start() is rejected while
+            #     inline cleanup is suspended (even after _on_stop_task_done runs),
+            #     stop SMB/QEMU/sidecar before returning, and clear _stopping/_stop_task
+            #     so a later stop() succeeds cleanly.
+            def _run_cancel_unstarted_stop_task(
+                cancel_worker_too: bool,
+            ) -> tuple[
+                bool,
+                bool,
+                int,
+                bool,
+                bool,
+                bool,
+                bool,
+                bool,
+                object,
+                bool,
+                object,
+                int,
+                int,
+            ]:
+                work_suffix = "both" if cancel_worker_too else "task_only"
                 stack12 = HostNetStack(
-                    NetworkPolicy.MOUNTS_ONLY, tmp_path / "work12", binary_path=binary
+                    NetworkPolicy.MOUNTS_ONLY,
+                    tmp_path / f"work12_{work_suffix}",
+                    binary_path=binary,
                 )
                 stack12.start()
                 smb_stopped12 = False
                 qemu_terminated12 = False
-                saw_unstarted = False
+                inline_calls = 0
+                start_rejected_during_inline = False
+                stopping_during_inline = False
+                captured_task: asyncio.Task[None] | None = None
+                captured_state: Any = None
 
                 def _smb_stop12() -> None:
                     nonlocal smb_stopped12
@@ -2757,48 +2782,115 @@ class TestHostNetStackLive:
                 sb12._process_manager.terminate = _term12  # type: ignore[method-assign]
                 sb12._is_running = True
 
+                orig_inline = sb12._run_inline_cleanup
+
+                async def _counted_inline() -> bool:
+                    nonlocal inline_calls
+                    inline_calls += 1
+                    return await orig_inline()
+
+                sb12._run_inline_cleanup = _counted_inline  # type: ignore[method-assign]
+
                 async def _main() -> None:
-                    nonlocal saw_unstarted
+                    nonlocal captured_task, captured_state
+                    nonlocal start_rejected_during_inline, stopping_during_inline
+                    close_entered = asyncio.Event()
+                    release_close = asyncio.Event()
+
+                    async def _slow_agent_close() -> None:
+                        close_entered.set()
+                        await release_close.wait()
+
+                    sb12._agent_client = MagicMock(close=_slow_agent_close)
                     worker = asyncio.create_task(sb12.stop())
                     # Yield once: worker enters sb12.stop(), creates _stop_task,
                     # and suspends on shield(_stop_task) BEFORE _stop_task's first step.
                     await asyncio.sleep(0)
-                    assert sb12._stop_task is not None
-                    state = sb12._stop_task_states.get(sb12._stop_task)
-                    saw_unstarted = state is not None and not state.started
-                    assert not worker.done()
-                    # Return immediately so asyncio.run() cancels both worker and
-                    # the unstarted _stop_task before _run() ever enters try:.
+                    captured_task = sb12._stop_task
+                    assert captured_task is not None
+                    captured_state = sb12._stop_task_states.get(captured_task)
+                    assert captured_state is not None and not captured_state.started
+                    # Cancel _stop_task BEFORE its first step runs (with and without
+                    # simultaneously cancelling worker so both done-callback orderings
+                    # relative to inline takeover are exercised).
+                    if cancel_worker_too:
+                        worker.cancel()
+                    captured_task.cancel()
+
+                    async def _sibling_probe() -> None:
+                        nonlocal start_rejected_during_inline, stopping_during_inline
+                        try:
+                            await close_entered.wait()
+                            # Let any queued done callbacks run while inline cleanup
+                            # is still suspended in _agent_client.close().
+                            await asyncio.sleep(0)
+                            stopping_during_inline = sb12._stopping
+                            try:
+                                await sb12.start()
+                            except RuntimeError:
+                                start_rejected_during_inline = True
+                        finally:
+                            release_close.set()
+
+                    sibling = asyncio.create_task(_sibling_probe())
+                    await sibling
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await worker
 
                 try:
                     asyncio.run(_main())
-                    # A subsequent stop() must succeed cleanly (no stale CancelledError).
-                    asyncio.run(sb12.stop())
-                    return (
-                        saw_unstarted,
+                    # Capture all assertions BEFORE calling sb12.stop() a second time
+                    # so a second stop() cannot mask any first-call leak.
+                    res = (
+                        captured_task is not None and captured_task.cancelled(),
+                        captured_state is not None and not captured_state.started,
+                        inline_calls,
+                        stopping_during_inline,
+                        start_rejected_during_inline,
                         smb_stopped12,
                         qemu_terminated12,
                         stack12.is_running,
                         sb12._stop_task,
                         sb12._stopping,
+                        sb12._inline_cleanup_done,
+                        len(sb12._stop_task_waiters),
+                        len(sb12._stop_task_states),
                     )
+                    # A subsequent stop() must succeed cleanly (no stale CancelledError).
+                    asyncio.run(sb12.stop())
+                    return res
                 finally:
                     stack12.stop()
 
-            (
-                saw_unstarted12,
-                smb_done12,
-                qemu_done12,
-                still_running12,
-                stop_task12,
-                stopping12,
-            ) = await asyncio.to_thread(_run_cancel_unstarted_stop_task)
-            assert saw_unstarted12 is True
-            assert smb_done12 is True
-            assert qemu_done12 is True
-            assert still_running12 is False
-            assert stop_task12 is None
-            assert stopping12 is False
+            for cancel_worker_too in (False, True):
+                (
+                    task_cancelled12,
+                    remained_unstarted12,
+                    inline_calls12,
+                    stopping_during_inline12,
+                    start_rejected12,
+                    smb_done12,
+                    qemu_done12,
+                    still_running12,
+                    stop_task12,
+                    stopping12,
+                    inline_evt12,
+                    waiters_left12,
+                    states_left12,
+                ) = await asyncio.to_thread(_run_cancel_unstarted_stop_task, cancel_worker_too)
+                assert task_cancelled12 is True
+                assert remained_unstarted12 is True
+                assert inline_calls12 == 1
+                assert stopping_during_inline12 is True
+                assert start_rejected12 is True
+                assert smb_done12 is True
+                assert qemu_done12 is True
+                assert still_running12 is False
+                assert stop_task12 is None
+                assert stopping12 is False
+                assert inline_evt12 is None
+                assert waiters_left12 == 0
+                assert states_left12 == 0
 
             # 13. _LoopTrackedLock: cancelling a foreign waiter AFTER release() hands
             #     off to it and closing the foreign loop before its queued callback
