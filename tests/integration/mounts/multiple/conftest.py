@@ -7,7 +7,7 @@ import pytest_asyncio
 from quicksand import OS, Mount, Sandbox, get_platform_config
 
 from tests.conftest import has_qemu
-from tests.integration.conftest import _skip_or_fail_live, get_vm_type
+from tests.integration.conftest import _skip_or_fail_live
 
 
 @pytest_asyncio.fixture(scope="module")
@@ -33,7 +33,7 @@ async def shared_sandbox(real_image, real_kernel, integration_tmp_dir):
     (dir2 / "file2.txt").write_text("content2")
 
     sandbox = Sandbox(
-        image=get_vm_type(),
+        image="pypi://quicksand-ubuntu",
         mounts=[
             Mount(str(dir1), "/mnt/one"),
             Mount(str(dir2), "/mnt/two"),

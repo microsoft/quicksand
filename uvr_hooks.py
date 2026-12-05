@@ -95,7 +95,8 @@ def _validate_wheel_sizes(dist: Path, *, max_bytes: int = _PYPI_MAX_SIZE) -> Non
         limit_mib = max_bytes / (1024 * 1024)
         raise RuntimeError(
             f"Release wheel(s) exceed PyPI per-file limit ({limit_mib:.0f} MiB): {details}. "
-            "Publish >100 MB images to ghcr.io under images/ instead of PyPI wheels."
+            "Publish >100 MB images to ghcr.io as pure-Python wrapper packages instead of "
+            "bundling disks in PyPI wheels."
         )
 
 
@@ -114,69 +115,137 @@ _TEST_PACKAGES = {
 # Packages that bundle GPL/LGPL or third-party binary artifacts checked by verify_licenses.py.
 _LICENSE_VERIFIED_PACKAGES = {"quicksand-qemu", "quicksand-kernel", "quicksand-net"}
 
-# Repo paths whose changes should trigger GHCR OCI image builds in release.yml.
-_OCI_IMAGE_TRIGGER_PATHS = (
-    "images",
-    "scripts/ci/build_oci_image.py",
+# Pure-Python packages backed by multi-arch GHCR OCI images built in release.yml.
+_OCI_IMAGE_PACKAGES = {
+    "quicksand-alpine-desktop",
+    "quicksand-ubuntu-desktop",
+    "quicksand-agent",
+    "quicksand-cua",
+}
+
+# Shared browser CA distrust inputs baked into the browser OCI images during build.
+# Because these files live outside the contrib wrapper package directories, uvr's
+# per-package path diff does not automatically mark the browser wrappers changed.
+_OCI_BROWSER_TRUST_PATHS: tuple[str, ...] = (
     "packages/dev/quicksand-image-tools/quicksand_image_tools/browser_trust.py",
     "packages/dev/quicksand-image-tools/quicksand_image_tools/compromised_ca_certificates.json",
 )
+_OCI_BROWSER_TRUST_PACKAGES: tuple[str, ...] = (
+    "quicksand-alpine-desktop",
+    "quicksand-ubuntu-desktop",
+    "quicksand-cua",
+)
 
 
-def _oci_images_changed(root: Path) -> bool:
-    """Return True if any GHCR OCI image inputs changed since the last published marker tag."""
-    try:
-        # Consider only tags reachable from HEAD so maintenance-branch tags are ignored.
-        # Prefer `oci-images/sha-*` markers pushed only after `publish-oci` succeeds,
-        # falling back to reachable `quick-sandbox/v*` release tags.
-        tag_proc = subprocess.run(
-            [
-                "git",
-                "tag",
-                "--merged",
-                "HEAD",
-                "--sort=-creatordate",
-                "--list",
-                "oci-images/sha-*",
-            ],
+def _find_package_baseline_ref(root: Path, pkg_name: str) -> str | None:
+    """Return the git baseline tag for *pkg_name* (matching uvr's diff anchor)."""
+    import tomllib
+
+    from packaging.version import InvalidVersion, Version
+
+    pyproject = root / "packages" / "contrib" / pkg_name / "pyproject.toml"
+    target_version: Version | None = None
+    if pyproject.is_file():
+        try:
+            ver_str = str(
+                tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"]
+            )
+            parsed = Version(ver_str)
+            base = ver_str.split(".dev", 1)[0]
+            target_version = Version(base) if parsed.is_devrelease else parsed
+            baseline_tag = f"{pkg_name}/v{base}.dev0-base"
+            probe = subprocess.run(
+                ["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{baseline_tag}"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if probe.returncode == 0 and probe.stdout.strip():
+                return baseline_tag
+        except (OSError, KeyError, ValueError, InvalidVersion):
+            pass
+
+    tags = subprocess.run(
+        ["git", "tag", "--list", f"{pkg_name}/v*", "--merged", "HEAD"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if tags.returncode != 0:
+        return None
+    prefix = f"{pkg_name}/v"
+    candidates: list[tuple[Version, str]] = []
+    for raw_tag in tags.stdout.splitlines():
+        tag = raw_tag.strip()
+        if not tag or tag.endswith("-base") or not tag.startswith(prefix):
+            continue
+        try:
+            parsed_tag = Version(tag[len(prefix) :])
+        except InvalidVersion:
+            continue
+        if target_version is not None and parsed_tag >= target_version:
+            continue
+        candidates.append((parsed_tag, tag))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def _check_shared_oci_inputs(root: Path, changed: set[str]) -> None:
+    """Fail if browser-trust inputs changed without releasing affected OCI packages."""
+    probe = subprocess.run(
+        ["git", "rev-parse", "--git-dir"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode != 0:
+        return
+
+    missing: list[tuple[str, list[str]]] = []
+    for pkg in _OCI_BROWSER_TRUST_PACKAGES:
+        if pkg in changed:
+            continue
+        baseline = _find_package_baseline_ref(root, pkg)
+        if baseline is None:
+            continue
+        diff = subprocess.run(
+            ["git", "diff", "--name-only", f"{baseline}..HEAD", "--", *_OCI_BROWSER_TRUST_PATHS],
             cwd=root,
             capture_output=True,
             text=True,
             check=False,
         )
-        if tag_proc.returncode != 0:
-            return True
-        oci_tags = [t.strip() for t in tag_proc.stdout.splitlines() if t.strip()]
-        if not oci_tags:
-            return True
-        baseline = oci_tags[0]
-        diff_proc = subprocess.run(
-            ["git", "diff", "--name-only", f"{baseline}..HEAD", "--", *_OCI_IMAGE_TRIGGER_PATHS],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            check=False,
+        if diff.returncode != 0:
+            continue
+        touched = [line.strip() for line in diff.stdout.splitlines() if line.strip()]
+        if touched:
+            missing.append((pkg, touched))
+
+    if missing:
+        details = "; ".join(f"{pkg} ({', '.join(files)})" for pkg, files in missing)
+        pkgs_arg = " ".join(pkg for pkg, _ in missing)
+        raise RuntimeError(
+            "Shared browser CA distrust inputs changed since the last release of "
+            f"{details}, but those GHCR-backed packages are not in the release plan. "
+            f"Include them in the release (e.g. bump them or pass --packages {pkgs_arg})."
         )
-        if diff_proc.returncode != 0:
-            return True
-        return bool(diff_proc.stdout.strip())
-    except OSError:
-        return True
 
 
 class Hooks(ReleaseHook):
     def post_plan(self, root: Path, command: str, plan: Plan) -> Plan:
         """Customize the release plan."""
         changed = {r.name for r in plan.releases}
+        _check_shared_oci_inputs(root, changed)
         if "test" not in plan.skip and not (changed & _TEST_PACKAGES):
             plan.skip.append("test")
         if "verify-licenses" not in plan.skip and not (changed & _LICENSE_VERIFIED_PACKAGES):
             plan.skip.append("verify-licenses")
-        if (
-            "publish-oci" not in plan.skip
-            and "quick-sandbox" not in changed
-            and not _oci_images_changed(root)
-        ):
+        if "publish-oci" not in plan.skip and not (changed & _OCI_IMAGE_PACKAGES):
             for job_name in ("plan-oci", "build-oci", "publish-oci"):
                 if job_name not in plan.skip:
                     plan.skip.append(job_name)

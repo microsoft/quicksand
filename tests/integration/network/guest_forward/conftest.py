@@ -50,7 +50,7 @@ async def shared_sandbox(real_image, real_kernel, host_http_server):
         pytest.skip("QEMU not installed")
 
     sandbox = Sandbox(
-        image=get_vm_type(),
+        image=f"pypi://quicksand-{get_vm_type()}",
         network=NetworkPolicy(),
         port_forwards=[
             Forward(Guest(GUEST_PORT), Host(host_http_server.server_port)),

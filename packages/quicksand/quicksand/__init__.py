@@ -22,10 +22,14 @@ Or with a pre-built PyPI image (downloaded and cached automatically, or pre-inst
         result = await sb.execute("cat /etc/os-release")
 
 Install extras:
-    pip install quick-sandbox            # Bundled QEMU + shared kernel (boots any OCI image)
-    pip install 'quick-sandbox[alpine]'  # Add bundled Alpine image (~8 MB wheel, fastest boot)
-    pip install 'quick-sandbox[ubuntu]'  # Add bundled Ubuntu image (~48 MB wheel)
-    pip install 'quick-sandbox[dev]'     # Build custom Dockerfiles and scaffold image packages
+    pip install quick-sandbox                   # Bundled QEMU + shared kernel (boots any OCI image)
+    pip install 'quick-sandbox[alpine]'         # Bundled Alpine image (~8 MB wheel, fastest boot)
+    pip install 'quick-sandbox[ubuntu]'         # Bundled Ubuntu image (~48 MB wheel)
+    pip install 'quick-sandbox[alpine-desktop]' # Alpine Xfce4 + Chromium desktop (GHCR-backed)
+    pip install 'quick-sandbox[ubuntu-desktop]' # Ubuntu Xfce4 + Firefox desktop (GHCR)
+    pip install 'quick-sandbox[agent]'          # Python 3.12 AI agent sandbox (GHCR)
+    pip install 'quick-sandbox[cua]'            # Playwright + Chromium browser sandbox (GHCR)
+    pip install 'quick-sandbox[dev]'            # Build custom Dockerfiles and scaffold packages
 """
 
 # Re-export everything from quicksand-core
@@ -87,8 +91,6 @@ from quicksand_core import (
     pull_pypi_image,
 )
 
-from quicksand.cli.install import install
-
 
 class _MissingOptionalSandbox:
     """Placeholder for optional sandbox types that aren't installed."""
@@ -107,16 +109,116 @@ class _MissingOptionalSandbox:
         return f"<{self._sandbox_type}: not installed>"
 
 
+class _IncompatibleOptionalSandbox:
+    """Placeholder raised when an outdated contrib sandbox package is installed."""
+
+    def __init__(
+        self,
+        install_extra: str,
+        package_name: str,
+        sandbox_type: str,
+        expected_prefix: str,
+    ):
+        self._install_extra = install_extra
+        self._package_name = package_name
+        self._sandbox_type = sandbox_type
+        self._expected_prefix = expected_prefix
+
+    def __call__(self, *args, **kwargs):
+        raise ImportError(
+            f"Installed {self._package_name} is incompatible with this version of quicksand "
+            f"(older releases default to bare image names instead of "
+            f"'{self._expected_prefix}...').\n"
+            f"Upgrade with: pip install --upgrade 'quick-sandbox[{self._install_extra}]'"
+        )
+
+    def __repr__(self):
+        return f"<{self._sandbox_type}: incompatible {self._package_name} version>"
+
+
+def _has_expected_ghcr_default(module: object) -> bool:
+    """Return True if *module* exports a ``DEFAULT_IMAGE`` pinned to ``ghcr.io``."""
+    default_image = getattr(module, "DEFAULT_IMAGE", None)
+    if not isinstance(default_image, str) or not default_image:
+        return False
+    try:
+        return parse_oci_ref(default_image).registry == "ghcr.io"
+    except ValueError:
+        return False
+
+
 # Conditionally import image extras if available
 try:
-    from quicksand_ubuntu import UbuntuSandbox
+    import quicksand_ubuntu as _quicksand_ubuntu
+
+    if not is_pypi_ref(str(getattr(_quicksand_ubuntu, "DEFAULT_IMAGE", ""))):
+        UbuntuSandbox = _IncompatibleOptionalSandbox(  # type: ignore[misc, assignment]
+            "ubuntu", "quicksand-ubuntu", "UbuntuSandbox", "pypi://"
+        )
+    else:
+        UbuntuSandbox = _quicksand_ubuntu.UbuntuSandbox
 except ImportError:
-    UbuntuSandbox = _MissingOptionalSandbox("ubuntu", "UbuntuSandbox")  # type: ignore[misc, assignment]  # ty: ignore[invalid-assignment]
+    UbuntuSandbox = _MissingOptionalSandbox("ubuntu", "UbuntuSandbox")  # type: ignore[misc, assignment]
 
 try:
-    from quicksand_alpine import AlpineSandbox
+    import quicksand_alpine as _quicksand_alpine
+
+    if not is_pypi_ref(str(getattr(_quicksand_alpine, "DEFAULT_IMAGE", ""))):
+        AlpineSandbox = _IncompatibleOptionalSandbox(  # type: ignore[misc, assignment]
+            "alpine", "quicksand-alpine", "AlpineSandbox", "pypi://"
+        )
+    else:
+        AlpineSandbox = _quicksand_alpine.AlpineSandbox
 except ImportError:
-    AlpineSandbox = _MissingOptionalSandbox("alpine", "AlpineSandbox")  # type: ignore[misc, assignment]  # ty: ignore[invalid-assignment]
+    AlpineSandbox = _MissingOptionalSandbox("alpine", "AlpineSandbox")  # type: ignore[misc, assignment]
+
+try:
+    import quicksand_alpine_desktop as _quicksand_alpine_desktop
+
+    if not _has_expected_ghcr_default(_quicksand_alpine_desktop):
+        AlpineDesktopSandbox = _IncompatibleOptionalSandbox(  # type: ignore[misc, assignment]
+            "alpine-desktop", "quicksand-alpine-desktop", "AlpineDesktopSandbox", "ghcr.io/"
+        )
+    else:
+        AlpineDesktopSandbox = _quicksand_alpine_desktop.AlpineDesktopSandbox
+except ImportError:
+    AlpineDesktopSandbox = _MissingOptionalSandbox("alpine-desktop", "AlpineDesktopSandbox")  # type: ignore[misc, assignment]
+
+try:
+    import quicksand_ubuntu_desktop as _quicksand_ubuntu_desktop
+
+    if not _has_expected_ghcr_default(_quicksand_ubuntu_desktop):
+        UbuntuDesktopSandbox = _IncompatibleOptionalSandbox(  # type: ignore[misc, assignment]
+            "ubuntu-desktop", "quicksand-ubuntu-desktop", "UbuntuDesktopSandbox", "ghcr.io/"
+        )
+    else:
+        UbuntuDesktopSandbox = _quicksand_ubuntu_desktop.UbuntuDesktopSandbox
+except ImportError:
+    UbuntuDesktopSandbox = _MissingOptionalSandbox("ubuntu-desktop", "UbuntuDesktopSandbox")  # type: ignore[misc, assignment]
+
+try:
+    import quicksand_agent as _quicksand_agent
+
+    if not _has_expected_ghcr_default(_quicksand_agent):
+        AgentSandbox = _IncompatibleOptionalSandbox(  # type: ignore[misc, assignment]
+            "agent", "quicksand-agent", "AgentSandbox", "ghcr.io/"
+        )
+    else:
+        AgentSandbox = _quicksand_agent.AgentSandbox
+except ImportError:
+    AgentSandbox = _MissingOptionalSandbox("agent", "AgentSandbox")  # type: ignore[misc, assignment]
+
+try:
+    import quicksand_cua as _quicksand_cua
+
+    if not _has_expected_ghcr_default(_quicksand_cua):
+        CuaSandbox = _IncompatibleOptionalSandbox(  # type: ignore[misc, assignment]
+            "cua", "quicksand-cua", "CuaSandbox", "ghcr.io/"
+        )
+    else:
+        CuaSandbox = _quicksand_cua.CuaSandbox
+except ImportError:
+    CuaSandbox = _MissingOptionalSandbox("cua", "CuaSandbox")  # type: ignore[misc, assignment]
 
 __all__ = [  # noqa: RUF022
     # Core
@@ -183,12 +285,13 @@ __all__ = [  # noqa: RUF022
     "RuleAction",
     "NetworkProtocol",
     "OS",
-    # Install API
-    "install",
-    # Ubuntu extras (available with quicksand[ubuntu])
+    # Optional sandbox extras
     "UbuntuSandbox",
-    # Alpine extras (available with quicksand[alpine])
     "AlpineSandbox",
+    "AlpineDesktopSandbox",
+    "UbuntuDesktopSandbox",
+    "AgentSandbox",
+    "CuaSandbox",
 ]
 
 try:

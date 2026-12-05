@@ -58,6 +58,7 @@ from .qemu.installer import ensure_runtime, install_qemu
 from .qemu.oci import (
     OciImageNotFoundError,
     OciImageRef,
+    ghcr_image_ref,
     is_oci_ref,
     parse_oci_ref,
     pull_oci_image,
@@ -108,6 +109,7 @@ __all__ = [  # noqa: RUF022
     # Dockerless OCI images
     "OciImageNotFoundError",
     "OciImageRef",
+    "ghcr_image_ref",
     "is_oci_ref",
     "parse_oci_ref",
     "pull_oci_image",

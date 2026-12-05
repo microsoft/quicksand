@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from . import clean, dev, install, list_extras, qemu, run, uninstall
+from . import clean, dev, list_extras, pull, qemu, run
 
 
 def main() -> int:
@@ -18,8 +18,7 @@ def main() -> int:
 
     # Register subcommands
     run.register(subparsers)
-    install.register(subparsers)
-    uninstall.register(subparsers)
+    pull.register(subparsers)
     list_extras.register(subparsers)
     clean.register(subparsers)
     qemu.register(subparsers)
@@ -33,10 +32,8 @@ def main() -> int:
 
     if args.command == "run":
         return run.cmd(args)
-    elif args.command == "install":
-        return install.cmd(args)
-    elif args.command == "uninstall":
-        return uninstall.cmd(args)
+    elif args.command == "pull":
+        return pull.cmd(args)
     elif args.command == "list":
         return list_extras.cmd(args)
     elif args.command == "qemu":

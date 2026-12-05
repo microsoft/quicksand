@@ -687,7 +687,6 @@ def test_resolve_packaged_image_errors_on_missing_image_or_kernel(tmp_path, monk
 
     from quicksand_core import resolve_packaged_image
 
-    monkeypatch.setenv("QUICKSAND_AUTO_INSTALL", "0")
     images_dir = tmp_path / "images"
     images_dir.mkdir()
 
@@ -712,7 +711,9 @@ def test_resolve_packaged_image_errors_on_missing_image_or_kernel(tmp_path, monk
 
 
 def test_image_resolver_preserves_missing_kernel_error(monkeypatch):
-    """ImageResolver.resolve() surfaces missing-kernel RuntimeError instead of 'Image not found'."""
+    """ImageResolver.resolve('pypi://...') surfaces missing-kernel RuntimeError."""
+    from types import SimpleNamespace
+
     from quicksand_core.qemu import image_resolver as resolver_mod
     from quicksand_core.qemu.image_resolver import ImageResolver
 
@@ -723,6 +724,7 @@ def test_image_resolver_preserves_missing_kernel_error(monkeypatch):
 
     class _EP:
         name = "demo"
+        dist = SimpleNamespace(name="quicksand-demo", version="0.1.0")
 
         @staticmethod
         def load():
@@ -730,7 +732,7 @@ def test_image_resolver_preserves_missing_kernel_error(monkeypatch):
 
     monkeypatch.setattr(resolver_mod, "entry_points", lambda group: [_EP()])
     with pytest.raises(RuntimeError, match="needs quicksand-kernel"):
-        ImageResolver().resolve("demo")
+        ImageResolver().resolve("pypi://quicksand-demo")
 
 
 def test_dockerignore_glob_does_not_cross_slashes():
@@ -932,8 +934,8 @@ def test_build_image_restores_cached_manifest_on_cache_hit(tmp_path, monkeypatch
     assert json.loads(manifest.read_text())["config"]["env"] == {"MODE": "a"}
 
 
-def test_resolve_packaged_image_skips_auto_install_for_foreign_arch(tmp_path, monkeypatch):
-    """Cross-arch request with native qcow2 present does not trigger auto-install."""
+def test_resolve_packaged_image_errors_for_foreign_arch(tmp_path, monkeypatch):
+    """Cross-arch request with only native qcow2 present suggests pulling that arch."""
     from quicksand_core import resolve_packaged_image
     from quicksand_core.host.arch import Architecture
 
@@ -941,22 +943,19 @@ def test_resolve_packaged_image_skips_auto_install_for_foreign_arch(tmp_path, mo
     (images_dir / "arm64").mkdir(parents=True)
     (images_dir / "arm64" / "image.qcow2").write_bytes(b"arm64")
 
-    auto_called = False
-
-    def _fail_if_called(*args, **kwargs):
-        nonlocal auto_called
-        auto_called = True
-        return False
-
     monkeypatch.setattr(
         "quicksand_core.qemu.platform.get_platform_config",
         lambda: MagicMock(arch=MagicMock(arch_type=Architecture.ARM64)),
     )
-    monkeypatch.setattr("quicksand_core._auto_install.auto_install_images", _fail_if_called)
 
-    with pytest.raises(FileNotFoundError, match=r"for amd64 not found.*arm64/image\.qcow2"):
+    with pytest.raises(
+        FileNotFoundError,
+        match=(
+            r"(?s)for amd64 not found.*arm64/image\.qcow2"
+            r".*quicksand pull pypi://quicksand-agent --arch amd64"
+        ),
+    ):
         resolve_packaged_image("agent", "quicksand-agent", images_dir, arch="amd64")
-    assert auto_called is False
 
 
 def test_dockerignore_unix_backslash_escape(tmp_path):
@@ -1992,8 +1991,9 @@ def test_desktop_boot_hooks_avoid_cookie_in_argv_and_signal_ready():
     """Desktop boot hooks pass X11 cookie via stdin, clear machine-id, and signal desktop-ready."""
     repo_root = Path(__file__).resolve().parents[2]
     for image_name in ("alpine-desktop", "ubuntu-desktop"):
-        boot = (repo_root / "images" / image_name / "boot").read_text()
-        dockerfile = (repo_root / "images" / image_name / "Dockerfile").read_text()
+        docker_dir = repo_root / "packages" / "contrib" / f"quicksand-{image_name}" / "docker"
+        boot = (docker_dir / "boot").read_text()
+        dockerfile = (docker_dir / "Dockerfile").read_text()
         assert 'xauth -f "$XAUTH_FILE" source -' in boot
         assert 'xauth -f "$XAUTH_FILE" add' not in boot
         assert 'grep -q "$COOKIE"' not in boot

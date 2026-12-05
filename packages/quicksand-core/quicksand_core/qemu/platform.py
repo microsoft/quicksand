@@ -562,12 +562,12 @@ def _find_bundled_runtime(config: PlatformConfig | None = None) -> RuntimeInfo |
             f"Python is running under platform emulation, so pip installed "
             f"the wrong variant.\n"
             f"Reinstall with the correct architecture:\n"
-            f"  quicksand install quicksand-qemu"
+            f"  pip install --force-reinstall quicksand-qemu"
         )
 
     raise _WrongArchError(
         f"quicksand-qemu is installed but QEMU binaries for {arch} were not found.\n"
-        f"Reinstall with:  quicksand install quicksand-qemu"
+        f"Reinstall with:  pip install --force-reinstall quicksand-qemu"
     )
 
 

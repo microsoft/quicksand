@@ -19,7 +19,7 @@ import time
 
 from pydantic import BaseModel, ConfigDict
 
-from quicksand import BootTiming, Mount, Sandbox, install
+from quicksand import BootTiming, Mount, Sandbox
 
 
 class BootSample(BaseModel):
@@ -103,25 +103,20 @@ async def benchmark(
     image: str,
     *,
     iterations: int = 5,
-    install_extras: list[str] | None = None,
     mounts: list[Mount] | None = None,
 ) -> BenchmarkResult:
     """Measure boot time over *iterations* runs.
 
     Args:
-        image: Image name to benchmark (e.g. ``"ubuntu"``).
+        image: Image reference to benchmark (e.g. ``"pypi://quicksand-ubuntu"``
+            for the bundled Ubuntu wheel, or ``"ubuntu"`` for the Docker Hub
+            OCI image).
         iterations: Number of boot cycles.
-        install_extras: Extras to ``quicksand.install()`` before benchmarking.
-            Pass an explicit list to install packages (e.g. ``["qemu", "ubuntu"]``).
-            By default nothing is installed, so a system QEMU is used.
         mounts: Optional list of :class:`Mount` specs to include during boot.
 
     Returns:
         A :class:`BenchmarkResult` with per-iteration samples and summary stats.
     """
-    if install_extras:
-        install(*install_extras)
-
     samples: list[BootSample] = []
     qemu_command: list[str] = []
     boot_timing: BootTiming | None = None

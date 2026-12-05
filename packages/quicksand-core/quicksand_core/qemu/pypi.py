@@ -1,10 +1,13 @@
 """Download and cache PyPI-packaged Quicksand VM images without mutating the venv.
 
-Resolves ``pypi://<package>[==<version>]`` references by querying PEP 503
-simple indexes (PyPI and the Quicksand fat-wheel index), downloading the
-matching wheel for the target guest architecture, verifying SHA-256 and
-standalone qcow2 integrity, and extracting ``image.qcow2`` + ``manifest.json``
-into ``~/.quicksand/cache/pypi/<package>/<version>/<arch>/``.
+Resolves ``pypi://[<host>[/<index-path>]/]<package>[==<version>]`` references
+by querying PEP 503 simple indexes (PyPI and the Quicksand index by default, or
+an explicit custom index URL), downloading the matching wheel for the target
+guest architecture, verifying SHA-256 and standalone qcow2 integrity, and
+extracting ``image.qcow2`` + ``manifest.json`` into
+``~/.quicksand/cache/pypi/<package>/<version>/<arch>/`` (or
+``~/.quicksand/cache/pypi/_indexes/<hash>/<package>/<version>/<arch>/`` for
+inline custom indexes).
 """
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ import contextlib
 import dataclasses
 import datetime as _dt
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -23,6 +27,7 @@ import tempfile
 import urllib.parse
 import uuid
 import zipfile
+import zlib
 from collections.abc import Sequence
 from html.parser import HTMLParser
 from pathlib import Path
@@ -41,6 +46,8 @@ PYPI_REF_PREFIX = "pypi://"
 
 _COMPLETE_MARKER = ".complete"
 _PKG_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _VERSION_RE = re.compile(r"^(?:\d+!)?[A-Za-z0-9][A-Za-z0-9._+-]*$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _WHEEL_RE = re.compile(
@@ -82,51 +89,124 @@ def _normalize_package_name(name: str) -> str:
 
 @dataclasses.dataclass(frozen=True)
 class PypiImageRef:
-    """Parsed ``pypi://<package>[==<version>]`` image reference."""
+    """Parsed ``pypi://[<host>[/<index-path>]/]<package>[==<version>]`` image reference."""
 
     original: str
     package: str
     version: str | None = None
+    index_url: str | None = None
 
     @property
     def canonical(self) -> str:
-        """Canonical ``pypi://<normalized-package>[==<version>]`` string."""
-        if self.version:
-            return f"{PYPI_REF_PREFIX}{self.package}=={self.version}"
-        return f"{PYPI_REF_PREFIX}{self.package}"
+        """Canonical ``pypi://[<index>/]<normalized-package>[==<version>]`` string."""
+        pkg = f"{self.package}=={self.version}" if self.version else self.package
+        if self.index_url:
+            parts = urllib.parse.urlsplit(self.index_url)
+            prefix = parts.netloc + parts.path.rstrip("/")
+            return f"{PYPI_REF_PREFIX}{prefix}/{pkg}"
+        return f"{PYPI_REF_PREFIX}{pkg}"
+
+
+def _parse_inline_index_url(index_part: str) -> str:
+    """Validate ``<host>[:<port>][/<index-path>]`` and return a PEP 503 base URL."""
+    if "@" in index_part:
+        raise ValueError("Inline credentials are not allowed in a PyPI image reference.")
+    if not index_part or "?" in index_part or "#" in index_part:
+        raise ValueError(
+            "Invalid custom index in PyPI image reference "
+            "(query strings and fragments are not allowed)."
+        )
+
+    parsed = urllib.parse.urlsplit(f"https://{index_part}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Inline credentials are not allowed in a PyPI image reference.")
+
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        raise ValueError("Invalid custom index host in PyPI image reference.")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid custom index port in PyPI image reference.") from exc
+    if port == 0:
+        raise ValueError("Invalid custom index port in PyPI image reference.")
+
+    if ":" in hostname:
+        try:
+            ipaddress.ip_address(hostname)
+        except ValueError as exc:
+            raise ValueError("Invalid custom index host in PyPI image reference.") from exc
+    elif not _HOST_LABEL_RE.match(hostname) or ".." in hostname:
+        raise ValueError("Invalid custom index host in PyPI image reference.")
+
+    raw_path = parsed.path
+    if raw_path:
+        segments = raw_path[1:].split("/")
+        if any(seg in ("", ".", "..") for seg in segments):
+            raise ValueError("Invalid custom index path in PyPI image reference.")
+        norm_path = "/" + "/".join(segments) + "/"
+    else:
+        norm_path = "/"
+
+    host_fmt = f"[{hostname}]" if ":" in hostname else hostname
+    netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
+    scheme = "http" if hostname in _LOOPBACK_HOSTS else "https"
+    return f"{scheme}://{netloc}{norm_path}"
 
 
 def parse_pypi_ref(ref: str) -> PypiImageRef:
-    """Parse a ``pypi://<package>[==<version>]`` reference.
+    """Parse a ``pypi://[<host>[/<index-path>]/]<package>[==<version>]`` reference.
 
-    Accepts either ``pypi://quicksand-alpine`` or an exact version pin such as
-    ``pypi://quicksand-alpine==0.11.1``.
+    Accepts either default-index refs (``pypi://quicksand-alpine``,
+    ``pypi://quicksand-alpine==0.11.1``) or custom PEP 503 index refs
+    (``pypi://my-index.example.com/simple/quicksand-alpine==0.11.1``,
+    ``pypi://localhost:8080/simple/my-image``). Custom indexes use HTTPS by
+    default and HTTP for loopback hosts (``localhost``, ``127.0.0.1``, ``::1``).
     """
     if not ref.startswith(PYPI_REF_PREFIX):
-        raise ValueError(f"Expected a {PYPI_REF_PREFIX} reference, got: {ref!r}")
+        raise ValueError(f"Expected a {PYPI_REF_PREFIX} reference.")
     body = ref[len(PYPI_REF_PREFIX) :].strip()
     if not body:
-        raise ValueError(f"Empty PyPI image reference: {ref!r}")
+        raise ValueError("Empty PyPI image reference.")
     if "://" in body:
-        raise ValueError(f"Unsupported scheme in PyPI image reference: {ref!r}")
-    if any(ch.isspace() for ch in body) or "/" in body or "\\" in body:
-        raise ValueError(f"Invalid PyPI image reference: {ref!r}")
+        raise ValueError(
+            "Unsupported scheme in PyPI image reference "
+            "(omit 'https://' and use pypi://<host>/<path>/<package>)."
+        )
+    if any(ch.isspace() for ch in body) or "\\" in body:
+        raise ValueError(
+            "Invalid PyPI image reference: whitespace and backslashes are not allowed."
+        )
+
+    index_url: str | None = None
+    if "/" in body:
+        index_part, pkg_part = body.rsplit("/", 1)
+        if not index_part or not pkg_part:
+            raise ValueError(
+                "Invalid PyPI image reference: expected "
+                "pypi://[<host>[/<index-path>]/]<package>[==<version>]."
+            )
+        index_url = _parse_inline_index_url(index_part)
+    else:
+        pkg_part = body
 
     version: str | None = None
-    if "==" in body:
-        raw_name, version = body.split("==", 1)
+    if "==" in pkg_part:
+        raw_name, version = pkg_part.split("==", 1)
         if not version or "==" in version or ".." in version or not _VERSION_RE.match(version):
-            raise ValueError(f"Invalid version pin in PyPI image reference: {ref!r}")
+            raise ValueError("Invalid version pin in PyPI image reference.")
     else:
-        raw_name = body
+        raw_name = pkg_part
 
     if not _PKG_NAME_RE.match(raw_name):
-        raise ValueError(f"Invalid package name in PyPI image reference: {ref!r}")
+        raise ValueError("Invalid package name in PyPI image reference.")
 
     return PypiImageRef(
         original=ref,
         package=_normalize_package_name(raw_name),
         version=version,
+        index_url=index_url,
     )
 
 
@@ -370,17 +450,33 @@ def _default_index_urls() -> list[str]:
     return [PYPI_INDEX_URL, QUICKSAND_INDEX_URL]
 
 
-def _safe_cached_dir(root: Path, package: str, version: str, target_arch: str) -> Path:
-    """Resolve and validate ``<root>/<package>/<version>/<target_arch>`` inside *root*."""
+def _package_cache_root(cache_root: Path, package: str, index_url: str | None = None) -> Path:
+    """Return the per-package cache directory, namespaced when an inline index is used."""
+    if index_url is None:
+        return cache_root / package
+    digest = hashlib.sha256(index_url.encode("utf-8")).hexdigest()[:16]
+    return cache_root / "_indexes" / digest / package
+
+
+def _safe_cached_dir(
+    root: Path,
+    package: str,
+    version: str,
+    target_arch: str,
+    *,
+    index_url: str | None = None,
+) -> Path:
+    """Resolve and validate ``<pkg-cache-root>/<version>/<target_arch>`` inside *root*."""
     if not version or ".." in version or not _VERSION_RE.match(version):
         raise RuntimeError(f"Invalid wheel version {version!r} for package {package!r}")
-    pkg_root = (root / package).resolve()
+    pkg_dir = _package_cache_root(root, package, index_url)
+    pkg_root = pkg_dir.resolve()
     candidate = (pkg_root / version / target_arch).resolve()
     if not candidate.is_relative_to(pkg_root):
         raise RuntimeError(
             f"Refusing cache path outside {pkg_root}: {candidate} (version={version!r})"
         )
-    return root / package / version / target_arch
+    return pkg_dir / version / target_arch
 
 
 def _is_cached_pypi_dir_ready(image_dir: Path, *, expected_arch: str) -> bool:
@@ -407,8 +503,71 @@ def _is_cached_pypi_dir_ready(image_dir: Path, *, expected_arch: str) -> bool:
     )
 
 
-def _latest_pointer_path(cache_root: Path, package: str, target_arch: str) -> Path:
-    return cache_root / package / f"latest-{target_arch}.json"
+def _latest_pointer_path(
+    cache_root: Path, package: str, target_arch: str, *, index_url: str | None = None
+) -> Path:
+    return _package_cache_root(cache_root, package, index_url) / f"latest-{target_arch}.json"
+
+
+def find_cached_pypi_dirs(
+    package: str,
+    *,
+    version: str | None = None,
+    arch: str | None = None,
+    cache_dir: Path | None = None,
+    index_url: str | None = None,
+) -> list[Path]:
+    """Return already-extracted PyPI cache directories for *package* without hitting the network."""
+    norm_pkg = _normalize_package_name(package)
+    if not _PKG_NAME_RE.match(norm_pkg):
+        return []
+    target_arch = _normalize_target_arch(arch)
+    root = cache_dir if cache_dir is not None else default_pypi_cache_dir()
+    pkg_dir = _package_cache_root(root, norm_pkg, index_url)
+    if not pkg_dir.is_dir():
+        return []
+
+    if version is not None:
+        try:
+            candidate = _safe_cached_dir(root, norm_pkg, version, target_arch, index_url=index_url)
+        except RuntimeError:
+            return []
+        return (
+            [candidate] if _is_cached_pypi_dir_ready(candidate, expected_arch=target_arch) else []
+        )
+
+    ready: list[Path] = []
+    seen: set[Path] = set()
+    ptr = _latest_pointer_path(root, norm_pkg, target_arch, index_url=index_url)
+    if ptr.is_file():
+        try:
+            pinned = json.loads(ptr.read_text(encoding="utf-8")).get("version")
+            if isinstance(pinned, str) and pinned:
+                candidate = _safe_cached_dir(
+                    root, norm_pkg, pinned, target_arch, index_url=index_url
+                )
+                if _is_cached_pypi_dir_ready(candidate, expected_arch=target_arch):
+                    ready.append(candidate)
+                    seen.add(candidate.resolve())
+        except (OSError, ValueError, RuntimeError):
+            pass
+
+    ver_dirs = [d for d in pkg_dir.iterdir() if d.is_dir() and not d.name.startswith(".")]
+    ver_dirs.sort(key=lambda d: _version_sort_key(d.name), reverse=True)
+    for ver_dir in ver_dirs:
+        try:
+            candidate = _safe_cached_dir(
+                root, norm_pkg, ver_dir.name, target_arch, index_url=index_url
+            )
+        except RuntimeError:
+            continue
+        if not _is_cached_pypi_dir_ready(candidate, expected_arch=target_arch):
+            continue
+        resolved = candidate.resolve()
+        if resolved not in seen:
+            ready.append(candidate)
+            seen.add(resolved)
+    return ready
 
 
 def _write_latest_pointer(ptr: Path, version: str) -> None:
@@ -493,24 +652,38 @@ def _download_wheel(
 ) -> None:
     hasher = hashlib.sha256()
     total = 0
-    resp = _send_following_redirects(
-        client,
-        link.url,
-        stream=True,
-        trusted_origin=link.source_origin,
-        allow_http_localhost=not link.from_https_index,
-    )
     try:
-        resp.raise_for_status()
-        with dest.open("wb") as fh:
-            for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
-                total += len(chunk)
-                if total > max_bytes:
-                    raise RuntimeError(
-                        f"Wheel {link.filename} exceeds maximum allowed size ({max_bytes} bytes)"
-                    )
-                hasher.update(chunk)
-                fh.write(chunk)
+        resp = _send_following_redirects(
+            client,
+            link.url,
+            stream=True,
+            trusted_origin=link.source_origin,
+            allow_http_localhost=not link.from_https_index,
+        )
+    except httpx.TransportError as exc:
+        raise RuntimeError(f"Failed to download {link.filename}: {exc.__class__.__name__}") from exc
+    try:
+        try:
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            raise RuntimeError(
+                f"Failed to download {link.filename}: HTTP {exc.response.status_code}"
+            ) from exc
+        try:
+            with dest.open("wb") as fh:
+                for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise RuntimeError(
+                            f"Wheel {link.filename} exceeds maximum allowed size "
+                            f"({max_bytes} bytes)"
+                        )
+                    hasher.update(chunk)
+                    fh.write(chunk)
+        except httpx.TransportError as exc:
+            raise RuntimeError(
+                f"Failed to download {link.filename}: {exc.__class__.__name__}"
+            ) from exc
     finally:
         resp.close()
     actual = hasher.hexdigest()
@@ -534,6 +707,28 @@ def _extract_wheel_image(
     Returns False if the wheel contains no image for *target_arch* (for example,
     a pure-Python PyPI stub whose fat wheel lives on another index).
     """
+    try:
+        return _extract_wheel_image_unwrapped(
+            wheel_path,
+            dest_dir,
+            parsed=parsed,
+            resolved_version=resolved_version,
+            target_arch=target_arch,
+            max_uncompressed_bytes=max_uncompressed_bytes,
+        )
+    except (zipfile.BadZipFile, zlib.error) as exc:
+        raise RuntimeError(f"Corrupt wheel archive {wheel_path.name}: {exc}") from exc
+
+
+def _extract_wheel_image_unwrapped(
+    wheel_path: Path,
+    dest_dir: Path,
+    *,
+    parsed: PypiImageRef,
+    resolved_version: str,
+    target_arch: str,
+    max_uncompressed_bytes: int = _DEFAULT_MAX_UNCOMPRESSED_BYTES,
+) -> bool:
     target_suffix = f"/images/{target_arch}/{FilePatterns.LOCAL_IMAGE_QCOW2}"
     with zipfile.ZipFile(wheel_path, "r") as zf:
         qcow2_infos: list[zipfile.ZipInfo] = []
@@ -670,26 +865,38 @@ def pull_pypi_image(
     index_urls: Sequence[str] | None = None,
     http_client: httpx.Client | None = None,
 ) -> Path:
-    """Download and cache a ``pypi://<package>[==<version>]`` image wheel.
+    """Download and cache a ``pypi://[<host>[/<index-path>]/]<package>[==<version>]`` image wheel.
 
     Returns a standard local image directory containing ``image.qcow2`` and
-    ``manifest.json`` under ``~/.quicksand/cache/pypi/<package>/<version>/<arch>/``.
-    Does not mutate the active Python environment.
+    ``manifest.json`` under ``~/.quicksand/cache/pypi/``. Does not mutate the
+    active Python environment.
     """
     parsed = parse_pypi_ref(ref)
+    if parsed.index_url is not None and index_urls is not None:
+        raise ValueError(
+            "Cannot specify both an inline custom index in the pypi:// reference "
+            "and explicit index_urls=."
+        )
     target_arch = _normalize_target_arch(arch)
     root = Path(cache_root) if cache_root is not None else default_pypi_cache_dir()
     _mkdir_private(root, parents=True, exist_ok=True)
 
     # Fast path: pinned version already cached -> zero network calls.
     if not force and parsed.version is not None:
-        direct_dir = _safe_cached_dir(root, parsed.package, parsed.version, target_arch)
+        direct_dir = _safe_cached_dir(
+            root, parsed.package, parsed.version, target_arch, index_url=parsed.index_url
+        )
         if _is_cached_pypi_dir_ready(direct_dir, expected_arch=target_arch):
             logger.debug("Using cached PyPI image: %s", direct_dir)
             return direct_dir
 
-    latest_ptr = _latest_pointer_path(root, parsed.package, target_arch)
-    indexes = list(index_urls) if index_urls is not None else _default_index_urls()
+    latest_ptr = _latest_pointer_path(root, parsed.package, target_arch, index_url=parsed.index_url)
+    if index_urls is not None:
+        indexes = list(index_urls)
+    elif parsed.index_url is not None:
+        indexes = [parsed.index_url]
+    else:
+        indexes = _default_index_urls()
     max_wheel_bytes = int(
         os.environ.get("QUICKSAND_MAX_PYPI_WHEEL_BYTES", _DEFAULT_MAX_WHEEL_BYTES)
     )
@@ -725,7 +932,7 @@ def pull_pypi_image(
                     str(resp.url),
                     source_origin=configured_origin,
                     from_https_index=(
-                        configured_origin[0] == "https" or str(resp.url).startswith("https://")
+                        configured_origin[0] == "https" or _url_origin(str(resp.url))[0] == "https"
                     ),
                 )
                 parser.feed(resp.text)
@@ -740,7 +947,11 @@ def pull_pypi_image(
                     saved_ver = ptr_data.get("version") if isinstance(ptr_data, dict) else None
                     if isinstance(saved_ver, str):
                         fallback_dir = _safe_cached_dir(
-                            root, parsed.package, saved_ver, target_arch
+                            root,
+                            parsed.package,
+                            saved_ver,
+                            target_arch,
+                            index_url=parsed.index_url,
                         )
                         if _is_cached_pypi_dir_ready(fallback_dir, expected_arch=target_arch):
                             logger.warning(
@@ -779,7 +990,9 @@ def pull_pypi_image(
 
         for candidate in candidates:
             resolved_version = candidate.version
-            cached_dir = _safe_cached_dir(root, parsed.package, resolved_version, target_arch)
+            cached_dir = _safe_cached_dir(
+                root, parsed.package, resolved_version, target_arch, index_url=parsed.index_url
+            )
             if not force and _is_cached_pypi_dir_ready(cached_dir, expected_arch=target_arch):
                 if parsed.version is None:
                     _write_latest_pointer(latest_ptr, resolved_version)

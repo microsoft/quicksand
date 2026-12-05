@@ -17,9 +17,9 @@ Quick start:
     asyncio.run(main())
 
 Or with custom configuration:
-    from quicksand import Sandbox
+    from quicksand import UbuntuSandbox
 
-    async with Sandbox(image="ubuntu", memory="4G", cpus=4) as sb:
+    async with UbuntuSandbox(memory="4G", cpus=4) as sb:
         result = await sb.execute("cat /etc/os-release")
 """
 
@@ -40,6 +40,7 @@ except Exception:
     __version__ = "0.0.0"
 
 DISTRO_VERSION = "24.04"
+DEFAULT_IMAGE = "pypi://quicksand-ubuntu"
 
 _IMAGES_DIR = Path(__file__).parent / "images"
 
@@ -65,7 +66,7 @@ class UbuntuSandbox(Sandbox):
     def __init__(
         self,
         *,
-        image: str = "ubuntu",
+        image: str = DEFAULT_IMAGE,
         progress_callback: Callable[[str, int, int], None] | None = None,
         save: str | None = None,
         workspace: str | Path | None = None,
@@ -81,6 +82,7 @@ class UbuntuSandbox(Sandbox):
 
 
 __all__ = [
+    "DEFAULT_IMAGE",
     "DISTRO_VERSION",
     "UbuntuSandbox",
     "__version__",

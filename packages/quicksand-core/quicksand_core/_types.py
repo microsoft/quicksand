@@ -1639,10 +1639,9 @@ class SandboxConfig(BaseModel):
     """Configuration for a sandbox VM.
 
     ``image`` is a string resolved at start time: an OCI reference
-    (``"python:3.12-slim"``, ``"docker://..."``, ``"oci://..."``), a PyPI image
-    package (``"pypi://quicksand-alpine"``), an installed/local image name
-    (``"ubuntu"``, ``"alpine"``), a save name (``"my-save"``), or a filesystem
-    path.
+    (``"python:3.12-slim"``, ``"ubuntu"``, ``"docker://..."``, ``"oci://..."``),
+    a PyPI image package (``"pypi://quicksand-alpine"``), a local built image
+    name (``"my-app"``), a save name (``"my-save"``), or a filesystem path.
 
     Frozen after construction — never mutated.
     """
@@ -1908,7 +1907,7 @@ class LocalImageManifest(BaseModel):
     A local image is a standalone ext4 rootfs disk (``image.qcow2``) built from
     a Docker image, Dockerfile, or OCI registry ref and booted with
     ``quicksand-kernel``. It lives under ``.quicksand/images/<name>/`` and
-    resolves by ``name`` exactly like an installed image package.
+    resolves by bare ``name`` before falling back to OCI registries.
 
     ``source`` is the Docker reference or Dockerfile path the image was built
     from. ``digest`` is the source image ID, used to skip rebuilds when the

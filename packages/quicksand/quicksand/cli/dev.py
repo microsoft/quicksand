@@ -85,7 +85,7 @@ def _cmd_build_image(args: argparse.Namespace) -> int:
     except ImportError:
         print(
             "Error: quicksand-image-tools is not installed.\n\n"
-            "Install with: pip install 'quick-sandbox[dev]'  (or: quicksand install dev)",
+            "Install with: pip install 'quick-sandbox[dev]'",
             file=sys.stderr,
         )
         return 1
@@ -118,10 +118,11 @@ def _cmd_scaffold(args: argparse.Namespace) -> int:
     except ImportError:
         print(
             "Error: quicksand-image-tools is not installed.\n\n"
-            "Install with: pip install 'quick-sandbox[dev]'  (or: quicksand install dev)",
+            "Install with: pip install 'quick-sandbox[dev]'",
             file=sys.stderr,
         )
         return 1
+
     try:
         scaffold(
             name=args.name,

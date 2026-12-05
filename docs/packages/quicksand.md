@@ -30,11 +30,10 @@ Or install an offline pre-built base image (`quick-sandbox[alpine]` ~8 MB, or `q
 
 ```python
 import asyncio
-from quicksand import PUBLIC, Egress, Mount, NetworkPolicy, Sandbox
+from quicksand import PUBLIC, Egress, Mount, NetworkPolicy, UbuntuSandbox
 
 async def main():
-    async with Sandbox(
-        image="ubuntu",
+    async with UbuntuSandbox(
         mounts=[Mount("./workspace", "/mnt/workspace")],
         network=NetworkPolicy(Egress.allow(PUBLIC)),  # Public internet access
     ) as sb:

@@ -107,7 +107,7 @@ async def policy_sandbox(real_image, real_kernel, host_http_server, policy_mount
         _skip_or_fail_live(f"quicksand-net binary not available: {exc}")
 
     sandbox = Sandbox(
-        image=get_vm_type(),
+        image=f"pypi://quicksand-{get_vm_type()}",
         mounts=[Mount(host=policy_mount_dir, guest="/mnt/policy-host")],
         port_forwards=[
             Forward(Guest(GUEST_FWD_PORT), Host(host_http_server.server_port)),

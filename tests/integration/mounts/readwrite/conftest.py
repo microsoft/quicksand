@@ -9,7 +9,7 @@ import pytest_asyncio
 from quicksand import OS, PUBLIC, Egress, Mount, NetworkPolicy, Sandbox, get_platform_config
 
 from tests.conftest import has_qemu
-from tests.integration.conftest import _skip_or_fail_live, get_vm_type
+from tests.integration.conftest import _skip_or_fail_live
 
 
 async def _wait_for_network(sandbox: Sandbox, timeout: float = 15.0) -> None:
@@ -43,7 +43,7 @@ async def shared_sandbox(real_image, real_kernel, integration_tmp_dir):
     mount_dir.mkdir(exist_ok=True)
 
     sandbox = Sandbox(
-        image=get_vm_type(),
+        image="pypi://quicksand-ubuntu",
         mounts=[Mount(str(mount_dir), "/mnt/host", readonly=False)],
         network=NetworkPolicy(Egress.allow(PUBLIC)),
     )
