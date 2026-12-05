@@ -35,16 +35,19 @@ Install directly from PyPI to boot any OCI or Docker container image in a real V
 pip install quick-sandbox
 ```
 
-Or include a pre-built offline base image (`alpine` ~8 MB or `ubuntu` ~48 MB):
+Or include any of Quicksand's pre-built sandbox packages (`alpine`, `ubuntu`, `alpine-desktop`, `ubuntu-desktop`, `agent`, `cua`, or `all`):
 
 ```bash
 pip install 'quick-sandbox[alpine]'
 ```
 
-You can also add extra images with the CLI:
+You can also add them with the CLI:
 
 ```bash
-quicksand install alpine    # or: quicksand install ubuntu
+quicksand install alpine         # AlpineSandbox (bundled wheel, ~8 MB)
+quicksand install ubuntu         # UbuntuSandbox (bundled wheel, ~48 MB)
+quicksand install ubuntu-desktop # UbuntuDesktopSandbox (GHCR OCI-backed)
+quicksand install agent          # AgentSandbox (GHCR OCI-backed)
 ```
 
 Prefer your own system QEMU instead of the bundled binary? Install `quicksand-core` and `quicksand-kernel` directly:
@@ -94,12 +97,14 @@ async with Sandbox(image="pypi://quicksand-alpine") as sb:
 
 See the [Docker & OCI Images guide](docs/user-guide/docker-images.md) for custom Dockerfiles, registry auth, and PyPI image packages.
 
-### Pre-built images & running commands
+### Pre-built sandbox packages & running commands
 
-Pre-built images (`alpine`, `ubuntu`, [and more](docs/user-guide/01-installation.md#pre-built-images)) work completely offline once installed:
+Every pre-built environment ships as a `Sandbox` subclass (`AlpineSandbox`, `UbuntuSandbox`, `AlpineDesktopSandbox`, `UbuntuDesktopSandbox`, `AgentSandbox`, `CuaSandbox`) — see [all pre-built packages](docs/user-guide/01-installation.md#pre-built-packages):
 
 ```python
-async with Sandbox(image="ubuntu", network_mode=NetworkMode.FULL) as sb:
+from quicksand import UbuntuSandbox, NetworkMode
+
+async with UbuntuSandbox(network_mode=NetworkMode.FULL) as sb:
     result = await sb.execute("apt-get update && apt-get install -y python3")
     print(result.stdout, result.exit_code)
 ```
@@ -181,19 +186,20 @@ await sb.revert("before-experiment")  # the VM snaps back to the checkpoint
 
 ### Control a desktop
 
-Desktop images provide a full Xfce4 graphical environment with a browser, published on GHCR (`ghcr.io/microsoft/quicksand/ubuntu-desktop` and `ghcr.io/microsoft/quicksand/alpine-desktop`):
+Desktop packages provide a full Xfce4 graphical environment with a browser:
 
 ```python
-async with Sandbox(
-    image="ghcr.io/microsoft/quicksand/ubuntu-desktop",
-    enable_display=True,
-) as sb:
+from quicksand import UbuntuDesktopSandbox, Key
+
+async with UbuntuDesktopSandbox() as sb:
     await sb.screenshot("screen.png")
     await sb.type_text("hello world")
     await sb.press_key(Key.RET)
     await sb.mouse_move(500, 300)
     await sb.mouse_click("left")
 ```
+
+Or pass the GHCR image directly to `Sandbox(image="ghcr.io/microsoft/quicksand/ubuntu-desktop", enable_display=True)`.
 
 ### Configuration
 
@@ -222,20 +228,20 @@ Sandbox(
 )
 ```
 
-## Available images
+## Available packages
 
-In addition to pulling any container image from an OCI registry (or building from a local Dockerfile), Quicksand ships lightweight offline base wheels on PyPI and larger multi-arch OCI images on GHCR:
+In addition to booting any OCI container image directly with `Sandbox(image=...)`, Quicksand ships six first-class sandbox packages on PyPI. Each exports a pre-configured `Sandbox` subclass:
 
-| Image | Reference / install | Distribution | What is it |
-|-------|---------------------|--------------|------------|
-| `alpine` | `pip install 'quick-sandbox[alpine]'` | PyPI (~8 MB) | Alpine 3.23 headless (fastest boot) |
-| `ubuntu` | `pip install 'quick-sandbox[ubuntu]'` | PyPI (~48 MB) | Ubuntu 24.04 headless |
-| `alpine-desktop` | `ghcr.io/microsoft/quicksand/alpine-desktop` | GHCR (OCI) | Alpine 3.23 + Xfce4 + Chromium |
-| `ubuntu-desktop` | `ghcr.io/microsoft/quicksand/ubuntu-desktop` | GHCR (OCI) | Ubuntu 24.04 + Xfce4 + Firefox ESR |
-| `agent` | `ghcr.io/microsoft/quicksand/agent` | GHCR (OCI) | Ubuntu 24.04 + Python 3.12, uv, build-essential, requests, pyyaml, ddgs, markitdown |
-| `cua` | `ghcr.io/microsoft/quicksand/cua` | GHCR (OCI) | Ubuntu 24.04 + Python 3.12, Xvfb, x11vnc, noVNC, Playwright, Chromium |
+| Package / extra | Sandbox class | Backing image | What is it |
+|-----------------|---------------|---------------|------------|
+| `quick-sandbox[alpine]` | `AlpineSandbox` | Bundled in wheel (~8 MB) | Alpine 3.23 headless (fastest boot, offline) |
+| `quick-sandbox[ubuntu]` | `UbuntuSandbox` | Bundled in wheel (~48 MB) | Ubuntu 24.04 headless (offline) |
+| `quick-sandbox[alpine-desktop]` | `AlpineDesktopSandbox` | `ghcr.io/microsoft/quicksand/alpine-desktop` | Alpine 3.23 + Xfce4 + Chromium |
+| `quick-sandbox[ubuntu-desktop]` | `UbuntuDesktopSandbox` | `ghcr.io/microsoft/quicksand/ubuntu-desktop` | Ubuntu 24.04 + Xfce4 + Firefox ESR |
+| `quick-sandbox[agent]` | `AgentSandbox` | `ghcr.io/microsoft/quicksand/agent` | Ubuntu 24.04 + Python 3.12, uv, build-essential, requests, pyyaml, ddgs, markitdown |
+| `quick-sandbox[cua]` | `CuaSandbox` | `ghcr.io/microsoft/quicksand/cua` | Ubuntu 24.04 + Python 3.12, Xvfb, x11vnc, noVNC, Playwright, Chromium |
 
-All images share the ~15 MB `quicksand-kernel` package at boot. Packages under PyPI's 100 MB limit (`quicksand-alpine`, `quicksand-ubuntu`, `quicksand-kernel`, `quicksand-qemu`) ship as PyPI wheels; larger (>100 MB) environments are published as multi-arch OCI images on GHCR and require no extra `pip install`.
+All images share the ~15 MB `quicksand-kernel` package at boot. `quicksand-alpine` and `quicksand-ubuntu` fit under PyPI's 100 MB wheel limit and bundle their disk images directly in the wheel for offline first boot; the four larger packages are tiny pure-Python wrappers pinned to their matching multi-arch GHCR OCI image tag (which you can also boot directly via `Sandbox(image="ghcr.io/microsoft/quicksand/<name>")`).
 
 ## Building from source
 

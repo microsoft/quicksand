@@ -117,7 +117,9 @@ operating systems. Retag runs only on `RETAG_RUNNERS`; these are the two image b
 
 ## `quicksand install ubuntu` (PyPI wheels vs GHCR OCI images)
 
-All shipped Python packages (`quicksand-alpine` ~8 MB, `quicksand-ubuntu` ~48 MB, `quicksand-kernel` ~15 MB, and `quicksand-qemu`) stay under PyPI's 100 MB limit and publish platform wheels directly to PyPI. Larger (>100 MB) pre-built environments (`alpine-desktop`, `ubuntu-desktop`, `agent`, and `cua`) are published as multi-arch OCI container images at `ghcr.io/microsoft/quicksand/<name>` rather than Python wheels.
+All shipped Python packages stay under PyPI's 100 MB limit and publish directly to PyPI:
+- `quicksand-alpine` (~8 MB), `quicksand-ubuntu` (~48 MB), `quicksand-kernel` (~15 MB), and `quicksand-qemu` publish platform wheels with their binaries/disks bundled inside.
+- `quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`, `quicksand-agent`, and `quicksand-cua` publish tiny pure-Python (`py3-none-any`) wrapper wheels whose `DEFAULT_IMAGE` pins their matching per-package multi-arch OCI image tag at `ghcr.io/microsoft/quicksand/<name>:<version>`.
 
 Shipped image packages (`quicksand-ubuntu` and `quicksand-alpine`) are standalone pristine rootfs packages that depend on `quicksand-kernel` for the shared Linux kernel and initramfs:
 

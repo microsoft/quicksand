@@ -28,7 +28,7 @@ quicksand install dev
 ```
 
 **For desktop examples:**
-No extra install needed — desktop images pull automatically from GHCR (`ghcr.io/microsoft/quicksand/ubuntu-desktop` and `ghcr.io/microsoft/quicksand/alpine-desktop`).
+Install the desktop wrapper (`quicksand install ubuntu-desktop`) or let `Sandbox(image="ghcr.io/microsoft/quicksand/ubuntu-desktop")` pull directly from GHCR.
 
 ## Examples
 

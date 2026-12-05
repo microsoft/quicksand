@@ -75,7 +75,7 @@ QEMU is larger than minimal single-OS VMMs (~15–44 MB wheel download depending
 
 ## Package Structure
 
-The project is a monorepo with 9 Python packages plus 4 GHCR OCI images under `images/`:
+The project is a monorepo with 13 Python packages:
 
 ```
 packages/
@@ -83,18 +83,17 @@ packages/
 ├── quicksand-qemu/                 # Bundled QEMU binaries (per-platform)
 ├── quicksand-kernel/               # Kernel + initramfs for unmodified container images
 ├── quicksand-smb/                  # Pure-Python SMB3 server for host-guest mounts
-├── quicksand/                      # User-facing wrapper (re-exports core + images)
-├── contrib/                        # Offline PyPI image packages (<100 MB)
-│   ├── quicksand-ubuntu/           # Bundled Ubuntu 24.04 image
-│   └── quicksand-alpine/           # Bundled Alpine 3.23 image
+├── quicksand/                      # User-facing wrapper (re-exports core + contrib sandboxes)
+├── contrib/                        # Pre-built sandbox packages
+│   ├── quicksand-ubuntu/           # Bundled Ubuntu 24.04 wheel (~48 MB)
+│   ├── quicksand-alpine/           # Bundled Alpine 3.23 wheel (~8 MB)
+│   ├── quicksand-alpine-desktop/   # Alpine 3.23 + Xfce4 (pure-Python wrapper + docker/ -> GHCR)
+│   ├── quicksand-ubuntu-desktop/   # Ubuntu 24.04 + Xfce4 (pure-Python wrapper + docker/ -> GHCR)
+│   ├── quicksand-agent/            # Ubuntu + Python 3.12, uv, build tools (wrapper + docker/ -> GHCR)
+│   └── quicksand-cua/              # Browser automation + Playwright, Chromium (wrapper + docker/ -> GHCR)
 └── dev/                            # Dev/build/release packages
     ├── quicksand-build-tools/      # Shared build utilities for binary bundling
     └── quicksand-image-tools/      # Build & scaffold pristine VM images from Dockerfiles
-images/                             # Multi-arch (>100 MB) OCI images published to GHCR
-├── alpine-desktop/                 # Alpine 3.23 + Xfce4 desktop image
-├── ubuntu-desktop/                 # Ubuntu 24.04 + Xfce4 desktop image
-├── agent/                          # Ubuntu + Python 3.12, uv, build tools
-└── cua/                            # Browser automation + Playwright, Chromium
 ```
 
 **quicksand-core** — fundamental implementation. `Sandbox` class, host platform detection (`host/`), QEMU-specific subsystems (`qemu/`), and general utilities (`utils/`). No hard dependency on `quicksand-qemu`. QEMU binaries are located at runtime via `quicksand_qemu.get_bin_dir()` with a fallback to system QEMU.
@@ -105,13 +104,11 @@ images/                             # Multi-arch (>100 MB) OCI images published 
 
 **quicksand-build-tools** — shared build-time utilities for bundling native binaries into platform-specific wheels. Used by quicksand-qemu build hooks. Provides `BinaryBundler` with platform-specific logic for copying shared libraries, rewriting paths (install_name_tool on macOS, patchelf on Linux), and codesigning.
 
-**quicksand** — user-facing package that re-exports from core and conditionally from image packages. The `quicksand install` CLI installs optional packages (`quicksand install ubuntu`, `quicksand install alpine`, etc.).
+**quicksand** — user-facing package that re-exports from core and conditionally from all six contrib packages (`AlpineSandbox`, `UbuntuSandbox`, `AlpineDesktopSandbox`, `UbuntuDesktopSandbox`, `AgentSandbox`, `CuaSandbox`). The `quicksand install` CLI installs optional packages (`quicksand install ubuntu`, `quicksand install agent`, etc.).
 
-**quicksand-ubuntu / quicksand-alpine** — optional packages bundling pre-built headless VM images (<100 MB wheels on PyPI). Each provides `<Distro>Sandbox` (a `Sandbox` subclass that accepts `**kwargs`).
+**packages/contrib/** — six equal pre-built sandbox packages, each exporting a `Sandbox` subclass. `quicksand-alpine` (~8 MB) and `quicksand-ubuntu` (~48 MB) fit under PyPI's 100 MB limit and bundle their disk images inside the wheel (`pypi://quicksand-alpine`, `pypi://quicksand-ubuntu`). The four larger environments (`quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`, `quicksand-agent`, `quicksand-cua`) ship pure-Python wrapper wheels whose `DEFAULT_IMAGE` pins their per-package multi-arch OCI image tag at `ghcr.io/microsoft/quicksand/<name>:<version>`, built from each package's `docker/` directory. Desktop images launch Xorg + Xfce4 via `/etc/quicksand/boot` when `enable_display=True`.
 
 **quicksand-kernel**: Alpine's `linux-virt` kernel plus an initramfs holding `quicksand-init`, the static guest agent, `/sbin/mke2fs` (for Dockerless OCI ext4 creation via `quicksand.mkfs=1`), and the virtio (including GPU/input for desktops), ext4, 9p, and cifs modules (with on-demand `modprobe`). Shared boot path for all OCI container images, local images built with `quicksand dev build-image`, and shipped pristine image packages, so any container image can run without an embedded kernel, init system, or agent.
-
-**images/ (GHCR OCI images)** — multi-arch (`linux/amd64`, `linux/arm64`) container images for larger (>100 MB) environments (`alpine-desktop`, `ubuntu-desktop`, `agent`, `cua`) published at `ghcr.io/microsoft/quicksand/<name>`. Desktop images launch Xorg + Xfce4 via `/etc/quicksand/boot` when `enable_display=True`.
 
 **quicksand-image-tools** — build tools: the `quicksand-image-tools` CLI and the quicksand guest agent Rust source.
 
@@ -522,7 +519,7 @@ Image packages register via `quicksand.images` entry points:
 ubuntu = "quicksand_ubuntu:image"
 ```
 
-Image resolution uses these entry points to discover installed packages dynamically. Each provider implements `ImageProvider` (`typing.Protocol`) and returns a `ResolvedImage` (with `name`, `chain`, `kernel`, `initrd`, `guest_arch`, `config`).
+Image resolution uses these entry points for explicit `pypi://<package>` references (used by `AlpineSandbox` and `UbuntuSandbox`) and when restoring package-backed saves; bare names never intercept installed entry points. Each provider implements `ImageProvider` (`typing.Protocol`) and returns a `ResolvedImage` (with `name`, `chain`, `kernel`, `initrd`, `guest_arch`, `config`).
 
 ### OCI Registry Images
 

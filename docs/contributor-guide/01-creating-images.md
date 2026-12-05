@@ -2,7 +2,7 @@
 
 This guide covers publishing image packages to PyPI. To run an existing registry image you don't need one: pass it straight to `Sandbox(image="python:3.12-slim")`. See [OCI Image or PyPI Package?](../user-guide/docker-images.md#oci-image-or-pypi-package) to decide.
 
-Shipped offline image packages (`quicksand-ubuntu`, `quicksand-alpine`) are **pristine rootfs packages**: built from a standard `Dockerfile` via `quicksand-image-tools` and booted with `quicksand-kernel`. Once published (to PyPI or a private index via `QUICKSAND_PYPI_INDEX_URL`), users can `pip install` it or boot it with `Sandbox(image="pypi://<name>")`. Larger (>100 MB) environments (`alpine-desktop`, `ubuntu-desktop`, `agent`, `cua`) live under `images/` and publish as multi-arch OCI images to `ghcr.io/microsoft/quicksand/<name>`.
+Shipped offline image packages (`quicksand-ubuntu`, `quicksand-alpine`) are **pristine rootfs packages**: built from a standard `Dockerfile` via `quicksand-image-tools` and booted with `quicksand-kernel`. Once published (to PyPI or a private index via `QUICKSAND_PYPI_INDEX_URL`), users can `pip install` it and use its `Sandbox` subclass or boot it directly with `Sandbox(image="pypi://<name>")`. Larger (>100 MB) environments (`quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`, `quicksand-agent`, `quicksand-cua`) live under `packages/contrib/` as pure-Python wrapper packages whose `docker/` directories publish multi-arch OCI images to `ghcr.io/microsoft/quicksand/<name>:<version>`.
 
 ## Prerequisites
 
@@ -54,10 +54,10 @@ To boot the wheel in a smoke test, make sure QEMU is installed (`quicksand insta
 
 ```python
 import asyncio
-from quicksand import Sandbox
+from quicksand_mylinux import MylinuxSandbox
 
 async def main():
-    async with Sandbox(image="mylinux") as sb:
+    async with MylinuxSandbox() as sb:  # or Sandbox(image="pypi://quicksand-mylinux")
         print((await sb.execute("cat /etc/os-release")).stdout)
 
 asyncio.run(main())
@@ -69,7 +69,7 @@ asyncio.run(main())
 - `__init__.py` exports `image` (a `PackagedImageProvider`) and `QuicksandMylinuxSandbox` (a thin `Sandbox` subclass accepting `**kwargs`)
 - `pyproject.toml` declares dependencies, the `quicksand.images` entry point, and the `quicksand-image` build hook that builds `images/<arch>/image.qcow2` during `uv build`
 
-Reference: `packages/contrib/quicksand-ubuntu/` and `packages/contrib/quicksand-alpine/` for packaged PyPI wheel examples, and `images/` for multi-arch GHCR OCI images.
+Reference: `packages/contrib/quicksand-ubuntu/` and `packages/contrib/quicksand-alpine/` for bundled PyPI wheel examples, and `packages/contrib/quicksand-agent/` for a GHCR-backed pure-Python wrapper package.
 
 ## Release integration
 

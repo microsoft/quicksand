@@ -580,7 +580,9 @@ class TestCrossArchResolutionAndSave:
         with pytest.raises(RuntimeError, match="rebuilt or removed while this sandbox was running"):
             _verify_live_base_unchanged(resolved, boot_stat)
 
-    def test_step6_and_aliased_entry_point_preserve_config(self, home, workspace, monkeypatch):
+    def test_pypi_installed_entry_point_preserves_config_and_bare_name_skips_entry_points(
+        self, home, workspace, monkeypatch
+    ):
         from types import SimpleNamespace
 
         from quicksand_core._types import ImageConfig, ResolvedImage
@@ -600,15 +602,29 @@ class TestCrossArchResolutionAndSave:
                     config=ImageConfig(env={"FOO": "bar"}, workdir="/app"),
                 )
 
-        fake_ep = SimpleNamespace(name="quicksand-custom", load=lambda: _FakeProvider())
+        fake_ep = SimpleNamespace(
+            name="custom",
+            dist=SimpleNamespace(name="quicksand-custom", version="0.1.0"),
+            load=lambda: _FakeProvider(),
+        )
         monkeypatch.setattr(image_resolver, "entry_points", lambda *, group: [fake_ep])
 
-        resolved = ImageResolver().resolve("custom", arch=other)
-        assert resolved.name == "quicksand-custom"
+        resolved = ImageResolver().resolve("pypi://quicksand-custom", arch=other)
+        assert resolved.name == "custom"
         assert resolved.guest_arch == other
         assert resolved.source == "package"
         assert resolved.config is not None
         assert resolved.config.workdir == "/app"
+
+        # Bare names never intercept quicksand.images entry points; they go straight to OCI.
+        pulled: list[str] = []
+        monkeypatch.setattr(
+            "quicksand_core.qemu.oci.pull_oci_image",
+            lambda ref, **kw: (pulled.append(ref), (_ for _ in ()).throw(RuntimeError("oci")))[1],
+        )
+        with pytest.raises(RuntimeError, match="oci"):
+            ImageResolver().resolve("custom", arch=other)
+        assert pulled == ["custom"]
 
     def test_resolve_local_image_pins_generation_before_reading_manifest(
         self, home, workspace, monkeypatch, fake_kernel

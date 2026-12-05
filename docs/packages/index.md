@@ -1,24 +1,24 @@
 # Packages
 
-Quicksand is a monorepo with 9 Python packages plus 4 multi-arch GHCR OCI images.
+Quicksand is a monorepo with 13 Python packages.
 
 ## Runtime
 
 | Package | What it is |
 |---------|-----------|
-| [quicksand](quicksand.md) | User-facing wrapper — re-exports core + images, CLI |
+| [quicksand](quicksand.md) | User-facing wrapper — re-exports core + contrib sandboxes, CLI |
 | [quicksand-core](quicksand-core.md) | Core VM sandbox implementation |
 | [quicksand-qemu](quicksand-qemu.md) | Bundled QEMU binaries (per-platform) |
 | [quicksand-kernel](quicksand-kernel.md) | Shared Linux kernel + initramfs (~15 MB: `quicksand-init`, guest agent, `/sbin/mke2fs`, modules) for booting OCI container images and pristine rootfs packages |
 | [quicksand-smb](quicksand-smb.md) | Pure-Python SMB3 server for host-guest mounts |
 
-## Images
+## Contrib Sandboxes
 
-| Image | Distribution | What it is |
-|-------|-------------|-----------|
-| [quicksand-ubuntu](quicksand-ubuntu.md) | PyPI wheel (~48 MB) | Ubuntu 24.04 headless |
-| [quicksand-alpine](quicksand-alpine.md) | PyPI wheel (~8 MB) | Alpine 3.23 headless |
-| [OCI Images (GHCR)](oci-images.md) | `ghcr.io/microsoft/quicksand/*` | `alpine-desktop`, `ubuntu-desktop`, `agent`, `cua` (>100 MB multi-arch OCI images) |
+| Package | Backing image | What it is |
+|---------|--------------|-----------|
+| [quicksand-ubuntu](quicksand-ubuntu.md) | Bundled PyPI wheel (~48 MB) | `UbuntuSandbox` — Ubuntu 24.04 headless |
+| [quicksand-alpine](quicksand-alpine.md) | Bundled PyPI wheel (~8 MB) | `AlpineSandbox` — Alpine 3.23 headless |
+| [GHCR-backed packages](oci-images.md) | `ghcr.io/microsoft/quicksand/*` | `quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`, `quicksand-agent`, `quicksand-cua` (pure-Python wrapper wheels pinned to per-package GHCR OCI tags) |
 
 ## Dev tools
 

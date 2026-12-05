@@ -95,7 +95,8 @@ def _validate_wheel_sizes(dist: Path, *, max_bytes: int = _PYPI_MAX_SIZE) -> Non
         limit_mib = max_bytes / (1024 * 1024)
         raise RuntimeError(
             f"Release wheel(s) exceed PyPI per-file limit ({limit_mib:.0f} MiB): {details}. "
-            "Publish >100 MB images to ghcr.io under images/ instead of PyPI wheels."
+            "Publish >100 MB images to ghcr.io as pure-Python wrapper packages instead of "
+            "bundling disks in PyPI wheels."
         )
 
 
@@ -113,54 +114,13 @@ _TEST_PACKAGES = {
 # Packages that bundle GPL/LGPL artifacts checked by verify_licenses.py.
 _LICENSE_VERIFIED_PACKAGES = {"quicksand-qemu", "quicksand-kernel"}
 
-# Repo paths whose changes should trigger GHCR OCI image builds in release.yml.
-_OCI_IMAGE_TRIGGER_PATHS = (
-    "images",
-    "scripts/ci/build_oci_image.py",
-    "packages/dev/quicksand-image-tools/quicksand_image_tools/browser_trust.py",
-    "packages/dev/quicksand-image-tools/quicksand_image_tools/compromised_ca_certificates.json",
-)
-
-
-def _oci_images_changed(root: Path) -> bool:
-    """Return True if any GHCR OCI image inputs changed since the last published marker tag."""
-    try:
-        # Consider only tags reachable from HEAD so maintenance-branch tags are ignored.
-        # Prefer `oci-images/sha-*` markers pushed only after `publish-oci` succeeds,
-        # falling back to reachable `quick-sandbox/v*` release tags.
-        tag_proc = subprocess.run(
-            [
-                "git",
-                "tag",
-                "--merged",
-                "HEAD",
-                "--sort=-creatordate",
-                "--list",
-                "oci-images/sha-*",
-            ],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if tag_proc.returncode != 0:
-            return True
-        oci_tags = [t.strip() for t in tag_proc.stdout.splitlines() if t.strip()]
-        if not oci_tags:
-            return True
-        baseline = oci_tags[0]
-        diff_proc = subprocess.run(
-            ["git", "diff", "--name-only", f"{baseline}..HEAD", "--", *_OCI_IMAGE_TRIGGER_PATHS],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if diff_proc.returncode != 0:
-            return True
-        return bool(diff_proc.stdout.strip())
-    except OSError:
-        return True
+# Pure-Python packages backed by multi-arch GHCR OCI images built in release.yml.
+_OCI_IMAGE_PACKAGES = {
+    "quicksand-alpine-desktop",
+    "quicksand-ubuntu-desktop",
+    "quicksand-agent",
+    "quicksand-cua",
+}
 
 
 class Hooks(ReleaseHook):
@@ -171,11 +131,7 @@ class Hooks(ReleaseHook):
             plan.skip.append("test")
         if "verify-licenses" not in plan.skip and not (changed & _LICENSE_VERIFIED_PACKAGES):
             plan.skip.append("verify-licenses")
-        if (
-            "publish-oci" not in plan.skip
-            and "quick-sandbox" not in changed
-            and not _oci_images_changed(root)
-        ):
+        if "publish-oci" not in plan.skip and not (changed & _OCI_IMAGE_PACKAGES):
             for job_name in ("plan-oci", "build-oci", "publish-oci"):
                 if job_name not in plan.skip:
                     plan.skip.append(job_name)

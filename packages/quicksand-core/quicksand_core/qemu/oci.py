@@ -50,6 +50,7 @@ logger = logging.getLogger("quicksand.oci")
 
 OCI_REF_PREFIX = "docker://"
 OCI_REF_PREFIXES = ("docker://", "oci://")
+QUICKSAND_GHCR_REGISTRY = "ghcr.io/microsoft/quicksand"
 
 _DOCKER_HUB_REGISTRY = "registry-1.docker.io"
 _DOCKER_HUB_ALIASES = frozenset({"docker.io", "index.docker.io", _DOCKER_HUB_REGISTRY})
@@ -59,8 +60,24 @@ _REGISTRY_RE = re.compile(
 )
 _REPO_SEGMENT_RE = re.compile(r"^[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*$")
 _TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
+_RELEASE_VERSION_TAG_RE = re.compile(
+    r"^(?:[1-9]\d*|0)(?:\.(?:[1-9]\d*|0))*(?:(?:a|b|rc)(?:[1-9]\d*|0))?(?:\.post(?:[1-9]\d*|0))?$"
+)
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _WWW_AUTH_PARAM_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_-]*)="((?:\\.|[^"\\])*)"')
+
+
+def ghcr_image_ref(image_name: str, package_version: str) -> str:
+    """Return the GHCR OCI reference for a Quicksand image package.
+
+    Released versions (stable, prerelease, or post-release) pin to the exact
+    matching tag ``ghcr.io/microsoft/quicksand/<image_name>:<version>``.
+    Development, local, or uninstalled (``"0.0.0"``) versions fall back to
+    ``:latest``.
+    """
+    ver = package_version.strip()
+    tag = ver if ver and ver != "0.0.0" and _RELEASE_VERSION_TAG_RE.match(ver) else "latest"
+    return f"{QUICKSAND_GHCR_REGISTRY}/{image_name}:{tag}"
 
 
 class OciImageNotFoundError(RuntimeError):

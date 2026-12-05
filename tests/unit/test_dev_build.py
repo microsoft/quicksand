@@ -711,7 +711,9 @@ def test_resolve_packaged_image_errors_on_missing_image_or_kernel(tmp_path, monk
 
 
 def test_image_resolver_preserves_missing_kernel_error(monkeypatch):
-    """ImageResolver.resolve() surfaces missing-kernel RuntimeError instead of 'Image not found'."""
+    """ImageResolver.resolve('pypi://...') surfaces missing-kernel RuntimeError."""
+    from types import SimpleNamespace
+
     from quicksand_core.qemu import image_resolver as resolver_mod
     from quicksand_core.qemu.image_resolver import ImageResolver
 
@@ -722,6 +724,7 @@ def test_image_resolver_preserves_missing_kernel_error(monkeypatch):
 
     class _EP:
         name = "demo"
+        dist = SimpleNamespace(name="quicksand-demo", version="0.1.0")
 
         @staticmethod
         def load():
@@ -729,7 +732,7 @@ def test_image_resolver_preserves_missing_kernel_error(monkeypatch):
 
     monkeypatch.setattr(resolver_mod, "entry_points", lambda group: [_EP()])
     with pytest.raises(RuntimeError, match="needs quicksand-kernel"):
-        ImageResolver().resolve("demo")
+        ImageResolver().resolve("pypi://quicksand-demo")
 
 
 def test_dockerignore_glob_does_not_cross_slashes():
@@ -1991,8 +1994,9 @@ def test_desktop_boot_hooks_avoid_cookie_in_argv_and_signal_ready():
     """Desktop boot hooks pass X11 cookie via stdin, clear machine-id, and signal desktop-ready."""
     repo_root = Path(__file__).resolve().parents[2]
     for image_name in ("alpine-desktop", "ubuntu-desktop"):
-        boot = (repo_root / "images" / image_name / "boot").read_text()
-        dockerfile = (repo_root / "images" / image_name / "Dockerfile").read_text()
+        docker_dir = repo_root / "packages" / "contrib" / f"quicksand-{image_name}" / "docker"
+        boot = (docker_dir / "boot").read_text()
+        dockerfile = (docker_dir / "Dockerfile").read_text()
         assert 'xauth -f "$XAUTH_FILE" source -' in boot
         assert 'xauth -f "$XAUTH_FILE" add' not in boot
         assert 'grep -q "$COOKIE"' not in boot

@@ -50,7 +50,7 @@ class TestUbuntuSandbox:
         sandbox = UbuntuSandbox()
         assert isinstance(sandbox, Sandbox)
         assert sandbox.config is not None
-        assert sandbox.config.image == "ubuntu"
+        assert sandbox.config.image == "pypi://quicksand-ubuntu"
 
     def test_creates_sandbox_with_custom_kwargs(self):
         """Test that UbuntuSandbox accepts custom kwargs."""
@@ -74,3 +74,67 @@ class TestUbuntuSandbox:
             async with sandbox:
                 mock_start.assert_called_once()
             mock_stop.assert_called_once()
+
+
+class TestSymmetricContribSandboxes:
+    """Tests for ghcr_image_ref, all 6 contrib Sandbox subclasses, and quicksand exports."""
+
+    @pytest.mark.parametrize(
+        ("version", "expected_tag"),
+        [
+            ("0.6.0", "0.6.0"),
+            ("0.6.0a1", "0.6.0a1"),
+            ("0.6.0rc2", "0.6.0rc2"),
+            ("0.6.0.post1", "0.6.0.post1"),
+            ("0.6.0.dev0", "latest"),
+            ("0.6.0+local", "latest"),
+            ("0.0.0", "latest"),
+            ("", "latest"),
+        ],
+    )
+    def test_ghcr_image_ref_version_pinning(self, version, expected_tag):
+        from quicksand_core import ghcr_image_ref
+
+        expected = f"ghcr.io/microsoft/quicksand/agent:{expected_tag}"
+        assert ghcr_image_ref("agent", version) == expected
+
+    def test_all_six_contrib_sandboxes_and_reexports(self):
+        import quicksand
+        from quicksand_agent import AgentSandbox
+        from quicksand_alpine import AlpineSandbox
+        from quicksand_alpine_desktop import AlpineDesktopSandbox
+        from quicksand_core import NetworkMode
+        from quicksand_cua import CuaSandbox
+        from quicksand_ubuntu import UbuntuSandbox
+        from quicksand_ubuntu_desktop import UbuntuDesktopSandbox
+
+        assert quicksand.AlpineSandbox is AlpineSandbox
+        assert quicksand.UbuntuSandbox is UbuntuSandbox
+        assert quicksand.AlpineDesktopSandbox is AlpineDesktopSandbox
+        assert quicksand.UbuntuDesktopSandbox is UbuntuDesktopSandbox
+        assert quicksand.AgentSandbox is AgentSandbox
+        assert quicksand.CuaSandbox is CuaSandbox
+
+        assert AlpineSandbox().config.image == "pypi://quicksand-alpine"
+        assert UbuntuSandbox().config.image == "pypi://quicksand-ubuntu"
+
+        alpine_desk = AlpineDesktopSandbox()
+        assert alpine_desk.config.image.startswith("ghcr.io/microsoft/quicksand/alpine-desktop:")
+        assert alpine_desk.config.enable_display is True
+        assert alpine_desk.config.memory == "1G"
+
+        ubuntu_desk = UbuntuDesktopSandbox()
+        assert ubuntu_desk.config.image.startswith("ghcr.io/microsoft/quicksand/ubuntu-desktop:")
+        assert ubuntu_desk.config.enable_display is True
+        assert ubuntu_desk.config.memory == "1G"
+
+        agent = AgentSandbox()
+        assert agent.config.image.startswith("ghcr.io/microsoft/quicksand/agent:")
+        assert agent.config.network_mode == NetworkMode.MOUNTS_ONLY
+
+        cua = CuaSandbox()
+        assert cua.config.image.startswith("ghcr.io/microsoft/quicksand/cua:")
+        assert cua.config.network_mode == NetworkMode.MOUNTS_ONLY
+
+        # Explicit image= override works on GHCR sandboxes too
+        assert AgentSandbox(image="custom:latest").config.image == "custom:latest"

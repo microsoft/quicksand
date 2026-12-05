@@ -34,19 +34,16 @@ ALIASES: dict[str, list[str]] = {
     "qemu": ["quicksand-qemu"],
     "ubuntu": ["quicksand-ubuntu"],
     "alpine": ["quicksand-alpine"],
+    "desktop": ["quicksand-alpine-desktop"],
+    "alpine-desktop": ["quicksand-alpine-desktop"],
+    "ubuntu-desktop": ["quicksand-ubuntu-desktop"],
+    "agent": ["quicksand-agent"],
+    "cua": ["quicksand-cua"],
     "kernel": ["quicksand-kernel"],
     "dev": [
         "quicksand-image-tools",
         "quicksand-kernel",
     ],
-}
-
-# Larger (>100 MB) environments that moved from Python wheels to GHCR OCI images.
-RETIRED_OCI_ALIASES: dict[str, str] = {
-    "alpine-desktop": "ghcr.io/microsoft/quicksand/alpine-desktop",
-    "ubuntu-desktop": "ghcr.io/microsoft/quicksand/ubuntu-desktop",
-    "agent": "ghcr.io/microsoft/quicksand/agent",
-    "cua": "ghcr.io/microsoft/quicksand/cua",
 }
 
 
@@ -61,12 +58,6 @@ def _expand_requirement(raw: str) -> list[Requirement]:
     """
     req = Requirement(raw)
     canonical = canonicalize_name(req.name)
-    if canonical in RETIRED_OCI_ALIASES:
-        oci_ref = RETIRED_OCI_ALIASES[canonical]
-        raise ValueError(
-            f"'{req.name}' is no longer distributed as a Python wheel. "
-            f'Use it directly as an OCI image without installing: Sandbox(image="{oci_ref}")'
-        )
     mapped = ALIASES.get(canonical)
     if mapped is None:
         return [req]

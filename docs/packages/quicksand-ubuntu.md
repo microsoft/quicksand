@@ -42,12 +42,12 @@ async with UbuntuSandbox(memory="2G", cpus=4) as sb:
     result = await sb.execute("uname -a")
 ```
 
-Or using `Sandbox` directly:
+Or using `Sandbox` directly with an explicit `pypi://` reference:
 
 ```python
 from quicksand import Sandbox
 
-async with Sandbox(image="ubuntu", memory="2G", cpus=4) as sb:
+async with Sandbox(image="pypi://quicksand-ubuntu", memory="2G", cpus=4) as sb:
     result = await sb.execute("uname -a")
 ```
 

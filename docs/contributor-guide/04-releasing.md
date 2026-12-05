@@ -40,18 +40,21 @@ PyPI's 100 MB limit and publish directly to PyPI. `uvr_hooks.py` logs built whee
 sizes and fails the build before release publication if any wheel reaches PyPI's
 100 MiB limit.
 
-Larger (>100 MB) environments (`alpine-desktop`, `ubuntu-desktop`, `agent`, and
-`cua`) live under `images/` and are published as multi-arch (`linux/amd64`,
-`linux/arm64`) OCI images to `ghcr.io/microsoft/quicksand/<name>` by the
-`plan-oci`, `build-oci`, and `publish-oci` jobs in `.github/workflows/release.yml`
-via `scripts/ci/build_oci_image.py`. `uvr_hooks.py` automatically skips
-`publish-oci` unless `quick-sandbox` is in the release plan or files under
-`images/` (or the OCI build/trust scripts) changed since the last reachable
-`oci-images/sha-*` marker tag. To publish image-only changes without releasing
-any Python package, dispatch `.github/workflows/oci-images.yml` (`gh workflow
-run oci-images.yml`). Both workflows verify anonymous pull access before
-recording the `oci-images/sha-*` marker tag; on first publication of a new GHCR
-package, ensure its visibility is set to Public in GitHub Package Settings.
+Larger (>100 MB) environments (`quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`,
+`quicksand-agent`, and `quicksand-cua`) live under `packages/contrib/` with their
+Dockerfiles under `docker/`. Each ships a pure-Python wrapper wheel to PyPI and
+publishes its matching multi-arch (`linux/amd64`, `linux/arm64`) OCI image to
+`ghcr.io/microsoft/quicksand/<name>:<version>` (plus `sha-<7>` and, on stable
+releases, `latest`) via the `plan-oci`, `build-oci`, and `publish-oci` jobs in
+`.github/workflows/release.yml` and `scripts/ci/build_oci_image.py`. Only the
+GHCR-backed packages included in the release plan are built and pushed;
+`uvr_hooks.py` skips the OCI jobs entirely when none of those four packages are
+releasing. To publish image-only builds without releasing a Python package,
+dispatch `.github/workflows/oci-images.yml` (`gh workflow run oci-images.yml`).
+Both workflows verify anonymous pull access before recording the per-image
+`oci-images/<name>/sha-*` (or dispatch `oci-images/sha-*`) marker tag; on first
+publication of a new GHCR package, ensure its visibility is set to Public in
+GitHub Package Settings.
 
 Build jobs use uv 0.13.4 and install `quick-sandbox`, its extras, and the explicit
 `dev` group containing the release CLI.

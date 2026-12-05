@@ -48,31 +48,32 @@ class TestExpandRequirement:
             assert ">=0.3" in str(r.specifier)
 
     @pytest.mark.parametrize(
-        ("retired", "expected_ref"),
+        ("alias", "expected_req"),
         [
-            ("agent", "ghcr.io/microsoft/quicksand/agent"),
-            ("Agent", "ghcr.io/microsoft/quicksand/agent"),
-            ("cua==0.4.0", "ghcr.io/microsoft/quicksand/cua"),
-            ("CuA", "ghcr.io/microsoft/quicksand/cua"),
-            ("alpine-desktop", "ghcr.io/microsoft/quicksand/alpine-desktop"),
-            ("ALPINE_DESKTOP", "ghcr.io/microsoft/quicksand/alpine-desktop"),
-            ("ubuntu-desktop", "ghcr.io/microsoft/quicksand/ubuntu-desktop"),
-            ("Ubuntu.Desktop", "ghcr.io/microsoft/quicksand/ubuntu-desktop"),
+            ("agent", "quicksand-agent"),
+            ("Agent", "quicksand-agent"),
+            ("cua==0.5.0", "quicksand-cua==0.5.0"),
+            ("CuA", "quicksand-cua"),
+            ("desktop", "quicksand-alpine-desktop"),
+            ("alpine-desktop", "quicksand-alpine-desktop"),
+            ("ALPINE_DESKTOP", "quicksand-alpine-desktop"),
+            ("ubuntu-desktop", "quicksand-ubuntu-desktop"),
+            ("Ubuntu.Desktop", "quicksand-ubuntu-desktop"),
         ],
     )
-    def test_retired_oci_aliases_raise_actionable_error(self, retired, expected_ref):
-        with pytest.raises(ValueError, match=expected_ref):
-            _expand_requirement(retired)
+    def test_contrib_sandbox_aliases_expand_to_packages(self, alias, expected_req):
+        out = _expand_requirement(alias)
+        assert [str(r) for r in out] == [expected_req]
 
-    def test_explicit_legacy_package_name_still_passes_through(self):
-        out = _expand_requirement("quicksand-agent==0.4.0")
-        assert [str(r) for r in out] == ["quicksand-agent==0.4.0"]
+    def test_explicit_package_name_passes_through(self):
+        out = _expand_requirement("quicksand-agent==0.6.0")
+        assert [str(r) for r in out] == ["quicksand-agent==0.6.0"]
 
     def test_active_aliases_canonicalize_case(self):
         assert [str(r) for r in _expand_requirement("QEMU==0.5.9")] == ["quicksand-qemu==0.5.9"]
 
 
-class TestUninstallLegacyAliases:
+class TestUninstallAliases:
     @pytest.mark.parametrize(
         ("alias", "expected_pkg"),
         [
@@ -80,13 +81,14 @@ class TestUninstallLegacyAliases:
             ("Agent", "quicksand-agent"),
             ("cua", "quicksand-cua"),
             ("CuA", "quicksand-cua"),
+            ("desktop", "quicksand-alpine-desktop"),
             ("alpine-desktop", "quicksand-alpine-desktop"),
             ("ALPINE_DESKTOP", "quicksand-alpine-desktop"),
             ("ubuntu-desktop", "quicksand-ubuntu-desktop"),
             ("Ubuntu.Desktop", "quicksand-ubuntu-desktop"),
         ],
     )
-    def test_uninstall_resolves_legacy_aliases(self, alias, expected_pkg):
+    def test_uninstall_resolves_aliases(self, alias, expected_pkg):
         from quicksand.cli.uninstall import _resolve
 
         assert _resolve([alias]) == [expected_pkg]

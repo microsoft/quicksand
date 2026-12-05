@@ -6,6 +6,17 @@ Desktop sandboxes give agents a full graphical Linux environment. This includes 
 
 ## Setup
 
+Use `UbuntuDesktopSandbox` or `AlpineDesktopSandbox` (from `pip install 'quick-sandbox[ubuntu-desktop]'` or `quick-sandbox[alpine-desktop]`):
+
+```python
+from quicksand import UbuntuDesktopSandbox
+
+async with UbuntuDesktopSandbox() as sb:
+    await sb.screenshot("screen.png")
+```
+
+Or pass the GHCR image directly to `Sandbox` with `enable_display=True`:
+
 ```python
 async with Sandbox(
     image="ghcr.io/microsoft/quicksand/ubuntu-desktop",  # or alpine-desktop
@@ -14,7 +25,7 @@ async with Sandbox(
     await sb.screenshot("screen.png")
 ```
 
-Both a desktop image and `enable_display=True` are needed. Headless images (`"ubuntu"`, `"alpine"`) don't have a desktop environment installed.
+Both a desktop image and `enable_display=True` are needed (`UbuntuDesktopSandbox` and `AlpineDesktopSandbox` enable `enable_display=True` and `memory="1G"` by default). Headless images don't have a desktop environment installed.
 
 ## Screenshots
 

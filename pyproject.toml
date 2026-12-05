@@ -24,13 +24,17 @@ workflow-version = "0.40.0"
 
 [tool.uvr.runners]
 quick-sandbox = [["ubuntu-24.04"]]
+quicksand-agent = [["ubuntu-24.04"]]
 quicksand-alpine = [["ubuntu-24.04"], ["ubuntu-24.04-arm"]]
+quicksand-alpine-desktop = [["ubuntu-24.04"]]
 quicksand-core = [["ubuntu-24.04"]]
+quicksand-cua = [["ubuntu-24.04"]]
 quicksand-image-tools = [["ubuntu-24.04"]]
 quicksand-kernel = [["ubuntu-24.04"], ["ubuntu-24.04-arm"]]
 quicksand-qemu = [["windows-2025"], ["ubuntu-24.04"], ["macos-15"], ["ubuntu-24.04-arm"], ["windows-11-arm"]]
 quicksand-smb = [["ubuntu-24.04"]]
 quicksand-ubuntu = [["ubuntu-24.04"], ["ubuntu-24.04-arm"]]
+quicksand-ubuntu-desktop = [["ubuntu-24.04"]]
 quicksand-build-tools = [["ubuntu-24.04"]]
 
 [tool.uvr.publish]
@@ -45,7 +49,11 @@ quicksand-core = { workspace = true }
 quicksand-qemu = { workspace = true }
 quicksand-image-tools = { workspace = true }
 quicksand-ubuntu = { workspace = true }
+quicksand-ubuntu-desktop = { workspace = true }
 quicksand-alpine = { workspace = true }
+quicksand-alpine-desktop = { workspace = true }
+quicksand-agent = { workspace = true }
+quicksand-cua = { workspace = true }
 quicksand-kernel = { workspace = true }
 quicksand-build-tools = { workspace = true }
 quicksand-smb = { workspace = true }

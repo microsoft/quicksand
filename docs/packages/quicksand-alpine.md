@@ -52,12 +52,12 @@ async with AlpineSandbox(memory="512M", cpus=2) as sb:
     result = await sb.execute("uname -a")
 ```
 
-Or using `Sandbox` directly:
+Or using `Sandbox` directly with an explicit `pypi://` reference:
 
 ```python
 from quicksand import Sandbox
 
-async with Sandbox(image="alpine", memory="512M", cpus=2) as sb:
+async with Sandbox(image="pypi://quicksand-alpine", memory="512M", cpus=2) as sb:
     result = await sb.execute("uname -a")
 ```
 

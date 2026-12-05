@@ -4,7 +4,7 @@
 # Ubuntu 24.04 rootfs with Python 3.12, uv, Playwright, Chromium, Xvfb,
 # x11vnc, and noVNC. Booted with quicksand-kernel; /etc/quicksand/boot starts
 # Xvfb, x11vnc, Chromium, and noVNC at VM boot.
-# Note: keep base Ubuntu/Python security pins in sync with quicksand-ubuntu and images/agent.
+# Note: keep base Ubuntu/Python security pins in sync with quicksand-ubuntu and quicksand-agent.
 
 FROM ubuntu:24.04
 
@@ -69,7 +69,7 @@ RUN find /opt/python/bin -maxdepth 1 \( -type f -o -type l \) -executable \
     && rm -rf /opt/playwright/chromium_headless_shell-* \
     && rm -f /usr/lib/*/libvulkan_*.so* /usr/lib/*/libnode.so*
 
-# Staged at build time by scripts/ci/build_oci_image.py via browser_trust (not checked into images/).
+# Staged at build time by scripts/ci/build_oci_image.py via browser_trust (not checked into docker/).
 COPY quicksand-ca-distrust.json /etc/opt/chrome_for_testing/policies/managed/quicksand-ca-distrust.json
 COPY boot /etc/quicksand/boot
 RUN chmod 0644 /etc/opt/chrome_for_testing/policies/managed/quicksand-ca-distrust.json \

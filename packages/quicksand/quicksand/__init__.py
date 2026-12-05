@@ -22,10 +22,14 @@ Or with a pre-built PyPI image (downloaded and cached automatically, or pre-inst
         result = await sb.execute("cat /etc/os-release")
 
 Install extras:
-    pip install quick-sandbox            # Bundled QEMU + shared kernel (boots any OCI image)
-    pip install 'quick-sandbox[alpine]'  # Add bundled Alpine image (~8 MB wheel, fastest boot)
-    pip install 'quick-sandbox[ubuntu]'  # Add bundled Ubuntu image (~48 MB wheel)
-    pip install 'quick-sandbox[dev]'     # Build custom Dockerfiles and scaffold image packages
+    pip install quick-sandbox                   # Bundled QEMU + shared kernel (boots any OCI image)
+    pip install 'quick-sandbox[alpine]'         # Bundled Alpine image (~8 MB wheel, fastest boot)
+    pip install 'quick-sandbox[ubuntu]'         # Bundled Ubuntu image (~48 MB wheel)
+    pip install 'quick-sandbox[alpine-desktop]' # Alpine Xfce4 + Chromium desktop (GHCR-backed)
+    pip install 'quick-sandbox[ubuntu-desktop]' # Ubuntu Xfce4 + Firefox desktop (GHCR)
+    pip install 'quick-sandbox[agent]'          # Python 3.12 AI agent sandbox (GHCR)
+    pip install 'quick-sandbox[cua]'            # Playwright + Chromium browser sandbox (GHCR)
+    pip install 'quick-sandbox[dev]'            # Build custom Dockerfiles and scaffold packages
 """
 
 # Re-export everything from quicksand-core
@@ -102,6 +106,26 @@ try:
 except ImportError:
     AlpineSandbox = _MissingOptionalSandbox("alpine", "AlpineSandbox")  # type: ignore[misc, assignment]  # ty: ignore[invalid-assignment]
 
+try:
+    from quicksand_alpine_desktop import AlpineDesktopSandbox
+except ImportError:
+    AlpineDesktopSandbox = _MissingOptionalSandbox("alpine-desktop", "AlpineDesktopSandbox")  # type: ignore[misc, assignment]  # ty: ignore[invalid-assignment]
+
+try:
+    from quicksand_ubuntu_desktop import UbuntuDesktopSandbox
+except ImportError:
+    UbuntuDesktopSandbox = _MissingOptionalSandbox("ubuntu-desktop", "UbuntuDesktopSandbox")  # type: ignore[misc, assignment]  # ty: ignore[invalid-assignment]
+
+try:
+    from quicksand_agent import AgentSandbox
+except ImportError:
+    AgentSandbox = _MissingOptionalSandbox("agent", "AgentSandbox")  # type: ignore[misc, assignment]  # ty: ignore[invalid-assignment]
+
+try:
+    from quicksand_cua import CuaSandbox
+except ImportError:
+    CuaSandbox = _MissingOptionalSandbox("cua", "CuaSandbox")  # type: ignore[misc, assignment]  # ty: ignore[invalid-assignment]
+
 __all__ = [  # noqa: RUF022
     # Core
     "Sandbox",
@@ -153,10 +177,13 @@ __all__ = [  # noqa: RUF022
     "OS",
     # Install API
     "install",
-    # Ubuntu extras (available with quicksand[ubuntu])
+    # Optional sandbox extras
     "UbuntuSandbox",
-    # Alpine extras (available with quicksand[alpine])
     "AlpineSandbox",
+    "AlpineDesktopSandbox",
+    "UbuntuDesktopSandbox",
+    "AgentSandbox",
+    "CuaSandbox",
 ]
 
 try:

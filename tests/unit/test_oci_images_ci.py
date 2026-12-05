@@ -60,7 +60,8 @@ def test_stage_context_normalizes_boot_crlf_and_executable_mode(tmp_path):
     (fake_src / "boot").write_bytes(b"#!/bin/sh\r\necho hi\r\n")
     fake_spec = build_oci_image.OciImageSpec(
         name="fake",
-        context_dir=fake_src,
+        package_name="quicksand-fake",
+        context_dir=str(fake_src),
         description="Fake test image",
     )
     with patch.dict(build_oci_image.OCI_IMAGES, {"fake": fake_spec}):
@@ -204,46 +205,109 @@ def _make_real_uvr_plan(releases: list[tuple[str, str]]) -> dict:
 
 
 @pytest.mark.parametrize(
-    ("releases", "sha", "expected_version", "expected_stable", "expected_tags"),
+    ("releases", "sha", "expected_plan"),
     [
         (
             [("quick-sandbox", "0.16.0")],
             "abcdef1234567890",
-            "0.16.0",
-            True,
-            ["0.16.0", "sha-abcdef1", "latest"],
+            [],
         ),
         (
-            [("quick-sandbox", "0.16.0a1")],
+            [("quicksand-agent", "0.6.0")],
             "abcdef1234567890",
-            "0.16.0a1",
-            False,
-            ["0.16.0a1", "sha-abcdef1"],
+            [
+                {
+                    "name": "agent",
+                    "package_name": "quicksand-agent",
+                    "version": "0.6.0",
+                    "is_stable": True,
+                    "tags": ["0.6.0", "sha-abcdef1", "latest"],
+                }
+            ],
         ),
         (
-            [("quicksand-core", "0.17.0")],
-            "1234567890abcdef",
-            "sha-1234567",
-            True,
-            ["sha-1234567", "latest"],
+            [("quicksand-agent", "0.6.0"), ("quicksand-cua", "0.5.0a1")],
+            "abcdef1234567890",
+            [
+                {
+                    "name": "agent",
+                    "package_name": "quicksand-agent",
+                    "version": "0.6.0",
+                    "is_stable": True,
+                    "tags": ["0.6.0", "sha-abcdef1", "latest"],
+                },
+                {
+                    "name": "cua",
+                    "package_name": "quicksand-cua",
+                    "version": "0.5.0a1",
+                    "is_stable": False,
+                    "tags": ["0.5.0a1", "sha-abcdef1"],
+                },
+            ],
         ),
         (
-            [("quicksand-core", "0.17.0.dev0")],
+            [("quicksand-alpine-desktop", "0.11.0.dev0")],
             "1234567890abcdef",
-            "sha-1234567",
-            False,
-            ["sha-1234567"],
+            [
+                {
+                    "name": "alpine-desktop",
+                    "package_name": "quicksand-alpine-desktop",
+                    "version": "0.11.0.dev0",
+                    "is_stable": False,
+                    "tags": ["0.11.0.dev0", "sha-1234567"],
+                }
+            ],
         ),
     ],
 )
-def test_resolve_release_plan_from_real_uvr_plan(
-    releases, sha, expected_version, expected_stable, expected_tags
-):
+def test_resolve_release_plan_from_real_uvr_plan(releases, sha, expected_plan):
     plan = _make_real_uvr_plan(releases)
     resolved = build_oci_image.resolve_release_plan(plan, git_sha=sha)
-    assert resolved["version"] == expected_version
-    assert resolved["is_stable"] is expected_stable
-    assert resolved["tags"] == expected_tags
+    assert resolved["plan"] == expected_plan
+    assert resolved["has_images"] is bool(expected_plan)
+    assert resolved["images"] == [entry["name"] for entry in expected_plan]
+    expected_matrix = [
+        {"image": entry["name"], "arch": arch, "version": entry["version"]}
+        for entry in expected_plan
+        for arch in ("amd64", "arm64")
+    ]
+    assert resolved["matrix"] == {"include": expected_matrix}
+
+
+def test_merge_planned_images_uses_per_image_tags(tmp_path):
+    for name in ("agent", "cua"):
+        (tmp_path / f"{name}-amd64.digest").write_text("sha256:" + "1" * 64 + "\n")
+        (tmp_path / f"{name}-arm64.digest").write_text("sha256:" + "2" * 64 + "\n")
+    plan = [
+        {
+            "name": "agent",
+            "package_name": "quicksand-agent",
+            "version": "0.6.0",
+            "is_stable": True,
+            "tags": ["0.6.0", "sha-abc1234", "latest"],
+        },
+        {
+            "name": "cua",
+            "package_name": "quicksand-cua",
+            "version": "0.5.0a1",
+            "is_stable": False,
+            "tags": ["0.5.0a1", "sha-abc1234"],
+        },
+    ]
+    with patch.object(build_oci_image.subprocess, "run") as mock_run:
+        published = build_oci_image.merge_planned_images(
+            plan=plan,
+            digest_dir=tmp_path,
+            registry="ghcr.io/microsoft/quicksand",
+        )
+    assert published == [
+        "ghcr.io/microsoft/quicksand/agent:0.6.0",
+        "ghcr.io/microsoft/quicksand/agent:sha-abc1234",
+        "ghcr.io/microsoft/quicksand/agent:latest",
+        "ghcr.io/microsoft/quicksand/cua:0.5.0a1",
+        "ghcr.io/microsoft/quicksand/cua:sha-abc1234",
+    ]
+    assert mock_run.call_count == 2
 
 
 def test_resolve_release_plan_rejects_malformed_release_or_sha():
@@ -596,15 +660,81 @@ def test_verify_public_images_checks_anonymous_manifest_access():
         build_oci_image.verify_public_images(names=["agent"], tag="sha-abcdef1")
 
 
-def test_oci_images_changed_requires_publish_when_no_oci_marker_exists():
+def test_oci_image_packages_match_uvr_hooks():
     import uvr_hooks
 
-    empty_tags = subprocess.CompletedProcess(["git"], 0, stdout="", stderr="")
-    with patch.object(uvr_hooks.subprocess, "run", return_value=empty_tags) as mock_run:
-        assert uvr_hooks._oci_images_changed(Path(".")) is True
-    assert mock_run.call_count == 1
-    assert "oci-images/sha-*" in mock_run.call_args.args[0]
-    assert "quick-sandbox/v*" not in mock_run.call_args.args[0]
+    assert set(build_oci_image.PACKAGE_TO_OCI_IMAGE) == uvr_hooks._OCI_IMAGE_PACKAGES
+
+
+def test_filter_release_plan_tags_guards_latest_per_image():
+    plan = [
+        {
+            "name": "agent",
+            "package_name": "quicksand-agent",
+            "version": "0.6.0",
+            "is_stable": True,
+            "tags": ["0.6.0", "sha-abc1234", "latest"],
+        },
+        {
+            "name": "cua",
+            "package_name": "quicksand-cua",
+            "version": "0.5.0",
+            "is_stable": True,
+            "tags": ["0.5.0", "sha-abc1234", "latest"],
+        },
+    ]
+
+    def _fake_filter(*, tags, sha_tag, names=None, **kwargs):
+        if names == ["agent"]:
+            return [t for t in tags if t != "latest"], False
+        return list(tags), True
+
+    with patch.object(build_oci_image, "filter_stale_latest_tags", side_effect=_fake_filter):
+        filtered, promoted = build_oci_image.filter_release_plan_tags(
+            plan=plan, sha_tag="sha-abc1234"
+        )
+
+    assert filtered[0]["tags"] == ["0.6.0", "sha-abc1234"]
+    assert filtered[1]["tags"] == ["0.5.0", "sha-abc1234", "latest"]
+    assert promoted == ["cua"]
+
+
+def test_verify_planned_images_checks_each_planned_image_version_tag():
+    plan = [
+        {
+            "name": "agent",
+            "package_name": "quicksand-agent",
+            "version": "0.6.0",
+            "is_stable": True,
+            "tags": ["0.6.0", "sha-abc1234", "latest"],
+        },
+        {
+            "name": "cua",
+            "package_name": "quicksand-cua",
+            "version": "0.5.0a1",
+            "is_stable": False,
+            "tags": ["0.5.0a1", "sha-abc1234"],
+        },
+    ]
+    calls: list[tuple[list[str], str, str]] = []
+
+    def _fake_verify(*, names, tag, registry, timeout=30.0):
+        calls.append((list(names), tag, registry))
+        return [f"{registry}/{names[0]}:{tag}"]
+
+    with patch.object(build_oci_image, "verify_public_images", side_effect=_fake_verify):
+        verified = build_oci_image.verify_planned_images(
+            plan=plan, registry="ghcr.io/microsoft/quicksand"
+        )
+
+    assert calls == [
+        (["agent"], "0.6.0", "ghcr.io/microsoft/quicksand"),
+        (["cua"], "0.5.0a1", "ghcr.io/microsoft/quicksand"),
+    ]
+    assert verified == [
+        "ghcr.io/microsoft/quicksand/agent:0.6.0",
+        "ghcr.io/microsoft/quicksand/cua:0.5.0a1",
+    ]
 
 
 def test_shipped_oci_dockerfiles_declare_min_disk_size_label():
@@ -2230,14 +2360,19 @@ def test_desktop_dockerfiles_opt_in_to_desktop_readiness():
 
 
 @pytest.mark.parametrize(
-    ("released", "oci_changed", "expect_skip"),
+    ("released", "expect_skip"),
     [
-        (["quick-sandbox"], False, False),
-        (["quicksand-smb"], True, False),
-        (["quicksand-smb"], False, True),
+        (["quick-sandbox"], True),
+        (["quicksand-smb"], True),
+        (["quicksand-alpine"], True),
+        (["quicksand-agent"], False),
+        (["quicksand-cua"], False),
+        (["quicksand-alpine-desktop"], False),
+        (["quicksand-ubuntu-desktop"], False),
+        (["quick-sandbox", "quicksand-agent"], False),
     ],
 )
-def test_post_plan_skips_oci_jobs_unless_needed(released, oci_changed, expect_skip):
+def test_post_plan_skips_oci_jobs_unless_needed(released, expect_skip):
     import uvr_hooks
 
     fake_plan = MagicMock()
@@ -2246,8 +2381,7 @@ def test_post_plan_skips_oci_jobs_unless_needed(released, oci_changed, expect_sk
     fake_plan.jobs = []
     fake_plan.model_copy.side_effect = lambda *, update: fake_plan
 
-    with patch.object(uvr_hooks, "_oci_images_changed", return_value=oci_changed):
-        plan = uvr_hooks.Hooks().post_plan(Path("."), "release", fake_plan)
+    plan = uvr_hooks.Hooks().post_plan(Path("."), "release", fake_plan)
 
     for job in ("plan-oci", "build-oci", "publish-oci"):
         assert (job in plan.skip) is expect_skip
