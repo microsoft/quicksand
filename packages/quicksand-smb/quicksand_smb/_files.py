@@ -538,10 +538,6 @@ def handle_create(
     can_write_attributes = (not share_readonly) and (explicit_write_attributes or has_max_allowed)
     if delete_on_close and not can_delete:
         return build_error_response(req.header, STATUS_ACCESS_DENIED)
-    if create_disposition in (FILE_OVERWRITE, FILE_OVERWRITE_IF) and not can_write:
-        return build_error_response(req.header, STATUS_ACCESS_DENIED)
-    if create_disposition == FILE_SUPERSEDE and not (can_write or can_delete):
-        return build_error_response(req.header, STATUS_ACCESS_DENIED)
 
     try:
         target_st: os.stat_result | None = os.stat(str(target))
@@ -574,11 +570,29 @@ def handle_create(
     if len(handles.handles) >= handles.max_handles:
         return build_error_response(req.header, STATUS_TOO_MANY_OPENED_FILES)
 
-    # Check existence preconditions before acquiring FD slots or mutating disk.
+    # Check existence and overwrite/supersede preconditions before acquiring FD
+    # slots or mutating disk. Per MS-FSA, FILE_OVERWRITE_IF and FILE_SUPERSEDE on
+    # an absent target perform a create rather than an overwrite.
     if create_disposition in (FILE_OPEN, FILE_OVERWRITE) and not target_exists:
         return build_error_response(req.header, STATUS_OBJECT_NAME_NOT_FOUND)
     if create_disposition == FILE_CREATE and target_exists:
         return build_error_response(req.header, STATUS_OBJECT_NAME_COLLISION)
+    if (
+        target_exists
+        and create_disposition in (FILE_OVERWRITE, FILE_OVERWRITE_IF)
+        and not can_write
+    ):
+        return build_error_response(req.header, STATUS_ACCESS_DENIED)
+    if target_exists and create_disposition == FILE_SUPERSEDE and not (can_write or can_delete):
+        return build_error_response(req.header, STATUS_ACCESS_DENIED)
+
+    # When creating via FILE_OVERWRITE_IF / FILE_SUPERSEDE without rights to
+    # overwrite/supersede an existing target, force an atomic exclusive create
+    # (O_CREAT | O_EXCL, no truncate) so a concurrent creator fails with
+    # STATUS_ACCESS_DENIED instead of unauthorized truncation.
+    exclusive_create_only = (create_disposition == FILE_OVERWRITE_IF and not can_write) or (
+        create_disposition == FILE_SUPERSEDE and not (can_write or can_delete)
+    )
 
     want_dir = target_is_dir or (
         not target_exists
@@ -601,7 +615,7 @@ def handle_create(
         if want_dir:
             try:
                 if not target_exists:
-                    if create_disposition == FILE_CREATE:
+                    if create_disposition == FILE_CREATE or exclusive_create_only:
                         target.mkdir(parents=False, exist_ok=False)
                     else:
                         target.mkdir(parents=False, exist_ok=True)
@@ -611,7 +625,10 @@ def handle_create(
             except PermissionError:
                 return build_error_response(req.header, STATUS_ACCESS_DENIED)
             except FileExistsError:
-                return build_error_response(req.header, STATUS_OBJECT_NAME_COLLISION)
+                return build_error_response(
+                    req.header,
+                    STATUS_ACCESS_DENIED if exclusive_create_only else STATUS_OBJECT_NAME_COLLISION,
+                )
             except FileNotFoundError:
                 return build_error_response(req.header, STATUS_OBJECT_PATH_NOT_FOUND)
             except OSError as exc:
@@ -624,10 +641,9 @@ def handle_create(
             except OSError:
                 st = None
         else:
-            needs_truncate = create_disposition in (
-                FILE_OVERWRITE,
-                FILE_OVERWRITE_IF,
-                FILE_SUPERSEDE,
+            needs_truncate = (
+                create_disposition in (FILE_OVERWRITE, FILE_OVERWRITE_IF, FILE_SUPERSEDE)
+                and not exclusive_create_only
             )
             needs_read_fd = can_read or can_execute
             needs_write_fd = can_write or can_append or (not share_readonly and needs_truncate)
@@ -639,7 +655,7 @@ def handle_create(
                 access_flags = os.O_RDONLY
 
             create_flags = 0
-            if create_disposition == FILE_CREATE:
+            if create_disposition == FILE_CREATE or exclusive_create_only:
                 create_flags = os.O_CREAT | os.O_EXCL
                 action = FILE_CREATED
             elif create_disposition in (FILE_OPEN_IF, FILE_OVERWRITE_IF, FILE_SUPERSEDE):
@@ -780,7 +796,12 @@ def handle_create(
                 elif perm_denied or exc.errno == errno.EROFS:
                     return build_error_response(req.header, STATUS_ACCESS_DENIED)
                 elif isinstance(exc, FileExistsError):
-                    return build_error_response(req.header, STATUS_OBJECT_NAME_COLLISION)
+                    return build_error_response(
+                        req.header,
+                        STATUS_ACCESS_DENIED
+                        if exclusive_create_only
+                        else STATUS_OBJECT_NAME_COLLISION,
+                    )
                 elif isinstance(exc, FileNotFoundError):
                     if create_disposition == FILE_OPEN_IF and share_readonly:
                         return build_error_response(req.header, STATUS_ACCESS_DENIED)

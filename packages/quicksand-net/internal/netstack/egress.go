@@ -3282,6 +3282,14 @@ func proxyUDPFlow(guest, upstream net.Conn, idleTimeout time.Duration) {
 		poll = idleTimeout
 	}
 
+	var closeOnce sync.Once
+	closeBoth := func() {
+		closeOnce.Do(func() {
+			_ = guest.Close()
+			_ = upstream.Close()
+		})
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 	pump := func(dst, src net.Conn) {
@@ -3296,14 +3304,16 @@ func proxyUDPFlow(guest, upstream net.Conn, idleTimeout time.Duration) {
 						continue
 					}
 				}
-				_ = dst.Close()
+				closeBoth()
 				return
 			}
 			lastActivity.Store(int64(time.Since(start)))
+			_ = dst.SetWriteDeadline(time.Now().Add(idleTimeout))
 			if _, err := dst.Write(buf[:n]); err != nil {
-				_ = src.Close()
+				closeBoth()
 				return
 			}
+			lastActivity.Store(int64(time.Since(start)))
 		}
 	}
 	go pump(upstream, guest)

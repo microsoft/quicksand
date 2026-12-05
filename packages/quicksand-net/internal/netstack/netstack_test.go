@@ -11218,3 +11218,66 @@ func TestRound47Hardening(t *testing.T) {
 		}
 	})
 }
+
+func TestRound48Hardening(t *testing.T) {
+	t.Run("proxyUDPFlow_unblocks_stalled_single_direction_write_on_idle_timeout", func(t *testing.T) {
+		guestClient, guestSide := net.Pipe()
+		upstreamSide, upstreamPeer := net.Pipe()
+		defer guestClient.Close()
+		defer upstreamPeer.Close()
+
+		done := make(chan struct{})
+		go func() {
+			proxyUDPFlow(guestSide, upstreamSide, 120*time.Millisecond)
+			close(done)
+		}()
+
+		// Send one datagram from guest so guest->upstream blocks in upstreamSide.Write
+		// because upstreamPeer never reads it.
+		_ = guestClient.SetWriteDeadline(time.Now().Add(time.Second))
+		if _, err := guestClient.Write([]byte("stalled-dgram")); err != nil {
+			t.Fatalf("guestClient.Write: %v", err)
+		}
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("proxyUDPFlow hung when guest->upstream write blocked past idle timeout")
+		}
+	})
+
+	t.Run("proxyUDPFlow_unblocks_simultaneously_stalled_both_direction_writes", func(t *testing.T) {
+		guestClient, guestSide := net.Pipe()
+		upstreamSide, upstreamPeer := net.Pipe()
+		defer guestClient.Close()
+		defer upstreamPeer.Close()
+
+		done := make(chan struct{})
+		go func() {
+			proxyUDPFlow(guestSide, upstreamSide, 120*time.Millisecond)
+			close(done)
+		}()
+
+		// Send datagrams from BOTH peers simultaneously while neither peer reads,
+		// stalling both pump goroutines inside dst.Write at the same time.
+		var sendWG sync.WaitGroup
+		sendWG.Add(2)
+		go func() {
+			defer sendWG.Done()
+			_ = guestClient.SetWriteDeadline(time.Now().Add(time.Second))
+			_, _ = guestClient.Write([]byte("from-guest"))
+		}()
+		go func() {
+			defer sendWG.Done()
+			_ = upstreamPeer.SetWriteDeadline(time.Now().Add(time.Second))
+			_, _ = upstreamPeer.Write([]byte("from-upstream"))
+		}()
+		sendWG.Wait()
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("proxyUDPFlow hung when both UDP writers stalled simultaneously")
+		}
+	})
+}

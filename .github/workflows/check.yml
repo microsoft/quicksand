@@ -298,10 +298,10 @@ jobs:
               resolved = quicksand_alpine.image.resolve()
               print(f"Using published >=0.11.1 PyPI quicksand-alpine -> {resolved.chain[0]}")
           PY
-      - name: Run network policy and guest-forward VM integration tests
+      - name: Run network, mount, and guest-forward VM integration tests
         run: |
           uv run --no-project --python .venv-net-int pytest \
-            tests/integration/network/policy \
-            tests/integration/network/guest_forward \
+            tests/integration/network \
+            tests/integration/mounts \
             tests/integration/execution/test_network_default.py \
             -v --timeout=300

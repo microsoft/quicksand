@@ -7,6 +7,7 @@ import pytest_asyncio
 from quicksand import OS, Mount, NetworkPolicy, Sandbox, get_platform_config
 
 from tests.conftest import has_qemu
+from tests.integration.conftest import _skip_or_fail_live, get_vm_type
 
 
 @pytest_asyncio.fixture(scope="module")
@@ -16,7 +17,7 @@ async def shared_sandbox(real_image, real_kernel, integration_tmp_dir):
     All tests in this group share one sandbox with a readonly mount.
     """
     if not has_qemu():
-        pytest.skip("QEMU not installed")
+        _skip_or_fail_live("QEMU not installed")
 
     # Skip on Windows - SMB mounts require specific server configuration
     # that isn't available in CI environments
@@ -29,13 +30,15 @@ async def shared_sandbox(real_image, real_kernel, integration_tmp_dir):
     (mount_dir / "test.txt").write_text("host content")
 
     sandbox = Sandbox(
-        image="ubuntu",
+        image=get_vm_type(),
         mounts=[Mount(str(mount_dir), "/mnt/host", readonly=True)],
         network=NetworkPolicy.FULL,
     )
     await sandbox.start()
-    yield sandbox
-    await sandbox.stop()
+    try:
+        yield sandbox
+    finally:
+        await sandbox.stop()
 
 
 @pytest.fixture(scope="module")

@@ -3326,3 +3326,150 @@ class TestInProcessHardening:
         assert srv._socket_dir is None
         assert srv._socket_path is None
         assert srv._socket_identity is None
+
+    def test_overwrite_if_and_supersede_create_absent_file_without_overwrite_rights(self, tmp_path):
+        """FILE_OVERWRITE_IF / FILE_SUPERSEDE create absent files with read-only rights safely."""
+        from quicksand_smb._files import (
+            FILE_APPEND_DATA,
+            FILE_CREATED,
+            FILE_OVERWRITE_IF,
+            FILE_READ_DATA,
+            FILE_SUPERSEDE,
+            HandleManager,
+            OpenFileBudget,
+            handle_create,
+            handle_read,
+            handle_write,
+        )
+        from quicksand_smb._protocol import SMBRequest, parse_header
+        from quicksand_smb._query import (
+            FILE_END_OF_FILE_INFORMATION,
+            SMB2_0_INFO_FILE,
+            handle_set_info,
+        )
+        from quicksand_smb._status import STATUS_ACCESS_DENIED, STATUS_END_OF_FILE, STATUS_SUCCESS
+
+        hm = HandleManager(fd_budget=OpenFileBudget(limit=8))
+        shares = {"SHARE": {"host_path": str(tmp_path), "readonly": False}}
+        tree_map = {1: "SHARE"}
+
+        def _create(name: str, access: int, disposition: int) -> bytes:
+            nb = name.encode("utf-16-le")
+            hdr = _smb_header(Command.CREATE)
+            body = (
+                struct.pack(
+                    "<HBBIqQIIIIIHHII",
+                    57,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    access,
+                    0,
+                    7,
+                    disposition,
+                    0,
+                    64 + 56,
+                    len(nb),
+                    0,
+                    0,
+                )
+                + nb
+            )
+            return handle_create(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                tmp_path,
+                False,
+                hm,
+                1,
+            )
+
+        def _read(fid: bytes) -> int:
+            hdr = _smb_header(Command.READ)
+            body = struct.pack("<HBBIQ16sIIIHH", 49, 0, 0, 64, 0, fid, 0, 0, 0, 0, 0)
+            resp = handle_read(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                hm,
+            )
+            return struct.unpack_from("<I", resp, 8)[0]
+
+        def _write(fid: bytes, data: bytes) -> int:
+            hdr = _smb_header(Command.WRITE)
+            body = (
+                struct.pack("<HHIQ16sIIHHI", 49, 64 + 48, len(data), 0, fid, 0, 0, 0, 0, 0) + data
+            )
+            resp = handle_write(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                hm,
+            )
+            return struct.unpack_from("<I", resp, 8)[0]
+
+        def _set_eof(fid: bytes, size: int) -> int:
+            buf = struct.pack("<Q", size)
+            hdr = _smb_header(Command.SET_INFO)
+            body = (
+                struct.pack(
+                    "<HBBIHHI16s",
+                    33,
+                    SMB2_0_INFO_FILE,
+                    FILE_END_OF_FILE_INFORMATION,
+                    len(buf),
+                    64 + 32,
+                    0,
+                    0,
+                    fid,
+                )
+                + buf
+            )
+            resp = handle_set_info(
+                SMBRequest(header=parse_header(hdr), payload=body, raw=hdr + body),
+                hm,
+                shares,
+                tree_map,
+            )
+            return struct.unpack_from("<I", resp, 8)[0]
+
+        try:
+            # 1. Absent file + FILE_READ_DATA succeeds with FILE_CREATED and read-only handle.
+            for idx, disp in enumerate((FILE_OVERWRITE_IF, FILE_SUPERSEDE)):
+                name = f"new-ro-{idx}.txt"
+                resp = _create(name, FILE_READ_DATA, disp)
+                assert struct.unpack_from("<I", resp, 8)[0] == STATUS_SUCCESS
+                assert struct.unpack_from("<I", resp, 64 + 4)[0] == FILE_CREATED
+                fid = resp[64 + 64 : 64 + 80]
+                assert (tmp_path / name).read_bytes() == b""
+                assert _read(fid) == STATUS_END_OF_FILE
+                assert _write(fid, b"nope") == STATUS_ACCESS_DENIED
+                assert _set_eof(fid, 10) == STATUS_ACCESS_DENIED
+                assert (tmp_path / name).read_bytes() == b""
+
+            # 2. Absent file + FILE_APPEND_DATA with FILE_OVERWRITE_IF creates append-only handle.
+            resp_app = _create("new-app.txt", FILE_APPEND_DATA, FILE_OVERWRITE_IF)
+            assert struct.unpack_from("<I", resp_app, 8)[0] == STATUS_SUCCESS
+            assert struct.unpack_from("<I", resp_app, 64 + 4)[0] == FILE_CREATED
+            fid_app = resp_app[64 + 64 : 64 + 80]
+            assert _read(fid_app) == STATUS_ACCESS_DENIED
+            assert _write(fid_app, b"log-line") == STATUS_SUCCESS
+            assert _set_eof(fid_app, 0) == STATUS_ACCESS_DENIED
+            assert (tmp_path / "new-app.txt").read_bytes() == b"log-line"
+
+            # 3. Concurrent-creation race between stat() and os.open() must return
+            #    STATUS_ACCESS_DENIED and never truncate the concurrently created file.
+            real_open = os.open
+            for idx, disp in enumerate((FILE_OVERWRITE_IF, FILE_SUPERSEDE)):
+                race_target = tmp_path / f"race-{idx}.txt"
+
+                def _create_before_open(
+                    path: str, flags: int, mode: int = 0o777, target_file=race_target
+                ):
+                    target_file.write_bytes(b"concurrent-data")
+                    return real_open(path, flags, mode)
+
+                with patch("quicksand_smb._files.os.open", side_effect=_create_before_open):
+                    resp_race = _create(race_target.name, FILE_READ_DATA, disp)
+                assert struct.unpack_from("<I", resp_race, 8)[0] == STATUS_ACCESS_DENIED
+                assert race_target.read_bytes() == b"concurrent-data"
+        finally:
+            hm.close_all()
+        assert hm.fd_budget.in_use == 0
