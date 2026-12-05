@@ -3053,13 +3053,15 @@ class TestHostNetStackLive:
             # 12c. Crash-recovery start() + stop() cancelled before _start_impl()
             #      takes its first step: if stop() cancels boot_task and is then
             #      cancelled itself at await asyncio.wait({boot_task}), start() must
-            #      still tear down pre-existing host resources (real SMB listener +
-            #      live sidecar) before raising RuntimeError("Sandbox was stopped...").
-            def _run_crash_recovery_prestart_stop_cancelled() -> tuple[
-                bool, bool, bool, bool, object, object, object, bool, bool
-            ]:
+            #      finish tearing down pre-existing host resources (real SMB listener
+            #      + live sidecar) BEFORE raising RuntimeError("Sandbox was stopped..."),
+            #      even when the caller carries a pre-existing nonzero cancelling() count.
+            def _run_crash_recovery_prestart_stop_cancelled(
+                *, stale_cancelling_count: bool = False
+            ) -> tuple[bool, bool, bool, int, bool, bool, object, object, object, bool, bool]:
+                tag = "stale" if stale_cancelling_count else "clean"
                 stack12c = HostNetStack(
-                    NetworkPolicy.MOUNTS_ONLY, tmp_path / "work12c", binary_path=binary
+                    NetworkPolicy.MOUNTS_ONLY, tmp_path / f"work12c_{tag}", binary_path=binary
                 )
                 stack12c.start()
                 smb12c = QuicksandSMBTCPServer()
@@ -3069,14 +3071,54 @@ class TestHostNetStackLive:
                 sb12c._process_manager = _FakePM(running=False)  # type: ignore[assignment]
                 sb12c._smb_server = smb12c
                 sb12c._netstack = stack12c
+                orig_cleanup12c = sb12c._cleanup
+                cleanup_calls12c = 0
+                starter_pending_during_cleanup = False
                 start_err_matched = False
                 stopper_cancelled = False
+                smb_still_accepting = True
+                stack_still_running = True
+                snap_boot_task: object = object()
+                snap_stop_task: object = object()
+                snap_inline_evt: object = object()
+                snap_starting = True
+                snap_stopping = True
 
                 async def _main() -> None:
+                    nonlocal cleanup_calls12c, starter_pending_during_cleanup
                     nonlocal start_err_matched, stopper_cancelled
-                    starter = asyncio.create_task(sb12c.start())
+                    nonlocal smb_still_accepting, stack_still_running
+                    nonlocal snap_boot_task, snap_stop_task, snap_inline_evt
+                    nonlocal snap_starting, snap_stopping
+                    cleanup_entered = asyncio.Event()
+                    cleanup_release = asyncio.Event()
+
+                    async def _gated_cleanup() -> None:
+                        nonlocal cleanup_calls12c
+                        cleanup_calls12c += 1
+                        cleanup_entered.set()
+                        await cleanup_release.wait()
+                        await orig_cleanup12c()
+
+                    sb12c._cleanup = _gated_cleanup  # type: ignore[method-assign]
+
+                    async def _run_start() -> None:
+                        if stale_cancelling_count:
+                            cur = asyncio.current_task()
+                            assert cur is not None
+                            cur.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await asyncio.sleep(0)
+                            assert cur.cancelling() > 0
+                        await sb12c.start()
+
+                    starter = asyncio.create_task(_run_start())
+                    if stale_cancelling_count:
+                        # Advance _run_start() so its absorbed cancellation wakes up
+                        # right before stopper runs on the next tick.
+                        await asyncio.sleep(0)
                     stopper = asyncio.create_task(sb12c.stop())
-                    # Yield once: starter creates boot_task and suspends on shield,
+                    # Yield once: starter creates boot_task and suspends on wait(),
                     # stopper cancels boot_task before _start_impl() enters step 1
                     # and suspends on await asyncio.wait({boot_task}).
                     await asyncio.sleep(0)
@@ -3085,55 +3127,80 @@ class TestHostNetStackLive:
                         await stopper
                     except asyncio.CancelledError:
                         stopper_cancelled = True
+
+                    # Cleanup must be running now and starter MUST remain pending
+                    # until cleanup completes (proving start() joins teardown).
+                    await asyncio.wait_for(cleanup_entered.wait(), timeout=2.0)
+                    await asyncio.sleep(0)
+                    starter_pending_during_cleanup = not starter.done()
+                    cleanup_release.set()
+
                     try:
                         await starter
                     except RuntimeError as exc:
                         start_err_matched = "Sandbox was stopped during start()" in str(exc)
 
-                try:
-                    asyncio.run(_main())
-                    smb_still_accepting = False
+                    # Assert resource teardown and state BEFORE asyncio.run() exits.
                     try:
                         with socket.create_connection(("127.0.0.1", smb_port12c), timeout=0.5):
                             smb_still_accepting = True
                     except OSError:
                         smb_still_accepting = False
+                    stack_still_running = stack12c.is_running
+                    snap_boot_task = sb12c._boot_task
+                    snap_stop_task = sb12c._stop_task
+                    snap_inline_evt = sb12c._inline_cleanup_done
+                    snap_starting = sb12c._starting
+                    snap_stopping = sb12c._stopping
+
+                try:
+                    asyncio.run(_main())
                     return (
                         stopper_cancelled,
+                        starter_pending_during_cleanup,
                         start_err_matched,
+                        cleanup_calls12c,
                         smb_still_accepting,
-                        stack12c.is_running,
-                        sb12c._boot_task,
-                        sb12c._stop_task,
-                        sb12c._inline_cleanup_done,
-                        sb12c._starting,
-                        sb12c._stopping,
+                        stack_still_running,
+                        snap_boot_task,
+                        snap_stop_task,
+                        snap_inline_evt,
+                        snap_starting,
+                        snap_stopping,
                     )
                 finally:
                     with contextlib.suppress(Exception):
                         smb12c.stop()
                     stack12c.stop()
 
-            (
-                stopper_can12c,
-                start_err12c,
-                smb_open12c,
-                stack_up12c,
-                boot_task12c,
-                stop_task12c,
-                inline_evt12c,
-                starting12c,
-                stopping12c,
-            ) = await asyncio.to_thread(_run_crash_recovery_prestart_stop_cancelled)
-            assert stopper_can12c is True
-            assert start_err12c is True
-            assert smb_open12c is False
-            assert stack_up12c is False
-            assert boot_task12c is None
-            assert stop_task12c is None
-            assert inline_evt12c is None
-            assert starting12c is False
-            assert stopping12c is False
+            for stale_count in (False, True):
+                (
+                    stopper_can12c,
+                    starter_waited12c,
+                    start_err12c,
+                    cleanup_calls12c,
+                    smb_open12c,
+                    stack_up12c,
+                    boot_task12c,
+                    stop_task12c,
+                    inline_evt12c,
+                    starting12c,
+                    stopping12c,
+                ) = await asyncio.to_thread(
+                    _run_crash_recovery_prestart_stop_cancelled,
+                    stale_cancelling_count=stale_count,
+                )
+                assert stopper_can12c is True
+                assert starter_waited12c is True
+                assert start_err12c is True
+                assert cleanup_calls12c == 1
+                assert smb_open12c is False
+                assert stack_up12c is False
+                assert boot_task12c is None
+                assert stop_task12c is None
+                assert inline_evt12c is None
+                assert starting12c is False
+                assert stopping12c is False
 
             # 13. _LoopTrackedLock: cancelling a foreign waiter AFTER release() hands
             #     off to it and closing the foreign loop before its queued callback

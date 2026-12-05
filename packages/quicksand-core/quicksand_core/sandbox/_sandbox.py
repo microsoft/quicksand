@@ -438,60 +438,71 @@ class Sandbox(
         self._boot_task = boot_task
 
         try:
-            await asyncio.shield(boot_task)
-        except asyncio.CancelledError:
-            cur = asyncio.current_task()
-            caller_cancelled = cur is not None and cur.cancelling() > 0
-            stopped_during_start = (
-                not caller_cancelled
-                and stop_requested.is_set()
-                and boot_task.done()
-                and boot_task.cancelled()
-            )
-            # If stop() already finished this boot (and a concurrent retry may
-            # already own the sandbox), do not touch shared state; only wait for
-            # an in-flight teardown if no new boot has taken ownership.
+            caught_cancel: asyncio.CancelledError | None = None
+            try:
+                await asyncio.wait({boot_task})
+            except asyncio.CancelledError as exc:
+                caught_cancel = exc
+
+            if caught_cancel is None and not boot_task.cancelled():
+                boot_task.result()
+                return
+
+            # Either the start() caller was cancelled, or boot_task was cancelled
+            # (e.g. by stop() before _start_impl() entered its first step).
+            # Finish boot ownership and join/run mandatory teardown before raising
+            # so no host listeners or sidecars leak.
+            stop_task: asyncio.Task[None] | None = None
             if self._boot_task is not boot_task:
-                if self._boot_task is None and self._stop_task is not None:
-                    with contextlib.suppress(BaseException):
-                        await self._await_stop_task(self._stop_task, always_join=True)
-                elif self._boot_task is None and self._inline_cleanup_done is not None:
-                    with contextlib.suppress(BaseException):
-                        await self._run_inline_cleanup()
-                if stopped_during_start and not (cur is not None and cur.cancelling() > 0):
-                    raise RuntimeError("Sandbox was stopped during start()") from None
-                raise
-            # Caller itself was cancelled — or stop() cancelled boot_task before
-            # _start_impl() entered its first step and stop() was then cancelled.
-            # Finish boot ownership and tear down any allocated/crash-recovery
-            # resources before raising so no host listeners or sidecars leak.
-            self._launch_cancelled.set()
-            if not boot_task.done():
-                boot_task.cancel()
-            while not boot_task.done():
-                with contextlib.suppress(BaseException):
-                    await asyncio.shield(boot_task)
-            boot_succeeded = not boot_task.cancelled() and boot_task.exception() is None
-            released = self._finish_boot_task(boot_task)
-            if self._inline_cleanup_done is not None:
-                stop_task = None
-            elif released and (
-                boot_succeeded or self._stop_task is not None or self._has_active_resources()
-            ):
-                stop_task = self._start_stop_task(auto_save=False)
-            elif not released and self._boot_task is None and self._stop_task is not None:
-                stop_task = self._stop_task
+                if boot_task.done() and not boot_task.cancelled():
+                    boot_task.exception()
+                if self._boot_task is None:
+                    stop_task = self._stop_task
             else:
-                stop_task = None
+                self._launch_cancelled.set()
+                if not boot_task.done():
+                    boot_task.cancel()
+                while not boot_task.done():
+                    try:
+                        await asyncio.wait({boot_task})
+                    except asyncio.CancelledError as exc:
+                        if caught_cancel is None:
+                            caught_cancel = exc
+                boot_succeeded = not boot_task.cancelled() and boot_task.exception() is None
+                released = self._finish_boot_task(boot_task)
+                if self._inline_cleanup_done is None:
+                    if released and (
+                        boot_succeeded
+                        or self._stop_task is not None
+                        or self._has_active_resources()
+                    ):
+                        stop_task = self._start_stop_task(auto_save=False)
+                    elif not released and self._boot_task is None:
+                        stop_task = self._stop_task
+
             if stop_task is not None:
-                with contextlib.suppress(BaseException):
+                try:
                     await self._await_stop_task(stop_task, always_join=True)
+                except asyncio.CancelledError as exc:
+                    if caught_cancel is None:
+                        caught_cancel = exc
+                except Exception:
+                    pass
             elif self._boot_task is None and self._inline_cleanup_done is not None:
-                with contextlib.suppress(BaseException):
-                    await self._run_inline_cleanup()
-            if stopped_during_start and not (cur is not None and cur.cancelling() > 0):
+                try:
+                    if await self._run_inline_cleanup() and caught_cancel is None:
+                        caught_cancel = asyncio.CancelledError()
+                except asyncio.CancelledError as exc:
+                    if caught_cancel is None:
+                        caught_cancel = exc
+                except Exception:
+                    pass
+
+            if caught_cancel is not None:
+                raise caught_cancel
+            if stop_requested.is_set():
                 raise RuntimeError("Sandbox was stopped during start()") from None
-            raise
+            boot_task.result()
         finally:
             if boot_task.done():
                 self._finish_boot_task(boot_task)

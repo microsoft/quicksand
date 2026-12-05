@@ -1088,9 +1088,21 @@ class TestPlatformFixes:
         work_dir.mkdir()
         cleanup_calls = 0
 
+        caller = asyncio.current_task()
+        assert caller is not None
+
         async def _fake_start_impl() -> None:
             sb._temp_dir = work_dir
             sb._is_running = True
+            boot_task = sb._boot_task
+            assert boot_task is not None
+
+            def _on_boot_ready(_fut: asyncio.Task[None]) -> None:
+                # Cancel the caller right after boot_task resolves, before
+                # await asyncio.wait({boot_task}) resumes inside start().
+                caller.cancel()
+
+            boot_task.add_done_callback(_on_boot_ready)
 
         async def _fake_cleanup() -> None:
             nonlocal cleanup_calls
@@ -1098,29 +1110,9 @@ class TestPlatformFixes:
             sb._is_running = False
             sb._temp_dir = None
 
-        orig_shield = asyncio.shield
-
-        def _cancel_caller_after_boot_resolves(arg):
-            shielded = orig_shield(arg)
-            if isinstance(arg, asyncio.Task) and arg is sb._boot_task:
-                caller = asyncio.current_task()
-                assert caller is not None
-
-                def _on_boot_ready(_fut: asyncio.Future[object]) -> None:
-                    # Cancel the caller right after boot_task resolves, before
-                    # await asyncio.shield(boot_task) resumes inside start().
-                    caller.cancel()
-
-                arg.add_done_callback(_on_boot_ready)
-            return shielded
-
         with (
             patch.object(sb, "_start_impl", side_effect=_fake_start_impl),
             patch.object(sb, "_cleanup", side_effect=_fake_cleanup),
-            patch(
-                "quicksand_core.sandbox._sandbox.asyncio.shield",
-                side_effect=_cancel_caller_after_boot_resolves,
-            ),
             pytest.raises(asyncio.CancelledError),
         ):
             async with sb:
