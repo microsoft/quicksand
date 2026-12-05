@@ -3201,6 +3201,9 @@ func (h *EgressHandler) dialDomainSafe(
 			}
 			return nil, netip.Addr{}, blockedReason, fmt.Errorf("%s", blockedReason)
 		}
+		if lastErr == nil {
+			lastErr = errors.New("all dial candidates failed")
+		}
 		return nil, netip.Addr{}, fmt.Sprintf("dial failed: %v", lastErr), lastErr
 	}
 
@@ -3259,6 +3262,9 @@ func (h *EgressHandler) dialDomainSafe(
 			blockedReason = "no allowed upstream IPs"
 		}
 		return nil, netip.Addr{}, blockedReason, fmt.Errorf("%s", blockedReason)
+	}
+	if lastErr == nil {
+		lastErr = errors.New("all dial candidates failed")
 	}
 	return nil, netip.Addr{}, fmt.Sprintf("dial failed: %v", lastErr), lastErr
 }
@@ -3392,8 +3398,15 @@ func (h *EgressHandler) dialCandidatesTCP(
 		return false, false
 	}
 
+	revokedErr := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return errors.New("revoked by concurrent policy update")
+	}
+
 	if _, revoked := launchNext(); revoked {
-		return nil, netip.Addr{}, "", attempted, true, ctx.Err()
+		return nil, netip.Addr{}, "", attempted, true, revokedErr()
 	}
 
 	var staggerTimer *time.Timer
@@ -3417,69 +3430,97 @@ func (h *EgressHandler) dialCandidatesTCP(
 
 		select {
 		case <-ctx.Done():
-			return nil, netip.Addr{}, "", attempted, true, ctx.Err()
+			return nil, netip.Addr{}, "", attempted, true, revokedErr()
 		case res := <-resCh:
 			inFlight--
 			if res.err == nil && res.conn != nil {
 				if ctx.Err() != nil {
 					_ = res.conn.Close()
-					return nil, netip.Addr{}, "", attempted, true, ctx.Err()
+					return nil, netip.Addr{}, "", attempted, true, revokedErr()
 				}
 				liveReason, ok := authorize(res.cand)
 				if ctx.Err() != nil {
 					_ = res.conn.Close()
-					return nil, netip.Addr{}, "", attempted, true, ctx.Err()
+					return nil, netip.Addr{}, "", attempted, true, revokedErr()
 				}
-				flowOK := true
-				if ok && flow != nil {
-					flowOK = flow.commitDialIP(res.cand.ip) && h.isFlowAllowed(flow)
+				if !ok {
+					_ = res.conn.Close()
+					lastErr = errors.New("candidate revoked by concurrent policy update")
+					if inFlight < maxConcurrentTCPDials && nextIdx < len(candidates) {
+						stopStagger()
+						if _, revoked := launchNext(); revoked {
+							return nil, netip.Addr{}, "", attempted, true, revokedErr()
+						}
+					}
+					continue
 				}
-				if ok && flowOK && ctx.Err() == nil {
-					return res.conn, res.cand.ip, liveReason, attempted, false, nil
-				}
-				_ = res.conn.Close()
-				if ctx.Err() != nil {
-					return nil, netip.Addr{}, "", attempted, true, ctx.Err()
-				}
-				// Candidate became disallowed concurrently while dialing; clear
-				// committed IP so remaining candidates can proceed if still permitted.
 				if flow != nil {
-					flow.setDstIP(netip.Addr{})
-				}
-				if inFlight < maxConcurrentTCPDials && nextIdx < len(candidates) {
-					stopStagger()
-					if _, revoked := launchNext(); revoked {
-						return nil, netip.Addr{}, "", attempted, true, ctx.Err()
+					if !flow.commitDialIP(res.cand.ip) {
+						// closeFlow marked the flow revoked before cancel() completed.
+						_ = res.conn.Close()
+						return nil, netip.Addr{}, "", attempted, true, revokedErr()
+					}
+					if !h.isFlowAllowed(flow) || ctx.Err() != nil {
+						_ = res.conn.Close()
+						if ctx.Err() != nil {
+							return nil, netip.Addr{}, "", attempted, true, revokedErr()
+						}
+						// Candidate became disallowed concurrently while dialing; clear
+						// committed IP so remaining candidates can proceed if still permitted.
+						flow.setDstIP(netip.Addr{})
+						lastErr = errors.New("candidate revoked by concurrent policy update")
+						if inFlight < maxConcurrentTCPDials && nextIdx < len(candidates) {
+							stopStagger()
+							if _, revoked := launchNext(); revoked {
+								return nil, netip.Addr{}, "", attempted, true, revokedErr()
+							}
+						}
+						continue
 					}
 				}
-				continue
+				if ctx.Err() != nil {
+					_ = res.conn.Close()
+					return nil, netip.Addr{}, "", attempted, true, revokedErr()
+				}
+				return res.conn, res.cand.ip, liveReason, attempted, false, nil
 			}
 			if ctx.Err() != nil {
-				return nil, netip.Addr{}, "", attempted, true, ctx.Err()
+				return nil, netip.Addr{}, "", attempted, true, revokedErr()
 			}
-			lastErr = res.err
+			if res.err != nil {
+				lastErr = res.err
+			} else {
+				lastErr = errors.New("dial returned nil connection")
+			}
 			// Fast error: start the next candidate immediately without waiting
 			// for the Happy Eyeballs stagger timer.
 			if inFlight < maxConcurrentTCPDials && nextIdx < len(candidates) {
 				stopStagger()
 				if _, revoked := launchNext(); revoked {
-					return nil, netip.Addr{}, "", attempted, true, ctx.Err()
+					return nil, netip.Addr{}, "", attempted, true, revokedErr()
 				}
 			}
 		case <-staggerCh:
 			staggerTimer = nil
 			staggerCh = nil
-			if _, revoked := launchNext(); revoked {
-				return nil, netip.Addr{}, "", attempted, true, ctx.Err()
+			if ctx.Err() != nil {
+				return nil, netip.Addr{}, "", attempted, true, revokedErr()
 			}
-		case <-ctx.Done():
-			return nil, netip.Addr{}, "", attempted, true, ctx.Err()
+			if _, revoked := launchNext(); revoked {
+				return nil, netip.Addr{}, "", attempted, true, revokedErr()
+			}
 		case <-attemptCtx.Done():
+			if ctx.Err() != nil {
+				return nil, netip.Addr{}, "", attempted, true, revokedErr()
+			}
 			lastErr = attemptCtx.Err()
 			return nil, netip.Addr{}, "", attempted, false, lastErr
 		}
 	}
 
+	if attempted && lastErr == nil {
+		lastErr = errors.New("all dial candidates failed")
+	}
 	return nil, netip.Addr{}, "", attempted, false, lastErr
 }
 

@@ -78,15 +78,35 @@ class TestNetworkPolicyVM:
 
     @pytest.mark.asyncio
     async def test_default_deny_blocks_unlisted_domain_and_raw_ip(self, policy_sandbox):
+        after_domain = max((e.seq for e in await policy_sandbox.network.events()), default=0)
         res_domain = await policy_sandbox.execute(
             f"{_FETCH} fetch http://neverssl.com/ >/dev/null", timeout=15.0
         )
         assert res_domain.exit_code != 0
+        domain_events = [e for e in await policy_sandbox.network.events() if e.seq > after_domain]
+        assert any(
+            not e.allowed
+            and e.direction == "dns"
+            and e.target == "neverssl.com"
+            and "default" in e.reason.lower()
+            for e in domain_events
+        ), f"expected DNS default-deny event for neverssl.com, got {domain_events}"
 
+        after_ip = max((e.seq for e in await policy_sandbox.network.events()), default=0)
         res_ip = await policy_sandbox.execute(
             f"{_FETCH} fetch http://1.1.1.1/ >/dev/null", timeout=15.0
         )
         assert res_ip.exit_code != 0
+        ip_events = [e for e in await policy_sandbox.network.events() if e.seq > after_ip]
+        assert any(
+            not e.allowed
+            and e.direction == "egress"
+            and e.protocol == "tcp"
+            and e.target == "1.1.1.1"
+            and e.port == 80
+            and "default" in e.reason.lower()
+            for e in ip_events
+        ), f"expected TCP default-deny event for 1.1.1.1:80, got {ip_events}"
 
     @pytest.mark.asyncio
     async def test_block_private_under_permissive_policy_and_cidr_override(

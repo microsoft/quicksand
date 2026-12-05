@@ -89,11 +89,11 @@ def host_non_loopback_http_server():
     thread.start()
     try:
         # Verify the host firewall allows inbound traffic on this non-loopback
-        # interface before attributing failures to guest egress.
+        # interface before attributing failures to guest egress. Bypass any
+        # environment HTTP proxy so the probe always targets the local listener.
         try:
-            with urllib.request.urlopen(
-                f"http://{host_ip}:{server.server_port}/probe", timeout=3.0
-            ) as resp:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"http://{host_ip}:{server.server_port}/probe", timeout=3.0) as resp:
                 probe_ok = resp.status == 200
         except Exception as exc:
             probe_ok = False

@@ -12104,3 +12104,238 @@ func TestRound50Hardening(t *testing.T) {
 		}
 	})
 }
+
+func TestRound51Hardening(t *testing.T) {
+	t.Run("single_candidate_concurrent_policy_revoke_never_returns_nil_err_or_panics", func(t *testing.T) {
+		// Regression test: when the only TCP dial candidate finishes its handshake
+		// after PolicyEngine.Update denies it (before RevokeDisallowed cancels ctx),
+		// dialDomainSafe must return a non-nil error rather than (nil, nil), and
+		// HandleTCP must never panic on defer upstream.Close().
+		pe, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "deny",
+			BlockPrivate:  boolPtr(true),
+			Egress: []EgressRule{
+				{Action: "allow", Domains: []string{"api.example.com"}, Ports: []int{443}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+
+		onlyIP := netip.MustParseAddr("93.184.216.34")
+		var dialCount atomic.Int32
+		var peerClosed atomic.Bool
+		eg := NewEgressHandler(
+			pe,
+			NewFakeIPPool(),
+			&stubResolver{records: map[string][]net.IP{
+				"api.example.com": {net.IP(onlyIP.AsSlice())},
+			}},
+			nil,
+			EgressOptions{
+				DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+					dialCount.Add(1)
+					// Apply a CIDR deny right before returning a live connection,
+					// simulating the window between PolicyEngine.Update and RevokeDisallowed.
+					if uerr := pe.Update(PolicyConfig{
+						DefaultEgress: "deny",
+						BlockPrivate:  boolPtr(true),
+						Egress: []EgressRule{
+							{Action: "deny", CIDRs: []string{"93.184.216.34/32"}, Ports: []int{443}},
+							{Action: "allow", Domains: []string{"api.example.com"}, Ports: []int{443}},
+						},
+					}); uerr != nil {
+						t.Errorf("PolicyEngine.Update: %v", uerr)
+					}
+					c1, c2 := net.Pipe()
+					go func() {
+						_, _ = io.Copy(io.Discard, c2)
+						peerClosed.Store(true)
+						_ = c2.Close()
+					}()
+					return c1, nil
+				},
+			},
+		)
+		eg.upstreamDialTimeout = 2 * time.Second
+
+		flow := &activeFlow{proto: "tcp", dstPort: 443, domain: "api.example.com", inspected: true, l7Host: "api.example.com"}
+		conn, ip, reason, derr := eg.dialDomainSafe(context.Background(), flow, "tcp", "api.example.com", 443, true, "api.example.com")
+		if conn != nil {
+			_ = conn.Close()
+			t.Fatalf("expected nil conn after concurrent candidate revocation, got ip=%s", ip)
+		}
+		if dialCount.Load() != 1 {
+			t.Fatalf("expected DialContext to be invoked once, got %d", dialCount.Load())
+		}
+		if derr == nil {
+			t.Fatalf("dialDomainSafe returned conn=nil with err=nil (reason=%q), which would panic callers", reason)
+		}
+		deadline := time.Now().Add(time.Second)
+		for !peerClosed.Load() && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !peerClosed.Load() {
+			t.Fatalf("expected revoked candidate connection to be closed")
+		}
+
+		// End-to-end guest TCP path through StartEngine must also cleanly reject
+		// without panicking at defer upstream.Close().
+		var eng *Engine
+		eng, err = StartEngine(Config{
+			ControlListen: "tcp:127.0.0.1:0",
+			ControlToken:  "r51-nil-conn-token",
+			Policy: PolicyConfig{
+				DefaultEgress: "deny",
+				BlockPrivate:  boolPtr(true),
+				Egress: []EgressRule{
+					{Action: "allow", Domains: []string{"solo.example.com"}, Ports: []int{80}},
+				},
+			},
+		}, EngineOptions{
+			SkipQemuLink: true,
+			Resolver: &stubResolver{records: map[string][]net.IP{
+				"solo.example.com": {net.IP(onlyIP.AsSlice())},
+			}},
+			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				_ = eng.Policy.Update(PolicyConfig{
+					DefaultEgress: "deny",
+					BlockPrivate:  boolPtr(true),
+					Egress: []EgressRule{
+						{Action: "deny", CIDRs: []string{"93.184.216.34/32"}, Ports: []int{80}},
+						{Action: "allow", Domains: []string{"solo.example.com"}, Ports: []int{80}},
+					},
+				})
+				c1, c2 := net.Pipe()
+				go func() {
+					_, _ = io.Copy(io.Discard, c2)
+					_ = c2.Close()
+				}()
+				return c1, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("StartEngine: %v", err)
+		}
+		defer eng.Close()
+		eng.Egress.upstreamDialTimeout = 2 * time.Second
+
+		fakeIP, err := eng.FakeIPs.Allocate("solo.example.com")
+		if err != nil {
+			t.Fatalf("Allocate fake IP: %v", err)
+		}
+		gs, cancel := buildMockGuestStack(t, eng.ChEP)
+		defer cancel()
+
+		gc, gerr := gonet.DialTCP(gs, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(fakeIP.As4()), Port: 80}, ipv4.ProtocolNumber)
+		if gerr != nil {
+			t.Fatalf("guest DialTCP: %v", gerr)
+		}
+		defer gc.Close()
+		_ = gc.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = gc.Write([]byte("GET / HTTP/1.1\r\nHost: solo.example.com\r\n\r\n"))
+		buf := make([]byte, 64)
+		n, rerr := gc.Read(buf)
+		if rerr == nil || n > 0 {
+			t.Fatalf("expected guest read to fail cleanly after concurrent deny, got n=%d data=%q err=%v", n, string(buf[:n]), rerr)
+		}
+	})
+
+	t.Run("commit_dial_ip_revoked_flow_returns_revoked_true", func(t *testing.T) {
+		pe, err := NewPolicyEngine(PolicyConfig{
+			DefaultEgress: "allow",
+			BlockPrivate:  boolPtr(true),
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		candIP := netip.MustParseAddr("93.184.216.34")
+		flow := &activeFlow{proto: "tcp", dstPort: 443, domain: "rev.example.com", inspected: true, l7Host: "rev.example.com"}
+
+		var dialCount atomic.Int32
+		var peerClosed atomic.Bool
+		eg := NewEgressHandler(pe, NewFakeIPPool(), nil, nil, EgressOptions{
+			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				dialCount.Add(1)
+				// Simulate closeFlow marking flow.revoked = true before ctx cancel fires.
+				flow.mu.Lock()
+				flow.revoked = true
+				flow.mu.Unlock()
+				c1, c2 := net.Pipe()
+				go func() {
+					_, _ = io.Copy(io.Discard, c2)
+					peerClosed.Store(true)
+					_ = c2.Close()
+				}()
+				return c1, nil
+			},
+		})
+		eg.upstreamDialTimeout = 2 * time.Second
+
+		attemptCtx, cancelAttempt := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelAttempt()
+		conn, _, _, attempted, revoked, derr := eg.dialCandidatesTCP(
+			context.Background(),
+			attemptCtx,
+			flow,
+			[]dialCandidate{{ip: candIP}},
+			443,
+			func(cand dialCandidate) (string, bool) { return "allowed", true },
+		)
+		if conn != nil {
+			_ = conn.Close()
+			t.Fatalf("expected nil conn when flow was already marked revoked")
+		}
+		if dialCount.Load() != 1 {
+			t.Fatalf("expected DialContext to be invoked once, got %d", dialCount.Load())
+		}
+		if !attempted || !revoked || derr == nil {
+			t.Fatalf("expected attempted=true revoked=true err!=nil, got attempted=%v revoked=%v err=%v", attempted, revoked, derr)
+		}
+		deadline := time.Now().Add(time.Second)
+		for !peerClosed.Load() && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !peerClosed.Load() {
+			t.Fatalf("expected winning connection to be closed when commitDialIP fails")
+		}
+	})
+
+	t.Run("concurrent_ctx_cancel_always_reports_revoked_over_attempt_ctx", func(t *testing.T) {
+		pe, err := NewPolicyEngine(PolicyConfig{DefaultEgress: "allow", BlockPrivate: boolPtr(true)})
+		if err != nil {
+			t.Fatalf("NewPolicyEngine: %v", err)
+		}
+		candIP := netip.MustParseAddr("93.184.216.34")
+
+		for iter := range 100 {
+			ctx, cancelCtx := context.WithCancel(context.Background())
+			attemptCtx, cancelAttempt := context.WithTimeout(ctx, 5*time.Second)
+			eg := NewEgressHandler(pe, NewFakeIPPool(), nil, nil, EgressOptions{
+				DialContext: func(dCtx context.Context, network, address string) (net.Conn, error) {
+					cancelCtx()
+					<-dCtx.Done()
+					return nil, dCtx.Err()
+				},
+			})
+			eg.upstreamDialTimeout = 5 * time.Second
+			conn, _, _, _, revoked, derr := eg.dialCandidatesTCP(
+				ctx,
+				attemptCtx,
+				nil,
+				[]dialCandidate{{ip: candIP}},
+				443,
+				func(cand dialCandidate) (string, bool) { return "allowed", true },
+			)
+			cancelAttempt()
+			cancelCtx()
+			if conn != nil {
+				_ = conn.Close()
+				t.Fatalf("iter %d: unexpected conn", iter)
+			}
+			if !revoked || !errors.Is(derr, context.Canceled) {
+				t.Fatalf("iter %d: expected revoked=true err=context.Canceled, got revoked=%v err=%v", iter, revoked, derr)
+			}
+		}
+	})
+}
