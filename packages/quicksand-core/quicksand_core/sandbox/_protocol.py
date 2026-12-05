@@ -56,6 +56,7 @@ class _SandboxProtocol(Protocol):
     _netstack: HostNetStack | None
     _launch_cancelled: threading.Event
     _dynamic_mounts: list[MountHandle]
+    _mount_cleanup_errors: list[tuple[str, Exception]]
     _progress_callback: Callable[[str, int, int], None] | None
     _overlay_manager: OverlayManager | None
     _runtime_info: RuntimeInfo | None

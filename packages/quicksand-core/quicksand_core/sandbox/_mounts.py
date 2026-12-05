@@ -17,7 +17,6 @@ import asyncio
 import contextlib
 import logging
 import os
-import warnings
 
 from .._types import (
     MountHandle,
@@ -256,6 +255,7 @@ class _MountMixin(_SandboxProtocol):
         from ._lifecycle import _join_executor_mandatory
 
         errors: list[tuple[str, Exception]] = []
+        self._mount_cleanup_errors = []
         caller_cancel: asyncio.CancelledError | None = None
 
         # Unmount dynamic mounts in guest (best-effort; stop early if cancelled
@@ -286,12 +286,6 @@ class _MountMixin(_SandboxProtocol):
                 self._smb_server = None
 
         if caller_cancel is not None:
-            if errors:
-                error_summary = "; ".join(f"{resource}: {err}" for resource, err in errors)
-                warnings.warn(
-                    f"Sandbox cleanup completed with errors: {error_summary}",
-                    ResourceWarning,
-                    stacklevel=2,
-                )
+            self._mount_cleanup_errors = list(errors)
             raise caller_cancel
         return errors

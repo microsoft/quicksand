@@ -102,7 +102,14 @@ async def _join_executor_mandatory(
     Returns ``(worker_error, first_caller_cancel)`` so callers can report a
     worker failure without losing a pending cancellation or deadline.
     """
-    fut = asyncio.get_running_loop().run_in_executor(None, fn)
+    try:
+        fut = asyncio.get_running_loop().run_in_executor(None, fn)
+    except RuntimeError:
+        try:
+            fn()
+        except Exception as exc:
+            return exc, None
+        return None, None
     caller_cancel: asyncio.CancelledError | None = None
     while not fut.done():
         try:
@@ -643,11 +650,16 @@ class _LifecycleMixin(_SandboxProtocol):
             self._launch_cancelled.set()
             cleanup_errors: list[tuple[str, Exception]] = []
 
+            self._mount_cleanup_errors = []
             try:
                 cleanup_errors.extend(await self._cleanup_mounts())
             except asyncio.CancelledError as exc:
                 if caller_cancel is None:
                     caller_cancel = exc
+                pending_mount_errors = getattr(self, "_mount_cleanup_errors", None)
+                if pending_mount_errors:
+                    cleanup_errors.extend(pending_mount_errors)
+                    self._mount_cleanup_errors = []
                 # If _cleanup_mounts() was cancelled before stopping SMB (e.g.
                 # during guest unmount or a patched mount cleanup), still ensure
                 # the host SMB server stops before continuing teardown.
@@ -728,6 +740,10 @@ class _LifecycleMixin(_SandboxProtocol):
                 except asyncio.CancelledError as exc:
                     if caller_cancel is None:
                         caller_cancel = exc
+                    stop_err = getattr(netstack, "_last_stop_error", None)
+                    if isinstance(stop_err, Exception):
+                        cleanup_errors.append(("network stack", stop_err))
+                        logger.warning("Failed to stop network stack: %s", stop_err)
                 except Exception as e:
                     cleanup_errors.append(("network stack", e))
                     logger.warning("Failed to stop network stack: %s", e)
@@ -754,15 +770,19 @@ class _LifecycleMixin(_SandboxProtocol):
             self._agent_socket_path = None
             self._agent_socket_port = None
 
-            if cleanup_errors:
-                error_summary = "; ".join(f"{resource}: {err}" for resource, err in cleanup_errors)
-                warnings.warn(
-                    f"Sandbox cleanup completed with errors: {error_summary}",
-                    ResourceWarning,
-                    stacklevel=2,
-                )
-            if caller_cancel is not None:
-                raise caller_cancel
+            try:
+                if cleanup_errors:
+                    error_summary = "; ".join(
+                        f"{resource}: {err}" for resource, err in cleanup_errors
+                    )
+                    warnings.warn(
+                        f"Sandbox cleanup completed with errors: {error_summary}",
+                        ResourceWarning,
+                        stacklevel=2,
+                    )
+            finally:
+                if caller_cancel is not None:
+                    raise caller_cancel
         finally:
             self._stopping = prev_stopping
 

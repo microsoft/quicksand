@@ -3744,6 +3744,368 @@ class TestHostNetStackLive:
             assert args12k == ("caller-cancel-close",)
             assert closed12k is True
 
+            # 12l. _ScopedMutation must revert rules and port forwards completely
+            #      under AnyIO cancel scopes (move_on_after/fail_after) in both
+            #      __aenter__ and __aexit__, and under repeated asyncio cancellation.
+            import anyio
+
+            stack12l = HostNetStack(
+                NetworkPolicy.MOUNTS_ONLY, tmp_path / "work12l", binary_path=binary
+            )
+            stack12l.start()
+            try:
+                assert stack12l._client is not None
+                client12l = NetStackClient(
+                    stack12l._client.base_url.removeprefix("http://"), stack12l._token
+                )
+                real_put12l = stack12l._client.put_state
+                sb12l = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb12l._process_manager = _FakePM(running=True)  # type: ignore[assignment]
+                sb12l._netstack = stack12l
+                sb12l._is_running = True
+
+                with anyio.move_on_after(0.05):
+                    async with sb12l.network.egress.allow("temp-anyio.example", ports=443):
+                        await anyio.sleep(1.0)
+                assert (
+                    Egress.allow("temp-anyio.example", ports=443) not in sb12l.network.policy.egress
+                )
+                assert (
+                    Egress.allow("temp-anyio.example", ports=443)
+                    not in (await client12l.get_state()).policy.egress
+                )
+
+                captured_fwd_port: int | None = None
+                with anyio.move_on_after(0.05):
+                    async with sb12l.network.forwards.add(
+                        Forward(Host(0), Guest(8399), id="f-anyio-temp")
+                    ) as b_anyio:
+                        captured_fwd_port = b_anyio.host_port
+                        await anyio.sleep(1.0)
+                assert captured_fwd_port is not None
+                with (
+                    pytest.raises(OSError),
+                    socket.create_connection(("127.0.0.1", captured_fwd_port), timeout=0.5),
+                ):
+                    pass
+                assert all(f.id != "f-anyio-temp" for f in (await client12l.get_state()).forwards)
+
+                # __aenter__ cancelled by AnyIO while apply PUT is in flight must finish
+                # rollback before raising so the rule does not leak on the sidecar.
+                async def _slow_enter_put(policy, *, generation, forwards=None, mutation_id=None):
+                    await asyncio.sleep(0.08)
+                    return await real_put12l(
+                        policy, generation=generation, forwards=forwards, mutation_id=mutation_id
+                    )
+
+                monkeypatch.setattr(stack12l._client, "put_state", _slow_enter_put)
+                try:
+                    with anyio.move_on_after(0.02):
+                        async with sb12l.network.egress.allow(
+                            "temp-enter-anyio.example", ports=443
+                        ):
+                            pass
+                finally:
+                    monkeypatch.setattr(stack12l._client, "put_state", real_put12l)
+                assert (
+                    Egress.allow("temp-enter-anyio.example", ports=443)
+                    not in (await client12l.get_state()).policy.egress
+                )
+
+                # Repeated plain-asyncio cancellation during __aexit__ must still finish
+                # revert before raising the original CancelledError.
+                revert_started = asyncio.Event()
+                release_revert = asyncio.Event()
+
+                async def _gated_exit_put(policy, *, generation, forwards=None, mutation_id=None):
+                    if Egress.allow("temp-repeat-cancel.example", ports=443) not in policy.egress:
+                        revert_started.set()
+                        await release_revert.wait()
+                    return await real_put12l(
+                        policy, generation=generation, forwards=forwards, mutation_id=mutation_id
+                    )
+
+                monkeypatch.setattr(stack12l._client, "put_state", _gated_exit_put)
+                try:
+
+                    async def _repeat_cancel_scope() -> None:
+                        async with sb12l.network.egress.allow(
+                            "temp-repeat-cancel.example", ports=443
+                        ):
+                            pass
+
+                    rc_task = asyncio.create_task(_repeat_cancel_scope())
+                    await asyncio.wait_for(revert_started.wait(), timeout=2.0)
+                    rc_task.cancel("first-cancel")
+                    await asyncio.sleep(0)
+                    rc_task.cancel("second-cancel")
+                    await asyncio.sleep(0)
+                    assert not rc_task.done()
+                    release_revert.set()
+                    with pytest.raises(asyncio.CancelledError) as rc_exc:
+                        await rc_task
+                    assert rc_exc.value.args == ("first-cancel",)
+                finally:
+                    release_revert.set()
+                    monkeypatch.setattr(stack12l._client, "put_state", real_put12l)
+                assert (
+                    Egress.allow("temp-repeat-cancel.example", ports=443)
+                    not in (await client12l.get_state()).policy.egress
+                )
+            finally:
+                await stack12l.astop()
+
+            # 12m. Cross-loop barrier stop(), closed-loop finished virtio reader,
+            #      inline auto-save cancel precedence, promoted ResourceWarning,
+            #      shutdown_default_executor fallback, and HostNetStack stop error
+            #      reporting under cancellation.
+            def _run_barrier_cross_loop_stops() -> tuple[int, int, int]:
+                sb_b = Sandbox(
+                    image="alpine",
+                    network=NetworkPolicy.MOUNTS_ONLY,
+                    save="barrier-env",
+                    workspace=tmp_path / "ws_barrier",
+                )
+                term_calls = 0
+                save_calls = 0
+                close_calls = 0
+
+                class _CountingPM(_FakePM):
+                    def terminate(self) -> list[tuple[str, Exception]]:
+                        nonlocal term_calls
+                        term_calls += 1
+                        return super().terminate()
+
+                sb_b._process_manager = _CountingPM(running=True)  # type: ignore[assignment]
+                sb_b._is_running = True
+
+                async def _slow_close() -> None:
+                    nonlocal close_calls
+                    close_calls += 1
+                    await asyncio.sleep(0.03)
+
+                async def _slow_save(name: str, *, workspace: Any = None, **_kw: Any) -> Any:
+                    nonlocal save_calls
+                    save_calls += 1
+                    await asyncio.sleep(0.03)
+
+                sb_b._agent_client = MagicMock(close=_slow_close)
+                sb_b.save = _slow_save  # type: ignore[method-assign]
+                barrier = threading.Barrier(2)
+                errs: list[BaseException] = []
+
+                def _worker() -> None:
+                    try:
+                        barrier.wait(timeout=5.0)
+                        asyncio.run(sb_b.stop(), debug=True)
+                    except BaseException as exc:
+                        errs.append(exc)
+
+                t1 = threading.Thread(target=_worker, daemon=True)
+                t2 = threading.Thread(target=_worker, daemon=True)
+                t1.start()
+                t2.start()
+                t1.join(timeout=5.0)
+                t2.join(timeout=5.0)
+                assert errs == []
+                return save_calls, close_calls, term_calls
+
+            for _ in range(4):
+                sc_b, cc_b, tc_b = await asyncio.to_thread(_run_barrier_cross_loop_stops)
+                assert (sc_b, cc_b, tc_b) == (1, 1, 1)
+
+            # Finished virtio reader on a closed foreign loop must not hang or raise.
+            def _run_virtio_finished_closed_loop() -> bool:
+                from quicksand_core.host.virtio_serial_agent_client import VirtioSerialAgentClient
+
+                loop_a = asyncio.new_event_loop()
+
+                async def _eof_reader() -> None:
+                    return None
+
+                reader_task = loop_a.create_task(_eof_reader())
+                loop_a.run_until_complete(reader_task)
+                loop_a.close()
+
+                client = VirtioSerialAgentClient(socket_path=tmp_path / "eof.sock", token="tok")
+                closed = False
+
+                def _mark() -> None:
+                    nonlocal closed
+                    closed = True
+
+                client._close_transport = _mark  # type: ignore[method-assign]
+                client._reader_task = reader_task
+                asyncio.run(asyncio.wait_for(client.close(), timeout=1.0))
+                return closed
+
+            assert await asyncio.to_thread(_run_virtio_finished_closed_loop) is True
+
+            # Inline auto-save cancelled externally + later anyio.move_on_after()
+            # expiring during slow SMB stop must preserve external cancel & terminate VM.
+            def _run_inline_autosave_cancel_precedence() -> tuple[bool, tuple[object, ...], bool]:
+                sb_s = Sandbox(
+                    image="alpine",
+                    network=NetworkPolicy.MOUNTS_ONLY,
+                    save="prec-env",
+                    workspace=tmp_path / "ws_prec",
+                )
+                pm_s = _FakePM(running=True)
+                sb_s._process_manager = pm_s  # type: ignore[assignment]
+                sb_s._is_running = True
+                sb_s._smb_server = MagicMock(stop=lambda: time.sleep(0.08))
+                orig_start_stop = sb_s._start_stop_task
+                save_entered = asyncio.Event()
+                got_cancel = False
+                cancel_args: tuple[object, ...] = ()
+
+                async def _blocking_save(name: str, *, workspace: Any = None, **_kw: Any) -> Any:
+                    save_entered.set()
+                    await asyncio.Event().wait()
+
+                cancelled_once = False
+
+                def _cancel_worker(*, auto_save: bool) -> asyncio.Task[None]:
+                    nonlocal cancelled_once
+                    t = orig_start_stop(auto_save=auto_save)
+                    if not cancelled_once:
+                        cancelled_once = True
+                        t.cancel()
+                    return t
+
+                sb_s.save = _blocking_save  # type: ignore[method-assign]
+                sb_s._start_stop_task = _cancel_worker  # type: ignore[method-assign]
+
+                async def _main() -> None:
+                    nonlocal got_cancel, cancel_args
+
+                    async def _runner() -> None:
+                        with anyio.move_on_after(0.04):
+                            await sb_s.stop()
+
+                    task = asyncio.create_task(_runner())
+                    await asyncio.wait_for(save_entered.wait(), timeout=2.0)
+                    task.cancel("external-first")
+                    try:
+                        await task
+                    except asyncio.CancelledError as exc:
+                        got_cancel = True
+                        cancel_args = exc.args
+
+                asyncio.run(_main())
+                return got_cancel, cancel_args, pm_s.terminated
+
+            got_c_s, args_s, term_s = await asyncio.to_thread(
+                _run_inline_autosave_cancel_precedence
+            )
+            assert got_c_s is True
+            assert args_s == ("external-first",)
+            assert term_s is True
+
+            # Promoted ResourceWarning during failing SMB stop + anyio.fail_after()
+            # must still terminate VM and raise TimeoutError.
+            def _run_promoted_warning_still_terminates() -> tuple[bool, bool]:
+                sb_w = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                pm_w = _FakePM(running=True)
+                sb_w._process_manager = pm_w  # type: ignore[assignment]
+
+                def _fail_smb() -> None:
+                    time.sleep(0.08)
+                    raise OSError("ENOSPC promoted")
+
+                sb_w._smb_server = MagicMock(stop=_fail_smb)
+                timed_out = False
+
+                async def _main() -> None:
+                    nonlocal timed_out
+                    try:
+                        with anyio.fail_after(0.02):
+                            await sb_w._cleanup()
+                    except TimeoutError:
+                        timed_out = True
+
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", ResourceWarning)
+                    asyncio.run(_main())
+                return timed_out, pm_w.terminated
+
+            to_w, term_w = await asyncio.to_thread(_run_promoted_warning_still_terminates)
+            assert to_w is True
+            assert term_w is True
+
+            # Executor already shut down before sb.stop() still stops SMB, netstack,
+            # and terminates VM without aborting cleanup.
+            def _run_shutdown_executor_fallback() -> tuple[bool, bool, bool]:
+                stack_e = HostNetStack(
+                    NetworkPolicy.MOUNTS_ONLY, tmp_path / "work_exec_down", binary_path=binary
+                )
+                stack_e.start()
+                smb_stopped_e = False
+                pm_e = _FakePM(running=True)
+                sb_e = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb_e._process_manager = pm_e  # type: ignore[assignment]
+                sb_e._netstack = stack_e
+
+                def _mark_smb() -> None:
+                    nonlocal smb_stopped_e
+                    smb_stopped_e = True
+
+                sb_e._smb_server = MagicMock(stop=_mark_smb)
+
+                async def _main() -> None:
+                    loop = asyncio.get_running_loop()
+                    await loop.shutdown_default_executor()
+                    await sb_e.stop()
+
+                try:
+                    asyncio.run(_main())
+                    return smb_stopped_e, not stack_e.is_running, pm_e.terminated
+                finally:
+                    stack_e.stop()
+
+            smb_e, stack_down_e, term_e = await asyncio.to_thread(_run_shutdown_executor_fallback)
+            assert (smb_e, stack_down_e, term_e) == (True, True, True)
+
+            # Real HostNetStack whose _process.stop() raises OSError under
+            # anyio.fail_after() must still emit ResourceWarning and raise TimeoutError.
+            def _run_netstack_stop_error_reported_on_cancel() -> tuple[bool, list[str]]:
+                stack_n = HostNetStack(
+                    NetworkPolicy.MOUNTS_ONLY, tmp_path / "work_ns_err", binary_path=binary
+                )
+                stack_n.start()
+                orig_proc_stop = stack_n._process.stop
+
+                def _failing_proc_stop() -> None:
+                    time.sleep(0.08)
+                    orig_proc_stop()
+                    raise OSError("netstack-stop-boom")
+
+                stack_n._process.stop = _failing_proc_stop  # type: ignore[method-assign]
+                sb_n = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb_n._process_manager = _FakePM(running=False)  # type: ignore[assignment]
+                sb_n._netstack = stack_n
+                timed_out = False
+
+                async def _main() -> None:
+                    nonlocal timed_out
+                    try:
+                        with anyio.fail_after(0.02):
+                            await sb_n._cleanup()
+                    except TimeoutError:
+                        timed_out = True
+
+                try:
+                    with warnings.catch_warnings(record=True) as caught_w:
+                        warnings.simplefilter("always", ResourceWarning)
+                        asyncio.run(_main())
+                    return timed_out, [str(w.message) for w in caught_w]
+                finally:
+                    orig_proc_stop()
+
+            to_n, warns_n = await asyncio.to_thread(_run_netstack_stop_error_reported_on_cancel)
+            assert to_n is True
+            assert any("netstack-stop-boom" in m for m in warns_n)
+
             # 13. _LoopTrackedLock: cancelling a foreign waiter AFTER release() hands
             #     off to it and closing the foreign loop before its queued callback
             #     runs must immediately release the lock (and if the callback does

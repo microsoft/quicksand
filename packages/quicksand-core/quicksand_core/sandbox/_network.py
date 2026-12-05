@@ -20,6 +20,7 @@ from .._types import (
     NetworkProtocol,
 )
 from ..host.netstack import HostNetStack, NetStackSnapshot
+from ._lifecycle import _shield_anyio_cancellation, _wait_task_done
 from ._protocol import _SandboxProtocol
 
 _T = TypeVar("_T")
@@ -27,13 +28,23 @@ _H = TypeVar("_H")
 
 
 async def _await_shielded(task: asyncio.Task[Any]) -> Any:
-    """Await *task* shielded from cancellation, waiting once on cancel before re-raising."""
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
+    """Await *task* to completion even under AnyIO or repeated cancellations."""
+    first_cancel: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            if first_cancel is not None:
+                with _shield_anyio_cancellation():
+                    await _wait_task_done(task)
+            else:
+                await _wait_task_done(task)
+        except asyncio.CancelledError as exc:
+            if first_cancel is None:
+                first_cancel = exc
+    if first_cancel is not None:
         with contextlib.suppress(BaseException):
-            await asyncio.shield(task)
-        raise
+            task.exception()
+        raise first_cancel
+    return task.result()
 
 
 class _ScopedMutation(Generic[_T, _H]):
@@ -74,7 +85,8 @@ class _ScopedMutation(Generic[_T, _H]):
         self._active = True
         apply_task = asyncio.create_task(self._apply(True))
         try:
-            val, handle = await asyncio.shield(apply_task)
+            await _wait_task_done(apply_task)
+            val, handle = apply_task.result()
         except asyncio.CancelledError:
 
             async def _rollback() -> None:
@@ -86,9 +98,17 @@ class _ScopedMutation(Generic[_T, _H]):
                     await self._revert(handle)
 
             rb_task = asyncio.create_task(_rollback())
-            with contextlib.suppress(BaseException):
-                await asyncio.shield(rb_task)
-            self._active = False
+            try:
+                while not rb_task.done():
+                    try:
+                        with _shield_anyio_cancellation():
+                            await _wait_task_done(rb_task)
+                    except asyncio.CancelledError:
+                        pass
+                with contextlib.suppress(BaseException):
+                    rb_task.exception()
+            finally:
+                self._active = False
             raise
         except BaseException:
             self._active = False

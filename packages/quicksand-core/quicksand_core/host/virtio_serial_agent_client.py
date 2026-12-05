@@ -305,9 +305,19 @@ class VirtioSerialAgentClient:
         self._reader_task = None
         try:
             if reader_task is not None:
-                reader_task.cancel()
-                await asyncio.wait({reader_task})
-                if not reader_task.cancelled():
+                if not reader_task.done():
+                    reader_loop = reader_task.get_loop()
+                    if reader_loop is asyncio.get_running_loop():
+                        reader_task.cancel()
+                        await asyncio.wait({reader_task})
+                    else:
+                        with contextlib.suppress(RuntimeError):
+                            reader_loop.call_soon_threadsafe(reader_task.cancel)
+                        from ..sandbox._lifecycle import _wait_task_done
+
+                        with contextlib.suppress(RuntimeError):
+                            await _wait_task_done(reader_task)
+                if reader_task.done() and not reader_task.cancelled():
                     with contextlib.suppress(BaseException):
                         reader_task.exception()
         finally:
