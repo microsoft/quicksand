@@ -1325,4 +1325,22 @@ func TestPrefixAndResolvedInShadowingInDNSAndDomain(t *testing.T) {
 	if d := pePortAttr.EvaluateDomain("svc.internal", "tcp", 443); d.Allowed || d.RuleIndex != 1 {
 		t.Errorf("expected EvaluateDomain(svc.internal) attributed to rule 1 (port 443), got %+v", d)
 	}
+
+	// 7. Wrong-family ::/0 before 0.0.0.0/0 must attribute IPv4-only resolved_in deny to rule 1 (0.0.0.0/0), not rule 0 (::/0).
+	peFamAttr, err := NewPolicyEngine(PolicyConfig{
+		Egress: []EgressRule{
+			{CIDRs: []string{"::/0"}, Action: "deny"},
+			{CIDRs: []string{"0.0.0.0/0"}, Action: "deny"},
+			{Domains: []string{"svc.internal"}, ResolvedIn: []string{"10.0.0.0/8"}, Action: "allow"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine family attribution: %v", err)
+	}
+	if d := peFamAttr.EvaluateDNS("svc.internal"); d.Allowed || d.RuleIndex != 1 {
+		t.Errorf("expected EvaluateDNS(svc.internal) attributed to rule 1 (0.0.0.0/0), got %+v", d)
+	}
+	if d := peFamAttr.EvaluateDomain("svc.internal", "tcp", 443); d.Allowed || d.RuleIndex != 1 {
+		t.Errorf("expected EvaluateDomain(svc.internal) attributed to rule 1 (0.0.0.0/0), got %+v", d)
+	}
 }

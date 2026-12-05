@@ -1181,7 +1181,7 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 		}
 		return best
 	}
-	hasUncovered := func(r compiledRule, targetDenies *[2]protoCoverage) (bool, int) {
+	hasUncovered := func(r compiledRule, targetDenies *[2]protoCoverage, checkAllV4V6 bool) (bool, int) {
 		shadowIdx := -1
 		for _, pidx := range protosFor(r.protocol) {
 			dd := &domainDenies[pidx]
@@ -1203,10 +1203,12 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 					best = minIdx(best, idx)
 					blocked = true
 				}
-				if idx4, ok4 := portDenyRule(v4, p); ok4 {
-					if idx6, ok6 := portDenyRule(v6, p); ok6 {
-						best = minIdx(best, minIdx(idx4, idx6))
-						blocked = true
+				if checkAllV4V6 {
+					if idx4, ok4 := portDenyRule(v4, p); ok4 {
+						if idx6, ok6 := portDenyRule(v6, p); ok6 {
+							best = minIdx(best, minIdx(idx4, idx6))
+							blocked = true
+						}
 					}
 				}
 				return best, blocked
@@ -1230,23 +1232,26 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 				shadowIdx = minIdx(shadowIdx, covMinIdx(td))
 				allBlocked = true
 			}
-			if v4.allDenied && v6.allDenied {
+			if checkAllV4V6 && v4.allDenied && v6.allDenied {
 				shadowIdx = minIdx(shadowIdx, minIdx(covMinIdx(v4), covMinIdx(v6)))
 				allBlocked = true
 			}
 			if allBlocked {
 				continue
 			}
-			v4v6Upper := len(v4.deniedPorts)
-			if v4.allDenied {
-				v4v6Upper = 65535
-			}
-			v6Upper := len(v6.deniedPorts)
-			if v6.allDenied {
-				v6Upper = 65535
-			}
-			if v6Upper < v4v6Upper {
-				v4v6Upper = v6Upper
+			v4v6Upper := 0
+			if checkAllV4V6 {
+				v4v6Upper = len(v4.deniedPorts)
+				if v4.allDenied {
+					v4v6Upper = 65535
+				}
+				v6Upper := len(v6.deniedPorts)
+				if v6.allDenied {
+					v6Upper = 65535
+				}
+				if v6Upper < v4v6Upper {
+					v4v6Upper = v6Upper
+				}
 			}
 			tdLen := 0
 			if td != nil {
@@ -1304,7 +1309,7 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 
 		if matchesDomain {
 			if len(r.resolvedIn) == 0 {
-				if ok, shadowIdx := hasUncovered(r, &publicDenies); ok {
+				if ok, shadowIdx := hasUncovered(r, &publicDenies, true); ok {
 					return Decision{Allowed: true, Reason: "matched egress allow rule", RuleIndex: i}
 				} else {
 					recordDenyIdx(shadowIdx)
@@ -1327,7 +1332,7 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 							addDenyProtoPorts(&prefixDenies, dp.protocol, dp.ports, dp.ruleIndex)
 						}
 					}
-					if ok, shadowIdx := hasUncovered(r, &prefixDenies); ok {
+					if ok, shadowIdx := hasUncovered(r, &prefixDenies, false); ok {
 						return Decision{Allowed: true, Reason: "matched egress allow rule", RuleIndex: i}
 					} else {
 						ruleShadowIdx = minIdx(ruleShadowIdx, shadowIdx)
@@ -1337,14 +1342,14 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 			}
 		}
 		if r.targetPublic {
-			if ok, shadowIdx := hasUncovered(r, &publicDenies); ok {
+			if ok, shadowIdx := hasUncovered(r, &publicDenies, true); ok {
 				return Decision{Allowed: true, Reason: "matched egress allow rule", RuleIndex: i}
 			} else {
 				recordDenyIdx(shadowIdx)
 			}
 		}
 		if r.targetLAN {
-			if ok, shadowIdx := hasUncovered(r, &lanDenies); ok {
+			if ok, shadowIdx := hasUncovered(r, &lanDenies, true); ok {
 				return Decision{Allowed: true, Reason: "matched egress allow rule", RuleIndex: i}
 			} else {
 				recordDenyIdx(shadowIdx)
@@ -1555,26 +1560,21 @@ func (pe *PolicyEngine) EvaluateDomain(domain, proto string, port uint16) Decisi
 				recordDenyIdx(minIdx(publicDenyIdx, allIPsDenyIdx))
 				domainMatches = false
 			} else if len(r.resolvedIn) > 0 {
-				if allIPsDenied {
-					recordDenyIdx(allIPsDenyIdx)
+				anyReachable := false
+				ruleShadowIdx := -1
+				for _, allowP := range r.resolvedIn {
+					shadowed, sIdx := pe.isAllowPrefixShadowedLocked(
+						allowP, publicDenyIdx, lanDenyIdx, deniedPrefixes, deniedPrefixRuleIdx,
+					)
+					if !shadowed {
+						anyReachable = true
+						break
+					}
+					ruleShadowIdx = minIdx(ruleShadowIdx, sIdx)
+				}
+				if !anyReachable {
+					recordDenyIdx(ruleShadowIdx)
 					domainMatches = false
-				} else {
-					anyReachable := false
-					ruleShadowIdx := -1
-					for _, allowP := range r.resolvedIn {
-						shadowed, sIdx := pe.isAllowPrefixShadowedLocked(
-							allowP, publicDenyIdx, lanDenyIdx, deniedPrefixes, deniedPrefixRuleIdx,
-						)
-						if !shadowed {
-							anyReachable = true
-							break
-						}
-						ruleShadowIdx = minIdx(ruleShadowIdx, sIdx)
-					}
-					if !anyReachable {
-						recordDenyIdx(ruleShadowIdx)
-						domainMatches = false
-					}
 				}
 			}
 		}
