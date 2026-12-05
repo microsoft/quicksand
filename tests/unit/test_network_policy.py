@@ -3802,8 +3802,9 @@ class TestHostNetStackLive:
                 sb12l._netstack = stack12l
                 sb12l._is_running = True
 
-                with anyio.move_on_after(0.05):
+                with anyio.CancelScope() as scope_egress:
                     async with sb12l.network.egress.allow("temp-anyio.example", ports=443):
+                        scope_egress.deadline = anyio.current_time() + 0.02
                         await anyio.sleep(1.0)
                 assert (
                     Egress.allow("temp-anyio.example", ports=443) not in sb12l.network.policy.egress
@@ -3814,11 +3815,12 @@ class TestHostNetStackLive:
                 )
 
                 captured_fwd_port: int | None = None
-                with anyio.move_on_after(0.05):
+                with anyio.CancelScope() as scope_fwd:
                     async with sb12l.port_forwards.add(
                         Forward(Host(0), Guest(8399), id="f-anyio-temp")
                     ) as b_anyio:
                         captured_fwd_port = b_anyio.host_port
+                        scope_fwd.deadline = anyio.current_time() + 0.02
                         await anyio.sleep(1.0)
                 assert captured_fwd_port is not None
                 with (
@@ -3831,14 +3833,14 @@ class TestHostNetStackLive:
                 # __aenter__ cancelled by AnyIO while apply PUT is in flight must finish
                 # rollback before raising so the rule does not leak on the sidecar.
                 async def _slow_enter_put(policy, *, generation, forwards=None, mutation_id=None):
-                    await asyncio.sleep(0.08)
+                    await asyncio.sleep(0.3)
                     return await real_put12l(
                         policy, generation=generation, forwards=forwards, mutation_id=mutation_id
                     )
 
                 monkeypatch.setattr(stack12l._client, "put_state", _slow_enter_put)
                 try:
-                    with anyio.move_on_after(0.02):
+                    with anyio.move_on_after(0.05):
                         async with sb12l.network.egress.allow(
                             "temp-enter-anyio.example", ports=443
                         ):

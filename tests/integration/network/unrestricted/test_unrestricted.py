@@ -16,7 +16,7 @@ _RESOLVE_FAKE_IP = (
     "if command -v nslookup >/dev/null 2>&1; then "
     'nslookup "$1" 10.0.2.3 2>/dev/null '
     "| grep -oE '198\\.(18|19)\\.[0-9]+\\.[0-9]+' | head -n 1; "
-    "else "
+    "elif command -v python3 >/dev/null 2>&1; then "
     'python3 -c \'import socket,struct,sys; n=sys.argv[1].strip("."); '
     'q=b"\\x12\\x34\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00"+'
     'b"".join(bytes([len(p)])+p.encode() for p in n.split("."))+b"\\x00\\x00\\x01\\x00\\x01"; '
@@ -24,6 +24,15 @@ _RESOLVE_FAKE_IP = (
     's.sendto(q,("10.0.2.3",53)); r,_=s.recvfrom(512); '
     'ip=".".join(map(str,r[-4:])) if (r[3]&15)==0 and struct.unpack("!H",r[6:8])[0]>=1 else ""; '
     'print(ip) if ip.startswith(("198.18.","198.19.")) else None\' "$1" 2>/dev/null; '
+    "else "
+    "perl -MSocket -e '$n=shift;$n=~s/\\.$//;"
+    '$q=pack("n6",0x1234,0x0100,1,0,0,0).join("",map{pack("C/a*",$_)}split(/\\./,$n)).pack("Cn2",0,1,1);'
+    "socket(my $s,PF_INET,SOCK_DGRAM,0) or exit 1;"
+    'send($s,$q,0,sockaddr_in(53,inet_aton("10.0.2.3"))) or exit 1;'
+    'vec(my $rin="",fileno($s),1)=1;select($rin,undef,undef,3)>0 or exit 1;'
+    'recv($s,my $r,512,0) or exit 1;my($f,$a)=unpack("x2n x2n",$r);'
+    'if(($f&15)==0&&$a>=1&&length($r)>=4){my $ip=join(".",unpack("C4",substr($r,-4)));'
+    'print "$ip\\n" if $ip=~/^198\\.(18|19)\\./}\' "$1" 2>/dev/null; '
     "fi; }; "
 )
 

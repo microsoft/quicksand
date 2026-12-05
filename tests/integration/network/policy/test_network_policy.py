@@ -22,7 +22,7 @@ _RESOLVE_FAKE_IP = (
     "if command -v nslookup >/dev/null 2>&1; then "
     'nslookup "$1" 10.0.2.3 2>/dev/null '
     "| grep -oE '198\\.(18|19)\\.[0-9]+\\.[0-9]+' | head -n 1; "
-    "else "
+    "elif command -v python3 >/dev/null 2>&1; then "
     'python3 -c \'import socket,struct,sys; n=sys.argv[1].strip("."); '
     'q=b"\\x12\\x34\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00"+'
     'b"".join(bytes([len(p)])+p.encode() for p in n.split("."))+b"\\x00\\x00\\x01\\x00\\x01"; '
@@ -30,6 +30,15 @@ _RESOLVE_FAKE_IP = (
     's.sendto(q,("10.0.2.3",53)); r,_=s.recvfrom(512); '
     'ip=".".join(map(str,r[-4:])) if (r[3]&15)==0 and struct.unpack("!H",r[6:8])[0]>=1 else ""; '
     'print(ip) if ip.startswith(("198.18.","198.19.")) else None\' "$1" 2>/dev/null; '
+    "else "
+    "perl -MSocket -e '$n=shift;$n=~s/\\.$//;"
+    '$q=pack("n6",0x1234,0x0100,1,0,0,0).join("",map{pack("C/a*",$_)}split(/\\./,$n)).pack("Cn2",0,1,1);'
+    "socket(my $s,PF_INET,SOCK_DGRAM,0) or exit 1;"
+    'send($s,$q,0,sockaddr_in(53,inet_aton("10.0.2.3"))) or exit 1;'
+    'vec(my $rin="",fileno($s),1)=1;select($rin,undef,undef,3)>0 or exit 1;'
+    'recv($s,my $r,512,0) or exit 1;my($f,$a)=unpack("x2n x2n",$r);'
+    'if(($f&15)==0&&$a>=1&&length($r)>=4){my $ip=join(".",unpack("C4",substr($r,-4)));'
+    'print "$ip\\n" if $ip=~/^198\\.(18|19)\\./}\' "$1" 2>/dev/null; '
     "fi; }; "
 )
 
@@ -38,7 +47,7 @@ _SEND_RAW_TCP = (
     "send_raw_tcp() { "
     "if command -v nc >/dev/null 2>&1; then "
     'nc -w 5 "$1" "$2"; '
-    "else "
+    "elif command -v python3 >/dev/null 2>&1; then "
     "python3 -c 'import socket,sys; s=socket.create_connection((sys.argv[1],int(sys.argv[2])),5); "
     "s.settimeout(5); s.sendall(sys.stdin.buffer.read()); "
     'out=b"";\n'
@@ -46,6 +55,13 @@ _SEND_RAW_TCP = (
     " try:\n  c=s.recv(4096)\n except OSError:\n  break\n"
     " if not c: break\n out+=c\n"
     'sys.stdout.buffer.write(out)\' "$1" "$2"; '
+    "else "
+    "perl -MSocket -e 'my($h,$p)=@ARGV;local $/;my $in=<STDIN>;"
+    "socket(my $s,PF_INET,SOCK_STREAM,0) or exit 1;"
+    "connect($s,sockaddr_in($p,inet_aton($h))) or exit 1;"
+    "send($s,$in,0);"
+    'while(1){vec(my $r="",fileno($s),1)=1;last unless select($r,undef,undef,5)>0;'
+    'my $b="";my $n=sysread($s,$b,4096);last unless $n;print $b}\' "$1" "$2"; '
     "fi; }; "
 )
 

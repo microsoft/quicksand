@@ -15,7 +15,7 @@ import pytest_asyncio
 from quicksand import LAN, PUBLIC, Egress, NetworkPolicy, Sandbox
 
 from tests.conftest import has_qemu
-from tests.integration.conftest import _skip_or_fail_live
+from tests.integration.conftest import _skip_or_fail_live, get_vm_type
 
 _GUEST_SUBNET = ipaddress.IPv4Network("10.0.2.0/24")
 
@@ -127,7 +127,7 @@ async def shared_sandbox(real_image, real_kernel):
         _skip_or_fail_live("QEMU not installed")
 
     sandbox = Sandbox(
-        image="pypi://quicksand-ubuntu",
+        image=f"pypi://quicksand-{get_vm_type()}",
         network=NetworkPolicy(Egress.allow(PUBLIC, LAN), inspect_sni=False),
     )
     await sandbox.start()
