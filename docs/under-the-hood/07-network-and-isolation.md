@@ -76,8 +76,8 @@ To keep a single sandbox from exhausting host sockets or file descriptors, `quic
 
 | Scope | Default cap | Overflow behavior | `sb.network.events()` reason |
 |---|---|---|---|
-| Outbound TCP egress | 512 concurrent flows | TCP RST (`r.Complete(true)`) | `"egress TCP flow limit reached"` |
-| Outbound UDP egress | 256 concurrent 5-tuples (30 s idle hold) | Packet dropped | `"egress UDP flow limit reached"` |
+| Outbound TCP egress | 512 concurrent flows | TCP RST (`r.Complete(true)`) | `"TCP egress flow limit reached"` |
+| Outbound UDP egress | 256 concurrent 5-tuples (30 s idle hold) | Packet dropped | `"UDP egress flow limit reached"` |
 | `Forward(Guest, Host)` | 128 concurrent TCP flows | TCP RST | `"guest forward flow limit reached"` |
 | Internal SMB mount (`10.0.2.100:445`) | 64 dedicated TCP flows | TCP RST | `"SMB forward flow limit reached"` |
 | Built-in DNS (`10.0.2.3:53`) | 64 concurrent workers | UDP `SERVFAIL` / TCP close | — |

@@ -311,7 +311,11 @@ func extractEmbeddedIPv4Prefixes(p netip.Prefix, configured, discovered []netip.
 	var out []netip.Prefix
 
 	switch {
-	case (nat64WellKnown.Contains(p.Addr()) || ipv4Compat.Contains(p.Addr())) && p.Bits() > 96:
+	case nat64WellKnown.Contains(p.Addr()) && p.Bits() > 96:
+		v4 := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+		out = append(out, netip.PrefixFrom(v4, p.Bits()-96).Masked())
+	case ipv4Compat.Contains(p.Addr()) && p.Bits() > 96 &&
+		!(p.Bits() == 128 && (p.Addr() == netip.IPv6Unspecified() || p.Addr() == ipv6Loopback)):
 		v4 := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
 		out = append(out, netip.PrefixFrom(v4, p.Bits()-96).Masked())
 	case sixToFour.Contains(p.Addr()) && p.Bits() > 16:
@@ -397,6 +401,42 @@ func isHostLoopbackPrefixWithNAT64(p netip.Prefix, configured, discovered []neti
 	return false
 }
 
+func isHostLoopbackPrefixForAddrWithNAT64(p netip.Prefix, addr netip.Addr, configured, discovered []netip.Prefix) bool {
+	if !p.IsValid() || !addr.IsValid() {
+		return false
+	}
+	p = p.Masked()
+	addr = addr.Unmap()
+
+	hasLoopbackEmbedded := false
+	for _, e := range extractEmbeddedIPv4s(addr, configured, discovered) {
+		if !matchesAnyPrefix(hostLoopbackPrefixes, e.addr) {
+			continue
+		}
+		hasLoopbackEmbedded = true
+		if p.Addr().Is4() {
+			if !p.Contains(e.addr) || !prefixStrictlyInAny(hostLoopbackPrefixes, p) {
+				return false
+			}
+			continue
+		}
+		matchedEmbedded := false
+		for _, ep := range extractEmbeddedIPv4Prefixes(p, configured, discovered) {
+			if ep.Contains(e.addr) && prefixStrictlyInAny(hostLoopbackPrefixes, ep) {
+				matchedEmbedded = true
+				break
+			}
+		}
+		if !matchedEmbedded {
+			return false
+		}
+	}
+	if hasLoopbackEmbedded {
+		return true
+	}
+	return isHostLoopbackPrefixWithNAT64(p, configured, discovered)
+}
+
 // IsPrivateAddr reports whether addr falls in any loopback, private, link-local,
 // cloud metadata (IMDS / Azure WireServer), multicast, non-global-unicast, or
 // reserved range directly or via IPv6 transition/NAT64 encodings.
@@ -434,6 +474,47 @@ func isPrivatePrefixWithNAT64(p netip.Prefix, configured, discovered []netip.Pre
 		}
 	}
 	return false
+}
+
+func isPrivatePrefixForAddrWithNAT64(p netip.Prefix, addr netip.Addr, configured, discovered []netip.Prefix) bool {
+	if !p.IsValid() || !addr.IsValid() {
+		return false
+	}
+	p = p.Masked()
+	addr = addr.Unmap()
+
+	// If addr embeds any private/non-global IPv4 address (via NAT64, 6to4,
+	// Teredo, or IPv4-compatible encoding), an outer IPv6 private container
+	// like fc00::/7, 64:ff9b:1::/48, 2002::/16, or a whole NAT64 prefix must
+	// not authorize the embedded private IPv4 — require p to explicitly scope
+	// that embedded private IPv4 range.
+	hasPrivateEmbedded := false
+	for _, e := range extractEmbeddedIPv4s(addr, configured, discovered) {
+		if e.addr.IsGlobalUnicast() && !matchesAnyPrefix(privatePrefixes, e.addr) {
+			continue
+		}
+		hasPrivateEmbedded = true
+		if p.Addr().Is4() {
+			if !p.Contains(e.addr) || !prefixStrictlyInAny(privatePrefixes, p) {
+				return false
+			}
+			continue
+		}
+		matchedEmbedded := false
+		for _, ep := range extractEmbeddedIPv4Prefixes(p, configured, discovered) {
+			if ep.Contains(e.addr) && prefixStrictlyInAny(privatePrefixes, ep) {
+				matchedEmbedded = true
+				break
+			}
+		}
+		if !matchedEmbedded {
+			return false
+		}
+	}
+	if hasPrivateEmbedded {
+		return true
+	}
+	return isPrivatePrefixWithNAT64(p, configured, discovered)
 }
 
 // IsLANAddr reports whether addr falls strictly in routed RFC 1918 / IPv6 ULA
@@ -932,12 +1013,19 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 		allDenied   bool
 		deniedPorts map[uint16]struct{}
 	}
+	type denyPrefixEntry struct {
+		prefix    netip.Prefix
+		protocol  string
+		ports     map[uint16]struct{}
+		ruleIndex int
+	}
 	var (
-		domainDenies [2]protoCoverage // 0: tcp, 1: udp
-		publicDenies [2]protoCoverage
-		lanDenies    [2]protoCoverage
-		allV4Denies  [2]protoCoverage
-		allV6Denies  [2]protoCoverage
+		domainDenies   [2]protoCoverage // 0: tcp, 1: udp
+		publicDenies   [2]protoCoverage
+		lanDenies      [2]protoCoverage
+		allV4Denies    [2]protoCoverage
+		allV6Denies    [2]protoCoverage
+		deniedPrefixes []denyPrefixEntry
 	)
 	protosFor := func(proto string) []int {
 		switch proto {
@@ -949,26 +1037,56 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 			return []int{0, 1}
 		}
 	}
-	addDeny := func(covs *[2]protoCoverage, r compiledRule) {
-		for _, pidx := range protosFor(r.protocol) {
+	addDenyProtoPorts := func(covs *[2]protoCoverage, proto string, ports map[uint16]struct{}) {
+		for _, pidx := range protosFor(proto) {
 			cov := &covs[pidx]
 			if cov.allDenied {
 				continue
 			}
-			if len(r.ports) == 0 {
+			if len(ports) == 0 {
 				cov.allDenied = true
 				cov.deniedPorts = nil
 				continue
 			}
 			if cov.deniedPorts == nil {
-				cov.deniedPorts = make(map[uint16]struct{}, len(r.ports))
+				cov.deniedPorts = make(map[uint16]struct{}, len(ports))
 			}
-			for p := range r.ports {
+			for p := range ports {
 				cov.deniedPorts[p] = struct{}{}
 			}
 			if len(cov.deniedPorts) == 65535 {
 				cov.allDenied = true
 				cov.deniedPorts = nil
+			}
+		}
+	}
+	addDeny := func(covs *[2]protoCoverage, r compiledRule) {
+		addDenyProtoPorts(covs, r.protocol, r.ports)
+	}
+	mergeCov := func(dst, src *[2]protoCoverage) {
+		for pidx := 0; pidx < 2; pidx++ {
+			d := &dst[pidx]
+			s := &src[pidx]
+			if d.allDenied {
+				continue
+			}
+			if s.allDenied {
+				d.allDenied = true
+				d.deniedPorts = nil
+				continue
+			}
+			if len(s.deniedPorts) == 0 {
+				continue
+			}
+			if d.deniedPorts == nil {
+				d.deniedPorts = make(map[uint16]struct{}, len(s.deniedPorts))
+			}
+			for p := range s.deniedPorts {
+				d.deniedPorts[p] = struct{}{}
+			}
+			if len(d.deniedPorts) == 65535 {
+				d.allDenied = true
+				d.deniedPorts = nil
 			}
 		}
 	}
@@ -1034,6 +1152,11 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 	}
 
 	firstDenyIdx := -1
+	recordDenyIdx := func(idx int) {
+		if idx >= 0 && (firstDenyIdx < 0 || idx < firstDenyIdx) {
+			firstDenyIdx = idx
+		}
+	}
 	for i, r := range pe.egressRules {
 		matchesDomain := len(r.domains) > 0 && matchesAnyDomain(r.domains, host)
 		if !r.allow {
@@ -1051,6 +1174,12 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 				matched = true
 			}
 			for _, pref := range r.prefixes {
+				deniedPrefixes = append(deniedPrefixes, denyPrefixEntry{
+					prefix:    pref,
+					protocol:  r.protocol,
+					ports:     r.ports,
+					ruleIndex: i,
+				})
 				if pref.Bits() == 0 && pref.Addr().Is4() {
 					addDeny(&allV4Denies, r)
 					matched = true
@@ -1059,8 +1188,8 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 					matched = true
 				}
 			}
-			if matched && firstDenyIdx < 0 {
-				firstDenyIdx = i
+			if matched {
+				recordDenyIdx(i)
 			}
 			if domainDenies[0].allDenied && domainDenies[1].allDenied {
 				return Decision{Allowed: false, Reason: "matched egress deny rule", RuleIndex: firstDenyIdx}
@@ -1069,14 +1198,30 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 		}
 
 		if matchesDomain {
-			var targetDenies *[2]protoCoverage
 			if len(r.resolvedIn) == 0 {
-				targetDenies = &publicDenies
-			} else if pe.allPrefixesLANLocked(r.resolvedIn) {
-				targetDenies = &lanDenies
-			}
-			if hasUncovered(r, targetDenies) {
-				return Decision{Allowed: true, Reason: "matched egress allow rule", RuleIndex: i}
+				if hasUncovered(r, &publicDenies) {
+					return Decision{Allowed: true, Reason: "matched egress allow rule", RuleIndex: i}
+				}
+			} else {
+				for _, allowP := range r.resolvedIn {
+					var prefixDenies [2]protoCoverage
+					if !isPrivatePrefixWithNAT64(allowP, pe.nat64Prefixes, pe.discoveredNAT64) &&
+						!isHostLoopbackPrefixWithNAT64(allowP, pe.nat64Prefixes, pe.discoveredNAT64) {
+						mergeCov(&prefixDenies, &publicDenies)
+					}
+					if isLANPrefixWithNAT64(allowP, pe.nat64Prefixes, pe.discoveredNAT64) {
+						mergeCov(&prefixDenies, &lanDenies)
+					}
+					for _, dp := range deniedPrefixes {
+						if denyPrefixCoversAllowPrefix(dp.prefix, allowP, pe.nat64Prefixes, pe.discoveredNAT64) {
+							addDenyProtoPorts(&prefixDenies, dp.protocol, dp.ports)
+							recordDenyIdx(dp.ruleIndex)
+						}
+					}
+					if hasUncovered(r, &prefixDenies) {
+						return Decision{Allowed: true, Reason: "matched egress allow rule", RuleIndex: i}
+					}
+				}
 			}
 		}
 		if r.targetPublic && hasUncovered(r, &publicDenies) {
@@ -1093,16 +1238,66 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 	return Decision{Allowed: false, Reason: "default egress deny", RuleIndex: -1}
 }
 
-func (pe *PolicyEngine) allPrefixesLANLocked(prefixes []netip.Prefix) bool {
-	if len(prefixes) == 0 {
+func denyPrefixCoversAllowPrefix(denyP, allowP netip.Prefix, configured, discovered []netip.Prefix) bool {
+	if !denyP.IsValid() || !allowP.IsValid() {
 		return false
 	}
-	for _, p := range prefixes {
-		if !isLANPrefixWithNAT64(p, pe.nat64Prefixes, pe.discoveredNAT64) {
-			return false
+	denyP = denyP.Masked()
+	allowP = allowP.Masked()
+	if denyP.Addr().Is4() == allowP.Addr().Is4() {
+		return denyP.Contains(allowP.Addr()) && allowP.Bits() >= denyP.Bits()
+	}
+	if !denyP.Addr().Is4() || !allowP.Addr().Is6() {
+		return false
+	}
+	// An IPv4 deny prefix matches IPv6 addresses via embedded IPv4 extraction
+	// (NAT64, 6to4, Teredo, IPv4-compatible excluding :: and ::1).
+	for _, ep := range extractEmbeddedIPv4Prefixes(allowP, configured, discovered) {
+		if denyP.Contains(ep.Addr()) && ep.Bits() >= denyP.Bits() {
+			return true
 		}
 	}
-	return true
+	if denyP.Bits() == 0 {
+		if (nat64WellKnown.Contains(allowP.Addr()) && allowP.Bits() >= nat64WellKnown.Bits()) ||
+			(sixToFour.Contains(allowP.Addr()) && allowP.Bits() >= sixToFour.Bits()) ||
+			(teredoPrefix.Contains(allowP.Addr()) && allowP.Bits() >= teredoPrefix.Bits()) {
+			return true
+		}
+		if ipv4Compat.Contains(allowP.Addr()) && allowP.Bits() >= ipv4Compat.Bits() &&
+			!isHostLoopbackPrefixWithNAT64(allowP, configured, discovered) {
+			return true
+		}
+		for _, list := range [][]netip.Prefix{configured, discovered} {
+			for _, np := range list {
+				if np.IsValid() && np.Contains(allowP.Addr()) && allowP.Bits() >= np.Bits() {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (pe *PolicyEngine) isAllowPrefixShadowedLocked(
+	allowP netip.Prefix,
+	deniedPublic bool,
+	deniedLAN bool,
+	deniedPrefixes []netip.Prefix,
+) (bool, int) {
+	if deniedPublic &&
+		!isPrivatePrefixWithNAT64(allowP, pe.nat64Prefixes, pe.discoveredNAT64) &&
+		!isHostLoopbackPrefixWithNAT64(allowP, pe.nat64Prefixes, pe.discoveredNAT64) {
+		return true, -1
+	}
+	if deniedLAN && isLANPrefixWithNAT64(allowP, pe.nat64Prefixes, pe.discoveredNAT64) {
+		return true, -1
+	}
+	for idx, denyP := range deniedPrefixes {
+		if denyPrefixCoversAllowPrefix(denyP, allowP, pe.nat64Prefixes, pe.discoveredNAT64) {
+			return true, idx
+		}
+	}
+	return false, -1
 }
 
 // EvaluateDomain checks whether an outbound connection to (domain, proto, port)
@@ -1121,7 +1316,14 @@ func (pe *PolicyEngine) EvaluateDomain(domain, proto string, port uint16) Decisi
 	deniedLAN := false
 	deniedAllV4 := false
 	deniedAllV6 := false
+	var deniedPrefixes []netip.Prefix
+	var deniedPrefixRuleIdx []int
 	firstDenyIdx := -1
+	recordDenyIdx := func(idx int) {
+		if idx >= 0 && (firstDenyIdx < 0 || idx < firstDenyIdx) {
+			firstDenyIdx = idx
+		}
+	}
 
 	for i, r := range pe.egressRules {
 		if !matchesProtoPort(r.protocol, r.ports, proto, port) {
@@ -1142,27 +1344,21 @@ func (pe *PolicyEngine) EvaluateDomain(domain, proto string, port uint16) Decisi
 			}
 			if r.targetPublic {
 				deniedPublic = true
-				if firstDenyIdx < 0 {
-					firstDenyIdx = i
-				}
+				recordDenyIdx(i)
 			}
 			if r.targetLAN {
 				deniedLAN = true
-				if firstDenyIdx < 0 {
-					firstDenyIdx = i
-				}
+				recordDenyIdx(i)
 			}
 			for _, pref := range r.prefixes {
+				deniedPrefixes = append(deniedPrefixes, pref)
+				deniedPrefixRuleIdx = append(deniedPrefixRuleIdx, i)
 				if pref.Bits() == 0 && pref.Addr().Is4() {
 					deniedAllV4 = true
-					if firstDenyIdx < 0 {
-						firstDenyIdx = i
-					}
+					recordDenyIdx(i)
 				} else if pref.Bits() == 0 && pref.Addr().Is6() {
 					deniedAllV6 = true
-					if firstDenyIdx < 0 {
-						firstDenyIdx = i
-					}
+					recordDenyIdx(i)
 				}
 			}
 			continue
@@ -1171,7 +1367,16 @@ func (pe *PolicyEngine) EvaluateDomain(domain, proto string, port uint16) Decisi
 		allIPsDenied := deniedAllV4 && deniedAllV6
 		effectivePublic := r.targetPublic && !deniedPublic && !allIPsDenied
 		effectiveLAN := r.targetLAN && !deniedLAN && !allIPsDenied
-		effectivePrefixes := len(r.prefixes) > 0 && !allIPsDenied
+		effectivePrefixes := false
+		if len(r.prefixes) > 0 && !allIPsDenied {
+			for _, allowP := range r.prefixes {
+				shadowed, _ := pe.isAllowPrefixShadowedLocked(allowP, deniedPublic, deniedLAN, deniedPrefixes)
+				if !shadowed {
+					effectivePrefixes = true
+					break
+				}
+			}
+		}
 
 		if effectivePrefixes || effectivePublic || effectiveLAN {
 			hasEarlierCIDRAllow = true
@@ -1185,8 +1390,23 @@ func (pe *PolicyEngine) EvaluateDomain(domain, proto string, port uint16) Decisi
 			if len(r.resolvedIn) == 0 && (deniedPublic || allIPsDenied) {
 				domainMatches = false
 			} else if len(r.resolvedIn) > 0 {
-				if allIPsDenied || (deniedLAN && pe.allPrefixesLANLocked(r.resolvedIn)) {
+				if allIPsDenied {
 					domainMatches = false
+				} else {
+					anyReachable := false
+					for _, allowP := range r.resolvedIn {
+						shadowed, dpPos := pe.isAllowPrefixShadowedLocked(allowP, deniedPublic, deniedLAN, deniedPrefixes)
+						if !shadowed {
+							anyReachable = true
+							break
+						}
+						if dpPos >= 0 {
+							recordDenyIdx(deniedPrefixRuleIdx[dpPos])
+						}
+					}
+					if !anyReachable {
+						domainMatches = false
+					}
 				}
 			}
 		}
@@ -1290,10 +1510,10 @@ func (pe *PolicyEngine) EvaluateIP(addr netip.Addr, proto string, port uint16) D
 		if !r.allow {
 			return Decision{Allowed: false, Reason: "matched egress CIDR deny rule", RuleIndex: i}
 		}
-		if isLoopback && !isHostLoopbackPrefixWithNAT64(matchedPrefix, pe.nat64Prefixes, pe.discoveredNAT64) {
+		if isLoopback && !isHostLoopbackPrefixForAddrWithNAT64(matchedPrefix, addr, pe.nat64Prefixes, pe.discoveredNAT64) {
 			continue
 		}
-		if isPriv && !isPrivatePrefixWithNAT64(matchedPrefix, pe.nat64Prefixes, pe.discoveredNAT64) {
+		if isPriv && !isPrivatePrefixForAddrWithNAT64(matchedPrefix, addr, pe.nat64Prefixes, pe.discoveredNAT64) {
 			continue
 		}
 		return Decision{
@@ -1367,8 +1587,8 @@ func (pe *PolicyEngine) EvaluateDirectIPWithHost(
 		}
 		if len(r.prefixes) > 0 {
 			if matchedPrefix, ok := pe.matchingPrefixLocked(r.prefixes, addr, false); ok {
-				loopbackOK := !isLoopback || isHostLoopbackPrefixWithNAT64(matchedPrefix, pe.nat64Prefixes, pe.discoveredNAT64)
-				privateOK := !isPriv || isPrivatePrefixWithNAT64(matchedPrefix, pe.nat64Prefixes, pe.discoveredNAT64)
+				loopbackOK := !isLoopback || isHostLoopbackPrefixForAddrWithNAT64(matchedPrefix, addr, pe.nat64Prefixes, pe.discoveredNAT64)
+				privateOK := !isPriv || isPrivatePrefixForAddrWithNAT64(matchedPrefix, addr, pe.nat64Prefixes, pe.discoveredNAT64)
 				if loopbackOK && privateOK {
 					return Decision{
 						Allowed:              true,
@@ -1383,8 +1603,8 @@ func (pe *PolicyEngine) EvaluateDirectIPWithHost(
 		if host != "" && len(r.domains) > 0 && matchesAnyDomain(r.domains, host) {
 			if len(r.resolvedIn) > 0 {
 				if resPrefix, ok := pe.matchingPrefixLocked(r.resolvedIn, addr, false); ok {
-					loopbackOK := !isLoopback || isHostLoopbackPrefixWithNAT64(resPrefix, pe.nat64Prefixes, pe.discoveredNAT64)
-					privateOK := !isPriv || isPrivatePrefixWithNAT64(resPrefix, pe.nat64Prefixes, pe.discoveredNAT64)
+					loopbackOK := !isLoopback || isHostLoopbackPrefixForAddrWithNAT64(resPrefix, addr, pe.nat64Prefixes, pe.discoveredNAT64)
+					privateOK := !isPriv || isPrivatePrefixForAddrWithNAT64(resPrefix, addr, pe.nat64Prefixes, pe.discoveredNAT64)
 					if loopbackOK && privateOK {
 						return Decision{Allowed: true, Reason: "matched egress domain allow rule", RuleIndex: i}
 					}
@@ -1483,8 +1703,8 @@ func (pe *PolicyEngine) matchingPrefixLocked(prefixes []netip.Prefix, addr netip
 		}
 		if !found ||
 			effBits > bestBits ||
-			(effBits == bestBits && isPrivatePrefixWithNAT64(p, pe.nat64Prefixes, pe.discoveredNAT64) && !isPrivatePrefixWithNAT64(best, pe.nat64Prefixes, pe.discoveredNAT64)) ||
-			(effBits == bestBits && isHostLoopbackPrefixWithNAT64(p, pe.nat64Prefixes, pe.discoveredNAT64) && !isHostLoopbackPrefixWithNAT64(best, pe.nat64Prefixes, pe.discoveredNAT64)) {
+			(effBits == bestBits && isPrivatePrefixForAddrWithNAT64(p, addr, pe.nat64Prefixes, pe.discoveredNAT64) && !isPrivatePrefixForAddrWithNAT64(best, addr, pe.nat64Prefixes, pe.discoveredNAT64)) ||
+			(effBits == bestBits && isHostLoopbackPrefixForAddrWithNAT64(p, addr, pe.nat64Prefixes, pe.discoveredNAT64) && !isHostLoopbackPrefixForAddrWithNAT64(best, addr, pe.nat64Prefixes, pe.discoveredNAT64)) {
 			best = p
 			bestBits = effBits
 			found = true

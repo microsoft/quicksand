@@ -1018,3 +1018,254 @@ func TestTargetDenyShadowsDNSAndDomainAndNonAddressDNS(t *testing.T) {
 		t.Error("expected 0.0.0.0/0 + ::/0 deny to disable AllowNonAddressDNS")
 	}
 }
+
+func TestBroadIPv6PrivatePrefixDoesNotAuthorizeNAT64EmbeddedPrivateIPv4(t *testing.T) {
+	// Broad IPv6 private containers (fc00::/7, fd00:64::/96, 64:ff9b:1::/48,
+	// 64:ff9b:1::/96) must NOT authorize NAT64-embedded IMDS, Azure WireServer,
+	// RFC1918, CGNAT, FakeIP, or loopback — either via CIDR allow or resolved_in.
+	for _, tc := range []struct {
+		name      string
+		nat64     []string
+		allowCIDR string
+		blocked   []string
+		allowed   []string
+	}{
+		{
+			name:      "ULA fc00::/7 with ULA NAT64",
+			nat64:     []string{"fd00:64::/96"},
+			allowCIDR: "fc00::/7",
+			blocked: []string{
+				"fd00:64::169.254.169.254", // IMDS
+				"fd00:64::168.63.129.16",   // Azure WireServer
+				"fd00:64::10.0.0.1",        // RFC1918
+				"fd00:64::100.64.0.1",      // CGNAT
+				"fd00:64::198.18.0.1",      // FakeIP
+				"fd00:64::127.0.0.1",       // Loopback
+				"fd00:64::0.0.0.0",         // Unspecified
+			},
+			allowed: []string{
+				"fd12:3456::1",           // Non-NAT64 ULA host
+				"fd00:64::93.184.216.34", // Public IPv4 via ULA NAT64
+			},
+		},
+		{
+			name:      "ULA NAT64 /96 itself",
+			nat64:     []string{"fd00:64::/96"},
+			allowCIDR: "fd00:64::/96",
+			blocked: []string{
+				"fd00:64::169.254.169.254",
+				"fd00:64::168.63.129.16",
+				"fd00:64::10.0.0.1",
+				"fd00:64::127.0.0.1",
+			},
+			allowed: []string{
+				"fd00:64::93.184.216.34",
+			},
+		},
+		{
+			name:      "RFC8215 64:ff9b:1::/48 with 64:ff9b:1::/96 NAT64",
+			nat64:     []string{"64:ff9b:1::/96"},
+			allowCIDR: "64:ff9b:1::/48",
+			blocked: []string{
+				"64:ff9b:1::169.254.169.254",
+				"64:ff9b:1::168.63.129.16",
+				"64:ff9b:1::10.0.0.1",
+				"64:ff9b:1::127.0.0.1",
+			},
+			allowed: []string{
+				"64:ff9b:1::93.184.216.34",
+			},
+		},
+		{
+			name:      "RFC8215 64:ff9b:1::/96 itself",
+			nat64:     []string{"64:ff9b:1::/96"},
+			allowCIDR: "64:ff9b:1::/96",
+			blocked: []string{
+				"64:ff9b:1::169.254.169.254",
+				"64:ff9b:1::10.0.0.1",
+				"64:ff9b:1::127.0.0.1",
+			},
+			allowed: []string{
+				"64:ff9b:1::93.184.216.34",
+			},
+		},
+		{
+			name:      "Explicit narrow NAT64 private CIDR still allowed",
+			nat64:     []string{"fd00:64::/96"},
+			allowCIDR: "fd00:64::a9fe:a9fe/128",
+			blocked: []string{
+				"fd00:64::10.0.0.1",
+				"fd00:64::127.0.0.1",
+			},
+			allowed: []string{
+				"fd00:64::169.254.169.254",
+			},
+		},
+		{
+			name:      "Explicit narrow IPv4 private CIDR still allowed via NAT64",
+			nat64:     []string{"fd00:64::/96"},
+			allowCIDR: "10.0.0.0/8",
+			blocked: []string{
+				"fd00:64::169.254.169.254",
+				"fd00:64::127.0.0.1",
+			},
+			allowed: []string{
+				"fd00:64::10.0.0.5",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peCIDR, err := NewPolicyEngine(PolicyConfig{
+				NAT64Prefixes: tc.nat64,
+				Egress:        []EgressRule{{CIDRs: []string{tc.allowCIDR}, Action: "allow"}},
+			})
+			if err != nil {
+				t.Fatalf("NewPolicyEngine CIDR: %v", err)
+			}
+			pePin, err := NewPolicyEngine(PolicyConfig{
+				NAT64Prefixes: tc.nat64,
+				Egress: []EgressRule{{
+					Domains:    []string{"svc.internal"},
+					ResolvedIn: []string{tc.allowCIDR},
+					Action:     "allow",
+					Ports:      []int{80},
+				}},
+			})
+			if err != nil {
+				t.Fatalf("NewPolicyEngine resolved_in: %v", err)
+			}
+			for _, ipStr := range tc.blocked {
+				addr := netip.MustParseAddr(ipStr)
+				if peCIDR.EvaluateIP(addr, "tcp", 80).Allowed {
+					t.Errorf("CIDR EvaluateIP(%s) unexpectedly ALLOWED under %s", ipStr, tc.allowCIDR)
+				}
+				if peCIDR.EvaluateDirectIPWithHost(addr, "svc.internal", "tcp", 80).Allowed {
+					t.Errorf("CIDR EvaluateDirectIPWithHost(%s) unexpectedly ALLOWED under %s", ipStr, tc.allowCIDR)
+				}
+				if pePin.EvaluateDirectIPWithHost(addr, "svc.internal", "tcp", 80).Allowed {
+					t.Errorf("resolved_in EvaluateDirectIPWithHost(%s) unexpectedly ALLOWED under %s", ipStr, tc.allowCIDR)
+				}
+			}
+			for _, ipStr := range tc.allowed {
+				addr := netip.MustParseAddr(ipStr)
+				if !peCIDR.EvaluateIP(addr, "tcp", 80).Allowed {
+					t.Errorf("CIDR EvaluateIP(%s) unexpectedly DENIED under %s", ipStr, tc.allowCIDR)
+				}
+				if !pePin.EvaluateDirectIPWithHost(addr, "svc.internal", "tcp", 80).Allowed {
+					t.Errorf("resolved_in EvaluateDirectIPWithHost(%s) unexpectedly DENIED under %s", ipStr, tc.allowCIDR)
+				}
+			}
+		})
+	}
+}
+
+func TestPrefixAndResolvedInShadowingInDNSAndDomain(t *testing.T) {
+	// 1. deny(PUBLIC) shadows resolved_in="93.184.216.0/24", resolved_in="0.0.0.0/0",
+	//    resolved_in="64:ff9b::/96", and CIDR allow "93.184.216.0/24".
+	peDenyPub, err := NewPolicyEngine(PolicyConfig{
+		Egress: []EgressRule{
+			{Targets: []string{"public"}, Action: "deny"},
+			{CIDRs: []string{"93.184.216.0/24"}, Action: "allow"},
+			{Domains: []string{"pub-cidr.example"}, ResolvedIn: []string{"93.184.216.0/24"}, Action: "allow", Ports: []int{443}},
+			{Domains: []string{"any-v4.example"}, ResolvedIn: []string{"0.0.0.0/0"}, Action: "allow", Ports: []int{443}},
+			{Domains: []string{"wk-nat64.example"}, ResolvedIn: []string{"64:ff9b::/96"}, Action: "allow", Ports: []int{443}},
+			{Domains: []string{"imds.internal"}, ResolvedIn: []string{"169.254.169.254/32"}, Action: "allow", Ports: []int{80}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine deny-PUBLIC shadowing: %v", err)
+	}
+	for _, shadowed := range []string{"pub-cidr.example", "any-v4.example", "wk-nat64.example"} {
+		if peDenyPub.EvaluateDNS(shadowed).Allowed {
+			t.Errorf("expected EvaluateDNS(%s) DENIED when shadowed by deny(PUBLIC)", shadowed)
+		}
+		d := peDenyPub.EvaluateDomain(shadowed, "tcp", 443)
+		if d.Allowed || d.HasEarlierCIDRAllow || d.HasUninspectedCIDRAllow {
+			t.Errorf("expected EvaluateDomain(%s) denied without earlier CIDR allow, got %+v", shadowed, d)
+		}
+	}
+	if !peDenyPub.EvaluateDNS("imds.internal").Allowed {
+		t.Error("expected explicit non-public resolved_in=169.254.169.254/32 to survive deny(PUBLIC)")
+	}
+
+	// 2. deny(PUBLIC) + deny(LAN) shadows mixed public + LAN resolved_in rules.
+	peDenyBoth, err := NewPolicyEngine(PolicyConfig{
+		Egress: []EgressRule{
+			{Targets: []string{"public", "lan"}, Action: "deny"},
+			{Domains: []string{"hybrid.example"}, ResolvedIn: []string{"93.184.216.0/24", "10.0.0.0/8"}, Action: "allow", Ports: []int{443}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine deny-PUBLIC+LAN: %v", err)
+	}
+	if peDenyBoth.EvaluateDNS("hybrid.example").Allowed {
+		t.Error("expected mixed public+LAN resolved_in rule shadowed by deny(PUBLIC, LAN) to fail DNS")
+	}
+	if peDenyBoth.EvaluateDomain("hybrid.example", "tcp", 443).Allowed {
+		t.Error("expected mixed public+LAN resolved_in rule shadowed by deny(PUBLIC, LAN) to fail EvaluateDomain")
+	}
+
+	// 3. Explicit CIDR deny (0.0.0.0/0 or 10.0.0.0/8) shadows matching IPv4 resolved_in & NAT64 IPv6 resolved_in.
+	peCIDRDeny, err := NewPolicyEngine(PolicyConfig{
+		Egress: []EgressRule{
+			{CIDRs: []string{"10.0.0.0/8"}, Action: "deny"},
+			{CIDRs: []string{"10.1.0.0/16"}, Action: "allow"},
+			{Domains: []string{"db.internal"}, ResolvedIn: []string{"10.1.0.0/16"}, Action: "allow", Ports: []int{5432}},
+			{Domains: []string{"db-nat64.internal"}, ResolvedIn: []string{"64:ff9b::10.1.0.0/112"}, Action: "allow", Ports: []int{5432}},
+			{Domains: []string{"multi.internal"}, ResolvedIn: []string{"10.1.0.0/16", "172.16.0.0/12"}, Action: "allow", Ports: []int{5432}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine CIDR deny shadowing: %v", err)
+	}
+	for _, shadowed := range []string{"db.internal", "db-nat64.internal"} {
+		dec := peCIDRDeny.EvaluateDNS(shadowed)
+		if dec.Allowed {
+			t.Errorf("expected EvaluateDNS(%s) DENIED when shadowed by deny(10.0.0.0/8)", shadowed)
+		}
+		if dec.RuleIndex != 0 {
+			t.Errorf("expected EvaluateDNS(%s) RuleIndex=0, got %+v", shadowed, dec)
+		}
+		dom := peCIDRDeny.EvaluateDomain(shadowed, "tcp", 5432)
+		if dom.Allowed || dom.HasEarlierCIDRAllow || dom.HasUninspectedCIDRAllow {
+			t.Errorf("expected EvaluateDomain(%s) denied without earlier CIDR allow, got %+v", shadowed, dom)
+		}
+	}
+	if !peCIDRDeny.EvaluateDNS("multi.internal").Allowed {
+		t.Error("expected multi.internal with uncovered 172.16.0.0/12 to remain ALLOWED in EvaluateDNS")
+	}
+	if !peCIDRDeny.EvaluateDomain("multi.internal", "tcp", 5432).Allowed {
+		t.Error("expected multi.internal with uncovered 172.16.0.0/12 to remain ALLOWED in EvaluateDomain")
+	}
+
+	// 4. Single-family 0.0.0.0/0 deny shadows IPv4-only resolved_in and NAT64 well-known resolved_in,
+	//    but NOT IPv6 loopback ::1/128 or public IPv6 2606:2800::/32.
+	peV4Only, err := NewPolicyEngine(PolicyConfig{
+		Egress: []EgressRule{
+			{CIDRs: []string{"0.0.0.0/0"}, Action: "deny"},
+			{Domains: []string{"v4.example"}, ResolvedIn: []string{"93.184.216.0/24"}, Action: "allow", Ports: []int{443}},
+			{Domains: []string{"nat64.example"}, ResolvedIn: []string{"64:ff9b::/96"}, Action: "allow", Ports: []int{443}},
+			{Domains: []string{"v6.example"}, ResolvedIn: []string{"2606:2800::/32"}, Action: "allow", Ports: []int{443}},
+			{Domains: []string{"v6loop.internal"}, ResolvedIn: []string{"::1/128"}, Action: "allow", Ports: []int{443}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine v4-only deny: %v", err)
+	}
+	for _, shadowed := range []string{"v4.example", "nat64.example"} {
+		if peV4Only.EvaluateDNS(shadowed).Allowed {
+			t.Errorf("expected EvaluateDNS(%s) DENIED by 0.0.0.0/0", shadowed)
+		}
+		if peV4Only.EvaluateDomain(shadowed, "tcp", 443).Allowed {
+			t.Errorf("expected EvaluateDomain(%s) DENIED by 0.0.0.0/0", shadowed)
+		}
+	}
+	for _, surviving := range []string{"v6.example", "v6loop.internal"} {
+		if !peV4Only.EvaluateDNS(surviving).Allowed {
+			t.Errorf("expected EvaluateDNS(%s) to survive 0.0.0.0/0 deny", surviving)
+		}
+		if !peV4Only.EvaluateDomain(surviving, "tcp", 443).Allowed {
+			t.Errorf("expected EvaluateDomain(%s) to survive 0.0.0.0/0 deny", surviving)
+		}
+	}
+}

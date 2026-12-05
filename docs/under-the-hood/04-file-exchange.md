@@ -16,7 +16,7 @@ CIFS mounts don't add any QEMU flags for the mount itself. Instead, `quicksand-n
 - **macOS/Linux**: runs in a dedicated per-sandbox child subprocess (`python -m quicksand_smb --unix-socket ...`) listening on a private mode-0600 Unix domain socket (zero host TCP ports), keeping SMB frame parsing, Python GIL, memory, and open file descriptors isolated from the host orchestrator process.
 - **Windows**: runs in-process on a persistent loopback (`127.0.0.1`) TCP listener (no Administrator rights required), bounded by per-server connection, frame-size, and open-FD caps. On Windows, if a workload mounts host directories into untrusted guests and requires strict out-of-process filesystem serving, opt into native Windows SMB (`QUICKSAND_WINDOWS_NATIVE_SMB=1`).
 
-The guest agent mounts the share directly via Linux's `mount(2)` syscall (no `/bin/mount` or `mount.cifs` required in the guest), passing options such as `username=guest,sec=none,vers=3.0,nosharesock,port=445` (omitting empty `password=`, which the kernel rejects, and omitting `nosharesock` on Windows relay mounts).
+The guest agent mounts the share directly via Linux's `mount(2)` syscall (no `/bin/mount` or `mount.cifs` required in the guest), passing options such as `username=guest,sec=none,vers=3.0,nosharesock,port=445` (omitting empty `password=`, which the kernel rejects).
 
 `nosharesock` forces a dedicated TCP connection per mount. Without it, a mount/unmount/mount cycle wedges because the kernel CIFS client tries to resume a session the server already closed.
 

@@ -120,21 +120,40 @@ async def policy_sandbox(real_image, real_kernel, host_http_server, policy_mount
         await _wait_for_network(sandbox)
 
         # Start a tiny deterministic TCP responder inside the guest for ingress tests
-        # (works on both Alpine busybox nc and Ubuntu python3).
-        await sandbox.execute(
+        # (works on Alpine busybox nc, Python images, and minimal Ubuntu perl-base).
+        port_hex = f"{GUEST_INGRESS_PORT:04X}"
+        start_res = await sandbox.execute(
             "if command -v nc >/dev/null 2>&1 && nc --help 2>&1 | grep -q -- '-e'; then "
             f"setsid nc -lk -p {GUEST_INGRESS_PORT} "
             "-e /bin/sh -c 'echo guest-ingress-ok' </dev/null >/dev/null 2>&1 & "
-            "else "
+            "elif command -v python3 >/dev/null 2>&1; then "
             "setsid python3 -c "
             "'import socket; s=socket.socket(); "
             "s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); "
             f's.bind(("0.0.0.0",{GUEST_INGRESS_PORT})); s.listen(8)\n'
             'while True:\n c,_=s.accept(); c.sendall(b"guest-ingress-ok\\n"); c.close()\' '
             "</dev/null >/dev/null 2>&1 & "
+            "else "
+            "setsid perl -MSocket -e "
+            "'socket(my $s,PF_INET,SOCK_STREAM,0) or die $!; "
+            "setsockopt($s,SOL_SOCKET,SO_REUSEADDR,1) or die $!; "
+            f"bind($s,sockaddr_in({GUEST_INGRESS_PORT},INADDR_ANY)) or die $!; "
+            "listen($s,8) or die $!; "
+            'while(accept(my $c,$s)){print $c "guest-ingress-ok\\n"; close $c}\' '
+            "</dev/null >/dev/null 2>&1 & "
             "fi\n"
-            "sleep 0.2",
-            timeout=10.0,
+            "for _ in $(seq 1 50); do "
+            f'grep -q ":{port_hex} [0-9A-F:]* 0A " '
+            "/proc/net/tcp /proc/net/tcp6 2>/dev/null && exit 0; "
+            "sleep 0.1; "
+            "done; "
+            "cat /proc/net/tcp /proc/net/tcp6 >&2 2>/dev/null; "
+            "exit 1",
+            timeout=15.0,
+        )
+        assert start_res.exit_code == 0, (
+            f"Guest ingress TCP responder failed to listen on :{GUEST_INGRESS_PORT}: "
+            f"{start_res.stderr}"
         )
 
         yield sandbox
