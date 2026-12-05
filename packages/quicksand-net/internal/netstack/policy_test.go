@@ -829,3 +829,193 @@ func TestPolicyTargetsLANAndResolvedIn(t *testing.T) {
 		}
 	}
 }
+
+func TestULANAT64DoesNotBypassLANOrLoopbackOrIMDS(t *testing.T) {
+	// ULA NAT64 Network-Specific Prefix (RFC 6052 §3.1) falls inside fc00::/7.
+	// Egress.allow(LAN) and Egress.allow(PUBLIC, LAN) must classify NAT64 addresses
+	// by their embedded IPv4 address rather than short-circuiting on fc00::/7.
+	peLAN, err := NewPolicyEngine(PolicyConfig{
+		NAT64Prefixes: []string{"fd00:64::/96"},
+		Egress:        []EgressRule{{Targets: []string{"lan"}, Action: "allow"}},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine LAN + ULA NAT64: %v", err)
+	}
+	for _, blocked := range []string{
+		"fd00:64::127.0.0.1",       // host loopback
+		"fd00:64::0.0.0.0",         // unspecified
+		"fd00:64::169.254.169.254", // cloud IMDS
+		"fd00:64::168.63.129.16",   // Azure WireServer
+		"fd00:64::100.64.0.1",      // CGNAT
+		"fd00:64::1.1.1.1",         // public IP under LAN-only policy
+	} {
+		if peLAN.EvaluateIP(netip.MustParseAddr(blocked), "tcp", 80).Allowed {
+			t.Errorf("expected ULA NAT64 address %s to be DENIED under LAN policy", blocked)
+		}
+		if peLAN.EvaluateDirectIPWithHost(netip.MustParseAddr(blocked), "example.com", "tcp", 80).Allowed {
+			t.Errorf("expected EvaluateDirectIPWithHost(%s) to be DENIED under LAN policy", blocked)
+		}
+	}
+	// Legitimate NAT64-encoded RFC1918 LAN and non-NAT64 ULA addresses are allowed.
+	for _, allowed := range []string{"fd00:64::10.0.0.5", "fd00:64::192.168.1.9", "fd12:3456::1"} {
+		if !peLAN.EvaluateIP(netip.MustParseAddr(allowed), "tcp", 443).Allowed {
+			t.Errorf("expected %s to be ALLOWED under LAN policy", allowed)
+		}
+	}
+
+	// Same check under PUBLIC + LAN combined: loopback, IMDS, WireServer must still be denied.
+	pePubLAN, err := NewPolicyEngine(PolicyConfig{
+		NAT64Prefixes: []string{"fd00:64::/96"},
+		Egress:        []EgressRule{{Targets: []string{"public", "lan"}, Action: "allow"}},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine PUBLIC+LAN + ULA NAT64: %v", err)
+	}
+	for _, blocked := range []string{
+		"fd00:64::127.0.0.1",
+		"fd00:64::169.254.169.254",
+		"fd00:64::168.63.129.16",
+	} {
+		if pePubLAN.EvaluateIP(netip.MustParseAddr(blocked), "tcp", 80).Allowed {
+			t.Errorf("expected ULA NAT64 %s to be DENIED under PUBLIC+LAN policy", blocked)
+		}
+	}
+
+	// Overlapping NAT64 prefixes: if ANY extracted NAT64 IPv4 is non-LAN, return false.
+	// With fd00:64::/32 (bytes 4..7 = IPv4) and fd00:64:0a00:0001::a9fe:a9fe (/96 -> 169.254.169.254,
+	// /32 -> 10.0.0.1), one extraction is LAN and the other is IMDS -> must be DENIED.
+	peOverlap, err := NewPolicyEngine(PolicyConfig{
+		NAT64Prefixes: []string{"fd00:64::/32", "fd00:64:0a00:0001::/96"},
+		Egress:        []EgressRule{{Targets: []string{"lan"}, Action: "allow"}},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine overlapping NAT64: %v", err)
+	}
+	if peOverlap.EvaluateIP(netip.MustParseAddr("fd00:64:0a00:0001::169.254.169.254"), "tcp", 80).Allowed {
+		t.Error("expected overlapping NAT64 prefix embedding IMDS + LAN to be DENIED")
+	}
+}
+
+func TestTargetDenyShadowsDNSAndDomainAndNonAddressDNS(t *testing.T) {
+	// 1. deny(PUBLIC) ahead of allow(PUBLIC) blocks DNS, EvaluateDomain, and AllowNonAddressDNS.
+	peDenyPub, err := NewPolicyEngine(PolicyConfig{
+		Egress: []EgressRule{
+			{Targets: []string{"public"}, Action: "deny"},
+			{Targets: []string{"public"}, Action: "allow"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine deny-PUBLIC: %v", err)
+	}
+	if peDenyPub.EvaluateDNS("exfil.attacker.com").Allowed {
+		t.Error("expected deny(PUBLIC) ahead of allow(PUBLIC) to deny DNS")
+	}
+	domDec := peDenyPub.EvaluateDomain("exfil.attacker.com", "tcp", 443)
+	if domDec.Allowed || domDec.HasUninspectedCIDRAllow {
+		t.Errorf("expected EvaluateDomain denied without uninspected CIDR allow, got %+v", domDec)
+	}
+	if peDenyPub.AllowNonAddressDNS() {
+		t.Error("expected AllowNonAddressDNS false when PUBLIC is denied")
+	}
+
+	// 2. Port-scoped deny(PUBLIC, ports=443) ahead of allow(PUBLIC): port 443 denied, port 80 & DNS allowed.
+	peDeny443, err := NewPolicyEngine(PolicyConfig{
+		Egress: []EgressRule{
+			{Targets: []string{"public"}, Action: "deny", Ports: []int{443}},
+			{Targets: []string{"public"}, Action: "allow"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine deny-PUBLIC-443: %v", err)
+	}
+	if !peDeny443.EvaluateDNS("example.com").Allowed {
+		t.Error("expected DNS allowed when only port 443 is denied")
+	}
+	if peDeny443.EvaluateDomain("example.com", "tcp", 443).Allowed {
+		t.Error("expected EvaluateDomain port 443 denied")
+	}
+	if !peDeny443.EvaluateDomain("example.com", "tcp", 80).Allowed {
+		t.Error("expected EvaluateDomain port 80 allowed")
+	}
+
+	// 3. deny(PUBLIC) ahead of domain-only allow("example.com") blocks DNS & domain,
+	//    but ahead of resolved_in="10.0.0.0/8" still allows it.
+	peDenyPubDom, err := NewPolicyEngine(PolicyConfig{
+		Egress: []EgressRule{
+			{Targets: []string{"public"}, Action: "deny"},
+			{Domains: []string{"example.com"}, Action: "allow", Ports: []int{443}},
+			{Domains: []string{"api.internal"}, ResolvedIn: []string{"10.0.0.0/8"}, Action: "allow", Ports: []int{443}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine deny-PUBLIC + domain: %v", err)
+	}
+	if peDenyPubDom.EvaluateDNS("example.com").Allowed {
+		t.Error("expected domain-only rule shadowed by deny(PUBLIC) to fail DNS")
+	}
+	if peDenyPubDom.EvaluateDomain("example.com", "tcp", 443).Allowed {
+		t.Error("expected domain-only rule shadowed by deny(PUBLIC) to fail EvaluateDomain")
+	}
+	if !peDenyPubDom.EvaluateDNS("api.internal").Allowed {
+		t.Error("expected resolved_in=10.0.0.0/8 rule to survive deny(PUBLIC) for DNS")
+	}
+	if !peDenyPubDom.EvaluateDomain("api.internal", "tcp", 443).Allowed {
+		t.Error("expected resolved_in=10.0.0.0/8 rule to survive deny(PUBLIC) for EvaluateDomain")
+	}
+
+	// 4. deny(LAN) ahead of resolved_in="10.0.0.0/8" denies DNS & domain.
+	peDenyLANPin, err := NewPolicyEngine(PolicyConfig{
+		Egress: []EgressRule{
+			{Targets: []string{"lan"}, Action: "deny"},
+			{Domains: []string{"api.internal"}, ResolvedIn: []string{"10.0.0.0/8"}, Action: "allow", Ports: []int{443}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine deny-LAN + resolved_in: %v", err)
+	}
+	if peDenyLANPin.EvaluateDNS("api.internal").Allowed {
+		t.Error("expected LAN-only resolved_in rule shadowed by deny(LAN) to fail DNS")
+	}
+	if peDenyLANPin.EvaluateDomain("api.internal", "tcp", 443).Allowed {
+		t.Error("expected LAN-only resolved_in rule shadowed by deny(LAN) to fail EvaluateDomain")
+	}
+
+	// 5. Split-protocol deny (tcp + udp) and full-CIDR deny (0.0.0.0/0 + ::/0) shadow DNS & AllowNonAddressDNS.
+	peSplitProto, err := NewPolicyEngine(PolicyConfig{
+		Egress: []EgressRule{
+			{Targets: []string{"public"}, Protocol: "tcp", Action: "deny"},
+			{Targets: []string{"public"}, Protocol: "udp", Action: "deny"},
+			{Targets: []string{"public"}, Action: "allow"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine split-proto: %v", err)
+	}
+	if peSplitProto.EvaluateDNS("exfil.attacker.com").Allowed {
+		t.Error("expected split TCP+UDP deny(PUBLIC) to deny DNS")
+	}
+	if peSplitProto.AllowNonAddressDNS() {
+		t.Error("expected split TCP+UDP deny(PUBLIC) to disable AllowNonAddressDNS")
+	}
+
+	peFullCIDR, err := NewPolicyEngine(PolicyConfig{
+		Egress: []EgressRule{
+			{CIDRs: []string{"0.0.0.0/0"}, Action: "deny"},
+			{CIDRs: []string{"::/0"}, Action: "deny"},
+			{Targets: []string{"public"}, Action: "allow"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine full-CIDR deny: %v", err)
+	}
+	if peFullCIDR.EvaluateDNS("exfil.attacker.com").Allowed {
+		t.Error("expected 0.0.0.0/0 + ::/0 deny to block DNS")
+	}
+	if peFullCIDR.EvaluateDomain("exfil.attacker.com", "tcp", 443).Allowed {
+		t.Error("expected 0.0.0.0/0 + ::/0 deny to block EvaluateDomain")
+	}
+	if peFullCIDR.AllowNonAddressDNS() {
+		t.Error("expected 0.0.0.0/0 + ::/0 deny to disable AllowNonAddressDNS")
+	}
+}
+

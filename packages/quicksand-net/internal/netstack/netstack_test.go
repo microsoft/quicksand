@@ -2682,3 +2682,83 @@ func TestMutationIDEchoAndClientInstanceIDAndPerBootPrefix(t *testing.T) {
 		t.Fatalf("expected per-boot random instance prefixes to differ, both got %q", a1.InstanceID)
 	}
 }
+
+func TestReverseDNSRespectsEgressIPPolicy(t *testing.T) {
+	resolver := &stubResolver{
+		ptrs: map[string][]string{
+			"1.1.1.1":         {"one.one.one.one."},
+			"127.0.0.1":       {"secret-host.local."},
+			"::1":             {"secret-host-v6.local."},
+			"10.0.0.1":        {"corp-dc.internal."},
+			"10.0.2.2":        {"guest-gw.internal."},
+			"169.254.169.254": {"metadata.cloud.internal."},
+			"192.168.1.50":    {"lan-printer.local."},
+		},
+	}
+
+	h := newTestHarness(t, Config{
+		Policy: PolicyConfig{
+			Egress: []EgressRule{{Targets: []string{"public"}, Action: "allow"}},
+		},
+	}, EngineOptions{Resolver: resolver})
+
+	// Under Egress.allow(PUBLIC): public IP PTR succeeds; loopback, LAN, guest subnet, IMDS are REFUSED.
+	pubResp, err := h.guestDNSQuery("1.1.1.1.in-addr.arpa.", dns.TypePTR, true)
+	if err != nil {
+		t.Fatalf("PTR 1.1.1.1: %v", err)
+	}
+	if pubResp.Rcode != dns.RcodeSuccess || len(pubResp.Answer) != 1 {
+		t.Fatalf("expected public PTR 1.1.1.1 to succeed, got rcode=%d answers=%v", pubResp.Rcode, pubResp.Answer)
+	}
+
+	for _, blocked := range []string{
+		"1.0.0.127.in-addr.arpa.",
+		"1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa.",
+		"1.0.0.10.in-addr.arpa.",
+		"2.2.0.10.in-addr.arpa.",
+		"254.169.254.169.in-addr.arpa.",
+		"50.1.168.192.in-addr.arpa.",
+	} {
+		resp, err := h.guestDNSQuery(blocked, dns.TypePTR, true)
+		if err != nil {
+			t.Fatalf("PTR %s: %v", blocked, err)
+		}
+		if resp.Rcode != dns.RcodeRefused {
+			t.Errorf("expected PTR %s REFUSED under Egress.allow(PUBLIC), got rcode=%d answers=%v", blocked, resp.Rcode, resp.Answer)
+		}
+	}
+
+	// Update policy to [deny("10.0.0.0/8"), allow(PUBLIC, LAN)]:
+	// 192.168.1.50 allowed; 10.0.0.1, 10.0.2.2 (guest subnet), 127.0.0.1, IMDS still REFUSED.
+	if err := h.engine.ApplyPolicy(PolicyConfig{
+		Generation: 2,
+		Egress: []EgressRule{
+			{CIDRs: []string{"10.0.0.0/8"}, Action: "deny"},
+			{Targets: []string{"public", "lan"}, Action: "allow"},
+		},
+	}); err != nil {
+		t.Fatalf("ApplyPolicy PUBLIC+LAN with 10/8 deny: %v", err)
+	}
+	lanResp, err := h.guestDNSQuery("50.1.168.192.in-addr.arpa.", dns.TypePTR, true)
+	if err != nil {
+		t.Fatalf("PTR 192.168.1.50: %v", err)
+	}
+	if lanResp.Rcode != dns.RcodeSuccess || len(lanResp.Answer) != 1 {
+		t.Fatalf("expected allowed LAN PTR 192.168.1.50 to succeed, got rcode=%d answers=%v", lanResp.Rcode, lanResp.Answer)
+	}
+	for _, blocked := range []string{
+		"1.0.0.10.in-addr.arpa.",
+		"2.2.0.10.in-addr.arpa.",
+		"1.0.0.127.in-addr.arpa.",
+		"254.169.254.169.in-addr.arpa.",
+	} {
+		resp, err := h.guestDNSQuery(blocked, dns.TypePTR, true)
+		if err != nil {
+			t.Fatalf("PTR %s under PUBLIC+LAN: %v", blocked, err)
+		}
+		if resp.Rcode != dns.RcodeRefused {
+			t.Errorf("expected PTR %s REFUSED under [deny(10/8), allow(PUBLIC, LAN)], got rcode=%d answers=%v", blocked, resp.Rcode, resp.Answer)
+		}
+	}
+}
+

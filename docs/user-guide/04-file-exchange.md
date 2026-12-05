@@ -99,7 +99,7 @@ For larger file transfers, mounts are more efficient.
 ## Listing active mounts
 
 ```python
-for handle in sb.mounts.list():
+for handle in await sb.mounts.list():
     print(f"{handle.host} → {handle.guest} (readonly={handle.readonly})")
 ```
 

@@ -45,16 +45,17 @@ const (
 // github.com/miekg/dns, enforcing egress domain policy and returning synthetic
 // 198.18.x.y A records.
 type DNSServer struct {
-	policy   *PolicyEngine
-	fakeIPs  *FakeIPPool
-	resolver HostResolver
-	udpSrv   *dns.Server
-	tcpSrv   *dns.Server
-	udpConn  *gonet.UDPConn
-	tcpLn    net.Listener
-	sem      chan struct{}
-	ctx      context.Context
-	cancel   context.CancelFunc
+	policy      *PolicyEngine
+	fakeIPs     *FakeIPPool
+	resolver    HostResolver
+	guestSubnet netip.Prefix
+	udpSrv      *dns.Server
+	tcpSrv      *dns.Server
+	udpConn     *gonet.UDPConn
+	tcpLn       net.Listener
+	sem         chan struct{}
+	ctx         context.Context
+	cancel      context.CancelFunc
 }
 
 // StartDNSServer starts UDP and TCP DNS listeners inside s at dnsIP:53.
@@ -91,9 +92,10 @@ func StartDNSServer(
 
 	ctx, cancel := context.WithCancel(context.Background())
 	srv := &DNSServer{
-		policy:   policy,
-		fakeIPs:  fakeIPs,
-		resolver: resolver,
+		policy:      policy,
+		fakeIPs:     fakeIPs,
+		resolver:    resolver,
+		guestSubnet: netip.PrefixFrom(dnsIP.Unmap(), DefaultSubnetBits).Masked(),
 		udpConn:  udpConn,
 		tcpLn:    tcpLn,
 		sem:      make(chan struct{}, maxWorkers),
@@ -348,6 +350,24 @@ func (d *DNSServer) handleMsg(ctx context.Context, r *dns.Msg, maxUDPBytes int) 
 				Reason:    "non-recursive DNS query refused (RD=0)",
 			})
 			return reply(dns.RcodeRefused)
+		}
+		if q.Qtype == dns.TypePTR {
+			if ipStr, ok := parseReverseDNSName(domain); ok {
+				addr, perr := netip.ParseAddr(ipStr)
+				if perr != nil ||
+					(d.guestSubnet.IsValid() && d.policy.IsAddrInSubnetOrNAT64(addr, d.guestSubnet)) ||
+					!d.policy.AllowsReverseDNS(addr) {
+					d.policy.RecordEvent(NetworkEvent{
+						Direction: "dns",
+						Protocol:  qTypeName,
+						Target:    auditTarget,
+						Port:      53,
+						Allowed:   false,
+						Reason:    "reverse DNS blocked by egress IP policy",
+					})
+					return reply(dns.RcodeRefused)
+				}
+			}
 		}
 		d.policy.RecordEvent(NetworkEvent{
 			Direction: "dns",

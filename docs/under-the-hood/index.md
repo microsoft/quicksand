@@ -664,10 +664,10 @@ Starts the QMP server on a random free port alongside QEMU. TCP transport is use
 | `quicksand_core/sandbox/_checkpoints.py` | `checkpoint`, `revert` |
 | `quicksand_core/sandbox/_saves.py` | `save`, `validate_save` |
 | `quicksand_core/sandbox/_input.py` | `screenshot`, `type_text`, `press_key`, `mouse_move`, `mouse_click` |
-| `quicksand_core/sandbox/_mounts.py` | CIFS/9p mount orchestration (boot-time + dynamic hot-mounts) |
+| `quicksand_core/sandbox/_mounts.py` | `MountController` (`sb.mounts`) and CIFS/9p mount orchestration (boot-time + dynamic hot-mounts) |
 | `quicksand_core/sandbox/_protocol.py` | `_SandboxProtocol` — shared mixin interface |
 | `quicksand_core/_types.py` | Type definitions, constants, `SandboxConfig`, `Key`, `NetworkPolicy`, `Egress`, `Ingress`, `Forward`, `ForwardBinding` |
-| `quicksand_core/sandbox/_network.py` | `NetworkController` (`sb.network.{egress, ingress, forwards}`) for live policy updates, dynamic forwards, and audit events |
+| `quicksand_core/sandbox/_network.py` | `NetworkController` (`sb.network.{egress, ingress}`) and `PortForwardsController` (`sb.port_forwards`) for live policy updates, dynamic forwards, and audit events |
 | `quicksand_core/host/netstack.py` | `HostNetStack` supervisor and control client for the `quicksand-net` sidecar |
 | `quicksand_core/host/arch.py` | `Architecture` enum and host CPU detection |
 | `quicksand_core/host/os_.py` | OS configs, accelerator detection |
