@@ -25,7 +25,7 @@ func TestFileConfigModeStaysAliveWithClosedStdin(t *testing.T) {
 	}
 
 	cfgPath := filepath.Join(dir, "cfg.json")
-	cfgJSON := `{"qemu_listen":"tcp:127.0.0.1:0","control_token":"test-token-0123456789abcdef0123456789abcdef","policy":{"default_egress":"deny"}}`
+	cfgJSON := `{"qemu_listen":"tcp:127.0.0.1:0","control_token":"test-token-0123456789abcdef0123456789abcdef","policy":{}}`
 	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
@@ -87,7 +87,7 @@ func TestStdinConfigModeExitsOnStdinEOF(t *testing.T) {
 		t.Fatalf("go build failed: %v\n%s", err, out)
 	}
 
-	cfgJSON := `{"qemu_listen":"tcp:127.0.0.1:0","control_token":"test-token-0123456789abcdef0123456789abcdef","policy":{"default_egress":"deny"}}` + "\n"
+	cfgJSON := `{"qemu_listen":"tcp:127.0.0.1:0","control_token":"test-token-0123456789abcdef0123456789abcdef","policy":{}}` + "\n"
 
 	var stderr bytes.Buffer
 	cmd := exec.Command(bin, "-config", "-")

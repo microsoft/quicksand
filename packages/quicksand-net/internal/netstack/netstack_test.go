@@ -352,7 +352,6 @@ func TestEndToEndDNSFakeIPPTRAndNonAddress(t *testing.T) {
 	}
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			DefaultEgress: "deny",
 			Egress: []EgressRule{
 				{Action: "allow", Domains: []string{"allowed.example", "txt.example", "mx.example"}, Ports: []int{443}},
 			},
@@ -423,13 +422,12 @@ func TestEndToEndDNSFakeIPPTRAndNonAddress(t *testing.T) {
 		t.Fatalf("restricted TXT got answers=%d, want 0", len(txtRestricted.Answer))
 	}
 
-	// Switching to FULL policy (default_allow, block_private=false, inspect_sni=false) enables TXT & MX over UDP/TCP.
+	// Switching to unrestricted PUBLIC+LAN policy enables TXT & MX over UDP/TCP.
 	if err := h.engine.ApplyPolicy(PolicyConfig{
-		DefaultEgress: "allow",
-		BlockPrivate:  boolPtr(false),
-		InspectSNI:    boolPtr(false),
+		Egress:     []EgressRule{{Targets: []string{"public", "lan"}, Action: "allow"}},
+		InspectSNI: boolPtr(false),
 	}); err != nil {
-		t.Fatalf("ApplyPolicy FULL: %v", err)
+		t.Fatalf("ApplyPolicy PUBLIC+LAN: %v", err)
 	}
 	txtFull, err := h.guestDNSQueryTCP("txt.example", dns.TypeTXT)
 	if err != nil {
@@ -483,7 +481,6 @@ func TestEndToEndTLSSNIPassthroughRejectionAndLiveRevocation(t *testing.T) {
 
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			DefaultEgress: "deny",
 			InspectSNI:    boolPtr(true),
 			Egress: []EgressRule{
 				{Action: "allow", Domains: []string{"allowed.example"}, Ports: []int{443}, Protocol: "tcp"},
@@ -528,7 +525,7 @@ func TestEndToEndTLSSNIPassthroughRejectionAndLiveRevocation(t *testing.T) {
 	}
 
 	// 3. Live policy update revoking allowed.example immediately kills active TLS flow!
-	if err := h.engine.ApplyPolicy(PolicyConfig{DefaultEgress: "deny"}); err != nil {
+	if err := h.engine.ApplyPolicy(PolicyConfig{}); err != nil {
 		t.Fatalf("ApplyPolicy revoke: %v", err)
 	}
 	_ = tlsConn.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -590,7 +587,6 @@ func TestEndToEndStdlibHTTPProxyKeepAliveSmugglingAndRevocation(t *testing.T) {
 
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			DefaultEgress: "deny",
 			InspectSNI:    boolPtr(true),
 			Egress: []EgressRule{
 				{Action: "allow", Domains: []string{"good.example"}, Ports: []int{80}, Protocol: "tcp"},
@@ -683,7 +679,7 @@ func TestEndToEndStdlibHTTPProxyKeepAliveSmugglingAndRevocation(t *testing.T) {
 		t.Fatal("stream never started")
 	}
 
-	if err := h.engine.ApplyPolicy(PolicyConfig{DefaultEgress: "deny"}); err != nil {
+	if err := h.engine.ApplyPolicy(PolicyConfig{}); err != nil {
 		t.Fatalf("ApplyPolicy revoke HTTP stream: %v", err)
 	}
 	body, err := io.ReadAll(r3.Body)
@@ -697,7 +693,6 @@ func TestEndToEndStdlibHTTPProxyKeepAliveSmugglingAndRevocation(t *testing.T) {
 func TestEndToEndIngressFirewallRevocationAndInternalBypass(t *testing.T) {
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			DefaultIngress: "allow",
 		},
 		InternalIngress: []ForwardSpec{
 			{ID: "guest-agent", Protocol: "tcp", HostAddr: "127.0.0.1", HostPort: 0, GuestPort: 7777},
@@ -796,7 +791,7 @@ func TestEndToEndIngressFirewallRevocationAndInternalBypass(t *testing.T) {
 
 	// Now deny ALL user ingress via Ingress firewall rule!
 	if err := h.engine.ApplyPolicy(PolicyConfig{
-		DefaultIngress: "deny",
+		Ingress: []IngressRule{{Action: "deny"}},
 	}); err != nil {
 		t.Fatalf("ApplyPolicy deny ingress: %v", err)
 	}
@@ -811,7 +806,7 @@ func TestEndToEndIngressFirewallRevocationAndInternalBypass(t *testing.T) {
 	_ = userUDP.SetDeadline(time.Now().Add(250 * time.Millisecond))
 	_, _ = userUDP.Write([]byte("blocked"))
 	if _, err := userUDP.Read(ubuf); err == nil {
-		t.Fatal("expected user UDP ingress packet to be dropped under default_ingress=deny")
+		t.Fatal("expected user UDP ingress packet to be dropped under Ingress.deny(ports=5353)")
 	}
 
 	// 3. Boot-only InternalIngress (guest-agent on 7777) MUST STILL WORK!
@@ -855,14 +850,14 @@ func TestEndToEndDynamicGuestToHostAndInternalSMB(t *testing.T) {
 	defer closeOllama()
 
 	h := newTestHarness(t, Config{
-		Policy: PolicyConfig{DefaultEgress: "deny"},
+		Policy: PolicyConfig{},
 		InternalSMB: &InternalSMBSpec{
 			HostAddr: "127.0.0.1",
 			HostPort: smbPort,
 		},
 	}, EngineOptions{})
 
-	// InternalSMB is reachable from guest at 10.0.2.100:445 even under default_egress=deny,
+	// InternalSMB is reachable from guest at 10.0.2.100:445 even under empty NetworkPolicy(),
 	// and never appears in ListForwards().
 	if len(h.engine.ListForwards()) != 0 {
 		t.Fatalf("InternalSMB leaked into ListForwards: %+v", h.engine.ListForwards())
@@ -943,7 +938,6 @@ func TestControlServerAtomicStateRollbackAndAuth(t *testing.T) {
 		ControlToken: token,
 		Policy: PolicyConfig{
 			Generation:    1,
-			DefaultEgress: "deny",
 			Egress:        []EgressRule{{Action: "allow", Domains: []string{"initial.example"}}},
 		},
 		Forwards: []ForwardSpec{
@@ -986,8 +980,8 @@ func TestControlServerAtomicStateRollbackAndAuth(t *testing.T) {
 	}
 	resp = controlReq(t, addr, token, http.MethodPut, "/state", StateUpdate{
 		Policy: PolicyConfig{
-			Generation:    2,
-			DefaultEgress: "allow",
+			Generation: 2,
+			Egress:     []EgressRule{{Targets: []string{"public"}, Action: "allow"}},
 		},
 		Forwards: &failedFwds,
 	})
@@ -996,9 +990,9 @@ func TestControlServerAtomicStateRollbackAndAuth(t *testing.T) {
 		t.Fatalf("conflicting PUT /state status = %d, want 400", resp.StatusCode)
 	}
 
-	// Verify 2-phase rollback: generation is STILL 1, policy is STILL deny, and keep-me STILL has origPort!
+	// Verify 2-phase rollback: generation is STILL 1, initial rule unchanged, and keep-me STILL has origPort!
 	afterFail := h.engine.StateSnapshot()
-	if afterFail.Generation != 1 || afterFail.Policy.DefaultEgress != "deny" {
+	if afterFail.Generation != 1 || len(afterFail.Policy.Egress) != 1 || len(afterFail.Policy.Egress[0].Domains) != 1 || afterFail.Policy.Egress[0].Domains[0] != "initial.example" {
 		t.Fatalf("failed PUT /state mutated policy: %+v", afterFail)
 	}
 	if len(afterFail.Forwards) != 1 || afterFail.Forwards[0].HostPort != origPort {
@@ -1013,7 +1007,6 @@ func TestControlServerAtomicStateRollbackAndAuth(t *testing.T) {
 	resp = controlReq(t, addr, token, http.MethodPut, "/state", StateUpdate{
 		Policy: PolicyConfig{
 			Generation:    2,
-			DefaultEgress: "deny",
 			Egress:        []EgressRule{{Action: "allow", Domains: []string{"updated.example"}}},
 		},
 		Forwards: &okFwds,
@@ -1102,7 +1095,6 @@ func TestEndToEndHTTPProxyHalfCloseEOF(t *testing.T) {
 
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			DefaultEgress: "deny",
 			InspectSNI:    boolPtr(true),
 			Egress:        []EgressRule{{Action: "allow", Domains: []string{"good.example"}, Ports: []int{80}}},
 		},
@@ -1167,7 +1159,6 @@ func TestEndToEndDirectIPRevocationWithRemainingDomainRule(t *testing.T) {
 
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			DefaultEgress: "deny",
 			InspectSNI:    boolPtr(true),
 			Egress: []EgressRule{
 				{Action: "allow", CIDRs: []string{"93.184.216.34/32"}, Ports: []int{443}},
@@ -1198,7 +1189,6 @@ func TestEndToEndDirectIPRevocationWithRemainingDomainRule(t *testing.T) {
 	// Remove CIDR allow while keeping domain allow for good.example:
 	// the direct-IP flow MUST be revoked immediately.
 	if err := h.engine.ApplyPolicy(PolicyConfig{
-		DefaultEgress: "deny",
 		InspectSNI:    boolPtr(true),
 		Egress: []EgressRule{
 			{Action: "allow", Domains: []string{"good.example"}, Ports: []int{443}},
@@ -1221,9 +1211,8 @@ func TestEndToEndUnallocatedFakeIPDeniedUnderFullPolicy(t *testing.T) {
 
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			DefaultEgress: "allow",
-			BlockPrivate:  boolPtr(false),
-			InspectSNI:    boolPtr(false),
+			Egress:     []EgressRule{{Targets: []string{"public", "lan"}, Action: "allow"}},
+			InspectSNI: boolPtr(false),
 		},
 	}, EngineOptions{DialContext: dialer})
 
@@ -1264,7 +1253,7 @@ func TestStartControlServerRejectsEmptyToken(t *testing.T) {
 
 func TestCrossDirectionForwardConflictsAndAtomicRollback(t *testing.T) {
 	h := newTestHarness(t, Config{
-		Policy: PolicyConfig{Generation: 2, DefaultEgress: "deny"},
+		Policy: PolicyConfig{Generation: 2},
 	}, EngineOptions{})
 
 	// 1. ApplyState rejects h2g and g2h sharing the same guest_address.
@@ -1273,7 +1262,7 @@ func TestCrossDirectionForwardConflictsAndAtomicRollback(t *testing.T) {
 		{ID: "g1", Direction: ForwardGuestToHost, Protocol: "tcp", HostAddr: "127.0.0.1", HostPort: 9000, GuestAddr: "10.0.2.101", GuestPort: 9000},
 	}
 	if _, err := h.engine.ApplyState(StateUpdate{
-		Policy:   PolicyConfig{Generation: 3, DefaultEgress: "deny"},
+		Policy:   PolicyConfig{Generation: 3},
 		Forwards: &conflictIP,
 	}); err == nil {
 		t.Fatal("expected cross-direction shared guest_address to be rejected")
@@ -1310,7 +1299,7 @@ func TestCrossDirectionForwardConflictsAndAtomicRollback(t *testing.T) {
 		{ID: "h2", Direction: ForwardHostToGuest, Protocol: "tcp", HostAddr: "127.0.0.1", HostPort: 0, GuestPort: 8081},
 	}
 	if _, err := h.engine.ApplyState(StateUpdate{
-		Policy:   PolicyConfig{Generation: 1, DefaultEgress: "deny"}, // stale (< 2)
+		Policy:   PolicyConfig{Generation: 1}, // stale (< 2)
 		Forwards: &stagedFwds,
 	}); err == nil {
 		t.Fatal("expected stale generation ApplyState to fail")
@@ -1325,7 +1314,7 @@ func TestCrossDirectionForwardConflictsAndAtomicRollback(t *testing.T) {
 
 func TestEndToEndUDPIngressWildcardReplyAndRevocation(t *testing.T) {
 	h := newTestHarness(t, Config{
-		Policy: PolicyConfig{DefaultIngress: "allow"},
+		Policy: PolicyConfig{},
 		Forwards: []ForwardSpec{
 			{ID: "wild-udp", Direction: ForwardHostToGuest, Protocol: "udp", HostAddr: "0.0.0.0", HostPort: 0, GuestPort: 8089},
 		},
@@ -1363,7 +1352,7 @@ func TestEndToEndUDPIngressWildcardReplyAndRevocation(t *testing.T) {
 		t.Fatalf("wildcard UDP echo = %q err=%v", buf[:n], err)
 	}
 
-	if err := h.engine.ApplyPolicy(PolicyConfig{DefaultIngress: "deny"}); err != nil {
+	if err := h.engine.ApplyPolicy(PolicyConfig{Ingress: []IngressRule{{Action: "deny"}}}); err != nil {
 		t.Fatalf("ApplyPolicy deny: %v", err)
 	}
 	_ = client.SetDeadline(time.Now().Add(200 * time.Millisecond))
@@ -1375,7 +1364,7 @@ func TestEndToEndUDPIngressWildcardReplyAndRevocation(t *testing.T) {
 
 func TestStageReconcileAutogeneratedIDDoesNotCollideWithRetainedForward(t *testing.T) {
 	h := newTestHarness(t, Config{
-		Policy: PolicyConfig{DefaultIngress: "allow"},
+		Policy: PolicyConfig{},
 	}, EngineOptions{})
 
 	// 1. IngressManager: start with an existing hfwd-1, reset nextID to 0 so
@@ -1420,7 +1409,7 @@ func TestStageReconcileAutogeneratedIDDoesNotCollideWithRetainedForward(t *testi
 		{Direction: ForwardGuestToHost, Protocol: "tcp", HostAddr: "127.0.0.1", HostPort: 9001, GuestAddr: "10.0.2.101", GuestPort: 9001},
 	}
 	if _, err := h.engine.ApplyState(StateUpdate{
-		Policy:   PolicyConfig{Generation: 2, DefaultIngress: "allow"},
+		Policy:   PolicyConfig{Generation: 2},
 		Forwards: &desired,
 	}); err != nil {
 		t.Fatalf("ApplyState reconcile: %v", err)
@@ -1491,7 +1480,6 @@ func TestFakeIPHonorsEarlierCIDRInspectionExemption(t *testing.T) {
 	}}
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			DefaultEgress: "deny",
 			InspectSNI:    boolPtr(true),
 			Egress: []EgressRule{
 				// Earlier CIDR allow exempts 93.184.216.0/24 from L7 inspection.
@@ -1614,7 +1602,6 @@ func TestHTTPProxyResponseHeaderTimeoutAndMaxResponseHeaderBytes(t *testing.T) {
 
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			DefaultEgress: "deny",
 			InspectSNI:    boolPtr(true),
 			Egress: []EgressRule{
 				{Action: "allow", Domains: []string{"slow.example"}, Ports: []int{80}, Protocol: "tcp"},
@@ -1690,7 +1677,7 @@ func (l *transientErrListener) Accept() (net.Conn, error) {
 
 func TestIngressInternalIsolationAndTransientAcceptRetry(t *testing.T) {
 	h := newTestHarness(t, Config{
-		Policy: PolicyConfig{DefaultIngress: "allow"},
+		Policy: PolicyConfig{},
 		InternalIngress: []ForwardSpec{
 			{ID: "internal-agent", Direction: ForwardHostToGuest, Protocol: "tcp", HostAddr: "127.0.0.1", HostPort: 0, GuestPort: 2222},
 		},
@@ -1773,7 +1760,6 @@ func TestIngressInternalIsolationAndTransientAcceptRetry(t *testing.T) {
 func TestDNSTCPConcurrentConnectionLimit(t *testing.T) {
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			DefaultEgress: "deny",
 			Egress: []EgressRule{
 				{Action: "allow", Domains: []string{"allowed.example"}, Ports: []int{443}, Protocol: "tcp"},
 			},
@@ -1891,8 +1877,6 @@ func TestMixedDNSAnswersFallbackToL7InspectionOrderIndependent(t *testing.T) {
 			}}
 			h := newTestHarness(t, Config{
 				Policy: PolicyConfig{
-					DefaultEgress: "deny",
-					BlockPrivate:  boolPtr(true),
 					InspectSNI:    boolPtr(true),
 					Egress: []EgressRule{
 						{Action: "allow", CIDRs: []string{exemptIP + "/32"}, Ports: []int{80}, Protocol: "tcp"},
@@ -1938,7 +1922,7 @@ func TestMixedDNSAnswersFallbackToL7InspectionOrderIndependent(t *testing.T) {
 
 func TestCrossDirectionForwardIDReconciliationAndInstanceIDDelete(t *testing.T) {
 	h := newTestHarness(t, Config{
-		Policy: PolicyConfig{DefaultEgress: "deny"},
+		Policy: PolicyConfig{},
 		Forwards: []ForwardSpec{
 			{
 				ID:        "hfwd-1",
@@ -1979,7 +1963,7 @@ func TestCrossDirectionForwardIDReconciliationAndInstanceIDDelete(t *testing.T) 
 		},
 	}
 	if _, err := h.engine.ApplyState(StateUpdate{
-		Policy:   PolicyConfig{Generation: 2, DefaultEgress: "deny"},
+		Policy:   PolicyConfig{Generation: 2},
 		Forwards: &desiredForwards,
 	}); err != nil {
 		t.Fatalf("ApplyState cross-direction reconcile: %v", err)
@@ -2055,7 +2039,7 @@ func (l *terminalAcceptListener) Addr() net.Addr {
 
 func TestIngressTerminalAcceptErrorClosesActiveConnections(t *testing.T) {
 	h := newTestHarness(t, Config{
-		Policy: PolicyConfig{DefaultIngress: "allow", DefaultEgress: "deny"},
+		Policy: PolicyConfig{},
 	}, EngineOptions{})
 
 	guestLn, err := h.guestListenTCP(4321)
@@ -2157,7 +2141,6 @@ func TestHTTPProxyBodyIdleTimeouts(t *testing.T) {
 
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			DefaultEgress: "deny",
 			InspectSNI:    boolPtr(true),
 			Egress: []EgressRule{
 				{Action: "allow", Domains: []string{"slow.example"}, Ports: []int{80}, Protocol: "tcp"},
@@ -2341,7 +2324,6 @@ func TestHTTPProxyProgressingUploadKeepAliveReuseAndDialErrorDrain(t *testing.T)
 
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			DefaultEgress: "deny",
 			InspectSNI:    boolPtr(true),
 			Egress: []EgressRule{
 				{Action: "allow", Domains: []string{"proxy.example"}, Ports: []int{80}, Protocol: "tcp"},
@@ -2493,7 +2475,6 @@ func TestEgressCIDRPort80AfterDomainDenyFallsThroughToHTTPInspection(t *testing.
 
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			DefaultEgress: "deny",
 			InspectSNI:    boolPtr(true),
 			Egress: []EgressRule{
 				{Action: "allow", Domains: []string{"dual.example"}, Ports: []int{443}, Protocol: "tcp"},
@@ -2534,7 +2515,7 @@ func TestEgressCIDRPort80AfterDomainDenyFallsThroughToHTTPInspection(t *testing.
 
 func TestStagedIngressReconcileDropsClosedListenerOnCommit(t *testing.T) {
 	h := newTestHarness(t, Config{
-		Policy: PolicyConfig{DefaultIngress: "allow", DefaultEgress: "deny"},
+		Policy: PolicyConfig{},
 	}, EngineOptions{})
 
 	added, err := h.engine.Ingress.Add(ForwardSpec{
@@ -2567,10 +2548,10 @@ func TestStagedIngressReconcileDropsClosedListenerOnCommit(t *testing.T) {
 
 func TestMutationIDEchoAndClientInstanceIDAndPerBootPrefix(t *testing.T) {
 	h1 := newTestHarness(t, Config{
-		Policy: PolicyConfig{DefaultEgress: "deny", DefaultIngress: "allow"},
+		Policy: PolicyConfig{},
 	}, EngineOptions{})
 	h2 := newTestHarness(t, Config{
-		Policy: PolicyConfig{DefaultEgress: "deny", DefaultIngress: "allow"},
+		Policy: PolicyConfig{},
 	}, EngineOptions{})
 
 	// 1. MutationID echoed on StateSnapshot and cleared by ApplyPolicy.
@@ -2578,7 +2559,6 @@ func TestMutationIDEchoAndClientInstanceIDAndPerBootPrefix(t *testing.T) {
 		MutationID: "mut-round5-abc",
 		Policy: PolicyConfig{
 			Generation:    2,
-			DefaultEgress: "deny",
 			Egress:        []EgressRule{{Action: "allow", Domains: []string{"m.example"}}},
 		},
 	})
@@ -2588,7 +2568,7 @@ func TestMutationIDEchoAndClientInstanceIDAndPerBootPrefix(t *testing.T) {
 	if snap.MutationID != "mut-round5-abc" || h1.engine.StateSnapshot().MutationID != "mut-round5-abc" {
 		t.Fatalf("expected MutationID echoed in snapshot, got %q / %q", snap.MutationID, h1.engine.StateSnapshot().MutationID)
 	}
-	if err := h1.engine.ApplyPolicy(PolicyConfig{Generation: 3, DefaultEgress: "deny"}); err != nil {
+	if err := h1.engine.ApplyPolicy(PolicyConfig{Generation: 3}); err != nil {
 		t.Fatalf("ApplyPolicy: %v", err)
 	}
 	if got := h1.engine.StateSnapshot().MutationID; got != "" {

@@ -25,11 +25,14 @@ type Decision struct {
 }
 
 type compiledRule struct {
-	domains  []string
-	prefixes []netip.Prefix
-	ports    map[uint16]struct{}
-	protocol string // "any", "tcp", "udp"
-	allow    bool
+	targetPublic bool
+	targetLAN    bool
+	domains      []string
+	prefixes     []netip.Prefix
+	resolvedIn   []netip.Prefix
+	ports        map[uint16]struct{}
+	protocol     string // "any", "tcp", "udp"
+	allow        bool
 }
 
 type compiledIngressRule struct {
@@ -42,17 +45,14 @@ type compiledIngressRule struct {
 // PolicyEngine evaluates egress and ingress firewall rules and delegates
 // audit event recording to EventLog. Safe for concurrent reads and hot swaps.
 type PolicyEngine struct {
-	mu                  sync.RWMutex
-	defaultEgressAllow  bool
-	defaultIngressAllow bool
-	blockPrivate        bool
-	inspectSNI          bool
-	egressRules         []compiledRule
-	ingressRules        []compiledIngressRule
-	nat64Prefixes       []netip.Prefix
-	discoveredNAT64     []netip.Prefix
-	generation          uint64
-	rawConfig           PolicyConfig
+	mu              sync.RWMutex
+	inspectSNI      bool
+	egressRules     []compiledRule
+	ingressRules    []compiledIngressRule
+	nat64Prefixes   []netip.Prefix
+	discoveredNAT64 []netip.Prefix
+	generation      uint64
+	rawConfig       PolicyConfig
 
 	events *EventLog
 }
@@ -86,6 +86,17 @@ var privatePrefixes = mustParsePrefixes([]string{
 })
 
 var (
+	// lanPrefixes covers RFC 1918 IPv4 and RFC 4193 IPv6 ULA routed private
+	// networks ONLY. Host loopback, link-local/IMDS (169.254.0.0/16, fe80::/10),
+	// Azure WireServer (168.63.129.16), CGNAT (100.64.0.0/10), FakeIP
+	// (198.18.0.0/15), multicast, and reserved ranges are intentionally excluded.
+	lanPrefixes = mustParsePrefixes([]string{
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"fc00::/7",
+	})
+
 	hostLoopbackPrefixes = mustParsePrefixes([]string{
 		"127.0.0.0/8",
 		"0.0.0.0/8",
@@ -425,6 +436,32 @@ func isPrivatePrefixWithNAT64(p netip.Prefix, configured, discovered []netip.Pre
 	return false
 }
 
+// IsLANAddr reports whether addr falls strictly in routed RFC 1918 / IPv6 ULA
+// space (excluding loopback, link-local/IMDS, WireServer, CGNAT, FakeIP,
+// multicast, and reserved ranges).
+func IsLANAddr(addr netip.Addr) bool {
+	return isLANWithNAT64(addr, nil, nil)
+}
+
+func isLANWithNAT64(addr netip.Addr, configured, discovered []netip.Prefix) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	if matchesAnyPrefix(lanPrefixes, addr) {
+		return true
+	}
+	if isHostLoopbackWithNAT64(addr, configured, discovered) {
+		return false
+	}
+	for _, e := range extractEmbeddedIPv4s(addr, configured, discovered) {
+		if e.isNAT64 && matchesAnyPrefix(lanPrefixes, e.addr) {
+			return true
+		}
+	}
+	return false
+}
+
 // NewPolicyEngine compiles cfg into an active PolicyEngine.
 func NewPolicyEngine(cfg PolicyConfig) (*PolicyEngine, error) {
 	pe := &PolicyEngine{
@@ -438,37 +475,18 @@ func NewPolicyEngine(cfg PolicyConfig) (*PolicyEngine, error) {
 
 // PreparedPolicy holds a validated, compiled policy ready for infallible commit.
 type PreparedPolicy struct {
-	defaultEgressAllow  bool
-	defaultIngressAllow bool
-	blockPrivate        bool
-	inspectSNI          bool
-	egressRules         []compiledRule
-	ingressRules        []compiledIngressRule
-	nat64Prefixes       []netip.Prefix
-	generation          uint64
-	rawConfig           PolicyConfig
+	inspectSNI    bool
+	egressRules   []compiledRule
+	ingressRules  []compiledIngressRule
+	nat64Prefixes []netip.Prefix
+	generation    uint64
+	rawConfig     PolicyConfig
 }
 
 // PrepareUpdate validates and compiles cfg and verifies generation fencing
 // without mutating PolicyEngine state. Caller must hold any external state
 // transaction lock while pairing PrepareUpdate with Commit.
 func (pe *PolicyEngine) PrepareUpdate(cfg PolicyConfig) (*PreparedPolicy, error) {
-	defaultEgress := strings.ToLower(strings.TrimSpace(cfg.DefaultEgress))
-	if defaultEgress == "" {
-		defaultEgress = "deny"
-	}
-	if defaultEgress != "allow" && defaultEgress != "deny" {
-		return nil, fmt.Errorf("invalid default_egress %q: expected 'allow' or 'deny'", cfg.DefaultEgress)
-	}
-
-	defaultIngress := strings.ToLower(strings.TrimSpace(cfg.DefaultIngress))
-	if defaultIngress == "" {
-		defaultIngress = "allow"
-	}
-	if defaultIngress != "allow" && defaultIngress != "deny" {
-		return nil, fmt.Errorf("invalid default_ingress %q: expected 'allow' or 'deny'", cfg.DefaultIngress)
-	}
-
 	egress := make([]compiledRule, 0, len(cfg.Egress))
 	for i, r := range cfg.Egress {
 		cr, err := compileEgressRule(r)
@@ -504,18 +522,13 @@ func (pe *PolicyEngine) PrepareUpdate(cfg PolicyConfig) (*PreparedPolicy, error)
 	}
 
 	stored := cfg.clone()
-	stored.DefaultEgress = defaultEgress
-	stored.DefaultIngress = defaultIngress
 	return &PreparedPolicy{
-		defaultEgressAllow:  defaultEgress == "allow",
-		defaultIngressAllow: defaultIngress == "allow",
-		blockPrivate:        cfg.blockPrivate(),
-		inspectSNI:          cfg.inspectSNI(),
-		egressRules:         egress,
-		ingressRules:        ingress,
-		nat64Prefixes:       nat64,
-		generation:          cfg.Generation,
-		rawConfig:           stored,
+		inspectSNI:    cfg.inspectSNI(),
+		egressRules:   egress,
+		ingressRules:  ingress,
+		nat64Prefixes: nat64,
+		generation:    cfg.Generation,
+		rawConfig:     stored,
 	}, nil
 }
 
@@ -526,9 +539,6 @@ func (pe *PolicyEngine) Commit(prep *PreparedPolicy) error {
 	if (prep.generation > 0 || pe.generation > 0) && prep.generation <= pe.generation {
 		return fmt.Errorf("%w: got %d, current is %d", ErrStalePolicyGeneration, prep.generation, pe.generation)
 	}
-	pe.defaultEgressAllow = prep.defaultEgressAllow
-	pe.defaultIngressAllow = prep.defaultIngressAllow
-	pe.blockPrivate = prep.blockPrivate
 	pe.inspectSNI = prep.inspectSNI
 	pe.egressRules = prep.egressRules
 	pe.ingressRules = prep.ingressRules
@@ -597,13 +607,6 @@ func (pe *PolicyEngine) SetDiscoveredNAT64Prefixes(prefixes []netip.Prefix) bool
 	return true
 }
 
-// BlockPrivate reports whether private/IMDS IP protection is enabled.
-func (pe *PolicyEngine) BlockPrivate() bool {
-	pe.mu.RLock()
-	defer pe.mu.RUnlock()
-	return pe.blockPrivate
-}
-
 // InspectSNI reports whether TLS SNI / HTTP Host verification is enabled.
 func (pe *PolicyEngine) InspectSNI() bool {
 	pe.mu.RLock()
@@ -612,16 +615,26 @@ func (pe *PolicyEngine) InspectSNI() bool {
 }
 
 // AllowNonAddressDNS reports whether non-address DNS record types (SRV, TXT,
-// MX, NS, CNAME, PTR) may be forwarded to the host resolver (enabled only for
-// unrestricted policies such as NetworkPolicy.FULL).
+// MX, NS, CNAME, PTR) may be forwarded to the host resolver (enabled only when
+// an unrestricted public egress allow rule is active with no preceding
+// all-port public deny).
 func (pe *PolicyEngine) AllowNonAddressDNS() bool {
 	pe.mu.RLock()
 	defer pe.mu.RUnlock()
-	return pe.defaultEgressAllow && !pe.blockPrivate && !pe.inspectSNI
+	for _, r := range pe.egressRules {
+		if len(r.ports) != 0 || r.protocol != "any" {
+			continue
+		}
+		if r.targetPublic {
+			return r.allow
+		}
+	}
+	return false
 }
 
 // EvaluateIngress evaluates an inbound remote IP targeting a forwarded guest port.
-// First matching IngressRule wins; otherwise DefaultIngress applies.
+// First matching IngressRule wins; unmatched callers on declared user forwards
+// are allowed.
 func (pe *PolicyEngine) EvaluateIngress(srcIP netip.Addr, guestPort uint16, proto string) Decision {
 	if srcIP.IsValid() {
 		srcIP = srcIP.Unmap().WithZone("")
@@ -646,10 +659,7 @@ func (pe *PolicyEngine) EvaluateIngress(srcIP netip.Addr, guestPort uint16, prot
 		return Decision{Allowed: false, Reason: "matched ingress deny rule", RuleIndex: i}
 	}
 
-	if pe.defaultIngressAllow {
-		return Decision{Allowed: true, Reason: "default ingress allow", RuleIndex: -1}
-	}
-	return Decision{Allowed: false, Reason: "default ingress deny", RuleIndex: -1}
+	return Decision{Allowed: true, Reason: "default ingress allow", RuleIndex: -1}
 }
 
 // EvaluateDomainAndIP evaluates an outbound flow targeting both a known domain
@@ -667,6 +677,18 @@ func compileEgressRule(r EgressRule) (compiledRule, error) {
 	action, proto, ports, err := compileRuleCommon(r.Action, r.Protocol, r.Ports)
 	if err != nil {
 		return compiledRule{}, err
+	}
+
+	var targetPublic, targetLAN bool
+	for _, raw := range r.Targets {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "public":
+			targetPublic = true
+		case "lan":
+			targetLAN = true
+		default:
+			return compiledRule{}, fmt.Errorf("invalid egress target %q: expected 'public' or 'lan'", raw)
+		}
 	}
 
 	domains := make([]string, 0, len(r.Domains))
@@ -698,16 +720,39 @@ func compileEgressRule(r EgressRule) (compiledRule, error) {
 		prefixes = append(prefixes, p)
 	}
 
-	if len(domains) == 0 && len(prefixes) == 0 {
-		return compiledRule{}, fmt.Errorf("egress rule must specify at least one domain or CIDR")
+	resolvedIn := make([]netip.Prefix, 0, len(r.ResolvedIn))
+	for _, c := range r.ResolvedIn {
+		p, err := parseCIDROrIP(c)
+		if err != nil {
+			return compiledRule{}, fmt.Errorf("resolved_in: %w", err)
+		}
+		resolvedIn = append(resolvedIn, p)
+	}
+	if len(resolvedIn) > 0 {
+		if action != "allow" {
+			return compiledRule{}, fmt.Errorf("resolved_in is only valid on allow rules")
+		}
+		if len(domains) == 0 {
+			return compiledRule{}, fmt.Errorf("resolved_in requires at least one domain pattern")
+		}
+		if targetPublic || targetLAN || len(prefixes) > 0 {
+			return compiledRule{}, fmt.Errorf("resolved_in cannot be combined with targets or CIDRs in the same rule")
+		}
+	}
+
+	if !targetPublic && !targetLAN && len(domains) == 0 && len(prefixes) == 0 {
+		return compiledRule{}, fmt.Errorf("egress rule must specify at least one target, domain, or CIDR")
 	}
 
 	return compiledRule{
-		domains:  domains,
-		prefixes: prefixes,
-		ports:    ports,
-		protocol: proto,
-		allow:    action == "allow",
+		targetPublic: targetPublic,
+		targetLAN:    targetLAN,
+		domains:      domains,
+		prefixes:     prefixes,
+		resolvedIn:   resolvedIn,
+		ports:        ports,
+		protocol:     proto,
+		allow:        action == "allow",
 	}, nil
 }
 
@@ -805,7 +850,9 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 
 	firstDenyIdx := -1
 	for i, r := range pe.egressRules {
-		if len(r.domains) == 0 || !matchesAnyDomain(r.domains, host) {
+		matchesDomain := len(r.domains) > 0 && matchesAnyDomain(r.domains, host)
+		matchesAllowTarget := r.allow && (r.targetPublic || r.targetLAN)
+		if !matchesDomain && !matchesAllowTarget {
 			continue
 		}
 		if r.allow {
@@ -855,9 +902,6 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 		}
 	}
 
-	if pe.defaultEgressAllow {
-		return Decision{Allowed: true, Reason: "default egress allow", RuleIndex: -1}
-	}
 	if firstDenyIdx >= 0 {
 		return Decision{Allowed: false, Reason: "matched egress deny rule", RuleIndex: firstDenyIdx}
 	}
@@ -865,7 +909,7 @@ func (pe *PolicyEngine) EvaluateDNS(domain string) Decision {
 }
 
 // EvaluateDomain checks whether an outbound connection to (domain, proto, port)
-// is permitted and reports whether an earlier CIDR allow rule applies.
+// is permitted and reports whether an earlier CIDR/target allow rule applies.
 func (pe *PolicyEngine) EvaluateDomain(domain, proto string, port uint16) Decision {
 	host := normalizeDomain(domain)
 	proto = strings.ToLower(proto)
@@ -896,16 +940,20 @@ func (pe *PolicyEngine) EvaluateDomain(domain, proto string, port uint16) Decisi
 			}
 			continue
 		}
-		if len(r.prefixes) > 0 {
+		if len(r.prefixes) > 0 || r.targetPublic || r.targetLAN {
 			hasEarlierCIDRAllow = true
 			if !seenDomainDeny {
 				hasUninspectedCIDRAllow = true
 			}
 		}
-		if len(r.domains) > 0 && matchesAnyDomain(r.domains, host) {
+		if (len(r.domains) > 0 && matchesAnyDomain(r.domains, host)) || r.targetPublic || r.targetLAN {
+			reason := "matched egress domain allow rule"
+			if len(r.domains) == 0 || !matchesAnyDomain(r.domains, host) {
+				reason = "matched egress target allow rule"
+			}
 			return Decision{
 				Allowed:                 true,
-				Reason:                  "matched egress domain allow rule",
+				Reason:                  reason,
 				RuleIndex:               i,
 				HasEarlierCIDRAllow:     hasEarlierCIDRAllow,
 				HasUninspectedCIDRAllow: hasUninspectedCIDRAllow,
@@ -913,15 +961,6 @@ func (pe *PolicyEngine) EvaluateDomain(domain, proto string, port uint16) Decisi
 		}
 	}
 
-	if pe.defaultEgressAllow {
-		return Decision{
-			Allowed:                 true,
-			Reason:                  "default egress allow",
-			RuleIndex:               -1,
-			HasEarlierCIDRAllow:     hasEarlierCIDRAllow,
-			HasUninspectedCIDRAllow: hasUninspectedCIDRAllow,
-		}
-	}
 	return Decision{
 		Allowed:                 false,
 		Reason:                  "default egress deny",
@@ -964,6 +1003,8 @@ func (pe *PolicyEngine) EvaluateIP(addr netip.Addr, proto string, port uint16) D
 	defer pe.mu.RUnlock()
 	isPriv := isPrivateWithNAT64(addr, pe.nat64Prefixes, pe.discoveredNAT64)
 	isLoopback := isHostLoopbackWithNAT64(addr, pe.nat64Prefixes, pe.discoveredNAT64)
+	isPublic := !isPriv && !isLoopback
+	isLAN := isLANWithNAT64(addr, pe.nat64Prefixes, pe.discoveredNAT64)
 
 	seenDomainDeny := false
 	for i, r := range pe.egressRules {
@@ -972,6 +1013,18 @@ func (pe *PolicyEngine) EvaluateIP(addr netip.Addr, proto string, port uint16) D
 		}
 		if !r.allow && len(r.domains) > 0 {
 			seenDomainDeny = true
+		}
+		if (r.targetPublic && isPublic) || (r.targetLAN && isLAN) {
+			if !r.allow {
+				return Decision{Allowed: false, Reason: "matched egress target deny rule", RuleIndex: i}
+			}
+			return Decision{
+				Allowed:              true,
+				Reason:               "matched egress target allow rule",
+				RuleIndex:            i,
+				ExplicitCIDRAllow:    true,
+				UninspectedCIDRAllow: !seenDomainDeny,
+			}
 		}
 		if len(r.prefixes) == 0 {
 			continue
@@ -986,7 +1039,7 @@ func (pe *PolicyEngine) EvaluateIP(addr netip.Addr, proto string, port uint16) D
 		if isLoopback && !isHostLoopbackPrefixWithNAT64(matchedPrefix, pe.nat64Prefixes, pe.discoveredNAT64) {
 			continue
 		}
-		if pe.blockPrivate && isPriv && !isPrivatePrefixWithNAT64(matchedPrefix, pe.nat64Prefixes, pe.discoveredNAT64) {
+		if isPriv && !isPrivatePrefixWithNAT64(matchedPrefix, pe.nat64Prefixes, pe.discoveredNAT64) {
 			continue
 		}
 		return Decision{
@@ -998,20 +1051,17 @@ func (pe *PolicyEngine) EvaluateIP(addr netip.Addr, proto string, port uint16) D
 		}
 	}
 
-	if pe.blockPrivate && isPriv {
-		return Decision{Allowed: false, Reason: "blocked private/reserved IP", RuleIndex: -1}
-	}
 	if isLoopback {
 		return Decision{Allowed: false, Reason: "blocked host loopback/unspecified IP", RuleIndex: -1}
 	}
-	if pe.defaultEgressAllow {
-		return Decision{Allowed: true, Reason: "default egress allow", RuleIndex: -1}
+	if isPriv {
+		return Decision{Allowed: false, Reason: "blocked private/reserved IP", RuleIndex: -1}
 	}
 	return Decision{Allowed: false, Reason: "default egress deny", RuleIndex: -1}
 }
 
 // EvaluateDirectIPWithHost evaluates a flow with both IP and L7 hostname (SNI/Host),
-// honoring exact first-match-wins precedence across domain and CIDR rules.
+// honoring exact first-match-wins precedence across target, domain, and CIDR rules.
 func (pe *PolicyEngine) EvaluateDirectIPWithHost(
 	addr netip.Addr,
 	l7Host string,
@@ -1026,6 +1076,8 @@ func (pe *PolicyEngine) EvaluateDirectIPWithHost(
 	defer pe.mu.RUnlock()
 	isPriv := isPrivateWithNAT64(addr, pe.nat64Prefixes, pe.discoveredNAT64)
 	isLoopback := isHostLoopbackWithNAT64(addr, pe.nat64Prefixes, pe.discoveredNAT64)
+	isPublic := !isPriv && !isLoopback
+	isLAN := isLANWithNAT64(addr, pe.nat64Prefixes, pe.discoveredNAT64)
 
 	seenDomainDeny := false
 	seenDomainAllow := false
@@ -1040,6 +1092,9 @@ func (pe *PolicyEngine) EvaluateDirectIPWithHost(
 					return Decision{Allowed: false, Reason: "matched egress domain deny rule", RuleIndex: i}
 				}
 			}
+			if (r.targetPublic && isPublic) || (r.targetLAN && isLAN) {
+				return Decision{Allowed: false, Reason: "matched egress target deny rule", RuleIndex: i}
+			}
 			if len(r.prefixes) > 0 {
 				if _, ok := pe.matchingPrefixLocked(r.prefixes, addr, true); ok {
 					return Decision{Allowed: false, Reason: "matched egress CIDR deny rule", RuleIndex: i}
@@ -1047,10 +1102,19 @@ func (pe *PolicyEngine) EvaluateDirectIPWithHost(
 			}
 			continue
 		}
+		if (r.targetPublic && isPublic) || (r.targetLAN && isLAN) {
+			return Decision{
+				Allowed:              true,
+				Reason:               "matched egress target allow rule",
+				RuleIndex:            i,
+				ExplicitCIDRAllow:    true,
+				UninspectedCIDRAllow: !seenDomainDeny && !seenDomainAllow,
+			}
+		}
 		if len(r.prefixes) > 0 {
 			if matchedPrefix, ok := pe.matchingPrefixLocked(r.prefixes, addr, false); ok {
 				loopbackOK := !isLoopback || isHostLoopbackPrefixWithNAT64(matchedPrefix, pe.nat64Prefixes, pe.discoveredNAT64)
-				privateOK := !pe.blockPrivate || !isPriv || isPrivatePrefixWithNAT64(matchedPrefix, pe.nat64Prefixes, pe.discoveredNAT64)
+				privateOK := !isPriv || isPrivatePrefixWithNAT64(matchedPrefix, pe.nat64Prefixes, pe.discoveredNAT64)
 				if loopbackOK && privateOK {
 					return Decision{
 						Allowed:              true,
@@ -1063,21 +1127,29 @@ func (pe *PolicyEngine) EvaluateDirectIPWithHost(
 			}
 		}
 		if host != "" && len(r.domains) > 0 && matchesAnyDomain(r.domains, host) {
-			if !isLoopback && (!pe.blockPrivate || !isPriv) {
+			if len(r.resolvedIn) > 0 {
+				if resPrefix, ok := pe.matchingPrefixLocked(r.resolvedIn, addr, false); ok {
+					loopbackOK := !isLoopback || isHostLoopbackPrefixWithNAT64(resPrefix, pe.nat64Prefixes, pe.discoveredNAT64)
+					privateOK := !isPriv || isPrivatePrefixWithNAT64(resPrefix, pe.nat64Prefixes, pe.discoveredNAT64)
+					if loopbackOK && privateOK {
+						return Decision{Allowed: true, Reason: "matched egress domain allow rule", RuleIndex: i}
+					}
+				}
+				seenDomainAllow = true
+				continue
+			}
+			if !isLoopback && !isPriv {
 				return Decision{Allowed: true, Reason: "matched egress domain allow rule", RuleIndex: i}
 			}
 			seenDomainAllow = true
 		}
 	}
 
-	if pe.blockPrivate && isPriv {
-		return Decision{Allowed: false, Reason: "blocked private/reserved IP", RuleIndex: -1}
-	}
 	if isLoopback {
 		return Decision{Allowed: false, Reason: "blocked host loopback/unspecified IP", RuleIndex: -1}
 	}
-	if pe.defaultEgressAllow {
-		return Decision{Allowed: true, Reason: "default egress allow", RuleIndex: -1}
+	if isPriv {
+		return Decision{Allowed: false, Reason: "blocked private/reserved IP", RuleIndex: -1}
 	}
 	return Decision{Allowed: false, Reason: "default egress deny", RuleIndex: -1}
 }

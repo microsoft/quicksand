@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 import pytest_asyncio
-from quicksand import OS, Mount, NetworkPolicy, Sandbox, get_platform_config
+from quicksand import OS, PUBLIC, Egress, Mount, NetworkPolicy, Sandbox, get_platform_config
 
 from tests.conftest import has_qemu
 from tests.integration.conftest import _skip_or_fail_live, get_vm_type
@@ -45,7 +45,7 @@ async def shared_sandbox(real_image, real_kernel, integration_tmp_dir):
     sandbox = Sandbox(
         image=get_vm_type(),
         mounts=[Mount(str(mount_dir), "/mnt/host", readonly=False)],
-        network=NetworkPolicy.FULL,
+        network=NetworkPolicy(Egress.allow(PUBLIC)),
     )
     await sandbox.start()
     try:

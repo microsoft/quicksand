@@ -62,7 +62,6 @@ func TestIsPrivateAddr(t *testing.T) {
 
 func TestPolicyAllowlistAndPortScoping(t *testing.T) {
 	pe, err := NewPolicyEngine(PolicyConfig{
-		DefaultEgress: "deny",
 		Egress: []EgressRule{
 			{Domains: []string{"api.github.com", "*.pypi.org"}, Ports: []int{443}, Protocol: "tcp", Action: "allow"},
 			{CIDRs: []string{"1.1.1.1"}, Ports: []int{443}, Protocol: "tcp", Action: "allow"},
@@ -100,28 +99,30 @@ func TestPolicyAllowlistAndPortScoping(t *testing.T) {
 	}
 }
 
-func TestPolicyBlockPrivateAndExplicitCIDR(t *testing.T) {
+func TestPolicyPublicTargetAndExplicitCIDR(t *testing.T) {
 	pe, err := NewPolicyEngine(PolicyConfig{
-		DefaultEgress: "allow",
-		BlockPrivate:  boolPtr(true),
 		Egress: []EgressRule{
 			{Domains: []string{"*.evil.com"}, Action: "deny"},
 			{CIDRs: []string{"10.20.30.40/32"}, Ports: []int{8443}, Action: "allow"},
+			{Targets: []string{"public"}, Action: "allow"},
 		},
 	})
 	if err != nil {
 		t.Fatalf("NewPolicyEngine: %v", err)
 	}
 
-	// Default allow permits public IPs, blocks IMDS/loopback.
+	// PUBLIC target permits public IPs, blocks IMDS/LAN/loopback.
 	if !pe.EvaluateIP(netip.MustParseAddr("93.184.216.34"), "tcp", 443).Allowed {
-		t.Error("expected public IP allowed in default-allow mode")
+		t.Error("expected public IP allowed by PUBLIC target")
 	}
 	if pe.EvaluateIP(netip.MustParseAddr("169.254.169.254"), "tcp", 80).Allowed {
-		t.Error("expected IMDS blocked when block_private=true")
+		t.Error("expected IMDS blocked under PUBLIC target")
 	}
 	if pe.EvaluateIP(netip.MustParseAddr("127.0.0.1"), "tcp", 8080).Allowed {
-		t.Error("expected loopback blocked when block_private=true")
+		t.Error("expected loopback blocked under PUBLIC target")
+	}
+	if pe.EvaluateIP(netip.MustParseAddr("10.0.0.1"), "tcp", 80).Allowed {
+		t.Error("expected LAN IP blocked under PUBLIC-only target")
 	}
 
 	// Explicit private CIDR allow rule works for that exact endpoint.
@@ -132,7 +133,7 @@ func TestPolicyBlockPrivateAndExplicitCIDR(t *testing.T) {
 		t.Error("expected non-matching port on private IP denied")
 	}
 
-	// Post-DNS resolution always blocks private/IMDS when block_private=true (defeats DNS rebinding).
+	// Post-DNS resolution always blocks private/IMDS/loopback (defeats DNS rebinding).
 	if pe.EvaluateDomainAndIP("example.com", netip.MustParseAddr("127.0.0.1"), "tcp", 443).Allowed {
 		t.Error("expected resolved loopback IP blocked")
 	}
@@ -140,25 +141,25 @@ func TestPolicyBlockPrivateAndExplicitCIDR(t *testing.T) {
 		t.Error("expected resolved IMDS IP blocked")
 	}
 
-	// Domain deny rule blocks DNS and connections.
+	// Domain deny rule blocks DNS and connections, and forces L7 inspection on later PUBLIC target.
 	if pe.EvaluateDNS("sub.evil.com").Allowed {
 		t.Error("expected sub.evil.com denied at DNS")
+	}
+	if pe.EvaluateIP(netip.MustParseAddr("93.184.216.34"), "tcp", 443).UninspectedCIDRAllow {
+		t.Error("expected earlier domain deny to keep UninspectedCIDRAllow=false on later PUBLIC allow")
 	}
 }
 
 func TestPolicySelectorlessRuleAndBroadCIDRBlockPrivate(t *testing.T) {
 	// Selectorless rules must fail closed instead of matching everything.
 	if _, err := NewPolicyEngine(PolicyConfig{
-		DefaultEgress: "deny",
-		Egress:        []EgressRule{{Ports: []int{443}, Action: "allow"}},
+		Egress: []EgressRule{{Ports: []int{443}, Action: "allow"}},
 	}); err == nil {
 		t.Fatal("expected selectorless rule to be rejected")
 	}
 
-	// 0.0.0.0/0 and ::/0 must NOT bypass block_private=true.
+	// 0.0.0.0/0 and ::/0 must NOT bypass private/loopback protection.
 	pe, err := NewPolicyEngine(PolicyConfig{
-		DefaultEgress: "deny",
-		BlockPrivate:  boolPtr(true),
 		Egress: []EgressRule{
 			{CIDRs: []string{"0.0.0.0/0", "::/0"}, Ports: []int{80, 443}, Action: "allow"},
 			// IPv4-mapped IPv6 CIDR normalizes to IPv4 and specifically allows 10.20.30.40.
@@ -172,13 +173,13 @@ func TestPolicySelectorlessRuleAndBroadCIDRBlockPrivate(t *testing.T) {
 		t.Error("expected public IP allowed by 0.0.0.0/0")
 	}
 	if pe.EvaluateIP(netip.MustParseAddr("169.254.169.254"), "tcp", 80).Allowed {
-		t.Error("0.0.0.0/0 must NOT bypass block_private for IMDS")
+		t.Error("0.0.0.0/0 must NOT bypass private protection for IMDS")
 	}
 	if pe.EvaluateIP(netip.MustParseAddr("168.63.129.16"), "tcp", 80).Allowed {
-		t.Error("0.0.0.0/0 must NOT bypass block_private for Azure WireServer")
+		t.Error("0.0.0.0/0 must NOT bypass private protection for Azure WireServer")
 	}
 	if pe.EvaluateIP(netip.MustParseAddr("::1"), "tcp", 443).Allowed {
-		t.Error("::/0 must NOT bypass block_private for ::1")
+		t.Error("::/0 must NOT bypass loopback protection for ::1")
 	}
 	if !pe.EvaluateIP(netip.MustParseAddr("10.20.30.40"), "tcp", 8443).Allowed {
 		t.Error("expected normalized IPv4-mapped IPv6 private CIDR allow to match 10.20.30.40:8443")
@@ -190,7 +191,6 @@ func TestPolicyResolvedIPRulePrecedence(t *testing.T) {
 	// Rule 1: allow example.com
 	// Rule 2: deny 1.2.3.4/32
 	pe, err := NewPolicyEngine(PolicyConfig{
-		DefaultEgress: "deny",
 		Egress: []EgressRule{
 			{CIDRs: []string{"93.184.216.0/24"}, Action: "deny"},
 			{Domains: []string{"example.com"}, Ports: []int{443}, Action: "allow"},
@@ -215,7 +215,7 @@ func TestPolicyResolvedIPRulePrecedence(t *testing.T) {
 }
 
 func TestPolicyAuditRingPreservesDenyUnderAllowFlood(t *testing.T) {
-	pe, err := NewPolicyEngine(PolicyConfig{DefaultEgress: "deny"})
+	pe, err := NewPolicyEngine(PolicyConfig{})
 	if err != nil {
 		t.Fatalf("NewPolicyEngine: %v", err)
 	}
@@ -237,7 +237,7 @@ func TestPolicyAuditRingPreservesDenyUnderAllowFlood(t *testing.T) {
 }
 
 func TestPolicyHotUpdate(t *testing.T) {
-	pe, err := NewPolicyEngine(PolicyConfig{DefaultEgress: "deny"})
+	pe, err := NewPolicyEngine(PolicyConfig{})
 	if err != nil {
 		t.Fatalf("NewPolicyEngine: %v", err)
 	}
@@ -245,8 +245,7 @@ func TestPolicyHotUpdate(t *testing.T) {
 		t.Fatal("expected initial deny")
 	}
 	err = pe.Update(PolicyConfig{
-		DefaultEgress: "deny",
-		Egress:        []EgressRule{{Domains: []string{"example.com"}, Action: "allow"}},
+		Egress: []EgressRule{{Domains: []string{"example.com"}, Action: "allow"}},
 	})
 	if err != nil {
 		t.Fatalf("Update: %v", err)
@@ -257,15 +256,13 @@ func TestPolicyHotUpdate(t *testing.T) {
 }
 
 func TestPolicyCIDROrderInSingleRuleAndNonASCIIDomain(t *testing.T) {
-	// CIDR order within a single allow rule must not change block_private outcomes.
+	// CIDR order within a single allow rule must not change private-IP outcomes.
 	for _, cidrs := range [][]string{
 		{"0.0.0.0/0", "10.20.30.40/32"},
 		{"10.20.30.40/32", "0.0.0.0/0"},
 	} {
 		pe, err := NewPolicyEngine(PolicyConfig{
-			DefaultEgress: "deny",
-			BlockPrivate:  boolPtr(true),
-			Egress:        []EgressRule{{CIDRs: cidrs, Ports: []int{443}, Action: "allow"}},
+			Egress: []EgressRule{{CIDRs: cidrs, Ports: []int{443}, Action: "allow"}},
 		})
 		if err != nil {
 			t.Fatalf("NewPolicyEngine(%v): %v", cidrs, err)
@@ -283,16 +280,14 @@ func TestPolicyCIDROrderInSingleRuleAndNonASCIIDomain(t *testing.T) {
 
 	// Raw non-ASCII domain selectors must fail closed (must use IDNA A-labels).
 	if _, err := NewPolicyEngine(PolicyConfig{
-		DefaultEgress: "deny",
-		Egress:        []EgressRule{{Domains: []string{"bücher.example"}, Action: "allow"}},
+		Egress: []EgressRule{{Domains: []string{"bücher.example"}, Action: "allow"}},
 	}); err == nil {
 		t.Fatal("expected non-ASCII domain selector to be rejected")
 	}
 	// Invalid ASCII domain labels must also fail closed.
 	for _, bad := range []string{"a..b.example", "-bad.example", "bad-.example", "bad:80.example"} {
 		if _, err := NewPolicyEngine(PolicyConfig{
-			DefaultEgress: "deny",
-			Egress:        []EgressRule{{Domains: []string{bad}, Action: "allow"}},
+			Egress: []EgressRule{{Domains: []string{bad}, Action: "allow"}},
 		}); err == nil {
 			t.Errorf("expected invalid ASCII domain %q to be rejected", bad)
 		}
@@ -302,7 +297,6 @@ func TestPolicyCIDROrderInSingleRuleAndNonASCIIDomain(t *testing.T) {
 func TestPolicyEvaluateDNSEffectiveCoverageAndTransitionPrefixes(t *testing.T) {
 	// 1. Completely shadowed allow rule must NOT authorize DNS lookup.
 	peShadow, err := NewPolicyEngine(PolicyConfig{
-		DefaultEgress: "deny",
 		Egress: []EgressRule{
 			{Domains: []string{"shadow.example"}, Ports: []int{443}, Protocol: "tcp", Action: "deny"},
 			{Domains: []string{"shadow.example"}, Ports: []int{443}, Protocol: "tcp", Action: "allow"},
@@ -334,22 +328,22 @@ func TestPolicyEvaluateDNSEffectiveCoverageAndTransitionPrefixes(t *testing.T) {
 		t.Error("expected protocol-distinct allow (udp:443) to allow DNS")
 	}
 
-	// Under default_egress="allow", split tcp + udp denies must still deny DNS.
-	peDefaultAllow, err := NewPolicyEngine(PolicyConfig{
-		DefaultEgress: "allow",
+	// Under PUBLIC allow target, split tcp + udp denies must still deny DNS.
+	pePublicAllow, err := NewPolicyEngine(PolicyConfig{
 		Egress: []EgressRule{
 			{Domains: []string{"blocked-both.example"}, Protocol: "tcp", Action: "deny"},
 			{Domains: []string{"blocked-both.example"}, Protocol: "udp", Action: "deny"},
+			{Targets: []string{"public"}, Action: "allow"},
 		},
 	})
 	if err != nil {
-		t.Fatalf("NewPolicyEngine default-allow: %v", err)
+		t.Fatalf("NewPolicyEngine public-allow: %v", err)
 	}
-	if peDefaultAllow.EvaluateDNS("blocked-both.example").Allowed {
-		t.Error("expected split tcp+udp denies to block DNS even under default_egress=allow")
+	if pePublicAllow.EvaluateDNS("blocked-both.example").Allowed {
+		t.Error("expected split tcp+udp denies to block DNS even ahead of PUBLIC target")
 	}
 
-	// 2. IPv6 transition prefixes classify by embedded IPv4 and never disable block_private
+	// 2. IPv6 transition prefixes classify by embedded IPv4 and never disable private protection
 	// when broadly allowed (e.g. 64:ff9b::/96 on a DNS64/NAT64 host).
 	if IsPrivateAddr(netip.MustParseAddr("64:ff9b::93.184.216.34")) {
 		t.Error("NAT64 embedding public 93.184.216.34 should not be classified private")
@@ -365,8 +359,6 @@ func TestPolicyEvaluateDNSEffectiveCoverageAndTransitionPrefixes(t *testing.T) {
 	}
 
 	peTrans, err := NewPolicyEngine(PolicyConfig{
-		DefaultEgress: "deny",
-		BlockPrivate:  boolPtr(true),
 		Egress: []EgressRule{
 			{CIDRs: []string{"64:ff9b::/96", "2002::/16", "2001::/32"}, Ports: []int{80, 443}, Action: "allow"},
 			{CIDRs: []string{"64:ff9b::10.0.0.0/104"}, Ports: []int{8443}, Action: "allow"},
@@ -379,16 +371,16 @@ func TestPolicyEvaluateDNSEffectiveCoverageAndTransitionPrefixes(t *testing.T) {
 		t.Error("expected NAT64 public IPv4 target to be allowed by 64:ff9b::/96")
 	}
 	if peTrans.EvaluateIP(netip.MustParseAddr("64:ff9b::169.254.169.254"), "tcp", 80).Allowed {
-		t.Error("64:ff9b::/96 allow must NOT bypass block_private for embedded IMDS 169.254.169.254")
+		t.Error("64:ff9b::/96 allow must NOT bypass private protection for embedded IMDS 169.254.169.254")
 	}
 	if peTrans.EvaluateIP(netip.MustParseAddr("64:ff9b::10.0.0.1"), "tcp", 443).Allowed {
-		t.Error("64:ff9b::/96 allow must NOT bypass block_private for embedded RFC1918 10.0.0.1")
+		t.Error("64:ff9b::/96 allow must NOT bypass private protection for embedded RFC1918 10.0.0.1")
 	}
 	if peTrans.EvaluateIP(netip.MustParseAddr("2002:a9fe:a9fe::1"), "tcp", 80).Allowed {
-		t.Error("2002::/16 allow must NOT bypass block_private for embedded IMDS")
+		t.Error("2002::/16 allow must NOT bypass private protection for embedded IMDS")
 	}
 	if peTrans.EvaluateIP(netip.MustParseAddr("2001:0000:4136:e378:8000:63bf:3fff:fdd2"), "tcp", 443).Allowed {
-		t.Error("2001::/32 allow must NOT bypass block_private for Teredo private/TEST-NET client")
+		t.Error("2001::/32 allow must NOT bypass private protection for Teredo private/TEST-NET client")
 	}
 	if !peTrans.EvaluateIP(netip.MustParseAddr("64:ff9b::10.0.0.1"), "tcp", 8443).Allowed {
 		t.Error("expected explicit private-scoped NAT64 sub-prefix 64:ff9b::10.0.0.0/104 to allow 64:ff9b::10.0.0.1:8443")
@@ -400,8 +392,7 @@ func TestRound5PolicyPrecedenceGenerationSeqAndUnderscore(t *testing.T) {
 	// setting UninspectedCIDRAllow / HasUninspectedCIDRAllow, while a CIDR allow BEFORE
 	// any domain deny still allows uninspected bypass.
 	peDenyFirst, err := NewPolicyEngine(PolicyConfig{
-		DefaultEgress: "deny",
-		InspectSNI:    boolPtr(true),
+		InspectSNI: boolPtr(true),
 		Egress: []EgressRule{
 			{Action: "deny", Domains: []string{"evil.example"}, Ports: []int{443}},
 			{Action: "allow", CIDRs: []string{"93.184.216.34/32"}, Ports: []int{443}},
@@ -421,8 +412,7 @@ func TestRound5PolicyPrecedenceGenerationSeqAndUnderscore(t *testing.T) {
 	}
 
 	peCIDRFirst, err := NewPolicyEngine(PolicyConfig{
-		DefaultEgress: "deny",
-		InspectSNI:    boolPtr(true),
+		InspectSNI: boolPtr(true),
 		Egress: []EgressRule{
 			{Action: "allow", CIDRs: []string{"93.184.216.34/32"}, Ports: []int{443}},
 			{Action: "deny", Domains: []string{"evil.example"}, Ports: []int{443}},
@@ -444,8 +434,7 @@ func TestRound5PolicyPrecedenceGenerationSeqAndUnderscore(t *testing.T) {
 	// 2. Finding #4: Mixed domain+CIDR allow rule includes its own CIDRs in
 	// HasEarlierCIDRAllow / HasUninspectedCIDRAllow.
 	peMixed, err := NewPolicyEngine(PolicyConfig{
-		DefaultEgress: "deny",
-		InspectSNI:    boolPtr(true),
+		InspectSNI: boolPtr(true),
 		Egress: []EgressRule{
 			{
 				Action:  "allow",
@@ -466,23 +455,26 @@ func TestRound5PolicyPrecedenceGenerationSeqAndUnderscore(t *testing.T) {
 	}
 
 	// 3. Finding #5: Monotonic generation guard rejects stale updates.
-	peGen, err := NewPolicyEngine(PolicyConfig{DefaultEgress: "deny", Generation: 1})
+	peGen, err := NewPolicyEngine(PolicyConfig{Generation: 1})
 	if err != nil {
 		t.Fatalf("NewPolicyEngine gen: %v", err)
 	}
 	if peGen.Generation() != 1 {
 		t.Fatalf("initial generation = %d, want 1", peGen.Generation())
 	}
-	if err := peGen.Update(PolicyConfig{DefaultEgress: "allow", Generation: 3}); err != nil {
+	if err := peGen.Update(PolicyConfig{
+		Egress:     []EgressRule{{Targets: []string{"public"}, Action: "allow"}},
+		Generation: 3,
+	}); err != nil {
 		t.Fatalf("Update gen 3: %v", err)
 	}
 	if peGen.Generation() != 3 {
 		t.Fatalf("generation after update = %d, want 3", peGen.Generation())
 	}
-	if err := peGen.Update(PolicyConfig{DefaultEgress: "deny", Generation: 2}); !errors.Is(err, ErrStalePolicyGeneration) {
+	if err := peGen.Update(PolicyConfig{Generation: 2}); !errors.Is(err, ErrStalePolicyGeneration) {
 		t.Fatalf("stale update gen 2 err = %v, want ErrStalePolicyGeneration", err)
 	}
-	if err := peGen.Update(PolicyConfig{DefaultEgress: "deny", Generation: 3}); !errors.Is(err, ErrStalePolicyGeneration) {
+	if err := peGen.Update(PolicyConfig{Generation: 3}); !errors.Is(err, ErrStalePolicyGeneration) {
 		t.Fatalf("duplicate update gen 3 err = %v, want ErrStalePolicyGeneration", err)
 	}
 	if !peGen.EvaluateDomain("any.example", "tcp", 443).Allowed {
@@ -491,7 +483,6 @@ func TestRound5PolicyPrecedenceGenerationSeqAndUnderscore(t *testing.T) {
 
 	// 4. Finding #11: Underscore labels in DNS hostnames are accepted; invalid hyphen/underscore combos rejected.
 	peUS, err := NewPolicyEngine(PolicyConfig{
-		DefaultEgress: "deny",
 		Egress: []EgressRule{
 			{Action: "allow", Domains: []string{"_dmarc.example.com", "foo_bar.example.com", "*.svc_mesh.internal"}, Ports: []int{443}},
 		},
@@ -589,12 +580,10 @@ func TestRound6NAT64PrefixClassification(t *testing.T) {
 		},
 	}
 
-	blockPriv := true
 	for _, tc := range cases {
-		// 1. Explicitly configured nat64_prefixes blocks embedded IMDS but allows embedded public IPv4.
+		// 1. Explicitly configured nat64_prefixes blocks embedded IMDS under PUBLIC target while allowing embedded public IPv4.
 		pe, err := NewPolicyEngine(PolicyConfig{
-			DefaultEgress: "allow",
-			BlockPrivate:  &blockPriv,
+			Egress:        []EgressRule{{Targets: []string{"public"}, Action: "allow"}},
 			NAT64Prefixes: []string{tc.prefix},
 		})
 		if err != nil {
@@ -607,7 +596,7 @@ func TestRound6NAT64PrefixClassification(t *testing.T) {
 			t.Errorf("%s: expected %s (embedded IMDS) to be private under nat64_prefixes=[%s]", tc.name, tc.privIPv6, tc.prefix)
 		}
 		if pe.EvaluateIP(privAddr, "tcp", 80).Allowed {
-			t.Errorf("%s: expected %s to be blocked by block_private", tc.name, tc.privIPv6)
+			t.Errorf("%s: expected %s to be blocked under PUBLIC target", tc.name, tc.privIPv6)
 		}
 		if isPrivateWithNAT64(pubAddr, []netip.Prefix{pfx}, nil) {
 			t.Errorf("%s: expected %s (embedded public IPv4) NOT to be private", tc.name, tc.pubIPv6)
@@ -618,8 +607,6 @@ func TestRound6NAT64PrefixClassification(t *testing.T) {
 
 		// Allowing the whole NAT64 prefix via CIDR rule must STILL block embedded private IPv4!
 		peAllowBroad, err := NewPolicyEngine(PolicyConfig{
-			DefaultEgress: "deny",
-			BlockPrivate:  &blockPriv,
 			NAT64Prefixes: []string{tc.prefix},
 			Egress:        []EgressRule{{Action: "allow", CIDRs: []string{tc.prefix}, Ports: []int{80}}},
 		})
@@ -627,7 +614,7 @@ func TestRound6NAT64PrefixClassification(t *testing.T) {
 			t.Fatalf("%s: NewPolicyEngine broad: %v", tc.name, err)
 		}
 		if peAllowBroad.EvaluateIP(privAddr, "tcp", 80).Allowed {
-			t.Errorf("%s: broad NAT64 prefix allow rule must not override block_private for embedded IMDS %s", tc.name, tc.privIPv6)
+			t.Errorf("%s: broad NAT64 prefix allow rule must not allow embedded IMDS %s", tc.name, tc.privIPv6)
 		}
 
 		// 2. RFC 7050 discovery extracts the exact prefix from ipv4only.arpa. AAAA synthesis.
@@ -641,13 +628,15 @@ func TestRound6NAT64PrefixClassification(t *testing.T) {
 		if !found {
 			t.Errorf("%s: DiscoverRFC7050Prefixes(%s) = %v, want %s", tc.name, tc.rfc7050IPv6, discovered, pfx)
 		}
-		peDisc, err := NewPolicyEngine(PolicyConfig{DefaultEgress: "allow", BlockPrivate: &blockPriv})
+		peDisc, err := NewPolicyEngine(PolicyConfig{
+			Egress: []EgressRule{{Targets: []string{"public"}, Action: "allow"}},
+		})
 		if err != nil {
 			t.Fatalf("%s: NewPolicyEngine disc: %v", tc.name, err)
 		}
 		peDisc.SetDiscoveredNAT64Prefixes(discovered)
 		if peDisc.EvaluateIP(privAddr, "tcp", 80).Allowed {
-			t.Errorf("%s: expected RFC 7050 discovered prefix %s to block %s under block_private", tc.name, pfx, tc.privIPv6)
+			t.Errorf("%s: expected RFC 7050 discovered prefix %s to block %s under PUBLIC target", tc.name, pfx, tc.privIPv6)
 		}
 	}
 
@@ -660,12 +649,13 @@ func TestRound6NAT64PrefixClassification(t *testing.T) {
 }
 
 func TestPolicyIngressEvaluation(t *testing.T) {
+	// Explicit trailing catch-all deny enables strict ingress allowlisting.
 	pe, err := NewPolicyEngine(PolicyConfig{
-		DefaultIngress: "deny",
 		Ingress: []IngressRule{
 			{Action: "deny", CIDRs: []string{"10.0.0.5/32"}, Ports: []int{8080}, Protocol: "tcp"},
 			{Action: "allow", CIDRs: []string{"10.0.0.0/24", "127.0.0.1/32"}, Ports: []int{8080}, Protocol: "tcp"},
 			{Action: "allow", Ports: []int{5353}, Protocol: "udp"},
+			{Action: "deny"},
 		},
 	})
 	if err != nil {
@@ -682,12 +672,160 @@ func TestPolicyIngressEvaluation(t *testing.T) {
 		t.Error("expected IPv4-mapped loopback allowed by 127.0.0.1/32 rule")
 	}
 	if pe.EvaluateIngress(netip.MustParseAddr("127.0.0.1"), 9000, "tcp").Allowed {
-		t.Error("expected non-matching port denied by default_ingress=deny")
+		t.Error("expected non-matching port denied by trailing catch-all deny")
 	}
 	if !pe.EvaluateIngress(netip.MustParseAddr("203.0.113.7"), 5353, "udp").Allowed {
 		t.Error("expected any-CIDR UDP rule to allow 203.0.113.7:5353")
 	}
 	if pe.EvaluateIngress(netip.MustParseAddr("203.0.113.7"), 5353, "tcp").Allowed {
-		t.Error("expected TCP denied by UDP-only rule")
+		t.Error("expected TCP denied by UDP-only rule + trailing deny")
+	}
+
+	// With no trailing deny, unmatched ingress callers on declared forwards are allowed.
+	peDefault, err := NewPolicyEngine(PolicyConfig{})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine empty: %v", err)
+	}
+	if !peDefault.EvaluateIngress(netip.MustParseAddr("127.0.0.1"), 8080, "tcp").Allowed {
+		t.Error("expected empty ingress rules to default-allow on declared forwards")
+	}
+}
+
+func TestPolicyTargetsLANAndResolvedIn(t *testing.T) {
+	// 1. LAN target allows RFC1918 + ULA ONLY; rejects public, IMDS, WireServer, CGNAT, loopback.
+	peLAN, err := NewPolicyEngine(PolicyConfig{
+		Egress: []EgressRule{{Targets: []string{"lan"}, Action: "allow"}},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine LAN: %v", err)
+	}
+	for _, okIP := range []string{"10.0.0.5", "172.16.4.2", "192.168.1.9", "fc00::1", "fd12:3456::1"} {
+		if !peLAN.EvaluateIP(netip.MustParseAddr(okIP), "tcp", 443).Allowed {
+			t.Errorf("expected LAN target to allow %s", okIP)
+		}
+	}
+	for _, blockedIP := range []string{
+		"1.1.1.1", "93.184.216.34",
+		"127.0.0.1", "::1", "0.0.0.0", "::",
+		"169.254.169.254", "fe80::1", "168.63.129.16",
+		"100.64.0.1", "198.18.0.5", "224.0.0.1",
+	} {
+		if peLAN.EvaluateIP(netip.MustParseAddr(blockedIP), "tcp", 80).Allowed {
+			t.Errorf("expected LAN target to reject %s", blockedIP)
+		}
+	}
+	if !peLAN.EvaluateDNS("db.corp.local").Allowed {
+		t.Error("expected LAN target to allow A/AAAA DNS resolution")
+	}
+	if peLAN.AllowNonAddressDNS() {
+		t.Error("expected LAN-only policy NOT to enable non-address DNS")
+	}
+	if peLAN.EvaluateDomainAndIP("evil.com", netip.MustParseAddr("93.184.216.34"), "tcp", 443).Allowed {
+		t.Error("expected LAN-only policy to reject domain resolving to public IP")
+	}
+	if !peLAN.EvaluateDomainAndIP("db.corp.local", netip.MustParseAddr("10.24.0.5"), "tcp", 5432).Allowed {
+		t.Error("expected LAN-only policy to allow domain resolving to RFC1918 LAN IP")
+	}
+
+	// 2. PUBLIC + LAN combined still rejects IMDS, WireServer, and host loopback.
+	pePubLAN, err := NewPolicyEngine(PolicyConfig{
+		Egress: []EgressRule{{Targets: []string{"public", "lan"}, Action: "allow"}},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine PUBLIC+LAN: %v", err)
+	}
+	if !pePubLAN.EvaluateIP(netip.MustParseAddr("1.1.1.1"), "tcp", 443).Allowed {
+		t.Error("expected PUBLIC+LAN to allow public IP")
+	}
+	if !pePubLAN.EvaluateIP(netip.MustParseAddr("10.0.0.5"), "tcp", 443).Allowed {
+		t.Error("expected PUBLIC+LAN to allow LAN IP")
+	}
+	if pePubLAN.EvaluateIP(netip.MustParseAddr("169.254.169.254"), "tcp", 80).Allowed {
+		t.Error("expected PUBLIC+LAN to block IMDS")
+	}
+	if pePubLAN.EvaluateIP(netip.MustParseAddr("168.63.129.16"), "tcp", 80).Allowed {
+		t.Error("expected PUBLIC+LAN to block Azure WireServer")
+	}
+	if pePubLAN.EvaluateIP(netip.MustParseAddr("127.0.0.1"), "tcp", 80).Allowed {
+		t.Error("expected PUBLIC+LAN to block host loopback")
+	}
+	if !pePubLAN.AllowNonAddressDNS() {
+		t.Error("expected unrestricted PUBLIC+LAN to enable non-address DNS")
+	}
+
+	// 3. Target deny before target allow (e.g. deny LAN, allow PUBLIC) must NOT block DNS.
+	peDenyLANAllowPub, err := NewPolicyEngine(PolicyConfig{
+		Egress: []EgressRule{
+			{Targets: []string{"lan"}, Action: "deny"},
+			{Targets: []string{"public"}, Action: "allow"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine deny-LAN allow-PUBLIC: %v", err)
+	}
+	if !peDenyLANAllowPub.EvaluateDNS("example.com").Allowed {
+		t.Error("expected deny(LAN) ahead of allow(PUBLIC) to permit DNS resolution")
+	}
+	if peDenyLANAllowPub.EvaluateIP(netip.MustParseAddr("10.0.0.5"), "tcp", 80).Allowed {
+		t.Error("expected deny(LAN) to reject LAN IP")
+	}
+	if !peDenyLANAllowPub.EvaluateIP(netip.MustParseAddr("93.184.216.34"), "tcp", 443).Allowed {
+		t.Error("expected allow(PUBLIC) to allow public IP")
+	}
+
+	// 4. resolved_in pins a domain allow rule to a specific CIDR range (including private/loopback).
+	pePinned, err := NewPolicyEngine(PolicyConfig{
+		Egress: []EgressRule{
+			{
+				Action:     "allow",
+				Domains:    []string{"git.corp.local"},
+				ResolvedIn: []string{"10.24.0.0/16"},
+				Ports:      []int{443},
+			},
+			{
+				Action:     "allow",
+				Domains:    []string{"localhost"},
+				ResolvedIn: []string{"127.0.0.1/32"},
+				Ports:      []int{8080},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyEngine resolved_in: %v", err)
+	}
+	if !pePinned.EvaluateDomainAndIP("git.corp.local", netip.MustParseAddr("10.24.1.12"), "tcp", 443).Allowed {
+		t.Error("expected git.corp.local resolving inside 10.24.0.0/16 to be allowed")
+	}
+	if pePinned.EvaluateDomainAndIP("git.corp.local", netip.MustParseAddr("10.25.0.1"), "tcp", 443).Allowed {
+		t.Error("expected git.corp.local resolving outside 10.24.0.0/16 to be denied")
+	}
+	if pePinned.EvaluateDomainAndIP("git.corp.local", netip.MustParseAddr("169.254.169.254"), "tcp", 443).Allowed {
+		t.Error("expected git.corp.local resolving to IMDS to be denied")
+	}
+	if pePinned.EvaluateDomainAndIP("git.corp.local", netip.MustParseAddr("93.184.216.34"), "tcp", 443).Allowed {
+		t.Error("expected git.corp.local with resolved_in=10.24.0.0/16 to reject public IP outside pin")
+	}
+	if pePinned.EvaluateIP(netip.MustParseAddr("10.24.1.12"), "tcp", 443).Allowed {
+		t.Error("expected resolved_in NOT to open raw direct-IP access")
+	}
+	if !pePinned.EvaluateDomainAndIP("localhost", netip.MustParseAddr("127.0.0.1"), "tcp", 8080).Allowed {
+		t.Error("expected explicit localhost resolved_in=127.0.0.1/32 to be allowed")
+	}
+	if pePinned.EvaluateIP(netip.MustParseAddr("127.0.0.1"), "tcp", 8080).Allowed {
+		t.Error("expected localhost resolved_in=127.0.0.1/32 NOT to allow raw direct IP")
+	}
+
+	// 5. Validation errors for targets and resolved_in.
+	badRules := []EgressRule{
+		{Action: "allow", Targets: []string{"unknown"}},
+		{Action: "deny", Domains: []string{"a.example"}, ResolvedIn: []string{"10.0.0.0/8"}},
+		{Action: "allow", ResolvedIn: []string{"10.0.0.0/8"}},
+		{Action: "allow", Domains: []string{"a.example"}, CIDRs: []string{"10.0.0.1/32"}, ResolvedIn: []string{"10.0.0.0/8"}},
+		{Action: "allow", Domains: []string{"a.example"}, Targets: []string{"lan"}, ResolvedIn: []string{"10.0.0.0/8"}},
+	}
+	for _, r := range badRules {
+		if _, err := NewPolicyEngine(PolicyConfig{Egress: []EgressRule{r}}); err == nil {
+			t.Errorf("expected invalid rule %+v to be rejected", r)
+		}
 	}
 }

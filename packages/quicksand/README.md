@@ -99,7 +99,9 @@ See the [Docker & OCI Images guide](docs/user-guide/docker-images.md) for custom
 Pre-built images (`alpine`, `ubuntu`, [and more](docs/user-guide/01-installation.md#pre-built-images)) work completely offline once installed:
 
 ```python
-async with Sandbox(image="ubuntu", network=NetworkPolicy.FULL) as sb:
+from quicksand import PUBLIC, Egress, NetworkPolicy, Sandbox
+
+async with Sandbox(image="ubuntu", network=NetworkPolicy(Egress.allow(PUBLIC))) as sb:
     result = await sb.execute("apt-get update && apt-get install -y python3")
     print(result.stdout, result.exit_code)
 ```
@@ -116,20 +118,19 @@ async with Sandbox(
 ) as sb:
     ...
 
-# Or dynamically on a running sandbox
-handle = await sb.mount("/tmp/data", "/mnt/data")
-await sb.execute("ls /mnt/data")
-await sb.unmount(handle)
+# Or dynamically on a running sandbox (persistent or scoped with `async with`)
+async with sb.mounts.mount("/tmp/data", "/mnt/data"):
+    await sb.execute("ls /mnt/data")
 ```
 
 ### Configure networking
 
-Sandboxes are network-isolated by default (`NetworkPolicy.MOUNTS_ONLY`). Opt in to unrestricted internet access with `NetworkPolicy.FULL`, disable networking completely with `NetworkPolicy.NONE`, or pass a custom `NetworkPolicy([...])` with ordered `Egress` and `Ingress` firewall rules. Port forwards work in either direction: `Forward(Host(...), Guest(...))` exposes a guest port on the host (TCP or UDP, including ephemeral `Host(0)`), and `Forward(Guest(...), Host(...))` exposes a host service inside the guest, even when the sandbox is otherwise offline.
+Sandboxes have an isolated NIC with a deny-all `NetworkPolicy()` by default (blocking outbound internet while keeping CIFS mounts and declared `port_forwards` working). Allow public internet egress with `NetworkPolicy(Egress.allow(PUBLIC))`, add RFC 1918 / ULA networks with `Egress.allow(PUBLIC, LAN)`, disable the VM NIC completely with `network=False`, or combine ordered `Egress` and `Ingress` firewall rules. Port forwards work in either direction (`port_forwards=` at boot, `sb.port_forwards` at runtime): `Forward(Host(...), Guest(...))` exposes a guest port on the host (TCP or UDP, including ephemeral `Host(0)`), and `Forward(Guest(...), Host(...))` exposes a host service inside the guest, even when the sandbox is otherwise offline.
 
 ```python
 async with Sandbox(
     image="ubuntu",
-    network=NetworkPolicy.FULL,
+    network=NetworkPolicy(Egress.allow(PUBLIC)),
     port_forwards=[
         Forward(Host(8080), Guest(80)),    # host:8080 -> guest:80
         Forward(Guest(3128), Host(8080)),  # guest 10.0.2.101:3128 -> host:8080
@@ -209,9 +210,9 @@ Sandbox(
     cpus=4,
     # Host directories shared into the VM at boot
     mounts=[Mount("/host", "/guest")],
-    # NetworkPolicy.NONE, MOUNTS_ONLY (default), FULL, or custom NetworkPolicy([...])
-    network=NetworkPolicy.FULL,
-    # Forward TCP ports in either direction (host -> guest, guest -> host)
+    # NetworkPolicy() (default: deny-all), NetworkPolicy(Egress.allow(PUBLIC)), custom rules, or False (no NIC)
+    network=NetworkPolicy(Egress.allow(PUBLIC)),
+    # Forward TCP/UDP ports in either direction (host -> guest, guest -> host)
     port_forwards=[Forward(Host(8080), Guest(80)), Forward(Guest(3128), Host(8080))],
     # Expand the guest filesystem on boot
     disk_size="10G",

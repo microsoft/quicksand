@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	ProtocolVersion          = 4
+	ProtocolVersion          = 5
 	MaxPolicyJSONBytes       = 4 << 20 // 4 MiB (shared across startup and live updates)
 	DefaultGuestIP           = "10.0.2.15"
 	DefaultGatewayIP         = "10.0.2.2"
@@ -83,25 +83,29 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// PolicyConfig describes egress and ingress firewall rules and toggles.
+// PolicyConfig describes ordered egress and ingress firewall rules.
+// Unmatched outbound egress is always denied; unmatched inbound callers on
+// declared Forward(Host, Guest) listeners are always allowed. Private,
+// reserved, cloud-metadata, and host-loopback ranges are always protected
+// unless explicitly permitted via targets ("lan"), narrow CIDRs, or
+// domain resolved_in prefixes.
 type PolicyConfig struct {
-	Generation     uint64        `json:"generation,omitempty"`
-	DefaultEgress  string        `json:"default_egress,omitempty"` // "deny" (default) or "allow"
-	Egress         []EgressRule  `json:"egress,omitempty"`
-	DefaultIngress string        `json:"default_ingress,omitempty"` // "allow" (default) or "deny"
-	Ingress        []IngressRule `json:"ingress,omitempty"`
-	BlockPrivate   *bool         `json:"block_private,omitempty"` // defaults to true
-	InspectSNI     *bool         `json:"inspect_sni,omitempty"`   // defaults to true
-	NAT64Prefixes  []string      `json:"nat64_prefixes,omitempty"`
+	Generation    uint64        `json:"generation,omitempty"`
+	Egress        []EgressRule  `json:"egress,omitempty"`
+	Ingress       []IngressRule `json:"ingress,omitempty"`
+	InspectSNI    *bool         `json:"inspect_sni,omitempty"` // defaults to true
+	NAT64Prefixes []string      `json:"nat64_prefixes,omitempty"`
 }
 
 // EgressRule matches outbound connections from the guest.
 type EgressRule struct {
-	Action   string   `json:"action,omitempty"` // "allow" (default) or "deny"
-	Domains  []string `json:"domains,omitempty"`
-	CIDRs    []string `json:"cidrs,omitempty"`
-	Ports    []int    `json:"ports,omitempty"`
-	Protocol string   `json:"protocol,omitempty"` // "any" (default), "tcp", "udp"
+	Action     string   `json:"action,omitempty"`      // "allow" (default) or "deny"
+	Targets    []string `json:"targets,omitempty"`     // built-in targets: "public", "lan"
+	Domains    []string `json:"domains,omitempty"`     // exact, "*.example.com", or "*"
+	CIDRs      []string `json:"cidrs,omitempty"`       // IP/CIDR prefixes
+	ResolvedIn []string `json:"resolved_in,omitempty"` // optional CIDR pin for allow domain rules
+	Ports      []int    `json:"ports,omitempty"`
+	Protocol   string   `json:"protocol,omitempty"` // "any" (default), "tcp", "udp"
 }
 
 // IngressRule matches inbound caller IPs reaching forwarded guest ports.
@@ -162,12 +166,6 @@ func (c *Config) applyDefaults() {
 	if c.ControlListen == "" {
 		c.ControlListen = "tcp:127.0.0.1:0"
 	}
-	if c.Policy.DefaultEgress == "" {
-		c.Policy.DefaultEgress = "deny"
-	}
-	if c.Policy.DefaultIngress == "" {
-		c.Policy.DefaultIngress = "allow"
-	}
 	if c.MaxTCPEgressFlows <= 0 {
 		c.MaxTCPEgressFlows = DefaultMaxTCPEgressFlows
 	}
@@ -182,13 +180,6 @@ func (c *Config) applyDefaults() {
 	}
 }
 
-func (p PolicyConfig) blockPrivate() bool {
-	if p.BlockPrivate == nil {
-		return true
-	}
-	return *p.BlockPrivate
-}
-
 func (p PolicyConfig) inspectSNI() bool {
 	if p.InspectSNI == nil {
 		return true
@@ -198,10 +189,6 @@ func (p PolicyConfig) inspectSNI() bool {
 
 func (p PolicyConfig) clone() PolicyConfig {
 	out := p
-	if p.BlockPrivate != nil {
-		v := *p.BlockPrivate
-		out.BlockPrivate = &v
-	}
 	if p.InspectSNI != nil {
 		v := *p.InspectSNI
 		out.InspectSNI = &v
@@ -209,8 +196,10 @@ func (p PolicyConfig) clone() PolicyConfig {
 	if p.Egress != nil {
 		out.Egress = make([]EgressRule, len(p.Egress))
 		for i, r := range p.Egress {
+			r.Targets = append([]string(nil), r.Targets...)
 			r.Domains = append([]string(nil), r.Domains...)
 			r.CIDRs = append([]string(nil), r.CIDRs...)
+			r.ResolvedIn = append([]string(nil), r.ResolvedIn...)
 			r.Ports = append([]int(nil), r.Ports...)
 			out.Egress[i] = r
 		}

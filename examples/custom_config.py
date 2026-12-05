@@ -19,7 +19,7 @@ async def main():
         # Forward ports from guest to host
         port_forwards=[Forward(Host(8080), Guest(80))],
         # Block internet access (default; recommended for untrusted code)
-        network=NetworkPolicy.MOUNTS_ONLY,
+        network=NetworkPolicy(),
         # Boot timeout
         boot_timeout=120.0,
     ) as sb:

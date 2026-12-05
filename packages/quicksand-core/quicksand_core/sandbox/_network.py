@@ -1,4 +1,11 @@
-"""Network policy controller & mixin — live egress, ingress, forwards, and audit events."""
+"""Network policy & port-forwarding controllers and mixin.
+
+Separates two orthogonal runtime surfaces:
+- ``sb.network`` (:class:`NetworkController`): live firewall rules
+  (``egress``, ``ingress``, ``update``, ``refresh``, ``events``).
+- ``sb.port_forwards`` (:class:`PortForwardsController`): live host <-> guest
+  port wiring (``add``, ``list``, ``remove``, ``clear``).
+"""
 
 from __future__ import annotations
 
@@ -18,6 +25,7 @@ from .._types import (
     NetworkEvent,
     NetworkPolicy,
     NetworkProtocol,
+    NetworkTarget,
 )
 from ..host.netstack import HostNetStack, NetStackSnapshot
 from ._lifecycle import _shield_anyio_cancellation, _wait_task_done
@@ -173,26 +181,44 @@ class EgressController:
 
     def allow(
         self,
-        *targets: str,
+        *items: str | NetworkTarget,
+        targets: Sequence[NetworkTarget] = (),
         domains: Sequence[str] = (),
         cidrs: Sequence[str] = (),
+        resolved_in: str | Sequence[str] = (),
         ports: int | Sequence[int] = (),
         protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
     ) -> _ScopedMutation[Egress, tuple[object, HostNetStack]]:
-        """Allow outbound traffic matching *targets* (supports ``await`` and ``async with``)."""
-        rule = Egress.allow(*targets, domains=domains, cidrs=cidrs, ports=ports, protocol=protocol)
+        """Allow outbound traffic matching *items* (supports ``await`` and ``async with``)."""
+        rule = Egress.allow(
+            *items,
+            targets=targets,
+            domains=domains,
+            cidrs=cidrs,
+            resolved_in=resolved_in,
+            ports=ports,
+            protocol=protocol,
+        )
         return self._add(rule)
 
     def deny(
         self,
-        *targets: str,
+        *items: str | NetworkTarget,
+        targets: Sequence[NetworkTarget] = (),
         domains: Sequence[str] = (),
         cidrs: Sequence[str] = (),
         ports: int | Sequence[int] = (),
         protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
     ) -> _ScopedMutation[Egress, tuple[object, HostNetStack]]:
-        """Deny outbound traffic matching *targets* (supports ``await`` and ``async with``)."""
-        rule = Egress.deny(*targets, domains=domains, cidrs=cidrs, ports=ports, protocol=protocol)
+        """Deny outbound traffic matching *items* (supports ``await`` and ``async with``)."""
+        rule = Egress.deny(
+            *items,
+            targets=targets,
+            domains=domains,
+            cidrs=cidrs,
+            ports=ports,
+            protocol=protocol,
+        )
         return self._add(rule)
 
     async def list(self) -> builtins.list[Egress]:
@@ -272,8 +298,8 @@ class IngressController:
         await self._require_netstack().clear_rules(Ingress)
 
 
-class ForwardsController:
-    """Live host <-> guest port forwarding controller (``sb.network.forwards``)."""
+class PortForwardsController:
+    """Live host <-> guest port forwarding controller (``sb.port_forwards``)."""
 
     def __init__(
         self,
@@ -323,7 +349,7 @@ class ForwardsController:
             fwd = first
         else:
             if dst is None:
-                raise TypeError("forwards.add(src, dst) requires both src and dst endpoints")
+                raise TypeError("port_forwards.add(src, dst) requires both src and dst endpoints")
             fwd = Forward(first, dst, protocol=protocol, id=id)
 
         async def _apply(
@@ -367,37 +393,46 @@ class ForwardsController:
         await self._require_netstack().clear_forwards()
 
 
+def _sandbox_current_netstack(sandbox: _SandboxProtocol) -> HostNetStack | None:
+    if not sandbox.config.network_enabled:
+        return None
+    if sandbox._netstack is None or not sandbox.is_running:
+        return None
+    return sandbox._netstack
+
+
+def _sandbox_require_netstack(sandbox: _SandboxProtocol, *, surface: str) -> HostNetStack:
+    if not sandbox.config.network_enabled:
+        raise RuntimeError(
+            f"{surface} is unavailable when network=False (sandbox has no network interface)."
+        )
+    if sandbox._netstack is None or not sandbox.is_running:
+        raise RuntimeError(f"{surface} requires the sandbox to be running.")
+    return sandbox._netstack
+
+
 class NetworkController:
-    """Runtime controller for a sandbox's host-enforced networking (``sb.network``)."""
+    """Runtime firewall controller for a sandbox (``sb.network``)."""
 
     def __init__(self, sandbox: _SandboxProtocol) -> None:
         self._sandbox = sandbox
         self.egress = EgressController(self._require_netstack, self._current_netstack)
         self.ingress = IngressController(self._require_netstack, self._current_netstack)
-        self.forwards = ForwardsController(self._require_netstack, self._current_netstack)
 
     def _current_netstack(self) -> HostNetStack | None:
-        if not self._sandbox.config.network.enabled:
-            return None
-        if self._sandbox._netstack is None or not self._sandbox.is_running:
-            return None
-        return self._sandbox._netstack
+        return _sandbox_current_netstack(self._sandbox)
 
     def _require_netstack(self) -> HostNetStack:
-        if not self._sandbox.config.network.enabled:
-            raise RuntimeError(
-                "Network API is unavailable when network=NetworkPolicy.NONE "
-                "(sandbox has no network interface)."
-            )
-        if self._sandbox._netstack is None or not self._sandbox.is_running:
-            raise RuntimeError("Network API requires the sandbox to be running.")
-        return self._sandbox._netstack
+        return _sandbox_require_netstack(self._sandbox, surface="Network API")
 
     @property
-    def policy(self) -> NetworkPolicy:
-        """The currently active :class:`NetworkPolicy`."""
+    def policy(self) -> NetworkPolicy | None:
+        """The currently active :class:`NetworkPolicy`, or ``None`` when ``network=False``."""
+        if not self._sandbox.config.network_enabled:
+            return None
         if self._sandbox._netstack is not None:
             return self._sandbox._netstack.policy
+        assert isinstance(self._sandbox.config.network, NetworkPolicy)
         return self._sandbox.config.network
 
     async def refresh(self) -> NetStackSnapshot:
@@ -406,11 +441,13 @@ class NetworkController:
 
     async def update(self, policy: NetworkPolicy) -> None:
         """Atomically replace active egress and ingress firewall rules."""
-        if not policy.enabled:
+        if policy is False:
             raise ValueError(
-                "Cannot switch a running sandbox to NetworkPolicy.NONE (the VM NIC cannot be "
-                "unplugged at runtime); use NetworkPolicy.MOUNTS_ONLY to block all egress."
+                "Cannot switch a running sandbox to network=False (the VM NIC cannot be "
+                "unplugged at runtime); pass NetworkPolicy() to deny all egress."
             )
+        if not isinstance(policy, NetworkPolicy):
+            raise TypeError(f"Expected NetworkPolicy, got {type(policy).__name__}")
         await self._require_netstack().update_policy(policy)
 
     async def events(self, *, since: int = 0) -> list[NetworkEvent]:
@@ -419,9 +456,17 @@ class NetworkController:
 
 
 class _NetworkMixin(_SandboxProtocol):
-    """Mixin exposing :attr:`Sandbox.network` for runtime network policy control."""
+    """Mixin exposing :attr:`Sandbox.network` and :attr:`Sandbox.port_forwards`."""
 
     @property
     def network(self) -> NetworkController:
-        """Runtime controller for the sandbox's host-enforced network policy."""
+        """Runtime controller for the sandbox's host-enforced firewall policy."""
         return NetworkController(self)
+
+    @property
+    def port_forwards(self) -> PortForwardsController:
+        """Runtime controller for host <-> guest port forwarding."""
+        return PortForwardsController(
+            lambda: _sandbox_require_netstack(self, surface="Port forwards API"),
+            lambda: _sandbox_current_netstack(self),
+        )

@@ -5,7 +5,7 @@
 ## Quick start
 
 ```python
-from quicksand import Sandbox, Mount, NetworkPolicy, Forward, Host, Guest
+from quicksand import PUBLIC, Egress, Forward, Guest, Host, Mount, NetworkPolicy, Sandbox
 
 async with Sandbox(image="ubuntu") as sb:
     result = await sb.execute("uname -a")
@@ -26,7 +26,7 @@ sb = Sandbox(
     memory="2G",                 # RAM (default: "512M")
     cpus=4,                      # CPU cores (default: 1)
     enable_display=True,         # Enable GUI for screenshots/input (default: False)
-    network=NetworkPolicy.FULL,  # NONE, MOUNTS_ONLY (default), FULL, or NetworkPolicy([...])
+    network=NetworkPolicy(Egress.allow(PUBLIC)),  # NetworkPolicy() (default), custom rules, or False (no NIC)
     port_forwards=[              # Either direction, one list
         Forward(Host(8080), Guest(80)),    # guest:80 reachable at host:8080
         Forward(Guest(3128), Host(8080)),  # host:8080 reachable at 10.0.2.101:3128
@@ -109,7 +109,10 @@ sb.vnc_port         # int | None — VNC port for debugging (if display enabled)
 sb.boot_timeout     # float — effective boot timeout in seconds
 sb.boot_timing      # BootTiming | None — per-phase boot timing breakdown
 sb.qemu_command     # list[str] — assembled QEMU command line
-sb.active_mounts    # list[MountHandle] — currently mounted directories
+sb.mounts           # MountController — list(), mount(), unmount() (await or async with)
+sb.port_forwards    # PortForwardsController — list(), add(), remove(), clear()
+sb.network          # NetworkController — policy, update(), egress, ingress, events()
+sb.active_mounts    # list[MountHandle] — dynamically mounted directories
 ```
 
 ## Progress callback

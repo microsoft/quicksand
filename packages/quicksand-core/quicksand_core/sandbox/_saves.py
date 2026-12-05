@@ -19,7 +19,7 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .._types import (
     FilePatterns,
@@ -70,7 +70,7 @@ async def _capture_save_network(
     config: SandboxConfig,
     *,
     locked: bool,
-) -> tuple[NetworkPolicy, list[Forward]]:
+) -> tuple[NetworkPolicy | Literal[False], list[Forward]]:
     """Snapshot the active network policy and forwards from ``quicksand-net``."""
     if netstack is None:
         return config.network, list(config.port_forwards)

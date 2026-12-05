@@ -45,13 +45,13 @@ def host_http_server():
 
 @pytest_asyncio.fixture(scope="module")
 async def shared_sandbox(real_image, real_kernel, host_http_server):
-    """Module-scoped MOUNTS_ONLY sandbox with the host HTTP server forwarded in."""
+    """Module-scoped default deny-all sandbox with the host HTTP server forwarded in."""
     if not has_qemu():
         pytest.skip("QEMU not installed")
 
     sandbox = Sandbox(
         image=get_vm_type(),
-        network=NetworkPolicy.MOUNTS_ONLY,
+        network=NetworkPolicy(),
         port_forwards=[
             Forward(Guest(GUEST_PORT), Host(host_http_server.server_port)),
         ],

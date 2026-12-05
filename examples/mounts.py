@@ -11,7 +11,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from quicksand import Mount, NetworkPolicy, UbuntuSandbox
+from quicksand import Mount, UbuntuSandbox
 
 
 async def main():
@@ -28,10 +28,9 @@ async def main():
         (hot_dir / "message.txt").write_text("Hello from the host (dynamic mount)!\n")
 
         # --- 1. Boot-time mount (declared in constructor) ---
-        # CIFS mounts work with any enabled NetworkPolicy (MOUNTS_ONLY, FULL, or custom rules)
+        # CIFS mounts work with any NetworkPolicy (including default deny-all NetworkPolicy())
         async with UbuntuSandbox(
             mounts=[Mount(host=str(init_dir), guest="/mnt/init", readonly=True)],
-            network=NetworkPolicy.FULL,
         ) as sb:
             # The boot-time mount is ready immediately
             result = await sb.execute("cat /mnt/init/greeting.txt")

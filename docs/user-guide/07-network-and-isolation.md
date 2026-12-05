@@ -5,53 +5,67 @@
 All examples below assume:
 ```python
 from quicksand import (
+    LAN,
+    PUBLIC,
     Egress,
     Forward,
     Guest,
     Host,
     Ingress,
     NetworkPolicy,
-    RuleAction,
     Sandbox,
 )
 ```
 
 ## Default: isolated
 
-By default, the sandbox has no internet access (`NetworkPolicy.MOUNTS_ONLY`):
+By default, the sandbox boots with a virtual NIC attached and an empty, deny-all `NetworkPolicy()`:
 
 ```python
-async with Sandbox(image="ubuntu") as sb:  # network=NetworkPolicy.MOUNTS_ONLY by default
+async with Sandbox(image="ubuntu") as sb:  # network=NetworkPolicy() by default
     result = await sb.execute("curl https://example.com")
-    # Fails — no internet access
+    # Fails — no outbound egress allowed
 ```
 
-The VM can still share files with the host (via mounts) and communicate with the guest agent. Only outbound internet connections are blocked.
+The VM can still share files with the host (via CIFS mounts) and use declared `port_forwards`. Only outbound internet and DNS connections are blocked.
 
 ## Enabling internet
 
+Use the built-in `PUBLIC` target to allow globally routable internet destinations while keeping private networks, link-local / cloud IMDS (`169.254.169.254`), and host loopback blocked:
+
 ```python
-async with Sandbox(image="ubuntu", network=NetworkPolicy.FULL) as sb:
+async with Sandbox(image="ubuntu", network=NetworkPolicy(Egress.allow(PUBLIC))) as sb:
     await sb.execute("apt update && apt install -y python3")
     await sb.execute("pip install requests")
     await sb.execute("curl https://api.example.com")
 ```
 
-> **Reaching host services & protocols:** `quicksand-net` forwards TCP and UDP egress (including DNS) via the host without elevated privileges; external ICMP echo (`ping` to external hosts) is not proxied. Even under `NetworkPolicy.FULL`, guest DNS returns synthetic `198.18.0.0/15` `A` records and empty `AAAA` answers while the host transparently dials real IPv4/IPv6 upstreams (enabling live domain-level policy switches). Unlike QEMU SLIRP, `10.0.2.2` is only the virtual gateway and does **not** alias host `127.0.0.1` — host loopback/unspecified targets (`127.0.0.0/8`, `0.0.0.0/8`, `::1`, `::`, including via DNS such as `localhost` or NAT64) and unregistered destinations inside `10.0.2.0/24` always fail closed even under `NetworkPolicy.FULL` (unless matched by an explicit loopback CIDR allow rule). Use `Forward(Guest(...), Host(...))` to expose host services to the guest.
+If the sandbox also needs access to routed RFC 1918 / IPv6 ULA corporate or lab networks, include `LAN` (which still excludes host loopback and link-local / IMDS):
 
-## Network policy presets
+```python
+async with Sandbox(image="ubuntu", network=NetworkPolicy(Egress.allow(PUBLIC, LAN))) as sb:
+    ...
+```
 
-`NetworkPolicy` is an ordered container of `Egress | Ingress` firewall rules, with three built-in presets:
+> **Reaching host services & protocols:** `quicksand-net` forwards TCP and UDP egress (including DNS) via the host without elevated privileges; external ICMP echo (`ping` to external hosts) is not proxied. Guest DNS returns synthetic `198.18.0.0/15` `A` records and empty `AAAA` answers while the host transparently dials real IPv4/IPv6 upstreams (enabling live domain-level policy switches). Unlike QEMU SLIRP, `10.0.2.2` is only the virtual gateway and does **not** alias host `127.0.0.1` — host loopback/unspecified targets (`127.0.0.0/8`, `0.0.0.0/8`, `::1`, `::`, including via DNS such as `localhost` or NAT64), link-local/IMDS (`169.254.0.0/16`, `fe80::/10`, `168.63.129.16`), and unregistered destinations inside `10.0.2.0/24` always fail closed even under `Egress.allow(PUBLIC, LAN)` unless matched by an explicit CIDR rule or `resolved_in=`. Use `Forward(Guest(...), Host(...))` to expose host services to the guest.
 
-| Preset | Internet | File mounts (CIFS) | File mounts (9p) |
-|--------|----------|-------------------|------------------|
-| `NetworkPolicy.MOUNTS_ONLY` (default) | No (default-deny egress) | Yes | Yes |
-| `NetworkPolicy.FULL` | Yes (unrestricted egress) | Yes | Yes |
-| `NetworkPolicy.NONE` | No (no guest NIC) | No | Yes (9p only) |
+## Network configurations
+
+`network` separates VM NIC hardware (`network=False`) from ordered firewall policy (`NetworkPolicy`):
+
+| Configuration | Internet | LAN (RFC 1918 / ULA) | File mounts (CIFS) | File mounts (9p) |
+|---------------|----------|----------------------|--------------------|------------------|
+| `NetworkPolicy()` (default) | No (deny-all egress) | No | Yes | Yes |
+| `NetworkPolicy(Egress.allow(PUBLIC))` | Yes | No | Yes | Yes |
+| `NetworkPolicy(Egress.allow(PUBLIC, LAN))` | Yes | Yes | Yes | Yes |
+| `NetworkPolicy(Egress.allow("pypi.org", ports=443))` | Allowlisted only | No | Yes | Yes |
+| `network=False` | No (no guest NIC) | No | No | Yes (9p only) |
+
+In the CLI, `quicksand run --network` maps to `none` (`False`), `internal` (`NetworkPolicy()`, default), `public` (`NetworkPolicy(Egress.allow(PUBLIC))`), and `public+lan` (`NetworkPolicy(Egress.allow(PUBLIC, LAN))`).
 
 ## Port forwarding
 
-`port_forwards` is a list of `Forward(src, dst)` objects. Each one connects a `Host` endpoint to a `Guest` endpoint, and the order decides the direction. An endpoint is a port with an optional address, written whichever way reads best:
+`port_forwards` is a list of `Forward(src, dst)` objects (and `sb.port_forwards` manages them at runtime). Each one connects a `Host` endpoint to a `Guest` endpoint, and the order decides the direction. An endpoint is a port with an optional address, written whichever way reads best:
 
 ```python
 Host(8080)                    # port only, address defaults to 127.0.0.1
@@ -69,7 +83,7 @@ Expose a service running inside the VM on a host port:
 ```python
 async with Sandbox(
     image="ubuntu",
-    network=NetworkPolicy.FULL,
+    network=NetworkPolicy(Egress.allow(PUBLIC)),
     port_forwards=[Forward(Host(8080), Guest(80))],
 ) as sb:
     await sb.execute("apt install -y nginx && nginx")
@@ -90,11 +104,11 @@ By default the host side binds `127.0.0.1`, so the port is reachable only from t
 
 ### Guest to host: reach the host from the guest
 
-Expose a service running on the host to code inside the VM. This works even in the default `NetworkPolicy.MOUNTS_ONLY` preset, where every other outbound connection is blocked, so it is the way to offer a sandbox a carefully chosen slice of the outside world such as an HTTP proxy or one of your own APIs:
+Expose a service running on the host to code inside the VM. This works even in the default deny-all `NetworkPolicy()`, where every other outbound connection is blocked, so it is the way to offer a sandbox a carefully chosen slice of the outside world such as an HTTP proxy or one of your own APIs:
 
 ```python
 async with Sandbox(
-    image="ubuntu",  # NetworkPolicy.MOUNTS_ONLY by default: no internet
+    image="ubuntu",  # NetworkPolicy() by default: no internet
     port_forwards=[Forward(Guest(3128), Host(8080))],
 ) as sb:
     # Inside the VM, 10.0.2.101:3128 is the host's 127.0.0.1:8080
@@ -112,22 +126,23 @@ port_forwards=[
 ]
 ```
 
-Each guest connection becomes its own connection on the host, so concurrent requests and keep-alive sessions behave normally. When the guest is the source its address must be inside `10.0.2.0/24` and may not be the gateway (`10.0.2.2`), the DNS forwarder (`10.0.2.3`), the guest itself (`10.0.2.15`), or the mount tunnel (`10.0.2.100:445`). Guest-to-host forwards need a network device, so they are rejected with `NetworkPolicy.NONE`.
+Each guest connection becomes its own connection on the host, so concurrent requests and keep-alive sessions behave normally. When the guest is the source its address must be inside `10.0.2.0/24` and may not be the gateway (`10.0.2.2`), the DNS forwarder (`10.0.2.3`), the guest itself (`10.0.2.15`), or the mount tunnel (`10.0.2.100:445`). All port forwards require a guest network device and are rejected when `network=False`.
 
 ## Custom network policies (host-enforced egress and ingress)
 
-Pass a `NetworkPolicy` containing `Egress` and `Ingress` firewall rules to enforce fine-grained outbound and inbound filtering outside the VM using the bundled `quicksand-net` userspace network stack (included by default in `quick-sandbox`). Port wiring itself is always configured separately with `Forward` (either at boot via `port_forwards=[...]` or dynamically via `sb.network.forwards`). Prebuilt `quicksand-net` wheels are published for Linux (`x86_64`, `aarch64` — `manylinux_2_17` + `musllinux_1_1`), macOS (`arm64` and `x86_64` `universal2`, macOS 13.0+), and Windows (`AMD64`, `ARM64`). Releases publish wheels only; on supported x86_64/ARM64 Linux, macOS 13.0+, or Windows environments without a matching prebuilt wheel, you can build from a source checkout with Go 1.27.3 installed (or Go 1.21+ with network access so `GOTOOLCHAIN=auto` downloads Go 1.27.3 automatically; source builds carry the same macOS 13.0+ minimum): `pip install 'git+https://github.com/microsoft/quicksand.git#subdirectory=packages/quicksand-net'`. Network packet routing, DNS resolution, IP/port/protocol enforcement, and ingress filtering all run in the host sidecar outside the guest kernel, so code inside the VM (including root) cannot tamper with the policy engine or bypass L3/L4 rules, and no proxy environment variables or host root privileges are required.
+Pass a `NetworkPolicy` containing ordered `Egress` and `Ingress` firewall rules to enforce fine-grained outbound and inbound filtering outside the VM using the bundled `quicksand-net` userspace network stack (included by default in `quick-sandbox`). Port wiring itself is always configured separately with `Forward` (at boot via `port_forwards=[...]` or at runtime via `sb.port_forwards`). Prebuilt `quicksand-net` wheels are published for Linux (`x86_64`, `aarch64` — `manylinux_2_17` + `musllinux_1_1`), macOS (`arm64` and `x86_64` `universal2`, macOS 13.0+), and Windows (`AMD64`, `ARM64`). Releases publish wheels only; on supported x86_64/ARM64 Linux, macOS 13.0+, or Windows environments without a matching prebuilt wheel, you can build from a source checkout with Go 1.27.3 installed (or Go 1.21+ with network access so `GOTOOLCHAIN=auto` downloads Go 1.27.3 automatically; source builds carry the same macOS 13.0+ minimum): `pip install 'git+https://github.com/microsoft/quicksand.git#subdirectory=packages/quicksand-net'`. Network packet routing, DNS resolution, IP/port/protocol enforcement, and ingress filtering all run in the host sidecar outside the guest kernel, so code inside the VM (including root) cannot tamper with the policy engine or bypass L3/L4 rules, and no proxy environment variables or host root privileges are required.
 
 ```python
-from quicksand import Egress, Forward, Guest, Host, Ingress, NetworkPolicy, RuleAction, Sandbox
+from quicksand import Egress, Forward, Guest, Host, Ingress, NetworkPolicy, Sandbox
 
 policy = NetworkPolicy(
-    [
-        Egress.allow("pypi.org", "*.pythonhosted.org", ports=443),
-        Egress.allow("api.github.com", ports=443),
-        Ingress.allow("127.0.0.1/32", ports=8000),
-    ],
-    default_ingress=RuleAction.DENY,
+    Egress.allow("pypi.org", "*.pythonhosted.org", ports=443),
+    Egress.allow("api.github.com", ports=443),
+    # Pin an internal hostname to its expected private CIDR without opening raw LAN IPs:
+    Egress.allow("artifact.corp.internal", resolved_in="10.20.0.0/16", ports=443),
+    # Restrict inbound callers on forwarded guest port 8000 to host loopback only:
+    Ingress.allow("127.0.0.1/32", ports=8000),
+    Ingress.deny(ports=8000),
 )
 
 async with Sandbox(
@@ -135,9 +150,9 @@ async with Sandbox(
     network=policy,
     port_forwards=[Forward(Host(0), Guest(8000), id="web")],  # Host(0) = ephemeral port
 ) as sb:
-    # Allowed domain on port 443 succeeds; other domains, raw IPs, and
-    # private/IMDS addresses (169.254.169.254, RFC1918, loopback) are blocked.
-    bindings = await sb.network.forwards.list()
+    # Allowed domains on port 443 succeed; other domains, raw IPs, and
+    # unpermitted private/IMDS addresses (169.254.169.254, RFC1918, loopback) are blocked.
+    bindings = await sb.port_forwards.list()
     web = next(b for b in bindings if b.id == "web")
     print(f"Guest port 8000 exposed on 127.0.0.1:{web.host_port}")
 
@@ -147,27 +162,27 @@ async with Sandbox(
         await sb.execute("curl -sS https://example.com >/dev/null")
 
     # Dynamically expose another guest port for the duration of a block:
-    async with sb.network.forwards.add(Forward(Host(0), Guest(9000))) as binding:
+    async with sb.port_forwards.add(Forward(Host(0), Guest(9000))) as binding:
         print(f"Temporary forward on 127.0.0.1:{binding.host_port}")
 
     # Replace the entire policy atomically; existing flows violating the new
     # policy are revoked immediately.
-    await sb.network.update(NetworkPolicy([Egress.allow("example.com", ports=[80, 443])]))
+    await sb.network.update(NetworkPolicy(Egress.allow("example.com", ports=[80, 443])))
     events = await sb.network.events()
 ```
 
-You can also pass rules variadically (`NetworkPolicy(rule1, rule2)`) and inspect a policy with standard container operations (`len(policy)`, `iter(policy)`, `policy[0]`, `rule in policy`, `policy.egress`, `policy.ingress`). `sb.network` exposes three focused controllers — `sb.network.egress`, `sb.network.ingress`, and `sb.network.forwards` — each supporting `list()`, `remove(...)`, `clear()`, and both persistent (`await`) and scoped (`async with`) mutations.
+You can pass rules variadically (`NetworkPolicy(rule1, rule2)`) or as an iterable (`NetworkPolicy([rule1, rule2])`), and inspect a policy with standard container operations (`len(policy)`, `iter(policy)`, `policy[0]`, `rule in policy`, `policy.egress`, `policy.ingress`). Boot arguments map 1:1 to runtime controllers: `mounts=` ↔ `sb.mounts`, `port_forwards=` ↔ `sb.port_forwards`, and `network=` ↔ `sb.network` (`sb.network.egress`, `sb.network.ingress`, `sb.network.update(...)`, `sb.network.events()`, and `sb.network.policy`, which returns `None` when `network=False`). Each controller supports `list()`, `remove(...)`, `clear()`, and both persistent (`await`) and scoped (`async with`) mutations.
 
 What is enforced by default:
-- **Default-deny L3/L4 egress** (`default_egress=RuleAction.DENY`): rules evaluate top-to-bottom (first match wins) across domains (`example.com`, `*.example.com`, `*`), CIDRs, ports, and TCP/UDP protocols. `Egress.allow(...)` / `Egress.deny(...)` auto-classify positional arguments into domains vs. IPs/CIDRs. Direct real-IP connections cannot match domain-only allow rules. DNS lookups use Go's standard `net.DefaultResolver` on the host (OS resolver on macOS/Windows; pure-Go `/etc/hosts` + `/etc/resolv.conf` on Linux because wheels are built with `CGO_ENABLED=0`).
-- **Fake-IP DNS binding & DNS filtering**: only domains permitted by a matching domain rule (or `default_egress=RuleAction.ALLOW`) resolve, returning synthetic `198.18.0.0/15` addresses; disallowed queries — including on CIDR-only allowlists, by design to prevent DNS exfiltration — return `REFUSED`. To allow public hostnames on specific ports while keeping private/IMDS networks blocked, use `Egress.allow("*", ports=[...])` with `block_private=True`. Unallocated synthetic addresses in `198.18.0.0/15` are rejected fail-closed; connections to an allocated synthetic IP are looked up in the per-sandbox pool by destination address (the sidecar does not attribute DNS queries to individual guest processes) and re-evaluated against the live policy for that mapped domain, port, protocol, and (with `inspect_sni=True`) TLS SNI / HTTP `Host`.
-- **TLS SNI and HTTP `Host` inspection (`inspect_sni=True`)**: on connections to port 443 that rely on domain authorization, the sidecar parses the TLS `ClientHello` SNI using Go's standard `crypto/tls` handshake parser (failing closed if missing, unparsable, mismatched against the resolved domain, or carrying TLS Encrypted ClientHello / ECH extension `0xfe0d` — including ECH GREASE sent by modern browsers/clients such as Chrome/BoringSSL, since `quicksand-net` cannot distinguish real ECH from ECH GREASE without terminating TLS) and blocks UDP/QUIC on ports 80 and 443 for flows requiring domain inspection. Flows permitted by an applicable CIDR allow rule (including mixed domain/CIDR allow rules) bypass L7 domain inspection — add an explicit UDP deny rule if you also want to block UDP to CIDR-allowed destinations. Disabling `inspect_sni=False` allows ECH / ECH GREASE and QUIC clients, but reduces enforcement from L7 SNI/`Host` verification to Fake-IP DNS-to-connection binding (a guest can send a mismatched SNI or HTTP `Host` header over an allowed Fake-IP). On port 80, `inspect_sni=True` uses Go's standard `net/http` `http.ReadRequest` / `http.Request.Write` to verify HTTP/1.1 `Host` headers on every request (including keep-alive requests) and fails closed on `CONNECT`, `Upgrade`, or malformed requests. Because `quicksand-net` does not perform TLS MITM, it cannot inspect HTTP `Host`/`:authority` headers inside an encrypted TLS stream — do not treat domain allowlists as a defense against classic inside-TLS CDN domain fronting across hosts sharing an allowed TLS certificate/SNI.
-- **SSRF & DNS-rebinding defense (`block_private=True`)**: blocks loopback, RFC1918, link-local / cloud IMDS (`169.254.169.254`), CGNAT, and IPv6 ULA/link-local targets after host DNS resolution and dials the validated IP directly. For DNS64/NAT64 networks, embedded private IPv4 destinations are blocked under the well-known prefix (`64:ff9b::/96`), automatically discovered RFC 7050 (`ipv4only.arpa.`) prefixes, and any explicitly configured `nat64_prefixes=[...]` (RFC 6052 `/32`, `/40`, `/48`, `/56`, `/64`, `/96`); hosts on restricted DNS64 networks without `ipv4only.arpa.` or a known translation prefix can also enforce IPv4-only upstream dialing with a leading `Egress.deny("::/0")`.
+- **Default-deny L3/L4 egress**: rules evaluate top-to-bottom (first match wins) across built-in targets (`PUBLIC`, `LAN`), domains (`example.com`, `*.example.com`, `*`), CIDRs, ports, and TCP/UDP protocols; unmatched egress is denied. `Egress.allow(...)` / `Egress.deny(...)` auto-classify positional arguments into targets (`PUBLIC`, `LAN`), domains, and IPs/CIDRs (literal strings `"public"` / `"lan"` are treated as hostnames, not built-in targets). Direct real-IP connections cannot match domain-only allow rules. DNS lookups use Go's standard `net.DefaultResolver` on the host (OS resolver on macOS/Windows; pure-Go `/etc/hosts` + `/etc/resolv.conf` on Linux because wheels are built with `CGO_ENABLED=0`).
+- **Fake-IP DNS binding & DNS filtering**: only domains permitted by a matching domain or target (`PUBLIC`/`LAN`) allow rule resolve, returning synthetic `198.18.0.0/15` addresses; disallowed queries — including on CIDR-only allowlists, by design to prevent DNS exfiltration — return `REFUSED`. To allow public hostnames on specific ports while keeping private/IMDS networks blocked, use `Egress.allow(PUBLIC, ports=[...])` (or `Egress.allow("*", ports=[...])` for domain-only with SNI inspection). Unallocated synthetic addresses in `198.18.0.0/15` are rejected fail-closed; connections to an allocated synthetic IP are looked up in the per-sandbox pool by destination address (the sidecar does not attribute DNS queries to individual guest processes) and re-evaluated against the live policy for that mapped domain, port, protocol, and (with `inspect_sni=True`) TLS SNI / HTTP `Host`.
+- **TLS SNI and HTTP `Host` inspection (`inspect_sni=True`)**: on connections to port 443 that rely on domain authorization, the sidecar parses the TLS `ClientHello` SNI using Go's standard `crypto/tls` handshake parser (failing closed if missing, unparsable, mismatched against the resolved domain, or carrying TLS Encrypted ClientHello / ECH extension `0xfe0d` — including ECH GREASE sent by modern browsers/clients such as Chrome/BoringSSL, since `quicksand-net` cannot distinguish real ECH from ECH GREASE without terminating TLS) and blocks UDP/QUIC on ports 80 and 443 for flows requiring domain inspection. Flows permitted by an applicable CIDR or target (`PUBLIC`/`LAN`) allow rule (when not preceded by a domain rule) bypass L7 domain inspection — add an explicit UDP deny rule if you also want to block UDP to CIDR-allowed destinations. Disabling `inspect_sni=False` allows ECH / ECH GREASE and QUIC clients, but reduces enforcement from L7 SNI/`Host` verification to Fake-IP DNS-to-connection binding (a guest can send a mismatched SNI or HTTP `Host` header over an allowed Fake-IP). On port 80, `inspect_sni=True` uses Go's standard `net/http` `http.ReadRequest` / `http.Request.Write` to verify HTTP/1.1 `Host` headers on every request (including keep-alive requests) and fails closed on `CONNECT`, `Upgrade`, or malformed requests. Because `quicksand-net` does not perform TLS MITM, it cannot inspect HTTP `Host`/`:authority` headers inside an encrypted TLS stream — do not treat domain allowlists as a defense against classic inside-TLS CDN domain fronting across hosts sharing an allowed TLS certificate/SNI.
+- **Always-on SSRF & DNS-rebinding defense + `resolved_in`**: domain allow rules automatically reject resolved private/reserved, link-local/IMDS (`169.254.169.254`, `168.63.129.16`), and host loopback IPs after host DNS resolution and dial the validated IP directly. To permit an internal hostname resolving to private/loopback space without opening raw IP egress, pin the expected IP range with `Egress.allow("db.internal", resolved_in="10.0.0.0/8", ports=5432)`. For DNS64/NAT64 networks, embedded private IPv4 destinations are blocked under the well-known prefix (`64:ff9b::/96`), automatically discovered RFC 7050 (`ipv4only.arpa.`) prefixes, and any explicitly configured `nat64_prefixes=[...]` (RFC 6052 `/32`, `/40`, `/48`, `/56`, `/64`, `/96`); hosts on restricted DNS64 networks without `ipv4only.arpa.` or a known translation prefix can also enforce IPv4-only upstream dialing with a leading `Egress.deny("::/0")`.
 - **Live atomic policy updates & active-flow revocation**: `sb.network.update(...)` and `sb.network.{egress, ingress}.*` atomically commit the full policy snapshot over `PUT /state` and immediately revoke active egress and ingress connections that violate the updated policy. `sb.config` remains immutable; `sb.save()` captures the live policy and active forwards atomically from the sidecar.
-- **Checkpoints (`checkpoint()` / `revert()`) do not roll back host network state**: `revert()` only issues QEMU `loadvm` for guest RAM, disk, and device state — it does **not** restore host-side `quicksand-net` policy rules, runtime forwards (`sb.network.forwards`), or host TCP/UDP connections. In particular, if you relax policy after creating a checkpoint, reverting the VM leaves the relaxed policy active; re-apply the intended policy with `await sb.network.update(...)` and re-establish network connections after reverting.
-- **Per-sandbox concurrency limits**: To prevent a guest from exhausting host sockets/file descriptors, `quicksand-net` enforces per-sandbox flow caps across all networked presets (including `NetworkPolicy.FULL`): 512 concurrent TCP egress flows (excess connections receive TCP RST; `sb.network.events()` reason `"egress TCP flow limit reached"`), 256 concurrent UDP egress 5-tuples held for a 30 s idle timeout (excess packets dropped; `"egress UDP flow limit reached"`), 128 concurrent `Forward(Guest, Host)` flows (`"guest forward flow limit reached"`), 64 dedicated internal SMB mount flows (`"SMB forward flow limit reached"`), 64 concurrent built-in DNS workers on `10.0.2.3:53` (excess UDP queries receive `SERVFAIL`, excess TCP connections close), and 256 concurrent TCP connections / 256 UDP peer sessions per host-to-guest forward listener (`"ingress TCP connection limit reached"` / `"ingress UDP session limit reached"`).
-- **Source-filtered ingress firewall & dynamic forwards**: `Ingress.allow(...)` / `Ingress.deny(...)` rules filter which remote caller CIDRs may reach forwarded guest ports (evaluated top-to-bottom with `default_ingress=RuleAction.ALLOW` by default, or `default_ingress=RuleAction.DENY` for default-deny ingress). Leaving `default_ingress=RuleAction.ALLOW` with no `Ingress` rules is safe for loopback binds (`127.0.0.1` / `::1`), while binding a non-loopback `Forward(Host("0.0.0.0", ...), Guest(...))` without `Ingress` rules logs a warning. IPv4 binds (`0.0.0.0`, `127.0.0.1`) use `tcp4`/`udp4` and IPv6 binds (`::`, `::1`) use `tcp6`/`udp6` (`IPV6_V6ONLY`), so `0.0.0.0` and `::` can coexist on the same port when dual-family listening is needed.
-- **Mounts & guest forwards preserved**: CIFS mounts (relayed by `quicksand-net` to a dedicated per-sandbox `quicksand-smb` subprocess over a private Unix domain socket on macOS/Linux with zero host TCP ports, or an in-process loopback TCP listener on Windows) and `Forward(Guest, Host)` tunnels continue to work seamlessly under any enabled `NetworkPolicy` (including `NetworkPolicy.MOUNTS_ONLY`). On Windows, where `quicksand-smb` runs in-process inside the host Python process (bounded by per-server connection, frame-size, and open-FD caps), opt into native Windows SMB (`QUICKSAND_WINDOWS_NATIVE_SMB=1`) if strict out-of-process filesystem serving is required.
+- **Checkpoints (`checkpoint()` / `revert()`) do not roll back host network state**: `revert()` only issues QEMU `loadvm` for guest RAM, disk, and device state — it does **not** restore host-side `quicksand-net` policy rules, runtime forwards (`sb.port_forwards`), or host TCP/UDP connections. In particular, if you relax policy after creating a checkpoint, reverting the VM leaves the relaxed policy active; re-apply the intended policy with `await sb.network.update(...)` and re-establish network connections after reverting.
+- **Per-sandbox concurrency limits**: To prevent a guest from exhausting host sockets/file descriptors, `quicksand-net` enforces per-sandbox flow caps across all networked sandboxes (including `Egress.allow(PUBLIC, LAN)`): 512 concurrent TCP egress flows (excess connections receive TCP RST; `sb.network.events()` reason `"egress TCP flow limit reached"`), 256 concurrent UDP egress 5-tuples held for a 30 s idle timeout (excess packets dropped; `"egress UDP flow limit reached"`), 128 concurrent `Forward(Guest, Host)` flows (`"guest forward flow limit reached"`), 64 dedicated internal SMB mount flows (`"SMB forward flow limit reached"`), 64 concurrent built-in DNS workers on `10.0.2.3:53` (excess UDP queries receive `SERVFAIL`, excess TCP connections close), and 256 concurrent TCP connections / 256 UDP peer sessions per host-to-guest forward listener (`"ingress TCP connection limit reached"` / `"ingress UDP session limit reached"`).
+- **Source-filtered ingress firewall & dynamic forwards**: declared host-to-guest `Forward` listeners allow inbound callers unless denied by an `Ingress` rule. `Ingress.allow(...)` / `Ingress.deny(...)` rules evaluate top-to-bottom (first match wins); append a catch-all `Ingress.deny(ports=...)` (or `Ingress.deny()`) after specific `Ingress.allow(...)` rules to enforce default-deny ingress. Binding a non-loopback `Forward(Host("0.0.0.0", ...), Guest(...))` without `Ingress` rules logs a warning. IPv4 binds (`0.0.0.0`, `127.0.0.1`) use `tcp4`/`udp4` and IPv6 binds (`::`, `::1`) use `tcp6`/`udp6` (`IPV6_V6ONLY`), so `0.0.0.0` and `::` can coexist on the same port when dual-family listening is needed.
+- **Mounts & guest forwards preserved**: CIFS mounts (relayed by `quicksand-net` to a dedicated per-sandbox `quicksand-smb` subprocess over a private Unix domain socket on macOS/Linux with zero host TCP ports, or an in-process loopback TCP listener on Windows) and `Forward(Guest, Host)` tunnels continue to work seamlessly under any `NetworkPolicy` (including the default deny-all `NetworkPolicy()`). On Windows, where `quicksand-smb` runs in-process inside the host Python process (bounded by per-server connection, frame-size, and open-FD caps), opt into native Windows SMB (`QUICKSAND_WINDOWS_NATIVE_SMB=1`) if strict out-of-process filesystem serving is required.
 
 ## Security boundary
 
@@ -175,7 +190,7 @@ The VM provides strong isolation:
 
 - **Separate kernel.** The guest runs its own Linux kernel. A crash or exploit inside the VM doesn't affect the host.
 - **No shared filesystem** by default. The guest can only see files you explicitly mount.
-- **No network** by default. The guest can't reach the internet or the host network unless you opt in.
+- **No internet** by default. The guest can't reach external hosts unless you opt in with `Egress.allow(...)`.
 - **No root privileges on host.** The entire VM runs as a normal user process. No Docker daemon, no admin privileges.
 
 The agent can execute arbitrary code inside the VM, including installing packages, modifying system files, and running as root, all without any risk to the host. The point is to give the agent a computer it can't break out of.
@@ -185,14 +200,18 @@ The agent can execute arbitrary code inside the VM, including installing package
 **Install dependencies then go offline:**
 ```python
 # Phase 1: online
-async with Sandbox(image="ubuntu", network=NetworkPolicy.FULL, save="with-deps") as sb:
+async with Sandbox(
+    image="ubuntu",
+    network=NetworkPolicy(Egress.allow(PUBLIC)),
+    save="with-deps",
+) as sb:
     await sb.execute("apt update && apt install -y python3 python3-pip")
     await sb.execute("pip install -r requirements.txt")
 
-# Phase 2: offline (more secure — NetworkPolicy.MOUNTS_ONLY by default)
+# Phase 2: offline (more secure — default deny-all NetworkPolicy())
 async with Sandbox(image="with-deps") as sb:
-    handle = await sb.mount("/host/code", "/mnt/code")
-    await sb.execute("cd /mnt/code && python3 main.py")
+    async with sb.mounts.mount("/host/code", "/mnt/code"):
+        await sb.execute("cd /mnt/code && python3 main.py")
 ```
 
 **Allow internet access only through a proxy you control:**
@@ -210,7 +229,7 @@ async with Sandbox(
 ```python
 async with Sandbox(
     image="ubuntu",
-    network=NetworkPolicy.FULL,
+    network=NetworkPolicy(Egress.allow(PUBLIC)),
     port_forwards=[Forward(Host(3000), Guest(3000))],
 ) as sb:
     await sb.execute("cd /app && node server.js &")

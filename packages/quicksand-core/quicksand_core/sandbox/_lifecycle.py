@@ -19,6 +19,7 @@ from .._types import (
     EnvironmentVariables,
     FilePatterns,
     NetworkConstants,
+    NetworkPolicy,
     ResolvedAccelerator,
     Timeouts,
 )
@@ -216,7 +217,7 @@ class _LifecycleMixin(_SandboxProtocol):
         For cross-arch saves, resolves the QEMU binary for the guest architecture.
         """
         self._runtime_info = get_runtime(self._get_platform_config())
-        if self.config.network.enabled:
+        if self.config.network_enabled:
             check_qemu_stream_netdev(
                 self._runtime_info.qemu_binary,
                 module_dir=self._runtime_info.module_dir,
@@ -260,7 +261,7 @@ class _LifecycleMixin(_SandboxProtocol):
         # Start the SMB server and host-side userspace network stack before
         # choosing internal QEMU/VNC/QMP ports so all static and ephemeral
         # ingress listeners are already bound in the kernel.
-        if self.config.network.enabled:
+        if self.config.network_enabled:
             smb = self._ensure_smb_server(exclude_ports=reserved_tcp_ports)
             if smb.port > 0:
                 reserved_tcp_ports.add(smb.port)
@@ -340,7 +341,7 @@ class _LifecycleMixin(_SandboxProtocol):
 
     def _start_netstack(self) -> None:
         """Start the ``quicksand-net`` userspace network stack for policy enforcement."""
-        assert self.config.network.enabled
+        assert isinstance(self.config.network, NetworkPolicy)
         assert self._temp_dir is not None
         assert self._agent_port is not None
 

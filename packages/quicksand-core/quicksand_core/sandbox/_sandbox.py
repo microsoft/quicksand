@@ -175,6 +175,7 @@ class Sandbox(
         self._smb_server: Any = None
         self._netstack: Any = None
         self._launch_cancelled = threading.Event()
+        self._boot_mounts: list = []
         self._dynamic_mounts: list = []
         self._mount_cleanup_errors: list[tuple[str, Exception]] = []
         self._agent_client: AgentClient | None = None

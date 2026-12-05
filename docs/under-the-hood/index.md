@@ -167,7 +167,7 @@ All configuration is passed as keyword arguments to `Sandbox(...)`:
 | `port_forwards` | List of `Forward(src, dst)` objects. `Forward(Host(port), Guest(port))` exposes a guest port on the host; `Forward(Guest(port), Host(port))` exposes a host service inside the guest. |
 | `save` | Auto-save name on stop (on `Sandbox.__init__`, not `SandboxConfig`) |
 | `workspace` | Workspace root for saves and local images (default: current working directory; on `Sandbox.__init__`, not `SandboxConfig`) |
-| `network` | `NetworkPolicy`: `NetworkPolicy.NONE`, `NetworkPolicy.MOUNTS_ONLY` (default), `NetworkPolicy.FULL`, or a custom `NetworkPolicy([Egress.allow(...), Ingress.allow(...)])` |
+| `network` | `NetworkPolicy | Literal[False]`: `NetworkPolicy()` (default: deny-all egress), `NetworkPolicy(Egress.allow(PUBLIC))`, `NetworkPolicy(Egress.allow(PUBLIC, LAN))`, custom `NetworkPolicy(Egress.allow(...), Ingress.deny(...))`, or `False` (no guest NIC) |
 | `extra_qemu_args` | Additional QEMU command line arguments |
 | `boot_timeout` | VM boot timeout in seconds (default: auto; 60s HW-accelerated, 300s TCG) |
 | `accel` | Hardware accelerator (`"auto"`, specific `Accelerator`, or `None`) |
@@ -345,7 +345,7 @@ Operations (exposed as virtio-serial RPC methods and HTTP endpoints):
 
 ## File Sharing
 
-Default mounts (boot-time and dynamic) use CIFS relayed through `quicksand-net` (9p is also supported at boot on macOS/Linux, including with `NetworkPolicy.NONE`). The host runs an SMB server, and the guest mounts shares via the agent's native `mount` RPC (calling Linux `mount(2)` directly).
+Default mounts (boot-time and dynamic) use CIFS relayed through `quicksand-net` (9p is also supported at boot on macOS/Linux, including with `network=False`). The host runs an SMB server, and the guest mounts shares via the agent's native `mount` RPC (calling Linux `mount(2)` directly).
 
 ### Architecture
 
@@ -390,13 +390,13 @@ Reuses the same SMB server instance (lazily started on first mount). No QEMU res
 
 ### Network requirement
 
-Mounts work with any enabled `NetworkPolicy` (`MOUNTS_ONLY` default, `FULL`, or custom rules). `quicksand-net` intercepts guest traffic to `10.0.2.100:445` and forwards it to the host SMB server over a private Unix socket (macOS/Linux) or loopback TCP (Windows), even when all outbound internet traffic is denied. `NetworkPolicy.NONE` disables networking entirely and does not support CIFS mounts (use 9p mounts on macOS/Linux instead).
+Mounts work with any `NetworkPolicy` (the default deny-all `NetworkPolicy()`, `Egress.allow(PUBLIC)`, or custom rules). `quicksand-net` intercepts guest traffic to `10.0.2.100:445` and forwards it to the host SMB server over a private Unix socket (macOS/Linux) or loopback TCP (Windows), even when all outbound internet traffic is denied. `network=False` disables the guest NIC entirely and does not support CIFS mounts (use 9p mounts on macOS/Linux instead).
 
 ### Guest-side mount path
 
 The guest agent mounts shares directly via Linux's `mount(2)` syscall, passing `username=guest,sec=none,vers=3.0,port=445,nosharesock,nobrl` for the bundled SMB server (and configured credentials with `sec=ntlmssp` when using the optional native Windows SMB backend).
 
-In every enabled `NetworkPolicy` (`MOUNTS_ONLY`, `FULL`, or custom), `10.0.2.100:445` is the virtual SMB endpoint intercepted by `quicksand-net` and forwarded directly to the host SMB server over a private Unix socket (macOS/Linux) or loopback TCP (Windows). Destinations inside `10.0.2.0/24` other than registered pinholes (such as virtual gateway `10.0.2.2`) always fail closed; use `Forward(Guest(...), Host(...))` to expose host services to the guest.
+In every `NetworkPolicy` (default deny-all, `PUBLIC`, `PUBLIC`+`LAN`, or custom rules), `10.0.2.100:445` is the virtual SMB endpoint intercepted by `quicksand-net` and forwarded directly to the host SMB server over a private Unix socket (macOS/Linux) or loopback TCP (Windows). Destinations inside `10.0.2.0/24` other than registered pinholes (such as virtual gateway `10.0.2.2`) always fail closed; use `Forward(Guest(...), Host(...))` to expose host services to the guest.
 
 ---
 
@@ -609,7 +609,7 @@ Direct kernel boot skips BIOS, UEFI, and the bootloader (GRUB etc.), cutting boo
 -global virtio-net-pci.romfile=                                      # disable PXE boot ROM on x86_64 (saves ~100-200ms)
 ```
 
-User-mode networking (`quicksand-net`, attached over QEMU `-netdev stream`) requires no root privileges. The guest gets a private IP (`10.0.2.15`), and `quicksand-net` acts as the virtual router and policy engine. `NetworkPolicy.MOUNTS_ONLY` (default) blocks guest-initiated outbound connections while keeping the host SMB mount tunnel and configured `Forward` tunnels open. `NetworkPolicy.FULL` enables unrestricted outbound access, custom `NetworkPolicy([...])` enforces ordered egress/ingress rules, and `NetworkPolicy.NONE` omits the NIC entirely.
+User-mode networking (`quicksand-net`, attached over QEMU `-netdev stream`) requires no root privileges. The guest gets a private IP (`10.0.2.15`), and `quicksand-net` acts as the virtual router and policy engine. The default `NetworkPolicy()` blocks guest-initiated outbound connections while keeping the host SMB mount tunnel and configured `Forward` tunnels open. `NetworkPolicy(Egress.allow(PUBLIC))` enables public internet access, `Egress.allow(PUBLIC, LAN)` additionally opens RFC 1918 / ULA networks, custom `NetworkPolicy(...)` enforces ordered egress/ingress rules, and `network=False` omits the NIC entirely.
 
 For host→guest HTTP agent fallback (when virtio-serial is not used), `quicksand-net` opens a loopback-only internal ingress listener forwarding to the guest agent port.
 

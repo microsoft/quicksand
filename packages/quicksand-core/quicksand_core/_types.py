@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import (
     Annotated,
     Any,
-    ClassVar,
     Literal,
     Protocol,
     TypedDict,
@@ -86,11 +85,36 @@ class RuleAction(StrEnum):
 
 
 class NetworkProtocol(StrEnum):
-    """Transport protocol matched by an egress rule."""
+    """Transport protocol matched by a firewall rule."""
 
     ANY = "any"
     TCP = "tcp"
     UDP = "udp"
+
+
+class NetworkTarget(StrEnum):
+    """Built-in destination groups for :class:`Egress` rules.
+
+    - :attr:`PUBLIC`: Globally routable public internet addresses (plus DNS
+      resolution). Excludes RFC 1918, IPv6 ULA, link-local / cloud IMDS
+      (``169.254.169.254``), Azure WireServer (``168.63.129.16``), CGNAT,
+      reserved ranges, and host loopback.
+    - :attr:`LAN`: Routed private networks ONLY (``10.0.0.0/8``,
+      ``172.16.0.0/12``, ``192.168.0.0/16``, ``fc00::/7``). Excludes cloud
+      metadata, link-local, Azure WireServer, CGNAT, and host loopback.
+    """
+
+    PUBLIC = "public"
+    LAN = "lan"
+
+
+PUBLIC = NetworkTarget.PUBLIC
+"""Built-in :class:`Egress` target matching the public internet
+(excludes LAN, IMDS, and host loopback)."""
+
+LAN = NetworkTarget.LAN
+"""Built-in :class:`Egress` target matching RFC 1918 and IPv6 ULA private networks
+(excludes IMDS and host loopback)."""
 
 
 _ASCII_UNDERSCORE_LABEL_RE = re.compile(r"\A[a-z0-9_-]{1,63}\Z")
@@ -294,19 +318,38 @@ def _coerce_ports(ports: int | Sequence[int]) -> tuple[int, ...]:
     return tuple(ports)
 
 
-def _split_egress_targets(targets: Sequence[str]) -> tuple[list[str], list[str]]:
-    """Classify positional egress targets into ``(domains, cidrs)``."""
+def _coerce_cidrs(cidrs: str | Sequence[str]) -> tuple[str, ...]:
+    if isinstance(cidrs, str):
+        return (cidrs,)
+    return tuple(cidrs)
+
+
+def _split_egress_items(
+    items: Sequence[str | NetworkTarget],
+) -> tuple[list[NetworkTarget], list[str], list[str]]:
+    """Classify positional egress arguments into ``(targets, domains, cidrs)``.
+
+    :class:`NetworkTarget` members (``PUBLIC``, ``LAN``) are checked before
+    ``str`` so plain strings like ``"public"`` or ``"lan"`` remain single-label
+    hostnames and never collide with built-in targets.
+    """
+    targets: list[NetworkTarget] = []
     domains: list[str] = []
     cidrs: list[str] = []
-    for raw in targets:
+    for raw in items:
+        if isinstance(raw, NetworkTarget):
+            targets.append(raw)
+            continue
         if not isinstance(raw, str):
-            raise TypeError(f"Egress target must be str, got {type(raw).__name__}")
+            raise TypeError(
+                f"Egress selector must be NetworkTarget or str, got {type(raw).__name__}"
+            )
         s = raw.strip()
         if not s:
-            raise ValueError("Egress target must not be empty")
+            raise ValueError("Egress selector must not be empty")
         if "%" in s:
             raise ValueError(
-                f"Invalid egress target {raw!r}: IPv6 zone identifiers are not allowed"
+                f"Invalid egress selector {raw!r}: IPv6 zone identifiers are not allowed"
             )
         try:
             ipaddress.ip_network(s, strict=False)
@@ -314,51 +357,60 @@ def _split_egress_targets(targets: Sequence[str]) -> tuple[list[str], list[str]]
             domains.append(raw)
         else:
             cidrs.append(raw)
-    return domains, cidrs
+    return targets, domains, cidrs
 
 
 class Egress(BaseModel):
     """Host-enforced outbound firewall rule evaluated top-to-bottom (first match wins).
 
-    Use :meth:`Egress.allow` and :meth:`Egress.deny` with positional targets
-    (auto-classified into domains vs IP/CIDRs) or explicit ``domains=`` /
-    ``cidrs=``::
+    Use :meth:`Egress.allow` and :meth:`Egress.deny` with built-in targets
+    (:data:`PUBLIC`, :data:`LAN`), domain patterns, or IP/CIDRs::
 
+        Egress.allow(PUBLIC)
+        Egress.allow(PUBLIC, LAN)
         Egress.allow("pypi.org", "*.pythonhosted.org", ports=443)
         Egress.deny("internal.example.com")
+        Egress.allow("git.corp.local", resolved_in="10.24.0.0/16", ports=443)
         Egress.allow("10.0.0.0/8", ports=[80, 443], protocol="tcp")
 
+    Domain allow rules without ``resolved_in`` only permit resolution to public
+    IPs (preventing DNS-rebinding SSRF to private networks, cloud metadata, or
+    host loopback). Specify ``resolved_in`` to pin an internal domain to an
+    explicit IP/CIDR range while retaining TLS SNI / HTTP Host inspection.
     CIDR-only allow rules authorize direct IP connections only and do not permit
-    guest DNS resolution (preventing DNS exfiltration on IP-allowlisted
-    sandboxes). To allow public hostnames by port while keeping private/IMDS
-    networks blocked, use ``Egress.allow("*", ports=443)`` with
-    ``block_private=True``.
+    guest DNS resolution.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     kind: Literal["egress"] = Field(default="egress", repr=False)
     action: RuleAction = RuleAction.ALLOW
+    targets: Sequence[NetworkTarget] = ()
     domains: Sequence[str] = ()
     cidrs: Sequence[str] = ()
+    resolved_in: Sequence[str] = ()
     ports: Sequence[StrictInt] = ()
     protocol: NetworkProtocol = NetworkProtocol.ANY
 
     @classmethod
     def allow(
         cls,
-        *targets: str,
+        *items: str | NetworkTarget,
+        targets: Sequence[NetworkTarget] = (),
         domains: Sequence[str] = (),
         cidrs: Sequence[str] = (),
+        resolved_in: str | Sequence[str] = (),
         ports: int | Sequence[int] = (),
         protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
     ) -> Egress:
         """Create an allow :class:`Egress` rule."""
-        target_domains, target_cidrs = _split_egress_targets(targets)
+        item_targets, item_domains, item_cidrs = _split_egress_items(items)
         return cls(
             action=RuleAction.ALLOW,
-            domains=(*target_domains, *domains),
-            cidrs=(*target_cidrs, *cidrs),
+            targets=(*item_targets, *targets),
+            domains=(*item_domains, *domains),
+            cidrs=(*item_cidrs, *cidrs),
+            resolved_in=_coerce_cidrs(resolved_in),
             ports=_coerce_ports(ports),
             protocol=NetworkProtocol(protocol),
         )
@@ -366,21 +418,28 @@ class Egress(BaseModel):
     @classmethod
     def deny(
         cls,
-        *targets: str,
+        *items: str | NetworkTarget,
+        targets: Sequence[NetworkTarget] = (),
         domains: Sequence[str] = (),
         cidrs: Sequence[str] = (),
         ports: int | Sequence[int] = (),
         protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
     ) -> Egress:
         """Create a deny :class:`Egress` rule."""
-        target_domains, target_cidrs = _split_egress_targets(targets)
+        item_targets, item_domains, item_cidrs = _split_egress_items(items)
         return cls(
             action=RuleAction.DENY,
-            domains=(*target_domains, *domains),
-            cidrs=(*target_cidrs, *cidrs),
+            targets=(*item_targets, *targets),
+            domains=(*item_domains, *domains),
+            cidrs=(*item_cidrs, *cidrs),
             ports=_coerce_ports(ports),
             protocol=NetworkProtocol(protocol),
         )
+
+    @field_validator("targets")
+    @classmethod
+    def _validate_targets(cls, v: Sequence[NetworkTarget]) -> tuple[NetworkTarget, ...]:
+        return tuple(NetworkTarget(item) for item in v)
 
     @field_validator("domains")
     @classmethod
@@ -390,6 +449,11 @@ class Egress(BaseModel):
     @field_validator("cidrs")
     @classmethod
     def _validate_cidrs(cls, v: Sequence[str]) -> tuple[str, ...]:
+        return tuple(_normalize_cidr(item) for item in v)
+
+    @field_validator("resolved_in")
+    @classmethod
+    def _validate_resolved_in(cls, v: Sequence[str]) -> tuple[str, ...]:
         return tuple(_normalize_cidr(item) for item in v)
 
     @field_validator("ports")
@@ -403,8 +467,17 @@ class Egress(BaseModel):
 
     @model_validator(mode="after")
     def _validate_selector(self) -> Egress:
-        if not self.domains and not self.cidrs:
-            raise ValueError("Egress rule must specify at least one domain or CIDR")
+        if not self.targets and not self.domains and not self.cidrs:
+            raise ValueError("Egress rule must specify at least one target, domain, or CIDR")
+        if self.resolved_in:
+            if self.action is not RuleAction.ALLOW:
+                raise ValueError("resolved_in is only valid on Egress.allow(...) rules")
+            if not self.domains:
+                raise ValueError("resolved_in requires at least one domain selector")
+            if self.targets or self.cidrs:
+                raise ValueError(
+                    "resolved_in cannot be combined with targets or CIDRs in the same rule"
+                )
         return self
 
 
@@ -482,56 +555,43 @@ NetworkRule = Annotated[Egress | Ingress, Field(discriminator="kind")]
 
 
 class NetworkPolicy(BaseModel):
-    """Host-enforced network firewall policy — an ordered container of ``Egress | Ingress``.
+    """Host-enforced firewall policy — an ordered list of ``Egress | Ingress`` rules.
 
     All networked sandboxes run on the host-side ``quicksand-net`` userspace
     network stack, enforcing egress, DNS, and ingress firewall rules outside the
     VM so even root inside the guest cannot bypass policy. Host <-> guest port
-    wiring is configured separately with :class:`Forward` (``port_forwards`` or
-    ``sb.network.forwards``).
+    wiring is configured separately with ``port_forwards`` / ``sb.port_forwards``,
+    and the virtual NIC itself is disabled with ``Sandbox(network=False)``.
 
-    Built-in presets:
+    Fixed defaults (no duplicate toggle flags):
 
-    - :attr:`NetworkPolicy.NONE`: No guest NIC at all (air-gapped; 9p mounts only).
-    - :attr:`NetworkPolicy.MOUNTS_ONLY`: Default — mounts and forwards work, all
-      internet egress is denied, and ``sb.network`` can update rules at runtime.
-    - :attr:`NetworkPolicy.FULL`: Unrestricted internet access
-      (``default_egress=ALLOW``, ``block_private=False``, ``inspect_sni=False``),
-      including non-address DNS record types (SRV, TXT, MX, NS, CNAME, PTR).
+    - **Unmatched outbound egress is denied.** ``NetworkPolicy()`` (the default)
+      allows mounts and declared ``port_forwards`` while denying all internet
+      egress.
+    - **Unmatched inbound callers on declared ``Forward(Host, Guest)`` listeners
+      are allowed.** Append ``Ingress.deny(ports=...)`` after ``Ingress.allow(...)``
+      rules for strict source-CIDR allowlisting.
+    - **Private, cloud-metadata (IMDS/WireServer), and host-loopback ranges are
+      always protected** unless explicitly allowed via :data:`LAN`, a narrow
+      CIDR, or a domain rule's ``resolved_in`` range.
 
-    Custom policies accept an ordered sequence or variadic list of rules::
+    Examples::
 
-        policy = NetworkPolicy(
-            Egress.deny("internal.example.com"),
+        NetworkPolicy()                                       # deny all egress
+        NetworkPolicy(Egress.allow(PUBLIC))                   # public internet only
+        NetworkPolicy(Egress.allow(PUBLIC, LAN))              # public + RFC1918/ULA
+        NetworkPolicy(
+            Egress.deny("evil.example"),
             Egress.allow("pypi.org", "*.pythonhosted.org", ports=443),
+            Egress.allow("git.corp.local", resolved_in="10.24.0.0/16", ports=443),
             Ingress.allow("10.0.0.0/8", ports=8000),
-            Ingress.deny("0.0.0.0/0", ports=8000),
+            Ingress.deny(ports=8000),
         )
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    NONE: ClassVar[NetworkPolicy]
-    """Boot the VM without a virtual NIC (no network, no CIFS mounts; 9p mounts still work)."""
-    MOUNTS_ONLY: ClassVar[NetworkPolicy]
-    """Default-deny egress with virtual NIC enabled for SMB mounts and explicit forwards."""
-    FULL: ClassVar[NetworkPolicy]
-    """Unrestricted TCP/UDP egress and full host DNS resolution."""
-
     rules: tuple[NetworkRule, ...] = ()
-    enabled: bool = True
-    """When ``False`` (:attr:`NetworkPolicy.NONE`), the VM boots without a NIC."""
-    default_egress: RuleAction = RuleAction.DENY
-    default_ingress: RuleAction = RuleAction.ALLOW
-    """Default action for inbound traffic through user ``Forward(Host, Guest)``
-    listeners when no :class:`Ingress` rule matches. Defaults to ``ALLOW``
-    (loopback-bound forwards work out of the box); set ``DENY`` with explicit
-    :class:`Ingress.allow` rules for strict inbound allowlisting."""
-    block_private: bool = True
-    """Block loopback, RFC1918, link-local / cloud IMDS (169.254.169.254),
-    Azure WireServer (168.63.129.16), CGNAT, NAT64, multicast, and IPv6
-    ULA/link-local addresses on resolved DNS targets (anti-DNS-rebinding SSRF)
-    and on raw-IP egress unless matched by a specific private CIDR allow rule."""
     nat64_prefixes: tuple[str, ...] = ()
     """Optional RFC 6052 IPv6 NAT64 translation prefixes (``/32``, ``/40``,
     ``/48``, ``/56``, ``/64``, or ``/96``) used by the host's DNS64/NAT64
@@ -548,10 +608,6 @@ class NetworkPolicy(BaseModel):
         rules: Sequence[NetworkRule] = (),
         /,
         *,
-        enabled: bool = True,
-        default_egress: RuleAction = RuleAction.DENY,
-        default_ingress: RuleAction = RuleAction.ALLOW,
-        block_private: bool = True,
         nat64_prefixes: Sequence[str] = (),
         inspect_sni: bool = True,
     ) -> None:
@@ -561,10 +617,6 @@ class NetworkPolicy(BaseModel):
     def __init__(
         self,
         *rules: NetworkRule,
-        enabled: bool = True,
-        default_egress: RuleAction = RuleAction.DENY,
-        default_ingress: RuleAction = RuleAction.ALLOW,
-        block_private: bool = True,
         nat64_prefixes: Sequence[str] = (),
         inspect_sni: bool = True,
     ) -> None:
@@ -575,10 +627,6 @@ class NetworkPolicy(BaseModel):
         self,
         *,
         rules: Sequence[NetworkRule] = (),
-        enabled: bool = True,
-        default_egress: RuleAction = RuleAction.DENY,
-        default_ingress: RuleAction = RuleAction.ALLOW,
-        block_private: bool = True,
         nat64_prefixes: Sequence[str] = (),
         inspect_sni: bool = True,
     ) -> None:
@@ -640,29 +688,6 @@ class NetworkPolicy(BaseModel):
 
     def __contains__(self, item: object) -> bool:
         return item in self.rules
-
-    @model_validator(mode="after")
-    def _validate_policy(self) -> NetworkPolicy:
-        if not self.enabled and (
-            self.rules
-            or self.default_egress is not RuleAction.DENY
-            or self.default_ingress is not RuleAction.ALLOW
-            or self.nat64_prefixes
-        ):
-            raise ValueError(
-                "NetworkPolicy with enabled=False (NetworkPolicy.NONE) cannot "
-                "specify rules, nat64_prefixes, or non-default actions."
-            )
-        return self
-
-
-NetworkPolicy.NONE = NetworkPolicy(enabled=False)
-NetworkPolicy.MOUNTS_ONLY = NetworkPolicy()
-NetworkPolicy.FULL = NetworkPolicy(
-    default_egress=RuleAction.ALLOW,
-    block_private=False,
-    inspect_sni=False,
-)
 
 
 class ForwardBinding(BaseModel):
@@ -939,7 +964,7 @@ class Forward:
         Forward(Host(0), Guest(5353), protocol="udp")
 
     Guest to host (TCP only) exposes a host service inside the VM, even under
-    :attr:`NetworkPolicy.MOUNTS_ONLY`::
+    the default deny-all :class:`NetworkPolicy`::
 
         Forward(Guest(3128), Host(8080))                 # guest 10.0.2.101:3128 -> host:8080
         Forward(Guest("10.0.2.102:80"), Host(5001))      # a second service on guest port 80
@@ -1633,13 +1658,13 @@ class SandboxConfig(BaseModel):
     """TCP forwards in either direction. ``Forward(Host(...), Guest(...))``
     exposes a guest port on the host; ``Forward(Guest(...), Host(...))`` exposes
     a host service inside the guest."""
-    network: NetworkPolicy = NetworkPolicy.MOUNTS_ONLY
-    """Host-enforced network policy powered by ``quicksand-net``.
-    Defaults to :attr:`NetworkPolicy.MOUNTS_ONLY` (mounts and
-    ``Forward(Guest, Host)`` work; internet egress denied; rules can be updated
-    at runtime via ``sb.network.update(...)``). Use :attr:`NetworkPolicy.NONE`
-    to omit the NIC entirely, :attr:`NetworkPolicy.FULL` for unrestricted
-    access, or pass a custom :class:`NetworkPolicy`."""
+    network: NetworkPolicy | Literal[False] = NetworkPolicy()
+    """Host-enforced network policy powered by ``quicksand-net``, or ``False``
+    to boot without a virtual NIC. Defaults to ``NetworkPolicy()`` (mounts and
+    declared ``port_forwards`` work; all internet egress is denied; firewall
+    rules can be updated at runtime via ``sb.network``). Pass
+    ``NetworkPolicy(Egress.allow(PUBLIC))`` for public internet access, or
+    ``network=False`` to disable the VM NIC entirely (9p mounts only)."""
     extra_qemu_args: list[str] = []
     boot_timeout: float = Timeouts.BOOT_DEFAULT
     accel: Accelerator | Literal["auto"] | None = "auto"
@@ -1659,10 +1684,30 @@ class SandboxConfig(BaseModel):
                 names = ", ".join(repr(k) for k in removed)
                 raise ValueError(
                     f"SandboxConfig no longer accepts {names}; pass "
-                    "`network=NetworkPolicy(...)` (or `NetworkPolicy.NONE`, "
-                    "`NetworkPolicy.MOUNTS_ONLY`, `NetworkPolicy.FULL`) instead."
+                    "`network=NetworkPolicy(...)` (or `network=False` to disable the VM NIC) "
+                    "instead."
                 )
         return data
+
+    @field_validator("network", mode="before")
+    @classmethod
+    def _validate_network_value(cls, v: Any) -> Any:
+        if v is False:
+            return False
+        if v is True:
+            raise ValueError(
+                "network=True is ambiguous; pass `NetworkPolicy()` for default-deny "
+                "(mounts and port_forwards only) or `NetworkPolicy(Egress.allow(PUBLIC))` "
+                "for public internet access."
+            )
+        if v is None:
+            raise ValueError(
+                "network=None is not valid; omit `network` for default-deny "
+                "`NetworkPolicy()` or pass `network=False` to disable the VM NIC."
+            )
+        if isinstance(v, (int, float)):
+            raise ValueError(f"network must be a NetworkPolicy or False, got {v!r}")
+        return v
 
     @field_validator("memory")
     @classmethod
@@ -1671,6 +1716,11 @@ class SandboxConfig(BaseModel):
 
         parse_memory_size(v)
         return v
+
+    @property
+    def network_enabled(self) -> bool:
+        """True when the VM boots with a virtual NIC and ``quicksand-net``."""
+        return self.network is not False
 
     @property
     def host_forwards(self) -> list[Forward]:
@@ -1684,6 +1734,19 @@ class SandboxConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_port_forwards(self) -> SandboxConfig:
+        if not self.network_enabled:
+            if any(m.type == "cifs" for m in self.mounts):
+                raise ValueError(
+                    "CIFS mounts require networking (cannot be used with network=False). "
+                    "Use type='9p' for mounts with network=False."
+                )
+            if self.port_forwards:
+                raise ValueError(
+                    "port_forwards cannot be used with network=False; "
+                    "network=False disables the VM network interface."
+                )
+            return self
+
         seen_ids: set[str] = set()
         for f in self.port_forwards:
             if f.id:
@@ -1703,12 +1766,6 @@ class SandboxConfig(BaseModel):
         guest_forwards = self.guest_forwards
         if not guest_forwards:
             return self
-
-        if not self.network.enabled:
-            raise ValueError(
-                "Forward(Guest, Host) cannot be used with NetworkPolicy.NONE; "
-                "NetworkPolicy.NONE has no network device to tunnel through."
-            )
 
         seen_guest: set[tuple[str, int]] = set()
         guest_fwd_ips: set[str] = set()
@@ -1753,7 +1810,7 @@ class SandboxConfigParams(TypedDict, total=False):
     cpus: int
     mounts: list[Mount]
     port_forwards: list[Forward]
-    network: NetworkPolicy
+    network: NetworkPolicy | Literal[False]
     extra_qemu_args: list[str]
     boot_timeout: float
     accel: Accelerator | Literal["auto"] | None
@@ -1776,10 +1833,10 @@ assert _td_keys == _bm_keys, (
 # =============================================================================
 
 
-_LEGACY_NETWORK_MODE_TO_POLICY: dict[str, NetworkPolicy] = {
-    "none": NetworkPolicy.NONE,
-    "mounts_only": NetworkPolicy.MOUNTS_ONLY,
-    "full": NetworkPolicy.FULL,
+_LEGACY_NETWORK_MODE_TO_POLICY: dict[str, NetworkPolicy | Literal[False]] = {
+    "none": False,
+    "mounts_only": NetworkPolicy(),
+    "full": NetworkPolicy(Egress.allow(PUBLIC, LAN), inspect_sni=False),
 }
 
 

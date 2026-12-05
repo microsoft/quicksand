@@ -1,4 +1,4 @@
-"""Fixtures for full network tests - shared sandbox with NetworkPolicy.FULL."""
+"""Fixtures for full network tests - shared sandbox allowing PUBLIC and LAN egress."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from quicksand import NetworkPolicy, Sandbox
+from quicksand import LAN, PUBLIC, Egress, NetworkPolicy, Sandbox
 
 from tests.conftest import has_qemu
 from tests.integration.conftest import _skip_or_fail_live, get_vm_type
@@ -118,16 +118,17 @@ def host_non_loopback_http_server():
 
 @pytest_asyncio.fixture(scope="module")
 async def shared_sandbox(real_image, real_kernel):
-    """Module-scoped sandbox with full network.
+    """Module-scoped sandbox with PUBLIC + LAN egress enabled.
 
-    All tests in this group share one sandbox with NetworkPolicy.FULL.
+    All tests in this group share one sandbox with
+    ``NetworkPolicy(Egress.allow(PUBLIC, LAN), inspect_sni=False)``.
     """
     if not has_qemu():
         _skip_or_fail_live("QEMU not installed")
 
     sandbox = Sandbox(
         image=get_vm_type(),
-        network=NetworkPolicy.FULL,
+        network=NetworkPolicy(Egress.allow(PUBLIC, LAN), inspect_sni=False),
     )
     await sandbox.start()
     try:

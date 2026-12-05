@@ -18,7 +18,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from quicksand import NetworkPolicy, Sandbox
+from quicksand import PUBLIC, Egress, NetworkPolicy, Sandbox
 
 SAVE_PATH = Path(tempfile.mkdtemp(prefix="quicksand-save-")) / "chromium-env"
 
@@ -36,7 +36,7 @@ def run_alpine():
 
     sandbox_cls = AlpineSandbox
     sandbox_kwargs = dict(
-        network=NetworkPolicy.FULL,
+        network=NetworkPolicy(Egress.allow(PUBLIC)),
         memory="1G",
         disk_size="4G",
     )
@@ -52,7 +52,7 @@ def run_desktop():
     sandbox_kwargs = dict(
         image="ghcr.io/microsoft/quicksand/ubuntu-desktop",
         enable_display=True,
-        network=NetworkPolicy.FULL,
+        network=NetworkPolicy(Egress.allow(PUBLIC)),
         memory="4G",
         cpus=2,
         disk_size="8G",

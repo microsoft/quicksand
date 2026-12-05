@@ -1,4 +1,4 @@
-"""Tests for default network behavior (NetworkPolicy.MOUNTS_ONLY)."""
+"""Tests for default network behavior (default deny-all NetworkPolicy())."""
 
 from __future__ import annotations
 
@@ -32,11 +32,11 @@ _RESOLVE_FAKE_IP = (
 
 @pytest.mark.integration
 class TestNetworkDefault:
-    """Default network tests using shared sandbox (NetworkPolicy.MOUNTS_ONLY)."""
+    """Default network tests using shared sandbox (default NetworkPolicy())."""
 
     @pytest.mark.asyncio
     async def test_mounts_only_blocks_external(self, shared_sandbox):
-        """Default MOUNTS_ONLY denies TCP egress and DNS, while allowing TCP once permitted."""
+        """Default NetworkPolicy() denies TCP egress and DNS, while allowing TCP once permitted."""
 
         class _Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
@@ -54,15 +54,14 @@ class TestNetworkDefault:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            # 1. Under default MOUNTS_ONLY, raw TCP egress to a public IP outside
-            # privatePrefixes is rejected by the default egress deny policy (not
-            # block_private) and recorded as a denied egress audit event.
+            # 1. Under default NetworkPolicy(), raw TCP egress to a public IP is
+            # rejected by default egress deny and recorded as a denied egress audit event.
             tcp_res = await shared_sandbox.execute(
                 f"{_FETCH} fetch http://1.1.1.1:80/", timeout=10.0
             )
             assert tcp_res.exit_code != 0
 
-            # 2. DNS lookups are also refused under default MOUNTS_ONLY.
+            # 2. DNS lookups are also refused under default NetworkPolicy().
             dns_res = await shared_sandbox.execute(
                 f'{_RESOLVE_FAKE_IP} ip=$(resolve_fake_ip localhost); test -n "$ip"',
                 timeout=10.0,
@@ -83,10 +82,12 @@ class TestNetworkDefault:
                 e.direction == "dns" and e.target == "localhost" and not e.allowed for e in events
             ), f"expected denied DNS audit event for localhost, got {events}"
 
-            # 3. Positive control: temporarily allowing localhost:<port> via scoped
-            #    egress controller proves the guest TCP/DNS path through quicksand-net
-            #    is live and healthy.
-            async with shared_sandbox.network.egress.allow("127.0.0.1/32", "localhost", ports=port):
+            # 3. Positive control: temporarily allowing localhost pinned to 127.0.0.1/32
+            #    via scoped egress controller proves the guest TCP/DNS path through
+            #    quicksand-net is live and healthy.
+            async with shared_sandbox.network.egress.allow(
+                "localhost", resolved_in="127.0.0.1/32", ports=port
+            ):
                 ok_res = await shared_sandbox.execute(
                     f'{_FETCH} {_RESOLVE_FAKE_IP} ip=$(resolve_fake_ip localhost) && fetch "http://$ip:{port}/"',
                     timeout=10.0,
@@ -94,6 +95,6 @@ class TestNetworkDefault:
             assert ok_res.exit_code == 0, ok_res.stderr
             assert ok_res.stdout.strip() == "default-net-control"
         finally:
-            await shared_sandbox.network.update(NetworkPolicy.MOUNTS_ONLY)
+            await shared_sandbox.network.update(NetworkPolicy())
             server.shutdown()
             server.server_close()

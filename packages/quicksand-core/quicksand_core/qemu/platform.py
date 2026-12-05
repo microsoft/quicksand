@@ -295,7 +295,7 @@ class PlatformConfig:
             f"{KernelParams.TOKEN}={agent_token} "
             f"{KernelParams.PORT}={agent_port}"
         )
-        if not config.network.enabled:
+        if not config.network_enabled:
             kernel_args += " quicksand.net=none"
 
         for param in self.os.extra_kernel_params:
@@ -385,12 +385,12 @@ class PlatformConfig:
         config: SandboxConfig,
         netstack_endpoint: NetStackEndpoint | None = None,
     ) -> list[str]:
-        if not config.network.enabled:
+        if not config.network_enabled:
             return ["-nic", "none"]
 
         if netstack_endpoint is None:
             raise ValueError(
-                "netstack_endpoint is required when config.network.enabled is True; "
+                "netstack_endpoint is required when config.network_enabled is True; "
                 "refusing to fall back to unfiltered SLIRP networking."
             )
 
@@ -635,10 +635,10 @@ def _raise_unsupported_stream_netdev(qemu_binary: Path, version_text: str | None
     raise RuntimeError(
         f"QEMU at {qemu_binary}{version_clause} does not support the '-netdev stream' "
         "backend (added in QEMU 7.2), which is required for networked sandboxes "
-        "(including the default NetworkPolicy.MOUNTS_ONLY). Either:\n"
+        "(including the default NetworkPolicy()). Either:\n"
         "  - Upgrade system QEMU to 7.2 or newer\n"
         "  - Install the bundled QEMU runtime: pip install quicksand-qemu\n"
-        "  - Or boot without a NIC: SandboxConfig(network=NetworkPolicy.NONE)"
+        "  - Or boot without a NIC: SandboxConfig(network=False)"
     )
 
 
@@ -649,10 +649,10 @@ def check_qemu_stream_netdev(
 ) -> None:
     """Verify ``qemu_binary`` supports the ``-netdev stream`` backend (QEMU >= 7.2).
 
-    Called before launching networked sandboxes (``config.network.enabled=True``)
+    Called before launching networked sandboxes (``config.network_enabled=True``)
     so older system QEMU installs (such as Ubuntu 22.04's QEMU 6.2) fail fast with
     actionable guidance instead of an opaque QEMU CLI error. Sandboxes using
-    ``NetworkPolicy.NONE`` bypass this check.
+    ``network=False`` bypass this check.
     """
     cache_key: tuple[str, int, int, str | None] | None = None
     try:

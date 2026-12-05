@@ -43,6 +43,7 @@ from .._types import (
     NetworkEvent,
     NetworkPolicy,
     NetworkProtocol,
+    NetworkTarget,
     RuleAction,
     validate_forward_id,
 )
@@ -52,7 +53,7 @@ logger = logging.getLogger("quicksand.netstack")
 
 _INTERNAL_INGRESS_PREFIX = "_quicksand_"
 _STARTUP_TIMEOUT_S = 10.0
-_EXPECTED_PROTOCOL_VERSION = 4
+_EXPECTED_PROTOCOL_VERSION = 5
 _MAX_INFLIGHT_PUTS = 16
 
 
@@ -111,27 +112,32 @@ class NetStackHTTPError(RuntimeError):
 
 
 # ---------------------------------------------------------------------------
-# Wire serialization helpers (Protocol v4)
+# Wire serialization helpers (Protocol v5)
 # ---------------------------------------------------------------------------
 
 
 def _serialize_policy(policy: NetworkPolicy, *, generation: int = 0) -> dict[str, Any]:
-    """Serialize a :class:`NetworkPolicy` to ``quicksand-net`` Protocol v4 JSON."""
+    """Serialize a :class:`NetworkPolicy` to ``quicksand-net`` Protocol v5 JSON."""
+    egress_wire: list[dict[str, Any]] = []
+    for r in policy.egress:
+        rule_dict: dict[str, Any] = {
+            "action": r.action.value,
+            "ports": list(r.ports),
+            "protocol": r.protocol.value,
+        }
+        if r.targets:
+            rule_dict["targets"] = [t.value for t in r.targets]
+        if r.domains:
+            rule_dict["domains"] = list(r.domains)
+        if r.cidrs:
+            rule_dict["cidrs"] = list(r.cidrs)
+        if r.resolved_in:
+            rule_dict["resolved_in"] = list(r.resolved_in)
+        egress_wire.append(rule_dict)
+
     payload: dict[str, Any] = {
-        "default_egress": policy.default_egress.value,
-        "default_ingress": policy.default_ingress.value,
-        "block_private": policy.block_private,
         "inspect_sni": policy.inspect_sni,
-        "egress": [
-            {
-                "action": r.action.value,
-                "domains": list(r.domains),
-                "cidrs": list(r.cidrs),
-                "ports": list(r.ports),
-                "protocol": r.protocol.value,
-            }
-            for r in policy.egress
-        ],
+        "egress": egress_wire,
         "ingress": [
             {
                 "action": r.action.value,
@@ -154,8 +160,10 @@ def _deserialize_policy(raw: dict[str, Any]) -> NetworkPolicy:
     egress_rules = [
         Egress(
             action=RuleAction(item.get("action") or "allow"),
+            targets=tuple(NetworkTarget(t) for t in (item.get("targets") or ())),
             domains=item.get("domains") or (),
             cidrs=item.get("cidrs") or (),
+            resolved_in=item.get("resolved_in") or (),
             ports=item.get("ports") or (),
             protocol=NetworkProtocol(item.get("protocol") or "any"),
         )
@@ -172,10 +180,6 @@ def _deserialize_policy(raw: dict[str, Any]) -> NetworkPolicy:
     ]
     return NetworkPolicy(
         rules=(*egress_rules, *ingress_rules),
-        enabled=True,
-        default_egress=RuleAction(raw.get("default_egress") or "deny"),
-        default_ingress=RuleAction(raw.get("default_ingress") or "allow"),
-        block_private=True if raw.get("block_private") is None else bool(raw["block_private"]),
         inspect_sni=True if raw.get("inspect_sni") is None else bool(raw["inspect_sni"]),
         nat64_prefixes=tuple(raw.get("nat64_prefixes") or ()),
     )
@@ -184,11 +188,7 @@ def _deserialize_policy(raw: dict[str, Any]) -> NetworkPolicy:
 def _policy_equivalent(a: NetworkPolicy, b: NetworkPolicy) -> bool:
     """Return True when two policies have identical semantics (ignoring rule interleaving)."""
     return (
-        a.enabled == b.enabled
-        and a.default_egress == b.default_egress
-        and a.default_ingress == b.default_ingress
-        and a.block_private == b.block_private
-        and a.inspect_sni == b.inspect_sni
+        a.inspect_sni == b.inspect_sni
         and a.nat64_prefixes == b.nat64_prefixes
         and a.egress == b.egress
         and a.ingress == b.ingress
@@ -831,10 +831,6 @@ class HostNetStack:
         forwards: Sequence[Forward] = (),
         binary_path: Path | None = None,
     ) -> None:
-        if not policy.enabled:
-            raise ValueError(
-                "HostNetStack requires an enabled NetworkPolicy (not NetworkPolicy.NONE)"
-            )
         self._policy = policy
         self._initial_forwards = tuple(forwards)
         self._agent_port = agent_port
@@ -892,15 +888,15 @@ class HostNetStack:
         if (
             forward.host_to_guest
             and not ipaddress.ip_address(forward.host.address).is_loopback
-            and policy.default_ingress is RuleAction.ALLOW
             and not policy.ingress
         ):
             logger.warning(
-                "Forward %s:%d -> guest:%d binds a non-loopback address with "
-                "default_ingress=ALLOW and no Ingress rules; add Ingress rules or set "
-                "default_ingress=RuleAction.DENY to restrict source CIDRs",
+                "Forward %s:%d -> guest:%d binds a non-loopback address with no "
+                "Ingress rules; add Ingress.allow(...) + Ingress.deny(ports=%d) to "
+                "restrict source CIDRs",
                 forward.host.address,
                 forward.host.port,
+                forward.guest.port,
                 forward.guest.port,
             )
 
@@ -1452,8 +1448,6 @@ class HostNetStack:
 
     async def update_policy(self, policy: NetworkPolicy) -> NetworkPolicy:
         """Atomically replace active firewall policy (egress + ingress) on ``quicksand-net``."""
-        if not policy.enabled:
-            raise ValueError("Cannot update running sandbox to NetworkPolicy.NONE")
         async with self._control_lock:
             await self._sync_before_put_locked()
             snap = await self._put_state_locked(policy)
@@ -1464,8 +1458,6 @@ class HostNetStack:
         async with self._control_lock:
             await self._sync_before_put_locked()
             updated = fn(self._policy)
-            if not updated.enabled:
-                raise ValueError("Cannot update running sandbox to NetworkPolicy.NONE")
             snap = await self._put_state_locked(updated)
             return snap.policy
 

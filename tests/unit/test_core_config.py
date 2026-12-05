@@ -4,7 +4,17 @@ from __future__ import annotations
 
 import pytest
 from pydantic import ValidationError
-from quicksand_core import Forward, Guest, Host, Mount, NetworkPolicy, SandboxConfig
+from quicksand_core import (
+    LAN,
+    PUBLIC,
+    Egress,
+    Forward,
+    Guest,
+    Host,
+    Mount,
+    NetworkPolicy,
+    SandboxConfig,
+)
 from quicksand_core._types import NetworkConstants
 
 
@@ -44,20 +54,22 @@ class TestSandboxConfig:
         assert config.cpus == 1
         assert config.mounts == []
         assert config.port_forwards == []
-        assert config.network == NetworkPolicy.MOUNTS_ONLY
+        assert config.network == NetworkPolicy()
+        assert config.network_enabled is True
         assert config.extra_qemu_args == []
         assert config.boot_timeout == 60.0
 
     def test_create_full_config(self):
         """Test creating config with all fields (image is str only)."""
         mounts = [Mount("/host", "/guest")]
+        policy = NetworkPolicy(Egress.allow(PUBLIC, LAN))
         config = SandboxConfig(
             image="ubuntu",
             memory="2G",
             cpus=4,
             mounts=mounts,
             port_forwards=[Forward(Host(8080), Guest(80))],
-            network=NetworkPolicy.FULL,
+            network=policy,
             extra_qemu_args=["-cpu", "host"],
             boot_timeout=120.0,
         )
@@ -67,7 +79,8 @@ class TestSandboxConfig:
         assert config.cpus == 4
         assert len(config.mounts) == 1
         assert config.port_forwards == [Forward(Host(8080), Guest(80))]
-        assert config.network == NetworkPolicy.FULL
+        assert config.network == policy
+        assert config.network_enabled is True
         assert config.extra_qemu_args == ["-cpu", "host"]
         assert config.boot_timeout == 120.0
 
@@ -260,22 +273,42 @@ class TestForwardTypes:
         assert config.host_forwards == [Forward(Host(8080), Guest(80))]
         assert config.guest_forwards == [Forward(Guest(3128), Host(8080))]
 
-    def test_guest_to_host_requires_nic(self):
-        with pytest.raises(ValidationError, match=r"NetworkPolicy\.NONE"):
+    def test_port_forwards_require_nic(self):
+        with pytest.raises(ValidationError, match=r"network=False"):
             SandboxConfig(
                 image="ubuntu",
-                network=NetworkPolicy.NONE,
+                network=False,
                 port_forwards=[Forward(Guest(3128), Host(8080))],
             )
+        with pytest.raises(ValidationError, match=r"network=False"):
+            SandboxConfig(
+                image="ubuntu",
+                network=False,
+                port_forwards=[Forward(Host(8080), Guest(80))],
+            )
 
-    def test_host_to_guest_allowed_with_network_none(self):
-        """Only guest-to-host forwards need a NIC at config time."""
+    def test_network_false_rejects_cifs_but_allows_9p(self):
+        with pytest.raises(ValidationError, match=r"type='9p'"):
+            SandboxConfig(
+                image="ubuntu",
+                network=False,
+                mounts=[Mount("/host", "/guest")],
+            )
         config = SandboxConfig(
             image="ubuntu",
-            network=NetworkPolicy.NONE,
-            port_forwards=[Forward(Host(8080), Guest(80))],
+            network=False,
+            mounts=[Mount("/host", "/guest", type="9p")],
         )
-        assert config.host_forwards == [Forward(Host(8080), Guest(80))]
+        assert config.network is False
+        assert config.network_enabled is False
+
+    def test_network_rejects_true_none_and_int(self):
+        with pytest.raises(ValidationError, match=r"network=True"):
+            SandboxConfig(image="ubuntu", network=True)  # ty: ignore[invalid-argument-type]
+        with pytest.raises(ValidationError, match=r"network=None"):
+            SandboxConfig(image="ubuntu", network=None)  # ty: ignore[invalid-argument-type]
+        with pytest.raises(ValidationError, match=r"NetworkPolicy or False"):
+            SandboxConfig(image="ubuntu", network=0)  # ty: ignore[invalid-argument-type]
 
     def test_guest_to_host_rejects_smb_tunnel_collision(self):
         with pytest.raises(ValueError, match="CIFS mount tunnel"):

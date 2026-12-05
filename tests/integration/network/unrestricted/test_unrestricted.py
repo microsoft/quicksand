@@ -78,8 +78,7 @@ class TestUnrestrictedNetwork:
 
         # Query 10.0.2.3 directly for localhost (always resolvable via the host
         # OS resolver without external internet access) and verify quicksand-net
-        # allocates a synthetic 198.18.0.0/15 A address and proxies HTTP traffic
-        # to the job-owned host server under NetworkPolicy.FULL.
+        # allocates a synthetic 198.18.0.0/15 A address under PUBLIC+LAN policy.
         result = await shared_sandbox.execute(
             f"{_RESOLVE_FAKE_IP}resolve_fake_ip localhost",
             timeout=10.0,
@@ -93,7 +92,7 @@ class TestUnrestrictedNetwork:
             f"got {resolved_ip!r}"
         )
 
-        # Verify NetworkPolicy.FULL still enforces host-loopback protection even
+        # Verify PUBLIC+LAN policy still enforces host-loopback protection even
         # when a real HTTP server is listening on 127.0.0.1 on the host.
         http_res = await shared_sandbox.execute(
             f"curl -sS --max-time 5 -H 'Host: localhost' "
@@ -101,7 +100,7 @@ class TestUnrestrictedNetwork:
             timeout=10.0,
         )
         assert http_res.exit_code != 0, (
-            "NetworkPolicy.FULL must not expose host loopback services via localhost fake IP"
+            "PUBLIC+LAN policy must not expose host loopback services via localhost fake IP"
         )
         events = await shared_sandbox.network.events()
         assert any(

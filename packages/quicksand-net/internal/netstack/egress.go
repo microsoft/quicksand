@@ -385,7 +385,7 @@ func (h *EgressHandler) HandleTCP(r *tcp.ForwarderRequest) {
 
 	// 3. Classify Fake-IP domain vs direct-IP target and pre-authorize before SYN-ACK.
 	// Any destination inside 198.18.0.0/15 is exclusively owned by FakeIPPool and
-	// MUST fail closed if unallocated (even under NetworkPolicy.FULL), pinning the
+	// MUST fail closed if unallocated (even under Egress.allow(PUBLIC, LAN)), pinning the
 	// slot's refcount for the entire flow lifetime.
 	var domain string
 	var releaseFakeIP func()

@@ -17,13 +17,15 @@ import urllib.request
 import warnings
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 from pydantic import ValidationError
 from quicksand import (
+    LAN,
+    PUBLIC,
     Egress,
     Forward,
     ForwardBinding,
@@ -33,6 +35,8 @@ from quicksand import (
     NetworkController,
     NetworkPolicy,
     NetworkProtocol,
+    NetworkTarget,
+    PortForwardsController,
     RuleAction,
     Sandbox,
     SandboxConfig,
@@ -100,6 +104,46 @@ class TestPolicyValidation:
         assert denied.cidrs == ("192.0.2.0/24",)
         assert denied.ports == (443,)
 
+    def test_egress_targets_literal_hostname_isolation_and_resolved_in(self):
+        pub_lan = Egress.allow(PUBLIC, LAN, ports=443)
+        assert pub_lan.targets == (NetworkTarget.PUBLIC, NetworkTarget.LAN)
+        assert pub_lan.domains == ()
+        assert pub_lan.cidrs == ()
+        assert pub_lan.ports == (443,)
+
+        # Plain strings "public" and "lan" remain hostnames and do not collide with PUBLIC/LAN.
+        hostnames = Egress.allow("public", "lan", ports=80)
+        assert hostnames.targets == ()
+        assert hostnames.domains == ("public", "lan")
+
+        # resolved_in pins internal domains to explicit CIDRs (single str or sequence).
+        pinned_one = Egress.allow("git.corp.local", resolved_in="10.24.0.5/16", ports=443)
+        assert pinned_one.domains == ("git.corp.local",)
+        assert pinned_one.resolved_in == ("10.24.0.0/16",)
+
+        pinned_many = Egress.allow(
+            "*.corp.local",
+            resolved_in=["10.24.0.0/16", "192.168.10.5"],
+            ports=[80, 443],
+        )
+        assert pinned_many.resolved_in == ("10.24.0.0/16", "192.168.10.5/32")
+
+        # Invalid resolved_in combinations fail validation.
+        with pytest.raises(ValidationError, match=r"only valid on Egress\.allow"):
+            Egress(
+                action=RuleAction.DENY,
+                domains=["git.corp.local"],
+                resolved_in=["10.24.0.0/16"],
+            )
+        with pytest.raises(ValidationError, match="at least one domain"):
+            Egress(action=RuleAction.ALLOW, targets=[PUBLIC], resolved_in=["10.24.0.0/16"])
+        with pytest.raises(ValidationError, match="cannot be combined with targets or CIDRs"):
+            Egress.allow(PUBLIC, "git.corp.local", resolved_in="10.24.0.0/16")
+        with pytest.raises(ValidationError, match="cannot be combined with targets or CIDRs"):
+            Egress.allow("10.24.0.0/16", "git.corp.local", resolved_in="10.24.0.0/16")
+        with pytest.raises(ValidationError):
+            Egress.allow("git.corp.local", resolved_in="not-a-cidr")
+
     def test_ingress_allow_deny_pure_firewall_rules(self):
         rule = Ingress.allow("127.0.0.1", "10.0.0.5/24", ports=[8080, 8443], protocol="tcp")
         assert rule.kind == "ingress"
@@ -137,14 +181,17 @@ class TestPolicyValidation:
         assert isinstance(policy.egress, tuple)
         assert isinstance(policy.ingress, tuple)
         with pytest.raises(ValidationError):
-            policy.default_egress = RuleAction.ALLOW  # type: ignore[misc]
+            policy.inspect_sni = False  # type: ignore[misc]
         with pytest.raises(ValidationError):
             NetworkPolicy.model_validate({"unknown_field": True})
         with pytest.raises(ValidationError):
             NetworkPolicy.model_validate({"egress": [e]})
+        for removed in ("enabled", "default_egress", "default_ingress", "block_private"):
+            with pytest.raises(ValidationError):
+                NetworkPolicy.model_validate({removed: True})
 
     def test_egress_requires_selector_and_validates_inputs(self):
-        with pytest.raises(ValidationError, match="at least one domain or CIDR"):
+        with pytest.raises(ValidationError, match="at least one target, domain, or CIDR"):
             Egress(ports=[443])
 
         for bad_domain in (
@@ -242,54 +289,38 @@ class TestPolicyValidation:
             with pytest.raises(ValidationError):
                 NetworkPolicy(nat64_prefixes=[bad])
 
-    def test_network_policy_container_forms_presets_and_json_roundtrip(self):
+    def test_network_policy_container_forms_and_json_roundtrip(self):
         e1 = Egress.allow("pypi.org", ports=443)
+        e_pub = Egress.allow(PUBLIC, LAN)
+        e_pin = Egress.allow("git.corp.local", resolved_in="10.24.0.0/16", ports=443)
         i1 = Ingress.allow("127.0.0.1/32", ports=8000)
         e2 = Egress.deny("bad.example")
 
-        p_list = NetworkPolicy([e1, i1, e2])
-        p_varargs = NetworkPolicy(e1, i1, e2)
-        p_kw = NetworkPolicy(rules=[e1, i1, e2])
+        p_list = NetworkPolicy([e1, e_pub, e_pin, i1, e2])
+        p_varargs = NetworkPolicy(e1, e_pub, e_pin, i1, e2)
+        p_kw = NetworkPolicy(rules=[e1, e_pub, e_pin, i1, e2])
         assert p_list == p_varargs == p_kw
-        assert len(p_list) == 3
-        assert list(p_list) == [e1, i1, e2]
+        assert len(p_list) == 5
+        assert list(p_list) == [e1, e_pub, e_pin, i1, e2]
         assert p_list[0] == e1
-        assert p_list[1:] == (i1, e2)
+        assert p_list[3:] == (i1, e2)
         assert i1 in p_list
-        assert p_list.egress == (e1, e2)
+        assert p_list.egress == (e1, e_pub, e_pin, e2)
         assert p_list.ingress == (i1,)
-        assert p_list.default_egress is RuleAction.DENY
-        assert p_list.default_ingress is RuleAction.ALLOW
         assert list(NetworkPolicy(e1)) == [e1]
+        assert bool(NetworkPolicy()) is True
 
         with pytest.raises(TypeError, match="both positionally and by keyword"):
             NetworkPolicy([e1], rules=[e2])  # ty: ignore[no-matching-overload]
 
-        # JSON roundtrip preserves discriminated union ordering.
+        # JSON roundtrip preserves discriminated union ordering, targets, and resolved_in.
         restored = NetworkPolicy.model_validate_json(p_list.model_dump_json())
         assert restored == p_list
 
-        # Presets are truthy and carry expected defaults.
-        assert bool(NetworkPolicy.NONE) is True
-        assert bool(NetworkPolicy.MOUNTS_ONLY) is True
-        assert bool(NetworkPolicy.FULL) is True
-        assert NetworkPolicy.NONE.enabled is False
-        assert NetworkPolicy.MOUNTS_ONLY.enabled is True
-        assert NetworkPolicy.MOUNTS_ONLY.default_egress is RuleAction.DENY
-        assert NetworkPolicy.MOUNTS_ONLY.default_ingress is RuleAction.ALLOW
-        assert NetworkPolicy.FULL.enabled is True
-        assert NetworkPolicy.FULL.default_egress is RuleAction.ALLOW
-        assert NetworkPolicy.FULL.block_private is False
-        assert NetworkPolicy.FULL.inspect_sni is False
-
-        with pytest.raises(ValidationError, match="enabled=False"):
-            NetworkPolicy([e1], enabled=False)
-        with pytest.raises(ValidationError, match="enabled=False"):
-            NetworkPolicy(enabled=False, default_egress=RuleAction.ALLOW)
-        with pytest.raises(ValidationError, match="enabled=False"):
-            NetworkPolicy(enabled=False, default_ingress=RuleAction.DENY)
-        with pytest.raises(ValidationError, match="enabled=False"):
-            NetworkPolicy(enabled=False, nat64_prefixes=["2606:4700:6464::/96"])
+        # Removed preset class attributes do not exist.
+        assert not hasattr(NetworkPolicy, "NONE")
+        assert not hasattr(NetworkPolicy, "MOUNTS_ONLY")
+        assert not hasattr(NetworkPolicy, "FULL")
 
     def test_forward_ids_protocols_and_bind_conflicts(self):
         for bad_id in (
@@ -384,10 +415,11 @@ class TestPolicyValidation:
         base_config = SandboxConfig(image="ubuntu").model_dump(mode="json")
         base_config.pop("network")
 
+        expected_full = NetworkPolicy(Egress.allow(PUBLIC, LAN), inspect_sni=False)
         for legacy_value, expected in (
-            ("none", NetworkPolicy.NONE),
-            ("mounts_only", NetworkPolicy.MOUNTS_ONLY),
-            ("full", NetworkPolicy.FULL),
+            ("none", False),
+            ("mounts_only", NetworkPolicy()),
+            ("full", expected_full),
         ):
             manifest = SaveManifest.model_validate_json(
                 json.dumps({"version": 7, "config": {**base_config, "network_mode": legacy_value}})
@@ -407,7 +439,7 @@ class TestPolicyValidation:
         )
         validated = ImageResolver().validate_save(save_dir)
         assert validated.version == 7
-        assert validated.config.network == NetworkPolicy.FULL
+        assert validated.config.network == expected_full
 
 
 class TestQemuNetdevStreamArgs:
@@ -417,7 +449,7 @@ class TestQemuNetdevStreamArgs:
         self,
         endpoint: NetStackEndpoint | None,
         *,
-        policy: NetworkPolicy = NetworkPolicy.MOUNTS_ONLY,
+        policy: NetworkPolicy | Literal[False] | None = None,
     ) -> list[str]:
         platform = get_platform_config()
         runtime = RuntimeInfo(
@@ -425,7 +457,8 @@ class TestQemuNetdevStreamArgs:
             qemu_img=Path("/usr/bin/qemu-img"),
             runtime_dir=Path("/usr/bin"),
         )
-        config = SandboxConfig(image="alpine", network=policy)
+        resolved: NetworkPolicy | Literal[False] = NetworkPolicy() if policy is None else policy
+        config = SandboxConfig(image="alpine", network=resolved)
         return platform.build_qemu_command(
             config=config,
             runtime_info=runtime,
@@ -453,18 +486,18 @@ class TestQemuNetdevStreamArgs:
             with pytest.raises(ValueError):
                 self._build_cmd(NetStackEndpoint(network="tcp", address=bad_addr))
 
-    def test_network_none_emits_nic_none(self):
-        cmd = self._build_cmd(None, policy=NetworkPolicy.NONE)
+    def test_network_false_emits_nic_none(self):
+        cmd = self._build_cmd(None, policy=False)
         idx = cmd.index("-nic")
         assert cmd[idx + 1] == "none"
         assert "-netdev" not in cmd
 
     def test_enabled_network_without_endpoint_fails_closed(self):
-        for preset in (NetworkPolicy.MOUNTS_ONLY, NetworkPolicy.FULL):
+        for preset in (NetworkPolicy(), NetworkPolicy(Egress.allow(PUBLIC))):
             with pytest.raises(ValueError, match="netstack_endpoint is required"):
                 self._build_cmd(None, policy=preset)
 
-    def test_check_qemu_stream_netdev_validates_backend_and_skips_policy_none(
+    def test_check_qemu_stream_netdev_validates_backend_and_skips_network_false(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         from quicksand_core.qemu import platform as plat_mod
@@ -491,7 +524,7 @@ class TestQemuNetdevStreamArgs:
         with pytest.raises(RuntimeError, match="stream"):
             check_qemu_stream_netdev(fake_qemu_old)
 
-        # Sandbox._load_runtime skips stream check when NetworkPolicy.NONE.
+        # Sandbox._load_runtime skips stream check when network=False.
         checked: list[Path] = []
         monkeypatch.setattr(
             "quicksand_core.sandbox._lifecycle.check_qemu_stream_netdev",
@@ -503,11 +536,11 @@ class TestQemuNetdevStreamArgs:
                 qemu_binary=fake_qemu, qemu_img=tmp_path / "qemu-img", runtime_dir=tmp_path
             ),
         )
-        sb_none = Sandbox(image="alpine", network=NetworkPolicy.NONE)
+        sb_none = Sandbox(image="alpine", network=False)
         sb_none._load_runtime()
         assert checked == []
 
-        sb_default = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+        sb_default = Sandbox(image="alpine", network=NetworkPolicy())
         sb_default._load_runtime()
         assert checked == [fake_qemu]
 
@@ -549,24 +582,20 @@ class TestQemuNetdevStreamArgs:
 
 
 class TestWireSerializationAndSMB:
-    """Protocol v4 wire serialization and bundled SMB server lifecycle/hardening."""
+    """Protocol v5 wire serialization and bundled SMB server lifecycle/hardening."""
 
-    def test_wire_serialization_matches_go_protocol_v2_contract(self):
+    def test_wire_serialization_matches_go_protocol_v5_contract(self):
         policy = NetworkPolicy(
             [
                 Egress.allow("pypi.org", ports=443, protocol=NetworkProtocol.TCP),
+                Egress.allow(PUBLIC, LAN),
+                Egress.allow("git.corp.local", resolved_in="10.24.0.0/16", ports=443),
                 Ingress.deny("203.0.113.0/24", ports=8080, protocol=NetworkProtocol.TCP),
             ],
-            default_egress=RuleAction.DENY,
-            default_ingress=RuleAction.ALLOW,
-            block_private=True,
             nat64_prefixes=["2606:4700:6464::1/96"],
             inspect_sni=False,
         )
         assert _serialize_policy(policy, generation=3) == {
-            "default_egress": "deny",
-            "default_ingress": "allow",
-            "block_private": True,
             "nat64_prefixes": ["2606:4700:6464::/96"],
             "inspect_sni": False,
             "generation": 3,
@@ -574,10 +603,22 @@ class TestWireSerializationAndSMB:
                 {
                     "action": "allow",
                     "domains": ["pypi.org"],
-                    "cidrs": [],
                     "ports": [443],
                     "protocol": "tcp",
-                }
+                },
+                {
+                    "action": "allow",
+                    "targets": ["public", "lan"],
+                    "ports": [],
+                    "protocol": "any",
+                },
+                {
+                    "action": "allow",
+                    "domains": ["git.corp.local"],
+                    "resolved_in": ["10.24.0.0/16"],
+                    "ports": [443],
+                    "protocol": "any",
+                },
             ],
             "ingress": [
                 {
@@ -702,31 +743,34 @@ class TestWireSerializationAndSMB:
 
 
 class TestNetworkControllerV2:
-    """Tests for sb.network.{egress, ingress, forwards} await/async-with semantics and saves."""
+    """Tests for sb.network.{egress, ingress} and sb.port_forwards await/async-with and saves."""
 
     @pytest.mark.asyncio
     async def test_controller_guards_when_stopped_or_disabled(self):
-        sb = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+        sb = Sandbox(image="alpine", network=NetworkPolicy())
         assert isinstance(sb.network, NetworkController)
-        assert sb.network.policy == NetworkPolicy.MOUNTS_ONLY
+        assert isinstance(sb.port_forwards, PortForwardsController)
+        assert not hasattr(sb.network, "forwards")
+        assert sb.network.policy == NetworkPolicy()
 
         with pytest.raises(RuntimeError, match="running"):
-            await sb.network.update(NetworkPolicy.FULL)
-        with pytest.raises(ValueError, match=r"NetworkPolicy\.NONE"):
-            await sb.network.update(NetworkPolicy.NONE)
+            await sb.network.update(NetworkPolicy(Egress.allow(PUBLIC)))
+        with pytest.raises(ValueError, match=r"network=False"):
+            await sb.network.update(False)  # ty: ignore[invalid-argument-type]
         with pytest.raises(RuntimeError, match="running"):
             await sb.network.egress.allow("example.com")
         with pytest.raises(RuntimeError, match="running"):
             await sb.network.ingress.deny("203.0.113.0/24")
         with pytest.raises(RuntimeError, match="running"):
-            await sb.network.forwards.add(Forward(Host(0), Guest(8000)))
+            await sb.port_forwards.add(Forward(Host(0), Guest(8000)))
         with pytest.raises(RuntimeError, match="running"):
             await sb.network.events()
 
-        sb_none = Sandbox(image="alpine", network=NetworkPolicy.NONE)
-        with pytest.raises(RuntimeError, match=r"NetworkPolicy\.NONE"):
-            await sb_none.network.forwards.list()
-        with pytest.raises(RuntimeError, match=r"NetworkPolicy\.NONE"):
+        sb_none = Sandbox(image="alpine", network=False)
+        assert sb_none.network.policy is None
+        with pytest.raises(RuntimeError, match=r"network=False"):
+            await sb_none.port_forwards.list()
+        with pytest.raises(RuntimeError, match=r"network=False"):
             await sb_none.network.events()
 
     @pytest.mark.asyncio
@@ -734,11 +778,7 @@ class TestNetworkControllerV2:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         binary = _require_net_binary()
-        init_policy = NetworkPolicy(
-            [Egress.allow("initial.example", ports=443)],
-            default_egress=RuleAction.DENY,
-            default_ingress=RuleAction.ALLOW,
-        )
+        init_policy = NetworkPolicy([Egress.allow("initial.example", ports=443)])
         init_forward = Forward(Host(0), Guest(8000), id="boot-web")
         sb = Sandbox(image="alpine", network=init_policy, port_forwards=[init_forward])
 
@@ -755,10 +795,21 @@ class TestNetworkControllerV2:
             sb._is_running = True
             monkeypatch.setattr(type(sb._process_manager), "is_running", property(lambda _s: True))
 
-            # 1. Egress await prepends rule at index 0 (highest precedence).
+            # 1. Egress await prepends rule at index 0 (highest precedence),
+            #    including PUBLIC and resolved_in.
             r_pypi = await sb.network.egress.allow("pypi.org", ports=443)
             assert (await sb.network.egress.list())[0] == r_pypi
             assert (await sb.network.egress.list())[1] == Egress.allow("initial.example", ports=443)
+
+            async with sb.network.egress.allow(
+                "git.corp.local", resolved_in="10.24.0.0/16", ports=443
+            ) as r_corp:
+                assert (await sb.network.egress.list())[0] == r_corp
+            assert r_corp not in await sb.network.egress.list()
+
+            async with sb.network.egress.allow(PUBLIC) as r_pub:
+                assert (await sb.network.egress.list())[0] == r_pub
+            assert r_pub not in await sb.network.egress.list()
 
             # 2. Egress async with temporarily prepends and reverts on exit.
             async with sb.network.egress.deny("pypi.org", ports=443) as r_deny:
@@ -784,34 +835,34 @@ class TestNetworkControllerV2:
             assert await sb.network.ingress.list() == []
             assert len(await sb.network.egress.list()) == 2
 
-            # 5. Forwards await + async with + binding.close() + remove() + clear().
-            boot_bindings = await sb.network.forwards.list()
+            # 5. Port forwards await + async with + binding.close() + remove() + clear().
+            boot_bindings = await sb.port_forwards.list()
             assert [b.id for b in boot_bindings] == ["boot-web"]
             assert boot_bindings[0].host_port > 0
 
-            async with sb.network.forwards.add(
+            async with sb.port_forwards.add(
                 Forward(Host(0), Guest(9000), id="scoped-fwd")
             ) as scoped:
                 assert scoped.id == "scoped-fwd"
                 assert scoped.host_port > 0
-                assert any(b.id == "scoped-fwd" for b in await sb.network.forwards.list())
-            assert not any(b.id == "scoped-fwd" for b in await sb.network.forwards.list())
+                assert any(b.id == "scoped-fwd" for b in await sb.port_forwards.list())
+            assert not any(b.id == "scoped-fwd" for b in await sb.port_forwards.list())
 
-            persisted = await sb.network.forwards.add(Forward(Host(0), Guest(9001), id="dyn-fwd"))
-            assert any(b.id == "dyn-fwd" for b in await sb.network.forwards.list())
+            persisted = await sb.port_forwards.add(Forward(Host(0), Guest(9001), id="dyn-fwd"))
+            assert any(b.id == "dyn-fwd" for b in await sb.port_forwards.list())
             await persisted.close()
-            assert not any(b.id == "dyn-fwd" for b in await sb.network.forwards.list())
+            assert not any(b.id == "dyn-fwd" for b in await sb.port_forwards.list())
 
             with pytest.raises(KeyError):
-                await sb.network.forwards.remove("nonexistent-id")
+                await sb.port_forwards.remove("nonexistent-id")
 
             # 6. Frozen sb.config is NEVER mutated by runtime network operations.
             assert sb.config.network == init_policy
             assert sb.config.port_forwards == [init_forward]
 
             # 7. Clear forwards removes all user forwards without breaking control API.
-            await sb.network.forwards.clear()
-            assert await sb.network.forwards.list() == []
+            await sb.port_forwards.clear()
+            assert await sb.port_forwards.list() == []
         finally:
             stack.stop()
 
@@ -832,7 +883,7 @@ class TestNetworkControllerV2:
 
             # Apply runtime mutations that must appear in SaveManifest without mutating sb.config.
             await sb.network.egress.allow("runtime.example", ports=443)
-            dyn = await sb.network.forwards.add(Forward(Host(0), Guest(8080), id="saved-web"))
+            dyn = await sb.port_forwards.add(Forward(Host(0), Guest(8080), id="saved-web"))
 
             base_disk = tmp_path / "base.qcow2"
             base_disk.write_bytes(b"fake-base")
@@ -896,6 +947,7 @@ class TestNetworkControllerV2:
             assert events_order == ["pivot_start", "pivot_end", "concurrent_update_done"]
 
             manifest = SaveManifest.model_validate_json((save_dest / "manifest.json").read_text())
+            assert isinstance(manifest.config.network, NetworkPolicy)
             assert manifest.config.network.egress == (
                 Egress.allow("runtime.example", ports=443),
                 Egress.allow("initial.example", ports=443),
@@ -909,7 +961,7 @@ class TestNetworkControllerV2:
 
 
 class TestHostNetStackLive:
-    """Direct sidecar lifecycle, Protocol v4 control API, peer auth, and recovery tests."""
+    """Direct sidecar lifecycle, Protocol v5 control API, peer auth, and recovery tests."""
 
     @pytest.mark.asyncio
     async def test_start_control_api_forwards_state_events_and_stop(
@@ -1078,7 +1130,7 @@ class TestHostNetStackLive:
         huge_domains = [f"d{i:06d}.sub.example.com" for i in range(180_000)]
         huge_policy = NetworkPolicy([Egress(domains=huge_domains, ports=[443])])
 
-        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work", binary_path=binary)
+        stack = HostNetStack(NetworkPolicy(), tmp_path / "work", binary_path=binary)
         stack.start()
         try:
             with pytest.raises(NetStackHTTPError) as exc_info:
@@ -1139,7 +1191,7 @@ class TestHostNetStackLive:
             return real_popen(cmd, *args, **kwargs)
 
         monkeypatch.setattr(netstack_mod.subprocess, "Popen", _fake_popen)
-        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work", binary_path=stub)
+        stack = HostNetStack(NetworkPolicy(), tmp_path / "work", binary_path=stub)
         with pytest.raises(RuntimeError, match="protocol_version"):
             stack.start(timeout=5.0)
 
@@ -1269,7 +1321,7 @@ class TestHostNetStackLive:
         )
         os.chmod(stub, 0o755)
 
-        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, work_dir, binary_path=stub)
+        stack = HostNetStack(NetworkPolicy(), work_dir, binary_path=stub)
         with pytest.raises(TimeoutError, match="did not report readiness"):
             stack.start(timeout=0.8)
 
@@ -1423,7 +1475,7 @@ class TestHostNetStackLive:
             # 3. Normal exit after list()/forwards.clear() removes ONLY the scoped entry.
             async with sb.network.egress.allow("dup.example", ports=443):
                 assert len(await sb.network.egress.list()) == 2
-                await sb.network.forwards.clear()
+                await sb.port_forwards.clear()
             assert await sb.network.egress.list() == [perm_rule]
 
             # 4. Cancelling during __aenter__ after sidecar commit rolls back cleanly.
@@ -1461,7 +1513,7 @@ class TestHostNetStackLive:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         binary = _require_net_binary()
-        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work", binary_path=binary)
+        stack = HostNetStack(NetworkPolicy(), tmp_path / "work", binary_path=binary)
         stack.start()
         try:
             assert stack._client is not None
@@ -1498,7 +1550,7 @@ class TestHostNetStackLive:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         """Manifest/config validation failure must abort before QMP snapshot pivot."""
-        sb = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+        sb = Sandbox(image="alpine", network=NetworkPolicy())
         base_disk = tmp_path / "base.qcow2"
         base_disk.write_bytes(b"fake-base")
         overlay_disk = tmp_path / "overlay.qcow2"
@@ -1536,7 +1588,7 @@ class TestHostNetStackLive:
         dup = Forward(Host(0), Guest(8000), id="dup")
         monkeypatch.setattr(
             "quicksand_core.sandbox._saves._capture_save_network",
-            AsyncMock(return_value=(NetworkPolicy.MOUNTS_ONLY, [dup, dup])),
+            AsyncMock(return_value=(NetworkPolicy(), [dup, dup])),
         )
         with pytest.raises(ValueError, match="Duplicate forward id"):
             await sb.save(str(tmp_path / "aborted-save"))
@@ -1548,8 +1600,8 @@ class TestHostNetStackLive:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         binary = _require_net_binary()
-        sb = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
-        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work", binary_path=binary)
+        sb = Sandbox(image="alpine", network=NetworkPolicy())
+        stack = HostNetStack(NetworkPolicy(), tmp_path / "work", binary_path=binary)
         stack.start()
         try:
             sb._netstack = stack
@@ -1568,15 +1620,15 @@ class TestHostNetStackLive:
 
             # 2. Scoped forward exit & stale binding.close() must NOT delete a
             #    replacement forward that reused the same ID.
-            async with sb.network.forwards.add(Forward(Host(0), Guest(8001), id="web")) as b1:
-                await sb.network.forwards.remove("web")
-                b2 = await sb.network.forwards.add(Forward(Host(0), Guest(8002), id="web"))
+            async with sb.port_forwards.add(Forward(Host(0), Guest(8001), id="web")) as b1:
+                await sb.port_forwards.remove("web")
+                b2 = await sb.port_forwards.add(Forward(Host(0), Guest(8002), id="web"))
                 await b1.close()
-                assert [f.guest_port for f in await sb.network.forwards.list()] == [8002]
-            remaining = await sb.network.forwards.list()
+                assert [f.guest_port for f in await sb.port_forwards.list()] == [8002]
+            remaining = await sb.port_forwards.list()
             assert len(remaining) == 1 and remaining[0] == b2
             await b2.close()
-            assert await sb.network.forwards.list() == []
+            assert await sb.port_forwards.list() == []
 
             # 3. An unrelated failed forward call setting _needs_sync must NOT wipe
             #    active scoped rule tokens when the subsequent refresh sees unchanged state.
@@ -1589,7 +1641,7 @@ class TestHostNetStackLive:
 
                 monkeypatch.setattr(stack._client, "add_forward", _boom_add)
                 with pytest.raises(NetStackHTTPError):
-                    await sb.network.forwards.add(Forward(Host(0), Guest(8080), id="err"))
+                    await sb.port_forwards.add(Forward(Host(0), Guest(8080), id="err"))
                 assert stack._needs_sync is True
                 monkeypatch.setattr(stack._client, "add_forward", real_add_fwd)
                 await sb.network.refresh()
@@ -1615,10 +1667,10 @@ class TestHostNetStackLive:
 
             monkeypatch.setattr(stack._client, "add_forward", _commit_then_drop_add)
             with pytest.raises(httpx.ReadError):
-                async with sb.network.forwards.add(Forward(Host(0), Guest(8090))):
+                async with sb.port_forwards.add(Forward(Host(0), Guest(8090))):
                     pytest.fail("body must not run when __aenter__ raises")
             monkeypatch.setattr(stack._client, "add_forward", real_add_fwd)
-            assert await sb.network.forwards.list() == []
+            assert await sb.port_forwards.list() == []
         finally:
             stack.stop()
 
@@ -1627,8 +1679,8 @@ class TestHostNetStackLive:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         binary = _require_net_binary()
-        sb = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
-        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work", binary_path=binary)
+        sb = Sandbox(image="alpine", network=NetworkPolicy())
+        stack = HostNetStack(NetworkPolicy(), tmp_path / "work", binary_path=binary)
         stack.start()
         try:
             sb._netstack = stack
@@ -1689,16 +1741,16 @@ class TestHostNetStackLive:
             monkeypatch.setattr(stack._client, "add_forward", _commit_and_drop_add)
             monkeypatch.setattr(stack._client, "remove_forward", _drop_remove)
             with pytest.raises(httpx.ReadError):
-                async with sb.network.forwards.add(Forward(Host(0), Guest(8091))):
+                async with sb.port_forwards.add(Forward(Host(0), Guest(8091))):
                     pytest.fail("body must not execute on transport error")
 
             monkeypatch.setattr(stack._client, "add_forward", real_add)
             monkeypatch.setattr(stack._client, "remove_forward", real_remove)
-            assert await sb.network.forwards.list() == []
+            assert await sb.port_forwards.list() == []
 
             # 3. Lost forwards.clear() ack inside an active scope preserves outer rule tokens.
             async with sb.network.egress.allow("outer-scope.example", ports=443):
-                await sb.network.forwards.add(Forward(Host(0), Guest(8092), id="tmp"))
+                await sb.port_forwards.add(Forward(Host(0), Guest(8092), id="tmp"))
 
                 async def _commit_and_drop_clear(policy, *, generation, forwards=None, **kwargs):
                     await real_put(policy, generation=generation, forwards=forwards, **kwargs)
@@ -1706,7 +1758,7 @@ class TestHostNetStackLive:
 
                 monkeypatch.setattr(stack._client, "put_state", _commit_and_drop_clear)
                 with pytest.raises(httpx.ReadError):
-                    await sb.network.forwards.clear()
+                    await sb.port_forwards.clear()
                 monkeypatch.setattr(stack._client, "put_state", real_put)
             assert await sb.network.egress.list() == [winner_rule]
 
@@ -1716,7 +1768,7 @@ class TestHostNetStackLive:
                 probe.bind(("127.0.0.1", 0))
                 shared_port = probe.getsockname()[1]
             spec = Forward(Host("127.0.0.1", shared_port), Guest(8093), id="shared")
-            b1 = await sb.network.forwards.add(spec)
+            b1 = await sb.port_forwards.add(spec)
             assert isinstance(b1._token, str) and b1._token
 
             await other_client.remove_forward("shared")
@@ -1737,8 +1789,8 @@ class TestHostNetStackLive:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         binary = _require_net_binary()
-        sb = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
-        stack1 = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work1", binary_path=binary)
+        sb = Sandbox(image="alpine", network=NetworkPolicy())
+        stack1 = HostNetStack(NetworkPolicy(), tmp_path / "work1", binary_path=binary)
         stack1.start()
         stack2: HostNetStack | None = None
         try:
@@ -1816,14 +1868,14 @@ class TestHostNetStackLive:
             monkeypatch.setattr(stack1._client, "add_forward", _commit_and_drop_add)
             monkeypatch.setattr(stack1._client, "remove_forward", _commit_and_drop_del)
             with pytest.raises(httpx.ReadError):
-                async with sb.network.forwards.add(Forward(Host(0), Guest(8094), id="reused")):
+                async with sb.port_forwards.add(Forward(Host(0), Guest(8094), id="reused")):
                     pytest.fail("body must not execute on add error")
             monkeypatch.setattr(stack1._client, "add_forward", real_add)
             monkeypatch.setattr(stack1._client, "remove_forward", real_remove)
 
             # Another client immediately recreates id="reused" before our deferred retry runs.
             replacement = await other_client.add_forward(Forward(Host(0), Guest(8095), id="reused"))
-            live_after_drain = await sb.network.forwards.list()
+            live_after_drain = await sb.port_forwards.list()
             assert len(live_after_drain) == 1
             assert live_after_drain[0].id == "reused"
             assert live_after_drain[0].guest_port == 8095
@@ -1849,23 +1901,23 @@ class TestHostNetStackLive:
 
             monkeypatch.setattr(stack1._client, "remove_forward", _fail_exit_del)
             with pytest.raises(httpx.ReadError):
-                async with sb.network.forwards.add(Forward(Host(0), Guest(8096), id="exit-fwd")):
+                async with sb.port_forwards.add(Forward(Host(0), Guest(8096), id="exit-fwd")):
                     pass
             monkeypatch.setattr(stack1._client, "remove_forward", real_remove)
-            assert await sb.network.forwards.list() == []
+            assert await sb.port_forwards.list() == []
 
             # 5. Stale ForwardBinding from previous sandbox boot cannot close a new boot's forward.
-            old_binding = await sb.network.forwards.add(Forward(Host(0), Guest(8097), id="boot"))
-            stack2 = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work2", binary_path=binary)
+            old_binding = await sb.port_forwards.add(Forward(Host(0), Guest(8097), id="boot"))
+            stack2 = HostNetStack(NetworkPolicy(), tmp_path / "work2", binary_path=binary)
             stack2.start()
             sb._netstack = stack2
-            new_binding = await sb.network.forwards.add(Forward(Host(0), Guest(8098), id="boot"))
+            new_binding = await sb.port_forwards.add(Forward(Host(0), Guest(8098), id="boot"))
             assert old_binding._token != new_binding._token
             await old_binding.close()
-            live_boot2 = await sb.network.forwards.list()
+            live_boot2 = await sb.port_forwards.list()
             assert len(live_boot2) == 1 and live_boot2[0].guest_port == 8098
             await new_binding.close()
-            assert await sb.network.forwards.list() == []
+            assert await sb.port_forwards.list() == []
         finally:
             if stack2 is not None:
                 stack2.stop()
@@ -1876,8 +1928,8 @@ class TestHostNetStackLive:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         binary = _require_net_binary()
-        sb = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
-        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work", binary_path=binary)
+        sb = Sandbox(image="alpine", network=NetworkPolicy())
+        stack = HostNetStack(NetworkPolicy(), tmp_path / "work", binary_path=binary)
         stack.start()
         try:
             sb._netstack = stack
@@ -1890,14 +1942,14 @@ class TestHostNetStackLive:
 
             # 1. Removing a stale ForwardBinding raises KeyError WITHOUT marking policy
             #    uncertain or queueing a spurious pending rollback.
-            b1 = await sb.network.forwards.add(Forward(Host(0), Guest(8101), id="stale-check"))
-            await sb.network.forwards.remove("stale-check")
-            b2 = await sb.network.forwards.add(Forward(Host(0), Guest(8102), id="stale-check"))
+            b1 = await sb.port_forwards.add(Forward(Host(0), Guest(8101), id="stale-check"))
+            await sb.port_forwards.remove("stale-check")
+            b2 = await sb.port_forwards.add(Forward(Host(0), Guest(8102), id="stale-check"))
             with pytest.raises(KeyError, match="stale-check"):
-                await sb.network.forwards.remove(b1)
+                await sb.port_forwards.remove(b1)
             assert stack._needs_sync is False
             assert len(stack._pending_rollbacks) == 0
-            assert sb.network.policy == NetworkPolicy.MOUNTS_ONLY
+            assert sb.network.policy == NetworkPolicy()
             await b2.close()
 
             # 2. Delayed POST /forwards arriving after rollback DELETE (404) is fenced by
@@ -1912,14 +1964,14 @@ class TestHostNetStackLive:
 
             monkeypatch.setattr(stack._client, "add_forward", _delay_post)
             with pytest.raises(httpx.ReadError):
-                async with sb.network.forwards.add(Forward(Host(0), Guest(8103), id="delayed-f")):
+                async with sb.port_forwards.add(Forward(Host(0), Guest(8103), id="delayed-f")):
                     pytest.fail("body must not run when add_forward times out")
             monkeypatch.setattr(stack._client, "add_forward", real_add)
             assert len(captured_post) == 1
             delayed_fwd, delayed_inst, delayed_epoch = captured_post[0]
             assert delayed_inst is not None and delayed_epoch > 0
             for idx in range(260):
-                tmp_b = await sb.network.forwards.add(
+                tmp_b = await sb.port_forwards.add(
                     Forward(Host(0), Guest(8200 + (idx % 100)), id=f"churn-{idx}")
                 )
                 await tmp_b.close()
@@ -1938,7 +1990,7 @@ class TestHostNetStackLive:
             ] = []
 
             async with sb.network.egress.allow("outer-keep.example", ports=443):
-                await sb.network.forwards.add(Forward(Host(0), Guest(8104), id="tmp-clr"))
+                await sb.port_forwards.add(Forward(Host(0), Guest(8104), id="tmp-clr"))
 
                 async def _delay_clear(policy, *, generation, forwards=None, mutation_id=None):
                     delayed_clear.append((policy, generation, forwards, mutation_id))
@@ -1946,7 +1998,7 @@ class TestHostNetStackLive:
 
                 monkeypatch.setattr(stack._client, "put_state", _delay_clear)
                 with pytest.raises(httpx.ReadError):
-                    await sb.network.forwards.clear()
+                    await sb.port_forwards.clear()
                 monkeypatch.setattr(stack._client, "put_state", real_put)
 
                 # First refresh sees older generation (before delayed clear arrives).
@@ -2061,8 +2113,8 @@ class TestHostNetStackLive:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         binary = _require_net_binary()
-        sb = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
-        stack = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work", binary_path=binary)
+        sb = Sandbox(image="alpine", network=NetworkPolicy())
+        stack = HostNetStack(NetworkPolicy(), tmp_path / "work", binary_path=binary)
         stack.start()
         try:
             sb._netstack = stack
@@ -2081,7 +2133,7 @@ class TestHostNetStackLive:
             ] = []
 
             async with sb.network.egress.allow("exit-409.example", ports=443):
-                await sb.network.forwards.add(Forward(Host(0), Guest(8301), id="f-exit-409"))
+                await sb.port_forwards.add(Forward(Host(0), Guest(8301), id="f-exit-409"))
 
                 async def _delay_once(policy, *, generation, forwards=None, mutation_id=None):
                     delayed_exit_clear.append((policy, generation, forwards, mutation_id))
@@ -2089,7 +2141,7 @@ class TestHostNetStackLive:
 
                 monkeypatch.setattr(stack._client, "put_state", _delay_once)
                 with pytest.raises(httpx.ReadError):
-                    await sb.network.forwards.clear()
+                    await sb.port_forwards.clear()
                 monkeypatch.setattr(stack._client, "put_state", real_put)
                 await sb.network.refresh()
                 # Deliver the delayed clear AFTER refresh() and BEFORE scope exit's PUT!
@@ -2103,7 +2155,7 @@ class TestHostNetStackLive:
             delayed_many: list[tuple[NetworkPolicy, int, Sequence[Forward] | None, str | None]] = []
 
             async with sb.network.egress.allow("cap-keep.example", ports=443):
-                await sb.network.forwards.add(Forward(Host(0), Guest(8302), id="f-cap"))
+                await sb.port_forwards.add(Forward(Host(0), Guest(8302), id="f-cap"))
 
                 async def _delay_all(policy, *, generation, forwards=None, mutation_id=None):
                     delayed_many.append((policy, generation, forwards, mutation_id))
@@ -2112,7 +2164,7 @@ class TestHostNetStackLive:
                 monkeypatch.setattr(stack._client, "put_state", _delay_all)
                 for _ in range(17):
                     with pytest.raises(httpx.ReadError):
-                        await sb.network.forwards.clear()
+                        await sb.port_forwards.clear()
                 monkeypatch.setattr(stack._client, "put_state", real_put)
 
                 # Commit the FIRST delayed clear_forwards PUT; its token must NOT be evicted!
@@ -2134,9 +2186,9 @@ class TestHostNetStackLive:
 
             monkeypatch.setattr(stack._client, "add_forward", _delay_persistent_add)
             with pytest.raises(httpx.ReadError):
-                await sb.network.forwards.add(Forward(Host(0), Guest(8303), id="delayed-persist"))
+                await sb.port_forwards.add(Forward(Host(0), Guest(8303), id="delayed-persist"))
             monkeypatch.setattr(stack._client, "add_forward", real_add)
-            await sb.network.forwards.clear()
+            await sb.port_forwards.clear()
             p_fwd, p_inst, p_epoch = captured_persistent[0]
             assert p_epoch > 0
             with pytest.raises(NetStackHTTPError) as exc_412:
@@ -2155,7 +2207,7 @@ class TestHostNetStackLive:
             monkeypatch.setattr(stack._client, "put_state", _delay_for_cap)
             for _ in range(16):
                 with pytest.raises(httpx.ReadError):
-                    await sb.network.forwards.clear()
+                    await sb.port_forwards.clear()
             monkeypatch.setattr(stack._client, "put_state", real_put)
             await sb.network.refresh()
             # External writer wins next_gen with a different rule, then fence GET fails.
@@ -2171,13 +2223,13 @@ class TestHostNetStackLive:
 
             monkeypatch.setattr(stack._client, "get_state", _fail_get)
             with pytest.raises(httpx.ReadError):
-                await sb.network.forwards.clear()
+                await sb.port_forwards.clear()
             assert stack._needs_sync is True
             with pytest.raises(RuntimeError, match="uncertain"):
                 _ = sb.network.policy
             monkeypatch.setattr(stack._client, "get_state", real_get)
             await sb.network.refresh()
-            await sb.network.update(NetworkPolicy.MOUNTS_ONLY)
+            await sb.network.update(NetworkPolicy())
 
             # 5. Teardown cancels and joins the retry task on its owning loop (both
             #    same-loop debug mode and cross-loop teardown) before stopping the sidecar.
@@ -2198,7 +2250,7 @@ class TestHostNetStackLive:
 
             # Cross-loop astop(): retry task lives on a second running event loop thread;
             # astop() on the caller loop must wait until the foreign task is done.
-            stack2 = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work2", binary_path=binary)
+            stack2 = HostNetStack(NetworkPolicy(), tmp_path / "work2", binary_path=binary)
             stack2.start()
             foreign_loop = asyncio.new_event_loop()
             foreign_ready = threading.Event()
@@ -2245,7 +2297,7 @@ class TestHostNetStackLive:
             # Cross-loop astop() failure modes: (a) foreign asyncio.run() exiting mid-handoff
             # must NOT cancel astop() or skip process teardown; (b) paused foreign loop must
             # not hang, must still stop the sidecar, and must retain task ownership until done.
-            stack3 = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work3", binary_path=binary)
+            stack3 = HostNetStack(NetworkPolicy(), tmp_path / "work3", binary_path=binary)
             stack3.start()
             run_ready = threading.Event()
             release_run = threading.Event()
@@ -2276,7 +2328,7 @@ class TestHostNetStackLive:
 
             # Paused foreign loop: astop() returns promptly, stops the sidecar, retains
             # _rollback_task until completed, and queued cancel runs once loop resumes.
-            stack4 = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work4", binary_path=binary)
+            stack4 = HostNetStack(NetworkPolicy(), tmp_path / "work4", binary_path=binary)
             stack4.start()
             paused_loop = asyncio.new_event_loop()
 
@@ -2311,7 +2363,7 @@ class TestHostNetStackLive:
 
             # Stopping a run_forever() foreign loop mid-handoff must not hang astop()
             # and must still stop the sidecar promptly.
-            stack5 = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work5", binary_path=binary)
+            stack5 = HostNetStack(NetworkPolicy(), tmp_path / "work5", binary_path=binary)
             stack5.start()
             stopping_loop = asyncio.new_event_loop()
             stopping_ready = threading.Event()
@@ -2362,7 +2414,7 @@ class TestHostNetStackLive:
 
             # 6. Same-loop astop() invoked inside a cancelled caller's finally block
             #    must NOT re-raise the retry task's CancelledError and abort cleanup.
-            stack6 = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work6", binary_path=binary)
+            stack6 = HostNetStack(NetworkPolicy(), tmp_path / "work6", binary_path=binary)
             stack6.start()
             after_astop_ran = False
             try:
@@ -2400,11 +2452,9 @@ class TestHostNetStackLive:
             def _run_cancel_last_stop_waiter() -> tuple[bool, bool, object]:
                 import concurrent.futures
 
-                stack7 = HostNetStack(
-                    NetworkPolicy.MOUNTS_ONLY, tmp_path / "work7", binary_path=binary
-                )
+                stack7 = HostNetStack(NetworkPolicy(), tmp_path / "work7", binary_path=binary)
                 stack7.start()
-                sb7 = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb7 = Sandbox(image="alpine", network=NetworkPolicy())
                 sb7._netstack = stack7
                 sb7._is_running = True
                 blocker_started = threading.Event()
@@ -2456,9 +2506,7 @@ class TestHostNetStackLive:
             def _run_astop_queued_during_runner_shutdown() -> bool:
                 import concurrent.futures
 
-                stack7b = HostNetStack(
-                    NetworkPolicy.MOUNTS_ONLY, tmp_path / "work7b", binary_path=binary
-                )
+                stack7b = HostNetStack(NetworkPolicy(), tmp_path / "work7b", binary_path=binary)
                 stack7b.start()
                 blocker_started = threading.Event()
                 release_blocker = threading.Event()
@@ -2493,7 +2541,7 @@ class TestHostNetStackLive:
             # 8. Auto-save on Sandbox.stop() must bound waiting on _control_lock when a
             #    foreign loop pauses while holding it, log auto-save failure, and still
             #    reach astop() to stop the sidecar cleanly.
-            stack8 = HostNetStack(NetworkPolicy.MOUNTS_ONLY, tmp_path / "work8", binary_path=binary)
+            stack8 = HostNetStack(NetworkPolicy(), tmp_path / "work8", binary_path=binary)
             stack8.start()
             lock_loop = asyncio.new_event_loop()
 
@@ -2517,7 +2565,7 @@ class TestHostNetStackLive:
 
                 sb8 = Sandbox(
                     image="alpine",
-                    network=NetworkPolicy.MOUNTS_ONLY,
+                    network=NetworkPolicy(),
                     save="autosave-blocked",
                     workspace=tmp_path / "saves8",
                 )
@@ -2561,9 +2609,7 @@ class TestHostNetStackLive:
             #    waiters where cancelling main exits asyncio.run()) must STILL stop SMB,
             #    terminate QEMU, and stop the live sidecar before asyncio.run() returns.
             def _run_two_waiters_cancel_main_during_smb() -> tuple[bool, bool, bool]:
-                stack9 = HostNetStack(
-                    NetworkPolicy.MOUNTS_ONLY, tmp_path / "work9", binary_path=binary
-                )
+                stack9 = HostNetStack(NetworkPolicy(), tmp_path / "work9", binary_path=binary)
                 stack9.start()
                 smb_entered = threading.Event()
                 release_smb = threading.Event()
@@ -2581,7 +2627,7 @@ class TestHostNetStackLive:
                     qemu_terminated = True
                     return []
 
-                sb9 = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb9 = Sandbox(image="alpine", network=NetworkPolicy())
                 sb9._netstack = stack9
                 sb9._smb_server = MagicMock(stop=_slow_smb_stop)
                 sb9._process_manager.terminate = _record_terminate  # type: ignore[method-assign]
@@ -2619,9 +2665,7 @@ class TestHostNetStackLive:
             # 10. Foreign loop resuming and releasing _control_lock while auto-save is
             #     waiting must wake auto-save thread-safely under asyncio debug mode
             #     (no cross-loop Future RuntimeError) and complete teardown cleanly.
-            stack10 = HostNetStack(
-                NetworkPolicy.MOUNTS_ONLY, tmp_path / "work10", binary_path=binary
-            )
+            stack10 = HostNetStack(NetworkPolicy(), tmp_path / "work10", binary_path=binary)
             stack10.start()
             foreign_loop10 = asyncio.new_event_loop()
             release_foreign10 = threading.Event()
@@ -2651,7 +2695,7 @@ class TestHostNetStackLive:
             try:
                 sb10 = Sandbox(
                     image="alpine",
-                    network=NetworkPolicy.MOUNTS_ONLY,
+                    network=NetworkPolicy(),
                     save="autosave-foreign-release",
                     workspace=tmp_path / "saves10",
                 )
@@ -2690,7 +2734,7 @@ class TestHostNetStackLive:
                 disk_dir = tmp_path / "delayed-disk-work"
                 disk_entered = threading.Event()
                 release_disk = threading.Event()
-                sb11 = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb11 = Sandbox(image="alpine", network=NetworkPolicy())
 
                 def _delayed_setup_disk() -> None:
                     disk_entered.set()
@@ -2767,7 +2811,7 @@ class TestHostNetStackLive:
             ]:
                 work_suffix = "both" if cancel_worker_too else "task_only"
                 stack12 = HostNetStack(
-                    NetworkPolicy.MOUNTS_ONLY,
+                    NetworkPolicy(),
                     tmp_path / f"work12_{work_suffix}",
                     binary_path=binary,
                 )
@@ -2785,7 +2829,7 @@ class TestHostNetStackLive:
                     smb_stopped12 = True
 
                 pm12 = _FakePM(running=True)
-                sb12 = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb12 = Sandbox(image="alpine", network=NetworkPolicy())
                 sb12._netstack = stack12
                 sb12._smb_server = MagicMock(stop=_smb_stop12)
                 sb12._process_manager = pm12  # type: ignore[assignment]
@@ -2924,9 +2968,7 @@ class TestHostNetStackLive:
             def _run_chained_replacement_stop_tasks() -> tuple[
                 int, int, bool, bool, bool, bool, bool, object, bool, object, int, int
             ]:
-                stack12b = HostNetStack(
-                    NetworkPolicy.MOUNTS_ONLY, tmp_path / "work12b", binary_path=binary
-                )
+                stack12b = HostNetStack(NetworkPolicy(), tmp_path / "work12b", binary_path=binary)
                 stack12b.start()
                 cleanup_calls = 0
                 close_calls = 0
@@ -2935,7 +2977,7 @@ class TestHostNetStackLive:
                 start_rejected = False
 
                 pm12b = _FakePM(running=True)
-                sb12b = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb12b = Sandbox(image="alpine", network=NetworkPolicy())
                 sb12b._netstack = stack12b
 
                 def _smb_stop12b() -> None:
@@ -3062,13 +3104,13 @@ class TestHostNetStackLive:
             ) -> tuple[bool, bool, bool, int, bool, bool, object, object, object, bool, bool]:
                 tag = "stale" if stale_cancelling_count else "clean"
                 stack12c = HostNetStack(
-                    NetworkPolicy.MOUNTS_ONLY, tmp_path / f"work12c_{tag}", binary_path=binary
+                    NetworkPolicy(), tmp_path / f"work12c_{tag}", binary_path=binary
                 )
                 stack12c.start()
                 smb12c = QuicksandSMBTCPServer()
                 smb12c.start()
                 smb_port12c = smb12c.port
-                sb12c = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb12c = Sandbox(image="alpine", network=NetworkPolicy())
                 sb12c._process_manager = _FakePM(running=False)  # type: ignore[assignment]
                 sb12c._smb_server = smb12c
                 sb12c._netstack = stack12c
@@ -3214,7 +3256,7 @@ class TestHostNetStackLive:
                 smb12d = QuicksandSMBTCPServer()
                 smb12d.start()
                 smb_port12d = smb12d.port
-                sb12d = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb12d = Sandbox(image="alpine", network=NetworkPolicy())
                 sb12d._process_manager = _FakePM(running=False)  # type: ignore[assignment]
                 orig_cleanup12d = sb12d._cleanup
                 cleanup_calls12d = 0
@@ -3329,7 +3371,7 @@ class TestHostNetStackLive:
                 smb12e = QuicksandSMBTCPServer()
                 smb12e.start()
                 smb_port12e = smb12e.port
-                sb12e = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb12e = Sandbox(image="alpine", network=NetworkPolicy())
                 sb12e._process_manager = _FakePM(running=False)  # type: ignore[assignment]
                 sb12e._smb_server = smb12e
                 orig_cleanup12e = sb12e._cleanup
@@ -3464,7 +3506,7 @@ class TestHostNetStackLive:
             def _run_prestart_cancel_preserves_auto_save() -> tuple[list[tuple[str, Any]], int]:
                 sb12f = Sandbox(
                     image="alpine",
-                    network=NetworkPolicy.MOUNTS_ONLY,
+                    network=NetworkPolicy(),
                     save="my-env",
                     workspace=tmp_path / "ws12f",
                 )
@@ -3508,7 +3550,7 @@ class TestHostNetStackLive:
             # 12g. Cross-loop stop() joining an active _stop_task from a different
             #      event loop wakes cleanly when the owning loop finishes teardown.
             def _run_cross_loop_stop_join() -> tuple[bool, int, bool]:
-                sb12g = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb12g = Sandbox(image="alpine", network=NetworkPolicy())
                 sb12g._process_manager = _FakePM(running=False)  # type: ignore[assignment]
                 sb12g._is_running = True
                 orig_cleanup12g = sb12g._cleanup
@@ -3564,7 +3606,7 @@ class TestHostNetStackLive:
             def _run_anyio_fail_after_no_spin() -> tuple[bool, int, int, bool]:
                 import anyio
 
-                sb12h = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb12h = Sandbox(image="alpine", network=NetworkPolicy())
                 sb12h._process_manager = _FakePM(running=False)  # type: ignore[assignment]
                 sb12h._is_running = True
                 orig_cleanup12h = sb12h._cleanup
@@ -3608,7 +3650,7 @@ class TestHostNetStackLive:
             def _run_smb_error_preserves_anyio_timeout() -> tuple[bool, list[str]]:
                 import anyio
 
-                sb12i = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb12i = Sandbox(image="alpine", network=NetworkPolicy())
                 sb12i._process_manager = _FakePM(running=False)  # type: ignore[assignment]
 
                 def _failing_slow_smb_stop() -> None:
@@ -3643,9 +3685,7 @@ class TestHostNetStackLive:
             def _run_astop_cancel_precedence() -> tuple[bool, tuple[object, ...], bool]:
                 import anyio
 
-                stack12j = HostNetStack(
-                    NetworkPolicy.MOUNTS_ONLY, tmp_path / "work12j", binary_path=binary
-                )
+                stack12j = HostNetStack(NetworkPolicy(), tmp_path / "work12j", binary_path=binary)
                 stack12j.start()
                 orig_stop12j = stack12j.stop
                 rollback_entered = asyncio.Event()
@@ -3749,9 +3789,7 @@ class TestHostNetStackLive:
             #      __aenter__ and __aexit__, and under repeated asyncio cancellation.
             import anyio
 
-            stack12l = HostNetStack(
-                NetworkPolicy.MOUNTS_ONLY, tmp_path / "work12l", binary_path=binary
-            )
+            stack12l = HostNetStack(NetworkPolicy(), tmp_path / "work12l", binary_path=binary)
             stack12l.start()
             try:
                 assert stack12l._client is not None
@@ -3759,7 +3797,7 @@ class TestHostNetStackLive:
                     stack12l._client.base_url.removeprefix("http://"), stack12l._token
                 )
                 real_put12l = stack12l._client.put_state
-                sb12l = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb12l = Sandbox(image="alpine", network=NetworkPolicy())
                 sb12l._process_manager = _FakePM(running=True)  # type: ignore[assignment]
                 sb12l._netstack = stack12l
                 sb12l._is_running = True
@@ -3777,7 +3815,7 @@ class TestHostNetStackLive:
 
                 captured_fwd_port: int | None = None
                 with anyio.move_on_after(0.05):
-                    async with sb12l.network.forwards.add(
+                    async with sb12l.port_forwards.add(
                         Forward(Host(0), Guest(8399), id="f-anyio-temp")
                     ) as b_anyio:
                         captured_fwd_port = b_anyio.host_port
@@ -3862,7 +3900,7 @@ class TestHostNetStackLive:
             def _run_barrier_cross_loop_stops() -> tuple[int, int, int]:
                 sb_b = Sandbox(
                     image="alpine",
-                    network=NetworkPolicy.MOUNTS_ONLY,
+                    network=NetworkPolicy(),
                     save="barrier-env",
                     workspace=tmp_path / "ws_barrier",
                 )
@@ -3946,7 +3984,7 @@ class TestHostNetStackLive:
             def _run_inline_autosave_cancel_precedence() -> tuple[bool, tuple[object, ...], bool]:
                 sb_s = Sandbox(
                     image="alpine",
-                    network=NetworkPolicy.MOUNTS_ONLY,
+                    network=NetworkPolicy(),
                     save="prec-env",
                     workspace=tmp_path / "ws_prec",
                 )
@@ -4005,7 +4043,7 @@ class TestHostNetStackLive:
             # Promoted ResourceWarning during failing SMB stop + anyio.fail_after()
             # must still terminate VM and raise TimeoutError.
             def _run_promoted_warning_still_terminates() -> tuple[bool, bool]:
-                sb_w = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb_w = Sandbox(image="alpine", network=NetworkPolicy())
                 pm_w = _FakePM(running=True)
                 sb_w._process_manager = pm_w  # type: ignore[assignment]
 
@@ -4037,12 +4075,12 @@ class TestHostNetStackLive:
             # and terminates VM without aborting cleanup.
             def _run_shutdown_executor_fallback() -> tuple[bool, bool, bool]:
                 stack_e = HostNetStack(
-                    NetworkPolicy.MOUNTS_ONLY, tmp_path / "work_exec_down", binary_path=binary
+                    NetworkPolicy(), tmp_path / "work_exec_down", binary_path=binary
                 )
                 stack_e.start()
                 smb_stopped_e = False
                 pm_e = _FakePM(running=True)
-                sb_e = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb_e = Sandbox(image="alpine", network=NetworkPolicy())
                 sb_e._process_manager = pm_e  # type: ignore[assignment]
                 sb_e._netstack = stack_e
 
@@ -4070,7 +4108,7 @@ class TestHostNetStackLive:
             # anyio.fail_after() must still emit ResourceWarning and raise TimeoutError.
             def _run_netstack_stop_error_reported_on_cancel() -> tuple[bool, list[str]]:
                 stack_n = HostNetStack(
-                    NetworkPolicy.MOUNTS_ONLY, tmp_path / "work_ns_err", binary_path=binary
+                    NetworkPolicy(), tmp_path / "work_ns_err", binary_path=binary
                 )
                 stack_n.start()
                 orig_proc_stop = stack_n._process.stop
@@ -4081,7 +4119,7 @@ class TestHostNetStackLive:
                     raise OSError("netstack-stop-boom")
 
                 stack_n._process.stop = _failing_proc_stop  # type: ignore[method-assign]
-                sb_n = Sandbox(image="alpine", network=NetworkPolicy.MOUNTS_ONLY)
+                sb_n = Sandbox(image="alpine", network=NetworkPolicy())
                 sb_n._process_manager = _FakePM(running=False)  # type: ignore[assignment]
                 sb_n._netstack = stack_n
                 timed_out = False
@@ -4111,7 +4149,7 @@ class TestHostNetStackLive:
             #      promoted ResourceWarning preserving inline auto-save cancel, and
             #      paused/running foreign-loop VirtioSerialAgentClient.close().
             def _run_eager_factory_stop() -> tuple[bool, bool, object]:
-                sb_ef = Sandbox(image="alpine", network=NetworkPolicy.NONE)
+                sb_ef = Sandbox(image="alpine", network=False)
                 sb_ef._process_manager = _FakePM(running=False)  # type: ignore[assignment]
                 sb_ef._is_running = True
 
@@ -4169,9 +4207,7 @@ class TestHostNetStackLive:
             def _run_cancelled_executor_future_stops_netstack() -> bool:
                 import concurrent.futures
 
-                stack_cf = HostNetStack(
-                    NetworkPolicy.MOUNTS_ONLY, tmp_path / "work_cf", binary_path=binary
-                )
+                stack_cf = HostNetStack(NetworkPolicy(), tmp_path / "work_cf", binary_path=binary)
                 stack_cf.start()
                 pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
                 gate = threading.Event()
@@ -4200,7 +4236,7 @@ class TestHostNetStackLive:
             ]:
                 sb_pw = Sandbox(
                     image="alpine",
-                    network=NetworkPolicy.MOUNTS_ONLY,
+                    network=NetworkPolicy(),
                     save="pw-env",
                     workspace=tmp_path / "ws_pw",
                 )

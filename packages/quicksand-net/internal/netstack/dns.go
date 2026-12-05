@@ -24,7 +24,7 @@ type HostResolver interface {
 
 // ExtendedHostResolver is optionally implemented by HostResolver (including
 // *net.Resolver) to serve non-address records (SRV, TXT, MX, NS, CNAME, PTR)
-// under unrestricted policies such as NetworkPolicy.FULL.
+// when an all-port public egress allow rule (Egress.allow(PUBLIC)) applies.
 type ExtendedHostResolver interface {
 	HostResolver
 	LookupTXT(ctx context.Context, name string) ([]string, error)
@@ -313,7 +313,7 @@ func (d *DNSServer) handleMsg(ctx context.Context, r *dns.Msg, maxUDPBytes int) 
 	}
 
 	// Non-A records: suppressed on restricted policies to prevent DNS tunneling,
-	// forwarded via Go stdlib net.Resolver under unrestricted policies (FULL).
+	// forwarded via Go stdlib net.Resolver when unrestricted public egress is active.
 	if q.Qtype != dns.TypeA {
 		if !d.policy.AllowNonAddressDNS() {
 			d.policy.RecordEvent(NetworkEvent{

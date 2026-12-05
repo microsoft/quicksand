@@ -5,7 +5,7 @@ from __future__ import annotations
 import warnings
 
 import pytest
-from quicksand import OS, Mount, NetworkPolicy, Sandbox, get_platform_config
+from quicksand import OS, Mount, Sandbox, get_platform_config
 
 from tests.conftest import skip_no_qemu
 
@@ -46,7 +46,6 @@ class TestSaveLoad:
             async with Sandbox(
                 image="ubuntu",
                 mounts=[Mount(str(mount_dir), "/mnt/test")],
-                network=NetworkPolicy.FULL,
             ) as sb:
                 await sb.save("my-save", workspace=tmp_dir)
 
@@ -82,7 +81,6 @@ class TestSaveLoad:
         loaded = Sandbox(
             image=str(tmp_dir / "my-save"),
             mounts=[Mount(str(mount_dir), "/mnt/data")],
-            network=NetworkPolicy.FULL,
         )
 
         async with loaded:

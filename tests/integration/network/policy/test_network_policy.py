@@ -7,7 +7,7 @@ import socket
 from pathlib import Path
 
 import pytest
-from quicksand import Egress, Forward, Guest, Host, Ingress, NetworkPolicy, RuleAction
+from quicksand import LAN, PUBLIC, Egress, Forward, Guest, Host, Ingress, NetworkPolicy
 from quicksand_core._types import NetworkConstants
 
 from .conftest import GUEST_FWD_PORT, GUEST_INGRESS_PORT, initial_policy
@@ -114,15 +114,12 @@ class TestNetworkPolicyVM:
     ):
         target_port = host_http_server.server_port
         try:
-            # Under default_egress=ALLOW with block_private=True, both IMDS and a
-            # domain resolving to host loopback 127.0.0.1 must be rejected specifically
-            # by block_private (not default-deny).
+            # Under Egress.allow(PUBLIC), both IMDS (link-local/private) and a domain
+            # resolving to host loopback 127.0.0.1 must be rejected.
             await policy_sandbox.network.update(
                 NetworkPolicy(
-                    initial_policy().ingress,
-                    default_egress=RuleAction.ALLOW,
-                    default_ingress=RuleAction.DENY,
-                    block_private=True,
+                    Egress.allow(PUBLIC),
+                    *initial_policy().ingress,
                 )
             )
             after_imds = max((e.seq for e in await policy_sandbox.network.events()), default=0)
@@ -138,7 +135,7 @@ class TestNetworkPolicyVM:
                 and e.target == "169.254.169.254"
                 and "private" in e.reason.lower()
                 for e in imds_events
-            ), f"expected block_private denial for IMDS, got {imds_events}"
+            ), f"expected private/reserved IP denial for IMDS, got {imds_events}"
 
             after_priv = max((e.seq for e in await policy_sandbox.network.events()), default=0)
             priv_res = await policy_sandbox.execute(
@@ -150,21 +147,16 @@ class TestNetworkPolicyVM:
             assert priv_res.exit_code != 0
             priv_events = [e for e in await policy_sandbox.network.events() if e.seq > after_priv]
             assert any(
-                not e.allowed and e.direction == "egress" and "private" in e.reason.lower()
+                not e.allowed and e.direction == "egress" and "loopback" in e.reason.lower()
                 for e in priv_events
-            ), f"expected block_private denial for localhost->127.0.0.1, got {priv_events}"
+            ), f"expected loopback denial for localhost->127.0.0.1, got {priv_events}"
 
-            # An explicit private-CIDR allow rule overrides block_private=True for that
-            # specific target while keeping other private ranges blocked.
+            # Pinning the domain's resolved IP via resolved_in permits only that
+            # specific loopback target while keeping other private ranges blocked.
             await policy_sandbox.network.update(
                 NetworkPolicy(
-                    [
-                        Egress.allow("127.0.0.1/32", "localhost", ports=target_port),
-                        *initial_policy().ingress,
-                    ],
-                    default_egress=RuleAction.DENY,
-                    default_ingress=RuleAction.DENY,
-                    block_private=True,
+                    Egress.allow("localhost", resolved_in="127.0.0.1/32", ports=target_port),
+                    *initial_policy().ingress,
                 )
             )
             override_res = await policy_sandbox.execute(
@@ -204,16 +196,11 @@ class TestNetworkPolicyVM:
         try:
             # Controlled host-side HTTP server resolved via FakeIP DNS ("localhost"
             # -> 198.18.x.y -> host 127.0.0.1) keeps CI deterministic and offline-safe.
-            # Host loopback requires an explicit loopback CIDR allow rule even when
-            # block_private=False.
+            # resolved_in pins localhost to 127.0.0.1/32 without opening raw IP egress.
             await policy_sandbox.network.update(
                 NetworkPolicy(
-                    [
-                        Egress.allow("localhost", "127.0.0.1/32", ports=allowed_port),
-                        *initial_policy().ingress,
-                    ],
-                    default_ingress=RuleAction.DENY,
-                    block_private=False,
+                    Egress.allow("localhost", resolved_in="127.0.0.1/32", ports=allowed_port),
+                    *initial_policy().ingress,
                 )
             )
             dns_res = await policy_sandbox.execute(
@@ -254,15 +241,13 @@ class TestNetworkPolicyVM:
     async def test_full_policy_blocks_host_loopback(self, policy_sandbox, host_http_server):
         target_port = host_http_server.server_port
         try:
-            # Even under NetworkPolicy.FULL (default_egress=ALLOW, block_private=False),
+            # Even when PUBLIC and LAN are allowed with inspect_sni=False,
             # host loopback (127.0.0.1 via localhost) must remain blocked unless an
-            # explicit loopback CIDR allow rule permits it.
+            # explicit loopback CIDR or resolved_in rule permits it.
             await policy_sandbox.network.update(
                 NetworkPolicy(
-                    initial_policy().ingress,
-                    default_egress=RuleAction.ALLOW,
-                    default_ingress=RuleAction.DENY,
-                    block_private=False,
+                    Egress.allow(PUBLIC, LAN),
+                    *initial_policy().ingress,
                     inspect_sni=False,
                 )
             )
@@ -278,24 +263,19 @@ class TestNetworkPolicyVM:
             assert any(
                 not e.allowed and e.direction == "egress" and "loopback" in e.reason.lower()
                 for e in events
-            ), f"expected loopback denial under FULL policy, got {events}"
+            ), f"expected loopback denial under PUBLIC+LAN policy, got {events}"
         finally:
             await policy_sandbox.network.update(initial_policy())
 
     @pytest.mark.asyncio
     async def test_http_host_domain_fronting_blocked(self, policy_sandbox, host_port80_server):
         try:
-            # Put the domain allow rule BEFORE the explicit loopback CIDR allow rule so
-            # L7 HTTP Host inspection runs before dialing 127.0.0.1.
+            # resolved_in pins localhost to 127.0.0.1/32 while keeping L7 HTTP Host
+            # inspection active before dialing 127.0.0.1.
             await policy_sandbox.network.update(
                 NetworkPolicy(
-                    [
-                        Egress.allow("localhost", ports=80),
-                        Egress.allow("127.0.0.1/32", ports=80),
-                        *initial_policy().ingress,
-                    ],
-                    default_ingress=RuleAction.DENY,
-                    block_private=False,
+                    Egress.allow("localhost", resolved_in="127.0.0.1/32", ports=80),
+                    *initial_policy().ingress,
                 )
             )
             dns_res = await policy_sandbox.execute(
@@ -365,7 +345,7 @@ class TestNetworkPolicyVM:
 
     @pytest.mark.asyncio
     async def test_ingress_firewall_and_dynamic_forwards_lifecycle(self, policy_sandbox):
-        bindings = await policy_sandbox.network.forwards.list()
+        bindings = await policy_sandbox.port_forwards.list()
         boot_web = next(b for b in bindings if b.id == "boot-web")
         assert boot_web.host_port > 0
 
@@ -390,7 +370,7 @@ class TestNetworkPolicyVM:
             assert sock.recv(1024).strip() == b"guest-ingress-ok"
 
         # Dynamically open a scoped host->guest Forward and verify it closes on exit.
-        async with policy_sandbox.network.forwards.add(
+        async with policy_sandbox.port_forwards.add(
             Forward(Host(0), Guest(GUEST_INGRESS_PORT), id="dyn-web")
         ) as dyn_binding:
             assert dyn_binding.host_port > 0
@@ -407,11 +387,9 @@ class TestNetworkPolicyVM:
             # Swap policy to deny example.com while allowing iana.org and scoped ingress.
             await policy_sandbox.network.update(
                 NetworkPolicy(
-                    [
-                        Egress.allow("iana.org", ports=80),
-                        Ingress.allow("127.0.0.1/32", ports=GUEST_INGRESS_PORT),
-                    ],
-                    default_ingress=RuleAction.DENY,
+                    Egress.allow("iana.org", ports=80),
+                    Ingress.allow("127.0.0.1/32", ports=GUEST_INGRESS_PORT),
+                    Ingress.deny(ports=GUEST_INGRESS_PORT),
                 )
             )
             blocked = await policy_sandbox.execute(
@@ -419,8 +397,8 @@ class TestNetworkPolicyVM:
             )
             assert blocked.exit_code != 0
 
-            # Replace boot-web forward dynamically via forwards API and verify traffic flows.
-            async with policy_sandbox.network.forwards.add(
+            # Replace boot-web forward dynamically via port_forwards API and verify traffic flows.
+            async with policy_sandbox.port_forwards.add(
                 Forward(Host(0), Guest(GUEST_INGRESS_PORT), id="hot-web")
             ) as hot_web:
                 with socket.create_connection(("127.0.0.1", hot_web.host_port), timeout=5) as sock:

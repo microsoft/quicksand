@@ -20,7 +20,6 @@ from quicksand import (
     Ingress,
     Mount,
     NetworkPolicy,
-    RuleAction,
     Sandbox,
 )
 
@@ -89,11 +88,9 @@ def policy_mount_dir(integration_tmp_dir: Path) -> Path:
 
 def initial_policy() -> NetworkPolicy:
     return NetworkPolicy(
-        [
-            Egress.allow("example.com", ports=[80, 443]),
-            Ingress.allow("127.0.0.1/32", ports=GUEST_INGRESS_PORT),
-        ],
-        default_ingress=RuleAction.DENY,
+        Egress.allow("example.com", ports=[80, 443]),
+        Ingress.allow("127.0.0.1/32", ports=GUEST_INGRESS_PORT),
+        Ingress.deny(ports=GUEST_INGRESS_PORT),
     )
 
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 import pytest_asyncio
-from quicksand import OS, Mount, NetworkPolicy, Sandbox, get_platform_config
+from quicksand import OS, Mount, Sandbox, get_platform_config
 
 from tests.conftest import has_qemu
 from tests.integration.conftest import _skip_or_fail_live, get_vm_type
@@ -38,7 +38,6 @@ async def shared_sandbox(real_image, real_kernel, integration_tmp_dir):
             Mount(str(dir1), "/mnt/one"),
             Mount(str(dir2), "/mnt/two"),
         ],
-        network=NetworkPolicy.FULL,
     )
     await sandbox.start()
     try:

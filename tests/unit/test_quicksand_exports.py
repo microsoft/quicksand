@@ -13,19 +13,25 @@ class TestQuicksandExports:
         assert quicksand.Sandbox is not None
         assert quicksand.SandboxConfig is not None
         assert quicksand.Mount is not None
+        assert quicksand.MountHandle is not None
+        assert quicksand.MountController is not None
         assert quicksand.ExecuteResult is not None
         assert quicksand.NetworkController is not None
         assert quicksand.EgressController is not None
         assert quicksand.IngressController is not None
-        assert quicksand.ForwardsController is not None
+        assert quicksand.PortForwardsController is not None
         assert quicksand.NetworkPolicy is not None
         assert quicksand.NetworkRule is not None
+        assert quicksand.NetworkTarget is not None
+        assert quicksand.PUBLIC is quicksand.NetworkTarget.PUBLIC
+        assert quicksand.LAN is quicksand.NetworkTarget.LAN
         assert quicksand.Egress is not None
         assert quicksand.Ingress is not None
         assert quicksand.ForwardBinding is not None
         assert quicksand.NetworkEvent is not None
         assert quicksand.RuleAction is not None
         assert quicksand.NetworkProtocol is not None
+        assert not hasattr(quicksand, "ForwardsController")
         assert not hasattr(quicksand, "NetworkMode")
         assert not hasattr(quicksand, "EgressRule")
         assert not hasattr(quicksand, "IngressRule")

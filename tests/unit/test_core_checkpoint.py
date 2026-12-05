@@ -185,7 +185,7 @@ class TestValidateSave:
 
     def test_save_version_8_and_v7_network_mode_migration(self, tmp_dir):
         """New saves use version 8 while legacy v7 manifests still migrate network_mode."""
-        from quicksand_core._types import NetworkPolicy
+        from quicksand_core import LAN, PUBLIC, Egress, NetworkPolicy
         from quicksand_core.qemu import save as save_mod
 
         assert SAVE_VERSION == 8
@@ -207,9 +207,10 @@ class TestValidateSave:
 
         v7_manifest = ImageResolver().validate_save(v7_dir)
         assert v7_manifest.version == 7
-        assert v7_manifest.config.network == NetworkPolicy.NONE
+        assert v7_manifest.config.network is False
 
         # v8 save with config.network validates with policy intact.
+        full_policy = NetworkPolicy(Egress.allow(PUBLIC, LAN), inspect_sni=False)
         v8_dir = tmp_dir / "v8-save"
         v8_dir.mkdir()
         (v8_dir / "manifest.json").write_text(
@@ -218,7 +219,7 @@ class TestValidateSave:
                     "version": 8,
                     "config": {
                         "image": "test",
-                        "network": NetworkPolicy.FULL.model_dump(mode="json"),
+                        "network": full_policy.model_dump(mode="json"),
                     },
                 }
             )
@@ -228,7 +229,7 @@ class TestValidateSave:
 
         v8_manifest = ImageResolver().validate_save(v8_dir)
         assert v8_manifest.version == 8
-        assert v8_manifest.config.network == NetworkPolicy.FULL
+        assert v8_manifest.config.network == full_policy
 
 
 class TestSandboxSaveMethod:
