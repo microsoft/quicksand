@@ -125,14 +125,10 @@ def _serialize_policy(policy: NetworkPolicy, *, generation: int = 0) -> dict[str
             "ports": list(r.ports),
             "protocol": r.protocol.value,
         }
-        if r.targets:
-            rule_dict["targets"] = [t.value for t in r.targets]
         if r.domains:
             rule_dict["domains"] = list(r.domains)
         if r.cidrs:
-            rule_dict["cidrs"] = list(r.cidrs)
-        if r.resolved_in:
-            rule_dict["resolved_in"] = list(r.resolved_in)
+            rule_dict["cidrs"] = [c.value if isinstance(c, NetworkTarget) else c for c in r.cidrs]
         egress_wire.append(rule_dict)
 
     payload: dict[str, Any] = {
@@ -160,10 +156,8 @@ def _deserialize_policy(raw: dict[str, Any]) -> NetworkPolicy:
     egress_rules = [
         Egress(
             action=RuleAction(item.get("action") or "allow"),
-            targets=tuple(NetworkTarget(t) for t in (item.get("targets") or ())),
             domains=item.get("domains") or (),
             cidrs=item.get("cidrs") or (),
-            resolved_in=item.get("resolved_in") or (),
             ports=item.get("ports") or (),
             protocol=NetworkProtocol(item.get("protocol") or "any"),
         )

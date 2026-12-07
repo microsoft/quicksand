@@ -230,17 +230,16 @@ def _resolve_network(
         return False
 
     rules: list[NetworkRule] = []
-    if egress_specs:
-        targets: list[str | NetworkTarget] = []
-        for raw in egress_specs:
-            norm = raw.strip().lower()
-            if norm == "public":
-                targets.append(PUBLIC)
-            elif norm == "lan":
-                targets.append(LAN)
-            else:
-                targets.append(raw)
-        rules.append(Egress.allow(*targets))
+    for raw in egress_specs:
+        norm = raw.strip().lower()
+        target: str | NetworkTarget
+        if norm == "public":
+            target = PUBLIC
+        elif norm == "lan":
+            target = LAN
+        else:
+            target = raw
+        rules.append(Egress.allow(target))
     if ingress_specs:
         rules.append(Ingress.allow(*ingress_specs))
         rules.append(Ingress.deny())

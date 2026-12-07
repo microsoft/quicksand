@@ -95,7 +95,7 @@ class TestNetworkDefault:
             #    via scoped egress controller proves the guest TCP/DNS path through
             #    quicksand-net is live and healthy.
             async with shared_sandbox.network.egress.allow(
-                "localhost", resolved_in="127.0.0.1/32", ports=port
+                "localhost", cidrs="127.0.0.1/32", ports=port
             ):
                 ok_res = await shared_sandbox.execute(
                     f'{_FETCH} {_RESOLVE_FAKE_IP} ip=$(resolve_fake_ip localhost) && fetch "http://$ip:{port}/"',

@@ -73,10 +73,21 @@ class TestPolicyValidation:
     """Validation and normalization of Egress, Ingress, Forward, and NetworkPolicy."""
 
     def test_egress_allow_deny_auto_classifies_domains_and_cidrs(self):
-        rule = Egress.allow(
+        dom_rule = Egress.allow(
             "  Example.COM. ",
             "*.GitHub.COM",
             "*",
+            ports=[80, 443],
+            protocol=NetworkProtocol.TCP,
+        )
+        assert dom_rule.kind == "egress"
+        assert dom_rule.action is RuleAction.ALLOW
+        assert dom_rule.domains == ("example.com", "*.github.com", "*")
+        assert dom_rule.cidrs == ()
+        assert dom_rule.ports == (80, 443)
+        assert dom_rule.protocol is NetworkProtocol.TCP
+
+        cidr_rule = Egress.allow(
             "1.1.1.1",
             "2001:db8::1",
             "10.20.0.5/16",
@@ -85,64 +96,133 @@ class TestPolicyValidation:
             ports=[80, 443],
             protocol=NetworkProtocol.TCP,
         )
-        assert rule.kind == "egress"
-        assert rule.action is RuleAction.ALLOW
-        assert rule.domains == ("example.com", "*.github.com", "*")
-        assert rule.cidrs == (
+        assert cidr_rule.domains == ()
+        assert cidr_rule.cidrs == (
             "1.1.1.1/32",
             "2001:db8::1/128",
             "10.20.0.0/16",
             "127.0.0.1/32",
             "10.0.0.0/8",
         )
-        assert rule.ports == (80, 443)
-        assert rule.protocol is NetworkProtocol.TCP
 
-        denied = Egress.deny("evil.example", "192.0.2.0/24", ports=443)
-        assert denied.action is RuleAction.DENY
-        assert denied.domains == ("evil.example",)
-        assert denied.cidrs == ("192.0.2.0/24",)
-        assert denied.ports == (443,)
+        # Positional arguments cannot mix domains with CIDRs/targets.
+        with pytest.raises(ValueError, match="Cannot mix domains and CIDRs/targets"):
+            Egress.allow("example.com", "192.0.2.0/24")
+        with pytest.raises(ValueError, match="Cannot mix domains and CIDRs/targets"):
+            Egress.allow("example.com", PUBLIC)
+        with pytest.raises(ValueError, match="Cannot mix domains and CIDRs/targets"):
+            Egress.deny("evil.example", "192.0.2.0/24", ports=443)
 
-    def test_egress_targets_literal_hostname_isolation_and_resolved_in(self):
+        denied_dom = Egress.deny("evil.example", ports=443)
+        assert denied_dom.action is RuleAction.DENY
+        assert denied_dom.domains == ("evil.example",)
+        assert denied_dom.cidrs == ()
+        assert denied_dom.ports == (443,)
+
+        denied_cidr = Egress.deny("192.0.2.0/24", ports=443)
+        assert denied_cidr.action is RuleAction.DENY
+        assert denied_cidr.domains == ()
+        assert denied_cidr.cidrs == ("192.0.2.0/24",)
+        assert denied_cidr.ports == (443,)
+
+    def test_egress_cidrs_targets_literal_hostname_isolation_and_and_semantics(self):
         pub_lan = Egress.allow(PUBLIC, LAN, ports=443)
-        assert pub_lan.targets == (NetworkTarget.PUBLIC, NetworkTarget.LAN)
         assert pub_lan.domains == ()
-        assert pub_lan.cidrs == ()
+        assert pub_lan.cidrs == (NetworkTarget.PUBLIC, NetworkTarget.LAN)
         assert pub_lan.ports == (443,)
+        assert pub_lan == Egress.allow(cidrs=[PUBLIC, LAN], ports=443)
 
         # Plain strings "public" and "lan" remain hostnames and do not collide with PUBLIC/LAN.
         hostnames = Egress.allow("public", "lan", ports=80)
-        assert hostnames.targets == ()
         assert hostnames.domains == ("public", "lan")
+        assert hostnames.cidrs == ()
 
-        # resolved_in pins internal domains to explicit CIDRs (single str or sequence).
-        pinned_one = Egress.allow("git.corp.local", resolved_in="10.24.0.5/16", ports=443)
+        # Pure AND: domains + cidrs constrains where the domain may resolve (CIDR or target).
+        pinned_one = Egress.allow("git.corp.local", cidrs="10.24.0.5/16", ports=443)
         assert pinned_one.domains == ("git.corp.local",)
-        assert pinned_one.resolved_in == ("10.24.0.0/16",)
+        assert pinned_one.cidrs == ("10.24.0.0/16",)
+        assert pinned_one == Egress.allow(domains="git.corp.local", cidrs="10.24.0.0/16", ports=443)
+
+        pinned_lan = Egress.allow("git.corp.local", cidrs=LAN, ports=443)
+        assert pinned_lan.domains == ("git.corp.local",)
+        assert pinned_lan.cidrs == (NetworkTarget.LAN,)
 
         pinned_many = Egress.allow(
             "*.corp.local",
-            resolved_in=["10.24.0.0/16", "192.168.10.5"],
+            cidrs=[PUBLIC, LAN, "10.24.0.0/16", "192.168.10.5"],
             ports=[80, 443],
         )
-        assert pinned_many.resolved_in == ("10.24.0.0/16", "192.168.10.5/32")
+        assert pinned_many.cidrs == (
+            NetworkTarget.PUBLIC,
+            NetworkTarget.LAN,
+            "10.24.0.0/16",
+            "192.168.10.5/32",
+        )
 
-        # Invalid resolved_in combinations fail validation.
-        with pytest.raises(ValidationError, match=r"only valid on Egress\.allow"):
+        # Bare string/NetworkTarget coercion on direct constructor (never char-iterated).
+        assert Egress(domains="pypi.org", cidrs=PUBLIC) == Egress.allow("pypi.org", cidrs=PUBLIC)
+        assert Egress(cidrs="10.0.0.0/8") == Egress.allow("10.0.0.0/8")
+
+        # Invalid combinations fail validation.
+        with pytest.raises(ValidationError, match=r"Egress\.deny cannot combine domains and cidrs"):
+            Egress.deny("git.corp.local", cidrs="10.24.0.0/16")
+        with pytest.raises(ValidationError, match=r"Egress\.deny cannot combine domains and cidrs"):
             Egress(
                 action=RuleAction.DENY,
                 domains=["git.corp.local"],
-                resolved_in=["10.24.0.0/16"],
+                cidrs=[LAN],
             )
-        with pytest.raises(ValidationError, match="at least one domain"):
-            Egress(action=RuleAction.ALLOW, targets=[PUBLIC], resolved_in=["10.24.0.0/16"])
-        with pytest.raises(ValidationError, match="cannot be combined with targets or CIDRs"):
-            Egress.allow(PUBLIC, "git.corp.local", resolved_in="10.24.0.0/16")
-        with pytest.raises(ValidationError, match="cannot be combined with targets or CIDRs"):
-            Egress.allow("10.24.0.0/16", "git.corp.local", resolved_in="10.24.0.0/16")
+        with pytest.raises(ValidationError, match="belongs in cidrs="):
+            Egress.allow(domains=PUBLIC)
+        with pytest.raises(ValidationError, match="belongs in cidrs="):
+            Egress(domains=[PUBLIC])
         with pytest.raises(ValidationError):
-            Egress.allow("git.corp.local", resolved_in="not-a-cidr")
+            Egress.allow("git.corp.local", cidrs="not-a-cidr")
+        with pytest.raises(ValidationError):
+            Egress.model_validate({"domains": ["git.corp.local"], "resolved_in": ["10.0.0.0/8"]})
+        with pytest.raises(ValidationError):
+            Egress.model_validate({"targets": ["public"]})
+        # Non-Sequence iterables (dict/set/bytes/memoryview/int) fail with ValidationError.
+        bad_vals: tuple[Any, ...] = (
+            {"a.com": 1},
+            {"a.com", "b.com"},
+            b"a.com",
+            memoryview(b"a.com"),
+            123,
+        )
+        for bad_val in bad_vals:
+            with pytest.raises(ValidationError):
+                Egress.allow(domains=bad_val)
+            with pytest.raises(ValidationError):
+                Egress.allow("a.com", domains=bad_val)
+            with pytest.raises(ValidationError):
+                Egress.allow(cidrs=bad_val)
+            with pytest.raises(ValidationError):
+                Egress(domains=bad_val)
+            with pytest.raises(ValidationError):
+                Egress(cidrs=bad_val)
+        bad_ports_list: tuple[Any, ...] = (
+            {443: 1},
+            {80, 443},
+            b"ab",
+            memoryview(b"ab"),
+            "443",
+            True,
+        )
+        for bad_ports in bad_ports_list:
+            with pytest.raises(ValidationError):
+                Egress.allow("a.com", ports=bad_ports)
+            with pytest.raises(ValidationError):
+                Egress(domains="a.com", ports=bad_ports)
+            with pytest.raises(ValidationError):
+                Ingress.allow("127.0.0.1/32", ports=bad_ports)
+            with pytest.raises(ValidationError):
+                Ingress(ports=bad_ports)
+        bad_bytes: Any = b"127.0.0.1/32"
+        with pytest.raises(ValidationError):
+            Ingress(cidrs=bad_bytes)
+        with pytest.raises(ValidationError):
+            Ingress(cidrs=[PUBLIC])
 
     def test_ingress_allow_deny_pure_firewall_rules(self):
         rule = Ingress.allow("127.0.0.1", "10.0.0.5/24", ports=[8080, 8443], protocol="tcp")
@@ -191,7 +271,7 @@ class TestPolicyValidation:
                 NetworkPolicy.model_validate({removed: True})
 
     def test_egress_requires_selector_and_validates_inputs(self):
-        with pytest.raises(ValidationError, match="at least one target, domain, or CIDR"):
+        with pytest.raises(ValidationError, match="at least one domain or CIDR/target"):
             Egress(ports=[443])
 
         for bad_domain in (
@@ -292,20 +372,21 @@ class TestPolicyValidation:
     def test_network_policy_container_forms_and_json_roundtrip(self):
         e1 = Egress.allow("pypi.org", ports=443)
         e_pub = Egress.allow(PUBLIC, LAN)
-        e_pin = Egress.allow("git.corp.local", resolved_in="10.24.0.0/16", ports=443)
+        e_pin = Egress.allow("git.corp.local", cidrs="10.24.0.0/16", ports=443)
+        e_lan_pin = Egress.allow("db.corp.local", cidrs=LAN, ports=5432)
         i1 = Ingress.allow("127.0.0.1/32", ports=8000)
         e2 = Egress.deny("bad.example")
 
-        p_list = NetworkPolicy([e1, e_pub, e_pin, i1, e2])
-        p_varargs = NetworkPolicy(e1, e_pub, e_pin, i1, e2)
-        p_kw = NetworkPolicy(rules=[e1, e_pub, e_pin, i1, e2])
+        p_list = NetworkPolicy([e1, e_pub, e_pin, e_lan_pin, i1, e2])
+        p_varargs = NetworkPolicy(e1, e_pub, e_pin, e_lan_pin, i1, e2)
+        p_kw = NetworkPolicy(rules=[e1, e_pub, e_pin, e_lan_pin, i1, e2])
         assert p_list == p_varargs == p_kw
-        assert len(p_list) == 5
-        assert list(p_list) == [e1, e_pub, e_pin, i1, e2]
+        assert len(p_list) == 6
+        assert list(p_list) == [e1, e_pub, e_pin, e_lan_pin, i1, e2]
         assert p_list[0] == e1
-        assert p_list[3:] == (i1, e2)
+        assert p_list[4:] == (i1, e2)
         assert i1 in p_list
-        assert p_list.egress == (e1, e_pub, e_pin, e2)
+        assert p_list.egress == (e1, e_pub, e_pin, e_lan_pin, e2)
         assert p_list.ingress == (i1,)
         assert list(NetworkPolicy(e1)) == [e1]
         assert bool(NetworkPolicy()) is True
@@ -313,7 +394,7 @@ class TestPolicyValidation:
         with pytest.raises(TypeError, match="both positionally and by keyword"):
             NetworkPolicy([e1], rules=[e2])  # ty: ignore[no-matching-overload]
 
-        # JSON roundtrip preserves discriminated union ordering, targets, and resolved_in.
+        # JSON roundtrip preserves discriminated union ordering, targets, and domain+cidrs.
         restored = NetworkPolicy.model_validate_json(p_list.model_dump_json())
         assert restored == p_list
 
@@ -589,7 +670,8 @@ class TestWireSerializationAndSMB:
             [
                 Egress.allow("pypi.org", ports=443, protocol=NetworkProtocol.TCP),
                 Egress.allow(PUBLIC, LAN),
-                Egress.allow("git.corp.local", resolved_in="10.24.0.0/16", ports=443),
+                Egress.allow("git.corp.local", cidrs="10.24.0.0/16", ports=443),
+                Egress.allow("db.corp.local", cidrs=LAN, ports=5432),
                 Ingress.deny("203.0.113.0/24", ports=8080, protocol=NetworkProtocol.TCP),
             ],
             nat64_prefixes=["2606:4700:6464::1/96"],
@@ -608,15 +690,22 @@ class TestWireSerializationAndSMB:
                 },
                 {
                     "action": "allow",
-                    "targets": ["public", "lan"],
+                    "cidrs": ["public", "lan"],
                     "ports": [],
                     "protocol": "any",
                 },
                 {
                     "action": "allow",
                     "domains": ["git.corp.local"],
-                    "resolved_in": ["10.24.0.0/16"],
+                    "cidrs": ["10.24.0.0/16"],
                     "ports": [443],
+                    "protocol": "any",
+                },
+                {
+                    "action": "allow",
+                    "domains": ["db.corp.local"],
+                    "cidrs": ["lan"],
+                    "ports": [5432],
                     "protocol": "any",
                 },
             ],
@@ -796,13 +885,13 @@ class TestNetworkControllerV2:
             monkeypatch.setattr(type(sb._process_manager), "is_running", property(lambda _s: True))
 
             # 1. Egress await prepends rule at index 0 (highest precedence),
-            #    including PUBLIC and resolved_in.
+            #    including PUBLIC and domain+cidrs pinning.
             r_pypi = await sb.network.egress.allow("pypi.org", ports=443)
             assert (await sb.network.egress.list())[0] == r_pypi
             assert (await sb.network.egress.list())[1] == Egress.allow("initial.example", ports=443)
 
             async with sb.network.egress.allow(
-                "git.corp.local", resolved_in="10.24.0.0/16", ports=443
+                "git.corp.local", cidrs="10.24.0.0/16", ports=443
             ) as r_corp:
                 assert (await sb.network.egress.list())[0] == r_corp
             assert r_corp not in await sb.network.egress.list()

@@ -58,19 +58,23 @@ def test_parse_host_to_guest_rejects(spec):
         (["--egress", "public", "ubuntu"], NetworkPolicy(Egress.allow(PUBLIC))),
         (
             ["--egress", "public", "--egress", "lan", "ubuntu"],
-            NetworkPolicy(Egress.allow(PUBLIC, LAN)),
+            NetworkPolicy(Egress.allow(PUBLIC), Egress.allow(LAN)),
         ),
         (
             ["--egress", "PUBLIC", "--egress", "LAN", "ubuntu"],
-            NetworkPolicy(Egress.allow(PUBLIC, LAN)),
+            NetworkPolicy(Egress.allow(PUBLIC), Egress.allow(LAN)),
         ),
         (
             ["--egress", "pypi.org", "--egress", "*.pythonhosted.org", "ubuntu"],
-            NetworkPolicy(Egress.allow("pypi.org", "*.pythonhosted.org")),
+            NetworkPolicy(Egress.allow("pypi.org"), Egress.allow("*.pythonhosted.org")),
         ),
         (
             ["--egress", "198.51.100.0/24", "--egress", "2001:db8::/32", "ubuntu"],
-            NetworkPolicy(Egress.allow("198.51.100.0/24", "2001:db8::/32")),
+            NetworkPolicy(Egress.allow("198.51.100.0/24"), Egress.allow("2001:db8::/32")),
+        ),
+        (
+            ["--egress", "pypi.org", "--egress", "198.51.100.0/24", "ubuntu"],
+            NetworkPolicy(Egress.allow("pypi.org"), Egress.allow("198.51.100.0/24")),
         ),
         (
             ["--ingress", "127.0.0.1/32", "ubuntu"],

@@ -182,20 +182,16 @@ class EgressController:
     def allow(
         self,
         *items: str | NetworkTarget,
-        targets: Sequence[NetworkTarget] = (),
-        domains: Sequence[str] = (),
-        cidrs: Sequence[str] = (),
-        resolved_in: str | Sequence[str] = (),
+        domains: str | Sequence[str] = (),
+        cidrs: str | NetworkTarget | Sequence[str | NetworkTarget] = (),
         ports: int | Sequence[int] = (),
         protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
     ) -> _ScopedMutation[Egress, tuple[object, HostNetStack]]:
         """Allow outbound traffic matching *items* (supports ``await`` and ``async with``)."""
         rule = Egress.allow(
             *items,
-            targets=targets,
             domains=domains,
             cidrs=cidrs,
-            resolved_in=resolved_in,
             ports=ports,
             protocol=protocol,
         )
@@ -204,16 +200,14 @@ class EgressController:
     def deny(
         self,
         *items: str | NetworkTarget,
-        targets: Sequence[NetworkTarget] = (),
-        domains: Sequence[str] = (),
-        cidrs: Sequence[str] = (),
+        domains: str | Sequence[str] = (),
+        cidrs: str | NetworkTarget | Sequence[str | NetworkTarget] = (),
         ports: int | Sequence[int] = (),
         protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
     ) -> _ScopedMutation[Egress, tuple[object, HostNetStack]]:
         """Deny outbound traffic matching *items* (supports ``await`` and ``async with``)."""
         rule = Egress.deny(
             *items,
-            targets=targets,
             domains=domains,
             cidrs=cidrs,
             ports=ports,

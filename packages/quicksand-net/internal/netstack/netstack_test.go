@@ -424,7 +424,7 @@ func TestEndToEndDNSFakeIPPTRAndNonAddress(t *testing.T) {
 
 	// Switching to unrestricted PUBLIC+LAN policy enables TXT & MX over UDP/TCP.
 	if err := h.engine.ApplyPolicy(PolicyConfig{
-		Egress:     []EgressRule{{Targets: []string{"public", "lan"}, Action: "allow"}},
+		Egress:     []EgressRule{{CIDRs: []string{"public", "lan"}, Action: "allow"}},
 		InspectSNI: boolPtr(false),
 	}); err != nil {
 		t.Fatalf("ApplyPolicy PUBLIC+LAN: %v", err)
@@ -980,7 +980,7 @@ func TestControlServerAtomicStateRollbackAndAuth(t *testing.T) {
 	resp = controlReq(t, addr, token, http.MethodPut, "/state", StateUpdate{
 		Policy: PolicyConfig{
 			Generation: 2,
-			Egress:     []EgressRule{{Targets: []string{"public"}, Action: "allow"}},
+			Egress:     []EgressRule{{CIDRs: []string{"public"}, Action: "allow"}},
 		},
 		Forwards: &failedFwds,
 	})
@@ -1210,7 +1210,7 @@ func TestEndToEndUnallocatedFakeIPDeniedUnderFullPolicy(t *testing.T) {
 
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			Egress:     []EgressRule{{Targets: []string{"public", "lan"}, Action: "allow"}},
+			Egress:     []EgressRule{{CIDRs: []string{"public", "lan"}, Action: "allow"}},
 			InspectSNI: boolPtr(false),
 		},
 	}, EngineOptions{DialContext: dialer})
@@ -2697,7 +2697,7 @@ func TestReverseDNSRespectsEgressIPPolicy(t *testing.T) {
 
 	h := newTestHarness(t, Config{
 		Policy: PolicyConfig{
-			Egress: []EgressRule{{Targets: []string{"public"}, Action: "allow"}},
+			Egress: []EgressRule{{CIDRs: []string{"public"}, Action: "allow"}},
 		},
 	}, EngineOptions{Resolver: resolver})
 
@@ -2733,7 +2733,7 @@ func TestReverseDNSRespectsEgressIPPolicy(t *testing.T) {
 		Generation: 2,
 		Egress: []EgressRule{
 			{CIDRs: []string{"10.0.0.0/8"}, Action: "deny"},
-			{Targets: []string{"public", "lan"}, Action: "allow"},
+			{CIDRs: []string{"public", "lan"}, Action: "allow"},
 		},
 	}); err != nil {
 		t.Fatalf("ApplyPolicy PUBLIC+LAN with 10/8 deny: %v", err)

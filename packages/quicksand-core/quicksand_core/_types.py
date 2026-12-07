@@ -310,35 +310,67 @@ def _normalize_cidr(raw: str) -> str:
     return str(net)
 
 
-def _coerce_ports(ports: int | Sequence[int]) -> tuple[int, ...]:
-    if isinstance(ports, bool):
-        raise ValueError("Port must be an integer in 1..65535, not bool")
+def _normalize_egress_cidr(raw: NetworkTarget | str) -> NetworkTarget | str:
+    """Normalize an egress L3 selector (``PUBLIC``, ``LAN``, or IP/CIDR)."""
+    if isinstance(raw, NetworkTarget):
+        return raw
+    if not isinstance(raw, str):
+        raise ValueError(f"CIDR must be NetworkTarget or str, got {type(raw).__name__}")
+    s = raw.strip()
+    lower = s.lower()
+    if lower == NetworkTarget.PUBLIC.value:
+        return NetworkTarget.PUBLIC
+    if lower == NetworkTarget.LAN.value:
+        return NetworkTarget.LAN
+    return _normalize_cidr(s)
+
+
+_BYTES_LIKE = (bytes, bytearray, memoryview)
+
+
+def _coerce_ports(ports: object) -> Any:
     if isinstance(ports, int):
         return (ports,)
-    return tuple(ports)
+    if isinstance(ports, Sequence) and not isinstance(ports, (str, *_BYTES_LIKE)):
+        return tuple(ports)
+    return ports
 
 
-def _coerce_cidrs(cidrs: str | Sequence[str]) -> tuple[str, ...]:
-    if isinstance(cidrs, str):
-        return (cidrs,)
-    return tuple(cidrs)
+def _merge_domains_arg(positional: list[str], domains: object) -> Any:
+    if isinstance(domains, str):
+        return (*positional, domains)
+    if isinstance(domains, Sequence) and not isinstance(domains, _BYTES_LIKE):
+        return (*positional, *domains)
+    return domains
+
+
+def _merge_egress_cidrs_arg(
+    positional: list[NetworkTarget | str],
+    cidrs: object,
+) -> Any:
+    if isinstance(cidrs, (NetworkTarget, str)):
+        return (*positional, cidrs)
+    if isinstance(cidrs, Sequence) and not isinstance(cidrs, _BYTES_LIKE):
+        return (*positional, *cidrs)
+    return cidrs
 
 
 def _split_egress_items(
     items: Sequence[str | NetworkTarget],
-) -> tuple[list[NetworkTarget], list[str], list[str]]:
-    """Classify positional egress arguments into ``(targets, domains, cidrs)``.
+) -> tuple[list[str], list[NetworkTarget | str]]:
+    """Classify positional egress arguments into ``(domains, cidrs)``.
 
     :class:`NetworkTarget` members (``PUBLIC``, ``LAN``) are checked before
     ``str`` so plain strings like ``"public"`` or ``"lan"`` remain single-label
-    hostnames and never collide with built-in targets.
+    hostnames and never collide with built-in targets. Positional arguments
+    cannot mix domains with CIDRs/targets — pass ``cidrs=...`` to constrain
+    where domains may resolve, or use separate :class:`Egress` rules for OR.
     """
-    targets: list[NetworkTarget] = []
     domains: list[str] = []
-    cidrs: list[str] = []
+    cidrs: list[NetworkTarget | str] = []
     for raw in items:
         if isinstance(raw, NetworkTarget):
-            targets.append(raw)
+            cidrs.append(raw)
             continue
         if not isinstance(raw, str):
             raise TypeError(
@@ -357,11 +389,22 @@ def _split_egress_items(
             domains.append(raw)
         else:
             cidrs.append(raw)
-    return targets, domains, cidrs
+    if domains and cidrs:
+        raise ValueError(
+            "Cannot mix domains and CIDRs/targets as positional arguments; "
+            "pass cidrs=... to restrict where domains may resolve, or use "
+            "separate Egress rules to allow either."
+        )
+    return domains, cidrs
 
 
 class Egress(BaseModel):
     """Host-enforced outbound firewall rule evaluated top-to-bottom (first match wins).
+
+    Every field is an independent match axis: values within one field OR, while
+    different fields on the same rule AND (``domains`` AND ``cidrs`` AND
+    ``ports`` AND ``protocol``). Use separate rules in :class:`NetworkPolicy`
+    to OR across different selector kinds.
 
     Use :meth:`Egress.allow` and :meth:`Egress.deny` with built-in targets
     (:data:`PUBLIC`, :data:`LAN`), domain patterns, or IP/CIDRs::
@@ -370,13 +413,14 @@ class Egress(BaseModel):
         Egress.allow(PUBLIC, LAN)
         Egress.allow("pypi.org", "*.pythonhosted.org", ports=443)
         Egress.deny("internal.example.com")
-        Egress.allow("git.corp.local", resolved_in="10.24.0.0/16", ports=443)
+        Egress.allow("git.corp.local", cidrs="10.24.0.0/16", ports=443)
+        Egress.allow("git.corp.local", cidrs=LAN, ports=443)
         Egress.allow("10.0.0.0/8", ports=[80, 443], protocol="tcp")
 
-    Domain allow rules without ``resolved_in`` only permit resolution to public
-    IPs (preventing DNS-rebinding SSRF to private networks, cloud metadata, or
-    host loopback). Specify ``resolved_in`` to pin an internal domain to an
-    explicit IP/CIDR range while retaining TLS SNI / HTTP Host inspection.
+    Domain allow rules without explicit ``cidrs`` default to :data:`PUBLIC`
+    (preventing DNS-rebinding SSRF to private networks, cloud metadata, or
+    host loopback). Specify ``cidrs=`` alongside domains to pin where those
+    domains may resolve while retaining TLS SNI / HTTP Host inspection.
     CIDR-only allow rules authorize direct IP connections only and do not permit
     guest DNS resolution.
     """
@@ -385,10 +429,8 @@ class Egress(BaseModel):
 
     kind: Literal["egress"] = Field(default="egress", repr=False)
     action: RuleAction = RuleAction.ALLOW
-    targets: Sequence[NetworkTarget] = ()
     domains: Sequence[str] = ()
-    cidrs: Sequence[str] = ()
-    resolved_in: Sequence[str] = ()
+    cidrs: Sequence[NetworkTarget | str] = ()
     ports: Sequence[StrictInt] = ()
     protocol: NetworkProtocol = NetworkProtocol.ANY
 
@@ -396,21 +438,17 @@ class Egress(BaseModel):
     def allow(
         cls,
         *items: str | NetworkTarget,
-        targets: Sequence[NetworkTarget] = (),
-        domains: Sequence[str] = (),
-        cidrs: Sequence[str] = (),
-        resolved_in: str | Sequence[str] = (),
+        domains: str | Sequence[str] = (),
+        cidrs: str | NetworkTarget | Sequence[str | NetworkTarget] = (),
         ports: int | Sequence[int] = (),
         protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
     ) -> Egress:
         """Create an allow :class:`Egress` rule."""
-        item_targets, item_domains, item_cidrs = _split_egress_items(items)
+        item_domains, item_cidrs = _split_egress_items(items)
         return cls(
             action=RuleAction.ALLOW,
-            targets=(*item_targets, *targets),
-            domains=(*item_domains, *domains),
-            cidrs=(*item_cidrs, *cidrs),
-            resolved_in=_coerce_cidrs(resolved_in),
+            domains=_merge_domains_arg(item_domains, domains),
+            cidrs=_merge_egress_cidrs_arg(item_cidrs, cidrs),
             ports=_coerce_ports(ports),
             protocol=NetworkProtocol(protocol),
         )
@@ -419,42 +457,61 @@ class Egress(BaseModel):
     def deny(
         cls,
         *items: str | NetworkTarget,
-        targets: Sequence[NetworkTarget] = (),
-        domains: Sequence[str] = (),
-        cidrs: Sequence[str] = (),
+        domains: str | Sequence[str] = (),
+        cidrs: str | NetworkTarget | Sequence[str | NetworkTarget] = (),
         ports: int | Sequence[int] = (),
         protocol: NetworkProtocol | Literal["any", "tcp", "udp"] = NetworkProtocol.ANY,
     ) -> Egress:
         """Create a deny :class:`Egress` rule."""
-        item_targets, item_domains, item_cidrs = _split_egress_items(items)
+        item_domains, item_cidrs = _split_egress_items(items)
         return cls(
             action=RuleAction.DENY,
-            targets=(*item_targets, *targets),
-            domains=(*item_domains, *domains),
-            cidrs=(*item_cidrs, *cidrs),
+            domains=_merge_domains_arg(item_domains, domains),
+            cidrs=_merge_egress_cidrs_arg(item_cidrs, cidrs),
             ports=_coerce_ports(ports),
             protocol=NetworkProtocol(protocol),
         )
 
-    @field_validator("targets")
+    @field_validator("domains", mode="before")
     @classmethod
-    def _validate_targets(cls, v: Sequence[NetworkTarget]) -> tuple[NetworkTarget, ...]:
-        return tuple(NetworkTarget(item) for item in v)
+    def _coerce_domains_field(cls, v: object) -> object:
+        if isinstance(v, NetworkTarget):
+            raise ValueError("NetworkTarget (PUBLIC/LAN) belongs in cidrs=, not domains=")
+        if isinstance(v, _BYTES_LIKE):
+            raise ValueError("domains must be strings, not bytes")
+        if isinstance(v, str):
+            return (v,)
+        if isinstance(v, Sequence):
+            for item in v:
+                if isinstance(item, NetworkTarget):
+                    raise ValueError("NetworkTarget (PUBLIC/LAN) belongs in cidrs=, not domains=")
+        return v
 
     @field_validator("domains")
     @classmethod
     def _validate_domains(cls, v: Sequence[str]) -> tuple[str, ...]:
         return tuple(_normalize_domain_pattern(item) for item in v)
 
+    @field_validator("cidrs", mode="before")
+    @classmethod
+    def _coerce_cidrs_field(cls, v: object) -> object:
+        if isinstance(v, _BYTES_LIKE):
+            raise ValueError("cidrs must be NetworkTarget or CIDR strings, not bytes")
+        if isinstance(v, (NetworkTarget, str)):
+            return (v,)
+        return v
+
     @field_validator("cidrs")
     @classmethod
-    def _validate_cidrs(cls, v: Sequence[str]) -> tuple[str, ...]:
-        return tuple(_normalize_cidr(item) for item in v)
+    def _validate_cidrs(cls, v: Sequence[NetworkTarget | str]) -> tuple[NetworkTarget | str, ...]:
+        return tuple(_normalize_egress_cidr(item) for item in v)
 
-    @field_validator("resolved_in")
+    @field_validator("ports", mode="before")
     @classmethod
-    def _validate_resolved_in(cls, v: Sequence[str]) -> tuple[str, ...]:
-        return tuple(_normalize_cidr(item) for item in v)
+    def _reject_bytes_ports(cls, v: object) -> object:
+        if isinstance(v, (str, *_BYTES_LIKE)):
+            raise ValueError("ports must be a sequence of integers, not str or bytes")
+        return v
 
     @field_validator("ports")
     @classmethod
@@ -467,17 +524,13 @@ class Egress(BaseModel):
 
     @model_validator(mode="after")
     def _validate_selector(self) -> Egress:
-        if not self.targets and not self.domains and not self.cidrs:
-            raise ValueError("Egress rule must specify at least one target, domain, or CIDR")
-        if self.resolved_in:
-            if self.action is not RuleAction.ALLOW:
-                raise ValueError("resolved_in is only valid on Egress.allow(...) rules")
-            if not self.domains:
-                raise ValueError("resolved_in requires at least one domain selector")
-            if self.targets or self.cidrs:
-                raise ValueError(
-                    "resolved_in cannot be combined with targets or CIDRs in the same rule"
-                )
+        if not self.domains and not self.cidrs:
+            raise ValueError("Egress rule must specify at least one domain or CIDR/target")
+        if self.action is not RuleAction.ALLOW and self.domains and self.cidrs:
+            raise ValueError(
+                "Egress.deny cannot combine domains and cidrs; "
+                "deny the domain or the CIDR separately"
+            )
         return self
 
 
@@ -535,10 +588,32 @@ class Ingress(BaseModel):
             protocol=NetworkProtocol(protocol),
         )
 
+    @field_validator("cidrs", mode="before")
+    @classmethod
+    def _coerce_cidrs_field(cls, v: object) -> object:
+        if isinstance(v, NetworkTarget):
+            raise ValueError("Ingress cidrs only accept IP/CIDR strings, not NetworkTarget")
+        if isinstance(v, _BYTES_LIKE):
+            raise ValueError("Ingress cidrs must be CIDR strings, not bytes")
+        if isinstance(v, str):
+            return (v,)
+        if isinstance(v, Sequence):
+            for item in v:
+                if isinstance(item, NetworkTarget):
+                    raise ValueError("Ingress cidrs only accept IP/CIDR strings, not NetworkTarget")
+        return v
+
     @field_validator("cidrs")
     @classmethod
     def _validate_cidrs(cls, v: Sequence[str]) -> tuple[str, ...]:
         return tuple(_normalize_cidr(item) for item in v)
+
+    @field_validator("ports", mode="before")
+    @classmethod
+    def _reject_bytes_ports(cls, v: object) -> object:
+        if isinstance(v, (str, *_BYTES_LIKE)):
+            raise ValueError("ports must be a sequence of integers, not str or bytes")
+        return v
 
     @field_validator("ports")
     @classmethod
@@ -573,7 +648,7 @@ class NetworkPolicy(BaseModel):
       rules for strict source-CIDR allowlisting.
     - **Private, cloud-metadata (IMDS/WireServer), and host-loopback ranges are
       always protected** unless explicitly allowed via :data:`LAN`, a narrow
-      CIDR, or a domain rule's ``resolved_in`` range.
+      CIDR, or a domain rule with ``cidrs=``.
 
     Examples::
 
@@ -583,7 +658,7 @@ class NetworkPolicy(BaseModel):
         NetworkPolicy(
             Egress.deny("evil.example"),
             Egress.allow("pypi.org", "*.pythonhosted.org", ports=443),
-            Egress.allow("git.corp.local", resolved_in="10.24.0.0/16", ports=443),
+            Egress.allow("git.corp.local", cidrs="10.24.0.0/16", ports=443),
             Ingress.allow("10.0.0.0/8", ports=8000),
             Ingress.deny(ports=8000),
         )

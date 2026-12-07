@@ -167,11 +167,11 @@ class TestNetworkPolicyVM:
                 for e in priv_events
             ), f"expected loopback denial for localhost->127.0.0.1, got {priv_events}"
 
-            # Pinning the domain's resolved IP via resolved_in permits only that
+            # Pinning the domain's resolved IP via cidrs= permits only that
             # specific loopback target while keeping other private ranges blocked.
             await policy_sandbox.network.update(
                 NetworkPolicy(
-                    Egress.allow("localhost", resolved_in="127.0.0.1/32", ports=target_port),
+                    Egress.allow("localhost", cidrs="127.0.0.1/32", ports=target_port),
                     *initial_policy().ingress,
                 )
             )
@@ -212,10 +212,10 @@ class TestNetworkPolicyVM:
         try:
             # Controlled host-side HTTP server resolved via FakeIP DNS ("localhost"
             # -> 198.18.x.y -> host 127.0.0.1) keeps CI deterministic and offline-safe.
-            # resolved_in pins localhost to 127.0.0.1/32 without opening raw IP egress.
+            # cidrs= pins localhost to 127.0.0.1/32 without opening raw IP egress.
             await policy_sandbox.network.update(
                 NetworkPolicy(
-                    Egress.allow("localhost", resolved_in="127.0.0.1/32", ports=allowed_port),
+                    Egress.allow("localhost", cidrs="127.0.0.1/32", ports=allowed_port),
                     *initial_policy().ingress,
                 )
             )
@@ -259,7 +259,7 @@ class TestNetworkPolicyVM:
         try:
             # Even when PUBLIC and LAN are allowed with inspect_sni=False,
             # host loopback (127.0.0.1 via localhost) must remain blocked unless an
-            # explicit loopback CIDR or resolved_in rule permits it.
+            # explicit loopback CIDR or domain+cidrs rule permits it.
             await policy_sandbox.network.update(
                 NetworkPolicy(
                     Egress.allow(PUBLIC, LAN),
@@ -286,11 +286,11 @@ class TestNetworkPolicyVM:
     @pytest.mark.asyncio
     async def test_http_host_domain_fronting_blocked(self, policy_sandbox, host_port80_server):
         try:
-            # resolved_in pins localhost to 127.0.0.1/32 while keeping L7 HTTP Host
+            # cidrs= pins localhost to 127.0.0.1/32 while keeping L7 HTTP Host
             # inspection active before dialing 127.0.0.1.
             await policy_sandbox.network.update(
                 NetworkPolicy(
-                    Egress.allow("localhost", resolved_in="127.0.0.1/32", ports=80),
+                    Egress.allow("localhost", cidrs="127.0.0.1/32", ports=80),
                     *initial_policy().ingress,
                 )
             )

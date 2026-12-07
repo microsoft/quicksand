@@ -87,8 +87,8 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 // Unmatched outbound egress is always denied; unmatched inbound callers on
 // declared Forward(Host, Guest) listeners are always allowed. Private,
 // reserved, cloud-metadata, and host-loopback ranges are always protected
-// unless explicitly permitted via targets ("lan"), narrow CIDRs, or
-// domain resolved_in prefixes.
+// unless explicitly permitted via "lan", narrow CIDRs, or domain rules
+// constrained with cidrs.
 type PolicyConfig struct {
 	Generation    uint64        `json:"generation,omitempty"`
 	Egress        []EgressRule  `json:"egress,omitempty"`
@@ -98,14 +98,15 @@ type PolicyConfig struct {
 }
 
 // EgressRule matches outbound connections from the guest.
+// Values within one field OR; different fields on the same rule AND
+// (domains AND cidrs AND ports AND protocol). Domain allow rules with empty
+// cidrs default to "public".
 type EgressRule struct {
-	Action     string   `json:"action,omitempty"`      // "allow" (default) or "deny"
-	Targets    []string `json:"targets,omitempty"`     // built-in targets: "public", "lan"
-	Domains    []string `json:"domains,omitempty"`     // exact, "*.example.com", or "*"
-	CIDRs      []string `json:"cidrs,omitempty"`       // IP/CIDR prefixes
-	ResolvedIn []string `json:"resolved_in,omitempty"` // optional CIDR pin for allow domain rules
-	Ports      []int    `json:"ports,omitempty"`
-	Protocol   string   `json:"protocol,omitempty"` // "any" (default), "tcp", "udp"
+	Action   string   `json:"action,omitempty"`  // "allow" (default) or "deny"
+	Domains  []string `json:"domains,omitempty"` // exact, "*.example.com", or "*"
+	CIDRs    []string `json:"cidrs,omitempty"`   // "public", "lan", or IP/CIDR prefixes
+	Ports    []int    `json:"ports,omitempty"`
+	Protocol string   `json:"protocol,omitempty"` // "any" (default), "tcp", "udp"
 }
 
 // IngressRule matches inbound caller IPs reaching forwarded guest ports.
@@ -196,10 +197,8 @@ func (p PolicyConfig) clone() PolicyConfig {
 	if p.Egress != nil {
 		out.Egress = make([]EgressRule, len(p.Egress))
 		for i, r := range p.Egress {
-			r.Targets = append([]string(nil), r.Targets...)
 			r.Domains = append([]string(nil), r.Domains...)
 			r.CIDRs = append([]string(nil), r.CIDRs...)
-			r.ResolvedIn = append([]string(nil), r.ResolvedIn...)
 			r.Ports = append([]int(nil), r.Ports...)
 			out.Egress[i] = r
 		}
