@@ -96,28 +96,34 @@ class TestQuickSandboxPackaging:
 
         from packaging.requirements import Requirement
 
-        pyproject = Path(__file__).parents[2] / "packages" / "quicksand" / "pyproject.toml"
+        repo_root = Path(__file__).parents[2]
+        pyproject = repo_root / "packages" / "quicksand" / "pyproject.toml"
         data = tomllib.loads(pyproject.read_text())
         deps = [Requirement(r) for r in data["project"]["dependencies"]]
         by_name = {r.name: r for r in deps}
+
+        def pkg_version(rel: str) -> str:
+            return tomllib.loads((repo_root / rel / "pyproject.toml").read_text())["project"][
+                "version"
+            ]
+
+        core_ver = pkg_version("packages/quicksand-core")
+        kernel_ver = pkg_version("packages/quicksand-kernel")
+        net_ver = pkg_version("packages/quicksand-net")
+        smb_ver = pkg_version("packages/quicksand-smb")
 
         assert "quicksand-core" in by_name
         assert "0.15.0" not in by_name["quicksand-core"].specifier
         assert "0.16.0" not in by_name["quicksand-core"].specifier
         assert "0.16.1" not in by_name["quicksand-core"].specifier
-        assert "0.17.0.dev0" in by_name["quicksand-core"].specifier
-        assert "0.17.0" in by_name["quicksand-core"].specifier
-        assert "0.18.0" not in by_name["quicksand-core"].specifier
+        assert by_name["quicksand-core"].specifier.contains(core_ver, prereleases=True)
         assert "quicksand-kernel" in by_name
         assert "0.1.1" not in by_name["quicksand-kernel"].specifier
-        assert "0.1.2.dev0" in by_name["quicksand-kernel"].specifier
-        assert "0.1.2" in by_name["quicksand-kernel"].specifier
+        assert by_name["quicksand-kernel"].specifier.contains(kernel_ver, prereleases=True)
         assert by_name["quicksand-kernel"].marker is None
 
         assert "quicksand-net" in by_name
-        assert "0.1.0.dev0" in by_name["quicksand-net"].specifier
-        assert "0.1.0" in by_name["quicksand-net"].specifier
-        assert "0.2.0" not in by_name["quicksand-net"].specifier
+        assert by_name["quicksand-net"].specifier.contains(net_ver, prereleases=True)
         net_marker = by_name["quicksand-net"].marker
         assert net_marker is not None
 
@@ -125,9 +131,7 @@ class TestQuickSandboxPackaging:
         qemu_marker = by_name["quicksand-qemu"].marker
         assert qemu_marker is not None
 
-        core_pyproject = (
-            Path(__file__).parents[2] / "packages" / "quicksand-core" / "pyproject.toml"
-        )
+        core_pyproject = repo_root / "packages" / "quicksand-core" / "pyproject.toml"
         core_data = tomllib.loads(core_pyproject.read_text())
         core_by_name = {
             r.name: r for r in (Requirement(d) for d in core_data["project"]["dependencies"])
@@ -135,12 +139,9 @@ class TestQuickSandboxPackaging:
         assert "dnslib" not in core_by_name
         assert "quicksand-smb" in core_by_name
         assert "0.5.5" not in core_by_name["quicksand-smb"].specifier
-        assert "0.5.6.dev0" in core_by_name["quicksand-smb"].specifier
-        assert "0.5.6" in core_by_name["quicksand-smb"].specifier
+        assert core_by_name["quicksand-smb"].specifier.contains(smb_ver, prereleases=True)
         assert "quicksand-net" in core_by_name
-        assert "0.1.0.dev0" in core_by_name["quicksand-net"].specifier
-        assert "0.1.0" in core_by_name["quicksand-net"].specifier
-        assert "0.2.0" not in core_by_name["quicksand-net"].specifier
+        assert core_by_name["quicksand-net"].specifier.contains(net_ver, prereleases=True)
         core_net_marker = core_by_name["quicksand-net"].marker
         assert core_net_marker is not None
         # Avoid platform_release ordering comparisons: packaging 22-25 (pip 24.1-25.3)

@@ -1,41 +1,41 @@
 [project]
 name = "quick-sandbox"
-version = "0.16.0.dev0"
+version = "0.16.0"
 description = "A VM harness for AI agents that works on macOS, Linux, and Windows."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 dependencies = [
-    "quicksand-core>=0.17.0.dev0,<0.18.0",
-    "quicksand-kernel>=0.1.2.dev0,<0.2.0",
-    "quicksand-net>=0.1.0.dev0,<0.2.0; (sys_platform == 'darwin' and (platform_machine == 'arm64' or platform_machine == 'x86_64')) or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'ARM64'))",
+    "quicksand-core>=0.17.0,<0.18.0",
+    "quicksand-kernel>=0.2.0,<0.3.0",
+    "quicksand-net>=0.1.0,<0.2.0; (sys_platform == 'darwin' and (platform_machine == 'arm64' or platform_machine == 'x86_64')) or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'ARM64'))",
     "quicksand-qemu>=0.4.3; (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'ARM64'))",
 ]
 
 [project.optional-dependencies]
 # Backwards-compatibility extras (qemu, kernel, and net are included by default)
 qemu = ["quicksand-qemu>=0.4.3"]
-kernel = ["quicksand-kernel>=0.1.2.dev0,<0.2.0"]
-net = ["quicksand-net>=0.1.0.dev0,<0.2.0"]
-ubuntu = ["quicksand-ubuntu>=0.11.2.dev0"]
-alpine = ["quicksand-alpine>=0.11.2.dev0"]
-desktop = ["quicksand-alpine-desktop>=0.11.0.dev0"]
-alpine-desktop = ["quicksand-alpine-desktop>=0.11.0.dev0"]
-ubuntu-desktop = ["quicksand-ubuntu-desktop>=0.11.0.dev0"]
-agent = ["quicksand-agent>=0.6.0.dev0"]
-cua = ["quicksand-cua>=0.5.0.dev0"]
-dev = ["quicksand-image-tools>=0.8.1.dev0"]
+kernel = ["quicksand-kernel>=0.2.0,<0.3.0"]
+net = ["quicksand-net>=0.1.0,<0.2.0"]
+ubuntu = ["quicksand-ubuntu>=0.12.0"]
+alpine = ["quicksand-alpine>=0.12.0"]
+desktop = ["quicksand-alpine-desktop>=0.11.0"]
+alpine-desktop = ["quicksand-alpine-desktop>=0.11.0"]
+ubuntu-desktop = ["quicksand-ubuntu-desktop>=0.11.0"]
+agent = ["quicksand-agent>=0.6.0"]
+cua = ["quicksand-cua>=0.5.0"]
+dev = ["quicksand-image-tools>=0.9.0"]
 all = [
     "quicksand-qemu>=0.4.3",
-    "quicksand-net>=0.1.0.dev0,<0.2.0",
-    "quicksand-ubuntu>=0.11.2.dev0",
-    "quicksand-alpine>=0.11.2.dev0",
-    "quicksand-alpine-desktop>=0.11.0.dev0",
-    "quicksand-ubuntu-desktop>=0.11.0.dev0",
-    "quicksand-agent>=0.6.0.dev0",
-    "quicksand-cua>=0.5.0.dev0",
-    "quicksand-image-tools>=0.8.1.dev0",
-    "quicksand-kernel>=0.1.2.dev0,<0.2.0",
+    "quicksand-net>=0.1.0,<0.2.0",
+    "quicksand-ubuntu>=0.12.0",
+    "quicksand-alpine>=0.12.0",
+    "quicksand-alpine-desktop>=0.11.0",
+    "quicksand-ubuntu-desktop>=0.11.0",
+    "quicksand-agent>=0.6.0",
+    "quicksand-cua>=0.5.0",
+    "quicksand-image-tools>=0.9.0",
+    "quicksand-kernel>=0.2.0,<0.3.0",
 ]
 
 [project.scripts]
