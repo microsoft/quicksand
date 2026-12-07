@@ -689,7 +689,7 @@ wheels = [
 
 [[package]]
 name = "quick-sandbox"
-version = "0.16.0.dev0"
+version = "0.16.1.dev0"
 source = { editable = "packages/quicksand" }
 dependencies = [
     { name = "quicksand-core" },
@@ -777,7 +777,7 @@ provides-extras = ["qemu", "kernel", "net", "ubuntu", "alpine", "desktop", "alpi
 
 [[package]]
 name = "quicksand-agent"
-version = "0.6.0.dev0"
+version = "0.6.1.dev0"
 source = { editable = "packages/contrib/quicksand-agent" }
 dependencies = [
     { name = "quicksand-core" },
@@ -792,7 +792,7 @@ requires-dist = [
 
 [[package]]
 name = "quicksand-alpine"
-version = "0.11.2.dev0"
+version = "0.12.1.dev0"
 source = { editable = "packages/contrib/quicksand-alpine" }
 dependencies = [
     { name = "quicksand-core" },
@@ -815,7 +815,7 @@ dev = [{ name = "quicksand-image-tools", editable = "packages/dev/quicksand-imag
 
 [[package]]
 name = "quicksand-alpine-desktop"
-version = "0.11.0.dev0"
+version = "0.11.1.dev0"
 source = { editable = "packages/contrib/quicksand-alpine-desktop" }
 dependencies = [
     { name = "quicksand-core" },
@@ -835,7 +835,7 @@ source = { editable = "packages/dev/quicksand-build-tools" }
 
 [[package]]
 name = "quicksand-core"
-version = "0.17.0.dev0"
+version = "0.17.1.dev0"
 source = { editable = "packages/quicksand-core" }
 dependencies = [
     { name = "certifi" },
@@ -858,7 +858,7 @@ requires-dist = [
 
 [[package]]
 name = "quicksand-cua"
-version = "0.5.0.dev0"
+version = "0.5.1.dev0"
 source = { editable = "packages/contrib/quicksand-cua" }
 dependencies = [
     { name = "quicksand-core" },
@@ -873,7 +873,7 @@ requires-dist = [
 
 [[package]]
 name = "quicksand-image-tools"
-version = "0.8.1.dev0"
+version = "0.9.1.dev0"
 source = { editable = "packages/dev/quicksand-image-tools" }
 dependencies = [
     { name = "quicksand-core" },
@@ -884,7 +884,7 @@ requires-dist = [{ name = "quicksand-core", editable = "packages/quicksand-core"
 
 [[package]]
 name = "quicksand-kernel"
-version = "0.1.2.dev0"
+version = "0.2.1.dev0"
 source = { editable = "packages/quicksand-kernel" }
 dependencies = [
     { name = "quicksand-core" },
@@ -895,22 +895,22 @@ requires-dist = [{ name = "quicksand-core", editable = "packages/quicksand-core"
 
 [[package]]
 name = "quicksand-net"
-version = "0.1.0.dev0"
+version = "0.1.1.dev0"
 source = { editable = "packages/quicksand-net" }
 
 [[package]]
 name = "quicksand-qemu"
-version = "0.5.14.dev0"
+version = "0.6.1.dev0"
 source = { editable = "packages/quicksand-qemu" }
 
 [[package]]
 name = "quicksand-smb"
-version = "0.5.6.dev0"
+version = "0.6.1.dev0"
 source = { editable = "packages/quicksand-smb" }
 
 [[package]]
 name = "quicksand-ubuntu"
-version = "0.11.2.dev0"
+version = "0.12.1.dev0"
 source = { editable = "packages/contrib/quicksand-ubuntu" }
 dependencies = [
     { name = "quicksand-core" },
@@ -933,7 +933,7 @@ dev = [{ name = "quicksand-image-tools", editable = "packages/dev/quicksand-imag
 
 [[package]]
 name = "quicksand-ubuntu-desktop"
-version = "0.11.0.dev0"
+version = "0.11.1.dev0"
 source = { editable = "packages/contrib/quicksand-ubuntu-desktop" }
 dependencies = [
     { name = "quicksand-core" },

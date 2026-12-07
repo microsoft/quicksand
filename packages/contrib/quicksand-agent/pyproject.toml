@@ -1,11 +1,11 @@
 [project]
 name = "quicksand-agent"
-version = "0.6.0.dev0"
+version = "0.6.1.dev0"
 description = "Ubuntu 24.04 Python 3.12 agent sandbox for quicksand (backed by GHCR OCI image)"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-dependencies = ["quicksand-core>=0.16.1.dev0,<0.18.0", "quicksand-kernel>=0.1.1,<0.2.0"]
+dependencies = ["quicksand-core>=0.17.0,<0.18.0", "quicksand-kernel>=0.2.0,<0.3.0"]
 
 [build-system]
 requires = ["hatchling"]
