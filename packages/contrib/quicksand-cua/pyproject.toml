@@ -1,6 +1,6 @@
 [project]
 name = "quicksand-cua"
-version = "0.5.0"
+version = "0.5.1.dev0"
 description = "Ubuntu 24.04 browser automation (CUA) sandbox for quicksand (backed by GHCR OCI image)"
 readme = "README.md"
 requires-python = ">=3.11"

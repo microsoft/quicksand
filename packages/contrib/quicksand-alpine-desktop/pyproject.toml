@@ -1,6 +1,6 @@
 [project]
 name = "quicksand-alpine-desktop"
-version = "0.11.0"
+version = "0.11.1.dev0"
 description = "Alpine Linux 3.23 Xfce4 desktop sandbox for quicksand (backed by GHCR OCI image)"
 readme = "README.md"
 requires-python = ">=3.11"

@@ -1,6 +1,6 @@
 [project]
 name = "quicksand-agent"
-version = "0.6.0"
+version = "0.6.1.dev0"
 description = "Ubuntu 24.04 Python 3.12 agent sandbox for quicksand (backed by GHCR OCI image)"
 readme = "README.md"
 requires-python = ">=3.11"
