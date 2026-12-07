@@ -117,40 +117,64 @@ async with UbuntuSandbox(network=NetworkPolicy.public()) as sb:
 Share host directories into the VM at boot or on the fly.
 
 ```python
+from quicksand import Mount, UbuntuSandbox
+
 # At boot
-async with Sandbox(
-    image="ubuntu",
+async with UbuntuSandbox(
     mounts=[Mount("./workspace", "/mnt/workspace")],
 ) as sb:
     ...
 
-# Or dynamically on a running sandbox (persistent or scoped with `async with`)
-async with sb.mounts.mount("/tmp/data", "/mnt/data"):
-    await sb.execute("ls /mnt/data")
+    # Or dynamically on a running sandbox (persistent or scoped with `async with`)
+    async with sb.mounts.mount("/tmp/data", "/mnt/data"):
+        await sb.execute("ls /mnt/data")
 ```
 
 ### Configure networking
 
-Sandboxes boot with an isolated NIC and `NetworkPolicy.deny_all()` by default (blocking all outbound internet, LAN, and DNS while keeping CIFS mounts, declared `port_forwards`, and live `sb.network` updates working). Use the built-in presets `NetworkPolicy.public()` (public internet only), `NetworkPolicy.lan()` (RFC 1918 / ULA only), or `NetworkPolicy.allow_all()` (public + LAN, still blocking IMDS and host loopback), combine custom ordered `Egress` and `Ingress` firewall rules, or pass `network=False` to disable the VM virtual NIC completely (9p mounts only). Port forwards work in either direction (`port_forwards=` at boot, `sb.port_forwards` at runtime): `Forward(Host(...), Guest(...))` exposes a guest port on the host (TCP or UDP, including ephemeral `Host(0)`), and `Forward(Guest(...), Host(...))` exposes a host service inside the guest, even when the sandbox is otherwise offline.
+Sandboxes start with no outbound network access (`NetworkPolicy.deny_all()`). Opt in with a preset or domain/IP rules:
 
 ```python
-async with Sandbox(
-    image="ubuntu",
-    network=NetworkPolicy.public(),
+from quicksand import Egress, NetworkPolicy, UbuntuSandbox
+
+# Public internet only (blocks LAN, IMDS, and host loopback)
+async with UbuntuSandbox(network=NetworkPolicy.public()) as sb:
+    ...
+
+# Custom domain allowlist
+policy = NetworkPolicy(
+    Egress.allow("pypi.org", "files.pythonhosted.org", ports=443),
+)
+async with UbuntuSandbox(network=policy) as sb:
+    ...
+```
+
+Presets also include `lan()` and `allow_all()`, or pass `network=False` for no virtual NIC; update rules live via `sb.network`.
+
+Forward ports in either direction, even when outbound networking is blocked:
+
+```python
+from quicksand import Forward, Guest, Host, UbuntuSandbox
+
+async with UbuntuSandbox(
     port_forwards=[
         Forward(Host(8080), Guest(80)),    # host:8080 -> guest:80
-        Forward(Guest(3128), Host(8080)),  # guest 10.0.2.101:3128 -> host:8080
+        Forward(Guest(3128), Host(3128)),  # guest:3128 -> host:3128
     ],
 ) as sb:
     ...
 ```
+
+See [Network and Isolation](docs/user-guide/07-network-and-isolation.md) for ingress rules, runtime forwards, and CLI flags.
 
 ### Multiple Linux users
 
 Give multiple agents independent Linux user accounts in a single sandbox VM.
 
 ```python
-async with Sandbox(image="ubuntu") as sb:
+from quicksand import UbuntuSandbox
+
+async with UbuntuSandbox() as sb:
     alice = await sb.create_user("alice")
     bob = await sb.create_user("bob")
 
@@ -168,8 +192,11 @@ async with Sandbox(image="ubuntu") as sb:
 Save the VM's disk state to a directory. Load it later, even on a different machine.
 
 ```python
-await sb.execute("pip install numpy pandas")
-await sb.save("my-env")  # VM keeps running
+from quicksand import NetworkPolicy, Sandbox, UbuntuSandbox
+
+async with UbuntuSandbox(network=NetworkPolicy.public()) as sb:
+    await sb.execute("apt-get update && apt-get install -y python3-numpy")
+    await sb.save("my-env")  # VM keeps running
 
 # Load later
 async with Sandbox(image="my-env") as sb:
@@ -217,10 +244,10 @@ Sandbox(
     cpus=4,
     # Host directories shared into the VM at boot
     mounts=[Mount("/host", "/guest")],
-    # NetworkPolicy.deny_all() (default), public(), lan(), allow_all(), custom rules, or False (no NIC)
+    # NetworkPolicy preset/rules, or False for no NIC (default: deny_all)
     network=NetworkPolicy.public(),
-    # Forward TCP/UDP ports in either direction (host -> guest, guest -> host)
-    port_forwards=[Forward(Host(8080), Guest(80)), Forward(Guest(3128), Host(8080))],
+    # Forward ports (TCP/UDP host->guest, TCP guest->host)
+    port_forwards=[Forward(Host(8080), Guest(80)), Forward(Guest(3128), Host(3128))],
     # Expand the guest filesystem on boot
     disk_size="10G",
     # Attach virtual GPU, keyboard, and mouse for screenshot/type_text/mouse control
@@ -236,14 +263,14 @@ In addition to booting any OCI container image directly with `Sandbox(image=...)
 
 | Package / extra | Sandbox class | Backing image | What is it |
 |-----------------|---------------|---------------|------------|
-| `quick-sandbox[alpine]` | `AlpineSandbox` | Bundled in wheel (~8 MB) | Alpine 3.23 headless (fastest boot, offline) |
-| `quick-sandbox[ubuntu]` | `UbuntuSandbox` | Bundled in wheel (~48 MB) | Ubuntu 24.04 headless (offline) |
+| `quick-sandbox[alpine]` | `AlpineSandbox` | Bundled in wheel (~8 MB) | Alpine 3.23 headless (fastest boot, no download) |
+| `quick-sandbox[ubuntu]` | `UbuntuSandbox` | Bundled in wheel (~48 MB) | Ubuntu 24.04 headless (no download) |
 | `quick-sandbox[alpine-desktop]` | `AlpineDesktopSandbox` | `ghcr.io/microsoft/quicksand/alpine-desktop` | Alpine 3.23 + Xfce4 + Chromium |
 | `quick-sandbox[ubuntu-desktop]` | `UbuntuDesktopSandbox` | `ghcr.io/microsoft/quicksand/ubuntu-desktop` | Ubuntu 24.04 + Xfce4 + Firefox ESR |
 | `quick-sandbox[agent]` | `AgentSandbox` | `ghcr.io/microsoft/quicksand/agent` | Ubuntu 24.04 + Python 3.12, uv, build-essential, requests, pyyaml, ddgs, markitdown |
 | `quick-sandbox[cua]` | `CuaSandbox` | `ghcr.io/microsoft/quicksand/cua` | Ubuntu 24.04 + Python 3.12, Xvfb, x11vnc, noVNC, Playwright, Chromium |
 
-All images share the ~15 MB `quicksand-kernel` package at boot. `quicksand-alpine` and `quicksand-ubuntu` fit under PyPI's 100 MB wheel limit and bundle their disk images directly in the wheel for offline first boot; the four larger packages are tiny pure-Python wrappers pinned to their matching multi-arch GHCR OCI image tag (which you can also boot directly via `Sandbox(image="ghcr.io/microsoft/quicksand/<name>")`).
+All images share `quicksand-kernel` at boot. `quicksand-alpine` and `quicksand-ubuntu` bundle their disk images directly in PyPI wheels; the four larger packages wrap multi-arch GHCR OCI images — see [OCI Images](docs/packages/oci-images.md).
 
 ## Building from source
 

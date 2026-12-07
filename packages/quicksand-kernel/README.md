@@ -26,7 +26,9 @@ print(k.version)          # 6.18.55-0-virt
 | `quicksand-<arch>.version` | The Linux release string. |
 | `licenses/COPYING`, `licenses/COPYING.LGPL`, `licenses/SOURCES.md` | GPL-2.0/LGPL-2.1 license texts and upstream kernel / Alpine aports source URLs. |
 
-Boot-critical modules (`virtio_mmio`, `virtio_pci`, `virtio_console`, `virtio_blk`, `virtio_net`, `ext4`) are listed in `/modules/boot.load` and loaded eagerly by `/init`. Share, desktop display/input, crypto, and NLS modules (`9pnet_virtio`, `9p`, `cifs`, `virtio_gpu`, `virtio_input`, `evdev`, `uinput`, `ehci_pci`, `usbhid`, `hid_generic`, `crypto/*`, `nls/*`) are shipped alongside filtered `modules.dep` and `modules.alias` tables and loaded on demand by `/run/quicksand/modprobe` (a multi-call entry point of `quicksand-init`). Modules are stored decompressed so `finit_module` loads them without in-kernel decompression. The complete platform wheel is ~15 MB and publishes directly to PyPI.
+- **Boot-critical modules** (`virtio_mmio`, `virtio_pci`, `virtio_console`, `virtio_blk`, `virtio_net`, `ext4`) are listed in `/modules/boot.load` and loaded eagerly by `/init`.
+- **On-demand modules** (`9pnet_virtio`, `9p`, `cifs`, `virtio_gpu`, `virtio_input`, `evdev`, `uinput`, `ehci_pci`, `usbhid`, `hid_generic`, `crypto/*`, `nls/*`) ship with filtered `modules.dep` and `modules.alias` tables and load on demand via `/run/quicksand/modprobe` (a multi-call entry point of `quicksand-init`).
+- **Fast loading & size**: Modules are stored decompressed so `finit_module` loads them without in-kernel decompression. Each complete platform wheel is ~15 MB and publishes directly to PyPI.
 
 ## Boot sequence
 
@@ -52,11 +54,18 @@ The wheel build hook (`hatch_build.py`) runs the build in Docker when artifacts 
 uv build --package quicksand-kernel
 ```
 
-The build is a three-stage Dockerfile under `quicksand_kernel/docker/`. Stage 1 compiles the init and agent on `rust:alpine`. Stage 2 installs `linux-virt` and `spdx-licenses-text` on Alpine and runs `assemble_initramfs.py`. Stage 3 exports the artifacts and `licenses/{COPYING,SOURCES.md}`. One architecture is built per invocation, selected from the host, and the wheel is tagged for that platform. The kernel is Linux, GPL-2.0; `licenses/COPYING` and `licenses/SOURCES.md` are bundled in every platform wheel.
+The three-stage Dockerfile under `quicksand_kernel/docker/` builds one host-matched platform wheel per invocation:
+
+- **Stage 1 (`rust:alpine`)**: compiles `quicksand-init` and the guest agent.
+- **Stage 2 (Alpine)**: installs `linux-virt` and `spdx-licenses-text`, then runs `assemble_initramfs.py`.
+- **Stage 3**: exports the artifacts and bundled GPL-2.0/LGPL-2.1 license files (`licenses/COPYING`, `licenses/COPYING.LGPL`, `licenses/SOURCES.md`).
 
 ## Status
 
-This package is the shared boot path for all shipped and local pristine images (`quicksand dev build-image <source> --name <name>`) as well as Dockerless OCI images (`Sandbox(image="alpine:3.23")`). For OCI references, `quicksand-core` pulls OCI layers directly over HTTPS, merges whiteouts in Python, and boots this initramfs once with `quicksand.mkfs=1` to format and populate an ext4 `image.qcow2` via the bundled `/sbin/mke2fs` without needing Docker on the host. The guest agent in the initramfs mounts shares, grows the root filesystem, and syncs through syscalls, and runs argv commands without a shell, so a pristine image needs no tooling at all.
+`quicksand-kernel` is the shared boot path for shipped images, local builds (`quicksand dev build-image <source> --name <name>`), and Dockerless OCI images (`Sandbox(image="alpine:3.23")`):
+
+- **Dockerless OCI conversion**: `quicksand-core` pulls OCI layers over HTTPS, merges whiteouts in Python, and boots this initramfs once with `quicksand.mkfs=1` to format and populate an ext4 `image.qcow2` via `/sbin/mke2fs` without Docker on the host.
+- **Zero guest tooling required**: The initramfs guest agent mounts shares, resizes the root filesystem, syncs disks through syscalls, and runs argv commands without a shell.
 
 ## License
 

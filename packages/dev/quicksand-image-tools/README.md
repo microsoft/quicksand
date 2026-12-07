@@ -45,15 +45,16 @@ Options:
 
 | Flag | Meaning |
 |------|---------|
-| `--platform linux/amd64` | Export the rootfs for a specific architecture (defaults to the host). Exporting a foreign architecture succeeds even when only the host `quicksand-kernel` wheel is installed, but booting that image under TCG requires the matching target-architecture `quicksand-kernel` artifacts (or copying the resolved image directory's contents — e.g. `cp -rL`, since on POSIX the named entry is a symlink into `.generations/` — to a matching host). |
-| `--rebuild` | Pull and rebuild even if the stored image already matches the source's image ID. Use this when a tag has moved. Rebuilding replaces the backing disk, so saves created from an earlier build of that image are rejected on restore rather than attached to the new disk. |
-| `--workspace DIR` | Store under `DIR/.quicksand/images/` instead of `~/.quicksand/images/`. Images in `$CWD/.quicksand/images/` are found before global ones. |
+| `--platform linux/amd64` | Export the rootfs for a specific architecture (defaults to host). Booting a foreign-arch image requires matching target-arch `quicksand-kernel` artifacts (or copying the resolved directory with `cp -rL` to a matching host). |
+| `--rebuild` | Pull and rebuild even when the cached image ID matches (for example, when a tag has moved). Saves from an earlier build are rejected on restore rather than attached to the new disk. |
+| `--workspace DIR` | Store under `DIR/.quicksand/images/` instead of `~/.quicksand/images/`. Images in `$CWD/.quicksand/images/` take precedence over global ones. |
 
-Any container image works, including Alpine, Ubuntu, Debian, distroless, and scratch.
+Any container image works, including Alpine, Ubuntu, Debian, distroless, and `scratch`:
 
-For every local image the manifest records the Docker image's `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, and `CMD`, available on a running sandbox as `sb.image_config` (including `sb.image_config.default_command`). `execute()` applies `ENV` and uses `WORKDIR` as the default working directory. `USER` is recorded rather than applied automatically; pass `user=` explicitly (accepting usernames, numeric UIDs, or `user:group` / `uid:gid` pairs, e.g. `user=sb.image_config.user`) to drop privileges.
-
-Pristine images run commands as root and do not require `sudo`, `mount`, or `resize2fs`. The guest agent in `quicksand-kernel` mounts shares, grows the root filesystem, and flushes disks through syscalls, so host mounts, `disk_size`, and `save()` all work. Images without `/bin/sh` run commands through the list form, `execute(["/usr/bin/python3", "-c", "..."])`, which runs the program directly.
+- **Image metadata (`sb.image_config`)**: The manifest records `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, and `CMD` (including `default_command`). `execute()` applies `ENV` and uses `WORKDIR` as the default working directory.
+- **User switching**: `USER` is recorded rather than applied automatically; pass `user=sb.image_config.user` (username, numeric UID, `user:group`, or `uid:gid`) to `execute()` to drop privileges.
+- **No guest tooling required**: The guest agent in `quicksand-kernel` mounts shares, grows the root filesystem (`disk_size`), and flushes disks (`save()`) via syscalls — no `sudo`, `mount`, or `resize2fs` needed inside the image.
+- **Shell-less images**: Images without `/bin/sh` run commands via argv lists, e.g. `execute(["/usr/bin/python3", "-c", "..."])`.
 
 Each stored image is a directory:
 
@@ -154,7 +155,9 @@ Returns the `Path` to the Rust guest-agent and `quicksand-init` crate (`quicksan
 
 ## How It Works
 
-`quicksand-image-tools` pulls the Docker image (or builds your Dockerfile), exports its container filesystem untouched, and converts it to a qcow2 disk. Named exports (`quicksand dev build-image --name ...` / `build_image_from_docker()`) write a local-store `manifest.json` recording the image's Docker config (`ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, `CMD`) and `kernel: "quicksand-kernel"`; raw `build_image()` calls write no manifest unless `manifest_path=` is passed (which records `arch` and OCI `config`). At boot, `quicksand-kernel` supplies the Linux kernel, `quicksand-init`, guest agent, and on-demand modules outside the root disk.
+- **Export**: Pulls the Docker image (or builds your Dockerfile), exports its container filesystem unmodified, and converts it to a `qcow2` disk.
+- **Manifest**: Named exports (`quicksand dev build-image --name ...` / `build_image_from_docker()`) write a local-store `manifest.json` with Docker config (`ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, `CMD`) and `kernel: "quicksand-kernel"`. Raw `build_image()` writes a manifest only when `manifest_path=` is passed (recording `arch` and OCI `config`).
+- **Boot**: `quicksand-kernel` supplies the Linux kernel, `quicksand-init`, guest agent, and on-demand modules outside the root disk.
 
 ## Requirements
 

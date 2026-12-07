@@ -1,35 +1,7 @@
-"""
-Quicksand lets you boot any OCI or Docker container image in a real
-hardware-isolated Linux VM on macOS, Windows, or Linux. Install directly from
-PyPI. No Docker daemon and no root privileges required. Pre-built Alpine and Ubuntu
-images are also available.
+"""Quicksand — boot OCI or pre-built Linux images in hardware-isolated VMs.
 
-Quick start with any container image (pip install quick-sandbox):
-    import asyncio
-    from quicksand import Sandbox
-
-    async def main():
-        async with Sandbox(image="python:3.12-slim") as sb:
-            result = await sb.execute("python3 --version")
-            print(result.stdout)
-
-    asyncio.run(main())
-
-Or with a pre-built PyPI image (downloaded and cached automatically, or pre-installed):
-    from quicksand import Sandbox
-
-    async with Sandbox(image="pypi://quicksand-alpine") as sb:
-        result = await sb.execute("cat /etc/os-release")
-
-Install extras:
-    pip install quick-sandbox                   # Bundled QEMU + shared kernel (boots any OCI image)
-    pip install 'quick-sandbox[alpine]'         # Bundled Alpine image (~8 MB wheel, fastest boot)
-    pip install 'quick-sandbox[ubuntu]'         # Bundled Ubuntu image (~48 MB wheel)
-    pip install 'quick-sandbox[alpine-desktop]' # Alpine Xfce4 + Chromium desktop (GHCR-backed)
-    pip install 'quick-sandbox[ubuntu-desktop]' # Ubuntu Xfce4 + Firefox desktop (GHCR)
-    pip install 'quick-sandbox[agent]'          # Python 3.12 AI agent sandbox (GHCR)
-    pip install 'quick-sandbox[cua]'            # Playwright + Chromium browser sandbox (GHCR)
-    pip install 'quick-sandbox[dev]'            # Build custom Dockerfiles and scaffold packages
+No Docker daemon or root privileges required on macOS, Windows, or Linux.
+See the project README for installation extras and quickstart examples.
 """
 
 # Re-export everything from quicksand-core

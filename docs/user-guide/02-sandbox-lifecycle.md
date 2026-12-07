@@ -5,9 +5,9 @@
 ## Quick start
 
 ```python
-from quicksand import Forward, Guest, Host, Mount, NetworkPolicy, Sandbox
+from quicksand import Forward, Guest, Host, Mount, NetworkPolicy, Sandbox, UbuntuSandbox
 
-async with Sandbox(image="ubuntu") as sb:
+async with UbuntuSandbox() as sb:
     result = await sb.execute("uname -a")
     print(result.stdout)
 # VM is automatically stopped and cleaned up here
@@ -26,10 +26,10 @@ sb = Sandbox(
     memory="2G",                 # RAM (default: "512M")
     cpus=4,                      # CPU cores (default: 1)
     enable_display=True,         # Enable GUI for screenshots/input (default: False)
-    network=NetworkPolicy.public(),  # NetworkPolicy.deny_all() (default), public()/lan()/allow_all(), custom rules, or False (no NIC)
+    network=NetworkPolicy.public(),  # NetworkPolicy preset/rules, or False for no NIC (default: deny_all)
     port_forwards=[              # Either direction, one list
         Forward(Host(8080), Guest(80)),    # guest:80 reachable at host:8080
-        Forward(Guest(3128), Host(8080)),  # host:8080 reachable at 10.0.2.101:3128
+        Forward(Guest(3128), Host(3128)),  # host:3128 reachable at 10.0.2.101:3128
     ],
     mounts=[                     # Share host directories into the VM
         Mount("/host/code", "/mnt/code"),
@@ -43,10 +43,10 @@ sb = Sandbox(
 )
 ```
 
-Most fields have sensible defaults. The minimal call is `Sandbox(image="alpine:3.23")` or `Sandbox(image="ubuntu")`.
+Most fields have sensible defaults. The minimal call is `Sandbox(image="alpine:3.23")` or `UbuntuSandbox()`.
 
 `image` accepts any of:
-- An OCI reference (`"python:3.12-slim"`, `"ghcr.io/org/app:v1"`, `"ubuntu"`, or explicit `"oci://..."`), pulled without Docker
+- An OCI reference (`"python:3.12-slim"`, `"ghcr.io/org/app:v1"`, `"ubuntu:24.04"`, or explicit `"oci://..."`), pulled without Docker
 - A PyPI image package (`"pypi://quicksand-alpine"`, optionally pinned with `==0.11.1`)
 - A local built image name (`quicksand dev build-image ... --name my-app`)
 - A saved sandbox name or path (e.g. `"my-env"`)
@@ -56,16 +56,16 @@ Most fields have sensible defaults. The minimal call is `Sandbox(image="alpine:3
 **Ephemeral** (default). The VM starts fresh and is discarded on stop.
 
 ```python
-async with Sandbox(image="ubuntu") as sb:
-    await sb.execute("apt install -y python3")
+async with UbuntuSandbox(network=NetworkPolicy.public()) as sb:
+    await sb.execute("apt-get update && apt-get install -y python3")
 # python3 is gone — the VM was discarded
 ```
 
 **Named save.** The VM auto-saves to disk when it stops.
 
 ```python
-async with Sandbox(image="ubuntu", save="my-env") as sb:
-    await sb.execute("apt install -y python3")
+async with UbuntuSandbox(network=NetworkPolicy.public(), save="my-env") as sb:
+    await sb.execute("apt-get update && apt-get install -y python3")
 # saved to .quicksand/sandboxes/my-env/
 ```
 
@@ -80,8 +80,12 @@ async with Sandbox(image="my-env") as sb:
 **Named + from save.** Load a save and auto-save under a new name.
 
 ```python
-async with Sandbox(image="my-env", save="my-env-v2") as sb:
-    await sb.execute("pip install numpy")
+async with Sandbox(
+    image="my-env",
+    network=NetworkPolicy.public(),
+    save="my-env-v2",
+) as sb:
+    await sb.execute("apt-get install -y python3-numpy")
 # saved to .quicksand/sandboxes/my-env-v2/
 ```
 
@@ -90,7 +94,7 @@ async with Sandbox(image="my-env", save="my-env-v2") as sb:
 If you need finer control than `async with`:
 
 ```python
-sb = Sandbox(image="ubuntu")
+sb = UbuntuSandbox()
 await sb.start()
 
 # ... use the sandbox ...
@@ -122,5 +126,5 @@ Track startup progress:
 def on_progress(stage: str, current: int, total: int):
     print(f"{stage}: {current}/{total}")
 
-sb = Sandbox(image="ubuntu", progress_callback=on_progress)
+sb = UbuntuSandbox(progress_callback=on_progress)
 ```

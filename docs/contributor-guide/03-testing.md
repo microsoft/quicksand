@@ -22,7 +22,7 @@ Unit tests go in `tests/unit/`. They don't need QEMU. Mock dependencies as neede
 ```python
 def test_my_feature():
     from quicksand_core import SandboxConfig
-    config = SandboxConfig(image="ubuntu", memory="1G")  # SandboxConfig for internal/unit testing
+    config = SandboxConfig(image="pypi://quicksand-ubuntu", memory="1G")  # SandboxConfig for internal/unit testing
     assert config.memory == "1G"
 ```
 
@@ -32,10 +32,11 @@ Integration tests go in `tests/integration/`. They boot real VMs.
 
 ```python
 import pytest
+from quicksand import UbuntuSandbox
 
 @pytest.mark.integration
 async def test_my_feature(tmp_dir):
-    async with Sandbox(image="ubuntu") as sb:
+    async with UbuntuSandbox() as sb:
         result = await sb.execute("echo hello")
         assert result.exit_code == 0
         assert "hello" in result.stdout

@@ -1,8 +1,8 @@
 # GHCR-Backed Packages & OCI Images
 
-Quicksand's four larger environments (`quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`, `quicksand-agent`, and `quicksand-cua`) are published both as pure-Python PyPI packages (`Sandbox` subclasses) and as multi-arch (`linux/amd64`, `linux/arm64`) OCI container images on GitHub Container Registry (`ghcr.io/microsoft/quicksand/`).
+Four larger environments (`quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`, `quicksand-agent`, and `quicksand-cua`) exceed PyPI's 100 MB wheel limit. Each ships as a tiny pure-Python wrapper on PyPI pinned to a multi-arch (`linux/amd64`, `linux/arm64`) OCI image on `ghcr.io/microsoft/quicksand/`, pulled and cached automatically on first boot without Docker.
 
-Install the Python package (e.g. `pip install 'quick-sandbox[agent]'`) to get a version-pinned `Sandbox` subclass (`AgentSandbox`, `CuaSandbox`, `AlpineDesktopSandbox`, `UbuntuDesktopSandbox`), or pass the GHCR image reference directly to `Sandbox` or `quicksand run` with no extra `pip install`.
+Install the extra (e.g. `pip install 'quick-sandbox[agent]'`) for a typed, version-pinned `Sandbox` subclass, or pass the GHCR reference directly to `Sandbox(image=...)` or `quicksand run`.
 
 | Package / extra | Sandbox class | OCI reference | What is it |
 |-----------------|---------------|---------------|------------|

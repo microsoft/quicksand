@@ -1,21 +1,4 @@
-"""
-Quicksand Alpine Desktop provides a pre-configured Alpine Linux 3.23 Xfce4 +
-Chromium desktop sandbox backed by ``ghcr.io/microsoft/quicksand/alpine-desktop``.
-
-Quick start:
-    import asyncio
-    from quicksand import AlpineDesktopSandbox, Key
-
-    async def main():
-        async with AlpineDesktopSandbox() as sb:
-            await sb.screenshot("desktop.png")
-            await sb.type_text("hello world")
-            await sb.press_key(Key.RET)
-            result = await sb.execute("cat /etc/os-release")
-            print(result.stdout)
-
-    asyncio.run(main())
-"""
+"""Alpine Linux 3.23 Xfce4 + Chromium desktop sandbox backed by GHCR."""
 
 from __future__ import annotations
 
@@ -42,9 +25,9 @@ DEFAULT_IMAGE = ghcr_image_ref(
 class AlpineDesktopSandbox(Sandbox):
     """Pre-configured Sandbox with an Alpine Linux Xfce4 desktop.
 
-    Pulls the matching ``ghcr.io/microsoft/quicksand/alpine-desktop`` OCI image
-    on first use and caches it locally. Both ``execute()`` and GUI input
-    (``screenshot()``, ``type_text()``, ``click()``) work out of the box.
+    Pulls ``ghcr.io/microsoft/quicksand/alpine-desktop`` on first use and caches
+    it locally. Both ``execute()`` and GUI input (``screenshot()``,
+    ``type_text()``, ``mouse_click()``) work out of the box.
 
     Usage::
 

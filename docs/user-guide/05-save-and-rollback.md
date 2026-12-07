@@ -9,13 +9,15 @@ Quicksand gives agents two kinds of snapshots. **Checkpoints** are for in-sessio
 A checkpoint captures the entire VM state (RAM, disk, running processes) at a point in time. Reverting snaps the VM back to that exact state.
 
 ```python
-async with Sandbox(image="ubuntu") as sb:
-    await sb.execute("apt update")
+from quicksand import NetworkPolicy, Sandbox, UbuntuSandbox
+
+async with UbuntuSandbox(network=NetworkPolicy.public()) as sb:
+    await sb.execute("apt-get update")
 
     # Checkpoint before doing something risky
     await sb.checkpoint("before-experiment")
 
-    result = await sb.execute("apt install -y some-experimental-package")
+    result = await sb.execute("apt-get install -y some-experimental-package")
     if result.exit_code != 0:
         # Something went wrong — roll back everything
         await sb.revert("before-experiment")
@@ -39,7 +41,7 @@ await sb.revert("step-1")  # pandas is gone, sklearn is gone
 
 Reverting restores the VM's RAM, disk, and device state completely, including running processes and open local files. The VM continues from the exact point when `checkpoint()` was called.
 
-> **Network state boundary:** `revert()` only rolls back the QEMU VM (`loadvm`) — it does **not** roll back host-side `quicksand-net` state (live network policy rules, runtime ingress listeners, or host-side TCP/UDP connections). If you relaxed `sb.network` policy after taking a checkpoint, reverting leaves the relaxed policy active; re-apply the intended policy with `await sb.network.update(...)` and reconnect network sessions as needed.
+> **Network state boundary:** `revert()` restores VM RAM and disk only, not host-side `sb.network` rules or active connections — re-apply policy with `await sb.network.update(...)` if you changed it after checkpointing.
 
 ## Saves (persist to disk)
 
@@ -48,8 +50,8 @@ A save copies the VM's disk state to a directory on the host. Unlike checkpoints
 **Manual save.** The VM keeps running.
 
 ```python
-async with Sandbox(image="ubuntu") as sb:
-    await sb.execute("apt install -y python3 git")
+async with UbuntuSandbox(network=NetworkPolicy.public()) as sb:
+    await sb.execute("apt-get update && apt-get install -y python3 git")
     await sb.save("dev-env")
     # VM is still running — you can keep working
     await sb.execute("git clone https://...")
@@ -59,8 +61,8 @@ async with Sandbox(image="ubuntu") as sb:
 **Auto-save on stop:**
 
 ```python
-async with Sandbox(image="ubuntu", save="my-env") as sb:
-    await sb.execute("apt install -y python3")
+async with UbuntuSandbox(network=NetworkPolicy.public(), save="my-env") as sb:
+    await sb.execute("apt-get update && apt-get install -y python3")
 # Automatically saved to .quicksand/sandboxes/my-env/ on exit
 ```
 

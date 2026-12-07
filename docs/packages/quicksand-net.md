@@ -1,18 +1,26 @@
 # Quicksand Net
 
-Bundled host-side userspace network stack binary (`quicksand-net`) built on gVisor's `pkg/tcpip` (`netstack`).
+Host-side userspace network stack and firewall for [Quicksand](https://github.com/microsoft/quicksand) sandboxes, built on gVisor's `netstack`. It is installed automatically with `quick-sandbox` (and `quicksand-core` on supported platforms) and controlled via `Sandbox(network=...)` and `sb.network`.
 
-For every sandbox with a virtual NIC attached (`network=NetworkPolicy(...)`, including the default `NetworkPolicy.deny_all()`; everything except `network=False`), Quicksand attaches QEMU's guest NIC to `quicksand-net` over `-netdev stream`, enforcing host-side ordered egress allowlists/denylists, built-in `PUBLIC`/`LAN` IP-range targets, fake-IP domain binding with optional `cidrs=` IP scoping, TLS SNI / HTTP `Host` fronting checks, always-on SSRF/IMDS/loopback protection, DNS filtering, source-CIDR-filtered ingress, SMB mounts, and guest-to-host forwards without root privileges on macOS, Linux, and Windows.
+## Platforms
 
-## Platform support
+Prebuilt wheels are published for:
 
-Prebuilt wheels are published for Linux (`x86_64`, `aarch64` — `manylinux_2_17` + `musllinux_1_1`), macOS (`arm64` and `x86_64` `universal2`, macOS 13.0+), and Windows (`AMD64`, `ARM64`). On supported platforms without a matching prebuilt wheel, build from source with Go 1.27.3 on `PATH` (or Go 1.21+ with network access so `GOTOOLCHAIN=auto` downloads Go 1.27.3 automatically):
+| OS | Architectures | Notes |
+|----|---------------|-------|
+| Linux | `x86_64`, `aarch64` | `manylinux_2_17` and `musllinux_1_1` |
+| macOS | `arm64`, `x86_64` | `universal2` (macOS 13.0+; covers Apple Silicon and Intel Macs, whereas `quicksand-qemu` is Apple-Silicon-only) |
+| Windows | `AMD64`, `ARM64` | Native wheels |
+
+## Building from source
+
+Requires Go 1.27.3 on `PATH` (or Go 1.21+ with network access so `GOTOOLCHAIN=auto` downloads Go 1.27.3; macOS 13.0+ minimum):
 
 ```bash
-pip install 'git+https://github.com/microsoft/quicksand.git#subdirectory=packages/quicksand-net'
+pip install ./packages/quicksand-net
 ```
 
-## Local development
+For local tests and rebuilds:
 
 ```bash
 cd packages/quicksand-net
@@ -20,8 +28,11 @@ go test -race ./...
 python -c "import quicksand_net; quicksand_net.build_binary()"
 ```
 
+## Documentation
+
+- [Network and Isolation (User Guide)](../user-guide/07-network-and-isolation.md)
+- [Network and Isolation (Under the Hood)](../under-the-hood/07-network-and-isolation.md)
+
 ## License
 
-`MIT AND Apache-2.0 AND BSD-3-Clause` (see `packages/quicksand-net/pyproject.toml`).
-
-The Python wrapper and Go entrypoint are licensed under MIT. Prebuilt wheels bundle Go standard library and third-party Go dependencies (including gVisor under Apache-2.0 and Go packages under BSD-3-Clause); see the bundled `licenses/` directory and `SOURCES.md` inside each wheel for full license texts and source attribution.
+`MIT AND Apache-2.0 AND BSD-3-Clause` — MIT for the Python wrapper and Go entrypoint; bundled wheels include Go standard library and third-party Go dependencies (including gVisor under Apache-2.0 and BSD-3-Clause packages; see `licenses/` and `SOURCES.md` inside each wheel).

@@ -30,7 +30,9 @@ Without hardware acceleration (TCG), everything is 10-50x slower. TCG is a fallb
 Quicksand auto-detects the best accelerator for the current platform. You can check what's in use:
 
 ```python
-async with Sandbox(image="ubuntu") as sb:
+from quicksand import UbuntuSandbox
+
+async with UbuntuSandbox() as sb:
     print(sb.accelerator)  # Accelerator.KVM, HVF, WHPX, or TCG
 ```
 
@@ -56,8 +58,8 @@ See [Performance: Under the Hood](../under-the-hood/08-performance.md#disk-i-o) 
 Each sandbox uses as much host RAM as configured:
 
 ```python
-Sandbox(image="ubuntu", memory="512M")  # 512MB of host RAM
-Sandbox(image="ubuntu", memory="2G")    # 2GB of host RAM
+UbuntuSandbox(memory="512M")  # 512MB of host RAM
+UbuntuSandbox(memory="2G")    # 2GB of host RAM
 ```
 
 Plus ~50-100MB of overhead for the QEMU process itself. Multiple sandboxes run concurrently but each gets its own RAM allocation.

@@ -1,27 +1,18 @@
 """quicksand-smb: Pure-Python SMB3 server for host-guest directory mounts.
 
-The dispatch loop serves connections over three transports:
-
-- stdin/stdout (inetd-style), spawned per-connection by QEMU's guestfwd
-  mechanism (legacy SLIRP), via :func:`serve_stdio`;
-- a dedicated per-sandbox Unix domain socket process (macOS/Linux with
-  ``quicksand-net``), via :func:`serve_unix_socket`; or
-- a connected socket, used by a persistent loopback TCP listener (Windows),
-  via :func:`serve_socket`.
-
-No auth, no external deps.
+Serves connections over a dedicated per-sandbox Unix domain socket on
+macOS/Linux (:func:`serve_unix_socket`) or a loopback TCP socket on Windows
+(:func:`serve_socket`), with no external dependencies.
 
 Usage:
-    python -m quicksand_smb --config /path/to/config.json
-    python -m quicksand_smb --config /path/to/config.json --unix-socket /tmp/smb.sock
+    python -m quicksand_smb --config /path/to/config.json --unix-socket /path/to/smb.sock
 
 Public API:
     ShareConfig       — per-share grant configuration
     SMBConfig         — share configuration
-    config_lock       — shared lock for config updates and SMB operations
-    serve_stdio       — serve one connection over stdin/stdout
-    serve_socket      — serve one connection over a connected socket
     serve_unix_socket — serve concurrent connections over a mode-0600 AF_UNIX socket
+    serve_socket      — serve one connection over a connected socket
+    serve_stdio       — serve one connection over stdin/stdout
 """
 
 from __future__ import annotations

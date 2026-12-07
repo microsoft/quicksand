@@ -4,7 +4,7 @@
 
 All examples below assume:
 ```python
-from quicksand import Mount, Sandbox
+from quicksand import Mount, UbuntuSandbox
 ```
 
 ## Boot-time mounts
@@ -12,8 +12,7 @@ from quicksand import Mount, Sandbox
 Declare directories to share when creating the sandbox:
 
 ```python
-async with Sandbox(
-    image="ubuntu",
+async with UbuntuSandbox(
     mounts=[
         Mount("/host/code", "/mnt/code"),
         Mount("/host/data", "/mnt/data", readonly=True),
@@ -54,7 +53,7 @@ shared SQLite database from both the host and the guest.
 Share a directory into an already-running sandbox via `sb.mounts` (supports both persistent `await` and scoped `async with`, or the shorthand `sb.mount()` / `sb.unmount()`):
 
 ```python
-async with Sandbox(image="ubuntu") as sb:
+async with UbuntuSandbox() as sb:
     # Scoped mount — automatically unmounted when exiting the block
     async with sb.mounts.mount("/host/project", "/mnt/project") as handle:
         await sb.execute("ls /mnt/project")
@@ -108,8 +107,7 @@ for handle in await sb.mounts.list():
 If you need file sharing with `network=False` (no guest NIC at all), use 9p:
 
 ```python
-sb = Sandbox(
-    image="ubuntu",
+sb = UbuntuSandbox(
     network=False,
     mounts=[Mount("/host/data", "/mnt/data", type="9p")],
 )
