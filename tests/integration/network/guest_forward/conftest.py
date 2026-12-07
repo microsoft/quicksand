@@ -51,7 +51,7 @@ async def shared_sandbox(real_image, real_kernel, host_http_server):
 
     sandbox = Sandbox(
         image=f"pypi://quicksand-{get_vm_type()}",
-        network=NetworkPolicy(),
+        network=NetworkPolicy.deny_all(),
         port_forwards=[
             Forward(Guest(GUEST_PORT), Host(host_http_server.server_port)),
         ],

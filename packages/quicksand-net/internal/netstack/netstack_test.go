@@ -856,7 +856,7 @@ func TestEndToEndDynamicGuestToHostAndInternalSMB(t *testing.T) {
 		},
 	}, EngineOptions{})
 
-	// InternalSMB is reachable from guest at 10.0.2.100:445 even under empty NetworkPolicy(),
+	// InternalSMB is reachable from guest at 10.0.2.100:445 even under NetworkPolicy.deny_all(),
 	// and never appears in ListForwards().
 	if len(h.engine.ListForwards()) != 0 {
 		t.Fatalf("InternalSMB leaked into ListForwards: %+v", h.engine.ListForwards())

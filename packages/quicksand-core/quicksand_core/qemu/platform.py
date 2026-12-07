@@ -635,7 +635,7 @@ def _raise_unsupported_stream_netdev(qemu_binary: Path, version_text: str | None
     raise RuntimeError(
         f"QEMU at {qemu_binary}{version_clause} does not support the '-netdev stream' "
         "backend (added in QEMU 7.2), which is required for networked sandboxes "
-        "(including the default NetworkPolicy()). Either:\n"
+        "(including the default NetworkPolicy.deny_all()). Either:\n"
         "  - Upgrade system QEMU to 7.2 or newer\n"
         "  - Install the bundled QEMU runtime: pip install quicksand-qemu\n"
         "  - Or boot without a NIC: SandboxConfig(network=False)"

@@ -53,9 +53,17 @@ def test_parse_host_to_guest_rejects(spec):
 @pytest.mark.parametrize(
     ("argv", "expected"),
     [
-        (["ubuntu"], NetworkPolicy()),
+        (["ubuntu"], NetworkPolicy.deny_all()),
+        (["--egress", "deny_all", "ubuntu"], NetworkPolicy.deny_all()),
+        (["--egress", "deny-all", "ubuntu"], NetworkPolicy.deny_all()),
+        (["--egress", "DENY_ALL", "ubuntu"], NetworkPolicy.deny_all()),
+        (["--egress", "deny_all", "--egress", "deny_all", "ubuntu"], NetworkPolicy.deny_all()),
         (["--no-network", "ubuntu"], False),
-        (["--egress", "public", "ubuntu"], NetworkPolicy(Egress.allow(PUBLIC))),
+        (["--egress", "public", "ubuntu"], NetworkPolicy.public()),
+        (["--egress", "lan", "ubuntu"], NetworkPolicy.lan()),
+        (["--egress", "allow_all", "ubuntu"], NetworkPolicy.allow_all()),
+        (["--egress", "allow-all", "ubuntu"], NetworkPolicy.allow_all()),
+        (["--egress", "ALLOW_ALL", "ubuntu"], NetworkPolicy.allow_all()),
         (
             ["--egress", "public", "--egress", "lan", "ubuntu"],
             NetworkPolicy(Egress.allow(PUBLIC), Egress.allow(LAN)),
@@ -81,12 +89,20 @@ def test_parse_host_to_guest_rejects(spec):
             NetworkPolicy(Ingress.allow("127.0.0.1/32"), Ingress.deny()),
         ),
         (
+            ["--egress", "deny_all", "--ingress", "127.0.0.1/32", "ubuntu"],
+            NetworkPolicy(Ingress.allow("127.0.0.1/32"), Ingress.deny()),
+        ),
+        (
             ["--ingress", "127.0.0.1", "--ingress", "10.0.0.0/8", "ubuntu"],
             NetworkPolicy(Ingress.allow("127.0.0.1/32", "10.0.0.0/8"), Ingress.deny()),
         ),
         (
             ["--egress", "public", "--ingress", "127.0.0.1/32", "ubuntu"],
             NetworkPolicy(Egress.allow(PUBLIC), Ingress.allow("127.0.0.1/32"), Ingress.deny()),
+        ),
+        (
+            ["--egress", "allow_all", "--ingress", "127.0.0.1/32", "ubuntu"],
+            NetworkPolicy(Egress.allow(PUBLIC, LAN), Ingress.allow("127.0.0.1/32"), Ingress.deny()),
         ),
     ],
 )
@@ -108,7 +124,9 @@ def test_cli_run_network_flags(argv, expected):
 @pytest.mark.parametrize(
     "argv",
     [
+        ["--no-network", "--egress", "deny_all", "ubuntu"],
         ["--no-network", "--egress", "public", "ubuntu"],
+        ["--no-network", "--egress", "allow_all", "ubuntu"],
         ["--no-network", "--ingress", "127.0.0.1/32", "ubuntu"],
         ["--no-network", "-p", "8080:80", "ubuntu"],
         ["--no-network", "-g", "3128:8080", "ubuntu"],
@@ -130,6 +148,12 @@ def test_cli_run_no_network_rejects_conflicts(argv):
 @pytest.mark.parametrize(
     ("kwargs",),
     [
+        ({"egress": ["deny_all", "public"]},),
+        ({"egress": ["deny-all", "public"]},),
+        ({"egress": ["public", "deny_all"]},),
+        ({"egress": ["deny_all", "allow_all"]},),
+        ({"egress": ["deny_all", "allow-all"]},),
+        ({"egress": ["deny_all", "pypi.org"]},),
         ({"egress": ["public+lan"]},),
         ({"egress": ["https://pypi.org"]},),
         ({"egress": [""]},),

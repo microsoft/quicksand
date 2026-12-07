@@ -54,7 +54,7 @@ class TestSandboxConfig:
         assert config.cpus == 1
         assert config.mounts == []
         assert config.port_forwards == []
-        assert config.network == NetworkPolicy()
+        assert config.network == NetworkPolicy.deny_all()
         assert config.network_enabled is True
         assert config.extra_qemu_args == []
         assert config.boot_timeout == 60.0

@@ -398,7 +398,9 @@ def _sandbox_current_netstack(sandbox: _SandboxProtocol) -> HostNetStack | None:
 def _sandbox_require_netstack(sandbox: _SandboxProtocol, *, surface: str) -> HostNetStack:
     if not sandbox.config.network_enabled:
         raise RuntimeError(
-            f"{surface} is unavailable when network=False (sandbox has no network interface)."
+            f"{surface} is unavailable when network=False (sandbox has no virtual NIC). "
+            "Boot with NetworkPolicy.deny_all() (the default) to keep the NIC attached "
+            "with all outbound egress denied."
         )
     if sandbox._netstack is None or not sandbox.is_running:
         raise RuntimeError(f"{surface} requires the sandbox to be running.")
@@ -438,7 +440,7 @@ class NetworkController:
         if policy is False:
             raise ValueError(
                 "Cannot switch a running sandbox to network=False (the VM NIC cannot be "
-                "unplugged at runtime); pass NetworkPolicy() to deny all egress."
+                "unplugged at runtime); pass NetworkPolicy.deny_all() to deny all egress."
             )
         if not isinstance(policy, NetworkPolicy):
             raise TypeError(f"Expected NetworkPolicy, got {type(policy).__name__}")

@@ -1,4 +1,4 @@
-"""Tests for default network behavior (default deny-all NetworkPolicy())."""
+"""Tests for default network behavior (default NetworkPolicy.deny_all())."""
 
 from __future__ import annotations
 
@@ -41,11 +41,11 @@ _RESOLVE_FAKE_IP = (
 
 @pytest.mark.integration
 class TestNetworkDefault:
-    """Default network tests using shared sandbox (default NetworkPolicy())."""
+    """Default network tests using shared sandbox (default NetworkPolicy.deny_all())."""
 
     @pytest.mark.asyncio
     async def test_mounts_only_blocks_external(self, shared_sandbox):
-        """Default NetworkPolicy() denies TCP egress and DNS, while allowing TCP once permitted."""
+        """Default NetworkPolicy.deny_all() denies TCP egress and DNS until permitted."""
 
         class _Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
@@ -63,14 +63,14 @@ class TestNetworkDefault:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            # 1. Under default NetworkPolicy(), raw TCP egress to a public IP is
+            # 1. Under default NetworkPolicy.deny_all(), raw TCP egress to a public IP is
             # rejected by default egress deny and recorded as a denied egress audit event.
             tcp_res = await shared_sandbox.execute(
                 f"{_FETCH} fetch http://1.1.1.1:80/", timeout=10.0
             )
             assert tcp_res.exit_code != 0
 
-            # 2. DNS lookups are also refused under default NetworkPolicy().
+            # 2. DNS lookups are also refused under default NetworkPolicy.deny_all().
             dns_res = await shared_sandbox.execute(
                 f'{_RESOLVE_FAKE_IP} ip=$(resolve_fake_ip localhost); test -n "$ip"',
                 timeout=10.0,
@@ -104,6 +104,6 @@ class TestNetworkDefault:
             assert ok_res.exit_code == 0, ok_res.stderr
             assert ok_res.stdout.strip() == "default-net-control"
         finally:
-            await shared_sandbox.network.update(NetworkPolicy())
+            await shared_sandbox.network.update(NetworkPolicy.deny_all())
             server.shutdown()
             server.server_close()

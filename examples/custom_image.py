@@ -25,7 +25,7 @@ Then run this script.
 
 import asyncio
 
-from quicksand import PUBLIC, Egress, NetworkPolicy, Sandbox
+from quicksand import NetworkPolicy, Sandbox
 
 
 async def main():
@@ -35,7 +35,7 @@ async def main():
         image="py312",
         memory="2G",
         cpus=4,
-        network=NetworkPolicy(Egress.allow(PUBLIC)),
+        network=NetworkPolicy.public(),
     ) as sb:
         result = await sb.execute("python --version")
         print(f"Python version: {result.stdout.strip()}")

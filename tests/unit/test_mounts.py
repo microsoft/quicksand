@@ -7,8 +7,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from quicksand_core._types import (
-    PUBLIC,
-    Egress,
     Mount,
     MountHandle,
     MountOptions,
@@ -32,7 +30,7 @@ class _MockSandbox(_MountMixin):
         self.config = SandboxConfig(
             image="ubuntu",
             mounts=list(mounts),
-            network=NetworkPolicy() if network is None else network,
+            network=NetworkPolicy.deny_all() if network is None else network,
         )
         self._smb_server = None
         self._boot_mounts: list[MountHandle] = []
@@ -457,7 +455,7 @@ class TestCifsOpts:
         assert result == "username=guest,sec=none,vers=3.0,nosharesock"
         assert "password" not in result
 
-    @pytest.mark.parametrize("network", [NetworkPolicy(), NetworkPolicy(Egress.allow(PUBLIC))])
+    @pytest.mark.parametrize("network", [NetworkPolicy.deny_all(), NetworkPolicy.public()])
     @pytest.mark.asyncio
     async def test_cifs_always_uses_netstack_gateway_and_nosharesock(self, network):
         """All networked modes mount CIFS via quicksand-net at 10.0.2.100:445 with nosharesock."""

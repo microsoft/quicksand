@@ -5,7 +5,7 @@
 ## Quick start
 
 ```python
-from quicksand import PUBLIC, Egress, Forward, Guest, Host, Mount, NetworkPolicy, Sandbox
+from quicksand import Forward, Guest, Host, Mount, NetworkPolicy, Sandbox
 
 async with Sandbox(image="ubuntu") as sb:
     result = await sb.execute("uname -a")
@@ -26,7 +26,7 @@ sb = Sandbox(
     memory="2G",                 # RAM (default: "512M")
     cpus=4,                      # CPU cores (default: 1)
     enable_display=True,         # Enable GUI for screenshots/input (default: False)
-    network=NetworkPolicy(Egress.allow(PUBLIC)),  # NetworkPolicy() (default), custom rules, or False (no NIC)
+    network=NetworkPolicy.public(),  # NetworkPolicy.deny_all() (default), public()/lan()/allow_all(), custom rules, or False (no NIC)
     port_forwards=[              # Either direction, one list
         Forward(Host(8080), Guest(80)),    # guest:80 reachable at host:8080
         Forward(Guest(3128), Host(8080)),  # host:8080 reachable at 10.0.2.101:3128

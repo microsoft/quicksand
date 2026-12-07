@@ -12,7 +12,7 @@ For most users, install the main package (includes `quicksand-kernel` and bundle
 pip install quick-sandbox
 ```
 
-To opt out of bundled QEMU and use your system's QEMU (**7.2 or newer** for networked sandboxes including the default `NetworkPolicy()`; older builds only support `network=False`) instead (automatically includes `quicksand-net` on supported platforms):
+To opt out of bundled QEMU and use your system's QEMU (**7.2 or newer** for networked sandboxes including the default `NetworkPolicy.deny_all()`; older builds only support `network=False`) instead (automatically includes `quicksand-net` on supported platforms):
 
 ```bash
 pip install quicksand-core quicksand-kernel

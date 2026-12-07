@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from quicksand_core import PUBLIC, Egress, Mount, NetworkPolicy, Sandbox, SandboxConfig
+from quicksand_core import Mount, NetworkPolicy, Sandbox, SandboxConfig
 from quicksand_core.host import Accelerator, LinuxConfig, WindowsConfig
 from quicksand_core.host.netstack import NetStackEndpoint
 from quicksand_core.host.quicksand_guest_agent_client import _retry_on_transient_error
@@ -117,14 +117,14 @@ class TestSandboxNetworkArgs:
     def test_network_enabled_requires_netstack_endpoint(self, fake_qcow2):
         """All enabled network policies fail closed without a netstack endpoint."""
         platform_config = _create_test_platform_config()
-        for policy in (NetworkPolicy(), NetworkPolicy(Egress.allow(PUBLIC))):
+        for policy in (NetworkPolicy.deny_all(), NetworkPolicy.public()):
             config = SandboxConfig(image="ubuntu", network=policy)
             with pytest.raises(ValueError, match="netstack_endpoint is required"):
                 platform_config._build_network_args(config)
 
     def test_network_stream_unix_endpoint(self, fake_qcow2):
         """Unix socket netstack endpoint emits -netdev stream with comma escaping."""
-        config = SandboxConfig(image="ubuntu", network=NetworkPolicy())
+        config = SandboxConfig(image="ubuntu", network=NetworkPolicy.deny_all())
         platform_config = _create_test_platform_config()
 
         args = platform_config._build_network_args(
@@ -140,7 +140,7 @@ class TestSandboxNetworkArgs:
 
     def test_network_stream_inet_endpoint(self, fake_qcow2):
         """TCP netstack endpoint (Windows) emits -netdev stream with inet host/port."""
-        config = SandboxConfig(image="ubuntu", network=NetworkPolicy(Egress.allow(PUBLIC)))
+        config = SandboxConfig(image="ubuntu", network=NetworkPolicy.public())
         platform_config = PlatformConfig(arch=X86_64Config(), os=WindowsConfig())
 
         args = platform_config._build_network_args(

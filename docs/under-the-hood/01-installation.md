@@ -22,7 +22,7 @@ qemu-system-aarch64 ... -L /path/to/share/qemu
 
 The `-L` flag tells QEMU where to find firmware and keymap files. Without it, QEMU falls back to compile-time defaults which may not exist.
 
-If the bundled package isn't installed, Quicksand falls back to system QEMU found on `PATH`. `quick-sandbox` declares `quicksand-qemu` with PEP 508 environment markers so platforms without a bundled wheel (such as Intel macOS) skip it automatically and fall back to system QEMU. Networked sandboxes (including the default `NetworkPolicy()`) attach `quicksand-net` via QEMU's `-netdev stream` backend, which requires **QEMU 7.2 or newer** (verified before launch by `check_qemu_stream_netdev()`; `network=False` bypasses this requirement).
+If the bundled package isn't installed, Quicksand falls back to system QEMU found on `PATH`. `quick-sandbox` declares `quicksand-qemu` with PEP 508 environment markers so platforms without a bundled wheel (such as Intel macOS) skip it automatically and fall back to system QEMU. Networked sandboxes (including the default `NetworkPolicy.deny_all()`) attach `quicksand-net` via QEMU's `-netdev stream` backend, which requires **QEMU 7.2 or newer** (verified before launch by `check_qemu_stream_netdev()`; `network=False` bypasses this requirement).
 
 ## Shared kernel (`quicksand-kernel`)
 

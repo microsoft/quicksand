@@ -103,9 +103,9 @@ See the [Docker & OCI Images guide](docs/user-guide/docker-images.md) for custom
 Every pre-built environment ships as a `Sandbox` subclass (`AlpineSandbox`, `UbuntuSandbox`, `AlpineDesktopSandbox`, `UbuntuDesktopSandbox`, `AgentSandbox`, `CuaSandbox`) — see [all pre-built packages](docs/user-guide/01-installation.md#pre-built-packages):
 
 ```python
-from quicksand import PUBLIC, Egress, NetworkPolicy, UbuntuSandbox
+from quicksand import NetworkPolicy, UbuntuSandbox
 
-async with UbuntuSandbox(network=NetworkPolicy(Egress.allow(PUBLIC))) as sb:
+async with UbuntuSandbox(network=NetworkPolicy.public()) as sb:
     result = await sb.execute("apt-get update && apt-get install -y python3")
     print(result.stdout, result.exit_code)
 ```
@@ -129,12 +129,12 @@ async with sb.mounts.mount("/tmp/data", "/mnt/data"):
 
 ### Configure networking
 
-Sandboxes have an isolated NIC with a deny-all `NetworkPolicy()` by default (blocking outbound internet while keeping CIFS mounts and declared `port_forwards` working). Allow public internet egress with `NetworkPolicy(Egress.allow(PUBLIC))`, add RFC 1918 / ULA networks with `Egress.allow(PUBLIC, LAN)`, disable the VM NIC completely with `network=False`, or combine ordered `Egress` and `Ingress` firewall rules. Port forwards work in either direction (`port_forwards=` at boot, `sb.port_forwards` at runtime): `Forward(Host(...), Guest(...))` exposes a guest port on the host (TCP or UDP, including ephemeral `Host(0)`), and `Forward(Guest(...), Host(...))` exposes a host service inside the guest, even when the sandbox is otherwise offline.
+Sandboxes boot with an isolated NIC and `NetworkPolicy.deny_all()` by default (blocking all outbound internet, LAN, and DNS while keeping CIFS mounts, declared `port_forwards`, and live `sb.network` updates working). Use the built-in presets `NetworkPolicy.public()` (public internet only), `NetworkPolicy.lan()` (RFC 1918 / ULA only), or `NetworkPolicy.allow_all()` (public + LAN, still blocking IMDS and host loopback), combine custom ordered `Egress` and `Ingress` firewall rules, or pass `network=False` to disable the VM virtual NIC completely (9p mounts only). Port forwards work in either direction (`port_forwards=` at boot, `sb.port_forwards` at runtime): `Forward(Host(...), Guest(...))` exposes a guest port on the host (TCP or UDP, including ephemeral `Host(0)`), and `Forward(Guest(...), Host(...))` exposes a host service inside the guest, even when the sandbox is otherwise offline.
 
 ```python
 async with Sandbox(
     image="ubuntu",
-    network=NetworkPolicy(Egress.allow(PUBLIC)),
+    network=NetworkPolicy.public(),
     port_forwards=[
         Forward(Host(8080), Guest(80)),    # host:8080 -> guest:80
         Forward(Guest(3128), Host(8080)),  # guest 10.0.2.101:3128 -> host:8080
@@ -215,8 +215,8 @@ Sandbox(
     cpus=4,
     # Host directories shared into the VM at boot
     mounts=[Mount("/host", "/guest")],
-    # NetworkPolicy() (default: deny-all), NetworkPolicy(Egress.allow(PUBLIC)), custom rules, or False (no NIC)
-    network=NetworkPolicy(Egress.allow(PUBLIC)),
+    # NetworkPolicy.deny_all() (default), public(), lan(), allow_all(), custom rules, or False (no NIC)
+    network=NetworkPolicy.public(),
     # Forward TCP/UDP ports in either direction (host -> guest, guest -> host)
     port_forwards=[Forward(Host(8080), Guest(80)), Forward(Guest(3128), Host(8080))],
     # Expand the guest filesystem on boot

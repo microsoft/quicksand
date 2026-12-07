@@ -183,11 +183,11 @@ class TestSymmetricContribSandboxes:
 
         agent = AgentSandbox()
         assert agent.config.image.startswith("ghcr.io/microsoft/quicksand/agent:")
-        assert agent.config.network == NetworkPolicy()
+        assert agent.config.network == NetworkPolicy.deny_all()
 
         cua = CuaSandbox()
         assert cua.config.image.startswith("ghcr.io/microsoft/quicksand/cua:")
-        assert cua.config.network == NetworkPolicy()
+        assert cua.config.network == NetworkPolicy.deny_all()
 
         # Explicit image= override works on GHCR sandboxes too
         assert AgentSandbox(image="custom:latest").config.image == "custom:latest"

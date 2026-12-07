@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from typing import Literal
 
-    from quicksand_core._types import Forward, NetworkPolicy, NetworkRule, NetworkTarget
+    from quicksand_core._types import Forward, NetworkPolicy, NetworkRule
 
 GLOBAL_SAVES_DIR = Path.home() / ".quicksand" / "sandboxes"
 
@@ -67,15 +67,16 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--no-network",
         action="store_true",
-        help="Disable the virtual NIC (air-gapped)",
+        help="Disable the virtual NIC (air-gapped; no CIFS mounts or port forwards; "
+        "omit or use --egress deny_all to block internet while keeping mounts/forwards)",
     )
     parser.add_argument(
         "--egress",
         action="append",
         metavar="TARGET",
-        help="Allow outbound egress to TARGET: 'public', 'lan', a domain pattern "
-        "(e.g. pypi.org, *.example.com), or an IP/CIDR (can be repeated; "
-        "omitted denies all outbound egress)",
+        help="Outbound egress policy TARGET: 'deny_all' (default), 'public', 'lan', "
+        "'allow_all' (public + lan), a domain pattern (e.g. pypi.org, *.example.com), "
+        "or an IP/CIDR (can be repeated)",
     )
     parser.add_argument(
         "--ingress",
@@ -230,20 +231,26 @@ def _resolve_network(
         return False
 
     rules: list[NetworkRule] = []
+    has_deny_all = False
     for raw in egress_specs:
         norm = raw.strip().lower()
-        target: str | NetworkTarget
-        if norm == "public":
-            target = PUBLIC
+        if norm in {"deny_all", "deny-all"}:
+            has_deny_all = True
+            continue
+        if norm in {"allow_all", "allow-all"}:
+            rules.append(Egress.allow(PUBLIC, LAN))
+        elif norm == "public":
+            rules.append(Egress.allow(PUBLIC))
         elif norm == "lan":
-            target = LAN
+            rules.append(Egress.allow(LAN))
         else:
-            target = raw
-        rules.append(Egress.allow(target))
+            rules.append(Egress.allow(raw))
+    if has_deny_all and rules:
+        raise ValueError("--egress deny_all cannot be combined with other --egress targets")
     if ingress_specs:
         rules.append(Ingress.allow(*ingress_specs))
         rules.append(Ingress.deny())
-    return NetworkPolicy(*rules)
+    return NetworkPolicy(rules) if rules else NetworkPolicy.deny_all()
 
 
 def cmd(args: argparse.Namespace) -> int:

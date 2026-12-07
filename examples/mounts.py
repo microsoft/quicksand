@@ -28,7 +28,7 @@ async def main():
         (hot_dir / "message.txt").write_text("Hello from the host (dynamic mount)!\n")
 
         # --- 1. Boot-time mount (declared in constructor) ---
-        # CIFS mounts work with any NetworkPolicy (including default deny-all NetworkPolicy())
+        # CIFS mounts work with any NetworkPolicy (including default NetworkPolicy.deny_all())
         async with UbuntuSandbox(
             mounts=[Mount(host=str(init_dir), guest="/mnt/init", readonly=True)],
         ) as sb:
