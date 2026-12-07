@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from typing import Literal
 
-    from quicksand_core._types import Forward, NetworkPolicy
+    from quicksand_core._types import Forward, NetworkPolicy, NetworkRule, NetworkTarget
 
 GLOBAL_SAVES_DIR = Path.home() / ".quicksand" / "sandboxes"
 
@@ -65,10 +65,24 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         help="Mount host directory into sandbox (can be repeated)",
     )
     parser.add_argument(
-        "--network",
-        choices=["none", "internal", "public", "public+lan"],
-        default=None,
-        help="Network policy preset (default: internal)",
+        "--no-network",
+        action="store_true",
+        help="Disable the virtual NIC (air-gapped)",
+    )
+    parser.add_argument(
+        "--egress",
+        action="append",
+        metavar="TARGET",
+        help="Allow outbound egress to TARGET: 'public', 'lan', a domain pattern "
+        "(e.g. pypi.org, *.example.com), or an IP/CIDR (can be repeated; "
+        "omitted denies all outbound egress)",
+    )
+    parser.add_argument(
+        "--ingress",
+        action="append",
+        metavar="CIDR",
+        help="Restrict host->guest (-p) callers to CIDR allowlist (can be repeated; "
+        "omitted allows all callers reaching declared -p listeners)",
     )
     parser.add_argument(
         "-p",
@@ -190,19 +204,47 @@ def _parse_forward(spec: str, *, guest_to_host: bool) -> Forward:
         raise ValueError(f"{spec} ({e}; expected [SRC_ADDR:]SRC_PORT:[DST_ADDR:]DST_PORT)") from e
 
 
-def _resolve_network(preset: str | None) -> NetworkPolicy | Literal[False]:
-    """Map CLI ``--network`` preset names to a ``SandboxConfig.network`` value."""
-    from quicksand_core import LAN, PUBLIC, Egress, NetworkPolicy
+def _resolve_network(
+    *,
+    no_network: bool = False,
+    egress: list[str] | None = None,
+    ingress: list[str] | None = None,
+    has_port_forwards: bool = False,
+) -> NetworkPolicy | Literal[False]:
+    """Build a ``SandboxConfig.network`` value from CLI network flags."""
+    from quicksand_core import LAN, PUBLIC, Egress, Ingress, NetworkPolicy
 
-    if preset is None or preset == "internal":
-        return NetworkPolicy()
-    if preset == "none":
+    egress_specs = egress or []
+    ingress_specs = ingress or []
+
+    if no_network:
+        conflicts: list[str] = []
+        if egress_specs:
+            conflicts.append("--egress")
+        if ingress_specs:
+            conflicts.append("--ingress")
+        if has_port_forwards:
+            conflicts.append("-p/--port or -g/--guest-port")
+        if conflicts:
+            raise ValueError(f"--no-network cannot be combined with {', '.join(conflicts)}")
         return False
-    if preset == "public":
-        return NetworkPolicy(Egress.allow(PUBLIC))
-    if preset == "public+lan":
-        return NetworkPolicy(Egress.allow(PUBLIC, LAN))
-    raise ValueError(f"Unsupported network preset: {preset!r}")
+
+    rules: list[NetworkRule] = []
+    if egress_specs:
+        targets: list[str | NetworkTarget] = []
+        for raw in egress_specs:
+            norm = raw.strip().lower()
+            if norm == "public":
+                targets.append(PUBLIC)
+            elif norm == "lan":
+                targets.append(LAN)
+            else:
+                targets.append(raw)
+        rules.append(Egress.allow(*targets))
+    if ingress_specs:
+        rules.append(Ingress.allow(*ingress_specs))
+        rules.append(Ingress.deny())
+    return NetworkPolicy(*rules)
 
 
 def cmd(args: argparse.Namespace) -> int:
@@ -242,7 +284,16 @@ async def _cmd_async(args: argparse.Namespace) -> int:
                 print(f"Invalid {flag} forward: {e}", file=sys.stderr)
                 return 1
 
-    network = _resolve_network(args.network)
+    try:
+        network = _resolve_network(
+            no_network=args.no_network,
+            egress=args.egress,
+            ingress=args.ingress,
+            has_port_forwards=bool(port_forwards),
+        )
+    except ValueError as e:
+        print(f"Invalid network configuration: {e}", file=sys.stderr)
+        return 1
 
     # Resolve accelerator
     _accel_map = {

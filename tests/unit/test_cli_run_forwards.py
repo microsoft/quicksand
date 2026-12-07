@@ -6,7 +6,7 @@ import argparse
 
 import pytest
 from quicksand.cli.run import _add_arguments, _parse_forward, _resolve_network
-from quicksand_core import LAN, PUBLIC, Egress, Forward, Guest, Host, NetworkPolicy
+from quicksand_core import LAN, PUBLIC, Egress, Forward, Guest, Host, Ingress, NetworkPolicy
 
 
 @pytest.mark.parametrize(
@@ -51,25 +51,95 @@ def test_parse_host_to_guest_rejects(spec):
 
 
 @pytest.mark.parametrize(
-    ("flag_val", "expected"),
+    ("argv", "expected"),
     [
-        (None, NetworkPolicy()),
-        ("none", False),
-        ("internal", NetworkPolicy()),
-        ("public", NetworkPolicy(Egress.allow(PUBLIC))),
-        ("public+lan", NetworkPolicy(Egress.allow(PUBLIC, LAN))),
+        (["ubuntu"], NetworkPolicy()),
+        (["--no-network", "ubuntu"], False),
+        (["--egress", "public", "ubuntu"], NetworkPolicy(Egress.allow(PUBLIC))),
+        (
+            ["--egress", "public", "--egress", "lan", "ubuntu"],
+            NetworkPolicy(Egress.allow(PUBLIC, LAN)),
+        ),
+        (
+            ["--egress", "PUBLIC", "--egress", "LAN", "ubuntu"],
+            NetworkPolicy(Egress.allow(PUBLIC, LAN)),
+        ),
+        (
+            ["--egress", "pypi.org", "--egress", "*.pythonhosted.org", "ubuntu"],
+            NetworkPolicy(Egress.allow("pypi.org", "*.pythonhosted.org")),
+        ),
+        (
+            ["--egress", "198.51.100.0/24", "--egress", "2001:db8::/32", "ubuntu"],
+            NetworkPolicy(Egress.allow("198.51.100.0/24", "2001:db8::/32")),
+        ),
+        (
+            ["--ingress", "127.0.0.1/32", "ubuntu"],
+            NetworkPolicy(Ingress.allow("127.0.0.1/32"), Ingress.deny()),
+        ),
+        (
+            ["--ingress", "127.0.0.1", "--ingress", "10.0.0.0/8", "ubuntu"],
+            NetworkPolicy(Ingress.allow("127.0.0.1/32", "10.0.0.0/8"), Ingress.deny()),
+        ),
+        (
+            ["--egress", "public", "--ingress", "127.0.0.1/32", "ubuntu"],
+            NetworkPolicy(Egress.allow(PUBLIC), Ingress.allow("127.0.0.1/32"), Ingress.deny()),
+        ),
     ],
 )
-def test_cli_run_network_presets(flag_val, expected):
+def test_cli_run_network_flags(argv, expected):
     parser = argparse.ArgumentParser()
     _add_arguments(parser)
-    argv = ["ubuntu"] if flag_val is None else ["--network", flag_val, "ubuntu"]
     args = parser.parse_args(argv)
-    assert _resolve_network(args.network) == expected
+    assert (
+        _resolve_network(
+            no_network=args.no_network,
+            egress=args.egress,
+            ingress=args.ingress,
+            has_port_forwards=bool(args.port or args.guest_port),
+        )
+        == expected
+    )
 
 
-@pytest.mark.parametrize("legacy", ["mounts_only", "full"])
-def test_cli_run_rejects_legacy_network_presets(legacy):
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--no-network", "--egress", "public", "ubuntu"],
+        ["--no-network", "--ingress", "127.0.0.1/32", "ubuntu"],
+        ["--no-network", "-p", "8080:80", "ubuntu"],
+        ["--no-network", "-g", "3128:8080", "ubuntu"],
+    ],
+)
+def test_cli_run_no_network_rejects_conflicts(argv):
+    parser = argparse.ArgumentParser()
+    _add_arguments(parser)
+    args = parser.parse_args(argv)
+    with pytest.raises(ValueError, match="--no-network cannot be combined"):
+        _resolve_network(
+            no_network=args.no_network,
+            egress=args.egress,
+            ingress=args.ingress,
+            has_port_forwards=bool(args.port or args.guest_port),
+        )
+
+
+@pytest.mark.parametrize(
+    ("kwargs",),
+    [
+        ({"egress": ["public+lan"]},),
+        ({"egress": ["https://pypi.org"]},),
+        ({"egress": [""]},),
+        ({"ingress": ["public"]},),
+        ({"ingress": ["not-a-cidr"]},),
+    ],
+)
+def test_cli_run_rejects_invalid_egress_or_ingress(kwargs):
+    with pytest.raises(ValueError):
+        _resolve_network(**kwargs)
+
+
+@pytest.mark.parametrize("legacy", ["none", "internal", "public", "mounts_only", "full"])
+def test_cli_run_rejects_removed_network_flag(legacy):
     parser = argparse.ArgumentParser()
     _add_arguments(parser)
     with pytest.raises(SystemExit):

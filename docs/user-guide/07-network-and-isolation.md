@@ -61,7 +61,7 @@ async with Sandbox(image="ubuntu", network=NetworkPolicy(Egress.allow(PUBLIC, LA
 | `NetworkPolicy(Egress.allow("pypi.org", ports=443))` | Allowlisted only | No | Yes | Yes |
 | `network=False` | No (no guest NIC) | No | No | Yes (9p only) |
 
-In the CLI, `quicksand run --network` maps to `none` (`False`), `internal` (`NetworkPolicy()`, default), `public` (`NetworkPolicy(Egress.allow(PUBLIC))`), and `public+lan` (`NetworkPolicy(Egress.allow(PUBLIC, LAN))`).
+In the CLI, `quicksand run` mirrors the same split: omitted flags use `NetworkPolicy()` (deny-all egress), `--no-network` sets `network=False`, repeatable `--egress TARGET` adds `Egress.allow(...)` (`public`, `lan`, domain patterns, or IP/CIDRs), and repeatable `--ingress CIDR` restricts `-p` callers to that CIDR allowlist (`Ingress.allow(*cidrs)` + `Ingress.deny()`).
 
 ## Port forwarding
 
