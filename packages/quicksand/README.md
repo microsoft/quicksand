@@ -16,6 +16,9 @@
 
 ## 🚀 Recent Releases
 
+- **quick-sandbox v0.16.0 / quicksand-core v0.17.0 / quicksand-net v0.1.0** (2026-12-07)
+  - 🛡️ **Host-enforced network policy (`quicksand-net`):** Bundled userspace network stack enforcing ordered `Egress`/`Ingress` firewall rules, Fake-IP domain allowlisting, TLS SNI / HTTP Host inspection, and symmetric `sb.network` / `sb.port_forwards` / `sb.mounts` controllers.
+  - 📦 **GHCR multi-arch images & `quicksand pull`:** >100 MB images (`alpine-desktop`, `ubuntu-desktop`, `agent`, `cua`) now ship as lightweight packages backed by GHCR OCI images, alongside unambiguous `Sandbox(image=)` resolution, `quicksand pull`, and custom PEP 503 `pypi://` indexes.
 - **quick-sandbox v0.14.0 / quicksand-core v0.15.0 / quicksand-kernel v0.1.0** (2026-12-03)
   - 📦 **Dockerless OCI images:** Pull and boot container images directly from Docker Hub, GHCR, or any OCI registry via `Sandbox(image="docker://...")`, without Docker even installed.
   - 🪶 **Smaller, unified images:** All shipped images now share `quicksand-kernel`, shrinking Alpine to ~8 MB and Ubuntu to ~48 MB (now published directly on PyPI).
