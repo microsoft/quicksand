@@ -18,7 +18,6 @@
 
 - **quick-sandbox v0.16.0 / quicksand-core v0.17.0 / quicksand-net v0.1.0** (2026-12-07)
   - 🛡️ **Network firewall policies:** Control which domains, IPs, and ports a sandbox can reach with `NetworkPolicy` presets (`deny_all()`, `public()`, `lan()`) or custom `Egress`/`Ingress` rules, and update rules, mounts, or port forwards live on running sandboxes.
-  - 📦 **Pre-fetch images with `quicksand pull`:** Cache `oci://`, `docker://`, and `pypi://` images (including custom PyPI indexes) ahead of time without booting a VM.
 - **quick-sandbox v0.14.0 / quicksand-core v0.15.0 / quicksand-kernel v0.1.0** (2026-12-03)
   - 📦 **Dockerless OCI images:** Pull and boot container images directly from Docker Hub, GHCR, or any OCI registry via `Sandbox(image="docker://...")`, without Docker even installed.
   - 🪶 **Smaller, unified images:** All shipped images now share `quicksand-kernel`, shrinking Alpine to ~8 MB and Ubuntu to ~48 MB (now published directly on PyPI).
