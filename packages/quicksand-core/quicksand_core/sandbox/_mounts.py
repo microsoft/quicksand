@@ -336,8 +336,12 @@ class _MountMixin(_SandboxProtocol):
                 if caller_cancel is None:
                     caller_cancel = exc
                 break
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Ignoring guest unmount error for %s during cleanup: %s",
+                    handle.guest,
+                    exc,
+                )
         self._dynamic_mounts.clear()
         boot_mounts: list[MountHandle] | None = getattr(self, "_boot_mounts", None)
         if boot_mounts is not None:

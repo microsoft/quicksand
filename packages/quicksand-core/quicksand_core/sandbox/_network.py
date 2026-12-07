@@ -104,9 +104,9 @@ class _ScopedMutation(Generic[_T, _H]):
             async def _rollback() -> None:
                 try:
                     _, handle = await apply_task
-                except BaseException:
+                except (Exception, asyncio.CancelledError):
                     return
-                with contextlib.suppress(BaseException):
+                with contextlib.suppress(Exception, asyncio.CancelledError):
                     await self._revert(handle)
 
             rb_task = asyncio.create_task(_rollback())
@@ -116,8 +116,9 @@ class _ScopedMutation(Generic[_T, _H]):
                         with _shield_anyio_cancellation():
                             await _wait_task_done(rb_task)
                     except asyncio.CancelledError:
-                        pass
-                with contextlib.suppress(BaseException):
+                        # Keep waiting until rollback finishes; original cancel re-raises below.
+                        continue
+                if not rb_task.cancelled():
                     rb_task.exception()
             finally:
                 self._active = False
@@ -314,7 +315,8 @@ class PortForwardsController:
     @overload
     def add(
         self, forward: Forward, /
-    ) -> _ScopedMutation[ForwardBinding, tuple[ForwardBinding, HostNetStack]]: ...
+    ) -> _ScopedMutation[ForwardBinding, tuple[ForwardBinding, HostNetStack]]:
+        pass
 
     @overload
     def add(
@@ -325,7 +327,8 @@ class PortForwardsController:
         *,
         protocol: Literal["tcp", "udp"] = "tcp",
         id: str = "",
-    ) -> _ScopedMutation[ForwardBinding, tuple[ForwardBinding, HostNetStack]]: ...
+    ) -> _ScopedMutation[ForwardBinding, tuple[ForwardBinding, HostNetStack]]:
+        pass
 
     def add(
         self,

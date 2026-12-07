@@ -983,13 +983,16 @@ class HostNetStack:
         self._pending_rollbacks.clear()
         self._last_stop_error = None
         first_cancel: asyncio.CancelledError | None = None
-        rollback_error: BaseException | None = None
+        rollback_error: Exception | None = None
         try:
             await self._acancel_rollback_task()
         except asyncio.CancelledError as exc:
             first_cancel = exc
-        except BaseException as exc:
+        except Exception as exc:
             rollback_error = exc
+        except BaseException:
+            self.stop()
+            raise
 
         loop = asyncio.get_running_loop()
         stop_error: BaseException | None = None
@@ -998,7 +1001,7 @@ class HostNetStack:
         except RuntimeError:
             try:
                 self.stop()
-            except BaseException as exc:
+            except Exception as exc:
                 stop_error = exc
         else:
             while not stop_fut.done():
@@ -1014,7 +1017,7 @@ class HostNetStack:
             if stop_fut.cancelled():
                 try:
                     self.stop()
-                except BaseException as exc:
+                except Exception as exc:
                     stop_error = exc
             else:
                 stop_error = stop_fut.exception()
@@ -1155,7 +1158,7 @@ class HostNetStack:
                         await self._sync_from_sidecar_locked()
                 except asyncio.CancelledError:
                     raise
-                except BaseException:
+                except Exception:
                     delay = min(delay * 2.0, 2.0)
                 else:
                     delay = 0.05

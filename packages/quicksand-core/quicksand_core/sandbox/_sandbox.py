@@ -601,7 +601,9 @@ class Sandbox(
                     if caught_cancel is None:
                         caught_cancel = exc
                 except Exception:
-                    pass
+                    logger.debug(
+                        "Ignoring stop cleanup error while aborting start()", exc_info=True
+                    )
             elif self._boot_task is None and self._inline_cleanup_done is not None:
                 try:
                     inline_cancel = await self._run_inline_cleanup(initial_cancel=caught_cancel)
@@ -611,7 +613,9 @@ class Sandbox(
                     if caught_cancel is None:
                         caught_cancel = exc
                 except Exception:
-                    pass
+                    logger.debug(
+                        "Ignoring inline cleanup error while aborting start()", exc_info=True
+                    )
 
             if caught_cancel is not None:
                 raise caught_cancel

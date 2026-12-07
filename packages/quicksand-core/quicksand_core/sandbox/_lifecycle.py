@@ -711,8 +711,8 @@ class _LifecycleMixin(_SandboxProtocol):
                 except asyncio.CancelledError as exc:
                     if caller_cancel is None:
                         caller_cancel = exc
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.debug("Ignoring QMP client close error during cleanup: %s", e)
                 finally:
                     if self._qmp_client is qmp_client:
                         self._qmp_client = None
