@@ -1,28 +1,4 @@
-"""
-Quicksand Alpine bundles a pre-built Alpine Linux 3.23 VM image for the quicksand
-agent harness. No downloads required after installation.
-
-Alpine is lightweight (~8 MB wheel vs ~48 MB for Ubuntu, both sharing the
-~15 MB quicksand-kernel) and boots quickly. It uses the apk package manager
-instead of apt.
-
-Quick start:
-    import asyncio
-    from quicksand import AlpineSandbox
-
-    async def main():
-        async with AlpineSandbox() as sb:
-            result = await sb.execute("cat /etc/os-release")
-            print(result.stdout)
-
-    asyncio.run(main())
-
-Or with custom configuration:
-    from quicksand import AlpineSandbox
-
-    async with AlpineSandbox(memory="512M", cpus=2) as sb:
-        result = await sb.execute("cat /etc/os-release")
-"""
+"""Bundled Alpine Linux 3.23 VM image package for Quicksand."""
 
 from __future__ import annotations
 
@@ -50,21 +26,17 @@ image = PackagedImageProvider("alpine", "quicksand-alpine", _IMAGES_DIR)
 
 
 class AlpineSandbox(Sandbox):
-    """Pre-configured Sandbox using the bundled Alpine image.
-
-    Alpine Linux is lightweight (~8 MB wheel + shared quicksand-kernel) and
-    boots faster than Ubuntu.
+    """Pre-configured Sandbox using the bundled Alpine Linux 3.23 image (~8 MB wheel).
 
     Usage::
+
+        from quicksand import AlpineSandbox, NetworkPolicy
 
         async with AlpineSandbox() as sb:
             result = await sb.execute("cat /etc/alpine-release")
 
-        async with AlpineSandbox(save="my-env") as sb:
+        async with AlpineSandbox(network=NetworkPolicy.public(), save="my-env") as sb:
             await sb.execute("apk add python3")
-
-        async with AlpineSandbox(image="my-env") as sb:
-            await sb.execute("python3 --version")
     """
 
     def __init__(

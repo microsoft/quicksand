@@ -139,12 +139,9 @@ class _InputMixin(_SandboxProtocol):
     async def screenshot(self, path: str | Path) -> None:
         """Save the current guest display as a PNG file on the host.
 
-        QEMU writes the raw framebuffer; this method converts it to a proper
-        PNG regardless of whether QEMU was compiled with PNG support (it often
-        outputs PPM binary data even when given a .png filename).
-
         Args:
             path: Destination path on the host for the PNG file.
+
         Requires ``enable_display=True``.
         """
         import tempfile
@@ -155,7 +152,7 @@ class _InputMixin(_SandboxProtocol):
         dest = Path(path).resolve()
         dest.parent.mkdir(parents=True, exist_ok=True)
 
-        # Capture to a temp file so we can inspect and convert if needed.
+        # QEMU screendump outputs PPM even for .png paths; capture and convert.
         with tempfile.NamedTemporaryFile(suffix=".ppm", delete=False) as tmp:
             tmp_path = tmp.name
 
@@ -169,10 +166,6 @@ class _InputMixin(_SandboxProtocol):
     async def query_display_size(self) -> tuple[int, int]:
         """Return the guest display resolution as ``(width, height)`` in pixels.
 
-        Takes a screendump and reads the PPM header to get the actual
-        framebuffer dimensions.  There is no QMP command that directly
-        returns the display resolution.
-
         Requires ``enable_display=True``.
         """
         import tempfile
@@ -180,6 +173,7 @@ class _InputMixin(_SandboxProtocol):
         self._require_display()
         assert self._qmp_client is not None
 
+        # QMP has no direct resolution query; read dimensions from a PPM screendump.
         with tempfile.NamedTemporaryFile(suffix=".ppm", delete=False) as tmp:
             tmp_path = tmp.name
 

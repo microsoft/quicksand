@@ -95,13 +95,8 @@ class NetworkProtocol(StrEnum):
 class NetworkTarget(StrEnum):
     """Built-in destination groups for :class:`Egress` rules.
 
-    - :attr:`PUBLIC`: Globally routable public internet addresses (plus DNS
-      resolution). Excludes RFC 1918, IPv6 ULA, link-local / cloud IMDS
-      (``169.254.169.254``), Azure WireServer (``168.63.129.16``), CGNAT,
-      reserved ranges, and host loopback.
-    - :attr:`LAN`: Routed private networks ONLY (``10.0.0.0/8``,
-      ``172.16.0.0/12``, ``192.168.0.0/16``, ``fc00::/7``). Excludes cloud
-      metadata, link-local, Azure WireServer, CGNAT, and host loopback.
+    - :attr:`PUBLIC`: Public internet addresses (excludes private, link-local/IMDS, and loopback).
+    - :attr:`LAN`: Private RFC 1918 and IPv6 ULA networks (excludes link-local/IMDS and loopback).
     """
 
     PUBLIC = "public"
@@ -201,11 +196,7 @@ def canonical_bind_ip(addr: str) -> ipaddress.IPv4Address | ipaddress.IPv6Addres
 def bind_addresses_overlap(addr_a: str, addr_b: str) -> bool:
     """Return True if two host bind addresses conflict on the same port and protocol.
 
-    ``quicksand-net`` binds IPv4 listeners with ``tcp4``/``udp4`` and IPv6
-    listeners with ``tcp6``/``udp6`` (IPv6-only, ``IPV6_V6ONLY=1``), so
-    ``0.0.0.0`` and ``::`` can coexist on the same port. After unmapping
-    IPv4-mapped IPv6 addresses, wildcard overlap applies only within the
-    same address family.
+    Unmaps IPv4-mapped IPv6 addresses and checks overlap within the same address family.
     """
     ip_a = canonical_bind_ip(addr_a)
     ip_b = canonical_bind_ip(addr_b)
@@ -401,28 +392,15 @@ def _split_egress_items(
 class Egress(BaseModel):
     """Host-enforced outbound firewall rule evaluated top-to-bottom (first match wins).
 
-    Every field is an independent match axis: values within one field OR, while
-    different fields on the same rule AND (``domains`` AND ``cidrs`` AND
-    ``ports`` AND ``protocol``). Use separate rules in :class:`NetworkPolicy`
-    to OR across different selector kinds.
+    Fields within a rule AND together; values within a field OR. Domain allow
+    rules match public IPs unless scoped with ``cidrs=``.
 
-    Use :meth:`Egress.allow` and :meth:`Egress.deny` with built-in targets
-    (:data:`PUBLIC`, :data:`LAN`), domain patterns, or IP/CIDRs::
+    Examples::
 
         Egress.allow(PUBLIC)
-        Egress.allow(PUBLIC, LAN)
         Egress.allow("pypi.org", "*.pythonhosted.org", ports=443)
-        Egress.deny("internal.example.com")
-        Egress.allow("git.corp.local", cidrs="10.24.0.0/16", ports=443)
         Egress.allow("git.corp.local", cidrs=LAN, ports=443)
-        Egress.allow("10.0.0.0/8", ports=[80, 443], protocol="tcp")
-
-    Domain allow rules without explicit ``cidrs`` default to :data:`PUBLIC`
-    (preventing DNS-rebinding SSRF to private networks, cloud metadata, or
-    host loopback). Specify ``cidrs=`` alongside domains to pin where those
-    domains may resolve while retaining TLS SNI / HTTP Host inspection.
-    CIDR-only allow rules authorize direct IP connections only and do not permit
-    guest DNS resolution.
+        Egress.deny("internal.example.com")
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -535,19 +513,15 @@ class Egress(BaseModel):
 
 
 class Ingress(BaseModel):
-    """Host-enforced inbound firewall rule evaluated top-to-bottom (first match wins).
+    """Host-enforced inbound firewall rule for :class:`Forward` host-to-guest listeners.
 
-    Controls which remote caller CIDRs may connect through user-declared
-    ``Forward(Host(...), Guest(...))`` listeners to guest destination ports.
-    Port binding/wiring itself is configured separately with :class:`Forward`.
+    Evaluated top-to-bottom (first match wins). Empty ``cidrs`` matches all
+    IPv4/IPv6 callers; empty ``ports`` matches all guest ports.
 
-    Use :meth:`Ingress.allow` and :meth:`Ingress.deny`::
+    Examples::
 
         Ingress.allow("10.0.0.0/8", ports=8000)
-        Ingress.deny("0.0.0.0/0", ports=8000)
-
-    When ``cidrs`` is empty, all source addresses (IPv4 and IPv6) match.
-    When ``ports`` is empty, all guest destination ports match.
+        Ingress.deny(ports=8000)
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -630,50 +604,17 @@ NetworkRule = Annotated[Egress | Ingress, Field(discriminator="kind")]
 
 
 class NetworkPolicy(BaseModel):
-    """Host-enforced firewall policy — an ordered list of ``Egress | Ingress`` rules.
+    """Host-enforced firewall policy of ordered :class:`Egress` and :class:`Ingress` rules.
 
-    All networked sandboxes run on the host-side ``quicksand-net`` userspace
-    network stack, enforcing egress, DNS, and ingress firewall rules outside the
-    VM so even root inside the guest cannot bypass policy. Host <-> guest port
-    wiring is configured separately with ``port_forwards`` / ``sb.port_forwards``.
-
-    Use a preset or pass explicit rules (bare ``NetworkPolicy()`` is not allowed):
-
-    - :meth:`NetworkPolicy.deny_all` (the :class:`Sandbox` default): virtual NIC
-      attached, all outbound egress and DNS denied; CIFS mounts, declared
-      ``port_forwards``, and live ``sb.network`` updates continue to work.
-    - :meth:`NetworkPolicy.public`: allow public internet (:data:`PUBLIC`); blocks
-      RFC 1918 / ULA, cloud metadata (IMDS / WireServer), and host loopback.
-    - :meth:`NetworkPolicy.lan`: allow private RFC 1918 / IPv6 ULA networks
-      (:data:`LAN`); blocks public internet, IMDS, and host loopback.
-    - :meth:`NetworkPolicy.allow_all`: allow both :data:`PUBLIC` and :data:`LAN`;
-      IMDS, link-local, and host loopback remain blocked.
-    - ``Sandbox(..., network=False)``: disables the VM virtual NIC completely
-      (air-gapped hardware; no CIFS mounts, no ``port_forwards``, no runtime
-      ``sb.network``; 9p mounts only).
-
-    Fixed firewall defaults:
-
-    - **Unmatched outbound egress is denied.**
-    - **Unmatched inbound callers on declared ``Forward(Host, Guest)`` listeners
-      are allowed.** Append ``Ingress.deny(ports=...)`` after ``Ingress.allow(...)``
-      rules for strict source-CIDR allowlisting.
-    - **Private, cloud-metadata (IMDS/WireServer), and host-loopback ranges are
-      always protected** unless explicitly allowed via :data:`LAN`, a narrow
-      CIDR, or a domain rule with ``cidrs=``.
+    Rules evaluate top-to-bottom (first match wins); unmatched egress is denied.
+    See ``docs/user-guide/07-network-and-isolation.md`` for full details.
 
     Examples::
 
-        NetworkPolicy.deny_all()                              # deny all egress (default)
-        NetworkPolicy.public()                                # public internet only
-        NetworkPolicy.lan()                                   # RFC 1918 / ULA only
-        NetworkPolicy.allow_all()                             # public + RFC 1918 / ULA
+        NetworkPolicy.public()
+        NetworkPolicy(Egress.allow("pypi.org", "*.pythonhosted.org", ports=443))
         NetworkPolicy(
-            Egress.deny("evil.example"),
-            Egress.allow("pypi.org", "*.pythonhosted.org", ports=443),
-            Egress.allow("git.corp.local", cidrs="10.24.0.0/16", ports=443),
-            Ingress.allow("10.0.0.0/8", ports=8000),
-            Ingress.deny(ports=8000),
+            Egress.allow(PUBLIC), Ingress.allow("10.0.0.0/8", ports=8000), Ingress.deny(ports=8000)
         )
     """
 
@@ -681,10 +622,7 @@ class NetworkPolicy(BaseModel):
 
     rules: tuple[NetworkRule, ...]
     nat64_prefixes: tuple[str, ...] = ()
-    """Optional RFC 6052 IPv6 NAT64 translation prefixes (``/32``, ``/40``,
-    ``/48``, ``/56``, ``/64``, or ``/96``) used by the host's DNS64/NAT64
-    network in addition to ``64:ff9b::/96`` and automatic RFC 7050
-    (``ipv4only.arpa.``) discovery."""
+    """Additional IPv6 NAT64 translation prefixes used by the host network."""
     inspect_sni: bool = True
     """Verify TLS ClientHello SNI on port 443 and HTTP/1.x Host headers on
     port 80 match the resolved domain, and block UDP/QUIC on ports 80 and 443
@@ -755,42 +693,22 @@ class NetworkPolicy(BaseModel):
 
     @classmethod
     def deny_all(cls) -> NetworkPolicy:
-        """Deny all outbound egress while keeping the virtual NIC attached.
-
-        Default policy on :class:`Sandbox`: blocks outbound internet, LAN, and
-        DNS while CIFS mounts, declared ``port_forwards``, and live
-        ``sb.network`` updates continue to work. Pass ``network=False`` to
-        :class:`Sandbox` instead to disable the VM virtual NIC completely.
-        """
+        """Deny all outbound egress while keeping mounts, port forwards, and the NIC active."""
         return cls(rules=())
 
     @classmethod
     def public(cls) -> NetworkPolicy:
-        """Allow outbound egress to the public internet (:data:`PUBLIC`).
-
-        Blocks RFC 1918 / IPv6 ULA private networks, cloud metadata /
-        link-local (``169.254.169.254``, ``168.63.129.16``), and host loopback.
-        Equivalent to ``NetworkPolicy(Egress.allow(PUBLIC))``.
-        """
+        """Allow outbound egress to the public internet (:data:`PUBLIC`)."""
         return cls(Egress.allow(PUBLIC))
 
     @classmethod
     def lan(cls) -> NetworkPolicy:
-        """Allow outbound egress to private RFC 1918 and IPv6 ULA networks (:data:`LAN`).
-
-        Blocks public internet, cloud metadata / link-local, and host loopback.
-        Equivalent to ``NetworkPolicy(Egress.allow(LAN))``.
-        """
+        """Allow outbound egress to private networks (:data:`LAN`)."""
         return cls(Egress.allow(LAN))
 
     @classmethod
     def allow_all(cls) -> NetworkPolicy:
-        """Allow outbound egress to both :data:`PUBLIC` and :data:`LAN`.
-
-        Allows globally routable internet and RFC 1918 / IPv6 ULA networks
-        while keeping cloud metadata (IMDS / WireServer), link-local, and host
-        loopback blocked. Equivalent to ``NetworkPolicy(Egress.allow(PUBLIC, LAN))``.
-        """
+        """Allow outbound egress to both :data:`PUBLIC` and :data:`LAN`."""
         return cls(Egress.allow(PUBLIC, LAN))
 
     @field_validator("rules", mode="before")
@@ -1104,25 +1022,17 @@ Endpoint = Annotated[Host | Guest, Field(discriminator="kind")]
 
 @dataclass(frozen=True)
 class Forward:
-    """Pure host <-> guest port wiring (no firewall rules; use :class:`Ingress` for filtering).
+    """Host <-> guest port wiring (use :class:`Ingress` for source filtering).
 
-    ``src`` is where connections/packets are accepted and ``dst`` is where they
-    are delivered. One end must be a :class:`Host` and the other a :class:`Guest`.
+    ``src`` accepts connections/packets and ``dst`` receives them. Host-to-guest
+    supports TCP and UDP; guest-to-host is TCP only.
 
-    Host to guest (TCP or UDP) exposes a guest service on the host::
+    Examples::
 
-        Forward(Host(8080), Guest(80))             # 127.0.0.1:8080 -> guest:80 (TCP)
-        Forward(Host(0), Guest(80))                # OS-assigned ephemeral host port
-        Forward(Host("0.0.0.0:8080"), Guest(80))   # bind all IPv4 interfaces
-        Forward(Host("::1", 8080), Guest(80))      # bind IPv6 loopback
-        Forward(Host(0), Guest(5353), protocol="udp")
-
-    Guest to host (TCP only) exposes a host service inside the VM, even under
-    the default deny-all :class:`NetworkPolicy`::
-
-        Forward(Guest(3128), Host(8080))                 # guest 10.0.2.101:3128 -> host:8080
-        Forward(Guest("10.0.2.102:80"), Host(5001))      # a second service on guest port 80
-        Forward(Guest(5432), Host("db.internal", 5432))  # pinhole to one remote service
+        Forward(Host(8080), Guest(80))                 # host:8080 -> guest:80 (TCP)
+        Forward(Host(0), Guest(80))                    # ephemeral host port -> guest:80
+        Forward(Host(0), Guest(5353), protocol="udp")  # ephemeral host port -> guest:5353 (UDP)
+        Forward(Guest(3128), Host(8080))               # guest:3128 -> host:8080 (TCP)
     """
 
     src: Endpoint
@@ -1790,14 +1700,12 @@ class BootTiming:
 
 
 class SandboxConfig(BaseModel):
-    """Configuration for a sandbox VM.
+    """Frozen configuration for a sandbox VM.
 
-    ``image`` is a string resolved at start time: an OCI reference
-    (``"python:3.12-slim"``, ``"ubuntu"``, ``"docker://..."``, ``"oci://..."``),
-    a PyPI image package (``"pypi://quicksand-alpine"``), a local built image
-    name (``"my-app"``), a save name (``"my-save"``), or a filesystem path.
-
-    Frozen after construction — never mutated.
+    ``image`` is resolved at start time: an OCI reference (``"python:3.12-slim"``,
+    ``"docker://..."``, ``"oci://..."``), a PyPI image package
+    (``"pypi://quicksand-alpine"``), a local built image name (``"my-app"``),
+    a save name (``"my-save"``), or a filesystem path.
     """
 
     model_config = ConfigDict(frozen=True, extra="ignore")
@@ -1808,31 +1716,20 @@ class SandboxConfig(BaseModel):
     cpus: int = 1
     mounts: list[Mount] = []
     port_forwards: list[Forward] = []
-    """TCP forwards in either direction. ``Forward(Host(...), Guest(...))``
-    exposes a guest port on the host; ``Forward(Guest(...), Host(...))`` exposes
+    """Port forwards: ``Forward(Host(...), Guest(...))`` (TCP or UDP) exposes a
+    guest port on the host; ``Forward(Guest(...), Host(...))`` (TCP only) exposes
     a host service inside the guest."""
     network: NetworkPolicy | Literal[False] = NetworkPolicy.deny_all()
-    """Host-enforced network policy powered by ``quicksand-net``, or ``False``
-    to boot without a virtual NIC.
-
-    - ``NetworkPolicy.deny_all()`` (default): virtual NIC attached; all outbound
-      egress and DNS are denied while CIFS mounts, declared ``port_forwards``,
-      and live ``sb.network`` updates continue to work.
-    - ``NetworkPolicy.public()`` / ``NetworkPolicy.lan()`` /
-      ``NetworkPolicy.allow_all()`` / ``NetworkPolicy(...)``: custom or preset
-      firewall rules.
-    - ``network=False``: disables the VM virtual NIC completely (hardware
-      air-gap; no CIFS mounts, no ``port_forwards``, no runtime ``sb.network``;
-      9p mounts only)."""
+    """Host-enforced :class:`NetworkPolicy` (default: ``NetworkPolicy.deny_all()``),
+    or ``False`` to boot without a virtual NIC (disables CIFS mounts,
+    ``port_forwards``, and runtime ``sb.network``)."""
     extra_qemu_args: list[str] = []
     boot_timeout: float = Timeouts.BOOT_DEFAULT
     accel: Accelerator | Literal["auto"] | None = "auto"
     disk_size: str | None = None
     enable_display: bool = False
     host_dns_proxy: bool | None = None
-    """Deprecated no-op retained for compatibility. ``quicksand-net`` resolves
-    guest DNS natively on the host (OS resolver on macOS/Windows, pure-Go
-    ``/etc/hosts`` + ``/etc/resolv.conf`` resolver on Linux)."""
+    """Deprecated; ignored."""
 
     @model_validator(mode="before")
     @classmethod

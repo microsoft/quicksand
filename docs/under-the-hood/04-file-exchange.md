@@ -5,28 +5,26 @@ Companion to [File Exchange](../user-guide/04-file-exchange.md).
 ## CIFS mounts (default)
 
 ```python
-Sandbox(
-    image="ubuntu",
+from quicksand import Mount, UbuntuSandbox
+
+UbuntuSandbox(
     mounts=[Mount("/host/code", "/mnt/code")],
 )
 ```
 
-CIFS mounts don't add any QEMU flags for the mount itself. Instead, `quicksand-net` intercepts guest TCP connections to `10.0.2.100:445` and relays them to Quicksand's pure-Python SMB3 server (`quicksand-smb`):
+CIFS mounts add no QEMU flags of their own. Instead, `quicksand-net` intercepts guest TCP traffic to `10.0.2.100:445` and relays it to the host SMB server (`quicksand_core/host/smb.py`):
 
-- **macOS/Linux**: runs in a dedicated per-sandbox child subprocess (`python -m quicksand_smb --unix-socket ...`) listening on a private mode-0600 Unix domain socket (zero host TCP ports), keeping SMB frame parsing, Python GIL, memory, and open file descriptors isolated from the host orchestrator process.
-- **Windows**: runs in-process on a persistent loopback (`127.0.0.1`) TCP listener (no Administrator rights required), bounded by per-server connection, frame-size, and open-FD caps. On Windows, if a workload mounts host directories into untrusted guests and requires strict out-of-process filesystem serving, opt into native Windows SMB (`QUICKSAND_WINDOWS_NATIVE_SMB=1`).
+| Host | Server class | Transport & isolation |
+|---|---|---|
+| macOS / Linux (default) | `QuicksandSMBUnixServer` | Dedicated per-sandbox child subprocess (`python -m quicksand_smb --unix-socket ...`) on a private mode-0600 Unix domain socket (zero host TCP ports; isolates SMB parsing, GIL, memory, and FDs from the host process) |
+| Windows (default) | `QuicksandSMBTCPServer` | Pure-Python `quicksand-smb` run in-process on a loopback-only (`127.0.0.1`) TCP listener (no Administrator rights; bounded by connection, frame-size, and open-FD caps) |
+| Windows (opt-in) | `WindowsSMBServer` | Native Windows SMB via PowerShell `New-SmbShare` on port 445 (`QUICKSAND_WINDOWS_NATIVE_SMB=1`) for strict out-of-process serving to untrusted guests |
 
-The guest agent mounts the share directly via Linux's `mount(2)` syscall (no `/bin/mount` or `mount.cifs` required in the guest), passing options such as `username=guest,sec=none,vers=3.0,nosharesock,port=445` (omitting empty `password=`, which the kernel rejects).
+The guest agent mounts each share (`QUICKSAND0`, `QUICKSAND1`, ...) directly via Linux's `mount(2)` syscall — no guest `/bin/mount` or `mount.cifs` binary is needed.
 
-`nosharesock` forces a dedicated TCP connection per mount. Without it, a mount/unmount/mount cycle wedges because the kernel CIFS client tries to resume a session the server already closed.
-
-For the bundled SMB server, Quicksand also appends `nobrl`: SMB byte-range locks
-are not implemented, so the guest kernel handles locking locally instead.
-This applies to both boot-time and hot mounts. Locks do not coordinate access
-with the host or other mounts/sandboxes. Servers that support byte-range locks,
-such as the optional native SMB backend, retain server-side locking.
-
-Each mount gets its own SMB share name (`QUICKSAND0`, `QUICKSAND1`, ...). The SMB server maps each share name to the corresponding host directory.
+- **Bundled server options**: `username=guest,sec=none,vers=3.0,nosharesock,port=445,nobrl` (omitting empty `password=`, which the kernel rejects). Native Windows SMB uses configured credentials with `sec=ntlmssp` and retains server-side byte-range locks.
+- **`nosharesock`**: Forces a dedicated TCP connection per mount so mount/unmount/mount cycles cannot wedge on a closed session.
+- **`nobrl`**: Disables SMB byte-range locks for `quicksand-smb` (unimplemented); the guest kernel handles locking locally without coordinating with the host or other sandboxes.
 
 ## Hot-mounts
 
@@ -34,7 +32,7 @@ Each mount gets its own SMB share name (`QUICKSAND0`, `QUICKSAND1`, ...). The SM
 handle = await sb.mount("/host/project", "/mnt/project")
 ```
 
-Hot-mounts use the same CIFS mechanism. The per-sandbox SMB3 server is already available (wired up at boot — `quicksand-net` relays `10.0.2.100:445` to the dedicated SMB subprocess over a private Unix domain socket on macOS/Linux, or to the loopback TCP listener on Windows), so adding a mount just:
+Hot-mounts reuse the same `quicksand-net` (`10.0.2.100:445`) and SMB server wiring established at boot:
 
 1. Registers a new share name in the running SMB server
 2. Sends a native `mount` RPC to the guest via the agent
@@ -44,8 +42,7 @@ No QEMU restart or new flags needed.
 ## 9p mounts (macOS / Linux)
 
 ```python
-Sandbox(
-    image="ubuntu",
+UbuntuSandbox(
     network=False,
     mounts=[Mount("/host/data", "/mnt/data", type="9p")],
 )

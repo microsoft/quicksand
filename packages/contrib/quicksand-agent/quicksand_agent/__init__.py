@@ -1,18 +1,4 @@
-"""
-Quicksand Agent provides a pre-configured Ubuntu 24.04 Python 3.12 agent
-sandbox backed by ``ghcr.io/microsoft/quicksand/agent``.
-
-Quick start:
-    import asyncio
-    from quicksand import AgentSandbox
-
-    async def main():
-        async with AgentSandbox() as sb:
-            result = await sb.execute("python3 --version")
-            print(result.stdout)
-
-    asyncio.run(main())
-"""
+"""Ubuntu 24.04 Python 3.12 AI agent sandbox backed by GHCR."""
 
 from __future__ import annotations
 
@@ -37,8 +23,7 @@ DEFAULT_IMAGE = ghcr_image_ref("agent", __version__, package_name="quicksand-age
 class AgentSandbox(Sandbox):
     """Pre-configured Sandbox with Python 3.12, uv, build-essential, and common agent libraries.
 
-    Pulls the matching ``ghcr.io/microsoft/quicksand/agent`` OCI image on first
-    use and caches it locally.
+    Pulls ``ghcr.io/microsoft/quicksand/agent`` on first use and caches it locally.
 
     Usage::
 

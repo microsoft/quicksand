@@ -2,7 +2,10 @@
 
 This guide covers publishing image packages to PyPI. To run an existing registry image you don't need one: pass it straight to `Sandbox(image="python:3.12-slim")`. See [OCI Image or PyPI Package?](../user-guide/docker-images.md#oci-image-or-pypi-package) to decide.
 
-Shipped offline image packages (`quicksand-ubuntu`, `quicksand-alpine`) are **pristine rootfs packages**: built from a standard `Dockerfile` via `quicksand-image-tools` and booted with `quicksand-kernel`. Once published (to PyPI or a private PEP 503 index), users can `pip install` it and use its `Sandbox` subclass or boot it directly with `Sandbox(image="pypi://<name>")` (or `Sandbox(image="pypi://<host>/<index-path>/<name>")` for private indexes). Larger (>100 MB) environments (`quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`, `quicksand-agent`, `quicksand-cua`) live under `packages/contrib/` as pure-Python wrapper packages whose `docker/` directories publish multi-arch OCI images to `ghcr.io/microsoft/quicksand/<name>:<version>`.
+Quicksand ships two kinds of image packages under `packages/contrib/`:
+
+- **Bundled PyPI wheels (<100 MB)** such as `quicksand-alpine` and `quicksand-ubuntu`: built from a standard `Dockerfile` via `quicksand-image-tools` and booted with `quicksand-kernel`. Users can `pip install` the package and import its `Sandbox` subclass, or boot it directly with `Sandbox(image="pypi://<name>")` (or `pypi://<host>/<index-path>/<name>` for private PEP 503 indexes).
+- **GHCR OCI wrapper packages (>100 MB)** such as `quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`, `quicksand-agent`, and `quicksand-cua`: pure-Python wrappers whose `docker/` directories publish multi-arch OCI images to `ghcr.io/microsoft/quicksand/<name>:<version>` (see [OCI Images](../packages/oci-images.md)).
 
 ## Prerequisites
 

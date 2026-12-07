@@ -22,18 +22,9 @@ _BINARY_NAME = "quicksand-net.exe" if sys.platform == "win32" else "quicksand-ne
 
 
 def get_binary_path() -> Path:
-    """Return the path to the ``quicksand-net`` executable.
+    """Return the ``quicksand-net`` binary path (``QUICKSAND_NET_BIN`` or bundled).
 
-    Resolution order:
-    1. ``QUICKSAND_NET_BIN`` environment variable override
-    2. Bundled binary inside ``quicksand_net/bin/``
-
-    Implicit ``PATH`` lookup is intentionally avoided so a stale or untrusted
-    binary on ``PATH`` cannot silently replace the bundled policy-enforcement
-    sidecar. Set ``QUICKSAND_NET_BIN`` explicitly to use a custom build.
-
-    Raises:
-        FileNotFoundError: If no executable can be located.
+    Raises ``FileNotFoundError`` if neither exists; ``PATH`` is not searched.
     """
     override = os.environ.get("QUICKSAND_NET_BIN")
     if override:

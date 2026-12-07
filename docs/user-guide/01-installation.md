@@ -10,15 +10,15 @@ Install directly from PyPI to boot any OCI or Docker container image in a real h
 pip install quick-sandbox
 ```
 
-Or include any of Quicksand's pre-built sandbox packages (`alpine`, `ubuntu`, `alpine-desktop`, `ubuntu-desktop`, `agent`, `cua`, or `all`):
+Or include pre-built sandbox extras (see [Pre-built Packages](#pre-built-packages)):
 
 ```bash
 pip install 'quick-sandbox[alpine,ubuntu]'
 ```
 
-This installs the Python library, CLI, guest Linux kernel, and bundled QEMU on supported platforms (macOS ARM64, Linux x86_64/ARM64, Windows x86_64/ARM64). On those platforms, no system QEMU installation is needed.
+This installs the Python library, CLI, guest Linux kernel, and bundled QEMU on supported platforms (macOS ARM64, Linux x86_64/ARM64, Windows x86_64/ARM64) — no system QEMU installation needed.
 
-All six official environments are first-class PyPI packages that export a pre-configured `Sandbox` subclass (`AlpineSandbox`, `UbuntuSandbox`, `AlpineDesktopSandbox`, `UbuntuDesktopSandbox`, `AgentSandbox`, `CuaSandbox`). `quicksand-alpine` and `quicksand-ubuntu` bundle their disk images inside the wheel for offline first boot; the four larger packages (`quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`, `quicksand-agent`, `quicksand-cua`) are pure-Python wrappers pinned to their matching multi-arch OCI image on GitHub Container Registry (`ghcr.io/microsoft/quicksand/<name>:<version>`), which you can also pass directly to `Sandbox(image=...)` with no extra `pip install`.
+Pre-built environments (`AlpineSandbox`, `UbuntuSandbox`, etc.) are available as `quick-sandbox` extras: `alpine` and `ubuntu` bundle their disk images in PyPI wheels (no download at runtime), while the four larger packages wrap multi-arch GHCR OCI images — see [OCI Images](../packages/oci-images.md).
 
 To declare it as a dependency in your `pyproject.toml`:
 
@@ -29,20 +29,9 @@ dependencies = [
 ]
 ```
 
-## Install optional packages
+## Pre-pulling images without extras
 
-Install any pre-built sandbox package as a `quick-sandbox` extra with `pip` (see [Requirements](#requirements) for platform compatibility):
-
-```bash
-pip install 'quick-sandbox[alpine]'          # AlpineSandbox (bundled wheel, ~8 MB)
-pip install 'quick-sandbox[ubuntu]'          # UbuntuSandbox (bundled wheel, ~48 MB)
-pip install 'quick-sandbox[alpine-desktop]'  # AlpineDesktopSandbox (GHCR OCI-backed)
-pip install 'quick-sandbox[ubuntu-desktop]'  # UbuntuDesktopSandbox (GHCR OCI-backed)
-pip install 'quick-sandbox[agent]'           # AgentSandbox (GHCR OCI-backed)
-pip install 'quick-sandbox[cua]'             # CuaSandbox (GHCR OCI-backed)
-```
-
-Or pre-pull any OCI or PyPI image into the local cache (`~/.quicksand/cache/`) without installing extra Python packages:
+Pre-pull any OCI or PyPI image into the local cache (`~/.quicksand/cache/`) without installing extra Python packages:
 
 ```bash
 quicksand pull python:3.12-slim
@@ -76,16 +65,16 @@ async with AlpineSandbox() as sb:
 
 ### Pre-built Packages
 
+Install any extra via `pip install 'quick-sandbox[<extra>]'` (or `all`, or comma-separated like `'quick-sandbox[ubuntu,alpine,agent]'`):
+
 | Extra | Sandbox class | Backing image | Display |
 |-------|---------------|---------------|---------|
-| `alpine` | `AlpineSandbox` | Bundled PyPI wheel (~8 MB, offline) | No |
-| `ubuntu` | `UbuntuSandbox` | Bundled PyPI wheel (~48 MB, offline) | No |
+| `alpine` | `AlpineSandbox` | Bundled PyPI wheel (~8 MB, no download) | No |
+| `ubuntu` | `UbuntuSandbox` | Bundled PyPI wheel (~48 MB, no download) | No |
 | `alpine-desktop` (`desktop`) | `AlpineDesktopSandbox` | `ghcr.io/microsoft/quicksand/alpine-desktop` | Yes |
 | `ubuntu-desktop` | `UbuntuDesktopSandbox` | `ghcr.io/microsoft/quicksand/ubuntu-desktop` | Yes |
 | `agent` | `AgentSandbox` | `ghcr.io/microsoft/quicksand/agent` | No |
 | `cua` | `CuaSandbox` | `ghcr.io/microsoft/quicksand/cua` | No |
-
-You can combine multiple extras in one install, for example `pip install 'quick-sandbox[ubuntu,alpine,agent]'`.
 
 Alpine is smaller and boots faster. Ubuntu has a larger package ecosystem. Desktop packages add a graphical Xfce4 environment for screenshot, keyboard, and mouse interaction. `quicksand-agent` and `quicksand-cua` provide pre-configured Python 3.12 and browser automation environments.
 
@@ -135,4 +124,4 @@ If you prefer your system's QEMU (`brew install qemu`, `apt install qemu-system`
 pip install quicksand-core quicksand-kernel
 ```
 
-Quicksand automatically detects `qemu-system-x86_64` / `qemu-system-aarch64` on `PATH` when bundled QEMU is not installed. System QEMU **7.2 or newer** (supporting `-netdev stream`) is required for networked sandboxes, including the default `NetworkPolicy.deny_all()`; older system QEMU builds (such as Ubuntu 22.04's QEMU 6.2) can only run `network=False` unless upgraded or paired with `quicksand-qemu`. On Intel macOS (macOS 13.0+), `pip install quick-sandbox` still installs the prebuilt `universal2` `quicksand-net` wheel and automatically skips only bundled QEMU via an environment marker, falling back to system QEMU.
+Quicksand auto-detects `qemu-system-x86_64` / `qemu-system-aarch64` on `PATH` (system QEMU **7.2+** is required for networked sandboxes; older builds only support `network=False`). See [Under the Hood: Installation](../under-the-hood/01-installation.md) for platform markers (including Intel macOS) and glibc details.

@@ -22,7 +22,10 @@ qemu-system-aarch64 ... -L /path/to/share/qemu
 
 The `-L` flag tells QEMU where to find firmware and keymap files. Without it, QEMU falls back to compile-time defaults which may not exist.
 
-If the bundled package isn't installed, Quicksand falls back to system QEMU found on `PATH`. `quick-sandbox` declares `quicksand-qemu` with PEP 508 environment markers so platforms without a bundled wheel (such as Intel macOS) skip it automatically and fall back to system QEMU. Networked sandboxes (including the default `NetworkPolicy.deny_all()`) attach `quicksand-net` via QEMU's `-netdev stream` backend, which requires **QEMU 7.2 or newer** (verified before launch by `check_qemu_stream_netdev()`; `network=False` bypasses this requirement).
+If the bundled package isn't installed, Quicksand falls back to system QEMU on `PATH`:
+
+- **Automatic skip via PEP 508 markers**: `quick-sandbox` omits `quicksand-qemu` on platforms without a bundled wheel (such as Intel macOS), falling back to system QEMU.
+- **Minimum version (QEMU 7.2+)**: Networked sandboxes (including the default `NetworkPolicy.deny_all()`) attach `quicksand-net` via QEMU's `-netdev stream` backend, which requires **QEMU 7.2 or newer** (verified before launch by `check_qemu_stream_netdev()`). `network=False` bypasses this requirement.
 
 ## Shared kernel (`quicksand-kernel`)
 
@@ -83,7 +86,9 @@ binary directory as `bin_dir` to `BinaryBundler.set_platform_wheel_tag()` and
 include auditwheel in their build dependencies. The QEMU hook supplies both;
 applications using `Sandbox` do not need to change their build configuration.
 
-¹ **Windows ARM64 tag override:** When an ARM64 runner uses x86_64 Python through transparent emulation, `sysconfig.get_platform()` returns `win-amd64`. Without intervention, it would produce a **second** `win_amd64` wheel containing ARM64 binaries, colliding with the x64 wheel. `BinaryBundler.set_platform_wheel_tag()` (`quicksand-build-tools`) and `set_platform_wheel_tag()` (`quicksand-image-tools`) detect the native architecture through the Windows Registry (`HKLM\...\PROCESSOR_ARCHITECTURE`) and apply `win_arm64`. Native ARM64 Python already reports the correct tag.
+¹ **Windows ARM64 tag override:**
+- Under emulated x86_64 Python on an ARM64 runner, `sysconfig.get_platform()` returns `win-amd64`, which would produce a colliding `win_amd64` wheel holding ARM64 binaries.
+- `BinaryBundler.set_platform_wheel_tag()` (`quicksand-build-tools`) and `set_platform_wheel_tag()` (`quicksand-image-tools`) read the native architecture from `HKLM\...\PROCESSOR_ARCHITECTURE` and emit `win_arm64`. Native ARM64 Python already reports `win_arm64`.
 
 #### Image wheels (ubuntu, alpine, etc.): build runners → retag
 
@@ -109,14 +114,17 @@ operating systems. Retag runs only on `RETAG_RUNNERS`; these are the two image b
 | Windows | arm64 | arm64 (native) | `win_arm64` | qemu-system-aarch64 | WHPX ✅ |
 
 **Notes:**
-- **No macOS x86_64 QEMU wheel** — only `quicksand-qemu` lacks an Intel macOS wheel; macOS Intel users fall back to system QEMU 7.2+ via Homebrew. `quicksand-net` publishes a `macosx_13_0_universal2` wheel containing both `arm64` and `x86_64`, so `pip` automatically selects it on macOS 13.0+ for Apple Silicon, Intel macOS, and Rosetta Python (macOS 13.0+ is enforced by the wheel tag, matching Go 1.27's minimum macOS version; unsupported CPU architectures omit `quicksand-net` via marker so installing `quicksand-core` does not fail, though runnable VMs require supported x86_64 or ARM64 targets).
-- **Rosetta Python** — rare; gets no bundled wheel, falls back to system QEMU with software emulation (TCG).
-- **Acceleration** — requires support in both the host and QEMU build. The table lists the preferred accelerator, not a guarantee that it is available on every host.
-- **Single-architecture wheels** — all current QEMU wheels contain one architecture. Large image wheels also use the term "fat", but that means they carry VM image data rather than being a small PyPI stub.
+
+- **No macOS x86_64 QEMU wheel** — Intel macOS has no `quicksand-qemu` wheel and falls back to system QEMU 7.2+ (for example via Homebrew).
+- **`quicksand-net` wheels** — published for Linux (`x86_64`, `aarch64` — `manylinux_2_17` + `musllinux_1_1`), macOS (`macosx_13_0_universal2` covering Apple Silicon, Intel, and Rosetta on macOS 13.0+, matching Go 1.27), and Windows (`AMD64`, `ARM64`). Unsupported CPU architectures skip `quicksand-net` via PEP 508 markers; source builds require Go 1.27.3 (or Go 1.21+ with `GOTOOLCHAIN=auto`).
+- **Rosetta Python** — rare; gets no bundled QEMU wheel and falls back to system QEMU with software emulation (TCG).
+- **Acceleration** — requires support in both the host and QEMU build; the table lists the preferred accelerator, not a guarantee on every host.
+- **Single-architecture wheels** — all current QEMU wheels contain one architecture.
 
 ## Pre-built image packages (PyPI wheels vs GHCR OCI images)
 
 All shipped Python packages stay under PyPI's 100 MB limit and publish directly to PyPI:
+
 - `quicksand-alpine` (~8 MB), `quicksand-ubuntu` (~48 MB), `quicksand-kernel` (~15 MB), and `quicksand-qemu` publish platform wheels with their binaries/disks bundled inside.
 - `quicksand-alpine-desktop`, `quicksand-ubuntu-desktop`, `quicksand-agent`, and `quicksand-cua` publish tiny pure-Python (`py3-none-any`) wrapper wheels whose `DEFAULT_IMAGE` pins their matching per-package multi-arch OCI image tag at `ghcr.io/microsoft/quicksand/<name>:<version>`.
 

@@ -150,14 +150,8 @@ class _ExecutionMixin(_SandboxProtocol):
     async def create_user(self, name: str) -> SandboxUser:
         """Create an OS user in the sandbox and return a handle scoped to it.
 
-        Distro-agnostic: the guest agent creates the account by writing the
-        standard POSIX files (``/etc/passwd``, ``/etc/group``, ``/etc/shadow``),
-        so it behaves identically on Alpine, Ubuntu, and any other guest with
-        no dependency on distro-specific ``adduser``/``useradd`` tools.
-
-        Multiple users share one VM, giving logical per-user isolation
-        (separate ``$HOME``, ownership, credentials) without the memory cost of
-        a separate VM per user.
+        Works uniformly across guest distros and gives each user an isolated
+        ``$HOME`` and ownership within the same VM.
 
         Args:
             name: Username. Must match ``[a-z_][a-z0-9_-]*`` (max 32 chars).

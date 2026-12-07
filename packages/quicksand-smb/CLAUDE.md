@@ -4,11 +4,10 @@ Pure-Python SMB3 server for quicksand host-guest directory mounting.
 
 ## Overview
 
-An SMB3 file server supporting three transports:
+An SMB3 file server supporting two transports:
 
-- **macOS/Linux with `quicksand-net` (default)**: `quicksand-core` spawns `QuicksandSMBUnixServer` as a dedicated per-sandbox child subprocess (`python -m quicksand_smb --unix-socket ...`) running `serve_unix_socket` over a private mode-0600 Unix domain socket relayed by `quicksand-net` (`10.0.2.100:445`), opening zero host TCP ports while isolating SMB frame parsing, Python GIL, memory, and open FDs from the host orchestrator process (bounded by `max_connections`, hierarchical `OpenFileBudget` caps, and `quicksand-net`'s SMB guest-forward cap).
+- **macOS/Linux with `quicksand-net` (default)**: `quicksand-core` spawns `QuicksandSMBUnixServer` as a dedicated per-sandbox child subprocess (`python -m quicksand_smb --config ... --unix-socket ...`) running `serve_unix_socket` over a private mode-0600 Unix domain socket relayed by `quicksand-net` (`10.0.2.100:445`), opening zero host TCP ports while isolating SMB frame parsing, Python GIL, memory, and open FDs from the host orchestrator process (bounded by `max_connections`, hierarchical `OpenFileBudget` caps, and `quicksand-net`'s SMB guest-forward cap).
 - **Windows**: `quicksand-core` runs `QuicksandSMBTCPServer` in-process via `serve_socket` on a persistent loopback-only (`127.0.0.1`) ephemeral TCP listener (bounded by `max_connections` and `OpenFileBudget`), avoiding Administrator rights.
-- **Legacy inetd/stdio (`python -m quicksand_smb`)**: reads/writes on stdin/stdout so QEMU `guestfwd=cmd:` can spawn one process per guest TCP connection.
 
 ## Acceptance Criteria
 
@@ -102,8 +101,8 @@ All SMB3 paths and filenames are UTF-16LE encoded. Length fields are in bytes, n
 ### Windows FILETIME
 Timestamps are 100-nanosecond intervals since January 1, 1601. Convert from Unix: `filetime = int((unix_time + 11644473600) * 10_000_000)`.
 
-### Binary stdin/stdout
-QEMU's guestfwd passes raw TCP bytes via stdin/stdout. Must use `os.read()`/`os.write()` on raw file descriptors — NOT `sys.stdin.readline()` or print(). No buffering, no newline translation. The socket transport (`serve_socket`) instead uses `recv`/`sendall`, because `os.read()`/`os.write()` fail on socket file descriptors on Windows.
+### Raw binary socket I/O
+Socket transports (`serve_unix_socket` / `serve_socket`) use `recv`/`sendall` on raw sockets (no text buffering or newline translation), because `os.read()`/`os.write()` fail on socket file descriptors on Windows. The `serve_stdio` helper uses raw `os.read()`/`os.write()` on file descriptors rather than `sys.stdin.readline()` or `print()`.
 
 ### Credit System
 SMB3 uses credits for flow control. Grant generously (256 per response) to avoid stalls.
@@ -118,7 +117,7 @@ Used bundled Samba `smbd` binary listening on localhost TCP with anonymous acces
 - **Problem 4**: MD4 hash needed for NTLM auth, unavailable on OpenSSL 3.0+
 
 ### smbpasswd auth approach (abandoned)
-Attempted to write smbpasswd file directly. NT hash requires MD4(UTF-16LE(password)), but MD4 is unavailable in Python 3.13+ / OpenSSL 3.0+. Decided auth was unnecessary with the guestfwd approach.
+Attempted to write smbpasswd file directly. NT hash requires MD4(UTF-16LE(password)), but MD4 is unavailable in Python 3.13+ / OpenSSL 3.0+. Decided auth was unnecessary since each sandbox connects over an isolated private transport.
 
 ### SPNEGO-wrapped NTLMSSP_CHALLENGE (failed)
 Wrapped the NTLMSSP_CHALLENGE in a SPNEGO negTokenResp for SESSION_SETUP response. The Linux kernel SMB2 code does NOT support SPNEGO in session setup — it expects raw NTLMSSP tokens.

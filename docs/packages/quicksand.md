@@ -88,10 +88,11 @@ Each sandbox runs in a real virtual machine with hypervisor-level isolation:
 Key components:
 - **Bundled QEMU**: No system installation required
 - **Shared `quicksand-kernel`**: Linux kernel + initramfs (`quicksand-init`, static guest agent, `/sbin/mke2fs`) that boots unmodified OCI container images, local builds, and shipped images
+- **Host-side `quicksand-net`**: Default-deny firewall (`NetworkPolicy`), DNS filtering, and bidirectional port forwarding
 - **Guest agent**: Length-prefixed JSON-RPC over virtio-serial (with HTTP fallback) for command execution, argv execution, native mounts, and disk resize
 - **Disposable overlays**: Base image unchanged, writes go to temp overlay
-- **SMB/CIFS & 9p mounts**: Mount host directories into the VM
-- **Platform optimizations**: io_uring (~50% lower disk latency), IOThreads
+- **SMB/CIFS & 9p mounts**: Mount host directories at boot or at runtime
+- **Platform optimizations**: `io_uring` (~50% lower disk latency on Linux), IOThreads across all platforms
 
 ## Requirements
 

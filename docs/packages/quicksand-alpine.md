@@ -7,7 +7,7 @@ Alpine is lightweight and boots quickly, making it ideal for AI agents that need
 ## Why Alpine?
 
 Alpine Linux is a lightweight distribution that offers:
-- **Smaller image size**: ~8 MB wheel vs ~48 MB for Ubuntu (both share the ~15 MB `quicksand-kernel`)
+- **Smaller image size**: ~8 MB wheel published directly on PyPI (vs ~48 MB for Ubuntu; both share the ~15 MB `quicksand-kernel`)
 - **Faster boot time**: Less to load means quicker startup (~0.37s p50 with HVF)
 - **Minimal attack surface**: Only essential packages included
 - **musl libc**: Smaller, simpler C library
@@ -20,9 +20,10 @@ Use Alpine when you need fast, lightweight sandboxes. Use Ubuntu when you need b
 pip install 'quick-sandbox[alpine]'
 ```
 
-Or pull directly into the image cache without installing the Python package:
+Or boot/pre-cache directly without installing the extra:
 
 ```bash
+quicksand run pypi://quicksand-alpine
 quicksand pull pypi://quicksand-alpine
 ```
 
@@ -69,21 +70,16 @@ The Alpine 3.23 image includes:
 
 ## Installing Additional Packages
 
-Alpine uses `apk` for package management:
+Alpine uses `apk` for package management (enable outbound network access with `NetworkPolicy.public()`):
 
 ```python
-async with AlpineSandbox() as sb:
-    # Install packages
-    await sb.execute("apk add --no-cache git nodejs npm")
+from quicksand import AlpineSandbox, NetworkPolicy
 
-    # Use them
+async with AlpineSandbox(network=NetworkPolicy.public()) as sb:
+    await sb.execute("apk add --no-cache git nodejs npm")
     result = await sb.execute("node --version")
     print(result.stdout)
 ```
-
-## Package Size
-
-The wheel is ~8 MB (+ ~15 MB for the shared `quicksand-kernel` dependency), much smaller than Ubuntu (~48 MB) because Alpine is a minimal distribution. Because it fits well under PyPI's 100 MB limit, platform wheels are published directly to PyPI.
 
 ## License
 

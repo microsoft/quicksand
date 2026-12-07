@@ -5,8 +5,9 @@ Companion to [Sandbox Lifecycle](../user-guide/02-sandbox-lifecycle.md).
 ## Sandbox kwargs to QEMU command
 
 ```python
-Sandbox(
-    image="ubuntu",
+from quicksand import UbuntuSandbox
+
+UbuntuSandbox(
     memory="2G",
     cpus=4,
     accel="auto",
@@ -30,7 +31,7 @@ qemu-system-aarch64 \
 | `memory="2G"` | `-m 2G` | Passed through as-is |
 | `cpus=4` | `-smp 4` | Number of virtual CPU cores |
 | `accel="auto"` | `-accel hvf` (macOS) | Auto-detected per platform (see below) |
-| `image="ubuntu"` | `-kernel`, `-initrd`, `-drive` | Resolved to image files on disk |
+| `image=...` (or `UbuntuSandbox`) | `-kernel`, `-initrd`, `-drive` | Resolved to image files on disk |
 
 `-nodefaults` strips QEMU's built-in devices (floppy, CD-ROM, serial ports, etc.) so the command builds the VM from scratch with only what's needed.
 
@@ -46,7 +47,7 @@ The `-machine` flag is selected automatically based on architecture and platform
 ## Hardware acceleration
 
 ```python
-Sandbox(image="ubuntu")  # accel defaults to "auto"
+UbuntuSandbox()  # accel defaults to "auto"
 ```
 
 Auto-detection selects the best available accelerator:

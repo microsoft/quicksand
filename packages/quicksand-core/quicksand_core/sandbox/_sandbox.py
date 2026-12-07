@@ -131,32 +131,22 @@ class Sandbox(
     _MountMixin,
     _NetworkMixin,
 ):
-    """
-    Manages a single VM sandbox.
+    """Manages a single VM sandbox.
 
     ``image`` accepts an OCI reference (``"python:3.12-slim"``,
-    ``"ghcr.io/org/app:v1"``, ``"ubuntu"``, ``"docker://..."``, ``"oci://..."``),
-    a PyPI image package (``"pypi://quicksand-alpine"``), a local built image
-    name (``"my-app"``), or a save name/path.
+    ``"ghcr.io/org/app:v1"``, ``"docker://..."``, ``"oci://..."``), a PyPI image
+    package (``"pypi://quicksand-alpine"``), a local built image name, or a save
+    name/path.
 
     Start modes:
 
-    - Ephemeral (default): temporary overlay, discarded on stop.
-        Sandbox(image="python:3.12-slim")
-        Sandbox(image="ubuntu")
-
-    - Named: saves to .quicksand/sandboxes/<name>/ on stop.
-        Sandbox(image="ubuntu", save="my-env")
-
-    - From save: set ``image`` to a save name or path.
-        Sandbox(image="my-save")
-
-    - Named + from save: auto-save on stop.
-        Sandbox(image="my-save", save="next")
+    - Ephemeral (default): ``Sandbox(image="python:3.12-slim")``
+    - Auto-save on stop: ``Sandbox(image="python:3.12-slim", save="my-env")``
+    - Resume from save: ``Sandbox(image="my-save")`` (add ``save="next"`` to fork)
 
     Manual save (VM keeps running)::
 
-        async with Sandbox(image="ubuntu") as sb:
+        async with UbuntuSandbox(network=NetworkPolicy.public()) as sb:
             await sb.execute("apt-get update && apt-get install -y python3")
             await sb.save("my-save")
 

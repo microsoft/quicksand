@@ -54,7 +54,9 @@ await sb.revert("before-experiment")
 {"execute": "human-monitor-command", "arguments": {"command-line": "loadvm before-experiment"}}
 ```
 
-`loadvm` restores the QEMU VM (RAM, CPU registers, disk, and device state) to the exact point when `savevm` was called: running processes and open local files snap back, and the VM resumes execution from that point. Host-side `quicksand-net` state (active network policy rules, runtime ingress listeners, and external TCP/UDP sockets) is outside QEMU and does **not** roll back — callers should re-apply `sb.network.update(...)` if policy changed since the checkpoint and reconnect network connections as needed.
+`loadvm` restores the QEMU VM (RAM, CPU registers, disk, and device state) to the exact point when `savevm` was called: running processes and open local files snap back, and execution resumes from there.
+
+Host-side `quicksand-net` state (policy rules, ingress listeners, and open sockets) lives outside QEMU and does not roll back — re-apply `sb.network.update(...)` after reverting if policy changed since the checkpoint.
 
 ## Saves
 
@@ -88,9 +90,9 @@ After pivot:
   base.qcow2  ←  overlay-old.qcow2 (frozen)  ←  overlay-new.qcow2 (active)
 ```
 
-**Step 3: Write to save directory**
+**Step 3: Write to save directory (Save Format v8)**
 
-The frozen overlay chain is copied to `.quicksand/sandboxes/dev-env/`, along with a `manifest.json` recording the config and architecture.
+The frozen overlay chain is copied bottom-to-top to `.quicksand/sandboxes/dev-env/overlays/` (`0.qcow2`, `1.qcow2`, ...) alongside a `manifest.json` (`version: 8`, `config`, `arch`, `base_sha256`, `base_source`, `base_path`; legacy v7 manifests migrate automatically on load). On restore, Quicksand verifies `base_sha256` and fixes backing paths via `qemu-img rebase -u`.
 
 ## Checkpoints vs saves at the QEMU level
 

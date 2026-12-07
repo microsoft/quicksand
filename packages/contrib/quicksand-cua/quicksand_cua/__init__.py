@@ -1,19 +1,4 @@
-"""
-Quicksand CUA provides a pre-configured Ubuntu 24.04 browser automation (CUA)
-sandbox with Playwright, Chromium, Xvfb, x11vnc, and noVNC, backed by
-``ghcr.io/microsoft/quicksand/cua``.
-
-Quick start:
-    import asyncio
-    from quicksand import CuaSandbox
-
-    async def main():
-        async with CuaSandbox() as sb:
-            result = await sb.execute("echo hello")
-            print(result.stdout)
-
-    asyncio.run(main())
-"""
+"""Ubuntu 24.04 browser automation (CUA) sandbox backed by GHCR."""
 
 from __future__ import annotations
 
@@ -38,8 +23,7 @@ DEFAULT_IMAGE = ghcr_image_ref("cua", __version__, package_name="quicksand-cua")
 class CuaSandbox(Sandbox):
     """Pre-configured Sandbox with Playwright, Chromium, Xvfb, x11vnc, and noVNC.
 
-    Pulls the matching ``ghcr.io/microsoft/quicksand/cua`` OCI image on first
-    use and caches it locally.
+    Pulls ``ghcr.io/microsoft/quicksand/cua`` on first use and caches it locally.
 
     Usage::
 
