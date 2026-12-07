@@ -10,19 +10,29 @@ import logging
 # Re-export _types as types for external use (internal code uses _types to avoid shadowing stdlib)
 from . import _types as types
 from ._types import (
+    LAN,
+    PUBLIC,
     BootTiming,
+    Egress,
     Forward,
+    ForwardBinding,
     Guest,
     Host,
     ImageConfig,
     ImageProvider,
+    Ingress,
     Key,
     Mount,
     MountHandle,
     MountType,
-    NetworkMode,
+    NetworkEvent,
+    NetworkPolicy,
+    NetworkProtocol,
+    NetworkRule,
+    NetworkTarget,
     QuicksandGuestAgentMethod,
     ResolvedImage,
+    RuleAction,
     SaveManifest,
 )
 from .host import (
@@ -64,7 +74,18 @@ from .qemu.platform import (
     is_runtime_available,
 )
 from .qemu.pypi import PypiImageRef, is_pypi_ref, parse_pypi_ref, pull_pypi_image
-from .sandbox import ExecuteResult, Sandbox, SandboxConfig, SandboxConfigParams, SandboxUser
+from .sandbox import (
+    EgressController,
+    ExecuteResult,
+    IngressController,
+    MountController,
+    NetworkController,
+    PortForwardsController,
+    Sandbox,
+    SandboxConfig,
+    SandboxConfigParams,
+    SandboxUser,
+)
 
 __all__ = [  # noqa: RUF022
     # Types module alias
@@ -133,7 +154,22 @@ __all__ = [  # noqa: RUF022
     "resolve_packaged_image",
     "MachineType",
     "Key",
-    "NetworkMode",
+    "MountController",
+    "NetworkController",
+    "EgressController",
+    "IngressController",
+    "PortForwardsController",
+    "NetworkPolicy",
+    "NetworkRule",
+    "NetworkTarget",
+    "PUBLIC",
+    "LAN",
+    "Egress",
+    "Ingress",
+    "ForwardBinding",
+    "NetworkEvent",
+    "RuleAction",
+    "NetworkProtocol",
     "OS",
 ]
 

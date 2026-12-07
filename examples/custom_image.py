@@ -25,13 +25,18 @@ Then run this script.
 
 import asyncio
 
-from quicksand import NetworkMode, Sandbox
+from quicksand import NetworkPolicy, Sandbox
 
 
 async def main():
     # "py312" resolves to ~/.quicksand/images/py312/ built by the command above.
-    # Use NetworkMode.FULL for the install step so pip can reach PyPI.
-    async with Sandbox(image="py312", memory="2G", cpus=4, network_mode=NetworkMode.FULL) as sb:
+    # Allow public internet egress for the install step so pip can reach PyPI.
+    async with Sandbox(
+        image="py312",
+        memory="2G",
+        cpus=4,
+        network=NetworkPolicy.public(),
+    ) as sb:
         result = await sb.execute("python --version")
         print(f"Python version: {result.stdout.strip()}")
 

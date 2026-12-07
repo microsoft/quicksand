@@ -7,32 +7,39 @@ Reference: [MS-SMB2] Sections 2.2.37-2.2.42 and [MS-FSCC].
 
 from __future__ import annotations
 
-import contextlib
+import errno
 import logging
 import os
 import struct
+import sys
 from pathlib import Path
 
 from ._files import (
     FILE_ATTRIBUTE_ARCHIVE,
     FILE_ATTRIBUTE_DIRECTORY,
+    FILE_LIST_DIRECTORY,
     HandleInfo,
     HandleManager,
     _filetime,
     _filetime_now,
+    _reopen_regular_fd,
     _resolve_path,
 )
+from ._negotiate import MAX_TRANSACT_SIZE
 from ._protocol import SMBRequest, build_error_response, build_response_header
 from ._status import (
     STATUS_ACCESS_DENIED,
     STATUS_BUFFER_OVERFLOW,
     STATUS_BUFFER_TOO_SMALL,
+    STATUS_FILE_IS_A_DIRECTORY,
     STATUS_INVALID_HANDLE,
     STATUS_INVALID_PARAMETER,
     STATUS_NO_MORE_FILES,
     STATUS_NOT_SUPPORTED,
     STATUS_OBJECT_NAME_NOT_FOUND,
     STATUS_SUCCESS,
+    STATUS_TOO_MANY_OPENED_FILES,
+    STATUS_UNSUCCESSFUL,
 )
 
 logger = logging.getLogger("quicksand.smb.query")
@@ -163,9 +170,9 @@ def _build_ea_info() -> bytes:
     return struct.pack("<I", 0)
 
 
-def _build_access_info() -> bytes:
-    """FileAccessInformation: granted access mask."""
-    return struct.pack("<I", 0x001F01FF)  # FILE_ALL_ACCESS
+def _build_access_info(info: HandleInfo) -> bytes:
+    """FileAccessInformation: effective granted access mask for this handle."""
+    return struct.pack("<I", info.access_mask)
 
 
 def _build_position_info() -> bytes:
@@ -235,6 +242,7 @@ def handle_query_info(
     _struct_size, info_type, file_info_class, output_buffer_length = struct.unpack_from(
         "<HBBI", payload
     )
+    output_buffer_length = min(output_buffer_length, MAX_TRANSACT_SIZE)
     file_id = payload[24:40]
 
     import logging
@@ -311,7 +319,7 @@ def _handle_file_info(
     elif info_class == FILE_EA_INFORMATION:
         return _build_ea_info()
     elif info_class == FILE_ACCESS_INFORMATION:
-        return _build_access_info()
+        return _build_access_info(info)
     elif info_class == FILE_POSITION_INFORMATION:
         return _build_position_info()
     elif info_class == FILE_MODE_INFORMATION:
@@ -326,7 +334,7 @@ def _handle_file_info(
         data += _build_standard_info(st, info.is_dir)  # 24
         data += _build_internal_info(st)  # 8
         data += _build_ea_info()  # 4
-        data += _build_access_info()  # 4
+        data += _build_access_info(info)  # 4
         data += _build_position_info()  # 8
         data += _build_mode_info()  # 4
         data += _build_alignment_info()  # 4
@@ -598,6 +606,7 @@ def handle_query_directory(
     _struct_size, info_class, flags, _file_index = struct.unpack_from("<HBBI", payload)
     file_id = payload[8:24]
     name_offset, name_length, output_buffer_length = struct.unpack_from("<HHI", payload, 24)
+    output_buffer_length = min(output_buffer_length, MAX_TRANSACT_SIZE)
     logger.debug("QUERY_DIRECTORY: info_class=%d flags=0x%x", info_class, flags)
 
     info = handles.get(file_id)
@@ -606,6 +615,10 @@ def handle_query_directory(
 
     if not info.is_dir:
         return build_error_response(req.header, STATUS_INVALID_PARAMETER)
+
+    # MS-SMB2 §3.3.5.18: directory enumeration requires FILE_LIST_DIRECTORY.
+    if not (info.access_mask & FILE_LIST_DIRECTORY):
+        return build_error_response(req.header, STATUS_ACCESS_DENIED)
 
     # Parse search pattern
     pattern_start = name_offset - 64
@@ -617,42 +630,85 @@ def handle_query_directory(
     restart = bool(flags & SMB2_RESTART_SCANS)
     single_entry = bool(flags & SMB2_RETURN_SINGLE_ENTRY)
 
-    # Build or reset directory listing
-    if info.dir_entries is None or restart:
+    # Start or restart streaming directory enumeration bounded by fd_budget so
+    # large directories never materialize full snapshots in the host process.
+    if not info.dir_scan_started or restart:
+        handles.close_dir_iter(info)
+        info.dir_scan_started = False
+        info.dir_dot_idx = 0
+        info.dir_exhausted = False
+        info.dir_failed_status = None
+        if not handles.fd_budget.acquire():
+            return build_error_response(req.header, STATUS_TOO_MANY_OPENED_FILES)
         try:
-            entries = list(os.scandir(str(info.path)))
-        except OSError:
+            info.dir_iter = os.scandir(str(info.path))
+        except PermissionError:
+            handles.fd_budget.release()
+            return build_error_response(req.header, STATUS_ACCESS_DENIED)
+        except OSError as exc:
+            handles.fd_budget.release()
+            if exc.errno in (errno.EMFILE, errno.ENFILE):
+                return build_error_response(req.header, STATUS_TOO_MANY_OPENED_FILES)
             return build_error_response(req.header, STATUS_OBJECT_NAME_NOT_FOUND)
+        info.dir_scan_started = True
 
-        # Prepend . and ..
-        info.dir_entries = ["..", "."] + [e.name for e in entries]
-        info._scandir_cache = {e.name: e for e in entries}
-        info.dir_offset = 0
+    if info.dir_failed_status is not None:
+        return build_error_response(req.header, info.dir_failed_status)
 
-    if info.dir_offset >= len(info.dir_entries):
+    if info.dir_exhausted:
         return build_error_response(req.header, STATUS_NO_MORE_FILES)
 
-    # Build entries fitting in output buffer
+    # Build entries fitting in the bounded output buffer (O(1) state per handle).
     result_entries: list[bytes] = []
     total_size = 0
 
-    while info.dir_offset < len(info.dir_entries):
-        entry_name = info.dir_entries[info.dir_offset]
-
-        if entry_name in (".", ".."):
-            entry_data = _build_dir_entry(None, info_class, root_path=info.path, is_dot=entry_name)
-        else:
-            scandir_entry = info._scandir_cache.get(entry_name) if info._scandir_cache else None
-            if scandir_entry is None:
-                info.dir_offset += 1
+    while True:
+        if info.dir_dot_idx < 2:
+            dot_name = ".." if info.dir_dot_idx == 0 else "."
+            entry_data = _build_dir_entry(None, info_class, root_path=info.path, is_dot=dot_name)
+            if entry_data is None:
+                info.dir_dot_idx += 1
                 continue
-            entry_data = _build_dir_entry(scandir_entry, info_class)
+            if total_size + len(entry_data) > output_buffer_length:
+                if not result_entries:
+                    return build_error_response(req.header, STATUS_BUFFER_TOO_SMALL)
+                break
+            result_entries.append(entry_data)
+            total_size += len(entry_data)
+            info.dir_dot_idx += 1
+            if single_entry:
+                break
+            continue
 
+        if info.dir_pending is not None:
+            scandir_entry = info.dir_pending
+            info.dir_pending = None
+        elif info.dir_iter is not None:
+            try:
+                scandir_entry = next(info.dir_iter)
+            except StopIteration:
+                handles.close_dir_iter(info)
+                info.dir_exhausted = True
+                break
+            except OSError as exc:
+                handles.close_dir_iter(info)
+                status = (
+                    STATUS_ACCESS_DENIED
+                    if exc.errno in (errno.EACCES, errno.EPERM)
+                    else STATUS_UNSUCCESSFUL
+                )
+                info.dir_failed_status = status
+                return build_error_response(req.header, status)
+        else:
+            info.dir_exhausted = True
+            break
+
+        entry_data = _build_dir_entry(scandir_entry, info_class)
         if entry_data is None:
-            info.dir_offset += 1
             continue
 
         if total_size + len(entry_data) > output_buffer_length:
+            info.dir_pending = scandir_entry
             if not result_entries:
                 # First entry doesn't fit — buffer too small
                 return build_error_response(req.header, STATUS_BUFFER_TOO_SMALL)
@@ -660,12 +716,13 @@ def handle_query_directory(
 
         result_entries.append(entry_data)
         total_size += len(entry_data)
-        info.dir_offset += 1
 
         if single_entry:
             break
 
     if not result_entries:
+        handles.close_dir_iter(info)
+        info.dir_exhausted = True
         return build_error_response(req.header, STATUS_NO_MORE_FILES)
 
     # Chain entries: set NextEntryOffset for all except last
@@ -734,7 +791,7 @@ def handle_set_info(
     buffer_data = payload[buf_start : buf_start + buffer_length]
 
     if info_type == SMB2_0_INFO_FILE:
-        result = _handle_set_file_info(file_info_class, buffer_data, info, share_root)
+        result = _handle_set_file_info(file_info_class, buffer_data, info, share_root, handles)
     else:
         result = STATUS_NOT_SUPPORTED
 
@@ -752,12 +809,15 @@ def _handle_set_file_info(
     data: bytes,
     info: HandleInfo,
     share_root: Path | None,
+    handles: HandleManager,
 ) -> int:
     """Apply SET_INFO for file info classes. Returns NTSTATUS."""
     if info.readonly:
         return STATUS_ACCESS_DENIED
 
     if info_class == FILE_BASIC_INFORMATION:
+        if not info.can_write_attributes:
+            return STATUS_ACCESS_DENIED
         # CreationTime(8), LastAccessTime(8), LastWriteTime(8), ChangeTime(8), FileAttributes(4)
         if len(data) < 36:
             return STATUS_INVALID_PARAMETER
@@ -777,6 +837,8 @@ def _handle_set_file_info(
         return STATUS_SUCCESS
 
     elif info_class == FILE_DISPOSITION_INFORMATION:
+        if not info.can_delete:
+            return STATUS_ACCESS_DENIED
         if len(data) < 1:
             return STATUS_INVALID_PARAMETER
         delete_pending = struct.unpack_from("<B", data)[0]
@@ -784,23 +846,32 @@ def _handle_set_file_info(
         return STATUS_SUCCESS
 
     elif info_class == FILE_END_OF_FILE_INFORMATION:
+        if info.is_dir:
+            return STATUS_FILE_IS_A_DIRECTORY
+        if not info.can_write or info.fd < 0:
+            return STATUS_ACCESS_DENIED
         if len(data) < 8:
             return STATUS_INVALID_PARAMETER
         new_size = struct.unpack_from("<Q", data)[0]
         try:
-            if info.fd >= 0:
-                os.ftruncate(info.fd, new_size)
+            os.ftruncate(info.fd, new_size)
         except OSError:
             return STATUS_ACCESS_DENIED
         return STATUS_SUCCESS
 
     elif info_class == FILE_ALLOCATION_INFORMATION:
+        if info.is_dir:
+            return STATUS_FILE_IS_A_DIRECTORY
+        if not info.can_write or info.fd < 0:
+            return STATUS_ACCESS_DENIED
         # Can treat same as end-of-file for our purposes
         if len(data) < 8:
             return STATUS_INVALID_PARAMETER
         return STATUS_SUCCESS  # No-op
 
     elif info_class == FILE_RENAME_INFORMATION:
+        if not info.can_delete:
+            return STATUS_ACCESS_DENIED
         # ReplaceIfExists(1), Reserved(7), RootDirectory(8),
         # FileNameLength(4), FileName(variable)
         if len(data) < 20:
@@ -825,38 +896,52 @@ def _handle_set_file_info(
             return STATUS_ACCESS_DENIED
 
         old_path = info.path
-        reopen_path = None
+        had_fd = info.fd >= 0
+        # POSIX keeps open file descriptors attached to the inode across rename;
+        # only Windows requires closing and reopening the handle around os.rename.
+        close_for_rename = had_fd and sys.platform == "win32"
+        needs_read_fd = info.can_read or info.can_execute
+        if info.can_write:
+            reopen_flags = os.O_RDWR if needs_read_fd else os.O_WRONLY
+        elif info.can_append:
+            reopen_flags = (os.O_RDWR if needs_read_fd else os.O_WRONLY) | os.O_APPEND
+        else:
+            reopen_flags = os.O_RDONLY
         try:
             if new_path.exists() and not replace_if_exists:
                 from ._status import STATUS_OBJECT_NAME_COLLISION
 
                 return STATUS_OBJECT_NAME_COLLISION
 
-            if info.fd >= 0:
+            if close_for_rename:
                 os.close(info.fd)
                 info.fd = -1
 
             os.rename(str(old_path), str(new_path))
-            info.path = new_path
-
-            if not info.is_dir:
-                flags = os.O_RDONLY if info.readonly else os.O_RDWR
-                reopen_path = str(new_path)
-                info.fd = os.open(reopen_path, flags | getattr(os, "_O_BINARY", 0))
         except OSError:
-            if reopen_path:
-                with contextlib.suppress(OSError):
-                    os.close(info.fd)
-                info.fd = -1
-            if info.fd == -1 and not info.is_dir and old_path.exists():
+            if close_for_rename and info.fd == -1 and not info.is_dir and old_path.exists():
                 try:
-                    info.fd = os.open(
+                    info.fd = _reopen_regular_fd(
                         str(old_path),
-                        (os.O_RDONLY if info.readonly else os.O_RDWR) | getattr(os, "_O_BINARY", 0),
+                        reopen_flags,
                     )
                 except OSError:
                     info.fd = -1
+            if close_for_rename and info.fd == -1:
+                handles.fd_budget.release()
             return STATUS_ACCESS_DENIED
+
+        # Rename has committed on disk; update handle path and report success
+        # even if reopening the fd on Windows fails so client dentries stay
+        # consistent with host disk state (subsequent READ/WRITE/TRUNCATE/FLUSH
+        # explicitly reject fd == -1 with STATUS_ACCESS_DENIED).
+        info.path = new_path
+        if close_for_rename and not info.is_dir:
+            try:
+                info.fd = _reopen_regular_fd(str(new_path), reopen_flags)
+            except OSError:
+                info.fd = -1
+                handles.fd_budget.release()
         return STATUS_SUCCESS
 
     return STATUS_NOT_SUPPORTED

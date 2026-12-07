@@ -1,42 +1,87 @@
-"""Mount mixin — host-guest filesystem mounting operations for the Sandbox class.
+"""Mount mixin & controller — host-guest filesystem mounting for the Sandbox class.
 
 Boot-time mounts support two protocols:
-- ``cifs`` (default): CIFS/SMB3 over QEMU slirp networking. Hot-pluggable via
-  mount()/unmount(). Requires network_mode=FULL or MOUNTS_ONLY.
+- ``cifs`` (default): CIFS/SMB3 over ``quicksand-net``'s SMB guest forward
+  (``10.0.2.100:445``). Hot-pluggable via ``sb.mounts.mount()`` / ``unmount()``.
+  Requires a virtual NIC (``network`` must not be ``False``).
 - ``9p``: virtio-9p device configured at QEMU startup. No network required;
-  works with network_mode=NONE. Init-time only (not hot-pluggable).
+  works with ``network=False``. Init-time only (not hot-pluggable).
 
-The SMB server is lazily started only when CIFS mounts are present.
+The SMB server is started at boot whenever ``config.network_enabled`` is True
+so both boot-time and runtime hot-pluggable mount calls work seamlessly.
 """
 
 from __future__ import annotations
 
 import asyncio
+import builtins
 import contextlib
 import logging
 import os
-import sys
 
 from .._types import (
     MountHandle,
     MountOptions,
     NetworkConstants,
-    NetworkMode,
     QuicksandGuestAgentMethod,
     Timeouts,
 )
 from ..host.smb import SMBServer, create_smb_server
+from ._network import _ScopedMutation
 from ._protocol import _SandboxProtocol
 
 logger = logging.getLogger("quicksand.mounts")
+
+
+class MountController:
+    """Live host-to-guest filesystem mount controller (``sb.mounts``)."""
+
+    def __init__(self, mixin: _MountMixin) -> None:
+        self._mixin = mixin
+
+    def mount(
+        self,
+        host: str | os.PathLike[str],
+        guest: str,
+        readonly: bool = False,
+    ) -> _ScopedMutation[MountHandle, MountHandle]:
+        """Mount a host directory into the running sandbox (``await`` or ``async with``)."""
+
+        async def _apply(_scoped: bool) -> tuple[MountHandle, MountHandle]:
+            handle = await self._mixin._mount_dynamic(host, guest, readonly=readonly)
+            return handle, handle
+
+        async def _revert(handle: MountHandle) -> None:
+            if not self._mixin.is_running:
+                return
+            if handle not in self._mixin._dynamic_mounts:
+                return
+            await self._mixin.unmount(handle)
+
+        return _ScopedMutation(_apply, _revert)
+
+    async def unmount(self, handle: MountHandle) -> None:
+        """Unmount a mounted CIFS directory."""
+        await self._mixin.unmount(handle)
+
+    async def list(self) -> builtins.list[MountHandle]:
+        """Return currently active mounts (boot-time and dynamic)."""
+        boot_mounts: builtins.list[MountHandle] = list(getattr(self._mixin, "_boot_mounts", ()))
+        return [*boot_mounts, *self._mixin._dynamic_mounts]
 
 
 class _MountMixin(_SandboxProtocol):
     """Mixin providing host-guest mount operations via CIFS.
 
     Supports both boot-time mounts (from config.mounts) and dynamic
-    mounts via mount()/unmount() on a running sandbox.
+    mounts via ``sb.mounts`` (and ``sb.mount()`` / ``sb.unmount()``) on a
+    running sandbox.
     """
+
+    @property
+    def mounts(self) -> MountController:
+        """Runtime controller for host-to-guest filesystem mounts."""
+        return MountController(self)
 
     async def _guest_mount(
         self, source: str, target: str, fstype: str, options: str, readonly: bool
@@ -73,10 +118,10 @@ class _MountMixin(_SandboxProtocol):
             return False, str(msg)
         return True, ""
 
-    def _ensure_smb_server(self) -> SMBServer:
-        """Lazily start the SMB server on first mount."""
+    def _ensure_smb_server(self, *, exclude_ports: set[int] | None = None) -> SMBServer:
+        """Start the per-sandbox SMB server if not already running."""
         if self._smb_server is None:
-            self._smb_server = create_smb_server()
+            self._smb_server = create_smb_server(exclude_ports=exclude_ports)
             self._smb_server.start()
         return self._smb_server
 
@@ -92,30 +137,15 @@ class _MountMixin(_SandboxProtocol):
         """Mount a single CIFS share inside the guest."""
         assert self._smb_server is not None
 
-        # Servers that return a guestfwd command (QuicksandSMBServer) are reached
-        # through the guestfwd virtual IP. Servers without one
-        # (QuicksandSMBTCPServer / WindowsSMBServer) are reached directly through
-        # the slirp gateway (10.0.2.2) at the server's own port in FULL mode, or
-        # via the guestfwd relay in MOUNTS_ONLY mode.
-        uses_guestfwd = self._smb_server.get_guestfwd_cmd() is not None
-
-        if uses_guestfwd or self.config.network_mode is NetworkMode.MOUNTS_ONLY:
-            gateway = NetworkConstants.GUESTFWD_SMB_IP
-            port = NetworkConstants.GUESTFWD_SMB_PORT
-        else:
-            gateway = NetworkConstants.QEMU_SLIRP_GATEWAY
-            port = self._smb_server.port
+        # All networked sandboxes forward guest 10.0.2.100:445 through
+        # quicksand-net to the host SMB server (Unix socket on macOS/Linux,
+        # loopback TCP on Windows), opening an independent host connection per
+        # guest TCP stream on every platform.
+        gateway = NetworkConstants.GUESTFWD_SMB_IP
+        port = NetworkConstants.GUESTFWD_SMB_PORT
 
         username, password = self._smb_server.credentials
-        # Windows MOUNTS_ONLY forwards guestfwd over QEMU's single-stream socket
-        # chardev (-tcp:127.0.0.1:<port>); sharing the CIFS TCP connection lets
-        # concurrent mounts multiplex over that single stream.
-        share_socket = (
-            not uses_guestfwd
-            and self.config.network_mode is NetworkMode.MOUNTS_ONLY
-            and sys.platform == "win32"
-        )
-        cifs_opts = MountOptions.cifs_opts(username, password, share_socket=share_socket)
+        cifs_opts = MountOptions.cifs_opts(username, password)
         if not self._smb_server.supports_byte_range_locks:
             cifs_opts += ",nobrl"
         source = f"//{gateway}/{share_name}"
@@ -150,13 +180,10 @@ class _MountMixin(_SandboxProtocol):
 
         cifs_mounts = [m for m in self.config.mounts if m.type == "cifs"]
 
-        if cifs_mounts and self.config.network_mode not in (
-            NetworkMode.FULL,
-            NetworkMode.MOUNTS_ONLY,
-        ):
+        if cifs_mounts and not self.config.network_enabled:
             raise ValueError(
-                "CIFS mounts require network_mode=FULL or MOUNTS_ONLY. "
-                "Use type='9p' for mounts with network_mode=NONE."
+                "CIFS mounts require networking (cannot be used with network=False). "
+                "Use type='9p' for mounts with network=False."
             )
 
         await asyncio.sleep(MountOptions.STABILIZATION_DELAY)
@@ -164,6 +191,7 @@ class _MountMixin(_SandboxProtocol):
         server = self._ensure_smb_server() if cifs_mounts else None
         mounted_cifs: list[tuple[str, str]] = []  # (share_name, guest_path)
         mounted_9p: list[str] = []  # guest_paths (for rollback umount only)
+        boot_handles: list[MountHandle] = []
 
         p9_idx = 0
 
@@ -174,10 +202,26 @@ class _MountMixin(_SandboxProtocol):
                     share_name = server.add_share(mount.host, mount.readonly)
                     await self._mount_cifs_share(share_name, mount.guest, mount.readonly)
                     mounted_cifs.append((share_name, mount.guest))
+                    boot_handles.append(
+                        MountHandle(
+                            host=os.fspath(mount.host),
+                            guest=mount.guest,
+                            readonly=mount.readonly,
+                            _share_name=share_name,
+                        )
+                    )
                 elif mount.type == "9p":
                     tag = f"pb9p{p9_idx}"
                     await self._mount_9p_share(tag, mount.guest, mount.readonly)
                     mounted_9p.append(mount.guest)
+                    boot_handles.append(
+                        MountHandle(
+                            host=os.fspath(mount.host),
+                            guest=mount.guest,
+                            readonly=mount.readonly,
+                            _share_name="",
+                        )
+                    )
                     p9_idx += 1
         except Exception:
             # Rollback: unmount in reverse order
@@ -192,36 +236,24 @@ class _MountMixin(_SandboxProtocol):
                         server.remove_share(share_name)
             raise
 
+        if hasattr(self, "_boot_mounts"):
+            self._boot_mounts.extend(boot_handles)
+
     # ------------------------------------------------------------------
     # Dynamic mount API
     # ------------------------------------------------------------------
 
-    async def mount(
+    async def _mount_dynamic(
         self, host: str | os.PathLike[str], guest: str, readonly: bool = False
     ) -> MountHandle:
-        """Mount a host directory into the running sandbox.
-
-        Can be called any time after start(). Uses CIFS over QEMU slirp networking.
-
-        Args:
-            host: Absolute path to the host directory.
-            guest: Path inside the guest where the directory will be mounted.
-            readonly: Whether the mount should be read-only.
-
-        Returns:
-            A MountHandle that can be passed to unmount().
-
-        Raises:
-            RuntimeError: If the sandbox is not running, network is disabled,
-                or the mount fails.
-        """
+        """Internal implementation for dynamic CIFS mounting."""
         if not self.is_running:
             raise RuntimeError("Sandbox is not running")
 
-        if self.config.network_mode not in (NetworkMode.FULL, NetworkMode.MOUNTS_ONLY):
+        if not self.config.network_enabled:
             raise RuntimeError(
-                "Dynamic mounts require network_mode=FULL or MOUNTS_ONLY. "
-                "NONE disables networking entirely."
+                "Dynamic mounts require networking (cannot be used with network=False). "
+                "network=False disables the VM network interface."
             )
 
         host_str = os.fspath(host)
@@ -243,12 +275,28 @@ class _MountMixin(_SandboxProtocol):
         self._dynamic_mounts.append(handle)
         return handle
 
+    async def mount(
+        self, host: str | os.PathLike[str], guest: str, readonly: bool = False
+    ) -> MountHandle:
+        """Mount a host directory into the running sandbox.
+
+        Equivalent to ``await sb.mounts.mount(host, guest, readonly=readonly)``.
+        Prefer ``sb.mounts.mount(...)`` when using ``async with`` for scoped cleanup.
+        """
+        return await self._mount_dynamic(host, guest, readonly=readonly)
+
     async def unmount(self, handle: MountHandle) -> None:
-        """Unmount a previously mounted directory.
+        """Unmount a previously mounted CIFS directory.
 
         Args:
-            handle: The MountHandle returned by mount().
+            handle: The MountHandle returned by ``mount()`` or ``sb.mounts.list()``.
         """
+        if not handle._share_name:
+            raise RuntimeError(
+                f"Mount at {handle.guest!r} is a boot-time virtio-9p mount and cannot be "
+                "unmounted at runtime."
+            )
+
         ok, error = await self._guest_unmount(handle.guest)
         if not ok:
             logger.warning("umount %s failed: %s", handle.guest, error)
@@ -258,6 +306,9 @@ class _MountMixin(_SandboxProtocol):
 
         if handle in self._dynamic_mounts:
             self._dynamic_mounts.remove(handle)
+        boot_mounts: list[MountHandle] | None = getattr(self, "_boot_mounts", None)
+        if boot_mounts is not None and handle in boot_mounts:
+            boot_mounts.remove(handle)
 
     @property
     def active_mounts(self) -> list[MountHandle]:
@@ -270,21 +321,47 @@ class _MountMixin(_SandboxProtocol):
 
     async def _cleanup_mounts(self) -> list[tuple[str, Exception]]:
         """Stop SMB server if running. Returns list of (component, error) pairs."""
+        from ._lifecycle import _join_executor_mandatory
+
         errors: list[tuple[str, Exception]] = []
+        self._mount_cleanup_errors = []
+        caller_cancel: asyncio.CancelledError | None = None
 
-        # Unmount dynamic mounts in guest
+        # Unmount dynamic mounts in guest (best-effort; stop early if cancelled
+        # because QEMU is about to be terminated anyway).
         for handle in reversed(self._dynamic_mounts):
-            with contextlib.suppress(Exception):
-                await self._guest_unmount(handle.guest)
-        self._dynamic_mounts.clear()
-
-        # Stop SMB server
-        if self._smb_server is not None:
             try:
-                self._smb_server.stop()
-            except Exception as e:
-                errors.append(("SMB server", e))
-                logger.warning("Failed to stop SMB server: %s", e)
-            self._smb_server = None
+                await self._guest_unmount(handle.guest)
+            except asyncio.CancelledError as exc:
+                if caller_cancel is None:
+                    caller_cancel = exc
+                break
+            except Exception as exc:
+                logger.debug(
+                    "Ignoring guest unmount error for %s during cleanup: %s",
+                    handle.guest,
+                    exc,
+                )
+        self._dynamic_mounts.clear()
+        boot_mounts: list[MountHandle] | None = getattr(self, "_boot_mounts", None)
+        if boot_mounts is not None:
+            boot_mounts.clear()
 
+        # Stop SMB server off-loop so worker thread joins cannot stall the
+        # asyncio event loop for other sandboxes or timers. Use a shielded
+        # executor future so direct task cancellation cannot drop SMB teardown.
+        if self._smb_server is not None:
+            smb_server = self._smb_server
+            worker_err, exec_cancel = await _join_executor_mandatory(smb_server.stop)
+            if exec_cancel is not None and caller_cancel is None:
+                caller_cancel = exec_cancel
+            if worker_err is not None:
+                errors.append(("SMB server", worker_err))
+                logger.warning("Failed to stop SMB server: %s", worker_err)
+            if self._smb_server is smb_server:
+                self._smb_server = None
+
+        if caller_cancel is not None:
+            self._mount_cleanup_errors = list(errors)
+            raise caller_cancel
         return errors

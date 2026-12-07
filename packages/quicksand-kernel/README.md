@@ -35,7 +35,7 @@ QEMU is given the kernel and initramfs exactly as it is for packaged images. `/i
 1. Mounts `/proc`, `/sys`, and devtmpfs on `/dev`.
 2. Loads the boot-critical modules listed in `/modules/boot.load` in dependency order.
 3. Creates `/dev/virtio-ports/<name>` symlinks from sysfs, which udev would normally do. The agent's virtio-serial transport depends on this.
-4. Brings up `lo` unconditionally. Unless `quicksand.net=none` is set on the kernel command line (`NetworkMode.NONE`), configures `eth0` with the QEMU user-mode address (`10.0.2.15/24` via `10.0.2.2`) using the classic ioctl interface.
+4. Brings up `lo` unconditionally. Unless `quicksand.net=none` is set on the kernel command line (`network=False`), configures `eth0` with the `quicksand-net` virtual-network address (`10.0.2.15/24` via `10.0.2.2`) using the classic ioctl interface.
 5. Mounts `/dev/vda` on `/newroot` as ext4.
 6. Mounts a tmpfs at `/newroot/run/quicksand`, copies the agent, `/init` (as `modprobe`), and the module tree there, and writes `/etc/resolv.conf` (unless `quicksand.net=none`) and a minimal `/etc/hosts` when `/etc` exists.
 7. Frees the initramfs files, moves `/dev`, `/proc`, and `/sys` into `/newroot`, and switches root.

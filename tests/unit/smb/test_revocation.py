@@ -8,7 +8,6 @@ import multiprocessing
 import os
 import socket
 import struct
-import subprocess
 import sys
 import threading
 from collections.abc import Callable, Iterator
@@ -19,7 +18,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from quicksand_core.host.smb import QuicksandSMBServer, QuicksandSMBTCPServer
+from quicksand_core.host.smb import QuicksandSMBTCPServer, QuicksandSMBUnixServer
 from quicksand_smb import SMBConfig, SMBSession, _dispatch, _serve_loop
 from quicksand_smb._files import _filetime, _pwrite
 from quicksand_smb._protocol import (
@@ -37,7 +36,7 @@ from quicksand_smb._status import (
     STATUS_SUCCESS,
 )
 
-from tests.unit.smb.test_smb_server import _frame, _get_status, _smb_header
+from tests.unit.smb.test_smb_server import _get_status, _smb_header
 from tests.unit.test_mounts import _MockSandbox
 
 Client = Callable[[bytes], bytes]
@@ -68,7 +67,7 @@ def _create_request(
     *,
     options: int = 0,
     disposition: int = 1,
-    access: int = 0x12019F,
+    access: int = 0x13019F,
 ) -> bytes:
     filename = name.encode("utf-16-le")
     return (
@@ -95,7 +94,7 @@ def _create_request(
     )
 
 
-def _open(send: Client, tree: int, name: str, *, options: int = 0, access: int = 0x12019F) -> bytes:
+def _open(send: Client, tree: int, name: str, *, options: int = 0, access: int = 0x13019F) -> bytes:
     response = send(_create_request(tree, name, options=options, access=access))
     assert _get_status(response) == STATUS_SUCCESS
     return response[128:144]
@@ -139,7 +138,7 @@ def _file_request(operation: str, tree: int, file_id: bytes) -> bytes:
 
 @pytest.fixture
 def smb_server(request):
-    server = getattr(request, "param", QuicksandSMBServer)()
+    server = getattr(request, "param", QuicksandSMBTCPServer)()
     server.start()
     try:
         yield server
@@ -162,45 +161,17 @@ def _wire_client(server) -> Iterator[Client]:
     with contextlib.ExitStack() as stack:
         if isinstance(server, QuicksandSMBTCPServer):
             sock = stack.enter_context(socket.create_connection(("127.0.0.1", server.port), 5))
-
-            def send(packet: bytes) -> bytes:
-                write_frame_to_sock(sock, packet)
-                return read_frame_from_sock(sock)
+        elif isinstance(server, QuicksandSMBUnixServer):
+            assert server.socket_path is not None
+            sock = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+            sock.settimeout(5)
+            sock.connect(str(server.socket_path))
         else:
-            proc = subprocess.Popen(
-                [sys.executable, "-m", "quicksand_smb", "--config", str(server._config_path)],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-            stdin, stdout = proc.stdin, proc.stdout
+            raise TypeError(f"Unsupported SMB server transport: {type(server).__name__}")
 
-            def cleanup() -> None:
-                stdin.close()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
-                    raise
-                finally:
-                    stdout.close()
-                    assert proc.stderr is not None
-                    proc.stderr.close()
-                assert proc.returncode == 0
-
-            stack.callback(cleanup)
-
-            def send(packet: bytes) -> bytes:
-                stdin.write(_frame(packet))
-                stdin.flush()
-                header = stdout.read(4)
-                assert len(header) == 4
-                length = struct.unpack(">I", header)[0]
-                response = stdout.read(length)
-                assert len(response) == length
-                return response
+        def send(packet: bytes) -> bytes:
+            write_frame_to_sock(sock, packet)
+            return read_frame_from_sock(sock)
 
         negotiate = struct.pack("<HHHHI16sIHH", 36, 1, 0, 0, 0, os.urandom(16), 0, 0, 0)
         assert (
@@ -276,7 +247,17 @@ async def test_unmount_revokes_each_operation_first(smb_server, smb_session, tmp
     assert _get_status(send(_tree_request(mount._share_name))) == STATUS_BAD_NETWORK_NAME
 
 
-@pytest.mark.parametrize("smb_server", [QuicksandSMBServer, QuicksandSMBTCPServer], indirect=True)
+@pytest.mark.parametrize(
+    "smb_server",
+    [
+        QuicksandSMBTCPServer,
+        pytest.param(
+            QuicksandSMBUnixServer,
+            marks=pytest.mark.skipif(sys.platform == "win32", reason="Unix sockets on POSIX only"),
+        ),
+    ],
+    indirect=True,
+)
 @pytest.mark.parametrize("readonly", [False, True])
 async def test_held_wire_sessions_after_unmount(smb_server, tmp_path, readonly):
     sandbox = _MockSandbox()

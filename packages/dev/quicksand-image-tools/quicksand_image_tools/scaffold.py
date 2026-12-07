@@ -154,7 +154,7 @@ def scaffold(
         upper = f"{major}.{minor + 1}.0" if major == 0 else f"{major + 1}.0.0"
         return f"{dist_name}>={floor},<{upper}"
 
-    core_dep = _compatible_range("quicksand-core", "quicksand-core>=0.16.0,<0.17.0")
+    core_dep = _compatible_range("quicksand-core", "quicksand-core>=0.17.0,<0.18.0")
     kernel_dep = _compatible_range("quicksand-kernel", "quicksand-kernel>=0.1.1,<0.2.0")
     tools_dep = _compatible_range("quicksand-image-tools", "quicksand-image-tools>=0.8.0,<0.9.0")
 

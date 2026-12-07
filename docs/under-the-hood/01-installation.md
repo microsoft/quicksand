@@ -22,7 +22,7 @@ qemu-system-aarch64 ... -L /path/to/share/qemu
 
 The `-L` flag tells QEMU where to find firmware and keymap files. Without it, QEMU falls back to compile-time defaults which may not exist.
 
-If the bundled package isn't installed, Quicksand falls back to system QEMU found on `PATH`. `quick-sandbox` declares `quicksand-qemu` with PEP 508 environment markers so platforms without a bundled wheel (such as Intel macOS) skip it automatically and fall back to system QEMU.
+If the bundled package isn't installed, Quicksand falls back to system QEMU found on `PATH`. `quick-sandbox` declares `quicksand-qemu` with PEP 508 environment markers so platforms without a bundled wheel (such as Intel macOS) skip it automatically and fall back to system QEMU. Networked sandboxes (including the default `NetworkPolicy.deny_all()`) attach `quicksand-net` via QEMU's `-netdev stream` backend, which requires **QEMU 7.2 or newer** (verified before launch by `check_qemu_stream_netdev()`; `network=False` bypasses this requirement).
 
 ## Shared kernel (`quicksand-kernel`)
 
@@ -109,7 +109,7 @@ operating systems. Retag runs only on `RETAG_RUNNERS`; these are the two image b
 | Windows | arm64 | arm64 (native) | `win_arm64` | qemu-system-aarch64 | WHPX ✅ |
 
 **Notes:**
-- **No macOS x86_64 runner** — macOS Intel users fall back to system QEMU via Homebrew.
+- **No macOS x86_64 QEMU wheel** — only `quicksand-qemu` lacks an Intel macOS wheel; macOS Intel users fall back to system QEMU 7.2+ via Homebrew. `quicksand-net` publishes a `macosx_13_0_universal2` wheel containing both `arm64` and `x86_64`, so `pip` automatically selects it on macOS 13.0+ for Apple Silicon, Intel macOS, and Rosetta Python (macOS 13.0+ is enforced by the wheel tag, matching Go 1.27's minimum macOS version; unsupported CPU architectures omit `quicksand-net` via marker so installing `quicksand-core` does not fail, though runnable VMs require supported x86_64 or ARM64 targets).
 - **Rosetta Python** — rare; gets no bundled wheel, falls back to system QEMU with software emulation (TCG).
 - **Acceleration** — requires support in both the host and QEMU build. The table lists the preferred accelerator, not a guarantee that it is available on every host.
 - **Single-architecture wheels** — all current QEMU wheels contain one architecture. Large image wheels also use the term "fat", but that means they carry VM image data rather than being a small PyPI stub.

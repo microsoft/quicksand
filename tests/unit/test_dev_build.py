@@ -211,6 +211,7 @@ def test_release_wheel_hooks_follow_the_build_runner(monkeypatch, runner, retag_
     [
         (["quicksand-kernel"], False, False),
         (["quicksand-qemu"], False, False),
+        (["quicksand-net"], False, False),
         (["quicksand-core"], False, True),
         (["quicksand-build-tools"], True, True),
     ],

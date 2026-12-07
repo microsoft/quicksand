@@ -75,11 +75,12 @@ QEMU is larger than minimal single-OS VMMs (~15–44 MB wheel download depending
 
 ## Package Structure
 
-The project is a monorepo with 13 Python packages:
+The project is a monorepo with 14 Python packages:
 
 ```
 packages/
 ├── quicksand-core/                 # Core VM sandbox implementation
+├── quicksand-net/                  # Bundled host-side userspace network stack (Go / gVisor netstack)
 ├── quicksand-qemu/                 # Bundled QEMU binaries (per-platform)
 ├── quicksand-kernel/               # Kernel + initramfs for unmodified container images
 ├── quicksand-smb/                  # Pure-Python SMB3 server for host-guest mounts
@@ -96,11 +97,13 @@ packages/
     └── quicksand-image-tools/      # Build & scaffold pristine VM images from Dockerfiles
 ```
 
-**quicksand-core** — fundamental implementation. `Sandbox` class, host platform detection (`host/`), QEMU-specific subsystems (`qemu/`), and general utilities (`utils/`). No hard dependency on `quicksand-qemu`. QEMU binaries are located at runtime via `quicksand_qemu.get_bin_dir()` with a fallback to system QEMU.
+**quicksand-core** — fundamental implementation. `Sandbox` class, host platform detection (`host/`), QEMU-specific subsystems (`qemu/`), and general utilities (`utils/`). No hard dependency on `quicksand-qemu`. QEMU binaries are located at runtime via `quicksand_qemu.get_bin_dir()` with a fallback to system QEMU. Depends on `quicksand-net` on supported platforms for host-enforced VM networking.
+
+**quicksand-net** — static Go userspace network stack (gVisor `netstack`) attached to QEMU via `-netdev stream`. Enforces `NetworkPolicy` egress/ingress rules, Fake-IP DNS, TLS SNI / HTTP `Host` anti-fronting, anti-SSRF, SMB mount forwarding (`10.0.2.100:445`), and `Forward(...)` tunnels with zero root/admin privileges.
 
 **quicksand-qemu** — pre-built QEMU binaries via `get_bin_dir()`. Installed by default with `quick-sandbox` (or `pip install quicksand-qemu`). Separate from core so the core works with any QEMU installation.
 
-**quicksand-smb** — pure-Python SMB3 server for host-guest directory mounting. On macOS/Linux it runs in inetd mode (stdin/stdout), spawned per-connection by QEMU's `guestfwd=cmd:`, with no TCP port opened on the host. On Windows it is served in-process by quicksand-core on a loopback-only TCP listener. No external dependencies.
+**quicksand-smb** — pure-Python SMB3 server for host-guest directory mounting. On macOS/Linux it runs in a dedicated per-sandbox child subprocess on a private Unix domain socket (`QuicksandSMBUnixServer`) relayed by `quicksand-net` with no TCP port opened on the host. On Windows it is served in-process by `quicksand-core` on a loopback-only TCP listener (`QuicksandSMBTCPServer`). No external dependencies.
 
 **quicksand-build-tools** — shared build-time utilities for bundling native binaries into platform-specific wheels. Used by quicksand-qemu build hooks. Provides `BinaryBundler` with platform-specific logic for copying shared libraries, rewriting paths (install_name_tool on macOS, patchelf on Linux), and codesigning.
 
@@ -161,8 +164,7 @@ All configuration is passed as keyword arguments to `Sandbox(...)`:
 | `port_forwards` | List of `Forward(src, dst)` objects. `Forward(Host(port), Guest(port))` exposes a guest port on the host; `Forward(Guest(port), Host(port))` exposes a host service inside the guest. |
 | `save` | Auto-save name on stop (on `Sandbox.__init__`, not `SandboxConfig`) |
 | `workspace` | Workspace root for saves and local images (default: current working directory; on `Sandbox.__init__`, not `SandboxConfig`) |
-| `network_mode` | `NetworkMode` enum: `NONE`, `MOUNTS_ONLY` (default), `FULL` |
-| `host_dns_proxy` | Resolve guest DNS through a host-side DNS proxy (default: `False`) |
+| `network` | `NetworkPolicy \| Literal[False]`: `NetworkPolicy.deny_all()` (default), `NetworkPolicy.public()`, `NetworkPolicy.lan()`, `NetworkPolicy.allow_all()`, custom `NetworkPolicy(Egress.allow(...), Ingress.deny(...))`, or `False` (no guest NIC) |
 | `extra_qemu_args` | Additional QEMU command line arguments |
 | `boot_timeout` | VM boot timeout in seconds (default: auto; 60s HW-accelerated, 300s TCG) |
 | `accel` | Hardware accelerator (`"auto"`, specific `Accelerator`, or `None`) |
@@ -189,11 +191,11 @@ quicksand_core/
 ├── _types.py               # Shared constants, config dataclasses, state dataclasses
 ├── host/                   # Host-side, not QEMU-specific
 │   ├── arch.py             # Architecture enum + detection
+│   ├── netstack.py         # HostNetStack supervisor and control API client for quicksand-net
 │   ├── os_.py              # OS detection, accelerator detection, OS-level config
-│   ├── dns_proxy.py        # Optional host-side DNS proxy for guest name resolution
 │   ├── quicksand_guest_agent_client.py   # HTTP fallback client for host→guest agent
 │   ├── virtio_serial_agent_client.py     # Primary virtio-serial JSON-RPC agent client
-│   └── smb.py              # SMB server hierarchy (QuicksandSMBServer, QuicksandSMBTCPServer, WindowsSMBServer)
+│   └── smb.py              # SMB server hierarchy (QuicksandSMBUnixServer, QuicksandSMBTCPServer, WindowsSMBServer)
 ├── qemu/                   # QEMU-specific subsystems
 │   ├── arch.py             # QEMU architecture configs (machine types, binary names)
 │   ├── platform.py         # PlatformConfig, QEMU command building, runtime detection
@@ -307,11 +309,11 @@ QMP is used for both VM control and input injection:
 
 ### QuicksandGuestAgentClient (`host/quicksand_guest_agent_client.py`)
 
-Host→guest client supporting length-prefixed JSON RPC over virtio-serial (primary, requires no guest networking) and HTTP over QEMU's user-mode port forward (fallback). Authenticates with a per-session bearer token passed via kernel cmdline and negotiates capabilities returned on authentication. Uses exponential backoff for transient errors during startup.
+Host→guest client supporting length-prefixed JSON RPC over virtio-serial (primary, requires no guest networking) and HTTP over `quicksand-net`'s internal host-to-guest forward (fallback). Authenticates with a per-session bearer token passed via kernel cmdline and negotiates capabilities returned on authentication. Uses exponential backoff for transient errors during startup.
 
 ### SMBServer (`host/smb.py`)
 
-Cross-platform SMB file sharing. `SMBServer` is the abstract base class. `QuicksandSMBServer` (macOS/Linux, pure-Python SMB3 via QEMU guestfwd) and `QuicksandSMBTCPServer` (Windows default — the same pure-Python SMB3 server on a loopback-only TCP listener, no Administrator required) are concrete implementations. `WindowsSMBServer` (PowerShell New-SmbShare) remains available as an opt-in via `QUICKSAND_WINDOWS_NATIVE_SMB=1`. Shares are named `QUICKSAND0`, `QUICKSAND1`, etc. Supports dynamic add/remove of shares at runtime for hot-mounting.
+Cross-platform SMB file sharing. `SMBServer` is the abstract base class. `QuicksandSMBUnixServer` (macOS/Linux default — pure-Python SMB3 server running in a dedicated per-sandbox child subprocess on a private Unix domain socket relayed by `quicksand-net`) and `QuicksandSMBTCPServer` (Windows default — the same pure-Python SMB3 server run in-process on a loopback-only TCP listener, no Administrator required) are the primary implementations. `WindowsSMBServer` (PowerShell `New-SmbShare` on port 445, relayed via `quicksand-net`) remains available as an opt-in via `QUICKSAND_WINDOWS_NATIVE_SMB=1`. Shares are named `QUICKSAND0`, `QUICKSAND1`, etc. Supports dynamic add/remove of shares at runtime for hot-mounting.
 
 ---
 
@@ -340,27 +342,24 @@ Operations (exposed as virtio-serial RPC methods and HTTP endpoints):
 
 ## File Sharing
 
-Default mounts (boot-time and dynamic) use CIFS over QEMU user-mode networking (9p is also supported at boot on macOS/Linux, including with `NetworkMode.NONE`). The host runs an SMB server, and the guest mounts shares via the agent's native `mount` RPC (calling Linux `mount(2)` directly).
+Default mounts (boot-time and dynamic) use CIFS relayed through `quicksand-net` (9p is also supported at boot on macOS/Linux, including with `network=False`). The host runs an SMB server, and the guest mounts shares via the agent's native `mount` RPC (calling Linux `mount(2)` directly).
 
 ### Architecture
 
 ```
-Host                                          Guest (10.0.2.15)
-┌──────────────────────────┐                 ┌─────────────────────┐
-│  quicksand-smb            │                 │  guest-agent        │
-│  (pure-Python SMB3)      │◄── guestfwd ───│  mount(2) CIFS      │
-│  spawned per-connection  │   (QEMU inetd)  │  //10.0.2.100:445   │
-│  via stdin/stdout        │                 │  -> /mnt/data       │
-└──────────────────────────┘                 └─────────────────────┘
+Host                                                Guest (10.0.2.15)
+┌───────────────────────────┐   quicksand-net      ┌─────────────────────┐
+│  quicksand-smb            │◄─── Unix socket ────│  guest-agent        │
+│  (pure-Python SMB3)       │   (or 127.0.0.1     │  mount(2) CIFS      │
+│  child subprocess / TCP   │    TCP on Windows)  │  //10.0.2.100:445   │
+└───────────────────────────┘                     └─────────────────────┘
 ```
-
-(Diagram shows the macOS/Linux inetd transport. On Windows the same server runs in-process on a loopback TCP listener instead of being spawned per-connection.)
 
 **SMB server hierarchy** (`host/smb.py`):
 - `SMBServer` — abstract base class with `start()`, `stop()`, `add_share()`, `remove_share()`
-- `QuicksandSMBServer` — macOS/Linux: pure-Python SMB3 server (`quicksand-smb`) spawned per-connection by QEMU's `guestfwd` in inetd mode (stdin/stdout). No TCP port opened on the host, no external dependencies.
-- `QuicksandSMBTCPServer` — Windows default: the same pure-Python SMB3 server run in-process on a loopback-only (127.0.0.1) TCP listener. Requires no Administrator rights.
-- `WindowsSMBServer` — Windows opt-in (`QUICKSAND_WINDOWS_NATIVE_SMB=1`): uses native `New-SmbShare` / `Remove-SmbShare` via PowerShell.
+- `QuicksandSMBUnixServer` — macOS/Linux default: pure-Python SMB3 server (`quicksand-smb`) running in a dedicated per-sandbox child subprocess on a private Unix domain socket relayed by `quicksand-net`. No TCP port opened on the host, no external dependencies.
+- `QuicksandSMBTCPServer` — Windows default: the same pure-Python SMB3 server run in-process on a loopback-only (127.0.0.1) TCP listener relayed by `quicksand-net`. Requires no Administrator rights.
+- `WindowsSMBServer` — Windows opt-in (`QUICKSAND_WINDOWS_NATIVE_SMB=1`): uses native `New-SmbShare` / `Remove-SmbShare` via PowerShell (port 445, relayed by `quicksand-net`).
 - `create_smb_server()` — factory that returns the appropriate implementation.
 
 ### Boot-time mounts
@@ -388,13 +387,13 @@ Reuses the same SMB server instance (lazily started on first mount). No QEMU res
 
 ### Network requirement
 
-Mounts work with `MOUNTS_ONLY` (default) or `FULL` network modes. In `MOUNTS_ONLY` mode, QEMU uses `restrict=on` with a guestfwd tunnel (`10.0.2.100:445`) so the guest can reach the SMB server without internet access. On macOS/Linux, CIFS mounts use that same guestfwd path (`10.0.2.100:445`) in both `MOUNTS_ONLY` and `FULL` modes. On Windows with the bundled SMB backend, `MOUNTS_ONLY` forwards `10.0.2.100:445` over a QEMU socket chardev to the in-process TCP SMB listener on `127.0.0.1`, while `FULL` connects via the slirp gateway (`10.0.2.2`) on the SMB listener's port (the optional native Windows SMB backend uses port `445` with configured credentials). `NONE` disables networking entirely and does not support CIFS mounts (use 9p mounts on macOS/Linux instead).
+Mounts work with any `NetworkPolicy` (the default `NetworkPolicy.deny_all()`, `NetworkPolicy.public()`, or custom rules). `quicksand-net` intercepts guest traffic to `10.0.2.100:445` and forwards it to the host SMB server over a private Unix socket (macOS/Linux) or loopback TCP (Windows), even when all outbound internet traffic is denied. `network=False` disables the guest NIC entirely and does not support CIFS mounts (use 9p mounts on macOS/Linux instead).
 
 ### Guest-side mount path
 
-The guest agent mounts shares directly via Linux's `mount(2)` syscall. For the bundled SMB server it passes `username=guest,sec=none,vers=3.0,port=<port>` (`445` over guestfwd, or the Windows TCP listener port in Windows `FULL` mode), plus `nosharesock` (except on Windows `MOUNTS_ONLY`) and `nobrl`. The optional native Windows SMB backend passes configured credentials (with `sec=ntlmssp` when a password is set).
+The guest agent mounts shares directly via Linux's `mount(2)` syscall, passing `username=guest,sec=none,vers=3.0,port=445,nosharesock,nobrl` for the bundled SMB server (and configured credentials with `sec=ntlmssp` when using the optional native Windows SMB backend).
 
-On macOS/Linux, QEMU routes guestfwd connections on `10.0.2.100:445` to the SMB server's stdin/stdout in both `MOUNTS_ONLY` and `FULL` modes. On Windows with the bundled SMB server, `MOUNTS_ONLY` uses a QEMU socket chardev (`guestfwd=tcp:10.0.2.100:445-tcp:127.0.0.1:<port>`) to reach the loopback TCP listener, while `FULL` connects directly to `10.0.2.2:<port>`.
+In every `NetworkPolicy` (default deny-all, `PUBLIC`, `PUBLIC`+`LAN`, or custom rules), `10.0.2.100:445` is the virtual SMB endpoint intercepted by `quicksand-net` and forwarded directly to the host SMB server over a private Unix socket (macOS/Linux) or loopback TCP (Windows). Destinations inside `10.0.2.0/24` other than registered pinholes (such as virtual gateway `10.0.2.2`) always fail closed; use `Forward(Guest(...), Host(...))` to expose host services to the guest.
 
 ---
 
@@ -603,14 +602,14 @@ Direct kernel boot skips BIOS, UEFI, and the bootloader (GRUB etc.), cutting boo
 ### Networking
 
 ```
--netdev user,id=net0,restrict={on|off},hostfwd=tcp:127.0.0.1:{port}-:{port}
--device virtio-net-{pci|device},netdev=net0
--global virtio-net-pci.romfile=   # disable PXE boot ROM on x86_64 (saves ~100-200ms)
+-netdev stream,id=net0,addr.type=unix,addr.path={netstack_socket}   # or addr.type=inet,addr.host=127.0.0.1,addr.port={port} on Windows
+-device virtio-net-pci,netdev=net0                                   # virtio-net-device on ARM64 virt
+-global virtio-net-pci.romfile=                                      # disable PXE boot ROM on x86_64 (saves ~100-200ms)
 ```
 
-User-mode networking (SLIRP) requires no root privileges. The guest gets a private IP (`10.0.2.15`), and QEMU acts as a NAT router. `restrict=on` (`NetworkMode.MOUNTS_ONLY`, default) blocks guest-initiated outbound connections, but guestfwd tunnels allow the guest to reach the host SMB server for mounts. `restrict=off` (`NetworkMode.FULL`) enables full bidirectional access including internet. `NetworkMode.NONE` passes `-nic none` and omits the NIC entirely.
+User-mode networking (`quicksand-net`, attached over QEMU `-netdev stream`) requires no root privileges. The guest gets a private IP (`10.0.2.15`), and `quicksand-net` acts as the virtual router and policy engine. The default `NetworkPolicy.deny_all()` blocks guest-initiated outbound connections while keeping the host SMB mount tunnel and configured `Forward` tunnels open. `NetworkPolicy.public()` enables public internet access, `NetworkPolicy.lan()` enables RFC 1918 / ULA networks, `NetworkPolicy.allow_all()` enables both, custom `NetworkPolicy(...)` enforces ordered egress/ingress rules, and `network=False` omits the NIC entirely.
 
-Port forwarding (`hostfwd`) enables host→guest communication for the agent API.
+For host→guest HTTP agent fallback (when virtio-serial is not used), `quicksand-net` opens a loopback-only internal ingress listener forwarding to the guest agent port.
 
 ### QMP
 
@@ -663,15 +662,16 @@ Starts the QMP server on a random free port alongside QEMU. TCP transport is use
 | `quicksand_core/sandbox/_checkpoints.py` | `checkpoint`, `revert` |
 | `quicksand_core/sandbox/_saves.py` | `save`, `validate_save` |
 | `quicksand_core/sandbox/_input.py` | `screenshot`, `type_text`, `press_key`, `mouse_move`, `mouse_click` |
-| `quicksand_core/sandbox/_mounts.py` | CIFS/9p mount orchestration (boot-time + dynamic hot-mounts) |
+| `quicksand_core/sandbox/_mounts.py` | `MountController` (`sb.mounts`) and CIFS/9p mount orchestration (boot-time + dynamic hot-mounts) |
 | `quicksand_core/sandbox/_protocol.py` | `_SandboxProtocol` — shared mixin interface |
-| `quicksand_core/_types.py` | Type definitions, constants, `SandboxConfig`, `Key`, `NetworkMode` |
+| `quicksand_core/_types.py` | Type definitions, constants, `SandboxConfig`, `Key`, `NetworkPolicy`, `Egress`, `Ingress`, `Forward`, `ForwardBinding` |
+| `quicksand_core/sandbox/_network.py` | `NetworkController` (`sb.network.{egress, ingress}`) and `PortForwardsController` (`sb.port_forwards`) for live policy updates, dynamic forwards, and audit events |
+| `quicksand_core/host/netstack.py` | `HostNetStack` supervisor and control client for the `quicksand-net` sidecar |
 | `quicksand_core/host/arch.py` | `Architecture` enum and host CPU detection |
 | `quicksand_core/host/os_.py` | OS configs, accelerator detection |
-| `quicksand_core/host/dns_proxy.py` | Optional host-side DNS proxy for guest DNS resolution |
 | `quicksand_core/host/virtio_serial_agent_client.py` | Primary virtio-serial JSON-RPC client for guest agent |
 | `quicksand_core/host/quicksand_guest_agent_client.py` | HTTP fallback client for guest agent |
-| `quicksand_core/host/smb.py` | SMB server hierarchy (SMBServer ABC, QuicksandSMBServer, QuicksandSMBTCPServer, WindowsSMBServer) |
+| `quicksand_core/host/smb.py` | SMB server hierarchy (`SMBServer` ABC, `QuicksandSMBUnixServer`, `QuicksandSMBTCPServer`, `WindowsSMBServer`) |
 | `quicksand_core/qemu/arch.py` | QEMU arch configs (`X86_64Config`, `ARM64Config`) |
 | `quicksand_core/qemu/platform.py` | `PlatformConfig`, QEMU command building, runtime detection |
 | `quicksand_core/qemu/process.py` | `VMProcessManager` — QEMU subprocess lifecycle |
@@ -700,7 +700,7 @@ Starts the QMP server on a random free port alongside QEMU. TCP transport is use
 | **[Machine type](https://www.qemu.org/docs/master/system/invocation.html#hxtool-1)** | Virtual hardware platform: **Q35** (modern Intel chipset, x86_64), **VIRT** (ARM64 paravirt). |
 | **[virtio](https://www.qemu.org/docs/master/system/devices/virtio.html)** | Paravirtualized I/O — efficient virtual devices where the guest knows it's virtualized. Used for disk, network, and filesystem sharing. |
 | **CIFS** | Common Internet File System — the protocol used by quicksand for host→guest file sharing. The host runs a pure-Python SMB3 server (`quicksand-smb`); the guest agent mounts shares via its native `mount` RPC. |
-| **[User-mode networking](https://www.qemu.org/docs/master/system/devices/net.html#using-the-user-mode-network-stack)** | QEMU's built-in NAT (slirp). Guest gets a private IP (10.0.2.x), host gateway at 10.0.2.2. `restrict=on` blocks guest outbound but guestfwd tunnels still work; `restrict=off` allows full bidirectional. |
+| **User-mode networking (`quicksand-net`)** | Host-side Go userspace TCP/IP stack (gVisor `netstack`) attached to QEMU via `-netdev stream`. Guest gets IP `10.0.2.15`, virtual gateway `10.0.2.2`, DNS `10.0.2.3`, and SMB pinhole `10.0.2.100:445`. Enforces `NetworkPolicy` egress/ingress rules without root/admin privileges. |
 | **[QMP](https://www.qemu.org/docs/master/interop/qmp-intro.html)** | QEMU Machine Protocol — JSON-RPC protocol for host-side VM control (block snapshots, input injection, display capture). TCP transport. |
 
 ---

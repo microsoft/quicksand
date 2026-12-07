@@ -156,7 +156,7 @@ class TestSymmetricContribSandboxes:
         from quicksand_agent import AgentSandbox
         from quicksand_alpine import AlpineSandbox
         from quicksand_alpine_desktop import AlpineDesktopSandbox
-        from quicksand_core import NetworkMode
+        from quicksand_core import NetworkPolicy
         from quicksand_cua import CuaSandbox
         from quicksand_ubuntu import UbuntuSandbox
         from quicksand_ubuntu_desktop import UbuntuDesktopSandbox
@@ -183,11 +183,11 @@ class TestSymmetricContribSandboxes:
 
         agent = AgentSandbox()
         assert agent.config.image.startswith("ghcr.io/microsoft/quicksand/agent:")
-        assert agent.config.network_mode == NetworkMode.MOUNTS_ONLY
+        assert agent.config.network == NetworkPolicy.deny_all()
 
         cua = CuaSandbox()
         assert cua.config.image.startswith("ghcr.io/microsoft/quicksand/cua:")
-        assert cua.config.network_mode == NetworkMode.MOUNTS_ONLY
+        assert cua.config.network == NetworkPolicy.deny_all()
 
         # Explicit image= override works on GHCR sandboxes too
         assert AgentSandbox(image="custom:latest").config.image == "custom:latest"

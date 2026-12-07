@@ -1,9 +1,11 @@
 """quicksand-smb: Pure-Python SMB3 server for host-guest directory mounts.
 
-The dispatch loop serves a single connection over either transport:
+The dispatch loop serves connections over three transports:
 
 - stdin/stdout (inetd-style), spawned per-connection by QEMU's guestfwd
-  mechanism (macOS/Linux), via :func:`serve_stdio`; or
+  mechanism (legacy SLIRP), via :func:`serve_stdio`;
+- a dedicated per-sandbox Unix domain socket process (macOS/Linux with
+  ``quicksand-net``), via :func:`serve_unix_socket`; or
 - a connected socket, used by a persistent loopback TCP listener (Windows),
   via :func:`serve_socket`.
 
@@ -11,24 +13,35 @@ No auth, no external deps.
 
 Usage:
     python -m quicksand_smb --config /path/to/config.json
+    python -m quicksand_smb --config /path/to/config.json --unix-socket /tmp/smb.sock
 
 Public API:
-    ShareConfig   — per-share grant configuration
-    SMBConfig     — share configuration
-    config_lock   — shared lock for config updates and SMB operations
-    serve_stdio   — serve one connection over stdin/stdout
-    serve_socket  — serve one connection over a connected socket
+    ShareConfig       — per-share grant configuration
+    SMBConfig         — share configuration
+    config_lock       — shared lock for config updates and SMB operations
+    serve_stdio       — serve one connection over stdin/stdout
+    serve_socket      — serve one connection over a connected socket
+    serve_unix_socket — serve concurrent connections over a mode-0600 AF_UNIX socket
 """
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import logging
+import os
+import signal
 import socket
+import stat
 import struct
+import sys
+import threading
+import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import TextIO
 
 from ._config import ShareConfig, SMBConfig, config_lock
 from ._files import (
@@ -39,9 +52,25 @@ from ._files import (
     handle_read,
     handle_write,
 )
+from ._files import (
+    OpenFileBudget as OpenFileBudget,
+)
+from ._files import (
+    create_server_fd_budget as create_server_fd_budget,
+)
 from ._ioctl import handle_ioctl
-from ._negotiate import NegotiateState, handle_negotiate, handle_session_setup
+from ._negotiate import (
+    MAX_READ_SIZE,
+    MAX_TRANSACT_SIZE,
+    NegotiateState,
+    handle_negotiate,
+    handle_session_setup,
+)
 from ._protocol import (
+    ERROR_RESPONSE_SIZE,
+    MAX_FRAME_SIZE,
+    MAX_RESPONSE_FRAME_SIZE,
+    SMB2_HEADER_SIZE,
     Command,
     SMBRequest,
     _init_io,
@@ -56,6 +85,7 @@ from ._protocol import (
 from ._query import handle_query_directory, handle_query_info, handle_set_info
 from ._status import (
     STATUS_ACCESS_DENIED,
+    STATUS_INSUFFICIENT_RESOURCES,
     STATUS_INVALID_HANDLE,
     STATUS_INVALID_PARAMETER,
     STATUS_NETWORK_NAME_DELETED,
@@ -63,6 +93,8 @@ from ._status import (
     STATUS_SUCCESS,
 )
 from ._tree import handle_tree_connect, handle_tree_disconnect
+
+DEFAULT_MAX_TREES_PER_SESSION = 256
 
 try:
     from importlib.metadata import version as _get_version
@@ -96,6 +128,7 @@ class SMBSession:
     next_tree_id: int = 1
     tree_map: dict[int, str] = field(default_factory=dict)  # tree_id → share_name
     tree_grants: dict[int, ShareConfig] = field(default_factory=dict)
+    max_trees: int = DEFAULT_MAX_TREES_PER_SESSION
     handles: HandleManager = field(default_factory=HandleManager)
 
     def reload_config(self) -> None:
@@ -186,6 +219,8 @@ def _dispatch_authorized(session: SMBSession, req: SMBRequest) -> bytes:
         return build_response_header(req.header, STATUS_SUCCESS, len(body)) + body
 
     elif cmd == Command.TREE_CONNECT:
+        if len(session.tree_map) >= session.max_trees:
+            return build_error_response(req.header, STATUS_INSUFFICIENT_RESOURCES)
         response, tree_id = handle_tree_connect(
             req, session.shares_dict, session.tree_map, session.next_tree_id
         )
@@ -248,11 +283,60 @@ def _dispatch_authorized(session: SMBSession, req: SMBRequest) -> bytes:
         return build_error_response(req.header, STATUS_NOT_IMPLEMENTED)
 
 
+def _max_expected_response_size(req: SMBRequest, *, pad_to_8: bool) -> int | None:
+    """Return the upper-bound wire size for SMB commands before dispatch.
+
+    Covering every mutating and variable-length command ensures compound frames
+    reject over-budget commands with STATUS_INSUFFICIENT_RESOURCES *before*
+    ``_dispatch`` runs, rather than executing a side effect and then replacing
+    the success response with an error.
+    """
+    cmd = req.header.command
+    if cmd == Command.READ and len(req.payload) >= 8:
+        read_len = struct.unpack_from("<I", req.payload, 4)[0]
+        if read_len > MAX_READ_SIZE:
+            # Let handle_read return STATUS_INVALID_PARAMETER without reading.
+            return None
+        size = SMB2_HEADER_SIZE + 16 + read_len
+    elif cmd == Command.QUERY_DIRECTORY and len(req.payload) >= 32:
+        out_len = min(struct.unpack_from("<I", req.payload, 28)[0], MAX_TRANSACT_SIZE)
+        size = SMB2_HEADER_SIZE + 8 + out_len
+    elif cmd == Command.QUERY_INFO and len(req.payload) >= 40:
+        # QUERY_INFO layout: StructureSize(2), InfoType(1), FileInfoClass(1),
+        # OutputBufferLength(4) at offset 4.
+        out_len = min(struct.unpack_from("<I", req.payload, 4)[0], MAX_TRANSACT_SIZE)
+        size = SMB2_HEADER_SIZE + 8 + out_len
+    elif cmd == Command.CREATE:
+        size = SMB2_HEADER_SIZE + 88
+    elif cmd == Command.CLOSE:
+        size = SMB2_HEADER_SIZE + 60
+    elif cmd in (Command.WRITE, Command.TREE_CONNECT):
+        size = SMB2_HEADER_SIZE + 16
+    elif cmd == Command.IOCTL:
+        # FSCTL_VALIDATE_NEGOTIATE_INFO returns 48-byte body + 24-byte payload.
+        size = SMB2_HEADER_SIZE + 48 + 24
+    elif cmd == Command.NEGOTIATE:
+        # 64-byte fixed body + SPNEGO negTokenInit (~40 bytes).
+        size = SMB2_HEADER_SIZE + 64 + 64
+    elif cmd == Command.SESSION_SETUP:
+        # 8-byte fixed body + RawNTLMSSP challenge (~92 bytes).
+        size = SMB2_HEADER_SIZE + 8 + 128
+    elif cmd in (Command.FLUSH, Command.TREE_DISCONNECT, Command.LOGOFF, Command.ECHO):
+        size = SMB2_HEADER_SIZE + 4
+    elif cmd == Command.SET_INFO:
+        size = SMB2_HEADER_SIZE + 2
+    else:
+        return None
+    return ((size + 7) & ~7) if pad_to_8 else size
+
+
 def _serve_loop(
     read_frame_fn: Callable[[], bytes],
     write_frame_fn: Callable[[bytes], None],
     config: SMBConfig,
     config_path: str | None = None,
+    fd_budget: OpenFileBudget | None = None,
+    max_response_size: int = MAX_RESPONSE_FRAME_SIZE,
 ) -> None:
     """Dispatch SMB frames until the transport closes.
 
@@ -260,7 +344,8 @@ def _serve_loop(
     ``write_frame_fn``, so the same logic serves both the stdin/stdout (inetd)
     transport and a connected socket.
     """
-    session = SMBSession(config=config, config_path=config_path)
+    handles = HandleManager(fd_budget=fd_budget) if fd_budget is not None else HandleManager()
+    session = SMBSession(config=config, config_path=config_path, handles=handles)
 
     try:
         while True:
@@ -268,8 +353,12 @@ def _serve_loop(
                 raw = read_frame_fn()
             except EOFError:
                 break
+            except ValueError as exc:
+                logger.warning("Closing SMB connection after invalid frame: %s", exc)
+                break
 
-            logger.debug("Frame: %d bytes, hex=%s", len(raw), raw.hex())
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug("Frame: %d bytes, hex=%s", len(raw), raw[:64].hex())
 
             # SMB1 negotiate: some clients send \xFFSMB first to discover SMB2.
             # Respond with SMB2 negotiate error to force protocol upgrade.
@@ -282,13 +371,30 @@ def _serve_loop(
                 # but vers=default might. Log and continue.
                 continue
 
-            # Handle compound requests
-            messages = split_compound(raw)
+            # Handle compound requests with an aggregate response size budget so
+            # a compound of many READ/QUERY commands cannot exceed the transport
+            # frame limit or allocate unbounded memory in the host process.
+            try:
+                messages = split_compound(raw)
+            except ValueError as exc:
+                logger.warning("Closing SMB connection after invalid compound frame: %s", exc)
+                break
 
-            responses: list[bytes] = []
+            if len(messages) * ERROR_RESPONSE_SIZE > max_response_size:
+                logger.warning(
+                    "Closing SMB connection after over-budget compound (%d commands)",
+                    len(messages),
+                )
+                break
+
+            response_buf = bytearray()
+            last_resp_offset: int | None = None
+            last_resp_unpadded_end = 0
             last_file_id: bytes = b"\x00" * 16
             last_tree_id: int = 0
-            for msg_data in messages:
+            for idx, msg_data in enumerate(messages):
+                remaining = len(messages) - 1 - idx
+                avail = max_response_size - len(response_buf) - remaining * ERROR_RESPONSE_SIZE
                 try:
                     req = parse_request(msg_data)
 
@@ -306,8 +412,14 @@ def _serve_loop(
                                 raw=req.raw,
                             )
 
-                    resp = _dispatch(session, req)
-                    responses.append(resp)
+                    expected_max = _max_expected_response_size(req, pad_to_8=remaining > 0)
+                    if expected_max is not None and expected_max > avail:
+                        resp = build_error_response(req.header, STATUS_INSUFFICIENT_RESOURCES)
+                    else:
+                        resp = _dispatch(session, req)
+                        wire_len = ((len(resp) + 7) & ~7) if remaining > 0 else len(resp)
+                        if wire_len > avail:
+                            resp = build_error_response(req.header, STATUS_INSUFFICIENT_RESOURCES)
 
                     # Track FileId from CREATE responses for compound chains
                     if req.header.command == Command.CREATE and len(resp) >= 64 + 82:
@@ -323,27 +435,26 @@ def _serve_loop(
                         hdr = parse_header(msg_data)
                         from ._status import STATUS_UNSUCCESSFUL
 
-                        responses.append(build_error_response(hdr, STATUS_UNSUCCESSFUL))
+                        resp = build_error_response(hdr, STATUS_UNSUCCESSFUL)
                     except Exception:
+                        if last_resp_offset is not None:
+                            del response_buf[last_resp_unpadded_end:]
+                            struct.pack_into("<I", response_buf, last_resp_offset + 20, 0)
                         break
 
-            # Write compound response
-            if len(responses) == 1:
-                write_frame_fn(responses[0])
-            elif responses:
-                # Chain responses: set NextCommand in headers
-                parts = []
-                for i, resp in enumerate(responses):
-                    if i < len(responses) - 1:
-                        # Pad to 8-byte alignment and set NextCommand
-                        padded_len = (len(resp) + 7) & ~7
-                        resp = resp.ljust(padded_len, b"\x00")
-                        # NextCommand is at offset 20 in SMB2 header
-                        ba = bytearray(resp)
-                        struct.pack_into("<I", ba, 20, padded_len)
-                        resp = bytes(ba)
-                    parts.append(resp)
-                write_frame_fn(b"".join(parts))
+                resp_offset = len(response_buf)
+                response_buf.extend(resp)
+                last_resp_offset = resp_offset
+                last_resp_unpadded_end = len(response_buf)
+                if remaining > 0:
+                    pad = (-len(resp)) & 7
+                    if pad:
+                        response_buf.extend(b"\x00" * pad)
+                    # NextCommand is at offset 20 in SMB2 header
+                    struct.pack_into("<I", response_buf, resp_offset + 20, len(resp) + pad)
+
+            if response_buf:
+                write_frame_fn(bytes(response_buf))
     finally:
         # Cleanup
         session.close()
@@ -355,18 +466,242 @@ def serve_stdio(config: SMBConfig, config_path: str | None = None) -> None:
     Runs until stdin is closed (QEMU terminates the connection).
     """
     _init_io()
-    _serve_loop(read_frame, write_frame, config, config_path)
+    _serve_loop(
+        read_frame,
+        write_frame,
+        config,
+        config_path,
+        fd_budget=create_server_fd_budget(),
+    )
 
 
-def serve_socket(sock: socket.socket, config: SMBConfig, config_path: str | None = None) -> None:
+def serve_socket(
+    sock: socket.socket,
+    config: SMBConfig,
+    config_path: str | None = None,
+    *,
+    max_frame_size: int = MAX_FRAME_SIZE,
+    fd_budget: OpenFileBudget | None = None,
+) -> None:
     """Serve one connection over a connected socket.
 
-    Runs until the peer closes the socket. Used by the persistent TCP listener
-    on Windows, where ``os.read``/``os.write`` on a socket fd is unavailable.
+    Runs until the peer closes the socket. Used by the persistent listener
+    (TCP on Windows, dedicated Unix socket subprocess on macOS/Linux).
     """
     _serve_loop(
-        lambda: read_frame_from_sock(sock),
+        lambda: read_frame_from_sock(sock, max_frame_size=max_frame_size),
         lambda data: write_frame_to_sock(sock, data),
         config,
         config_path,
+        fd_budget=fd_budget,
+        max_response_size=max_frame_size,
     )
+
+
+_TRANSIENT_ACCEPT_ERRNOS = frozenset(
+    code
+    for name in (
+        "EMFILE",
+        "ENFILE",
+        "ENOBUFS",
+        "ENOMEM",
+        "ECONNABORTED",
+        "EAGAIN",
+        "EWOULDBLOCK",
+        "EINTR",
+    )
+    if (code := getattr(errno, name, None)) is not None
+)
+
+
+def _unlink_if_same_socket(sock_path: Path, expected_identity: tuple[int, int]) -> None:
+    """Unlink *sock_path* only if it still refers to the socket created by this server."""
+    with contextlib.suppress(OSError):
+        st = os.lstat(sock_path)
+        if stat.S_ISSOCK(st.st_mode) and (st.st_dev, st.st_ino) == expected_identity:
+            sock_path.unlink()
+
+
+def serve_unix_socket(
+    socket_path: str | Path,
+    config: SMBConfig,
+    config_path: str | None = None,
+    *,
+    max_connections: int = 64,
+    max_open_fds: int | None = None,
+    ready_stream: TextIO | None = None,
+    watch_stdin: bool = False,
+    install_signal_handlers: bool = False,
+) -> None:
+    """Serve concurrent SMB3 connections over a private mode-0600 AF_UNIX socket.
+
+    Intended to run inside a dedicated per-sandbox subprocess so SMB frame
+    parsing, memory, GIL, and file descriptors stay isolated from the host
+    orchestrator process. When ``watch_stdin`` is True, EOF on ``sys.stdin``
+    triggers clean shutdown (parent death-pact).
+    """
+    sock_path = Path(socket_path)
+    fd_budget = create_server_fd_budget(max_open_fds)
+    stopping = threading.Event()
+    conn_lock = threading.Lock()
+    active_conns: set[socket.socket] = set()
+    conn_threads: set[threading.Thread] = set()
+
+    bound_identity: tuple[int, int] | None = None
+    server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        server_sock.bind(str(sock_path))
+        bound_st = os.lstat(sock_path)
+        bound_identity = (bound_st.st_dev, bound_st.st_ino)
+        os.chmod(sock_path, 0o600)
+        server_sock.listen(8)
+        server_sock.settimeout(0.2)
+    except Exception:
+        with contextlib.suppress(OSError):
+            server_sock.close()
+        if bound_identity is not None:
+            _unlink_if_same_socket(sock_path, bound_identity)
+        raise
+
+    def _request_stop() -> None:
+        if stopping.is_set():
+            return
+        stopping.set()
+        with contextlib.suppress(OSError):
+            server_sock.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            server_sock.close()
+
+    last_transient_log = 0.0
+    try:
+        if install_signal_handlers and threading.current_thread() is threading.main_thread():
+            for sig_name in ("SIGTERM", "SIGINT"):
+                sig = getattr(signal, sig_name, None)
+                if sig is not None:
+                    signal.signal(sig, lambda _signum, _frame: _request_stop())
+
+        if watch_stdin:
+
+            def _watch_parent_stdin() -> None:
+                try:
+                    stdin_buf = sys.stdin.buffer
+                    while stdin_buf.read(64):
+                        pass
+                except Exception:
+                    logger.debug(
+                        "SMB Unix server stdin watcher failed; shutting down",
+                        exc_info=True,
+                    )
+                finally:
+                    _request_stop()
+
+            threading.Thread(
+                target=_watch_parent_stdin,
+                name="quicksand-smb-stdin-watch",
+                daemon=True,
+            ).start()
+
+        if ready_stream is not None:
+            ready_stream.write("READY\n")
+            ready_stream.flush()
+
+        while not stopping.is_set():
+            try:
+                conn, _addr = server_sock.accept()
+            except TimeoutError:
+                continue
+            except OSError as exc:
+                if stopping.is_set():
+                    break
+                if exc.errno in _TRANSIENT_ACCEPT_ERRNOS:
+                    now = time.monotonic()
+                    if now - last_transient_log >= 5.0:
+                        logger.warning(
+                            "SMB Unix server accept() hit transient error (%s); retrying",
+                            exc,
+                        )
+                        last_transient_log = now
+                    stopping.wait(0.05)
+                    continue
+                logger.warning("SMB Unix server accept() stopped on error: %s", exc)
+                break
+
+            with conn_lock:
+                if stopping.is_set() or len(active_conns) >= max_connections:
+                    if not stopping.is_set():
+                        logger.warning(
+                            "SMB Unix server reached max connections (%d); dropping peer",
+                            max_connections,
+                        )
+                    with contextlib.suppress(OSError):
+                        conn.close()
+                    continue
+                active_conns.add(conn)
+
+            def _serve(conn: socket.socket = conn) -> None:
+                try:
+                    conn_cfg = (
+                        SMBConfig.from_json_file(config_path) if config_path is not None else config
+                    )
+                    serve_socket(
+                        conn,
+                        conn_cfg,
+                        config_path=config_path,
+                        fd_budget=fd_budget,
+                    )
+                except Exception as e:
+                    logger.debug("SMB Unix connection handler ended: %s", e)
+                finally:
+                    with contextlib.suppress(OSError):
+                        conn.close()
+                    with conn_lock:
+                        active_conns.discard(conn)
+                        conn_threads.discard(threading.current_thread())
+
+            t = threading.Thread(target=_serve, name="quicksand-smb-conn", daemon=True)
+            with conn_lock:
+                if stopping.is_set():
+                    active_conns.discard(conn)
+                    with contextlib.suppress(OSError):
+                        conn.close()
+                    break
+                conn_threads.add(t)
+            try:
+                t.start()
+            except RuntimeError as exc:
+                with conn_lock:
+                    conn_threads.discard(t)
+                    active_conns.discard(conn)
+                with contextlib.suppress(OSError):
+                    conn.close()
+                now = time.monotonic()
+                if now - last_transient_log >= 5.0:
+                    logger.warning(
+                        "SMB Unix server failed to start worker thread (%s); retrying",
+                        exc,
+                    )
+                    last_transient_log = now
+                stopping.wait(0.05)
+                continue
+    finally:
+        stopping.set()
+        with contextlib.suppress(OSError):
+            server_sock.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            server_sock.close()
+        with conn_lock:
+            conns_to_close = list(active_conns)
+            threads_to_join = list(conn_threads)
+        for conn in conns_to_close:
+            with contextlib.suppress(OSError):
+                conn.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                conn.close()
+        join_deadline = time.monotonic() + 2.0
+        for t in threads_to_join:
+            remaining = join_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            t.join(timeout=remaining)
+        if bound_identity is not None:
+            _unlink_if_same_socket(sock_path, bound_identity)

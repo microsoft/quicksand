@@ -183,6 +183,54 @@ class TestValidateSave:
         with pytest.raises(ValueError, match="No overlay files found"):
             ImageResolver().validate_save(save_dir)
 
+    def test_save_version_8_and_v7_network_mode_migration(self, tmp_dir):
+        """New saves use version 8 while legacy v7 manifests still migrate network_mode."""
+        from quicksand_core import LAN, PUBLIC, Egress, NetworkPolicy
+        from quicksand_core.qemu import save as save_mod
+
+        assert SAVE_VERSION == 8
+        assert save_mod.SAVE_VERSION == SAVE_VERSION
+
+        # Legacy v7 save with config.network_mode="none" still validates and migrates.
+        v7_dir = tmp_dir / "legacy-v7-save"
+        v7_dir.mkdir()
+        (v7_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "version": 7,
+                    "config": {"image": "test", "network_mode": "none"},
+                }
+            )
+        )
+        (v7_dir / "overlays").mkdir()
+        (v7_dir / "overlays" / "0.qcow2").write_bytes(b"fake")
+
+        v7_manifest = ImageResolver().validate_save(v7_dir)
+        assert v7_manifest.version == 7
+        assert v7_manifest.config.network is False
+
+        # v8 save with config.network validates with policy intact.
+        full_policy = NetworkPolicy(Egress.allow(PUBLIC, LAN), inspect_sni=False)
+        v8_dir = tmp_dir / "v8-save"
+        v8_dir.mkdir()
+        (v8_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "version": 8,
+                    "config": {
+                        "image": "test",
+                        "network": full_policy.model_dump(mode="json"),
+                    },
+                }
+            )
+        )
+        (v8_dir / "overlays").mkdir()
+        (v8_dir / "overlays" / "0.qcow2").write_bytes(b"fake")
+
+        v8_manifest = ImageResolver().validate_save(v8_dir)
+        assert v8_manifest.version == 8
+        assert v8_manifest.config.network == full_policy
+
 
 class TestSandboxSaveMethod:
     """Tests for Sandbox.save() method."""

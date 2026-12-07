@@ -30,12 +30,12 @@ Or install an offline pre-built base image (`quick-sandbox[alpine]` ~8 MB, or `q
 
 ```python
 import asyncio
-from quicksand import UbuntuSandbox, Mount, NetworkMode
+from quicksand import Mount, NetworkPolicy, UbuntuSandbox
 
 async def main():
     async with UbuntuSandbox(
         mounts=[Mount("./workspace", "/mnt/workspace")],
-        network_mode=NetworkMode.FULL,  # Full internet access
+        network=NetworkPolicy.public(),  # Public internet access
     ) as sb:
         await sb.execute("apt-get update && apt-get install -y python3")
         await sb.execute("python3 /mnt/workspace/script.py")

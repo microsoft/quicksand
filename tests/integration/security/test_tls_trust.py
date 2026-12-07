@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import pytest
 import pytest_asyncio
-from quicksand_core import NetworkMode, Sandbox
+from quicksand_core import PUBLIC, Egress, NetworkPolicy, Sandbox
 from quicksand_core._types import ResolvedImage
 from quicksand_core.qemu.image_resolver import ImageResolver
 
@@ -99,7 +99,9 @@ async def sandbox() -> AsyncIterator[Sandbox]:
     if not image:
         pytest.skip("Set QUICKSAND_SECURITY_TEST_IMAGE to explicitly select a built image")
     with _local_image_files():
-        async with Sandbox(image=image, network_mode=NetworkMode.FULL, memory="2G") as sb:
+        async with Sandbox(
+            image=image, network=NetworkPolicy(Egress.allow(PUBLIC)), memory="2G"
+        ) as sb:
             yield sb
 
 

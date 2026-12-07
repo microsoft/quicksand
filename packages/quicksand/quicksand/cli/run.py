@@ -10,7 +10,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from quicksand_core._types import Forward
+    from typing import Literal
+
+    from quicksand_core._types import Forward, NetworkPolicy, NetworkRule
 
 GLOBAL_SAVES_DIR = Path.home() / ".quicksand" / "sandboxes"
 
@@ -63,10 +65,25 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         help="Mount host directory into sandbox (can be repeated)",
     )
     parser.add_argument(
-        "--network",
-        choices=["none", "mounts-only", "full"],
-        default=None,
-        help="Network mode (default: mounts-only)",
+        "--no-network",
+        action="store_true",
+        help="Disable the virtual NIC (air-gapped; no CIFS mounts or port forwards; "
+        "omit or use --egress deny_all to block internet while keeping mounts/forwards)",
+    )
+    parser.add_argument(
+        "--egress",
+        action="append",
+        metavar="TARGET",
+        help="Outbound egress policy TARGET: 'deny_all' (default), 'public', 'lan', "
+        "'allow_all' (public + lan), a domain pattern (e.g. pypi.org, *.example.com), "
+        "or an IP/CIDR (can be repeated)",
+    )
+    parser.add_argument(
+        "--ingress",
+        action="append",
+        metavar="CIDR",
+        help="Restrict host->guest (-p) callers to CIDR allowlist (can be repeated; "
+        "omitted allows all callers reaching declared -p listeners)",
     )
     parser.add_argument(
         "-p",
@@ -188,6 +205,54 @@ def _parse_forward(spec: str, *, guest_to_host: bool) -> Forward:
         raise ValueError(f"{spec} ({e}; expected [SRC_ADDR:]SRC_PORT:[DST_ADDR:]DST_PORT)") from e
 
 
+def _resolve_network(
+    *,
+    no_network: bool = False,
+    egress: list[str] | None = None,
+    ingress: list[str] | None = None,
+    has_port_forwards: bool = False,
+) -> NetworkPolicy | Literal[False]:
+    """Build a ``SandboxConfig.network`` value from CLI network flags."""
+    from quicksand_core import LAN, PUBLIC, Egress, Ingress, NetworkPolicy
+
+    egress_specs = egress or []
+    ingress_specs = ingress or []
+
+    if no_network:
+        conflicts: list[str] = []
+        if egress_specs:
+            conflicts.append("--egress")
+        if ingress_specs:
+            conflicts.append("--ingress")
+        if has_port_forwards:
+            conflicts.append("-p/--port or -g/--guest-port")
+        if conflicts:
+            raise ValueError(f"--no-network cannot be combined with {', '.join(conflicts)}")
+        return False
+
+    rules: list[NetworkRule] = []
+    has_deny_all = False
+    for raw in egress_specs:
+        norm = raw.strip().lower()
+        if norm in {"deny_all", "deny-all"}:
+            has_deny_all = True
+            continue
+        if norm in {"allow_all", "allow-all"}:
+            rules.append(Egress.allow(PUBLIC, LAN))
+        elif norm == "public":
+            rules.append(Egress.allow(PUBLIC))
+        elif norm == "lan":
+            rules.append(Egress.allow(LAN))
+        else:
+            rules.append(Egress.allow(raw))
+    if has_deny_all and rules:
+        raise ValueError("--egress deny_all cannot be combined with other --egress targets")
+    if ingress_specs:
+        rules.append(Ingress.allow(*ingress_specs))
+        rules.append(Ingress.deny())
+    return NetworkPolicy(rules) if rules else NetworkPolicy.deny_all()
+
+
 def cmd(args: argparse.Namespace) -> int:
     """Run an interactive shell in a sandbox."""
     return asyncio.run(_cmd_async(args))
@@ -198,7 +263,6 @@ async def _cmd_async(args: argparse.Namespace) -> int:
     import logging
 
     from quicksand_core import Mount, Sandbox
-    from quicksand_core._types import NetworkMode
     from quicksand_core.host import Accelerator
 
     # Configure logging
@@ -226,13 +290,16 @@ async def _cmd_async(args: argparse.Namespace) -> int:
                 print(f"Invalid {flag} forward: {e}", file=sys.stderr)
                 return 1
 
-    # Resolve network mode
-    _network_mode_map = {
-        "none": NetworkMode.NONE,
-        "mounts-only": NetworkMode.MOUNTS_ONLY,
-        "full": NetworkMode.FULL,
-    }
-    network_mode = _network_mode_map[args.network] if args.network else NetworkMode.MOUNTS_ONLY
+    try:
+        network = _resolve_network(
+            no_network=args.no_network,
+            egress=args.egress,
+            ingress=args.ingress,
+            has_port_forwards=bool(port_forwards),
+        )
+    except ValueError as e:
+        print(f"Invalid network configuration: {e}", file=sys.stderr)
+        return 1
 
     # Resolve accelerator
     _accel_map = {
@@ -255,7 +322,7 @@ async def _cmd_async(args: argparse.Namespace) -> int:
         "memory": args.memory,
         "cpus": args.cpus,
         "mounts": mounts,
-        "network_mode": network_mode,
+        "network": network,
         "port_forwards": port_forwards,
         "extra_qemu_args": args.extra_args or [],
         "accel": accel,
