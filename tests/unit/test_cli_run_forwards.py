@@ -1714,3 +1714,122 @@ def test_read_prompt_propagates_sigterm_on_redirected_stdout(monkeypatch):
     )
     with pytest.raises(cli_run._TerminatedError):
         cli_run._read_prompt("$ ", sigterm=sigterm)
+
+
+def test_read_prompt_ctrl_c_preserves_stdout_and_exits_if_detached(monkeypatch):
+    """Ctrl+C on a redirected prompt keeps stdout intact on POSIX and exits if detached."""
+    from typing import Any
+
+    from quicksand.cli import run as cli_run
+
+    silenced = False
+    monkeypatch.setattr(
+        cli_run,
+        "_silence_broken_stream",
+        lambda _s: (_ for _ in ()).throw(AssertionError("must not silence stdout on prompt ^C")),
+    )
+
+    class _InterruptingStdout:
+        def isatty(self) -> bool:
+            return False
+
+        def write(self, _text: str) -> int:
+            raise KeyboardInterrupt
+
+        def flush(self) -> None:
+            pass
+
+    monkeypatch.setattr(sys, "stdout", _InterruptingStdout())
+    with pytest.raises(KeyboardInterrupt):
+        cli_run._read_prompt("$ ", sigterm=cli_run._SigtermState())
+    assert not silenced
+
+    # When a stalled Windows pipe detaches sys.stdout during _read_prompt,
+    # _run_interactive_shell must re-raise KeyboardInterrupt instead of continuing silently.
+    def _detach_and_interrupt(_prompt="$ ", *, sigterm=None):
+        sys.stdout = io.StringIO()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli_run, "_read_prompt", _detach_and_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(cli_run._run_interactive_shell(cast(Any, object())))
+
+
+def test_nonblocking_cli_log_handler_does_not_block_on_full_pipe():
+    """Redirected CLI logging must never block worker threads on a full stderr pipe."""
+    import logging
+    import os
+    import subprocess
+    import time
+    from pathlib import Path
+
+    from quicksand.cli import run as cli_run
+
+    # 1. Normal readable pipe flushes all logged messages cleanly.
+    r_fd, w_fd = os.pipe()
+    w_stream = os.fdopen(w_fd, "w", encoding="utf-8")
+    handler = cli_run._NonBlockingStreamHandler(w_stream)
+    handler.setFormatter(logging.Formatter("%(name)s: %(message)s"))
+    logger = logging.getLogger("quicksand.test.nonblocking")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    logger.addHandler(handler)
+    try:
+        logger.info("hello log")
+        handler.flush(timeout=2.0)
+        handler.close()
+        w_stream.close()
+        assert os.read(r_fd, 128) == b"quicksand.test.nonblocking: hello log\n"
+    finally:
+        logger.removeHandler(handler)
+        if not w_stream.closed:
+            w_stream.close()
+        os.close(r_fd)
+
+    # 2. Full undrained stderr pipe in a subprocess: worker logs 500 large lines,
+    #    never blocks, and exits cleanly in <2s when aborted.
+    repo_root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [
+            str(repo_root / "packages" / "quicksand"),
+            str(repo_root / "packages" / "quicksand-core"),
+        ]
+    )
+    script = (
+        "import logging, sys, threading\n"
+        "from quicksand.cli import run as cli_run\n"
+        "cli_run._configure_cli_logging(logging.INFO)\n"
+        "log = logging.getLogger('worker')\n"
+        "done = threading.Event()\n"
+        "def _work():\n"
+        "    for i in range(500):\n"
+        "        log.info('L' * 4096)\n"
+        "    done.set()\n"
+        "t = threading.Thread(target=_work)\n"
+        "t.start()\n"
+        "ok = done.wait(2.0)\n"
+        "t.join(timeout=1.0)\n"
+        "cli_run._abort_cli_log_handlers()\n"
+        "sys.exit(0 if ok else 2)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    try:
+        t0 = time.monotonic()
+        rc = proc.wait(timeout=5.0)
+        assert rc == 0, f"worker blocked on full stderr pipe (rc={rc})"
+        assert time.monotonic() - t0 < 3.0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()

@@ -16,7 +16,9 @@ import signal
 import stat
 import sys
 import threading
+import time
 import weakref
+from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, TextIO
@@ -565,28 +567,154 @@ def _write_best_effort(text: str, stream: TextIO | None) -> None:
         stream.flush()
 
 
+class _NonBlockingStreamHandler(logging.Handler):
+    """Bounded async stderr log handler so a full pipe never blocks worker threads."""
+
+    def __init__(self, stream: TextIO, *, maxsize: int = 256) -> None:
+        super().__init__()
+        self._stream = stream
+        try:
+            self._fd: int | None = stream.fileno()
+        except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+            self._fd = None
+        self._cond = threading.Condition()
+        self._buf: deque[str] = deque()
+        self._maxsize = maxsize
+        self._in_flight = False
+        self._aborted = False
+        self._closed = False
+        self._thread = threading.Thread(
+            target=self._run,
+            name="quicksand-cli-log-writer",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _write_text(self, text: str) -> None:
+        if self._fd is not None:
+            data = text.encode("utf-8", errors="replace")
+            view = memoryview(data)
+            offset = 0
+            while offset < len(view):
+                written = os.write(self._fd, view[offset:])
+                if written <= 0:
+                    raise BrokenPipeError("short write")
+                offset += written
+            return
+        self._stream.write(text)
+        self._stream.flush()
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while not self._buf and not self._closed and not self._aborted:
+                    self._cond.wait()
+                if self._aborted or (self._closed and not self._buf):
+                    self._in_flight = False
+                    self._cond.notify_all()
+                    return
+                text = self._buf.popleft()
+                self._in_flight = True
+            try:
+                self._write_text(text)
+            except OSError:
+                with self._cond:
+                    self._aborted = True
+                    self._buf.clear()
+                    self._in_flight = False
+                    self._cond.notify_all()
+                return
+            with self._cond:
+                self._in_flight = False
+                if not self._buf:
+                    self._cond.notify_all()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = self.format(record) + "\n"
+        except Exception:
+            self.handleError(record)
+            return
+        with self._cond:
+            if self._aborted or self._closed:
+                return
+            if len(self._buf) < self._maxsize:
+                self._buf.append(msg)
+                self._cond.notify()
+
+    def abort(self) -> None:
+        with self._cond:
+            self._aborted = True
+            self._buf.clear()
+            self._cond.notify_all()
+
+    def flush(self, timeout: float = 0.5) -> None:
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while (self._buf or self._in_flight) and not self._aborted:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._cond.wait(remaining)
+
+    def close(self) -> None:
+        self.flush()
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+        super().close()
+
+
+def _configure_cli_logging(level: int) -> None:
+    """Configure CLI logging without allowing a full redirected stderr pipe to block workers."""
+    if logging.root.handlers:
+        return
+    stderr = sys.stderr
+    is_tty = False
+    if stderr is not None:
+        try:
+            is_tty = bool(stderr.isatty())
+        except (AttributeError, OSError, ValueError):
+            is_tty = False
+    if stderr is not None and not is_tty:
+        logging.basicConfig(
+            level=level,
+            format="%(name)s: %(message)s",
+            handlers=[_NonBlockingStreamHandler(stderr)],
+        )
+        return
+    logging.basicConfig(level=level, format="%(name)s: %(message)s")
+
+
+def _abort_cli_log_handlers() -> None:
+    """Stop any non-blocking CLI log handlers from waiting on a stalled stderr pipe at exit."""
+    for handler in list(logging.root.handlers):
+        if isinstance(handler, _NonBlockingStreamHandler):
+            handler.abort()
+
+
 def cmd(args: argparse.Namespace) -> int:
     """Run a command or interactive shell in a sandbox."""
     try:
         return asyncio.run(_cmd_async(args))
     except KeyboardInterrupt:
+        _abort_cli_log_handlers()
         _write_best_effort("\nInterrupted.\n", sys.stderr)
         return 130
     except BrokenPipeError:
+        _abort_cli_log_handlers()
         _silence_broken_stream(sys.stdout)
         return _BROKEN_PIPE_EXIT_CODE
 
 
 async def _cmd_async(args: argparse.Namespace) -> int:
     """Async implementation of the run command."""
-    import logging
-
     from quicksand_core import Mount, Sandbox
     from quicksand_core.host import Accelerator
 
     # Configure logging
     level = getattr(logging, args.log_level.upper())
-    logging.basicConfig(level=level, format="%(name)s: %(message)s")
+    _configure_cli_logging(level)
 
     # Parse mounts
     mounts: list[Mount] = []
@@ -806,6 +934,8 @@ async def _cmd_async(args: argparse.Namespace) -> int:
         raise
     finally:
         sigterm.cancel_pending()
+        if sigterm.terminated:
+            _abort_cli_log_handlers()
         if sigterm_installed and not sigterm.terminated and prev_sigterm is not None:
             signal.signal(signal.SIGTERM, prev_sigterm)
 
@@ -953,7 +1083,9 @@ def _detach_stalled_win_stream(stream: TextIO) -> None:
             loggers.append(obj)
     for logger in loggers:
         for handler in list(logger.handlers):
-            if isinstance(handler, logging.StreamHandler) and id(handler.stream) in detached:
+            if isinstance(handler, _NonBlockingStreamHandler):
+                handler.abort()
+            elif isinstance(handler, logging.StreamHandler) and id(handler.stream) in detached:
                 handler.stream = sink
 
 
@@ -962,6 +1094,7 @@ def _write_output(
     text: str,
     *,
     sigterm: _SigtermState | None = None,
+    silence_on_interrupt: bool = True,
 ) -> None:
     """Write *text* as UTF-8 bytes when possible to avoid locale/CRLF issues."""
     if sigterm is not None and sigterm.terminated:
@@ -982,16 +1115,16 @@ def _write_output(
             win_writer.write(stream, text, sigterm=sigterm)
             return
         _write_stream_direct(stream, text)
-    except BrokenPipeError:
+    except (BrokenPipeError, _TerminatedError):
         if win_writer is not None and win_writer._stalled:
             _detach_stalled_win_stream(stream)
         else:
             _silence_broken_stream(stream)
         raise
-    except (_TerminatedError, KeyboardInterrupt):
+    except KeyboardInterrupt:
         if win_writer is not None and win_writer._stalled:
             _detach_stalled_win_stream(stream)
-        else:
+        elif silence_on_interrupt:
             _silence_broken_stream(stream)
         raise
     finally:
@@ -1041,8 +1174,9 @@ def _read_prompt(prompt: str = "$ ", *, sigterm: _SigtermState | None = None) ->
     use_tty_prompt = _is_interactive_tty_pair()
     if not use_tty_prompt and prompt:
         # Write prompt via _write_output so CPython's input(prompt) flush
-        # cannot swallow _TerminatedError on a full redirected stdout pipe.
-        _write_output(sys.stdout, prompt, sigterm=sigterm)
+        # cannot swallow _TerminatedError on a full redirected stdout pipe,
+        # without silencing fd 1 on a recoverable Ctrl+C at the prompt.
+        _write_output(sys.stdout, prompt, sigterm=sigterm, silence_on_interrupt=False)
     is_main = threading.current_thread() is threading.main_thread()
     prev_int = signal.getsignal(signal.SIGINT) if is_main else None
     if is_main:
@@ -1194,6 +1328,7 @@ async def _run_interactive_shell(
         import readline  # noqa: F401 - enables line editing in input()
 
     while True:
+        orig_stdout = sys.stdout
         try:
             command = _read_prompt("$ ", sigterm=sigterm)
         except EOFError:
@@ -1203,6 +1338,8 @@ async def _run_interactive_shell(
             _silence_broken_stream(sys.stdout)
             return False
         except KeyboardInterrupt:
+            if sys.stdout is not orig_stdout:
+                raise
             if not _safe_print("^C", sigterm=sigterm):
                 return False
             continue

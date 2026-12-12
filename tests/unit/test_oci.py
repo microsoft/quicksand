@@ -1413,6 +1413,7 @@ def test_http2_pool_isolation_and_atomic_detach() -> None:
             self.idle = False
             self.closed = False
             self.close_thread_id: int | None = None
+            self._network_stream: Any = None
 
         def handle_request(self, request: httpcore.Request) -> httpcore.Response:
             raise AssertionError("unexpected handle_request")
@@ -1573,3 +1574,41 @@ def test_http2_pool_isolation_and_atomic_detach() -> None:
             assert conn_pre.close_thread_id == threading.get_ident()
     finally:
         trigger_th.join(timeout=2.0)
+
+    # 5. Pre-header stream reset followed by reassignment to an unrelated request:
+    #    cancelling the failed request in the window before unregister_request must
+    #    NOT shut down the reassigned connection's socket via the old request's tracker.
+    import socket
+
+    from httpcore._backends.sync import SyncStream
+    from quicksand_core.qemu.oci import _CancelScope, _TrackedNetworkStream
+
+    sock_a, sock_b = socket.socketpair()
+    try:
+        raw_stream = SyncStream(sock_a)
+        pool_re = _FakeSocksOrH2Pool(max_connections=2)
+        conn_re = _FakeH2Conn(origin)
+        scope_re = _CancelScope(threading.Event())
+        req_failed = httpcore.Request("GET", "https://example.test/reset")
+        req_new_owner = httpcore.Request("GET", "https://example.test/unrelated")
+        active_failed = scope_re.register_request(req_failed)
+        tracked = _TrackedNetworkStream(raw_stream, active_failed.tracker)
+        conn_re._network_stream = tracked
+        conn_re.idle = True
+
+        # httpcore removed req_failed from _requests after stream reset and reassigned
+        # the still-usable connection to req_new_owner before req_failed unregistered.
+        pr_new = httpcore._sync.connection_pool.PoolRequest(req_new_owner)
+        pr_new.assign_to_connection(conn_re)
+        pool_re._connections = [conn_re]
+        pool_re._requests = [pr_new]
+
+        scope_re.abort_active([pool_re])
+        # Reassigned connection must remain in pool and its socket must still be live.
+        assert conn_re in pool_re._connections
+        sock_b.sendall(b"ping")
+        assert sock_a.recv(4) == b"ping"
+        scope_re.unregister_request(req_failed)
+    finally:
+        sock_a.close()
+        sock_b.close()

@@ -430,6 +430,23 @@ def _abort_stream(stream: Any) -> None:
             raw_sock.close()
 
 
+def _connection_stream_ids(conn: Any) -> set[int]:
+    """Collect ids of all ``_network_stream`` objects (wrapped and inner) on *conn*."""
+    ids: set[int] = set()
+    seen: set[int] = set()
+    cur = conn
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        stream = getattr(cur, "_network_stream", None)
+        if stream is not None:
+            ids.add(id(stream))
+            inner = getattr(stream, "_stream", None)
+            if inner is not None:
+                ids.add(id(inner))
+        cur = getattr(cur, "_connection", None)
+    return ids
+
+
 def _abort_connection_streams(conn: Any) -> None:
     """Abort every ``_network_stream`` reachable through nested httpcore connections."""
     seen: set[int] = set()
@@ -485,11 +502,13 @@ class _StreamTracker:
         with self._lock:
             self._streams.discard(stream)
 
-    def abort_all(self) -> None:
+    def abort_all(self, *, exclude_ids: set[int] | None = None) -> None:
         with self._lock:
             self._aborted = True
             streams = list(self._streams)
         for stream in streams:
+            if exclude_ids and id(stream) in exclude_ids:
+                continue
             _abort_stream(stream)
 
 
@@ -668,12 +687,14 @@ class _CancelScope:
             self._aborted = True
             active_reqs = list(self._active_requests.values())
         self.fallback_tracker.abort_all()
+        has_pool_queue = any(hasattr(pool, "_requests") for pool in pools)
         for active_req in active_reqs:
             with active_req.lock:
                 if active_req.closed:
                     continue
                 shared = False
                 matched_conns: list[Any] = []
+                other_stream_ids: set[int] = set()
                 for pool in pools:
                     pool_lock = getattr(pool, "_optional_thread_lock", None)
                     lock_cm = pool_lock if pool_lock is not None else contextlib.nullcontext()
@@ -696,10 +717,14 @@ class _CancelScope:
                                     with contextlib.suppress(ValueError):
                                         conns.remove(conn)
                                 matched_conns.append(conn)
+                        for other_conn in getattr(pool, "_connections", ()):
+                            other_stream_ids.update(_connection_stream_ids(other_conn))
                 if shared:
                     continue
+                if has_pool_queue and not matched_conns:
+                    continue
                 active_req.aborted = True
-                active_req.tracker.abort_all()
+                active_req.tracker.abort_all(exclude_ids=other_stream_ids)
                 for conn in matched_conns:
                     if conn not in active_req.detached_conns:
                         active_req.detached_conns.append(conn)
