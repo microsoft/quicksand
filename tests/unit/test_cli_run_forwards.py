@@ -1764,23 +1764,48 @@ def test_read_prompt_ctrl_c_unwinds_on_blocked_redirected_prompt(monkeypatch):
 def test_parse_mount_handles_windows_drive_prefix_and_posix_paths(monkeypatch):
     from quicksand.cli.run import _parse_mount
 
+    monkeypatch.setattr(sys, "platform", "win32")
     assert _parse_mount(r"C:\project:/work") == (r"C:\project", "/work")
     assert _parse_mount("D:/src/app:/app") == ("D:/src/app", "/app")
     assert _parse_mount("/host/dir:/guest/dir") == ("/host/dir", "/guest/dir")
     assert _parse_mount("./rel:/work") == ("./rel", "/work")
-
-    for bad in (r"C:\project", ":/work", "/host:", "nodelim"):
+    for bad in (r"C:\project", "C:/project", ":/work", "/host:", "nodelim"):
         with pytest.raises(ValueError, match="Invalid mount format"):
             _parse_mount(bad)
 
     monkeypatch.setattr(sys, "platform", "linux")
     assert _parse_mount("a:/work") == ("a", "/work")
-    monkeypatch.setattr(sys, "platform", "win32")
-    with pytest.raises(ValueError, match="Invalid mount format"):
-        _parse_mount("C:/project")
+    assert _parse_mount("a:/work:cache") == ("a", "/work:cache")
+    assert _parse_mount("/host/dir:/guest/dir") == ("/host/dir", "/guest/dir")
+    for bad in (":/work", "/host:", "nodelim"):
+        with pytest.raises(ValueError, match="Invalid mount format"):
+            _parse_mount(bad)
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX wakeup-pipe stdin reader test")
+def test_is_stream_writable_handles_devnull_regular_file_and_windows_pipes(monkeypatch, tmp_path):
+    import os
+
+    from quicksand.cli import run as cli_run
+
+    # Non-TTY char devices like /dev/null (which return POLLNVAL on macOS poll())
+    # and regular files must be considered writable.
+    with open(os.devnull, "w", encoding="utf-8") as devnull:
+        assert cli_run._is_stream_writable(devnull) is True
+    log_file = tmp_path / "out.txt"
+    with open(log_file, "w", encoding="utf-8") as fh:
+        assert cli_run._is_stream_writable(fh) is True
+
+    # Windows redirected pipes must return False so Ctrl+C unwinds instead of blocking.
+    r_fd, w_fd = os.pipe()
+    w_stream = os.fdopen(w_fd, "w", encoding="utf-8")
+    try:
+        monkeypatch.setattr(sys, "platform", "win32")
+        assert cli_run._is_stream_writable(w_stream) is False
+    finally:
+        w_stream.close()
+        os.close(r_fd)
+
+
 def test_iter_piped_stdin_cancel_does_not_consume_subsequent_bytes():
     """Cancelling _iter_piped_stdin must stop its reader so later bytes stay in the pipe."""
     import os

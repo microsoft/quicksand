@@ -586,3 +586,23 @@ async fn successful_exit_kills_background_descendants() {
     assert_process_stopped(stdout.parse().unwrap()).await;
     assert_clean(&executions, &busy);
 }
+
+#[tokio::test]
+async fn setsid_descendant_holding_stdout_does_not_hang_after_exit() {
+    let executions = StdinExecutions::default();
+    let busy = Arc::new(AtomicBool::new(false));
+    let mut output = executions
+        .start(
+            request("setsid sh -c 'printf \"%s\" $$; exec sleep 30' </dev/null & sleep 0.1"),
+            Arc::clone(&busy),
+        )
+        .unwrap();
+    ready(&mut output).await;
+    let (stdout, stderr, code) = finish(output).await;
+    assert_eq!((stderr.as_str(), code), ("", 0));
+    let pid: i32 = stdout.trim().parse().expect("setsid descendant pid");
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
+    assert_clean(&executions, &busy);
+}

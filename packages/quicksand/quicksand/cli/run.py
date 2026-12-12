@@ -444,6 +444,49 @@ def _piped_stdin(*, skip_devnull: bool = False) -> AsyncIterator[bytes] | None:
     return _iter_piped_stdin(stream)
 
 
+_WIN_KERNEL32: Any = None
+
+
+def _win_peek_pipe_ready(fd: int) -> int | None:
+    """Return available bytes on a Windows pipe *fd*, 0 if empty, -1 on EOF, or None."""
+    if sys.platform != "win32":
+        return None
+    global _WIN_KERNEL32
+    import ctypes
+    import ctypes.wintypes
+    import msvcrt
+
+    try:
+        handle = msvcrt.get_osfhandle(fd)
+    except (OSError, ValueError):
+        return None
+    if _WIN_KERNEL32 is None:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetFileType.argtypes = [ctypes.wintypes.HANDLE]
+        kernel32.GetFileType.restype = ctypes.wintypes.DWORD
+        kernel32.PeekNamedPipe.argtypes = [
+            ctypes.wintypes.HANDLE,
+            ctypes.wintypes.LPVOID,
+            ctypes.wintypes.DWORD,
+            ctypes.wintypes.LPDWORD,
+            ctypes.wintypes.LPDWORD,
+            ctypes.wintypes.LPDWORD,
+        ]
+        kernel32.PeekNamedPipe.restype = ctypes.wintypes.BOOL
+        _WIN_KERNEL32 = kernel32
+    # FILE_TYPE_PIPE == 3
+    if _WIN_KERNEL32.GetFileType(handle) != 3:
+        return None
+    avail = ctypes.wintypes.DWORD(0)
+    ok = _WIN_KERNEL32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None)
+    if not ok:
+        # ERROR_BROKEN_PIPE (109) / ERROR_PIPE_NOT_CONNECTED (233) -> EOF
+        if ctypes.get_last_error() in (109, 233):
+            return -1
+        return None
+    return int(avail.value)
+
+
 async def _iter_piped_stdin(stream: BinaryIO) -> AsyncGenerator[bytes, None]:
     """Stream chunks from *stream* via a daemon reader so cancellation never blocks.
 
@@ -474,7 +517,16 @@ async def _iter_piped_stdin(stream: BinaryIO) -> AsyncGenerator[bytes, None]:
 
         def read_fn(size: int) -> bytes:
             while not stop.is_set():
-                if wake_r is not None:
+                if sys.platform == "win32":
+                    avail = _win_peek_pipe_ready(fd)
+                    if avail == -1:
+                        return b""
+                    if avail == 0:
+                        stop.wait(0.02)
+                        continue
+                    if avail is not None:
+                        size = min(size, avail)
+                elif wake_r is not None:
                     if hasattr(select, "poll"):
                         poller = select.poll()
                         poller.register(fd, select.POLLIN)
@@ -559,6 +611,8 @@ async def _iter_piped_stdin(stream: BinaryIO) -> AsyncGenerator[bytes, None]:
                 os.write(wake_w, b"x")
             with contextlib.suppress(OSError):
                 os.close(wake_w)
+            reader_thread.join(timeout=1.0)
+        elif fd is not None and sys.platform == "win32":
             reader_thread.join(timeout=1.0)
 
 
@@ -766,14 +820,15 @@ def cmd(args: argparse.Namespace) -> int:
 
 
 def _parse_mount(spec: str) -> tuple[str, str]:
-    """Split a ``HOST:GUEST`` mount spec, preserving Windows drive prefixes."""
-    has_drive = len(spec) >= 3 and spec[0].isalpha() and spec[1] == ":" and spec[2] in ("\\", "/")
-    if has_drive:
-        sep = spec.find(":", 2)
-        if sep == -1 and spec[2] == "/" and sys.platform != "win32":
-            sep = 1
-    else:
-        sep = spec.find(":")
+    """Split a ``HOST:GUEST`` mount spec, preserving Windows drive prefixes on Windows."""
+    has_drive = (
+        sys.platform == "win32"
+        and len(spec) >= 3
+        and spec[0].isalpha()
+        and spec[1] == ":"
+        and spec[2] in ("\\", "/")
+    )
+    sep = spec.find(":", 2) if has_drive else spec.find(":")
     if sep <= 0 or sep == len(spec) - 1:
         raise ValueError(f"Invalid mount format: {spec} (expected HOST:GUEST)")
     return spec[:sep], spec[sep + 1 :]
@@ -1379,7 +1434,7 @@ async def _run_interactive_command(
 
 
 def _is_stream_writable(stream: TextIO | None) -> bool:
-    """Return False if *stream* is a redirected fd that would block on write."""
+    """Return False if *stream* is a redirected pipe/socket that would block on write."""
     if stream is None:
         return True
     try:
@@ -1387,24 +1442,27 @@ def _is_stream_writable(stream: TextIO | None) -> bool:
             return True
     except (AttributeError, OSError, ValueError):
         return True
-    if sys.platform == "win32":
-        with _WIN_PIPE_WRITERS_LOCK:
-            try:
-                writer = _WIN_PIPE_WRITERS.get(stream)
-            except TypeError:
-                writer = None
-        return writer is None or not writer._stalled
-    if not hasattr(select, "poll"):
-        return True
     try:
         fd = stream.fileno()
+        mode = os.fstat(fd).st_mode
     except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        return True
+    if stat.S_ISREG(mode) or stat.S_ISCHR(mode):
+        return True
+    if sys.platform == "win32":
+        # Windows lacks nonblocking pipe-writability poll; unwind on Ctrl+C rather
+        # than risk blocking when echoing ^C to a redirected pipe.
+        return False
+    if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)) or not hasattr(select, "poll"):
         return True
     try:
         poller = select.poll()
         poller.register(fd, select.POLLOUT)
         events = poller.poll(0)
-        return bool(events and (events[0][1] & select.POLLOUT))
+        if not events:
+            return False
+        revents = events[0][1]
+        return bool(revents & (select.POLLOUT | select.POLLNVAL))
     except OSError:
         return False
 

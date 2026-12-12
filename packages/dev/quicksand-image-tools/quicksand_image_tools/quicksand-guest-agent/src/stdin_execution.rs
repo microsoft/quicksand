@@ -20,6 +20,7 @@ use tokio::{
 pub const MAX_STDIN_CHUNK: usize = 65_536;
 const MAX_ENCODED_CHUNK: usize = MAX_STDIN_CHUNK.div_ceil(3) * 4;
 const OUTPUT_CHUNK: usize = 8192;
+const POST_EXIT_DRAIN_GRACE: Duration = Duration::from_millis(500);
 
 #[derive(Debug)]
 pub enum RequestError {
@@ -517,6 +518,7 @@ async fn drive(
         .map_err(|_| "Output transport closed".to_string())?;
 
     let mut exit_code = None;
+    let mut drain_deadline: Option<Instant> = None;
     let mut stdout_done = false;
     let mut stderr_done = false;
     loop {
@@ -537,6 +539,12 @@ async fn drive(
                 // Background descendants must not hold the pipes open after the
                 // command exits, or outlive an otherwise successful execution.
                 process.kill_group().map_err(|error| format!("Failed to kill command descendants: {error}"))?;
+                // Bound output drain in case a descendant created a new session
+                // (setsid) and still holds stdout/stderr open after kill_group().
+                drain_deadline = Some(Instant::now() + POST_EXIT_DRAIN_GRACE);
+            }
+            _ = async { sleep_until(drain_deadline.expect("drain deadline set")).await }, if drain_deadline.is_some() => {
+                return Ok(exit_code.expect("exit code set with drain deadline"));
             }
             result = async { writer.as_mut().expect("input writer exists").await }, if writer.is_some() => {
                 writer.take();
