@@ -180,3 +180,20 @@ async def test_http_missing_exit_status_is_an_error():
         result = await client.send_stream_request({"command": "cat"}, timeout=2, stdin=b"unused")
     assert "without an exit status" in result["error"]["message"]
     assert any(request.url.path == "/cancel" for request in agent.requests)
+
+
+async def test_http_stream_capture_output_false_avoids_buffering():
+    agent = HttpAgent()
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+    async with connected_client(agent) as client:
+        result = await client.send_stream_request(
+            {"command": "cat"},
+            timeout=2,
+            on_stdout=stdout_chunks.append,
+            on_stderr=stderr_chunks.append,
+            stdin=b"hello",
+            capture_output=False,
+        )
+    assert "".join(stdout_chunks) == "prompt>accepted"
+    assert result == {"result": {"stdout": "", "stderr": "", "exit_code": 0}}

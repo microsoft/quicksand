@@ -1,13 +1,22 @@
-"""Run an interactive shell in a sandbox."""
+"""Run a command or interactive shell in a sandbox."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import contextlib
+import hashlib
+import io
+import math
+import os
+import select
+import signal
+import stat
 import sys
+import threading
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, BinaryIO, TextIO
 
 if TYPE_CHECKING:
     from typing import Literal
@@ -15,13 +24,38 @@ if TYPE_CHECKING:
     from quicksand_core._types import Forward, NetworkPolicy, NetworkRule
 
 GLOBAL_SAVES_DIR = Path.home() / ".quicksand" / "sandboxes"
+_STDIN_CHUNK_SIZE = 65536
+_CLI_DEFAULT_TIMEOUT = 86400.0  # 24h ceiling so CLI commands aren't cut off at 30s
+_CLI_MAX_TIMEOUT = 31_536_000.0  # 1 year ceiling; keeps guest Duration/Instant safe
+_BROKEN_PIPE_EXIT_CODE = 128 + getattr(signal, "SIGPIPE", 13)
+_SIGTERM_EXIT_CODE = 128 + getattr(signal, "SIGTERM", 15)
+_AUTO_STDIN: Any = object()
+
+
+class _TerminatedError(BaseException):
+    """Raised from blocking prompt input or stdio writes when SIGTERM arrives."""
+
+
+class _SigtermState:
+    """Shared SIGTERM state across async execution and blocking stdio calls."""
+
+    def __init__(self) -> None:
+        self.terminated = False
+        self.in_prompt = False
+        self.in_blocking_io = False
+        self.cancel_handle: asyncio.Handle | None = None
+
+    def cancel_pending(self) -> None:
+        if self.cancel_handle is not None:
+            self.cancel_handle.cancel()
+            self.cancel_handle = None
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
     """Register the run subcommand."""
     parser = subparsers.add_parser(
         "run",
-        help="Run an interactive shell in a sandbox",
+        help="Run a command or interactive shell in a sandbox",
     )
     _add_arguments(parser)
 
@@ -33,6 +67,13 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="IMAGE",
         help="Image to boot: OCI ref (python:3.12-slim, oci://..., docker://...), "
         "PyPI image (pypi://quicksand-alpine), local image, save name, or path",
+    )
+    parser.add_argument(
+        "command_args",
+        nargs=argparse.REMAINDER,
+        metavar="COMMAND",
+        help="Optional command and arguments to run instead of an interactive shell "
+        "(run options must precede IMAGE)",
     )
     parser.add_argument(
         "--arch",
@@ -63,6 +104,27 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         action="append",
         metavar="HOST:GUEST",
         help="Mount host directory into sandbox (can be repeated)",
+    )
+    parser.add_argument(
+        "-e",
+        "--env",
+        action="append",
+        metavar="KEY[=VALUE]",
+        help="Set environment variable (KEY=VALUE, or KEY to inherit from host; can be repeated)",
+    )
+    parser.add_argument(
+        "-w",
+        "--workdir",
+        default=None,
+        metavar="DIR",
+        help="Working directory inside the sandbox",
+    )
+    parser.add_argument(
+        "-u",
+        "--user",
+        default=None,
+        metavar="USER",
+        help="Run commands as this user (username, UID, or user:group / uid:gid)",
     )
     parser.add_argument(
         "--no-network",
@@ -109,6 +171,13 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         help="Boot timeout in seconds",
     )
     parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="Per-command timeout in seconds (default: 86400)",
+    )
+    parser.add_argument(
         "--accel",
         choices=["auto", "kvm", "hvf", "whpx", "tcg", "none"],
         default=None,
@@ -136,6 +205,50 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         default="warning",
         help="Log level (default: warning)",
     )
+
+    orig_parse_known_args = parser.parse_known_args
+
+    def _parse_known_args(args=None, namespace=None):
+        raw = list(sys.argv[1:] if args is None else args)
+        orig_ns_vars = dict(vars(namespace)) if namespace is not None else None
+        ns, extras = orig_parse_known_args(args, namespace)
+        cmd = list(ns.command_args or [])
+        explicit = False
+        if cmd and len(raw) > len(cmd) and raw[-len(cmd) - 1] == "--":
+            explicit = True
+        elif cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+            explicit = True
+        ns.command_args = cmd
+        ns._command_explicit = explicit
+        if cmd and cmd[0].startswith("-") and not explicit:
+            # Preserve pre-COMMAND backwards compatibility for options-only
+            # invocations like `quicksand run ubuntu:24.04 --egress public`,
+            # unless the user explicitly passed `--` before IMAGE.
+            img_idx = len(raw) - len(cmd) - 1
+            if img_idx >= 0 and (img_idx == 0 or raw[img_idx - 1] != "--"):
+                pre = raw[:img_idx]
+                re_args = [*pre, *cmd, "--", raw[img_idx]]
+                re_ns_base = (
+                    argparse.Namespace(**orig_ns_vars)
+                    if orig_ns_vars is not None
+                    else argparse.Namespace()
+                )
+                re_ns, re_extras = orig_parse_known_args(re_args, re_ns_base)
+                if not re_extras and not re_ns.command_args and re_ns.image == ns.image:
+                    re_ns._command_explicit = False
+                    if namespace is not None:
+                        vars(namespace).clear()
+                        vars(namespace).update(vars(re_ns))
+                        return namespace, extras
+                    return re_ns, extras
+            parser.error(
+                f"option {cmd[0]!r} must appear before IMAGE "
+                "(or pass '--' before a command starting with '-')"
+            )
+        return ns, extras
+
+    parser.parse_known_args = _parse_known_args  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
 
 
 def _resolve_save_name(name: str) -> Path | None:
@@ -253,9 +366,205 @@ def _resolve_network(
     return NetworkPolicy(rules) if rules else NetworkPolicy.deny_all()
 
 
+def _parse_env(
+    specs: list[str] | None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str] | None:
+    """Parse ``-e`` / ``--env`` specs into a dict for ``Sandbox.execute``.
+
+    Accepts ``KEY=VALUE`` (sets explicit value) or bare ``KEY`` (inherits from
+    *environ* if present, omitted if unset). Raises ``ValueError`` on empty keys.
+    """
+    if not specs:
+        return None
+    source = os.environ if environ is None else environ
+    env: dict[str, str] = {}
+    for spec in specs:
+        if "=" in spec:
+            key, val = spec.split("=", 1)
+            if not key:
+                raise ValueError(f"{spec!r} (empty variable name)")
+            env[key] = val
+        else:
+            if not spec:
+                raise ValueError(f"{spec!r} (empty variable name)")
+            if spec in source:
+                env[spec] = source[spec]
+    return env or None
+
+
+def _normalize_command_args(raw: list[str] | None) -> list[str]:
+    """Normalize trailing ``COMMAND`` args, stripping a leading ``--`` separator."""
+    args = list(raw or [])
+    if args and args[0] == "--":
+        return args[1:]
+    return args
+
+
+def _is_devnull(stream: BinaryIO) -> bool:
+    """Return True if *stream* refers to the OS null device (e.g. ``/dev/null``)."""
+    try:
+        fd = stream.fileno()
+        if fd < 0:
+            return False
+        # Guard with S_ISCHR before sameopenfile: on Windows, pipes and NUL both
+        # report st_dev=0, st_ino=0, so sameopenfile alone mistakes pipes for NUL.
+        if not stat.S_ISCHR(os.fstat(fd).st_mode):
+            return False
+        with open(os.devnull, "rb") as devnull:
+            return os.path.sameopenfile(fd, devnull.fileno())
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        return False
+
+
+def _piped_stdin(*, skip_devnull: bool = False) -> AsyncIterator[bytes] | None:
+    """Return an async byte iterator for ``sys.stdin`` when stdin is piped."""
+    stdin = sys.stdin
+    if stdin is None:
+        return None
+    try:
+        if stdin.isatty():
+            return None
+    except (AttributeError, OSError, ValueError):
+        return None
+    stream = getattr(stdin, "buffer", None)
+    if stream is None:
+        return None
+    if skip_devnull and _is_devnull(stream):
+        return None
+    return _iter_piped_stdin(stream)
+
+
+async def _iter_piped_stdin(stream: BinaryIO) -> AsyncGenerator[bytes, None]:
+    """Stream chunks from *stream* via a daemon reader so cancellation never blocks.
+
+    Reads from the raw OS file descriptor via ``os.read`` when available so the
+    daemon thread never holds ``BufferedReader``'s internal lock at interpreter
+    shutdown (which otherwise triggers ``_enter_buffered_busy`` / SIGABRT if the
+    upstream pipe stays open after the guest command exits).
+    """
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[bytes | Exception | None] = asyncio.Queue(maxsize=8)
+    stop = threading.Event()
+
+    fd: int | None = None
+    try:
+        raw_fd = stream.fileno()
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        raw_fd = None
+    if isinstance(raw_fd, int) and raw_fd >= 0:
+        fd = raw_fd
+
+    if fd is not None:
+
+        def read_fn(size: int) -> bytes:
+            while not stop.is_set():
+                try:
+                    return os.read(fd, size)
+                except BlockingIOError:
+                    try:
+                        select.select([fd], [], [], 0.1)
+                    except (OSError, ValueError):
+                        stop.wait(0.05)
+            return b""
+
+    else:
+        read_fn = getattr(stream, "read1", None) or stream.read
+
+    def _enqueue(item: bytes | Exception | None) -> None:
+        if stop.is_set() or loop.is_closed():
+            return
+        fut = asyncio.run_coroutine_threadsafe(queue.put(item), loop)
+        while not stop.is_set():
+            try:
+                fut.result(timeout=0.1)
+                return
+            except TimeoutError:
+                continue
+            except Exception:
+                return
+        fut.cancel()
+
+    def _reader() -> None:
+        try:
+            while not stop.is_set():
+                chunk = read_fn(_STDIN_CHUNK_SIZE)
+                if not chunk or stop.is_set():
+                    break
+                _enqueue(chunk)
+        except Exception as exc:
+            if not stop.is_set():
+                _enqueue(exc)
+        finally:
+            _enqueue(None)
+
+    threading.Thread(target=_reader, name="quicksand-cli-stdin", daemon=True).start()
+    try:
+        while True:
+            item = await queue.get()
+            if item is None:
+                break
+            if isinstance(item, Exception):
+                raise item
+            yield item
+    finally:
+        stop.set()
+
+
+def _silence_broken_stream(stream: TextIO | None) -> None:
+    """Point a broken standard stream fd at ``os.devnull`` to avoid exit-time flush errors."""
+    if stream is None or (stream is not sys.__stdout__ and stream is not sys.__stderr__):
+        return
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, stream.fileno())
+        finally:
+            os.close(devnull)
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        pass
+
+
+def _write_best_effort(text: str, stream: TextIO | None) -> None:
+    """Write a short diagnostic without blocking on a full or broken pipe."""
+    if stream is None:
+        return
+    if sys.platform != "win32" and stream is sys.__stderr__ and hasattr(select, "poll"):
+        try:
+            fd = stream.fileno()
+        except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+            fd = -1
+        if fd >= 0:
+            try:
+                poller = select.poll()
+                poller.register(fd, select.POLLOUT)
+                events = poller.poll(0)
+                if not events:
+                    return
+                revents = events[0][1]
+                if revents & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+                    _silence_broken_stream(stream)
+                    return
+                if revents & select.POLLOUT:
+                    os.write(fd, text.encode("utf-8", errors="replace"))
+            except OSError:
+                _silence_broken_stream(stream)
+            return
+    with contextlib.suppress(BrokenPipeError, OSError):
+        stream.write(text)
+        stream.flush()
+
+
 def cmd(args: argparse.Namespace) -> int:
-    """Run an interactive shell in a sandbox."""
-    return asyncio.run(_cmd_async(args))
+    """Run a command or interactive shell in a sandbox."""
+    try:
+        return asyncio.run(_cmd_async(args))
+    except KeyboardInterrupt:
+        _write_best_effort("\nInterrupted.\n", sys.stderr)
+        return 130
+    except BrokenPipeError:
+        _silence_broken_stream(sys.stdout)
+        return _BROKEN_PIPE_EXIT_CODE
 
 
 async def _cmd_async(args: argparse.Namespace) -> int:
@@ -278,6 +587,25 @@ async def _cmd_async(args: argparse.Namespace) -> int:
                 return 1
             host_path, guest_path = mount_str.split(":", 1)
             mounts.append(Mount(host=host_path, guest=guest_path))
+
+    # Parse environment variables
+    try:
+        env = _parse_env(args.env)
+    except ValueError as e:
+        print(f"Invalid -e/--env value: {e}", file=sys.stderr)
+        return 1
+
+    # Validate command timeout
+    timeout = _CLI_DEFAULT_TIMEOUT
+    if args.timeout is not None:
+        if not math.isfinite(args.timeout) or args.timeout <= 0 or args.timeout > _CLI_MAX_TIMEOUT:
+            print(
+                f"Invalid --timeout value: {args.timeout} "
+                f"(must be a finite number between 0 and {int(_CLI_MAX_TIMEOUT)})",
+                file=sys.stderr,
+            )
+            return 1
+        timeout = args.timeout
 
     # Parse port forwards (both directions share one list)
 
@@ -337,40 +665,387 @@ async def _cmd_async(args: argparse.Namespace) -> int:
 
     # Unified image resolution: base name, save name, packaged image, or path
     image = args.image
+    if getattr(args, "_command_explicit", False):
+        command_args = list(args.command_args or [])
+    else:
+        command_args = _normalize_command_args(args.command_args)
     sb = Sandbox(image=image, **config_kwargs)
 
-    # Start sandbox and run interactive shell
-    label = image
-    print(f"Starting {label} sandbox...")
-    await sb.start()
+    started = False
+    sigterm = _SigtermState()
+    loop = asyncio.get_running_loop()
+    main_task = asyncio.current_task()
+    prev_sigterm: Any = None
+    sigterm_installed = False
+    if (
+        sys.platform != "win32"
+        and main_task is not None
+        and threading.current_thread() is threading.main_thread()
+        and hasattr(signal, "SIGTERM")
+    ):
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            if not sigterm.terminated:
+                sigterm.terminated = True
+                if prev_sigterm is not None:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+                if sigterm.in_prompt or sigterm.in_blocking_io:
+                    raise _TerminatedError
+                if not loop.is_closed():
+                    sigterm.cancel_handle = loop.call_soon_threadsafe(main_task.cancel)
+
+        signal.signal(signal.SIGTERM, _on_sigterm)
+        sigterm_installed = True
 
     try:
-        print("Welcome to quicksand! Type 'exit' to quit.\n")
-        await _run_interactive_shell(sb)
-    except KeyboardInterrupt:
-        print("\nInterrupted.")
+        if command_args:
+            interrupted = False
+            exit_code = 0
+            try:
+                await sb.start()
+                started = True
+                exit_code = await _run_command(
+                    sb,
+                    command_args,
+                    cwd=args.workdir,
+                    user=args.user,
+                    env=env,
+                    timeout=timeout,
+                    sigterm=sigterm,
+                )
+            except (KeyboardInterrupt, asyncio.CancelledError, _TerminatedError):
+                interrupted = True
+                raise
+            finally:
+                try:
+                    if started and args.output and not sigterm.terminated and not interrupted:
+                        _safe_print(
+                            f"Saving as: {args.output}...",
+                            file=sys.stderr,
+                            sigterm=sigterm,
+                        )
+                        await sb.save(args.output)
+                        _safe_print(
+                            f"Saved: {args.output}",
+                            file=sys.stderr,
+                            sigterm=sigterm,
+                        )
+                finally:
+                    await sb.stop()
+            return _SIGTERM_EXIT_CODE if sigterm.terminated else exit_code
+
+        # Start sandbox and run interactive shell
+        label = image
+        broken_pipe = False
+        interrupted = False
+        if not _safe_print(f"Starting {label} sandbox...", sigterm=sigterm):
+            return _SIGTERM_EXIT_CODE if sigterm.terminated else _BROKEN_PIPE_EXIT_CODE
+        try:
+            await sb.start()
+            started = True
+            if not _safe_print(
+                "Welcome to quicksand! Type 'exit' to quit.\n",
+                sigterm=sigterm,
+            ) or not await _run_interactive_shell(
+                sb,
+                cwd=args.workdir,
+                user=args.user,
+                env=env,
+                timeout=timeout,
+                sigterm=sigterm,
+            ):
+                broken_pipe = True
+        except (KeyboardInterrupt, asyncio.CancelledError, _TerminatedError):
+            interrupted = True
+            raise
+        finally:
+            try:
+                if started and args.output and not sigterm.terminated and not interrupted:
+                    if not broken_pipe and not _safe_print(
+                        f"\nSaving as: {args.output}...", sigterm=sigterm
+                    ):
+                        broken_pipe = True
+                    await sb.save(args.output)
+                    if not broken_pipe and not _safe_print(
+                        f"Saved: {args.output}", sigterm=sigterm
+                    ):
+                        broken_pipe = True
+            finally:
+                try:
+                    if (
+                        not sigterm.terminated
+                        and not interrupted
+                        and not broken_pipe
+                        and not _safe_print("\nStopping sandbox...", sigterm=sigterm)
+                    ):
+                        broken_pipe = True
+                finally:
+                    await sb.stop()
+
+        if sigterm.terminated:
+            return _SIGTERM_EXIT_CODE
+        return _BROKEN_PIPE_EXIT_CODE if broken_pipe else 0
+    except _TerminatedError:
+        sigterm.terminated = True
+        sigterm.cancel_pending()
+        return _SIGTERM_EXIT_CODE
+    except asyncio.CancelledError:
+        if sigterm.terminated:
+            return _SIGTERM_EXIT_CODE
+        raise
     finally:
-        if args.output:
-            print(f"\nSaving as: {args.output}...")
-            await sb.save(args.output)
-            print(f"Saved: {args.output}")
-        print("\nStopping sandbox...")
-        await sb.stop()
-
-    return 0
+        sigterm.cancel_pending()
+        if sigterm_installed and not sigterm.terminated and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
-async def _run_interactive_shell(sb) -> None:
-    """Run an interactive shell loop."""
+def _safe_print(
+    *values: object,
+    file: TextIO | None = None,
+    sigterm: _SigtermState | None = None,
+) -> bool:
+    """Print and flush a status line, handling BrokenPipeError and SIGTERM/SIGINT."""
+    target = file if file is not None else sys.stdout
+    try:
+        _write_output(target, " ".join(str(v) for v in values) + "\n", sigterm=sigterm)
+        return True
+    except BrokenPipeError:
+        return False
+
+
+def _write_output(
+    stream: TextIO,
+    text: str,
+    *,
+    sigterm: _SigtermState | None = None,
+) -> None:
+    """Write *text* as UTF-8 bytes when possible to avoid locale/CRLF issues."""
+    if sigterm is not None and sigterm.terminated:
+        raise _TerminatedError
+    is_main = sigterm is not None and threading.current_thread() is threading.main_thread()
+    prev_int = signal.getsignal(signal.SIGINT) if is_main else None
+    if is_main:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+    if sigterm is not None:
+        sigterm.in_blocking_io = True
+    try:
+        if sigterm is not None and sigterm.terminated:
+            raise _TerminatedError
+        buf = getattr(stream, "buffer", None)
+        if buf is not None:
+            stream.flush()
+            buf.write(text.encode("utf-8", errors="replace"))
+            buf.flush()
+            return
+        stream.write(text)
+        stream.flush()
+    except BrokenPipeError:
+        _silence_broken_stream(stream)
+        raise
+    except (_TerminatedError, KeyboardInterrupt):
+        _silence_broken_stream(stream)
+        raise
+    finally:
+        if sigterm is not None:
+            sigterm.in_blocking_io = False
+        if is_main and prev_int is not None:
+            signal.signal(signal.SIGINT, prev_int)
+
+
+def _emit_unstreamed_stderr(
+    result_stderr: str,
+    *,
+    exit_code: int,
+    saw_stderr: bool,
+    streamed_digest: bytes,
+    ended_with_newline: bool,
+    sigterm: _SigtermState | None = None,
+) -> None:
+    """Write *result_stderr* if it was not already streamed to ``sys.stderr``."""
+    if not result_stderr:
+        return
+    if saw_stderr:
+        if exit_code >= 0:
+            return
+        result_digest = hashlib.sha256(result_stderr.encode("utf-8", errors="replace")).digest()
+        if result_digest == streamed_digest:
+            return
+        if not ended_with_newline:
+            _write_output(sys.stderr, "\n", sigterm=sigterm)
+    _write_output(sys.stderr, result_stderr, sigterm=sigterm)
+    if not result_stderr.endswith("\n"):
+        _write_output(sys.stderr, "\n", sigterm=sigterm)
+
+
+def _read_prompt(prompt: str = "$ ", *, sigterm: _SigtermState | None = None) -> str:
+    """Read a prompt line with SIGINT/SIGTERM interrupting input() under asyncio.run."""
+    if sigterm is not None and sigterm.terminated:
+        sigterm.cancel_pending()
+        raise _TerminatedError
+    is_main = threading.current_thread() is threading.main_thread()
+    prev_int = signal.getsignal(signal.SIGINT) if is_main else None
+    if is_main:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        if sigterm is not None:
+            sigterm.in_prompt = True
+            if sigterm.terminated:
+                sigterm.cancel_pending()
+                raise _TerminatedError
+        return input(prompt)
+    finally:
+        if sigterm is not None:
+            sigterm.in_prompt = False
+        if is_main and prev_int is not None:
+            signal.signal(signal.SIGINT, prev_int)
+
+
+async def _run_command(
+    sb,
+    command: list[str],
+    *,
+    cwd: str | None = None,
+    user: str | None = None,
+    env: dict[str, str] | None = None,
+    stdin: AsyncIterator[bytes] | bytes | None = _AUTO_STDIN,
+    timeout: float = _CLI_DEFAULT_TIMEOUT,
+    sigterm: _SigtermState | None = None,
+) -> int:
+    """Execute a single command in the sandbox and return its exit code."""
+    supports_stdin = getattr(getattr(sb, "_agent_client", None), "supports_stdin", None)
+    if stdin is _AUTO_STDIN:
+        stdin = _piped_stdin(skip_devnull=(supports_stdin is False))
+        if stdin is None and supports_stdin is True:
+            stdin = b""
+    elif stdin is None and supports_stdin is True:
+        # When stdin is a TTY (stdin=None), prefer the chunk-streaming stdin_streaming
+        # path with immediate EOF so stdout/stderr preserve exact newlines and UTF-8
+        # chunks without falling back to line-buffered streaming.
+        stdin = b""
+
+    saw_stderr = False
+    ended_with_newline = True
+    stderr_hash = hashlib.sha256()
+
+    def _on_stdout(chunk: str) -> None:
+        _write_output(sys.stdout, chunk, sigterm=sigterm)
+
+    def _on_stderr(chunk: str) -> None:
+        nonlocal saw_stderr, ended_with_newline
+        if chunk:
+            saw_stderr = True
+            ended_with_newline = chunk.endswith("\n")
+            stderr_hash.update(chunk.encode("utf-8", errors="replace"))
+        _write_output(sys.stderr, chunk, sigterm=sigterm)
+
+    try:
+        result = await sb.execute(
+            command,
+            timeout=timeout,
+            cwd=cwd,
+            user=user,
+            env=env,
+            stdin=stdin,
+            on_stdout=_on_stdout,
+            on_stderr=_on_stderr,
+            capture_output=False,
+        )
+        _emit_unstreamed_stderr(
+            result.stderr,
+            exit_code=result.exit_code,
+            saw_stderr=saw_stderr,
+            streamed_digest=stderr_hash.digest(),
+            ended_with_newline=ended_with_newline,
+            sigterm=sigterm,
+        )
+    except BrokenPipeError:
+        return _BROKEN_PIPE_EXIT_CODE
+    return result.exit_code if result.exit_code >= 0 else 1
+
+
+async def _run_interactive_command(
+    sb,
+    command: str,
+    *,
+    cwd: str | None = None,
+    user: str | None = None,
+    env: dict[str, str] | None = None,
+    timeout: float = _CLI_DEFAULT_TIMEOUT,
+    sigterm: _SigtermState | None = None,
+) -> bool:
+    """Execute one command entered in the interactive shell.
+
+    Returns False if the output pipe closed (BrokenPipeError).
+    """
+    saw_stderr = False
+    ended_with_newline = True
+    stderr_hash = hashlib.sha256()
+
+    def _on_stdout(chunk: str) -> None:
+        _write_output(sys.stdout, chunk, sigterm=sigterm)
+
+    def _on_stderr(chunk: str) -> None:
+        nonlocal saw_stderr, ended_with_newline
+        if chunk:
+            saw_stderr = True
+            ended_with_newline = chunk.endswith("\n")
+            stderr_hash.update(chunk.encode("utf-8", errors="replace"))
+        _write_output(sys.stderr, chunk, sigterm=sigterm)
+
+    try:
+        result = await sb.execute(
+            command,
+            timeout=timeout,
+            cwd=cwd,
+            user=user,
+            env=env,
+            on_stdout=_on_stdout,
+            on_stderr=_on_stderr,
+            capture_output=False,
+        )
+        _emit_unstreamed_stderr(
+            result.stderr,
+            exit_code=result.exit_code,
+            saw_stderr=saw_stderr,
+            streamed_digest=stderr_hash.digest(),
+            ended_with_newline=ended_with_newline,
+            sigterm=sigterm,
+        )
+    except BrokenPipeError:
+        return False
+    return True
+
+
+async def _run_interactive_shell(
+    sb,
+    *,
+    cwd: str | None = None,
+    user: str | None = None,
+    env: dict[str, str] | None = None,
+    timeout: float = _CLI_DEFAULT_TIMEOUT,
+    sigterm: _SigtermState | None = None,
+) -> bool:
+    """Run an interactive shell loop.
+
+    Returns False if an output pipe closed (BrokenPipeError).
+    """
     with contextlib.suppress(ImportError):
         import readline  # noqa: F401 - enables line editing in input()
 
     while True:
         try:
-            command = input("$ ")
+            command = _read_prompt("$ ", sigterm=sigterm)
         except EOFError:
             # Ctrl+D
             break
+        except BrokenPipeError:
+            _silence_broken_stream(sys.stdout)
+            return False
+        except KeyboardInterrupt:
+            if not _safe_print("^C", sigterm=sigterm):
+                return False
+            continue
 
         if not command.strip():
             continue
@@ -378,13 +1053,14 @@ async def _run_interactive_shell(sb) -> None:
         if command.strip() in ("exit", "quit"):
             break
 
-        try:
-            result = await sb.execute(
-                command,
-                on_stdout=lambda s: print(s, end="", flush=True),
-                on_stderr=lambda s: print(s, end="", file=sys.stderr, flush=True),
-            )
-            if result.exit_code != 0 and result.stderr:
-                print(result.stderr, end="", file=sys.stderr)
-        except KeyboardInterrupt:
-            print("^C")
+        if not await _run_interactive_command(
+            sb,
+            command,
+            cwd=cwd,
+            user=user,
+            env=env,
+            timeout=timeout,
+            sigterm=sigterm,
+        ):
+            return False
+    return True

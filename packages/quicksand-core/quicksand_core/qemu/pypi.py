@@ -24,6 +24,7 @@ import re
 import shutil
 import stat
 import tempfile
+import threading
 import urllib.parse
 import uuid
 import zipfile
@@ -39,6 +40,7 @@ from .._index import PYPI_INDEX_URL, QUICKSAND_INDEX_URL
 from .._types import FilePatterns, ImageConfig, LocalImageManifest
 from ..host.arch import Architecture, _detect_architecture
 from .image_resolver import LOCAL_IMAGE_VERSION, QUICKSAND_KERNEL, _validate_standalone_qcow2
+from .oci import _cancellable_http, _check_cancelled
 
 logger = logging.getLogger("quicksand.pypi")
 
@@ -610,6 +612,7 @@ def _send_following_redirects(
     stream: bool,
     trusted_origin: tuple[str, str, int] | None = None,
     allow_http_localhost: bool = True,
+    cancel_event: threading.Event | None = None,
 ) -> httpx.Response:
     """Issue a GET request validating every redirect hop before connecting."""
     _check_safe_url(url, allow_http_localhost=allow_http_localhost)
@@ -620,6 +623,7 @@ def _send_following_redirects(
     headers: dict[str, str] = {}
 
     for _ in range(_MAX_REDIRECTS + 1):
+        _check_cancelled(cancel_event)
         req = client.build_request("GET", current, headers=headers)
         same_origin = _url_origin(current) == auth_origin
         if not same_origin:
@@ -628,7 +632,16 @@ def _send_following_redirects(
         # Explicitly pass auth=None on cross-origin requests so httpx does not
         # attach client.auth to redirected or third-party CDN hosts.
         send_auth = httpx.USE_CLIENT_DEFAULT if same_origin else None
-        resp = client.send(req, stream=stream, follow_redirects=False, auth=send_auth)
+        try:
+            resp = client.send(req, stream=stream, follow_redirects=False, auth=send_auth)
+        except (httpx.HTTPError, OSError):
+            _check_cancelled(cancel_event)
+            raise
+        try:
+            _check_cancelled(cancel_event)
+        except BaseException:
+            resp.close()
+            raise
         if resp.status_code not in _REDIRECT_STATUSES:
             return resp
         location = resp.headers.get("location")
@@ -649,43 +662,52 @@ def _download_wheel(
     dest: Path,
     *,
     max_bytes: int,
+    cancel_event: threading.Event | None = None,
 ) -> None:
     hasher = hashlib.sha256()
     total = 0
-    try:
-        resp = _send_following_redirects(
-            client,
-            link.url,
-            stream=True,
-            trusted_origin=link.source_origin,
-            allow_http_localhost=not link.from_https_index,
-        )
-    except httpx.TransportError as exc:
-        raise RuntimeError(f"Failed to download {link.filename}: {exc.__class__.__name__}") from exc
-    try:
+    with _cancellable_http(client, cancel_event):
         try:
-            resp.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            raise RuntimeError(
-                f"Failed to download {link.filename}: HTTP {exc.response.status_code}"
-            ) from exc
-        try:
-            with dest.open("wb") as fh:
-                for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
-                    total += len(chunk)
-                    if total > max_bytes:
-                        raise RuntimeError(
-                            f"Wheel {link.filename} exceeds maximum allowed size "
-                            f"({max_bytes} bytes)"
-                        )
-                    hasher.update(chunk)
-                    fh.write(chunk)
+            resp = _send_following_redirects(
+                client,
+                link.url,
+                stream=True,
+                trusted_origin=link.source_origin,
+                allow_http_localhost=not link.from_https_index,
+                cancel_event=cancel_event,
+            )
         except httpx.TransportError as exc:
+            _check_cancelled(cancel_event)
             raise RuntimeError(
                 f"Failed to download {link.filename}: {exc.__class__.__name__}"
             ) from exc
-    finally:
-        resp.close()
+        try:
+            try:
+                resp.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                raise RuntimeError(
+                    f"Failed to download {link.filename}: HTTP {exc.response.status_code}"
+                ) from exc
+            try:
+                with dest.open("wb") as fh:
+                    for chunk in resp.iter_bytes(chunk_size=65536):
+                        _check_cancelled(cancel_event)
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise RuntimeError(
+                                f"Wheel {link.filename} exceeds maximum allowed size "
+                                f"({max_bytes} bytes)"
+                            )
+                        hasher.update(chunk)
+                        fh.write(chunk)
+                _check_cancelled(cancel_event)
+            except (httpx.TransportError, OSError) as exc:
+                _check_cancelled(cancel_event)
+                raise RuntimeError(
+                    f"Failed to download {link.filename}: {exc.__class__.__name__}"
+                ) from exc
+        finally:
+            resp.close()
     actual = hasher.hexdigest()
     if link.sha256 and actual != link.sha256:
         raise RuntimeError(
@@ -701,6 +723,7 @@ def _extract_wheel_image(
     resolved_version: str,
     target_arch: str,
     max_uncompressed_bytes: int = _DEFAULT_MAX_UNCOMPRESSED_BYTES,
+    cancel_event: threading.Event | None = None,
 ) -> bool:
     """Extract ``*/images/<target_arch>/image.qcow2`` and ``manifest.json`` from *wheel_path*.
 
@@ -715,6 +738,7 @@ def _extract_wheel_image(
             resolved_version=resolved_version,
             target_arch=target_arch,
             max_uncompressed_bytes=max_uncompressed_bytes,
+            cancel_event=cancel_event,
         )
     except (zipfile.BadZipFile, zlib.error) as exc:
         raise RuntimeError(f"Corrupt wheel archive {wheel_path.name}: {exc}") from exc
@@ -728,6 +752,7 @@ def _extract_wheel_image_unwrapped(
     resolved_version: str,
     target_arch: str,
     max_uncompressed_bytes: int = _DEFAULT_MAX_UNCOMPRESSED_BYTES,
+    cancel_event: threading.Event | None = None,
 ) -> bool:
     target_suffix = f"/images/{target_arch}/{FilePatterns.LOCAL_IMAGE_QCOW2}"
     with zipfile.ZipFile(wheel_path, "r") as zf:
@@ -808,6 +833,7 @@ def _extract_wheel_image_unwrapped(
         extracted_bytes = 0
         with zf.open(qcow2_info, "r") as src, qcow2_dest.open("wb") as dst:
             while True:
+                _check_cancelled(cancel_event)
                 chunk = src.read(1024 * 1024)
                 if not chunk:
                     break
@@ -864,6 +890,7 @@ def pull_pypi_image(
     force: bool = False,
     index_urls: Sequence[str] | None = None,
     http_client: httpx.Client | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> Path:
     """Download and cache a ``pypi://[<host>[/<index-path>]/]<package>[==<version>]`` image wheel.
 
@@ -871,6 +898,7 @@ def pull_pypi_image(
     ``manifest.json`` under ``~/.quicksand/cache/pypi/``. Does not mutate the
     active Python environment.
     """
+    _check_cancelled(cancel_event)
     parsed = parse_pypi_ref(ref)
     if parsed.index_url is not None and index_urls is not None:
         raise ValueError(
@@ -910,35 +938,42 @@ def pull_pypi_image(
         follow_redirects=False,
     )
     try:
-        all_links: list[_WheelLink] = []
-        transport_errors: list[Exception] = []
-        for idx_url in indexes:
-            base = idx_url.rstrip("/") + "/" + parsed.package + "/"
-            configured_origin = _url_origin(base)
-            try:
-                resp = _send_following_redirects(client, base, stream=False)
-            except httpx.TransportError as e:
-                transport_errors.append(e)
-                continue
-            try:
-                if resp.status_code == 404:
-                    continue
+        with _cancellable_http(client, cancel_event):
+            all_links: list[_WheelLink] = []
+            transport_errors: list[Exception] = []
+            for idx_url in indexes:
+                _check_cancelled(cancel_event)
+                base = idx_url.rstrip("/") + "/" + parsed.package + "/"
+                configured_origin = _url_origin(base)
                 try:
-                    resp.raise_for_status()
-                except httpx.HTTPError as e:
+                    resp = _send_following_redirects(
+                        client, base, stream=False, cancel_event=cancel_event
+                    )
+                except httpx.TransportError as e:
+                    _check_cancelled(cancel_event)
                     transport_errors.append(e)
                     continue
-                parser = _SimpleIndexParser(
-                    str(resp.url),
-                    source_origin=configured_origin,
-                    from_https_index=(
-                        configured_origin[0] == "https" or _url_origin(str(resp.url))[0] == "https"
-                    ),
-                )
-                parser.feed(resp.text)
-                all_links.extend(parser.links)
-            finally:
-                resp.close()
+                try:
+                    if resp.status_code == 404:
+                        continue
+                    try:
+                        resp.raise_for_status()
+                    except httpx.HTTPError as e:
+                        _check_cancelled(cancel_event)
+                        transport_errors.append(e)
+                        continue
+                    parser = _SimpleIndexParser(
+                        str(resp.url),
+                        source_origin=configured_origin,
+                        from_https_index=(
+                            configured_origin[0] == "https"
+                            or _url_origin(str(resp.url))[0] == "https"
+                        ),
+                    )
+                    parser.feed(resp.text)
+                    all_links.extend(parser.links)
+                finally:
+                    resp.close()
 
         def _fallback_or_raise_transport_error() -> Path:
             if not force and parsed.version is None and latest_ptr.is_file():
@@ -1008,7 +1043,13 @@ def pull_pypi_image(
             try:
                 with tempfile.TemporaryDirectory(prefix="quicksand-pypi-whl-") as whl_tmp:
                     whl_path = Path(whl_tmp) / "wheel.whl"
-                    _download_wheel(client, candidate, whl_path, max_bytes=max_wheel_bytes)
+                    _download_wheel(
+                        client,
+                        candidate,
+                        whl_path,
+                        max_bytes=max_wheel_bytes,
+                        cancel_event=cancel_event,
+                    )
                     extracted = _extract_wheel_image(
                         whl_path,
                         tmp_dir,
@@ -1016,6 +1057,7 @@ def pull_pypi_image(
                         resolved_version=resolved_version,
                         target_arch=target_arch,
                         max_uncompressed_bytes=max_uncompressed_bytes,
+                        cancel_event=cancel_event,
                     )
                 if not extracted:
                     shutil.rmtree(tmp_dir, ignore_errors=True)

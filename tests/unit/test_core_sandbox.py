@@ -1304,3 +1304,134 @@ class TestPlatformFixes:
         assert len(seen_excludes) == 1
         assert {8080, 8081, 18081}.issubset(seen_excludes[0])
         assert 9090 not in seen_excludes[0]
+
+    def test_posix_subprocesses_isolate_process_group(self, tmp_path: Path):
+        """QEMU, netstack, and SMB helpers start in their own POSIX session to survive SIGINT."""
+        import sys
+
+        from quicksand_core.host.netstack import NetStackProcess
+        from quicksand_core.host.smb import QuicksandSMBUnixServer
+
+        expected_session = sys.platform != "win32"
+
+        class _Captured(Exception):
+            pass
+
+        def _capture_popen(recorded: list[bool | None]):
+            def _popen(*_args, **kwargs):
+                recorded.append(kwargs.get("start_new_session"))
+                raise _Captured
+
+            return _popen
+
+        # 1. VMProcessManager.start
+        pm_sessions: list[bool | None] = []
+        pm = VMProcessManager()
+        with (
+            patch(
+                "quicksand_core.qemu.process.subprocess.Popen",
+                side_effect=_capture_popen(pm_sessions),
+            ),
+            pytest.raises(_Captured),
+        ):
+            pm.start(
+                ["qemu-system-aarch64", "-version"],
+                env={},
+                console_log_path=tmp_path / "c.log",
+            )
+        assert pm_sessions == [expected_session]
+
+        # 2. NetStackProcess.start
+        net_sessions: list[bool | None] = []
+        netstack = NetStackProcess(tmp_path, binary_path=tmp_path / "quicksand-net")
+        with (
+            patch(
+                "quicksand_core.host.netstack.subprocess.Popen",
+                side_effect=_capture_popen(net_sessions),
+            ),
+            pytest.raises(_Captured),
+        ):
+            netstack.start(config={"policy": {}}, timeout=1.0)
+        assert net_sessions == [expected_session]
+
+        # 3. QuicksandSMBUnixServer.start
+        smb_sessions: list[bool | None] = []
+        smb = QuicksandSMBUnixServer()
+        with (
+            patch(
+                "quicksand_core.host.smb.subprocess.Popen",
+                side_effect=_capture_popen(smb_sessions),
+            ),
+            pytest.raises(_Captured),
+        ):
+            smb.start()
+        assert smb_sessions == [expected_session]
+
+    @pytest.mark.asyncio
+    async def test_cancelled_start_signals_resolve_image_cancel_event(self):
+        """Cancelling Sandbox.start() during _resolve_image sets _launch_cancelled."""
+        import asyncio
+        import threading
+
+        from quicksand_core.qemu.oci import PullCancelledError
+
+        sb = Sandbox(image="docker://alpine:3.23")
+        entered = threading.Event()
+        seen_event: list[threading.Event | None] = []
+
+        def _blocking_resolve(_image, *, arch, cancel_event=None):
+            seen_event.append(cancel_event)
+            entered.set()
+            assert cancel_event is not None
+            if cancel_event.wait(timeout=5.0):
+                raise PullCancelledError("cancelled")
+            raise AssertionError("cancel_event was never set")
+
+        with patch(
+            "quicksand_core.qemu.image_resolver.ImageResolver.resolve",
+            side_effect=_blocking_resolve,
+        ):
+            task = asyncio.create_task(sb.start())
+            assert await asyncio.to_thread(entered.wait, 5.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=2.0)
+
+        assert seen_event == [sb._launch_cancelled]
+        assert sb._launch_cancelled.is_set()
+        assert sb._starting is False
+
+    @pytest.mark.asyncio
+    async def test_sandbox_user_execute_omits_capture_output_by_default(self):
+        """SandboxUser.execute() stays compatible with legacy Sandbox.execute() overrides."""
+        from typing import Any, cast
+
+        from quicksand_core._types import ExecuteResult
+        from quicksand_core.sandbox._execution import SandboxUser
+
+        seen: list[dict[str, object]] = []
+
+        class _LegacySandbox:
+            async def execute(
+                self,
+                command,
+                timeout=30,
+                cwd=None,
+                shell="",
+                on_stdout=None,
+                on_stderr=None,
+                exclusive=False,
+                user=None,
+                *,
+                stdin=None,
+                env=None,
+            ):
+                seen.append({"command": command, "user": user})
+                return ExecuteResult(stdout="ok", stderr="", exit_code=0)
+
+        user = SandboxUser(
+            cast(Any, _LegacySandbox()), name="alice", uid=1000, gid=1000, home="/home/alice"
+        )
+        res = await user.execute("echo hi")
+        assert res.stdout == "ok"
+        assert seen == [{"command": "echo hi", "user": "alice"}]

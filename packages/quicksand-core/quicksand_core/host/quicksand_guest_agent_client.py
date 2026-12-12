@@ -302,11 +302,13 @@ class QuicksandGuestAgentClient:
         on_stderr: Callable[[str], None] | None = None,
         *,
         stdin: StdinSource | None = None,
+        capture_output: bool = True,
     ) -> dict[str, Any]:
         """POST to /execute_stream and parse SSE events, invoking callbacks.
 
-        Accumulates full stdout/stderr and returns them along with exit_code
-        in the same shape as send_request(): {"result": {...}} or {"error": {...}}.
+        Accumulates full stdout/stderr (unless ``capture_output=False`` with
+        callbacks) and returns them along with exit_code in the same shape as
+        send_request(): {"result": {...}} or {"error": {...}}.
         """
         if self._client is None:
             raise RuntimeError("Not connected to quicksand guest agent")
@@ -324,7 +326,14 @@ class QuicksandGuestAgentClient:
         if self._lock is None:
             self._lock = asyncio.Lock()
         async with self._lock:
-            response = self._receive_stream(params, timeout, on_stdout, on_stderr, ready)
+            response = self._receive_stream(
+                params,
+                timeout,
+                on_stdout,
+                on_stderr,
+                ready,
+                capture_output=capture_output,
+            )
             if stdin is not None:
                 assert stdin_id is not None and ready is not None
                 return await run_with_stdin(
@@ -344,8 +353,12 @@ class QuicksandGuestAgentClient:
         on_stdout: Callable[[str], None] | None,
         on_stderr: Callable[[str], None] | None,
         ready: asyncio.Event | None,
+        *,
+        capture_output: bool = True,
     ) -> dict[str, Any]:
         assert self._client is not None
+        capture_stdout = capture_output or on_stdout is None
+        capture_stderr = capture_output or on_stderr is None
         stdout_parts: list[str] = []
         stderr_parts: list[str] = []
         exit_code = -1
@@ -381,12 +394,14 @@ class QuicksandGuestAgentClient:
                             ready.set()
                     elif stream == "stdout":
                         data = event.get("data", "")
-                        stdout_parts.append(data)
+                        if capture_stdout:
+                            stdout_parts.append(data)
                         if on_stdout:
                             on_stdout(data)
                     elif stream == "stderr":
                         data = event.get("data", "")
-                        stderr_parts.append(data)
+                        if capture_stderr:
+                            stderr_parts.append(data)
                         if on_stderr:
                             on_stderr(data)
                     elif stream == "exit":

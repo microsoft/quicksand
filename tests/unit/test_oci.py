@@ -635,3 +635,626 @@ class TestOciRegistryClientAndPull:
         mock_pull.assert_called_once_with("docker://alpine:3.23", arch="arm64")
         assert resolved.local_dir == fake_dir
         assert resolved.chain == [fake_dir / FilePatterns.LOCAL_IMAGE_QCOW2]
+
+    def test_pull_oci_cancels_blob_download_and_subprocess(self, tmp_path: Path) -> None:
+        import sys
+        import threading
+
+        from quicksand_core.qemu.oci import PullCancelledError, _run_cancellable_subprocess
+
+        cancel = threading.Event()
+
+        class _ChunkedStream(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b"chunk-1"
+                cancel.set()
+                yield b"chunk-2"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, stream=_ChunkedStream(), request=request)
+
+        client = _OciRegistryClient(
+            "reg.example",
+            client=httpx.Client(transport=httpx.MockTransport(handler)),
+            scheme="https",
+            cancel_event=cancel,
+        )
+        with pytest.raises(PullCancelledError):
+            client.download_blob("org/app", "sha256:" + "a" * 64, tmp_path / "blobs")
+
+        # _run_cancellable_subprocess terminates a long-running child promptly on cancel.
+        sub_cancel = threading.Event()
+        timer = threading.Timer(0.15, sub_cancel.set)
+        timer.start()
+        try:
+            with pytest.raises(PullCancelledError):
+                _run_cancellable_subprocess(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    timeout=10.0,
+                    cancel_event=sub_cancel,
+                )
+        finally:
+            timer.cancel()
+
+    def test_pull_oci_aborts_stalled_http_read_on_cancel(self, tmp_path: Path) -> None:
+        import socket
+        import threading
+        import time
+
+        from quicksand_core.qemu.oci import PullCancelledError
+
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+        release = threading.Event()
+        accepted = threading.Event()
+
+        def _serve() -> None:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            accepted.set()
+            try:
+                conn.recv(4096)
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/octet-stream\r\n"
+                    b"Content-Length: 1048576\r\n"
+                    b"\r\n"
+                    b"partial"
+                )
+                release.wait(10.0)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        cancel = threading.Event()
+
+        def _cancel_soon() -> None:
+            accepted.wait(2.0)
+            time.sleep(0.1)
+            cancel.set()
+
+        canceller = threading.Thread(target=_cancel_soon, daemon=True)
+        canceller.start()
+        t0 = time.monotonic()
+        try:
+            with (
+                _OciRegistryClient(
+                    f"127.0.0.1:{port}",
+                    scheme="http",
+                    cancel_event=cancel,
+                ) as client,
+                pytest.raises(PullCancelledError),
+            ):
+                client.download_blob("org/app", "sha256:" + "a" * 64, tmp_path / "blobs")
+            assert time.monotonic() - t0 < 3.0
+        finally:
+            release.set()
+            server.close()
+            t.join(timeout=2.0)
+            canceller.join(timeout=2.0)
+
+    def test_pull_oci_aborts_tls_handshake_and_proxy_and_closes_on_post_send_cancel(self) -> None:
+        import socket
+        import threading
+        import time
+
+        from quicksand_core.qemu.oci import PullCancelledError, _cancellable_http
+
+        def _make_stalled_listener():
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            accepted = threading.Event()
+            release = threading.Event()
+
+            def _serve() -> None:
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                accepted.set()
+                try:
+                    conn.recv(4096)
+                    release.wait(10.0)
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+
+            th = threading.Thread(target=_serve, daemon=True)
+            th.start()
+            return srv, srv.getsockname()[1], accepted, release, th
+
+        # 1. Stalled TLS handshake aborts promptly.
+        srv, port, accepted, release, th = _make_stalled_listener()
+        cancel = threading.Event()
+        canceller = threading.Thread(
+            target=lambda: (accepted.wait(2.0), time.sleep(0.1), cancel.set()),
+            daemon=True,
+        )
+        canceller.start()
+        t0 = time.monotonic()
+        try:
+            with (
+                httpx.Client(timeout=10.0) as raw_client,
+                pytest.raises(PullCancelledError),
+                _cancellable_http(raw_client, cancel),
+            ):
+                raw_client.get(f"https://127.0.0.1:{port}/v2/")
+            assert time.monotonic() - t0 < 3.0
+        finally:
+            release.set()
+            srv.close()
+            th.join(timeout=2.0)
+            canceller.join(timeout=2.0)
+
+        # 2. Stalled HTTP proxy read aborts promptly.
+        srv, port, accepted, release, th = _make_stalled_listener()
+        cancel = threading.Event()
+        canceller = threading.Thread(
+            target=lambda: (accepted.wait(2.0), time.sleep(0.1), cancel.set()),
+            daemon=True,
+        )
+        canceller.start()
+        t0 = time.monotonic()
+        try:
+            with (
+                httpx.Client(proxy=f"http://127.0.0.1:{port}", timeout=10.0) as raw_client,
+                pytest.raises(PullCancelledError),
+                _cancellable_http(raw_client, cancel),
+            ):
+                raw_client.get("http://example.invalid/v2/")
+            assert time.monotonic() - t0 < 3.0
+        finally:
+            release.set()
+            srv.close()
+            th.join(timeout=2.0)
+            canceller.join(timeout=2.0)
+
+        # 3. Post-send cancellation closes the streaming response and frees the pool slot.
+        cancel = threading.Event()
+        closed_responses: list[bool] = []
+
+        class _TrackingStream(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b"ok"
+
+            def close(self) -> None:
+                closed_responses.append(True)
+
+        def _on_response(_resp: httpx.Response) -> None:
+            cancel.set()
+
+        raw_client = httpx.Client(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(200, stream=_TrackingStream(), request=req)
+            ),
+            event_hooks={"response": [_on_response]},
+        )
+        try:
+            oci_client = _OciRegistryClient(
+                "reg.example", client=raw_client, scheme="https", cancel_event=cancel
+            )
+            with pytest.raises(PullCancelledError):
+                oci_client._send_following_redirects("https://reg.example/v2/", {}, stream=True)
+            assert closed_responses == [True]
+        finally:
+            raw_client.close()
+
+    def test_cancellable_http_nested_tls_overlapping_shared_client_and_stalled_dns(self) -> None:
+        import socket
+        import threading
+        import time
+
+        from quicksand_core.qemu.oci import PullCancelledError, _cancellable_http
+
+        # 1. Nested _cancellable_http (same and distinct events) does not raise TypeError on TLS.
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        accepted = threading.Event()
+        release = threading.Event()
+
+        def _serve_stall() -> None:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            accepted.set()
+            try:
+                conn.recv(4096)
+                release.wait(10.0)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+        th = threading.Thread(target=_serve_stall, daemon=True)
+        th.start()
+        outer_cancel = threading.Event()
+        inner_cancel = threading.Event()
+        canceller = threading.Thread(
+            target=lambda: (accepted.wait(2.0), time.sleep(0.1), inner_cancel.set()),
+            daemon=True,
+        )
+        canceller.start()
+        t0 = time.monotonic()
+        try:
+            with (
+                httpx.Client(timeout=10.0) as raw_client,
+                _cancellable_http(raw_client, outer_cancel),
+                pytest.raises(PullCancelledError),
+                _cancellable_http(raw_client, inner_cancel),
+            ):
+                raw_client.get(f"https://127.0.0.1:{port}/v2/")
+            assert time.monotonic() - t0 < 3.0
+        finally:
+            release.set()
+            srv.close()
+            th.join(timeout=2.0)
+            canceller.join(timeout=2.0)
+
+        # 2. Overlapping out-of-order scopes on a shared client do not leave it cancelled.
+        srv2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv2.bind(("127.0.0.1", 0))
+        srv2.listen(2)
+        port2 = srv2.getsockname()[1]
+
+        def _serve_ok() -> None:
+            try:
+                conn, _ = srv2.accept()
+            except OSError:
+                return
+            try:
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            finally:
+                conn.close()
+
+        ok_thread = threading.Thread(target=_serve_ok, daemon=True)
+        ok_thread.start()
+        try:
+            with httpx.Client(timeout=5.0) as shared:
+                ev1 = threading.Event()
+                ev2 = threading.Event()
+                cm1 = _cancellable_http(shared, ev1)
+                cm2 = _cancellable_http(shared, ev2)
+                cm1.__enter__()
+                cm2.__enter__()
+                ev1.set()
+                cm1.__exit__(None, None, None)
+                cm2.__exit__(None, None, None)
+                resp = shared.get(f"http://127.0.0.1:{port2}/ok")
+                assert resp.status_code == 200
+                assert resp.text == "ok"
+        finally:
+            srv2.close()
+            ok_thread.join(timeout=2.0)
+
+        # 3. Stalled DNS lookup aborts promptly on cancel.
+        dns_started = threading.Event()
+        dns_release = threading.Event()
+
+        def _slow_getaddrinfo(*_args, **_kwargs):
+            dns_started.set()
+            dns_release.wait(10.0)
+            raise socket.gaierror("stalled")
+
+        dns_cancel = threading.Event()
+        dns_canceller = threading.Thread(
+            target=lambda: (dns_started.wait(2.0), time.sleep(0.05), dns_cancel.set()),
+            daemon=True,
+        )
+        dns_canceller.start()
+        t0 = time.monotonic()
+        try:
+            with (
+                patch("quicksand_core.qemu.oci.socket.getaddrinfo", side_effect=_slow_getaddrinfo),
+                httpx.Client(timeout=10.0) as raw_client,
+                pytest.raises(PullCancelledError),
+                _cancellable_http(raw_client, dns_cancel),
+            ):
+                raw_client.get("http://stalled.invalid/v2/")
+            assert time.monotonic() - t0 < 2.0
+        finally:
+            dns_release.set()
+            dns_canceller.join(timeout=2.0)
+
+        # 4. Stalled non-blocking TCP connect aborts promptly on cancel.
+        import errno as _errno
+
+        connect_started = threading.Event()
+
+        class _StalledSocket:
+            def __init__(self, *_a, **_kw) -> None:
+                self.closed = False
+
+            def setsockopt(self, *_a, **_kw) -> None:
+                pass
+
+            def setblocking(self, *_a, **_kw) -> None:
+                pass
+
+            def connect_ex(self, _addr) -> int:
+                connect_started.set()
+                return _errno.EINPROGRESS
+
+            def close(self) -> None:
+                self.closed = True
+
+        tcp_cancel = threading.Event()
+        tcp_canceller = threading.Thread(
+            target=lambda: (connect_started.wait(2.0), time.sleep(0.05), tcp_cancel.set()),
+            daemon=True,
+        )
+        tcp_canceller.start()
+        t0 = time.monotonic()
+        try:
+            with (
+                patch("quicksand_core.qemu.oci.socket.socket", _StalledSocket),
+                patch(
+                    "quicksand_core.qemu.oci._wait_socket_connect_ready",
+                    side_effect=lambda _sock, timeout: (time.sleep(timeout), False)[1],
+                ),
+                httpx.Client(timeout=10.0) as tcp_client,
+                pytest.raises(PullCancelledError),
+                _cancellable_http(tcp_client, tcp_cancel),
+            ):
+                tcp_client.get("http://127.0.0.1:9/v2/")
+            assert time.monotonic() - t0 < 2.0
+        finally:
+            tcp_canceller.join(timeout=2.0)
+
+    def test_cancellable_http_request_isolation_keepalive_tls_fallback_and_tar_cancel(
+        self, tmp_path
+    ):
+        """Regression tests for Round-4 cancellation edge cases:
+        1. Cancelling scope A on a shared client does not abort unrelated request B.
+        2. Cancelling scope A aborts a reused pre-existing keep-alive connection even
+           while scope B is concurrently active on the same shared client.
+        3. Pre-handshake TLS abort raises ConnectError, never AttributeError.
+        4. Per-address connect deadline falls back to a second address after timeout.
+        5. Mid-member OCI tar merge stops promptly when cancelled during a large member.
+        """
+        import errno as _errno
+        import socket
+        import ssl
+        import tarfile
+        import threading
+        import time
+        from typing import Any, cast
+
+        import httpcore
+        from httpcore._backends.sync import SyncStream
+        from quicksand_core.qemu.oci import (
+            PullCancelledError,
+            _cancellable_connect_tcp,
+            _cancellable_http,
+            _CancellableReader,
+            _StreamTracker,
+            _TrackedNetworkStream,
+            merge_oci_layers_to_tar,
+        )
+
+        class _TimeoutSocket:
+            def setsockopt(self, *_a, **_kw) -> None:
+                pass
+
+            def setblocking(self, *_a, **_kw) -> None:
+                pass
+
+            def connect_ex(self, _addr) -> int:
+                return _errno.EINPROGRESS
+
+            def close(self) -> None:
+                pass
+
+        # 1 & 2: Shared-client isolation + warmed keep-alive cancellation under overlap.
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        port = srv.getsockname()[1]
+        stop_srv = threading.Event()
+        slow_accepted = threading.Event()
+        release_unrelated = threading.Event()
+        keepalive_stall_entered = threading.Event()
+
+        def _handle_conn(conn: socket.socket) -> None:
+            try:
+                while not stop_srv.is_set():
+                    conn.settimeout(5.0)
+                    data = conn.recv(4096)
+                    if not data:
+                        return
+                    line = data.splitlines()[0]
+                    if b"/warm" in line:
+                        conn.sendall(
+                            b"HTTP/1.1 200 OK\r\n"
+                            b"Content-Length: 4\r\n"
+                            b"Connection: keep-alive\r\n\r\nwarm"
+                        )
+                    elif b"/stall-keepalive" in line:
+                        keepalive_stall_entered.set()
+                        stop_srv.wait(5.0)
+                        return
+                    elif b"/unrelated" in line:
+                        slow_accepted.set()
+                        release_unrelated.wait(5.0)
+                        conn.sendall(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        )
+                        return
+                    elif b"/stall-cancel" in line:
+                        stop_srv.wait(5.0)
+                        return
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+        def _accept_loop() -> None:
+            srv.settimeout(0.2)
+            while not stop_srv.is_set():
+                try:
+                    c, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=_handle_conn, args=(c,), daemon=True).start()
+
+        accept_th = threading.Thread(target=_accept_loop, daemon=True)
+        accept_th.start()
+        try:
+            with httpx.Client(timeout=5.0) as shared:
+                # Warm a keep-alive connection BEFORE entering any cancel scope.
+                assert shared.get(f"http://127.0.0.1:{port}/warm").text == "warm"
+
+                # Start an unrelated request outside scope A.
+                unrelated_result: list[str] = []
+                unrelated_err: list[BaseException] = []
+
+                def _run_unrelated() -> None:
+                    try:
+                        r = shared.get(f"http://127.0.0.1:{port}/unrelated")
+                        unrelated_result.append(r.text)
+                    except BaseException as exc:
+                        unrelated_err.append(exc)
+
+                unrelated_th = threading.Thread(target=_run_unrelated, daemon=True)
+                unrelated_th.start()
+                assert slow_accepted.wait(2.0)
+
+                # Two overlapping scopes: B stays alive while A cancels on keep-alive.
+                ev_a = threading.Event()
+                ev_b = threading.Event()
+                canceller = threading.Thread(
+                    target=lambda: (
+                        keepalive_stall_entered.wait(2.0),
+                        time.sleep(0.05),
+                        ev_a.set(),
+                    ),
+                    daemon=True,
+                )
+                canceller.start()
+                t0 = time.monotonic()
+                with (
+                    _cancellable_http(shared, ev_b),
+                    pytest.raises(PullCancelledError),
+                    _cancellable_http(shared, ev_a),
+                ):
+                    shared.get(f"http://127.0.0.1:{port}/stall-keepalive")
+                assert time.monotonic() - t0 < 2.0
+                canceller.join(timeout=2.0)
+
+                # Unrelated request must still complete cleanly!
+                release_unrelated.set()
+                unrelated_th.join(timeout=3.0)
+                assert unrelated_err == []
+                assert unrelated_result == ["ok"]
+        finally:
+            stop_srv.set()
+            srv.close()
+            accept_th.join(timeout=2.0)
+
+        # 3. Pre-handshake TLS abort raises ConnectError, never AttributeError.
+        s1, s2 = socket.socketpair()
+        try:
+            tracker = _StreamTracker()
+            tracked = _TrackedNetworkStream(SyncStream(s1), tracker)
+            real_ctx = ssl.create_default_context()
+
+            class _AbortingSslCtx:
+                def wrap_socket(self, sock, **kwargs):
+                    wrapped_sock = real_ctx.wrap_socket(sock, **kwargs)
+                    tracker.abort_all()
+                    return wrapped_sock
+
+            with pytest.raises(httpcore.ConnectError):
+                tracked.start_tls(
+                    cast(Any, _AbortingSslCtx()), server_hostname="example.com", timeout=2.0
+                )
+        finally:
+            s1.close()
+            s2.close()
+
+        # 4. Per-address deadline falls back to second address after first address times out.
+        srv_fb = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_fb.bind(("127.0.0.1", 0))
+        srv_fb.listen(2)
+        fb_port = srv_fb.getsockname()[1]
+        real_socket_cls = socket.socket
+
+        class _FirstTimesOutSocket:
+            calls = 0
+
+            def __new__(cls, af, socktype, proto):
+                cls.calls += 1
+                if cls.calls == 1:
+                    return _TimeoutSocket()
+                return real_socket_cls(af, socktype, proto)
+
+        fake_infos = [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("192.0.2.1", fb_port)),
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", fb_port)),
+        ]
+        try:
+            with (
+                patch("quicksand_core.qemu.oci._cancellable_getaddrinfo", return_value=fake_infos),
+                patch("quicksand_core.qemu.oci.socket.socket", _FirstTimesOutSocket),
+                patch(
+                    "quicksand_core.qemu.oci._wait_socket_connect_ready",
+                    side_effect=lambda s, timeout: (
+                        (time.sleep(timeout), False)[1] if isinstance(s, _TimeoutSocket) else True
+                    ),
+                ),
+            ):
+                sock = _cancellable_connect_tcp(
+                    "dual.invalid",
+                    fb_port,
+                    timeout=0.15,
+                    local_address=None,
+                    socket_options=None,
+                    cancel_event=threading.Event(),
+                )
+                sock.close()
+            assert _FirstTimesOutSocket.calls == 2
+        finally:
+            srv_fb.close()
+
+        # 5. Mid-member tar cancellation interrupts merge inside a single large member.
+        layer_path = tmp_path / "big-layer.tar"
+        with tarfile.open(layer_path, "w") as tf:
+            info = tarfile.TarInfo(name="big.bin")
+            info.size = 4 * 1024 * 1024
+            tf.addfile(info, io.BytesIO(b"\x00" * info.size))
+
+        tar_cancel = threading.Event()
+        reads_seen = 0
+        orig_cr_read = _CancellableReader.read
+
+        def _cancel_after_few_reads(self, size: int = -1) -> bytes:
+            nonlocal reads_seen
+            reads_seen += 1
+            if reads_seen >= 4:
+                tar_cancel.set()
+            return orig_cr_read(self, size)
+
+        with (
+            patch.object(_CancellableReader, "read", _cancel_after_few_reads),
+            pytest.raises(PullCancelledError),
+        ):
+            merge_oci_layers_to_tar(
+                [(layer_path, "application/vnd.oci.image.layer.v1.tar")],
+                tmp_path / "merged.tar",
+                cancel_event=tar_cancel,
+            )
+        assert reads_seen <= 6

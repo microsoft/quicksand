@@ -41,6 +41,7 @@ class _ExecutionMixin(_SandboxProtocol):
         *,
         stdin: StdinSource | None = None,
         env: dict[str, str] | None = None,
+        capture_output: bool = True,
     ) -> ExecuteResult:
         """
         Execute a shell command inside the sandbox.
@@ -75,6 +76,11 @@ class _ExecutionMixin(_SandboxProtocol):
             env: Extra environment variables for the command. Merged over the
                  source Docker image's ``ENV`` for images built with
                  ``quicksand dev build-image``.
+            capture_output: When False and streaming via ``on_stdout`` /
+                            ``on_stderr``, omit buffering streamed chunks into
+                            the returned ``ExecuteResult`` to keep memory O(1)
+                            for large streams. Transport errors are still
+                            returned in ``ExecuteResult.stderr``.
 
         Image defaults: for images built from a Docker image, ``cwd`` falls
         back to the image's ``WORKDIR`` (unless ``user`` is given) and the
@@ -126,13 +132,23 @@ class _ExecutionMixin(_SandboxProtocol):
             client = self._agent_client
             if client is None:
                 raise RuntimeError("Not connected to guest agent")
-            response = await client.send_stream_request(
-                params_dict,
-                timeout=timeout + 5,
-                on_stdout=on_stdout,
-                on_stderr=on_stderr,
-                stdin=stdin,
-            )
+            if capture_output:
+                response = await client.send_stream_request(
+                    params_dict,
+                    timeout=timeout + 5,
+                    on_stdout=on_stdout,
+                    on_stderr=on_stderr,
+                    stdin=stdin,
+                )
+            else:
+                response = await client.send_stream_request(
+                    params_dict,
+                    timeout=timeout + 5,
+                    on_stdout=on_stdout,
+                    on_stderr=on_stderr,
+                    stdin=stdin,
+                    capture_output=False,
+                )
         else:
             response = await self._send_request(
                 QuicksandGuestAgentMethod.EXECUTE,
@@ -233,8 +249,22 @@ class SandboxUser:
         *,
         stdin: StdinSource | None = None,
         env: dict[str, str] | None = None,
+        capture_output: bool = True,
     ) -> ExecuteResult:
         """Execute a command as this user. See :meth:`Sandbox.execute`."""
+        if capture_output:
+            return await self._sandbox.execute(
+                command,
+                timeout=timeout,
+                cwd=cwd,
+                shell=shell,
+                on_stdout=on_stdout,
+                on_stderr=on_stderr,
+                exclusive=exclusive,
+                user=self.name,
+                stdin=stdin,
+                env=env,
+            )
         return await self._sandbox.execute(
             command,
             timeout=timeout,
@@ -246,6 +276,7 @@ class SandboxUser:
             user=self.name,
             stdin=stdin,
             env=env,
+            capture_output=False,
         )
 
     def __repr__(self) -> str:

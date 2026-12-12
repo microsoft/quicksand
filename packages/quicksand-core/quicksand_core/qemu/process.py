@@ -91,6 +91,9 @@ class VMProcessManager:
         # CREATE_NO_WINDOW: when frozen, sys.executable is a Windows console app;
         # without this it (and the QEMU it launches) flashes a console window.
         _no_window = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        # start_new_session on POSIX: isolate reaper + QEMU from terminal
+        # foreground process-group SIGINT (Ctrl+C) so Sandbox.stop() / auto-save
+        # runs cleanly; the stdin-EOF death-pact still tears QEMU down on crash.
         self._process = subprocess.Popen(
             wrapped,
             stdout=self._console_file,
@@ -98,6 +101,7 @@ class VMProcessManager:
             stdin=subprocess.PIPE,
             env=env,
             creationflags=_no_window,
+            start_new_session=(sys.platform != "win32"),
         )
 
         logger.debug(f"Started QEMU via reaper, reaper PID {self._process.pid}")

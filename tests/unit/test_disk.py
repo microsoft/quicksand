@@ -57,6 +57,7 @@ class _MockSandbox(_LifecycleMixin):
         *,
         stdin=None,
         env=None,
+        capture_output=True,
     ):
         raise NotImplementedError
 

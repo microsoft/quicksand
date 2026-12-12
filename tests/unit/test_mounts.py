@@ -74,6 +74,7 @@ class _MockSandbox(_MountMixin):
         *,
         stdin=None,
         env=None,
+        capture_output=True,
     ):
         raise NotImplementedError
 

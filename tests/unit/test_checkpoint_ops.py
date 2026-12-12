@@ -210,6 +210,7 @@ class TestHotSave:
                 *,
                 stdin=None,
                 env=None,
+                capture_output=True,
             ):
                 return MagicMock(stdout="", stderr="", exit_code=0)
 
@@ -380,6 +381,7 @@ class TestCheckpointRevert:
                 *,
                 stdin=None,
                 env=None,
+                capture_output=True,
             ):
                 return MagicMock(stdout="", stderr="", exit_code=0)
 

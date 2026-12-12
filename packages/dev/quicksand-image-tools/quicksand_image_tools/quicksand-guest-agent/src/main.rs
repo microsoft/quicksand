@@ -24,19 +24,19 @@ use std::{
     io::Write,
     net::SocketAddr,
     os::unix::fs::{MetadataExt, PermissionsExt},
-    os::unix::process::CommandExt,
-    process::{Command, Stdio},
+    os::unix::process::{CommandExt, ExitStatusExt},
+    process::{Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     time::Duration,
 };
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::time::timeout;
+use tokio::io::AsyncReadExt;
+use tokio::time::{sleep_until, timeout, Instant};
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 
-use stdin_execution::{ExecutionRequest, InputRequest, RequestError, StdinExecutions};
+use stdin_execution::{ExecutionRequest, InputRequest, RequestError, StdinExecutions, Utf8Decoder};
 
 // ============================================================================
 // Logging
@@ -646,6 +646,11 @@ async fn execute(
         Err(e) => return (StatusCode::BAD_REQUEST, Json(ErrorResponse { detail: e })).into_response(),
     };
 
+    let timeout_duration = match parse_timeout(req.timeout) {
+        Ok(d) => d,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(ErrorResponse { detail: e })).into_response(),
+    };
+
     // Reject if an exclusive command is already running.
     if state.exclusive_busy.load(Ordering::SeqCst) {
         return (
@@ -658,58 +663,36 @@ async fn execute(
     }
 
     // If this request is exclusive, atomically claim the lock.
-    if req.exclusive {
-        if state
-            .exclusive_busy
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(ErrorResponse {
-                    detail: "Exclusive command in progress".to_string(),
-                }),
-            )
-                .into_response();
+    let _exclusive_guard = if req.exclusive {
+        match ExclusiveGuard::try_acquire(&state.exclusive_busy) {
+            Some(guard) => Some(guard),
+            None => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(ErrorResponse {
+                        detail: "Exclusive command in progress".to_string(),
+                    }),
+                )
+                    .into_response();
+            }
         }
-    }
+    } else {
+        None
+    };
 
-    let timeout_duration = Duration::from_secs_f64(req.timeout);
+    let cmd = build_async_command(
+        &program,
+        &args,
+        req.cwd.as_deref(),
+        req.env.as_ref(),
+        user_pw.as_ref(),
+    );
+    let result = run_command(cmd, req.timeout, timeout_duration).await;
 
-    let result = timeout(timeout_duration, async {
-        let mut cmd = Command::new(&program);
-        cmd.args(&args);
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
-
-        apply_env(&mut cmd, req.env.as_ref());
-        configure_user(&mut cmd, req.cwd.as_deref(), user_pw.as_ref());
-
-        cmd.output()
-    })
-    .await;
-
-    // Release the exclusive lock if we held it.
-    if req.exclusive {
-        state.exclusive_busy.store(false, Ordering::SeqCst);
-    }
-
-    let response = match result {
-        Ok(Ok(output)) => ExecuteResponse {
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-            exit_code: output.status.code().unwrap_or(-1),
-        },
-        Ok(Err(e)) => ExecuteResponse {
-            stdout: String::new(),
-            stderr: e.to_string(),
-            exit_code: -1,
-        },
-        Err(_) => ExecuteResponse {
-            stdout: String::new(),
-            stderr: format!("Command timed out after {} seconds", req.timeout),
-            exit_code: -1,
-        },
+    let response = ExecuteResponse {
+        stdout: result.stdout,
+        stderr: result.stderr,
+        exit_code: result.exit_code,
     };
 
     (StatusCode::OK, Json(response)).into_response()
@@ -750,6 +733,11 @@ async fn execute_stream(
         Err(e) => return (StatusCode::BAD_REQUEST, Json(ErrorResponse { detail: e })).into_response(),
     };
 
+    let timeout_duration = match parse_timeout(req.timeout) {
+        Ok(d) => d,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(ErrorResponse { detail: e })).into_response(),
+    };
+
     // Reject if an exclusive command is already running.
     if state.exclusive_busy.load(Ordering::SeqCst) {
         return (
@@ -762,107 +750,47 @@ async fn execute_stream(
     }
 
     // If this request is exclusive, atomically claim the lock.
-    if req.exclusive {
-        if state
-            .exclusive_busy
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(ErrorResponse {
-                    detail: "Exclusive command in progress".to_string(),
-                }),
-            )
-                .into_response();
+    let exclusive_guard = if req.exclusive {
+        match ExclusiveGuard::try_acquire(&state.exclusive_busy) {
+            Some(guard) => Some(guard),
+            None => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(ErrorResponse {
+                        detail: "Exclusive command in progress".to_string(),
+                    }),
+                )
+                    .into_response();
+            }
         }
-    }
+    } else {
+        None
+    };
 
-    let timeout_duration = Duration::from_secs_f64(req.timeout);
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
-    let exclusive_busy = state.exclusive_busy.clone();
-    let is_exclusive = req.exclusive;
+    let (tx, rx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
+    let timeout_secs = req.timeout;
+    let cmd = build_async_command(
+        &program,
+        &args,
+        req.cwd.as_deref(),
+        req.env.as_ref(),
+        user_pw.as_ref(),
+    );
 
     tokio::spawn(async move {
-        let result = timeout(timeout_duration, async {
-            let mut cmd = tokio::process::Command::new(&program);
-            cmd.args(&args);
-            cmd.stdout(Stdio::piped());
-            cmd.stderr(Stdio::piped());
-
-            apply_env(cmd.as_std_mut(), req.env.as_ref());
-            configure_user(cmd.as_std_mut(), req.cwd.as_deref(), user_pw.as_ref());
-
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    let data = serde_json::json!({"stream": "stderr", "data": e.to_string()});
-                    let _ = tx.send(Ok(Event::default().data(data.to_string()))).await;
-                    let data = serde_json::json!({"stream": "exit", "exit_code": -1});
-                    let _ = tx.send(Ok(Event::default().data(data.to_string()))).await;
-                    return;
-                }
-            };
-
-            let stdout = child.stdout.take().unwrap();
-            let stderr = child.stderr.take().unwrap();
-            let mut stdout_reader = BufReader::new(stdout).lines();
-            let mut stderr_reader = BufReader::new(stderr).lines();
-
-            let mut stdout_done = false;
-            let mut stderr_done = false;
-
-            while !stdout_done || !stderr_done {
-                tokio::select! {
-                    line = stdout_reader.next_line(), if !stdout_done => {
-                        match line {
-                            Ok(Some(text)) => {
-                                let data = serde_json::json!({"stream": "stdout", "data": format!("{}\n", text)});
-                                if tx.send(Ok(Event::default().data(data.to_string()))).await.is_err() {
-                                    return;
-                                }
-                            }
-                            _ => stdout_done = true,
-                        }
-                    }
-                    line = stderr_reader.next_line(), if !stderr_done => {
-                        match line {
-                            Ok(Some(text)) => {
-                                let data = serde_json::json!({"stream": "stderr", "data": format!("{}\n", text)});
-                                if tx.send(Ok(Event::default().data(data.to_string()))).await.is_err() {
-                                    return;
-                                }
-                            }
-                            _ => stderr_done = true,
-                        }
-                    }
-                }
-            }
-
-            let exit_code = match child.wait().await {
-                Ok(status) => status.code().unwrap_or(-1),
-                Err(_) => -1,
-            };
-
-            let data = serde_json::json!({"stream": "exit", "exit_code": exit_code});
-            let _ = tx.send(Ok(Event::default().data(data.to_string()))).await;
-        })
-        .await;
-
-        if result.is_err() {
-            let data = serde_json::json!({"stream": "stderr", "data": format!("Command timed out after {} seconds\n", req.timeout)});
-            let _ = tx.send(Ok(Event::default().data(data.to_string()))).await;
-            let data = serde_json::json!({"stream": "exit", "exit_code": -1});
-            let _ = tx.send(Ok(Event::default().data(data.to_string()))).await;
-        }
-
-        // Release exclusive lock if we held it.
-        if is_exclusive {
-            exclusive_busy.store(false, Ordering::SeqCst);
-        }
+        run_command_stream(cmd, timeout_secs, timeout_duration, tx, exclusive_guard).await;
     });
 
-    let stream = ReceiverStream::new(rx);
+    let stream = ReceiverStream::new(rx).map(|event| {
+        let data = match event {
+            StreamEvent::Stdout(text) => serde_json::json!({"stream": "stdout", "data": text}),
+            StreamEvent::Stderr(text) => serde_json::json!({"stream": "stderr", "data": text}),
+            StreamEvent::Exit(exit_code) => {
+                serde_json::json!({"stream": "exit", "exit_code": exit_code})
+            }
+        };
+        Ok::<_, Infallible>(Event::default().data(data.to_string()))
+    });
     Sse::new(stream).into_response()
 }
 
@@ -1075,43 +1003,298 @@ struct ExecResult {
     exit_code: i32,
 }
 
-async fn run_command(
+enum StreamEvent {
+    Stdout(String),
+    Stderr(String),
+    Exit(i32),
+}
+
+pub(crate) fn exit_code_from_status(status: ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        code
+    } else if let Some(sig) = status.signal() {
+        128 + sig
+    } else {
+        -1
+    }
+}
+
+fn parse_timeout(timeout_secs: f64) -> Result<Duration, String> {
+    let duration = Duration::try_from_secs_f64(timeout_secs)
+        .map_err(|_| "timeout must be finite and nonnegative".to_string())?;
+    Instant::now()
+        .checked_add(duration)
+        .ok_or_else(|| "timeout is too large".to_string())?;
+    Ok(duration)
+}
+
+fn kill_process_group(pgid: i32) {
+    if pgid > 0 {
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+}
+
+struct KillGroupOnDrop {
+    pgid: Option<i32>,
+}
+
+impl KillGroupOnDrop {
+    fn new(pgid: Option<i32>) -> Self {
+        Self { pgid }
+    }
+
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+
+    fn kill_now(&mut self) {
+        if let Some(pgid) = self.pgid.take() {
+            kill_process_group(pgid);
+        }
+    }
+}
+
+impl Drop for KillGroupOnDrop {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+fn build_async_command(
     program: &str,
     args: &[String],
-    timeout_secs: f64,
     cwd: Option<&str>,
     env: Option<&std::collections::HashMap<String, String>>,
     user_pw: Option<&(String, PwEntry)>,
+) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true);
+    apply_env(cmd.as_std_mut(), env);
+    configure_user(cmd.as_std_mut(), cwd, user_pw);
+    cmd
+}
+
+async fn run_command(
+    mut cmd: tokio::process::Command,
+    timeout_secs: f64,
+    timeout_duration: Duration,
 ) -> ExecResult {
-    let timeout_duration = Duration::from_secs_f64(timeout_secs);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return ExecResult {
+                stdout: String::new(),
+                stderr: e.to_string(),
+                exit_code: -1,
+            };
+        }
+    };
 
-    let result = timeout(timeout_duration, async {
-        let mut cmd = Command::new(program);
-        cmd.args(args);
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
-        apply_env(&mut cmd, env);
-        configure_user(&mut cmd, cwd, user_pw);
-        cmd.output()
-    })
-    .await;
+    let mut kill_guard = KillGroupOnDrop::new(child.id().map(|id| id as i32));
+    let mut stdout_pipe = child.stdout.take().expect("stdout piped");
+    let mut stderr_pipe = child.stderr.take().expect("stderr piped");
 
-    match result {
-        Ok(Ok(output)) => ExecResult {
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-            exit_code: output.status.code().unwrap_or(-1),
-        },
-        Ok(Err(e)) => ExecResult {
-            stdout: String::new(),
-            stderr: e.to_string(),
-            exit_code: -1,
-        },
-        Err(_) => ExecResult {
-            stdout: String::new(),
-            stderr: format!("Command timed out after {} seconds", timeout_secs),
-            exit_code: -1,
-        },
+    let run = async {
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let (out_res, err_res) = tokio::join!(
+            stdout_pipe.read_to_end(&mut stdout_buf),
+            stderr_pipe.read_to_end(&mut stderr_buf),
+        );
+        out_res?;
+        err_res?;
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>((stdout_buf, stderr_buf, status))
+    };
+
+    match timeout(timeout_duration, run).await {
+        Ok(Ok((stdout_buf, stderr_buf, status))) => {
+            kill_guard.disarm();
+            ExecResult {
+                stdout: String::from_utf8_lossy(&stdout_buf).to_string(),
+                stderr: String::from_utf8_lossy(&stderr_buf).to_string(),
+                exit_code: exit_code_from_status(status),
+            }
+        }
+        Ok(Err(e)) => {
+            kill_guard.kill_now();
+            let _ = child.wait().await;
+            ExecResult {
+                stdout: String::new(),
+                stderr: e.to_string(),
+                exit_code: -1,
+            }
+        }
+        Err(_) => {
+            kill_guard.kill_now();
+            let _ = child.wait().await;
+            ExecResult {
+                stdout: String::new(),
+                stderr: format!("Command timed out after {} seconds", timeout_secs),
+                exit_code: -1,
+            }
+        }
+    }
+}
+
+async fn run_command_stream(
+    mut cmd: tokio::process::Command,
+    timeout_secs: f64,
+    timeout_duration: Duration,
+    tx: tokio::sync::mpsc::Sender<StreamEvent>,
+    exclusive_guard: Option<ExclusiveGuard>,
+) {
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            drop(exclusive_guard);
+            let _ = tx.send(StreamEvent::Stderr(e.to_string())).await;
+            let _ = tx.send(StreamEvent::Exit(-1)).await;
+            return;
+        }
+    };
+
+    let mut kill_guard = KillGroupOnDrop::new(child.id().map(|id| id as i32));
+    let mut stdout_pipe = child.stdout.take().expect("stdout piped");
+    let mut stderr_pipe = child.stderr.take().expect("stderr piped");
+    let deadline = Instant::now() + timeout_duration;
+
+    let mut stdout_buf = [0u8; 8192];
+    let mut stderr_buf = [0u8; 8192];
+    let mut stdout_decoder = Utf8Decoder::default();
+    let mut stderr_decoder = Utf8Decoder::default();
+    let mut stdout_done = false;
+    let mut stderr_done = false;
+
+    enum StreamOutcome {
+        Completed(i32),
+        TimedOut,
+        Disconnected,
+    }
+
+    async fn send_before_deadline(
+        tx: &tokio::sync::mpsc::Sender<StreamEvent>,
+        event: StreamEvent,
+        deadline: Instant,
+    ) -> Option<StreamOutcome> {
+        tokio::select! {
+            biased;
+            _ = sleep_until(deadline) => Some(StreamOutcome::TimedOut),
+            res = tx.send(event) => {
+                if res.is_err() {
+                    Some(StreamOutcome::Disconnected)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    let outcome = loop {
+        if tx.is_closed() {
+            break StreamOutcome::Disconnected;
+        }
+        if Instant::now() >= deadline {
+            break StreamOutcome::TimedOut;
+        }
+
+        if stdout_done && stderr_done {
+            break tokio::select! {
+                biased;
+                _ = tx.closed() => StreamOutcome::Disconnected,
+                _ = sleep_until(deadline) => StreamOutcome::TimedOut,
+                status = child.wait() => {
+                    let exit_code = match status {
+                        Ok(s) => exit_code_from_status(s),
+                        Err(_) => -1,
+                    };
+                    StreamOutcome::Completed(exit_code)
+                }
+            };
+        }
+
+        // Unbiased select ensures continuous stdout cannot starve stderr;
+        // disconnect and deadline are also checked at the top of each iteration.
+        tokio::select! {
+            _ = tx.closed() => break StreamOutcome::Disconnected,
+            _ = sleep_until(deadline) => break StreamOutcome::TimedOut,
+            read_res = stdout_pipe.read(&mut stdout_buf), if !stdout_done => {
+                match read_res {
+                    Ok(0) => {
+                        let tail = stdout_decoder.decode(&[], true);
+                        if !tail.is_empty() {
+                            if let Some(early) = send_before_deadline(&tx, StreamEvent::Stdout(tail), deadline).await {
+                                break early;
+                            }
+                        }
+                        stdout_done = true;
+                    }
+                    Ok(n) => {
+                        let text = stdout_decoder.decode(&stdout_buf[..n], false);
+                        if !text.is_empty() {
+                            if let Some(early) = send_before_deadline(&tx, StreamEvent::Stdout(text), deadline).await {
+                                break early;
+                            }
+                        }
+                    }
+                    Err(_) => stdout_done = true,
+                }
+            }
+            read_res = stderr_pipe.read(&mut stderr_buf), if !stderr_done => {
+                match read_res {
+                    Ok(0) => {
+                        let tail = stderr_decoder.decode(&[], true);
+                        if !tail.is_empty() {
+                            if let Some(early) = send_before_deadline(&tx, StreamEvent::Stderr(tail), deadline).await {
+                                break early;
+                            }
+                        }
+                        stderr_done = true;
+                    }
+                    Ok(n) => {
+                        let text = stderr_decoder.decode(&stderr_buf[..n], false);
+                        if !text.is_empty() {
+                            if let Some(early) = send_before_deadline(&tx, StreamEvent::Stderr(text), deadline).await {
+                                break early;
+                            }
+                        }
+                    }
+                    Err(_) => stderr_done = true,
+                }
+            }
+        }
+    };
+
+    match outcome {
+        StreamOutcome::Completed(exit_code) => {
+            kill_guard.disarm();
+            drop(exclusive_guard);
+            let _ = tx.send(StreamEvent::Exit(exit_code)).await;
+        }
+        StreamOutcome::TimedOut => {
+            kill_guard.kill_now();
+            let _ = child.wait().await;
+            drop(exclusive_guard);
+            let _ = tx
+                .send(StreamEvent::Stderr(format!(
+                    "Command timed out after {} seconds\n",
+                    timeout_secs
+                )))
+                .await;
+            let _ = tx.send(StreamEvent::Exit(-1)).await;
+        }
+        StreamOutcome::Disconnected => {
+            kill_guard.kill_now();
+            let _ = child.wait().await;
+            drop(exclusive_guard);
+        }
     }
 }
 
@@ -1280,6 +1463,7 @@ async fn serve_virtio_serial(
     // Keep legacy output unchanged, but backpressure the new stdin executions.
     let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel::<serde_json::Value>(64);
     let writer_chan = Arc::clone(&chan);
+    let mut legacy_stream_tasks = tokio::task::JoinSet::new();
     let writer_task = tokio::spawn(async move {
         loop {
             let msg = tokio::select! {
@@ -1360,29 +1544,41 @@ async fn serve_virtio_serial(
                         continue;
                     }
                 };
+                let timeout_duration = match parse_timeout(timeout_secs) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        send_frame(&tx, serde_json::json!({"id": id, "error": {"message": e}}));
+                        continue;
+                    }
+                };
 
                 if exclusive_busy.load(Ordering::SeqCst) {
                     send_frame(&tx, serde_json::json!({"id": id, "error": {"message": "Exclusive command in progress"}}));
                     continue;
                 }
-                if is_exclusive
-                    && exclusive_busy
-                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_err()
-                {
-                    send_frame(&tx, serde_json::json!({"id": id, "error": {"message": "Exclusive command in progress"}}));
-                    continue;
-                }
+                let exclusive_guard = if is_exclusive {
+                    match ExclusiveGuard::try_acquire(&exclusive_busy) {
+                        Some(guard) => Some(guard),
+                        None => {
+                            send_frame(&tx, serde_json::json!({"id": id, "error": {"message": "Exclusive command in progress"}}));
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
 
                 let tx = tx.clone();
-                let exclusive_busy = Arc::clone(&exclusive_busy);
+                let cmd = build_async_command(
+                    &program,
+                    &args,
+                    cwd.as_deref(),
+                    env.as_ref(),
+                    user_pw.as_ref(),
+                );
                 tokio::spawn(async move {
-                    let result =
-                        run_command(&program, &args, timeout_secs, cwd.as_deref(), env.as_ref(), user_pw.as_ref()).await;
-
-                    if is_exclusive {
-                        exclusive_busy.store(false, Ordering::SeqCst);
-                    }
+                    let _guard = exclusive_guard;
+                    let result = run_command(cmd, timeout_secs, timeout_duration).await;
 
                     send_frame(&tx, serde_json::json!({
                         "id": id,
@@ -1465,87 +1661,69 @@ async fn serve_virtio_serial(
                         continue;
                     }
                 };
+                let timeout_duration = match parse_timeout(timeout_secs) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        send_frame(&tx, serde_json::json!({"id": id, "error": {"message": e}}));
+                        send_frame(&tx, serde_json::json!({"id": id, "stream": "exit", "exit_code": -1}));
+                        continue;
+                    }
+                };
 
                 if exclusive_busy.load(Ordering::SeqCst) {
                     send_frame(&tx, serde_json::json!({"id": id, "error": {"message": "Exclusive command in progress"}}));
                     continue;
                 }
-                if is_exclusive
-                    && exclusive_busy
-                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_err()
-                {
-                    send_frame(&tx, serde_json::json!({"id": id, "error": {"message": "Exclusive command in progress"}}));
-                    continue;
-                }
-
-                let tx = tx.clone();
-                let exclusive_busy = Arc::clone(&exclusive_busy);
-                tokio::spawn(async move {
-                    let timeout_duration = Duration::from_secs_f64(timeout_secs);
-
-                    let result = timeout(timeout_duration, async {
-                        let mut cmd = tokio::process::Command::new(&program);
-                        cmd.args(&args);
-                        cmd.stdout(Stdio::piped());
-                        cmd.stderr(Stdio::piped());
-                        apply_env(cmd.as_std_mut(), env.as_ref());
-                        configure_user(cmd.as_std_mut(), cwd.as_deref(), user_pw.as_ref());
-
-                        let mut child = match cmd.spawn() {
-                            Ok(c) => c,
-                            Err(e) => {
-                                send_frame(&tx, serde_json::json!({"id": id, "stream": "stderr", "data": e.to_string()}));
-                                send_frame(&tx, serde_json::json!({"id": id, "stream": "exit", "exit_code": -1}));
-                                return;
-                            }
-                        };
-
-                        let stdout = child.stdout.take().unwrap();
-                        let stderr = child.stderr.take().unwrap();
-                        let mut stdout_reader = BufReader::new(stdout).lines();
-                        let mut stderr_reader = BufReader::new(stderr).lines();
-
-                        let mut stdout_done = false;
-                        let mut stderr_done = false;
-
-                        while !stdout_done || !stderr_done {
-                            tokio::select! {
-                                line = stdout_reader.next_line(), if !stdout_done => {
-                                    match line {
-                                        Ok(Some(text)) => {
-                                            send_frame(&tx, serde_json::json!({"id": id, "stream": "stdout", "data": format!("{}\n", text)}));
-                                        }
-                                        _ => stdout_done = true,
-                                    }
-                                }
-                                line = stderr_reader.next_line(), if !stderr_done => {
-                                    match line {
-                                        Ok(Some(text)) => {
-                                            send_frame(&tx, serde_json::json!({"id": id, "stream": "stderr", "data": format!("{}\n", text)}));
-                                        }
-                                        _ => stderr_done = true,
-                                    }
-                                }
-                            }
+                let exclusive_guard = if is_exclusive {
+                    match ExclusiveGuard::try_acquire(&exclusive_busy) {
+                        Some(guard) => Some(guard),
+                        None => {
+                            send_frame(&tx, serde_json::json!({"id": id, "error": {"message": "Exclusive command in progress"}}));
+                            continue;
                         }
-
-                        let exit_code = match child.wait().await {
-                            Ok(status) => status.code().unwrap_or(-1),
-                            Err(_) => -1,
-                        };
-
-                        send_frame(&tx, serde_json::json!({"id": id, "stream": "exit", "exit_code": exit_code}));
-                    })
-                    .await;
-
-                    if result.is_err() {
-                        send_frame(&tx, serde_json::json!({"id": id, "stream": "stderr", "data": format!("Command timed out after {} seconds\n", timeout_secs)}));
-                        send_frame(&tx, serde_json::json!({"id": id, "stream": "exit", "exit_code": -1}));
                     }
+                } else {
+                    None
+                };
 
-                    if is_exclusive {
-                        exclusive_busy.store(false, Ordering::SeqCst);
+                let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
+                let out_tx = stream_tx.clone();
+                let cmd = build_async_command(
+                    &program,
+                    &args,
+                    cwd.as_deref(),
+                    env.as_ref(),
+                    user_pw.as_ref(),
+                );
+                while legacy_stream_tasks.try_join_next().is_some() {}
+                legacy_stream_tasks.spawn(async move {
+                    run_command_stream(cmd, timeout_secs, timeout_duration, event_tx, exclusive_guard)
+                        .await;
+                });
+                tokio::spawn(async move {
+                    loop {
+                        let event = tokio::select! {
+                            biased;
+                            _ = out_tx.closed() => break,
+                            event = event_rx.recv() => match event {
+                                Some(event) => event,
+                                None => break,
+                            },
+                        };
+                        let frame = match event {
+                            StreamEvent::Stdout(text) => {
+                                serde_json::json!({"id": id, "stream": "stdout", "data": text})
+                            }
+                            StreamEvent::Stderr(text) => {
+                                serde_json::json!({"id": id, "stream": "stderr", "data": text})
+                            }
+                            StreamEvent::Exit(exit_code) => {
+                                serde_json::json!({"id": id, "stream": "exit", "exit_code": exit_code})
+                            }
+                        };
+                        if out_tx.send(frame).await.is_err() {
+                            break;
+                        }
                     }
                 });
             }
@@ -1649,6 +1827,7 @@ async fn serve_virtio_serial(
             log(&format!("Virtio-serial writer task failed: {error}"));
         }
     }
+    while legacy_stream_tasks.join_next().await.is_some() {}
 }
 
 // ============================================================================

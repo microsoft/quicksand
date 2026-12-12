@@ -531,8 +531,9 @@ async fn drive(
             result = process.child.wait(), if exit_code.is_none() => {
                 input_closed.store(true, Ordering::SeqCst);
                 writer.take();
-                exit_code = Some(result.map_err(|error| format!("Failed to wait for command: {error}"))?
-                    .code().unwrap_or(-1));
+                exit_code = Some(crate::exit_code_from_status(
+                    result.map_err(|error| format!("Failed to wait for command: {error}"))?,
+                ));
                 // Background descendants must not hold the pipes open after the
                 // command exits, or outlive an otherwise successful execution.
                 process.kill_group().map_err(|error| format!("Failed to kill command descendants: {error}"))?;
@@ -595,12 +596,12 @@ async fn write_input(
 }
 
 #[derive(Default)]
-struct Utf8Decoder {
+pub(crate) struct Utf8Decoder {
     pending: Vec<u8>,
 }
 
 impl Utf8Decoder {
-    fn decode(&mut self, bytes: &[u8], eof: bool) -> String {
+    pub(crate) fn decode(&mut self, bytes: &[u8], eof: bool) -> String {
         self.pending.extend_from_slice(bytes);
         let mut text = String::new();
         let mut consumed = 0;
