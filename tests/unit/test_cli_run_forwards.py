@@ -531,7 +531,7 @@ def test_cmd_async_passes_custom_timeout(monkeypatch):
     assert seen_timeout == [600.0]
 
 
-def test_run_command_preserves_none_stdin_for_non_stdin_streaming():
+def test_run_command_uses_empty_stdin_when_agent_supports_stdin():
     seen: list[object] = []
 
     class FakeSandbox:
@@ -544,7 +544,7 @@ def test_run_command_preserves_none_stdin_for_non_stdin_streaming():
 
     asyncio.run(_run_command(FakeSandbox(True), ["printf", "abc"], stdin=None))
     asyncio.run(_run_command(FakeSandbox(False), ["printf", "abc"], stdin=None))
-    assert seen == [None, None]
+    assert seen == [b"", None]
 
 
 def test_cmd_handles_keyboard_interrupt_and_returns_130(monkeypatch, capsys):
@@ -1749,6 +1749,61 @@ def test_read_prompt_ctrl_c_unwinds_on_blocked_redirected_prompt(monkeypatch):
     with pytest.raises(cli_run._PromptOutputInterruptedError):
         asyncio.run(cli_run._run_interactive_shell(cast(Any, object())))
     assert not printed_ctrl_c
+
+    # Ctrl+C during input() when redirected stdout is full must also unwind immediately
+    # rather than blocking while writing ^C to the stalled pipe.
+    monkeypatch.setattr(
+        cli_run, "_read_prompt", lambda *_a, **_kw: (_ for _ in ()).throw(KeyboardInterrupt)
+    )
+    monkeypatch.setattr(cli_run, "_is_stream_writable", lambda _s: False)
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(cli_run._run_interactive_shell(cast(Any, object())))
+    assert not printed_ctrl_c
+
+
+def test_parse_mount_handles_windows_drive_prefix_and_posix_paths(monkeypatch):
+    from quicksand.cli.run import _parse_mount
+
+    assert _parse_mount(r"C:\project:/work") == (r"C:\project", "/work")
+    assert _parse_mount("D:/src/app:/app") == ("D:/src/app", "/app")
+    assert _parse_mount("/host/dir:/guest/dir") == ("/host/dir", "/guest/dir")
+    assert _parse_mount("./rel:/work") == ("./rel", "/work")
+
+    for bad in (r"C:\project", ":/work", "/host:", "nodelim"):
+        with pytest.raises(ValueError, match="Invalid mount format"):
+            _parse_mount(bad)
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert _parse_mount("a:/work") == ("a", "/work")
+    monkeypatch.setattr(sys, "platform", "win32")
+    with pytest.raises(ValueError, match="Invalid mount format"):
+        _parse_mount("C:/project")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX wakeup-pipe stdin reader test")
+def test_iter_piped_stdin_cancel_does_not_consume_subsequent_bytes():
+    """Cancelling _iter_piped_stdin must stop its reader so later bytes stay in the pipe."""
+    import os
+
+    r_fd, w_fd = os.pipe()
+    r_stream = os.fdopen(r_fd, "rb", buffering=0)
+    try:
+
+        async def _run_and_cancel() -> None:
+            gen = _iter_piped_stdin(r_stream)
+            task = asyncio.create_task(gen.__anext__())
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await gen.aclose()
+
+        asyncio.run(_run_and_cancel())
+        os.write(w_fd, b"next-invocation\n")
+        assert os.read(r_stream.fileno(), 64) == b"next-invocation\n"
+    finally:
+        r_stream.close()
+        os.close(w_fd)
 
 
 def test_nonblocking_cli_log_handler_does_not_block_on_full_pipe(tmp_path):

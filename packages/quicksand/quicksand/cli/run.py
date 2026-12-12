@@ -464,17 +464,49 @@ async def _iter_piped_stdin(stream: BinaryIO) -> AsyncGenerator[bytes, None]:
     if isinstance(raw_fd, int) and raw_fd >= 0:
         fd = raw_fd
 
+    wake_r: int | None = None
+    wake_w: int | None = None
+    if fd is not None and sys.platform != "win32":
+        with contextlib.suppress(OSError):
+            wake_r, wake_w = os.pipe()
+
     if fd is not None:
 
         def read_fn(size: int) -> bytes:
             while not stop.is_set():
+                if wake_r is not None:
+                    if hasattr(select, "poll"):
+                        poller = select.poll()
+                        poller.register(fd, select.POLLIN)
+                        poller.register(wake_r, select.POLLIN)
+                        try:
+                            events = poller.poll()
+                        except OSError:
+                            return b""
+                        if stop.is_set():
+                            return b""
+                        ready_fds = {ev_fd for ev_fd, _ in events}
+                        if wake_r in ready_fds and fd not in ready_fds:
+                            return b""
+                        if fd not in ready_fds:
+                            continue
+                    else:
+                        try:
+                            ready, _, _ = select.select([fd, wake_r], [], [])
+                        except (OSError, ValueError):
+                            return b""
+                        if stop.is_set() or (wake_r in ready and fd not in ready):
+                            return b""
+                        if fd not in ready:
+                            continue
                 try:
                     return os.read(fd, size)
                 except BlockingIOError:
-                    try:
-                        select.select([fd], [], [], 0.1)
-                    except (OSError, ValueError):
-                        stop.wait(0.05)
+                    if wake_r is None:
+                        try:
+                            select.select([fd], [], [], 0.1)
+                        except (OSError, ValueError):
+                            stop.wait(0.05)
             return b""
 
     else:
@@ -486,7 +518,7 @@ async def _iter_piped_stdin(stream: BinaryIO) -> AsyncGenerator[bytes, None]:
         fut = asyncio.run_coroutine_threadsafe(queue.put(item), loop)
         while not stop.is_set():
             try:
-                fut.result(timeout=0.1)
+                fut.result(timeout=0.05)
                 return
             except TimeoutError:
                 continue
@@ -505,9 +537,13 @@ async def _iter_piped_stdin(stream: BinaryIO) -> AsyncGenerator[bytes, None]:
             if not stop.is_set():
                 _enqueue(exc)
         finally:
+            if wake_r is not None:
+                with contextlib.suppress(OSError):
+                    os.close(wake_r)
             _enqueue(None)
 
-    threading.Thread(target=_reader, name="quicksand-cli-stdin", daemon=True).start()
+    reader_thread = threading.Thread(target=_reader, name="quicksand-cli-stdin", daemon=True)
+    reader_thread.start()
     try:
         while True:
             item = await queue.get()
@@ -518,6 +554,12 @@ async def _iter_piped_stdin(stream: BinaryIO) -> AsyncGenerator[bytes, None]:
             yield item
     finally:
         stop.set()
+        if wake_w is not None:
+            with contextlib.suppress(OSError):
+                os.write(wake_w, b"x")
+            with contextlib.suppress(OSError):
+                os.close(wake_w)
+            reader_thread.join(timeout=1.0)
 
 
 def _silence_broken_stream(stream: TextIO | None) -> None:
@@ -723,6 +765,20 @@ def cmd(args: argparse.Namespace) -> int:
         return _BROKEN_PIPE_EXIT_CODE
 
 
+def _parse_mount(spec: str) -> tuple[str, str]:
+    """Split a ``HOST:GUEST`` mount spec, preserving Windows drive prefixes."""
+    has_drive = len(spec) >= 3 and spec[0].isalpha() and spec[1] == ":" and spec[2] in ("\\", "/")
+    if has_drive:
+        sep = spec.find(":", 2)
+        if sep == -1 and spec[2] == "/" and sys.platform != "win32":
+            sep = 1
+    else:
+        sep = spec.find(":")
+    if sep <= 0 or sep == len(spec) - 1:
+        raise ValueError(f"Invalid mount format: {spec} (expected HOST:GUEST)")
+    return spec[:sep], spec[sep + 1 :]
+
+
 async def _cmd_async(args: argparse.Namespace) -> int:
     """Async implementation of the run command."""
     from quicksand_core import Mount, Sandbox
@@ -736,10 +792,11 @@ async def _cmd_async(args: argparse.Namespace) -> int:
     mounts: list[Mount] = []
     if args.mount:
         for mount_str in args.mount:
-            if ":" not in mount_str:
-                print(f"Invalid mount format: {mount_str} (expected HOST:GUEST)", file=sys.stderr)
+            try:
+                host_path, guest_path = _parse_mount(mount_str)
+            except ValueError as e:
+                print(str(e), file=sys.stderr)
                 return 1
-            host_path, guest_path = mount_str.split(":", 1)
             mounts.append(Mount(host=host_path, guest=guest_path))
 
     # Parse environment variables
@@ -1219,8 +1276,14 @@ async def _run_command(
     sigterm: _SigtermState | None = None,
 ) -> int:
     """Execute a single command in the sandbox and return its exit code."""
+    supports_stdin = getattr(getattr(sb, "_agent_client", None), "supports_stdin", None)
     if stdin is _AUTO_STDIN:
         stdin = _piped_stdin(skip_devnull=True)
+    if stdin is None and supports_stdin is True:
+        # Use the stdin_streaming path with immediate EOF for one-shot commands so
+        # exiting the command cleans up background descendants (matching `docker run`
+        # and piped-stdin runs) instead of hanging until --timeout.
+        stdin = b""
 
     saw_stderr = False
     ended_with_newline = True
@@ -1315,6 +1378,37 @@ async def _run_interactive_command(
     return True
 
 
+def _is_stream_writable(stream: TextIO | None) -> bool:
+    """Return False if *stream* is a redirected fd that would block on write."""
+    if stream is None:
+        return True
+    try:
+        if stream.isatty():
+            return True
+    except (AttributeError, OSError, ValueError):
+        return True
+    if sys.platform == "win32":
+        with _WIN_PIPE_WRITERS_LOCK:
+            try:
+                writer = _WIN_PIPE_WRITERS.get(stream)
+            except TypeError:
+                writer = None
+        return writer is None or not writer._stalled
+    if not hasattr(select, "poll"):
+        return True
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        return True
+    try:
+        poller = select.poll()
+        poller.register(fd, select.POLLOUT)
+        events = poller.poll(0)
+        return bool(events and (events[0][1] & select.POLLOUT))
+    except OSError:
+        return False
+
+
 async def _run_interactive_shell(
     sb,
     *,
@@ -1343,6 +1437,9 @@ async def _run_interactive_shell(
         except _PromptOutputInterruptedError:
             raise
         except KeyboardInterrupt:
+            if not _is_stream_writable(sys.stdout):
+                _silence_broken_stream(sys.stdout)
+                raise
             if not _safe_print("^C", sigterm=sigterm):
                 return False
             continue

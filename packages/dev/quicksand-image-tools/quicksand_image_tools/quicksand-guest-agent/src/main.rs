@@ -1326,8 +1326,14 @@ impl SerialChannel {
         let c_path = std::ffi::CString::new(path)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         // O_RDWR: one handle for both directions. O_NONBLOCK: required for
-        // AsyncFd readiness-driven I/O.
-        let raw = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+        // AsyncFd readiness-driven I/O. O_CLOEXEC: never leak the management
+        // channel into spawned guest commands.
+        let raw = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
         if raw < 0 {
             return Err(std::io::Error::last_os_error());
         }
