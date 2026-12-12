@@ -142,6 +142,8 @@ class _ExecutionMixin(_SandboxProtocol):
 
         if "error" in response:
             error = AgentErrorBody(**response["error"])
+            if on_stderr is not None and error.message:
+                on_stderr(error.message)
             return ExecuteResult(stdout="", stderr=error.message, exit_code=-1)
 
         result = ExecuteResponseResult(**response["result"])
