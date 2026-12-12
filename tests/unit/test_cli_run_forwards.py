@@ -712,8 +712,8 @@ def test_run_command_legacy_agent_skips_devnull_but_passes_real_pipe(monkeypatch
     assert seen_stdin[0] is not None
 
 
-def test_interactive_shell_uses_empty_stdin_when_agent_supports_stdin(monkeypatch):
-    inputs = iter(["echo hi", "exit"])
+def test_interactive_shell_does_not_force_stdin_mode_so_background_jobs_persist(monkeypatch):
+    inputs = iter(["python3 -m http.server &", "exit"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs))
 
     seen_stdin: list[object] = []
@@ -726,7 +726,103 @@ def test_interactive_shell_uses_empty_stdin_when_agent_supports_stdin(monkeypatc
             return ExecuteResult(stdout="", stderr="", exit_code=0)
 
     asyncio.run(_run_interactive_shell(ModernSandbox()))
-    assert seen_stdin == [b""]
+    assert seen_stdin == [None]
+
+
+def test_interactive_broken_pipe_still_stops_sandbox(monkeypatch):
+    stopped = False
+    writes = 0
+
+    class FailingAfterFirstPrintStdout:
+        def write(self, _text: str) -> int:
+            nonlocal writes
+            writes += 1
+            if writes > 2:
+                raise BrokenPipeError
+            return len(_text)
+
+        def flush(self) -> None:
+            pass
+
+    class FakeSandbox:
+        def __init__(self, **kwargs):
+            pass
+
+        async def start(self):
+            pass
+
+        async def stop(self):
+            nonlocal stopped
+            stopped = True
+
+    monkeypatch.setattr("quicksand_core.Sandbox", FakeSandbox)
+    monkeypatch.setattr(sys, "stdout", FailingAfterFirstPrintStdout())
+
+    parser = argparse.ArgumentParser()
+    _add_arguments(parser)
+    args = parser.parse_args(["alpine:3.23"])
+    assert cmd(args) == 141
+    assert stopped
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGTERM cleanup test")
+def test_sigterm_stops_sandbox_and_returns_143():
+    import os
+    import select
+    import signal
+    import subprocess
+
+    repo_root = Path(__file__).parents[2]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [
+            str(repo_root / "packages" / "quicksand"),
+            str(repo_root / "packages" / "quicksand-core"),
+        ]
+    )
+    script = (
+        "import argparse, asyncio, sys\n"
+        "from quicksand.cli.run import _add_arguments, cmd\n"
+        "import quicksand_core\n"
+        "class FakeSB:\n"
+        "    def __init__(self, **kw): pass\n"
+        "    async def start(self): pass\n"
+        "    async def execute(self, command, **kw):\n"
+        "        sys.stdout.write('READY\\n')\n"
+        "        sys.stdout.flush()\n"
+        "        await asyncio.sleep(30)\n"
+        "    async def stop(self):\n"
+        "        sys.stderr.write('STOPPED\\n')\n"
+        "        sys.stderr.flush()\n"
+        "quicksand_core.Sandbox = FakeSB\n"
+        "p = argparse.ArgumentParser()\n"
+        "_add_arguments(p)\n"
+        "sys.exit(cmd(p.parse_args(['alpine:3.23', 'sleep', '30'])))\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+    try:
+        ready, _, _ = select.select([proc.stdout], [], [], 5.0)
+        assert ready, "timed out waiting for child READY"
+        assert proc.stdout.readline() == b"READY\n"
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=5.0)
+        err = proc.stderr.read().decode("utf-8", errors="replace")
+        assert rc == 143, f"expected 143, got {rc}; stderr={err!r}"
+        assert "STOPPED\n" in err
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+        proc.stderr.close()
 
 
 def test_run_command_broken_pipe_exits_quietly_and_stops_sandbox(monkeypatch, capsys):

@@ -26,6 +26,7 @@ _STDIN_CHUNK_SIZE = 65536
 _CLI_DEFAULT_TIMEOUT = 86400.0  # 24h ceiling so CLI commands aren't cut off at 30s
 _CLI_MAX_TIMEOUT = 31_536_000.0  # 1 year ceiling; keeps guest Duration/Instant safe
 _BROKEN_PIPE_EXIT_CODE = 128 + getattr(signal, "SIGPIPE", 13)
+_SIGTERM_EXIT_CODE = 128 + getattr(signal, "SIGTERM", 15)
 _AUTO_STDIN: Any = object()
 
 
@@ -609,13 +610,55 @@ async def _cmd_async(args: argparse.Namespace) -> int:
     sb = Sandbox(image=image, **config_kwargs)
 
     started = False
-    if command_args:
+    terminated = False
+    loop = asyncio.get_running_loop()
+    main_task = asyncio.current_task()
+    sigterm_installed = False
+    if sys.platform != "win32" and main_task is not None and hasattr(signal, "SIGTERM"):
+
+        def _on_sigterm() -> None:
+            nonlocal terminated, sigterm_installed
+            if not terminated:
+                terminated = True
+                sigterm_installed = False
+                loop.remove_signal_handler(signal.SIGTERM)
+                main_task.cancel()
+
+        with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+            loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
+            sigterm_installed = True
+
+    try:
+        if command_args:
+            try:
+                await sb.start()
+                started = True
+                return await _run_command(
+                    sb,
+                    command_args,
+                    cwd=args.workdir,
+                    user=args.user,
+                    env=env,
+                    timeout=timeout,
+                )
+            finally:
+                try:
+                    if started and args.output and not terminated:
+                        _safe_print(f"Saving as: {args.output}...", file=sys.stderr)
+                        await sb.save(args.output)
+                        _safe_print(f"Saved: {args.output}", file=sys.stderr)
+                finally:
+                    await sb.stop()
+
+        # Start sandbox and run interactive shell
+        label = image
+        print(f"Starting {label} sandbox...")
         try:
             await sb.start()
             started = True
-            return await _run_command(
+            print("Welcome to quicksand! Type 'exit' to quit.\n")
+            await _run_interactive_shell(
                 sb,
-                command_args,
                 cwd=args.workdir,
                 user=args.user,
                 env=env,
@@ -623,38 +666,29 @@ async def _cmd_async(args: argparse.Namespace) -> int:
             )
         finally:
             try:
-                if started and args.output:
-                    print(f"Saving as: {args.output}...", file=sys.stderr)
+                if started and args.output and not terminated:
+                    _safe_print(f"\nSaving as: {args.output}...")
                     await sb.save(args.output)
-                    print(f"Saved: {args.output}", file=sys.stderr)
+                    _safe_print(f"Saved: {args.output}")
             finally:
+                _safe_print("\nStopping sandbox...")
                 await sb.stop()
 
-    # Start sandbox and run interactive shell
-    label = image
-    print(f"Starting {label} sandbox...")
-    try:
-        await sb.start()
-        started = True
-        print("Welcome to quicksand! Type 'exit' to quit.\n")
-        await _run_interactive_shell(
-            sb,
-            cwd=args.workdir,
-            user=args.user,
-            env=env,
-            timeout=timeout,
-        )
+        return 0
+    except asyncio.CancelledError:
+        if terminated:
+            return _SIGTERM_EXIT_CODE
+        raise
     finally:
-        try:
-            if started and args.output:
-                print(f"\nSaving as: {args.output}...")
-                await sb.save(args.output)
-                print(f"Saved: {args.output}")
-        finally:
-            print("\nStopping sandbox...")
-            await sb.stop()
+        if sigterm_installed:
+            with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+                loop.remove_signal_handler(signal.SIGTERM)
 
-    return 0
+
+def _safe_print(*values: object, file: TextIO | None = None) -> None:
+    """Print a status line, ignoring BrokenPipeError so teardown still runs."""
+    with contextlib.suppress(BrokenPipeError):
+        print(*values, file=file)
 
 
 def _write_output(stream: TextIO, text: str) -> None:
@@ -795,19 +829,16 @@ async def _run_interactive_command(
             stderr_hash.update(chunk.encode("utf-8", errors="replace"))
         _write_output(sys.stderr, chunk)
 
-    execute_kwargs: dict[str, Any] = {
-        "timeout": timeout,
-        "cwd": cwd,
-        "user": user,
-        "env": env,
-        "on_stdout": _on_stdout,
-        "on_stderr": _on_stderr,
-    }
-    if getattr(getattr(sb, "_agent_client", None), "supports_stdin", None) is True:
-        execute_kwargs["stdin"] = b""
-
     try:
-        result = await sb.execute(command, **execute_kwargs)
+        result = await sb.execute(
+            command,
+            timeout=timeout,
+            cwd=cwd,
+            user=user,
+            env=env,
+            on_stdout=_on_stdout,
+            on_stderr=_on_stderr,
+        )
         _emit_unstreamed_stderr(
             result.stderr,
             exit_code=result.exit_code,
