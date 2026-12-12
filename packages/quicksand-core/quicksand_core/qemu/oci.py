@@ -1180,6 +1180,7 @@ def _build_ext4_qcow2_via_vm(
             str(out_qcow2),
             str(disk_bytes),
         ],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         creationflags=NO_WINDOW_CREATIONFLAGS,
@@ -1260,6 +1261,7 @@ def _build_ext4_qcow2_via_vm(
     try:
         proc = subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=_MKFS_TIMEOUT_SECS,

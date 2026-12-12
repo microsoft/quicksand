@@ -4,15 +4,27 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 from . import clean, dev, list_extras, pull, qemu, run
 
 
-def main() -> int:
+def _resolve_prog() -> str:
+    """Return the CLI program name matching the invoked entry point."""
+    argv0 = Path(sys.argv[0]).stem if sys.argv else ""
+    if argv0 in {"quicksand", "quick-sandbox"}:
+        return argv0
+    return "quicksand"
+
+
+def main(argv: list[str] | None = None) -> int:
     """Main entry point for the quicksand CLI."""
     parser = argparse.ArgumentParser(
-        prog="quicksand",
-        description="A VM harness for AI agents.",
+        prog=_resolve_prog(),
+        description=(
+            "Run any Docker or OCI container in a hardware-isolated Linux VM, "
+            "without requiring Docker."
+        ),
     )
     subparsers = parser.add_subparsers(dest="command")
 
@@ -28,7 +40,7 @@ def main() -> int:
 
     benchmark_mod.register(subparsers)
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.command == "run":
         return run.cmd(args)

@@ -23,6 +23,12 @@ async with Sandbox(image="python:3.12-slim") as sb:
     print(result.stdout)
 ```
 
+Or run any container straight from your terminal with zero setup:
+
+```bash
+uvx quick-sandbox run python:3.12-slim python3 -c "print('hello from a VM')"
+```
+
 ## Why Quicksand?
 
 - **Ship container-backed Python tools with zero host setup:** Pull any Docker or OCI image on demand, or distribute a custom image as a PyPI wheel for offline boot and lockfile pinning. See [Docker & OCI Images](docs/user-guide/docker-images.md).
@@ -68,10 +74,12 @@ async def main():
 asyncio.run(main())
 ```
 
-Or open an interactive shell from the terminal:
+Or run a command or interactive shell directly from the terminal with `uvx` (or `quicksand` once installed):
 
 ```bash
-quicksand run alpine:3.23
+uvx quick-sandbox run python:3.12-slim python3 --version
+uvx quick-sandbox run -v .:/work -w /work -e MODE=ci python:3.12-slim pytest
+uvx quick-sandbox run alpine:3.23
 ```
 
 Distroless and `scratch` images without `/bin/sh` work too by passing an argument list to `execute()`:

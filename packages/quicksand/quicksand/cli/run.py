@@ -1,13 +1,16 @@
-"""Run an interactive shell in a sandbox."""
+"""Run a command or interactive shell in a sandbox."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import contextlib
+import os
 import sys
+import threading
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, BinaryIO
 
 if TYPE_CHECKING:
     from typing import Literal
@@ -15,13 +18,14 @@ if TYPE_CHECKING:
     from quicksand_core._types import Forward, NetworkPolicy, NetworkRule
 
 GLOBAL_SAVES_DIR = Path.home() / ".quicksand" / "sandboxes"
+_STDIN_CHUNK_SIZE = 65536
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
     """Register the run subcommand."""
     parser = subparsers.add_parser(
         "run",
-        help="Run an interactive shell in a sandbox",
+        help="Run a command or interactive shell in a sandbox",
     )
     _add_arguments(parser)
 
@@ -33,6 +37,12 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="IMAGE",
         help="Image to boot: OCI ref (python:3.12-slim, oci://..., docker://...), "
         "PyPI image (pypi://quicksand-alpine), local image, save name, or path",
+    )
+    parser.add_argument(
+        "command_args",
+        nargs=argparse.REMAINDER,
+        metavar="COMMAND",
+        help="Optional command and arguments to execute instead of an interactive shell",
     )
     parser.add_argument(
         "--arch",
@@ -63,6 +73,27 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         action="append",
         metavar="HOST:GUEST",
         help="Mount host directory into sandbox (can be repeated)",
+    )
+    parser.add_argument(
+        "-e",
+        "--env",
+        action="append",
+        metavar="KEY[=VALUE]",
+        help="Set environment variable (KEY=VALUE, or KEY to inherit from host; can be repeated)",
+    )
+    parser.add_argument(
+        "-w",
+        "--workdir",
+        default=None,
+        metavar="DIR",
+        help="Working directory inside the sandbox",
+    )
+    parser.add_argument(
+        "-u",
+        "--user",
+        default=None,
+        metavar="USER",
+        help="Run commands as this user (username, UID, or user:group / uid:gid)",
     )
     parser.add_argument(
         "--no-network",
@@ -253,8 +284,105 @@ def _resolve_network(
     return NetworkPolicy(rules) if rules else NetworkPolicy.deny_all()
 
 
+def _parse_env(
+    specs: list[str] | None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str] | None:
+    """Parse ``-e`` / ``--env`` specs into a dict for ``Sandbox.execute``.
+
+    Accepts ``KEY=VALUE`` (sets explicit value) or bare ``KEY`` (inherits from
+    *environ* if present, omitted if unset). Raises ``ValueError`` on empty keys.
+    """
+    if not specs:
+        return None
+    source = os.environ if environ is None else environ
+    env: dict[str, str] = {}
+    for spec in specs:
+        if "=" in spec:
+            key, val = spec.split("=", 1)
+            if not key:
+                raise ValueError(f"{spec!r} (empty variable name)")
+            env[key] = val
+        else:
+            if not spec:
+                raise ValueError(f"{spec!r} (empty variable name)")
+            if spec in source:
+                env[spec] = source[spec]
+    return env or None
+
+
+def _normalize_command_args(raw: list[str] | None) -> list[str]:
+    """Normalize trailing ``COMMAND`` args, stripping a leading ``--`` separator."""
+    args = list(raw or [])
+    if args and args[0] == "--":
+        return args[1:]
+    return args
+
+
+def _piped_stdin() -> AsyncIterator[bytes] | None:
+    """Return an async byte iterator for ``sys.stdin`` when stdin is piped."""
+    stdin = sys.stdin
+    if stdin is None:
+        return None
+    try:
+        if stdin.isatty():
+            return None
+    except (AttributeError, OSError, ValueError):
+        return None
+    stream = getattr(stdin, "buffer", None)
+    if stream is None:
+        return None
+    return _iter_piped_stdin(stream)
+
+
+async def _iter_piped_stdin(stream: BinaryIO) -> AsyncGenerator[bytes, None]:
+    """Stream chunks from *stream* via a daemon reader so cancellation never blocks."""
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[bytes | BaseException | None] = asyncio.Queue(maxsize=8)
+    stop = threading.Event()
+    read_fn = getattr(stream, "read1", None) or stream.read
+
+    def _enqueue(item: bytes | BaseException | None) -> None:
+        if stop.is_set() or loop.is_closed():
+            return
+        fut = asyncio.run_coroutine_threadsafe(queue.put(item), loop)
+        while not stop.is_set():
+            try:
+                fut.result(timeout=0.1)
+                return
+            except TimeoutError:
+                continue
+            except Exception:
+                return
+        fut.cancel()
+
+    def _reader() -> None:
+        try:
+            while not stop.is_set():
+                chunk = read_fn(_STDIN_CHUNK_SIZE)
+                if not chunk:
+                    break
+                _enqueue(chunk)
+        except BaseException as exc:
+            _enqueue(exc)
+        finally:
+            _enqueue(None)
+
+    threading.Thread(target=_reader, name="quicksand-cli-stdin", daemon=True).start()
+    try:
+        while True:
+            item = await queue.get()
+            if item is None:
+                break
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+    finally:
+        stop.set()
+
+
 def cmd(args: argparse.Namespace) -> int:
-    """Run an interactive shell in a sandbox."""
+    """Run a command or interactive shell in a sandbox."""
     return asyncio.run(_cmd_async(args))
 
 
@@ -278,6 +406,13 @@ async def _cmd_async(args: argparse.Namespace) -> int:
                 return 1
             host_path, guest_path = mount_str.split(":", 1)
             mounts.append(Mount(host=host_path, guest=guest_path))
+
+    # Parse environment variables
+    try:
+        env = _parse_env(args.env)
+    except ValueError as e:
+        print(f"Invalid -e/--env value: {e}", file=sys.stderr)
+        return 1
 
     # Parse port forwards (both directions share one list)
 
@@ -337,7 +472,31 @@ async def _cmd_async(args: argparse.Namespace) -> int:
 
     # Unified image resolution: base name, save name, packaged image, or path
     image = args.image
+    command_args = _normalize_command_args(args.command_args)
     sb = Sandbox(image=image, **config_kwargs)
+
+    if command_args:
+        await sb.start()
+        exit_code = 0
+        try:
+            exit_code = await _run_command(
+                sb,
+                command_args,
+                cwd=args.workdir,
+                user=args.user,
+                env=env,
+                stdin=_piped_stdin(),
+            )
+        except KeyboardInterrupt:
+            print("\nInterrupted.", file=sys.stderr)
+            exit_code = 130
+        finally:
+            if args.output:
+                print(f"Saving as: {args.output}...", file=sys.stderr)
+                await sb.save(args.output)
+                print(f"Saved: {args.output}", file=sys.stderr)
+            await sb.stop()
+        return exit_code
 
     # Start sandbox and run interactive shell
     label = image
@@ -346,7 +505,7 @@ async def _cmd_async(args: argparse.Namespace) -> int:
 
     try:
         print("Welcome to quicksand! Type 'exit' to quit.\n")
-        await _run_interactive_shell(sb)
+        await _run_interactive_shell(sb, cwd=args.workdir, user=args.user, env=env)
     except KeyboardInterrupt:
         print("\nInterrupted.")
     finally:
@@ -360,7 +519,52 @@ async def _cmd_async(args: argparse.Namespace) -> int:
     return 0
 
 
-async def _run_interactive_shell(sb) -> None:
+async def _run_command(
+    sb,
+    command: list[str],
+    *,
+    cwd: str | None = None,
+    user: str | None = None,
+    env: dict[str, str] | None = None,
+    stdin: AsyncIterator[bytes] | None = None,
+) -> int:
+    """Execute a single command in the sandbox and return its exit code."""
+    saw_stderr = False
+
+    def _on_stdout(chunk: str) -> None:
+        sys.stdout.write(chunk)
+        sys.stdout.flush()
+
+    def _on_stderr(chunk: str) -> None:
+        nonlocal saw_stderr
+        saw_stderr = True
+        sys.stderr.write(chunk)
+        sys.stderr.flush()
+
+    result = await sb.execute(
+        command,
+        cwd=cwd,
+        user=user,
+        env=env,
+        stdin=stdin,
+        on_stdout=_on_stdout,
+        on_stderr=_on_stderr,
+    )
+    if not saw_stderr and result.stderr:
+        sys.stderr.write(result.stderr)
+        if not result.stderr.endswith("\n"):
+            sys.stderr.write("\n")
+        sys.stderr.flush()
+    return result.exit_code if result.exit_code >= 0 else 1
+
+
+async def _run_interactive_shell(
+    sb,
+    *,
+    cwd: str | None = None,
+    user: str | None = None,
+    env: dict[str, str] | None = None,
+) -> None:
     """Run an interactive shell loop."""
     with contextlib.suppress(ImportError):
         import readline  # noqa: F401 - enables line editing in input()
@@ -379,12 +583,30 @@ async def _run_interactive_shell(sb) -> None:
             break
 
         try:
+            saw_stderr = False
+
+            def _on_stdout(chunk: str) -> None:
+                sys.stdout.write(chunk)
+                sys.stdout.flush()
+
+            def _on_stderr(chunk: str) -> None:
+                nonlocal saw_stderr
+                saw_stderr = True
+                sys.stderr.write(chunk)
+                sys.stderr.flush()
+
             result = await sb.execute(
                 command,
-                on_stdout=lambda s: print(s, end="", flush=True),
-                on_stderr=lambda s: print(s, end="", file=sys.stderr, flush=True),
+                cwd=cwd,
+                user=user,
+                env=env,
+                on_stdout=_on_stdout,
+                on_stderr=_on_stderr,
             )
-            if result.exit_code != 0 and result.stderr:
-                print(result.stderr, end="", file=sys.stderr)
+            if not saw_stderr and result.stderr:
+                sys.stderr.write(result.stderr)
+                if not result.stderr.endswith("\n"):
+                    sys.stderr.write("\n")
+                sys.stderr.flush()
         except KeyboardInterrupt:
             print("^C")

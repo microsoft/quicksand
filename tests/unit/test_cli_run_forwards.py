@@ -1,12 +1,39 @@
-"""Unit tests for ``quicksand run`` argument parsing."""
+"""Unit tests for ``quicksand run`` argument parsing and execution."""
 
 from __future__ import annotations
 
 import argparse
+import asyncio
+import io
+import sys
+import tomllib
+from pathlib import Path
+from types import SimpleNamespace
+from typing import BinaryIO, cast
 
 import pytest
-from quicksand.cli.run import _add_arguments, _parse_forward, _resolve_network
-from quicksand_core import LAN, PUBLIC, Egress, Forward, Guest, Host, Ingress, NetworkPolicy
+from quicksand.cli import _resolve_prog, main
+from quicksand.cli.run import (
+    _add_arguments,
+    _cmd_async,
+    _iter_piped_stdin,
+    _normalize_command_args,
+    _parse_env,
+    _parse_forward,
+    _resolve_network,
+    _run_interactive_shell,
+)
+from quicksand_core import (
+    LAN,
+    PUBLIC,
+    Egress,
+    ExecuteResult,
+    Forward,
+    Guest,
+    Host,
+    Ingress,
+    NetworkPolicy,
+)
 
 
 @pytest.mark.parametrize(
@@ -172,3 +199,275 @@ def test_cli_run_rejects_removed_network_flag(legacy):
     _add_arguments(parser)
     with pytest.raises(SystemExit):
         parser.parse_args(["--network", legacy, "ubuntu"])
+
+
+@pytest.mark.parametrize(
+    ("argv0", "expected"),
+    [
+        ("/usr/local/bin/quick-sandbox", "quick-sandbox"),
+        ("quick-sandbox.exe", "quick-sandbox"),
+        ("/usr/local/bin/quicksand", "quicksand"),
+        ("python", "quicksand"),
+    ],
+)
+def test_resolve_prog(monkeypatch, argv0, expected):
+    monkeypatch.setattr(sys, "argv", [argv0])
+    assert _resolve_prog() == expected
+
+
+def test_quick_sandbox_script_entrypoint_defined():
+    pyproject = Path(__file__).parents[2] / "packages" / "quicksand" / "pyproject.toml"
+    scripts = tomllib.loads(pyproject.read_text())["project"]["scripts"]
+    assert scripts["quick-sandbox"] == "quicksand.cli:main"
+    assert scripts["quicksand"] == "quicksand.cli:main"
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_image", "expected_cmd", "expected_env", "expected_wd", "expected_user"),
+    [
+        (["alpine:3.23"], "alpine:3.23", [], None, None, None),
+        (
+            ["python:3.12-slim", "python3", "-c", "print('hi')"],
+            "python:3.12-slim",
+            ["python3", "-c", "print('hi')"],
+            None,
+            None,
+            None,
+        ),
+        (
+            ["-e", "FOO=bar", "-w", "/work", "-u", "1000:1000", "alpine", "ls", "-la", "-v"],
+            "alpine",
+            ["ls", "-la", "-v"],
+            ["FOO=bar"],
+            "/work",
+            "1000:1000",
+        ),
+        (
+            ["alpine", "--", "echo", "--memory", "1G"],
+            "alpine",
+            ["echo", "--memory", "1G"],
+            None,
+            None,
+            None,
+        ),
+    ],
+)
+def test_cli_run_parses_command_and_docker_flags(
+    argv, expected_image, expected_cmd, expected_env, expected_wd, expected_user
+):
+    parser = argparse.ArgumentParser()
+    _add_arguments(parser)
+    args = parser.parse_args(argv)
+    assert args.image == expected_image
+    assert _normalize_command_args(args.command_args) == expected_cmd
+    assert args.env == expected_env
+    assert args.workdir == expected_wd
+    assert args.user == expected_user
+
+
+def test_cli_main_dispatches_run_with_trailing_command(monkeypatch):
+    """Ensure trailing command args do not clobber subparser dest='command'."""
+    captured: dict[str, object] = {}
+
+    def fake_cmd(args):
+        captured["image"] = args.image
+        captured["command_args"] = _normalize_command_args(args.command_args)
+        return 42
+
+    monkeypatch.setattr("quicksand.cli.run.cmd", fake_cmd)
+    rc = main(["run", "-e", "A=1", "alpine:3.23", "echo", "-n", "hi"])
+    assert rc == 42
+    assert captured == {"image": "alpine:3.23", "command_args": ["echo", "-n", "hi"]}
+
+
+def test_parse_env():
+    host = {"HOST_KEY": "from-host", "EMPTY": ""}
+    assert _parse_env(None, host) is None
+    assert _parse_env(["A=1", "B=x=y", "HOST_KEY", "MISSING"], host) == {
+        "A": "1",
+        "B": "x=y",
+        "HOST_KEY": "from-host",
+    }
+    assert _parse_env(["MISSING"], host) is None
+    assert _parse_env(["EMPTY"], host) == {"EMPTY": ""}
+    with pytest.raises(ValueError, match="empty variable name"):
+        _parse_env(["=val"], host)
+    with pytest.raises(ValueError, match="empty variable name"):
+        _parse_env([""], host)
+
+
+def test_cmd_async_one_shot_execution_streams_output_and_exit_code(monkeypatch, capsys):
+    calls: list[dict[str, object]] = []
+
+    class FakeSandbox:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.started = False
+            self.stopped = False
+            self.saved: str | None = None
+
+        async def start(self):
+            self.started = True
+
+        async def execute(
+            self,
+            command,
+            *,
+            cwd=None,
+            user=None,
+            env=None,
+            stdin=None,
+            on_stdout=None,
+            on_stderr=None,
+        ):
+            stdin_bytes = b""
+            if stdin is not None:
+                chunks = [chunk async for chunk in stdin]
+                stdin_bytes = b"".join(chunks)
+            calls.append(
+                {
+                    "command": command,
+                    "cwd": cwd,
+                    "user": user,
+                    "env": env,
+                    "stdin": stdin_bytes,
+                }
+            )
+            if on_stdout:
+                on_stdout("hello out\n")
+            if on_stderr:
+                on_stderr("warn err\n")
+            return ExecuteResult(stdout="hello out\n", stderr="warn err\n", exit_code=7)
+
+        async def save(self, name):
+            self.saved = name
+
+        async def stop(self):
+            self.stopped = True
+
+    created: list[FakeSandbox] = []
+
+    def make_sandbox(**kwargs):
+        sb = FakeSandbox(**kwargs)
+        created.append(sb)
+        return sb
+
+    monkeypatch.setattr("quicksand_core.Sandbox", make_sandbox)
+    fake_stdin = SimpleNamespace(isatty=lambda: False, buffer=io.BytesIO(b"piped-data"))
+    monkeypatch.setattr(sys, "stdin", fake_stdin)
+
+    parser = argparse.ArgumentParser()
+    _add_arguments(parser)
+    args = parser.parse_args(
+        [
+            "-e",
+            "FOO=bar",
+            "-w",
+            "/work",
+            "-u",
+            "agent",
+            "-o",
+            "snap",
+            "python:3.12-slim",
+            "python3",
+            "-c",
+            "print(1)",
+        ]
+    )
+
+    rc = asyncio.run(_cmd_async(args))
+    captured = capsys.readouterr()
+
+    assert rc == 7
+    assert captured.out == "hello out\n"
+    assert captured.err.startswith("warn err\n")
+    assert captured.err.count("warn err\n") == 1
+    assert "Saved: snap" in captured.err
+    assert calls == [
+        {
+            "command": ["python3", "-c", "print(1)"],
+            "cwd": "/work",
+            "user": "agent",
+            "env": {"FOO": "bar"},
+            "stdin": b"piped-data",
+        }
+    ]
+    assert created[0].started and created[0].stopped and created[0].saved == "snap"
+
+
+def test_cmd_async_one_shot_shows_unstreamed_agent_error(monkeypatch, capsys):
+    class FakeSandbox:
+        def __init__(self, **kwargs):
+            pass
+
+        async def start(self):
+            pass
+
+        async def execute(self, command, **kwargs):
+            return ExecuteResult(stdout="", stderr="executable not found", exit_code=-1)
+
+        async def stop(self):
+            pass
+
+    monkeypatch.setattr("quicksand_core.Sandbox", FakeSandbox)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+
+    parser = argparse.ArgumentParser()
+    _add_arguments(parser)
+    args = parser.parse_args(["alpine:3.23", "nonexistent"])
+
+    rc = asyncio.run(_cmd_async(args))
+    captured = capsys.readouterr()
+
+    assert rc == 1
+    assert captured.out == ""
+    assert captured.err == "executable not found\n"
+
+
+def test_iter_piped_stdin_cancels_cleanly_on_blocked_stream():
+    """Cancelling stdin iteration must not block when the underlying pipe stays open."""
+    import threading
+
+    gate = threading.Event()
+
+    class BlockingStream:
+        def __init__(self):
+            self.calls = 0
+
+        def read1(self, size):
+            self.calls += 1
+            if self.calls == 1:
+                return b"first"
+            gate.wait(timeout=5.0)
+            return b""
+
+    async def _run():
+        ait = _iter_piped_stdin(cast(BinaryIO, BlockingStream()))
+        first = await anext(ait)
+        assert first == b"first"
+        await ait.aclose()
+
+    try:
+        asyncio.run(asyncio.wait_for(_run(), timeout=1.0))
+    finally:
+        gate.set()
+
+
+def test_interactive_shell_does_not_duplicate_streamed_stderr(monkeypatch, capsys):
+    inputs = iter(["badcmd", "exit"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs))
+
+    class FakeSandbox:
+        async def execute(
+            self, command, *, cwd=None, user=None, env=None, on_stdout=None, on_stderr=None
+        ):
+            assert cwd == "/work"
+            assert user == "agent"
+            assert env == {"X": "1"}
+            if on_stderr:
+                on_stderr("boom\n")
+            return ExecuteResult(stdout="", stderr="boom\n", exit_code=1)
+
+    asyncio.run(_run_interactive_shell(FakeSandbox(), cwd="/work", user="agent", env={"X": "1"}))
+    captured = capsys.readouterr()
+    assert captured.err == "boom\n"

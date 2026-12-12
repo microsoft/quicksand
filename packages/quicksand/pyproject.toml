@@ -28,6 +28,7 @@ dev = ["quicksand-image-tools>=0.9.0"]
 
 [project.scripts]
 quicksand = "quicksand.cli:main"
+quick-sandbox = "quicksand.cli:main"
 
 [build-system]
 requires = ["hatchling"]

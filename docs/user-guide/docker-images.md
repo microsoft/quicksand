@@ -28,11 +28,26 @@ async def main():
 asyncio.run(main())
 ```
 
-Or launch an interactive shell from the CLI:
+### Running from the terminal with `uvx`
+
+You can run any container image directly from the terminal without installing anything globally. Both `quick-sandbox` and `quicksand` invoke the same CLI:
 
 ```bash
-quicksand run alpine:3.23
+# Run a one-shot command (clean stdout, exits with the guest exit code)
+uvx quick-sandbox run python:3.12-slim python3 --version
+
+# Mount the current directory, set env vars, workdir, and user
+uvx quick-sandbox run -v .:/work -w /work -e MODE=ci -u 1000:1000 python:3.12-slim pytest
+
+# Pipe stdin into a container or run a distroless image directly
+echo "hello" | uvx quick-sandbox run alpine:3.23 cat
+uvx quick-sandbox run gcr.io/distroless/python3-debian12 /usr/bin/python3 -c "print(2 + 2)"
+
+# Open an interactive shell when no command is given
+uvx quick-sandbox run alpine:3.23
 ```
+
+One-shot commands run directly as `argv` (no `/bin/sh` wrapper required), forward piped stdin, keep stdout clean for pipelines, and exit with the guest process's exit code. Sandboxes remain offline by default; pass `--egress public` or `--egress pypi.org` when a command needs network access.
 
 ### Caching and startup speed
 
