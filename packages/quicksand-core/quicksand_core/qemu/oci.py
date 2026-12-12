@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import contextvars
 import dataclasses
 import datetime as _dt
+import errno
 import gzip
 import hashlib
 import importlib
@@ -22,6 +24,7 @@ import json
 import logging
 import os
 import re
+import select
 import shutil
 import socket
 import ssl
@@ -390,14 +393,23 @@ def _parse_bearer_challenge(header: str) -> dict[str, str] | None:
     return params
 
 
+_IN_PROGRESS_ERRNOS = frozenset(
+    e
+    for e in (errno.EINPROGRESS, errno.EWOULDBLOCK, getattr(errno, "WSAEWOULDBLOCK", None))
+    if e is not None
+)
+
+
 def _abort_stream(stream: Any) -> None:
-    """Shut down and close an httpcore NetworkStream so blocked socket I/O wakes."""
+    """Shut down an httpcore NetworkStream's socket so blocked I/O wakes immediately.
+
+    Only calls ``shutdown(SHUT_RDWR)`` rather than ``close()`` so the request thread
+    owns fd teardown and OpenSSL/macOS cannot stall waiting on a concurrently closed fd.
+    """
     raw_sock = getattr(stream, "_sock", None)
     if raw_sock is not None:
         with contextlib.suppress(OSError):
             raw_sock.shutdown(socket.SHUT_RDWR)
-    with contextlib.suppress(Exception):
-        stream.close()
 
 
 def _iter_client_pools(client: httpx.Client) -> list[Any]:
@@ -458,6 +470,114 @@ class _StreamTracker:
             _abort_stream(stream)
 
 
+@dataclasses.dataclass
+class _CancelScope:
+    """Per-request/thread cancellation state stored in ``_ACTIVE_CANCEL_SCOPE``."""
+
+    cancel_event: threading.Event
+    tracker: _StreamTracker
+
+
+_ACTIVE_CANCEL_SCOPE: contextvars.ContextVar[_CancelScope | None] = contextvars.ContextVar(
+    "quicksand_http_cancel_scope",
+    default=None,
+)
+_POOL_WRAP_LOCK = threading.Lock()
+
+
+def _cancellable_getaddrinfo(
+    host: str,
+    port: int,
+    *,
+    timeout: float | None,
+    cancel_event: threading.Event,
+) -> list[Any]:
+    """Run ``socket.getaddrinfo`` in a daemon thread so DNS stalls respect cancellation."""
+    _check_cancelled(cancel_event)
+    done = threading.Event()
+    result: list[Any] = []
+    error: list[BaseException] = []
+
+    def _resolve() -> None:
+        try:
+            result.extend(socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM))
+        except BaseException as exc:
+            error.append(exc)
+        finally:
+            done.set()
+
+    threading.Thread(target=_resolve, name="quicksand-dns-resolve", daemon=True).start()
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
+    while not done.wait(0.05):
+        _check_cancelled(cancel_event)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError(f"DNS lookup timed out for {host}:{port}")
+    _check_cancelled(cancel_event)
+    if error:
+        raise error[0]
+    return result
+
+
+def _cancellable_connect_tcp(
+    host: str,
+    port: int,
+    *,
+    timeout: float | None,
+    local_address: str | None,
+    socket_options: Any,
+    cancel_event: threading.Event,
+) -> socket.socket:
+    """Dial TCP with cancellation polling across both DNS lookup and connect()."""
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
+    infos = _cancellable_getaddrinfo(host, port, timeout=timeout, cancel_event=cancel_event)
+    if not infos:
+        raise OSError(f"getaddrinfo returned empty list for {host}:{port}")
+
+    last_err: OSError | None = None
+    for af, socktype, proto, _, sa in infos:
+        _check_cancelled(cancel_event)
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            if local_address is not None:
+                sock.bind((local_address, 0))
+            sock.setblocking(False)
+            err = sock.connect_ex(sa)
+            if err in _IN_PROGRESS_ERRNOS:
+                while True:
+                    _check_cancelled(cancel_event)
+                    step = 0.05
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError(f"Timed out connecting to {host}:{port}")
+                        step = min(step, remaining)
+                    _, writable, exceptional = select.select([], [sock], [sock], step)
+                    if writable or exceptional:
+                        err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                        break
+            if err != 0:
+                raise OSError(err, os.strerror(err))
+            sock.setblocking(True)
+            sock.settimeout(timeout)
+            for option in socket_options or ():
+                sock.setsockopt(*option)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            return sock
+        except PullCancelledError:
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.close()
+            raise
+        except OSError as exc:
+            last_err = exc
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.close()
+    assert last_err is not None
+    raise last_err
+
+
 class _TrackedNetworkStream:
     """Proxy over an httpcore NetworkStream that registers TCP and TLS sockets."""
 
@@ -472,6 +592,12 @@ class _TrackedNetworkStream:
         server_hostname: str | None = None,
         timeout: float | None = None,
     ) -> Any:
+        if isinstance(self._stream, _TrackedNetworkStream):
+            upgraded = self._stream.start_tls(
+                ssl_context, server_hostname=server_hostname, timeout=timeout
+            )
+            return _TrackedNetworkStream(upgraded, self._tracker)
+
         raw_sock = getattr(self._stream, "_sock", None)
         if not isinstance(raw_sock, socket.socket) or isinstance(raw_sock, ssl.SSLSocket):
             upgraded = self._stream.start_tls(
@@ -480,6 +606,7 @@ class _TrackedNetworkStream:
             return _TrackedNetworkStream(upgraded, self._tracker)
 
         import httpcore
+        from httpcore._backends.sync import SyncStream
 
         try:
             raw_sock.settimeout(timeout)
@@ -495,7 +622,7 @@ class _TrackedNetworkStream:
             self.close()
             raise httpcore.ConnectError(exc) from exc
 
-        upgraded = type(self._stream)(ssl_sock)
+        upgraded = SyncStream(ssl_sock)
         wrapped = _TrackedNetworkStream(upgraded, self._tracker)
         try:
             ssl_sock.do_handshake()
@@ -517,28 +644,67 @@ class _TrackedNetworkStream:
         return getattr(self._stream, name)
 
 
-class _TrackingNetworkBackend:
-    """Wraps an httpcore SyncBackend so connect/TLS/proxy sockets abort on cancel."""
+class _CancellableNetworkBackend:
+    """Refcounted per-pool SyncBackend wrapper routing cancellation via ContextVar."""
 
-    def __init__(
-        self,
-        inner: Any,
-        tracker: _StreamTracker,
-        cancel_event: threading.Event,
-    ) -> None:
+    def __init__(self, inner: Any) -> None:
         self._inner = inner
-        self._tracker = tracker
-        self._cancel_event = cancel_event
+        self._refcount = 0
 
-    def connect_tcp(self, *args: Any, **kwargs: Any) -> Any:
-        _check_cancelled(self._cancel_event)
-        stream = self._inner.connect_tcp(*args, **kwargs)
-        return _TrackedNetworkStream(stream, self._tracker)
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> Any:
+        scope = _ACTIVE_CANCEL_SCOPE.get()
+        if scope is None:
+            return self._inner.connect_tcp(
+                host,
+                port,
+                timeout=timeout,
+                local_address=local_address,
+                socket_options=socket_options,
+            )
+
+        _check_cancelled(scope.cancel_event)
+        import httpcore
+        from httpcore._backends.sync import SyncBackend, SyncStream
+
+        if type(self._inner) is SyncBackend:
+            try:
+                sock = _cancellable_connect_tcp(
+                    host,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                    cancel_event=scope.cancel_event,
+                )
+            except TimeoutError as exc:
+                raise httpcore.ConnectTimeout(exc) from exc
+            except OSError as exc:
+                raise httpcore.ConnectError(exc) from exc
+            return _TrackedNetworkStream(SyncStream(sock), scope.tracker)
+
+        stream = self._inner.connect_tcp(
+            host,
+            port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+        return _TrackedNetworkStream(stream, scope.tracker)
 
     def connect_unix_socket(self, *args: Any, **kwargs: Any) -> Any:
-        _check_cancelled(self._cancel_event)
+        scope = _ACTIVE_CANCEL_SCOPE.get()
+        if scope is None:
+            return self._inner.connect_unix_socket(*args, **kwargs)
+        _check_cancelled(scope.cancel_event)
         stream = self._inner.connect_unix_socket(*args, **kwargs)
-        return _TrackedNetworkStream(stream, self._tracker)
+        return _TrackedNetworkStream(stream, scope.tracker)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -549,27 +715,45 @@ def _cancellable_http(
     client: httpx.Client,
     cancel_event: threading.Event | None,
 ) -> Iterator[None]:
-    """Abort in-flight HTTP/TLS/proxy I/O on *client* promptly when *cancel_event* fires."""
+    """Abort in-flight DNS/TCP/TLS/proxy/HTTP I/O on *client* promptly on cancel."""
     if cancel_event is None:
         yield
         return
     _check_cancelled(cancel_event)
-    tracker = _StreamTracker()
-    wrapped_pools: list[tuple[Any, Any]] = []
-    for pool in _iter_client_pools(client):
-        orig_backend = getattr(pool, "_network_backend", None)
-        if orig_backend is not None:
-            pool._network_backend = _TrackingNetworkBackend(orig_backend, tracker, cancel_event)
-            wrapped_pools.append((pool, orig_backend))
+    existing = _ACTIVE_CANCEL_SCOPE.get()
+    if existing is not None and existing.cancel_event is cancel_event:
+        try:
+            yield
+        except (httpx.HTTPError, OSError):
+            _check_cancelled(cancel_event)
+            raise
+        return
 
+    scope = _CancelScope(cancel_event=cancel_event, tracker=_StreamTracker())
+    wrapped_pools: list[tuple[Any, _CancellableNetworkBackend]] = []
+    with _POOL_WRAP_LOCK:
+        for pool in _iter_client_pools(client):
+            backend = getattr(pool, "_network_backend", None)
+            if backend is None:
+                continue
+            if not isinstance(backend, _CancellableNetworkBackend):
+                backend = _CancellableNetworkBackend(backend)
+                pool._network_backend = backend
+            backend._refcount += 1
+            wrapped_pools.append((pool, backend))
+
+    token = _ACTIVE_CANCEL_SCOPE.set(scope)
     done = threading.Event()
 
     def _watch() -> None:
         while not done.is_set():
-            if cancel_event.wait(0.1):
-                tracker.abort_all()
-                _abort_httpx_client(client)
-                done.wait(0.1)
+            if cancel_event.wait(0.05):
+                scope.tracker.abort_all()
+                with _POOL_WRAP_LOCK:
+                    exclusive = all(b._refcount <= 1 for _, b in wrapped_pools)
+                if exclusive:
+                    _abort_httpx_client(client)
+                done.wait(0.05)
 
     watcher = threading.Thread(target=_watch, name="quicksand-http-cancel", daemon=True)
     watcher.start()
@@ -581,8 +765,12 @@ def _cancellable_http(
     finally:
         done.set()
         watcher.join(timeout=1.0)
-        for pool, orig_backend in wrapped_pools:
-            pool._network_backend = orig_backend
+        _ACTIVE_CANCEL_SCOPE.reset(token)
+        with _POOL_WRAP_LOCK:
+            for pool, backend in wrapped_pools:
+                backend._refcount -= 1
+                if backend._refcount <= 0 and getattr(pool, "_network_backend", None) is backend:
+                    pool._network_backend = backend._inner
 
 
 def _is_local_registry(registry: str) -> bool:

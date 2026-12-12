@@ -530,7 +530,8 @@ def cmd(args: argparse.Namespace) -> int:
     try:
         return asyncio.run(_cmd_async(args))
     except KeyboardInterrupt:
-        print("\nInterrupted.", file=sys.stderr)
+        with contextlib.suppress(BrokenPipeError, OSError):
+            print("\nInterrupted.", file=sys.stderr, flush=True)
         return 130
     except BrokenPipeError:
         _silence_broken_stream(sys.stdout)
@@ -670,6 +671,7 @@ async def _cmd_async(args: argparse.Namespace) -> int:
 
     try:
         if command_args:
+            interrupted = False
             try:
                 await sb.start()
                 started = True
@@ -682,23 +684,40 @@ async def _cmd_async(args: argparse.Namespace) -> int:
                     timeout=timeout,
                     sigterm=sigterm,
                 )
+            except (KeyboardInterrupt, asyncio.CancelledError, _TerminatedError):
+                interrupted = True
+                raise
             finally:
                 try:
-                    if started and args.output and not sigterm.terminated:
-                        _safe_print(f"Saving as: {args.output}...", file=sys.stderr)
+                    if started and args.output and not sigterm.terminated and not interrupted:
+                        _safe_print(
+                            f"Saving as: {args.output}...",
+                            file=sys.stderr,
+                            sigterm=sigterm,
+                        )
                         await sb.save(args.output)
-                        _safe_print(f"Saved: {args.output}", file=sys.stderr)
+                        _safe_print(
+                            f"Saved: {args.output}",
+                            file=sys.stderr,
+                            sigterm=sigterm,
+                        )
                 finally:
                     await sb.stop()
 
         # Start sandbox and run interactive shell
         label = image
         broken_pipe = False
-        print(f"Starting {label} sandbox...", flush=True)
+        interrupted = False
+        if not _safe_print(f"Starting {label} sandbox...", sigterm=sigterm):
+            broken_pipe = True
         try:
             await sb.start()
             started = True
-            print("Welcome to quicksand! Type 'exit' to quit.\n", flush=True)
+            if not _safe_print(
+                "Welcome to quicksand! Type 'exit' to quit.\n",
+                sigterm=sigterm,
+            ):
+                broken_pipe = True
             if not await _run_interactive_shell(
                 sb,
                 cwd=args.workdir,
@@ -708,16 +727,23 @@ async def _cmd_async(args: argparse.Namespace) -> int:
                 sigterm=sigterm,
             ):
                 broken_pipe = True
+        except (KeyboardInterrupt, asyncio.CancelledError, _TerminatedError):
+            interrupted = True
+            raise
         finally:
             try:
-                if started and args.output and not sigterm.terminated:
-                    if not _safe_print(f"\nSaving as: {args.output}..."):
+                if started and args.output and not sigterm.terminated and not interrupted:
+                    if not _safe_print(f"\nSaving as: {args.output}...", sigterm=sigterm):
                         broken_pipe = True
                     await sb.save(args.output)
-                    if not _safe_print(f"Saved: {args.output}"):
+                    if not _safe_print(f"Saved: {args.output}", sigterm=sigterm):
                         broken_pipe = True
             finally:
-                if not sigterm.terminated and not _safe_print("\nStopping sandbox..."):
+                if (
+                    not sigterm.terminated
+                    and not interrupted
+                    and not _safe_print("\nStopping sandbox...", sigterm=sigterm)
+                ):
                     broken_pipe = True
                 await sb.stop()
 
@@ -736,14 +762,17 @@ async def _cmd_async(args: argparse.Namespace) -> int:
             signal.signal(signal.SIGTERM, prev_sigterm)
 
 
-def _safe_print(*values: object, file: TextIO | None = None) -> bool:
-    """Print and flush a status line, silencing BrokenPipeError so teardown runs."""
+def _safe_print(
+    *values: object,
+    file: TextIO | None = None,
+    sigterm: _SigtermState | None = None,
+) -> bool:
+    """Print and flush a status line, handling BrokenPipeError and SIGTERM/SIGINT."""
     target = file if file is not None else sys.stdout
     try:
-        print(*values, file=target, flush=True)
+        _write_output(target, " ".join(str(v) for v in values) + "\n", sigterm=sigterm)
         return True
     except BrokenPipeError:
-        _silence_broken_stream(target)
         return False
 
 
@@ -976,7 +1005,7 @@ async def _run_interactive_shell(
             _silence_broken_stream(sys.stdout)
             return False
         except KeyboardInterrupt:
-            if not _safe_print("^C"):
+            if not _safe_print("^C", sigterm=sigterm):
                 return False
             continue
 

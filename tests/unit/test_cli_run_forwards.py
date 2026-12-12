@@ -1044,6 +1044,78 @@ def test_signal_while_blocked_on_full_stdout_pipe_stops_sandbox_and_exits(
         proc.stderr.close()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX full stderr status pipe test")
+def test_sigterm_while_blocked_on_full_stderr_save_status_runs_stop():
+    import os
+    import select
+    import signal
+    import subprocess
+    import time
+
+    repo_root = Path(__file__).parents[2]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [
+            str(repo_root / "packages" / "quicksand"),
+            str(repo_root / "packages" / "quicksand-core"),
+        ]
+    )
+    # Fill stderr before the one-shot command finishes so "Saving as: ..." blocks.
+    script = (
+        "import argparse, os, sys\n"
+        "from quicksand.cli.run import _add_arguments, cmd\n"
+        "from quicksand_core._types import ExecuteResult\n"
+        "import quicksand_core\n"
+        "class FakeSB:\n"
+        "    def __init__(self, **kw): pass\n"
+        "    async def start(self): pass\n"
+        "    async def execute(self, command, **kw):\n"
+        "        os.set_blocking(2, False)\n"
+        "        try:\n"
+        "            while True:\n"
+        "                os.write(2, b'e' * 4096)\n"
+        "        except BlockingIOError:\n"
+        "            pass\n"
+        "        os.set_blocking(2, True)\n"
+        "        sys.stdout.write('READY\\n')\n"
+        "        sys.stdout.flush()\n"
+        "        return ExecuteResult(stdout='', stderr='', exit_code=0)\n"
+        "    async def save(self, path): pass\n"
+        "    async def stop(self):\n"
+        "        sys.stdout.write('STOPPED\\n')\n"
+        "        sys.stdout.flush()\n"
+        "quicksand_core.Sandbox = FakeSB\n"
+        "p = argparse.ArgumentParser()\n"
+        "_add_arguments(p)\n"
+        "sys.exit(cmd(p.parse_args(['-o', 'out.qs', 'alpine:3.23', 'cmd'])))\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+    try:
+        ready, _, _ = select.select([proc.stdout], [], [], 5.0)
+        assert ready, "timed out waiting for child READY"
+        assert proc.stdout.readline() == b"READY\n"
+        time.sleep(0.15)
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=5.0)
+        out = proc.stdout.read().decode("utf-8", errors="replace")
+        assert rc == 143, f"expected 143, got {rc}; stdout={out!r}"
+        assert "STOPPED\n" in out
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+        proc.stderr.close()
+
+
 def test_run_command_broken_pipe_exits_quietly_and_stops_sandbox(monkeypatch, capsys):
     stopped = False
 

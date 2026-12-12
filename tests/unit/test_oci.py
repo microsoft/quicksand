@@ -847,3 +847,168 @@ class TestOciRegistryClientAndPull:
             assert closed_responses == [True]
         finally:
             raw_client.close()
+
+    def test_cancellable_http_nested_tls_overlapping_shared_client_and_stalled_dns(self) -> None:
+        import socket
+        import threading
+        import time
+
+        from quicksand_core.qemu.oci import PullCancelledError, _cancellable_http
+
+        # 1. Nested _cancellable_http (same and distinct events) does not raise TypeError on TLS.
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        accepted = threading.Event()
+        release = threading.Event()
+
+        def _serve_stall() -> None:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            accepted.set()
+            try:
+                conn.recv(4096)
+                release.wait(10.0)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+        th = threading.Thread(target=_serve_stall, daemon=True)
+        th.start()
+        outer_cancel = threading.Event()
+        inner_cancel = threading.Event()
+        canceller = threading.Thread(
+            target=lambda: (accepted.wait(2.0), time.sleep(0.1), inner_cancel.set()),
+            daemon=True,
+        )
+        canceller.start()
+        t0 = time.monotonic()
+        try:
+            with (
+                httpx.Client(timeout=10.0) as raw_client,
+                _cancellable_http(raw_client, outer_cancel),
+                pytest.raises(PullCancelledError),
+                _cancellable_http(raw_client, inner_cancel),
+            ):
+                raw_client.get(f"https://127.0.0.1:{port}/v2/")
+            assert time.monotonic() - t0 < 3.0
+        finally:
+            release.set()
+            srv.close()
+            th.join(timeout=2.0)
+            canceller.join(timeout=2.0)
+
+        # 2. Overlapping out-of-order scopes on a shared client do not leave it cancelled.
+        srv2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv2.bind(("127.0.0.1", 0))
+        srv2.listen(2)
+        port2 = srv2.getsockname()[1]
+
+        def _serve_ok() -> None:
+            try:
+                conn, _ = srv2.accept()
+            except OSError:
+                return
+            try:
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            finally:
+                conn.close()
+
+        ok_thread = threading.Thread(target=_serve_ok, daemon=True)
+        ok_thread.start()
+        try:
+            with httpx.Client(timeout=5.0) as shared:
+                ev1 = threading.Event()
+                ev2 = threading.Event()
+                cm1 = _cancellable_http(shared, ev1)
+                cm2 = _cancellable_http(shared, ev2)
+                cm1.__enter__()
+                cm2.__enter__()
+                ev1.set()
+                cm1.__exit__(None, None, None)
+                cm2.__exit__(None, None, None)
+                resp = shared.get(f"http://127.0.0.1:{port2}/ok")
+                assert resp.status_code == 200
+                assert resp.text == "ok"
+        finally:
+            srv2.close()
+            ok_thread.join(timeout=2.0)
+
+        # 3. Stalled DNS lookup aborts promptly on cancel.
+        dns_started = threading.Event()
+        dns_release = threading.Event()
+
+        def _slow_getaddrinfo(*_args, **_kwargs):
+            dns_started.set()
+            dns_release.wait(10.0)
+            raise socket.gaierror("stalled")
+
+        dns_cancel = threading.Event()
+        dns_canceller = threading.Thread(
+            target=lambda: (dns_started.wait(2.0), time.sleep(0.05), dns_cancel.set()),
+            daemon=True,
+        )
+        dns_canceller.start()
+        t0 = time.monotonic()
+        try:
+            with (
+                patch("quicksand_core.qemu.oci.socket.getaddrinfo", side_effect=_slow_getaddrinfo),
+                httpx.Client(timeout=10.0) as raw_client,
+                pytest.raises(PullCancelledError),
+                _cancellable_http(raw_client, dns_cancel),
+            ):
+                raw_client.get("http://stalled.invalid/v2/")
+            assert time.monotonic() - t0 < 2.0
+        finally:
+            dns_release.set()
+            dns_canceller.join(timeout=2.0)
+
+        # 4. Stalled non-blocking TCP connect aborts promptly on cancel.
+        import errno as _errno
+
+        connect_started = threading.Event()
+
+        class _StalledSocket:
+            def __init__(self, *_a, **_kw) -> None:
+                self.closed = False
+
+            def setsockopt(self, *_a, **_kw) -> None:
+                pass
+
+            def setblocking(self, *_a, **_kw) -> None:
+                pass
+
+            def connect_ex(self, _addr) -> int:
+                connect_started.set()
+                return _errno.EINPROGRESS
+
+            def close(self) -> None:
+                self.closed = True
+
+        tcp_cancel = threading.Event()
+        tcp_canceller = threading.Thread(
+            target=lambda: (connect_started.wait(2.0), time.sleep(0.05), tcp_cancel.set()),
+            daemon=True,
+        )
+        tcp_canceller.start()
+        t0 = time.monotonic()
+        try:
+            with (
+                patch("quicksand_core.qemu.oci.socket.socket", _StalledSocket),
+                patch(
+                    "quicksand_core.qemu.oci.select.select",
+                    side_effect=lambda _r, _w, _x, timeout: (time.sleep(timeout), ([], [], []))[1],
+                ),
+                httpx.Client(timeout=10.0) as tcp_client,
+                pytest.raises(PullCancelledError),
+                _cancellable_http(tcp_client, tcp_cancel),
+            ):
+                tcp_client.get("http://127.0.0.1:9/v2/")
+            assert time.monotonic() - t0 < 2.0
+        finally:
+            tcp_canceller.join(timeout=2.0)

@@ -1317,7 +1317,7 @@ class TestPlatformFixes:
         class _Captured(Exception):
             pass
 
-        def _capture_popen(recorded: list[bool]):
+        def _capture_popen(recorded: list[bool | None]):
             def _popen(*_args, **kwargs):
                 recorded.append(kwargs.get("start_new_session"))
                 raise _Captured
@@ -1325,7 +1325,7 @@ class TestPlatformFixes:
             return _popen
 
         # 1. VMProcessManager.start
-        pm_sessions: list[bool] = []
+        pm_sessions: list[bool | None] = []
         pm = VMProcessManager()
         with (
             patch(
@@ -1342,7 +1342,7 @@ class TestPlatformFixes:
         assert pm_sessions == [expected_session]
 
         # 2. NetStackProcess.start
-        net_sessions: list[bool] = []
+        net_sessions: list[bool | None] = []
         netstack = NetStackProcess(tmp_path, binary_path=tmp_path / "quicksand-net")
         with (
             patch(
@@ -1355,7 +1355,7 @@ class TestPlatformFixes:
         assert net_sessions == [expected_session]
 
         # 3. QuicksandSMBUnixServer.start
-        smb_sessions: list[bool] = []
+        smb_sessions: list[bool | None] = []
         smb = QuicksandSMBUnixServer()
         with (
             patch(
@@ -1400,3 +1400,38 @@ class TestPlatformFixes:
         assert seen_event == [sb._launch_cancelled]
         assert sb._launch_cancelled.is_set()
         assert sb._starting is False
+
+    @pytest.mark.asyncio
+    async def test_sandbox_user_execute_omits_capture_output_by_default(self):
+        """SandboxUser.execute() stays compatible with legacy Sandbox.execute() overrides."""
+        from typing import Any, cast
+
+        from quicksand_core._types import ExecuteResult
+        from quicksand_core.sandbox._execution import SandboxUser
+
+        seen: list[dict[str, object]] = []
+
+        class _LegacySandbox:
+            async def execute(
+                self,
+                command,
+                timeout=30,
+                cwd=None,
+                shell="",
+                on_stdout=None,
+                on_stderr=None,
+                exclusive=False,
+                user=None,
+                *,
+                stdin=None,
+                env=None,
+            ):
+                seen.append({"command": command, "user": user})
+                return ExecuteResult(stdout="ok", stderr="", exit_code=0)
+
+        user = SandboxUser(
+            cast(Any, _LegacySandbox()), name="alice", uid=1000, gid=1000, home="/home/alice"
+        )
+        res = await user.execute("echo hi")
+        assert res.stdout == "ok"
+        assert seen == [{"command": "echo hi", "user": "alice"}]

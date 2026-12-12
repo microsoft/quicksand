@@ -252,6 +252,19 @@ class SandboxUser:
         capture_output: bool = True,
     ) -> ExecuteResult:
         """Execute a command as this user. See :meth:`Sandbox.execute`."""
+        if capture_output:
+            return await self._sandbox.execute(
+                command,
+                timeout=timeout,
+                cwd=cwd,
+                shell=shell,
+                on_stdout=on_stdout,
+                on_stderr=on_stderr,
+                exclusive=exclusive,
+                user=self.name,
+                stdin=stdin,
+                env=env,
+            )
         return await self._sandbox.execute(
             command,
             timeout=timeout,
@@ -263,7 +276,7 @@ class SandboxUser:
             user=self.name,
             stdin=stdin,
             env=env,
-            capture_output=capture_output,
+            capture_output=False,
         )
 
     def __repr__(self) -> str:
