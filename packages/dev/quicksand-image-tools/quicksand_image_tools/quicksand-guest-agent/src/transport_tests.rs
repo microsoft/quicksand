@@ -1341,6 +1341,53 @@ async fn http_and_serial_execute_apply_env() {
     serial.disconnect().await;
 }
 
+fn is_process_alive(pid: i32) -> bool {
+    if unsafe { libc::kill(pid, 0) } < 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some((_, rest)) = stat.rsplit_once(')') {
+                if let Some(state) = rest.trim_start().chars().next() {
+                    return !matches!(state, 'Z' | 'X');
+                }
+            }
+        } else {
+            return false;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if let Ok(output) = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+        {
+            let state = String::from_utf8_lossy(&output.stdout);
+            let trimmed = state.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('Z') {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+async fn assert_process_exited(pid: i32, desc: &str) {
+    let exited = timeout(Duration::from_secs(2), async {
+        while is_process_alive(pid) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    if exited.is_err() {
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+        panic!("{desc} (pid {pid})");
+    }
+}
+
 #[tokio::test]
 async fn non_stdin_timeout_kills_process_group_and_releases_exclusivity() {
     let app_state = state();
@@ -1369,9 +1416,7 @@ async fn non_stdin_timeout_kills_process_group_and_releases_exclusivity() {
         .trim()
         .parse()
         .expect("valid descendant pid");
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let alive = unsafe { libc::kill(pid, 0) } == 0;
-    assert!(!alive, "timed-out descendant pid {pid} should be killed");
+    assert_process_exited(pid, "timed-out descendant should be killed").await;
 
     // /execute_stream must also kill the timed-out child process group.
     let stream_pid_file = CommandSideEffect::new("http-stream-timeout-pid");
@@ -1411,12 +1456,7 @@ async fn non_stdin_timeout_kills_process_group_and_releases_exclusivity() {
         .trim()
         .parse()
         .expect("valid stream descendant pid");
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let alive = unsafe { libc::kill(pid, 0) } == 0;
-    assert!(
-        !alive,
-        "timed-out stream descendant pid {pid} should be killed"
-    );
+    assert_process_exited(pid, "timed-out stream descendant should be killed").await;
 }
 
 #[tokio::test]
@@ -1546,9 +1586,7 @@ async fn http_non_stdin_sse_disconnect_kills_child_and_releases_exclusivity() {
         .trim()
         .parse()
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let alive = unsafe { libc::kill(pid, 0) } == 0;
-    assert!(!alive, "disconnected stream process {pid} should be killed");
+    assert_process_exited(pid, "disconnected stream process should be killed").await;
 }
 
 #[tokio::test]
@@ -1705,7 +1743,7 @@ async fn http_non_stdin_stream_returns_promptly_for_chatty_background_job() {
         .expect("background pid");
     // Give the background loop another tick to verify it keeps running without SIGPIPE.
     tokio::time::sleep(Duration::from_millis(120)).await;
-    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    let alive = is_process_alive(pid);
     unsafe {
         libc::kill(pid, libc::SIGKILL);
     }
@@ -1759,16 +1797,9 @@ async fn http_non_stdin_stream_disconnect_during_post_exit_drain_kills_descendan
 
     // Disconnect while draining post-exit output: descendants must be killed.
     drop(output);
-    let exited = timeout(Duration::from_secs(2), async {
-        while unsafe { libc::kill(pid, 0) } == 0 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
+    assert_process_exited(
+        pid,
+        "expected background descendant to be killed on disconnect during post-exit drain",
+    )
     .await;
-    if exited.is_err() {
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-        }
-        panic!("expected background descendant pid {pid} to be killed on disconnect during post-exit drain");
-    }
 }
