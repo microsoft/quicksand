@@ -234,7 +234,8 @@ fn utf8_decoder_preserves_split_characters_and_replaces_invalid_bytes() {
 async fn output_is_incremental_without_newlines_or_utf8_corruption() {
     let (mut producer, reader) = tokio::io::duplex(32);
     let (tx, mut rx) = mpsc::channel(4);
-    let reader = tokio::spawn(async move { read_output(reader, false, &tx).await });
+    let (_exited_tx, exited_rx) = watch::channel(false);
+    let reader = tokio::spawn(async move { read_output(reader, false, &tx, exited_rx).await });
     producer.write_all(b"prompt:\xe2").await.unwrap();
     assert!(matches!(next(&mut rx).await, OutputEvent::Stdout { data } if data == "prompt:"));
     producer.write_all(b"\x82").await.unwrap();
@@ -613,17 +614,31 @@ async fn setsid_descendant_holding_stdout_does_not_hang_after_exit() {
 async fn slow_output_consumer_receives_all_output_after_exit() {
     let executions = StdinExecutions::default();
     let busy = Arc::new(AtomicBool::new(false));
-    // Write 160 KiB (> 16 * 8 KiB channel capacity, leaving >24 KiB buffered in the
-    // kernel pipe + blocked send()) so the child exits while the consumer is stalled.
-    let expected_bytes = 20 * OUTPUT_CHUNK;
-    let mut output = executions
-        .start(
-            request(&format!("head -c {expected_bytes} /dev/zero | tr '\\0' 'a'")),
-            Arc::clone(&busy),
-        )
-        .unwrap();
+    let marker = std::env::temp_dir().join(format!(
+        "quicksand-slow-consumer-{}.done",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&marker);
+    // Write 18 * OUTPUT_CHUNK (144 KiB: 16 chunks fill channel, 1 sits in pending
+    // output.send(), 1 sits unread in the kernel pipe), then touch marker and exit.
+    let expected_bytes = 18 * OUTPUT_CHUNK;
+    let cmd = format!(
+        "head -c {expected_bytes} /dev/zero | tr '\\0' 'a'; printf done > '{}'",
+        marker.display()
+    );
+    let mut output = executions.start(request(&cmd), Arc::clone(&busy)).unwrap();
     ready(&mut output).await;
-    sleep(POST_EXIT_DRAIN_GRACE + Duration::from_millis(200)).await;
+    // Wait until the child has finished writing all bytes and is exiting.
+    timeout(Duration::from_secs(3), async {
+        while !marker.exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("child should finish writing while consumer is paused");
+    let _ = std::fs::remove_file(&marker);
+    // Hold the consumer paused longer than POST_EXIT_MAX_WAIT after child exit.
+    sleep(POST_EXIT_MAX_WAIT + Duration::from_millis(150)).await;
     let (stdout, stderr, code) = finish(output).await;
     assert_eq!((stderr.as_str(), code), ("", 0));
     assert_eq!(stdout.len(), expected_bytes);

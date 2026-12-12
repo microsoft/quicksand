@@ -1611,13 +1611,22 @@ async fn http_non_stdin_stream_polls_stderr_without_stdout_starvation() {
 }
 
 #[tokio::test]
-async fn http_non_stdin_stream_returns_promptly_with_background_job_alive() {
+async fn http_non_stdin_stream_returns_promptly_and_background_job_can_write_later() {
     let app = http_router(state());
+    let marker = std::env::temp_dir().join(format!(
+        "quicksand-bg-write-{}.done",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&marker);
+    let cmd = format!(
+        "(sleep 0.6; echo late-out; echo late-err >&2; printf ok > '{}') & printf '%s' $!",
+        marker.display()
+    );
     let response = post_json(
         &app,
         "/execute_stream",
         json!({
-            "command": "sleep 30 & printf '%s' $!",
+            "command": cmd,
             "timeout": 10.0
         }),
         true,
@@ -1643,11 +1652,62 @@ async fn http_non_stdin_stream_returns_promptly_with_background_job_alive() {
         }
     }
     assert_eq!(exit_code, Some(0));
-    let pid: i32 = stdout.trim().parse().expect("background pid");
-    // Background job must still be alive after the shell exits (interactive shell semantics).
+    let _pid: i32 = stdout.trim().parse().expect("background pid");
+    // Background job writes to inherited stdout/stderr AFTER the stream completes
+    // and must not be killed by SIGPIPE/EPIPE before writing the marker file.
+    timeout(Duration::from_secs(3), async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("background job should survive writing to stdout/stderr after prompt returns");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "ok");
+    let _ = fs::remove_file(&marker);
+}
+
+#[tokio::test]
+async fn http_non_stdin_stream_returns_promptly_for_chatty_background_job() {
+    let app = http_router(state());
+    let response = post_json(
+        &app,
+        "/execute_stream",
+        json!({
+            "command": "(while :; do echo tick; sleep 0.05; done) & printf '%s\\n' $!",
+            "timeout": 10.0
+        }),
+        true,
+    )
+    .await;
+    let mut output = response.into_body().into_data_stream();
+    let mut stdout = String::new();
+    let mut exit_code = None;
+    while let Some(chunk) = timeout(Duration::from_secs(3), output.next())
+        .await
+        .expect("chatty background job should not strand stream")
+    {
+        let text = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
+        for line in text.lines() {
+            if let Some(payload) = line.strip_prefix("data: ") {
+                let value: Value = serde_json::from_str(payload).unwrap();
+                match value["stream"].as_str() {
+                    Some("stdout") => stdout.push_str(value["data"].as_str().unwrap()),
+                    Some("exit") => exit_code = value["exit_code"].as_i64(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert_eq!(exit_code, Some(0));
+    let pid: i32 = stdout
+        .lines()
+        .find_map(|line| line.trim().parse::<i32>().ok())
+        .expect("background pid");
+    // Give the background loop another tick to verify it keeps running without SIGPIPE.
+    tokio::time::sleep(Duration::from_millis(120)).await;
     let alive = unsafe { libc::kill(pid, 0) } == 0;
     unsafe {
         libc::kill(pid, libc::SIGKILL);
     }
-    assert!(alive, "expected background job pid {pid} to stay alive");
+    assert!(alive, "expected chatty background job pid {pid} to keep running");
 }

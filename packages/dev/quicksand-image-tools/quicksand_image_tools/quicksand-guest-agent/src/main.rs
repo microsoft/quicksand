@@ -1174,6 +1174,8 @@ async fn run_command_stream(
     let mut stderr_done = false;
     let mut exit_code: Option<i32> = None;
     let mut idle_drain_deadline: Option<Instant> = None;
+    let mut post_exit_wait = Duration::ZERO;
+    let mut post_exit_bytes: usize = 0;
 
     enum StreamOutcome {
         Completed(i32),
@@ -1225,6 +1227,41 @@ async fn run_command_stream(
             };
         }
 
+        if let Some(code) = exit_code {
+            if post_exit_bytes >= stdin_execution::POST_EXIT_MAX_DRAIN_BYTES
+                || post_exit_wait >= stdin_execution::POST_EXIT_MAX_WAIT
+            {
+                if !stdout_done {
+                    let tail = stdout_decoder.decode(&[], true);
+                    if !tail.is_empty() {
+                        if let Some(early) =
+                            send_before_deadline(&tx, StreamEvent::Stdout(tail), deadline).await
+                        {
+                            break early;
+                        }
+                    }
+                }
+                if !stderr_done {
+                    let tail = stderr_decoder.decode(&[], true);
+                    if !tail.is_empty() {
+                        if let Some(early) =
+                            send_before_deadline(&tx, StreamEvent::Stderr(tail), deadline).await
+                        {
+                            break early;
+                        }
+                    }
+                }
+                break StreamOutcome::Completed(code);
+            }
+        }
+
+        let select_wait_start = exit_code.map(|_| Instant::now());
+        let effective_idle_deadline = idle_drain_deadline.map(|d| {
+            let max_at = Instant::now()
+                + stdin_execution::POST_EXIT_MAX_WAIT.saturating_sub(post_exit_wait);
+            d.min(max_at)
+        });
+
         // Unbiased select ensures continuous stdout cannot starve stderr;
         // disconnect and deadline are also checked at the top of each iteration.
         tokio::select! {
@@ -1236,61 +1273,68 @@ async fn run_command_stream(
                     Err(_) => -1,
                 });
                 // Leave background children alive (for interactive shells), but
-                // bound idle post-exit waits so inherited pipes don't strand the prompt.
+                // bound post-exit pipe waits so inherited pipes don't strand the prompt.
                 idle_drain_deadline = Some(Instant::now() + stdin_execution::POST_EXIT_DRAIN_GRACE);
             }
-            _ = async { sleep_until(idle_drain_deadline.expect("idle drain deadline set")).await }, if idle_drain_deadline.is_some() => {
+            _ = async { sleep_until(effective_idle_deadline.expect("idle drain deadline set")).await }, if effective_idle_deadline.is_some() => {
+                if let Some(start) = select_wait_start {
+                    post_exit_wait += start.elapsed();
+                }
                 // Drain any immediately-ready pipe bytes before completing so
                 // scheduling jitter cannot drop buffered output on slow consumers.
-                if !stdout_done {
-                    if let Ok(read_res) = tokio::time::timeout(Duration::ZERO, stdout_pipe.read(&mut stdout_buf)).await {
-                        match read_res {
-                            Ok(0) => {
-                                let tail = stdout_decoder.decode(&[], true);
-                                if !tail.is_empty() {
-                                    if let Some(early) = send_before_deadline(&tx, StreamEvent::Stdout(tail), deadline).await {
-                                        break early;
+                if post_exit_bytes < stdin_execution::POST_EXIT_MAX_DRAIN_BYTES {
+                    if !stdout_done {
+                        if let Ok(read_res) = tokio::time::timeout(Duration::ZERO, stdout_pipe.read(&mut stdout_buf)).await {
+                            match read_res {
+                                Ok(0) => {
+                                    let tail = stdout_decoder.decode(&[], true);
+                                    if !tail.is_empty() {
+                                        if let Some(early) = send_before_deadline(&tx, StreamEvent::Stdout(tail), deadline).await {
+                                            break early;
+                                        }
                                     }
+                                    stdout_done = true;
                                 }
-                                stdout_done = true;
-                            }
-                            Ok(n) => {
-                                let text = stdout_decoder.decode(&stdout_buf[..n], false);
-                                if !text.is_empty() {
-                                    if let Some(early) = send_before_deadline(&tx, StreamEvent::Stdout(text), deadline).await {
-                                        break early;
+                                Ok(n) => {
+                                    post_exit_bytes += n;
+                                    let text = stdout_decoder.decode(&stdout_buf[..n], false);
+                                    if !text.is_empty() {
+                                        if let Some(early) = send_before_deadline(&tx, StreamEvent::Stdout(text), deadline).await {
+                                            break early;
+                                        }
                                     }
+                                    idle_drain_deadline = Some(Instant::now() + stdin_execution::POST_EXIT_DRAIN_GRACE);
+                                    continue;
                                 }
-                                idle_drain_deadline = Some(Instant::now() + stdin_execution::POST_EXIT_DRAIN_GRACE);
-                                continue;
+                                Err(_) => stdout_done = true,
                             }
-                            Err(_) => stdout_done = true,
                         }
                     }
-                }
-                if !stderr_done {
-                    if let Ok(read_res) = tokio::time::timeout(Duration::ZERO, stderr_pipe.read(&mut stderr_buf)).await {
-                        match read_res {
-                            Ok(0) => {
-                                let tail = stderr_decoder.decode(&[], true);
-                                if !tail.is_empty() {
-                                    if let Some(early) = send_before_deadline(&tx, StreamEvent::Stderr(tail), deadline).await {
-                                        break early;
+                    if !stderr_done {
+                        if let Ok(read_res) = tokio::time::timeout(Duration::ZERO, stderr_pipe.read(&mut stderr_buf)).await {
+                            match read_res {
+                                Ok(0) => {
+                                    let tail = stderr_decoder.decode(&[], true);
+                                    if !tail.is_empty() {
+                                        if let Some(early) = send_before_deadline(&tx, StreamEvent::Stderr(tail), deadline).await {
+                                            break early;
+                                        }
                                     }
+                                    stderr_done = true;
                                 }
-                                stderr_done = true;
-                            }
-                            Ok(n) => {
-                                let text = stderr_decoder.decode(&stderr_buf[..n], false);
-                                if !text.is_empty() {
-                                    if let Some(early) = send_before_deadline(&tx, StreamEvent::Stderr(text), deadline).await {
-                                        break early;
+                                Ok(n) => {
+                                    post_exit_bytes += n;
+                                    let text = stderr_decoder.decode(&stderr_buf[..n], false);
+                                    if !text.is_empty() {
+                                        if let Some(early) = send_before_deadline(&tx, StreamEvent::Stderr(text), deadline).await {
+                                            break early;
+                                        }
                                     }
+                                    idle_drain_deadline = Some(Instant::now() + stdin_execution::POST_EXIT_DRAIN_GRACE);
+                                    continue;
                                 }
-                                idle_drain_deadline = Some(Instant::now() + stdin_execution::POST_EXIT_DRAIN_GRACE);
-                                continue;
+                                Err(_) => stderr_done = true,
                             }
-                            Err(_) => stderr_done = true,
                         }
                     }
                 }
@@ -1313,6 +1357,9 @@ async fn run_command_stream(
                 break StreamOutcome::Completed(exit_code.expect("exit code set with idle deadline"));
             }
             read_res = stdout_pipe.read(&mut stdout_buf), if !stdout_done => {
+                if let Some(start) = select_wait_start {
+                    post_exit_wait += start.elapsed();
+                }
                 match read_res {
                     Ok(0) => {
                         let tail = stdout_decoder.decode(&[], true);
@@ -1324,6 +1371,9 @@ async fn run_command_stream(
                         stdout_done = true;
                     }
                     Ok(n) => {
+                        if exit_code.is_some() {
+                            post_exit_bytes += n;
+                        }
                         let text = stdout_decoder.decode(&stdout_buf[..n], false);
                         if !text.is_empty() {
                             if let Some(early) = send_before_deadline(&tx, StreamEvent::Stdout(text), deadline).await {
@@ -1338,6 +1388,9 @@ async fn run_command_stream(
                 }
             }
             read_res = stderr_pipe.read(&mut stderr_buf), if !stderr_done => {
+                if let Some(start) = select_wait_start {
+                    post_exit_wait += start.elapsed();
+                }
                 match read_res {
                     Ok(0) => {
                         let tail = stderr_decoder.decode(&[], true);
@@ -1349,6 +1402,9 @@ async fn run_command_stream(
                         stderr_done = true;
                     }
                     Ok(n) => {
+                        if exit_code.is_some() {
+                            post_exit_bytes += n;
+                        }
                         let text = stderr_decoder.decode(&stderr_buf[..n], false);
                         if !text.is_empty() {
                             if let Some(early) = send_before_deadline(&tx, StreamEvent::Stderr(text), deadline).await {
@@ -1369,6 +1425,18 @@ async fn run_command_stream(
         StreamOutcome::Completed(exit_code) => {
             kill_guard.disarm();
             drop(exclusive_guard);
+            // Keep open pipes draining until EOF so background jobs that write
+            // later (e.g. `python3 -m http.server &`) do not hit SIGPIPE/EPIPE.
+            if !stdout_done {
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut stdout_pipe, &mut tokio::io::sink()).await;
+                });
+            }
+            if !stderr_done {
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut stderr_pipe, &mut tokio::io::sink()).await;
+                });
+            }
             let _ = tx.send(StreamEvent::Exit(exit_code)).await;
         }
         StreamOutcome::TimedOut => {

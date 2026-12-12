@@ -21,6 +21,8 @@ pub const MAX_STDIN_CHUNK: usize = 65_536;
 const MAX_ENCODED_CHUNK: usize = MAX_STDIN_CHUNK.div_ceil(3) * 4;
 const OUTPUT_CHUNK: usize = 8192;
 pub(crate) const POST_EXIT_DRAIN_GRACE: Duration = Duration::from_millis(250);
+pub(crate) const POST_EXIT_MAX_WAIT: Duration = Duration::from_millis(500);
+pub(crate) const POST_EXIT_MAX_DRAIN_BYTES: usize = 256 * 1024;
 
 #[derive(Debug)]
 pub enum RequestError {
@@ -652,15 +654,28 @@ async fn read_output(
 ) -> Result<(), String> {
     let mut buffer = [0; OUTPUT_CHUNK];
     let mut decoder = Utf8Decoder::default();
+    let mut post_exit_wait = Duration::ZERO;
+    let mut post_exit_bytes: usize = 0;
     loop {
         let length = if *exited.borrow_and_update() {
-            // Only time out while waiting idly on an empty pipe after exit;
-            // output.send().await below is never cut short for slow consumers.
-            match tokio::time::timeout(POST_EXIT_DRAIN_GRACE, reader.read(&mut buffer)).await {
-                Ok(result) => {
-                    result.map_err(|error| format!("Failed to read command output: {error}"))?
+            if post_exit_bytes >= POST_EXIT_MAX_DRAIN_BYTES || post_exit_wait >= POST_EXIT_MAX_WAIT {
+                0
+            } else {
+                let wait_budget = POST_EXIT_DRAIN_GRACE
+                    .min(POST_EXIT_MAX_WAIT.saturating_sub(post_exit_wait));
+                let wait_start = Instant::now();
+                // Only time out while waiting idly on the pipe after exit;
+                // output.send().await below is never cut short for slow consumers.
+                match tokio::time::timeout(wait_budget, reader.read(&mut buffer)).await {
+                    Ok(result) => {
+                        post_exit_wait += wait_start.elapsed();
+                        let n = result
+                            .map_err(|error| format!("Failed to read command output: {error}"))?;
+                        post_exit_bytes += n;
+                        n
+                    }
+                    Err(_) => 0,
                 }
-                Err(_) => 0,
             }
         } else {
             tokio::select! {
