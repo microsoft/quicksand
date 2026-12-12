@@ -23,8 +23,8 @@ import logging
 import os
 import re
 import shutil
+import socket
 import subprocess
-import sys
 import tarfile
 import tempfile
 import threading
@@ -389,6 +389,57 @@ def _parse_bearer_challenge(header: str) -> dict[str, str] | None:
     return params
 
 
+def _abort_httpx_client(client: httpx.Client) -> None:
+    """Shutdown active sockets on *client*'s httpcore pool so blocked reads wake immediately."""
+    transport = getattr(client, "_transport", None)
+    pool = getattr(transport, "_pool", None)
+    if pool is None:
+        return
+    for conn in list(getattr(pool, "_connections", ())):
+        for obj in (conn, getattr(conn, "_connection", None)):
+            if obj is None:
+                continue
+            stream = getattr(obj, "_network_stream", None)
+            if stream is None:
+                continue
+            raw_sock = getattr(stream, "_sock", None)
+            if raw_sock is not None:
+                with contextlib.suppress(OSError):
+                    raw_sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(Exception):
+                stream.close()
+
+
+@contextlib.contextmanager
+def _cancellable_http(
+    client: httpx.Client,
+    cancel_event: threading.Event | None,
+) -> Iterator[None]:
+    """Abort in-flight HTTP reads on *client* promptly when *cancel_event* fires."""
+    if cancel_event is None:
+        yield
+        return
+    _check_cancelled(cancel_event)
+    done = threading.Event()
+
+    def _watch() -> None:
+        while not done.is_set():
+            if cancel_event.wait(0.1):
+                _abort_httpx_client(client)
+                done.wait(0.1)
+
+    watcher = threading.Thread(target=_watch, name="quicksand-http-cancel", daemon=True)
+    watcher.start()
+    try:
+        yield
+    except (httpx.HTTPError, OSError):
+        _check_cancelled(cancel_event)
+        raise
+    finally:
+        done.set()
+        watcher.join(timeout=1.0)
+
+
 def _is_local_registry(registry: str) -> bool:
     host = registry.rsplit(":", 1)[0].strip("[]").lower()
     return host in ("localhost", "127.0.0.1", "::1")
@@ -431,12 +482,20 @@ class _OciRegistryClient:
         self._basic_auth = _load_docker_basic_auth(registry)
         self._token_cache: dict[tuple[str, str, str], str] = {}
         self._registry_origin = _url_origin(self._base_url())
+        self._cancel_cm: contextlib.AbstractContextManager[None] | None = None
 
     def close(self) -> None:
+        if self._cancel_cm is not None:
+            cm = self._cancel_cm
+            self._cancel_cm = None
+            cm.__exit__(None, None, None)
         if self._owns_client:
             self._client.close()
 
     def __enter__(self) -> _OciRegistryClient:
+        if self._cancel_event is not None:
+            self._cancel_cm = _cancellable_http(self._client, self._cancel_event)
+            self._cancel_cm.__enter__()
         return self
 
     def __exit__(self, *_: object) -> None:
@@ -572,7 +631,12 @@ class _OciRegistryClient:
                 if "Authorization" not in current_headers:
                     req.headers.pop("authorization", None)
                 send_kwargs["auth"] = None
-            resp = self._client.send(req, **send_kwargs)
+            try:
+                resp = self._client.send(req, **send_kwargs)
+            except (httpx.HTTPError, OSError):
+                _check_cancelled(self._cancel_event)
+                raise
+            _check_cancelled(self._cancel_event)
             if resp.status_code not in (301, 302, 303, 307, 308):
                 return resp
             location = resp.headers.get("location")
@@ -626,7 +690,7 @@ class _OciRegistryClient:
             try:
                 resp.raise_for_status()
                 buf = bytearray()
-                for chunk in resp.iter_bytes():
+                for chunk in resp.iter_bytes(chunk_size=65536):
                     _check_cancelled(self._cancel_event)
                     buf.extend(chunk)
                     if len(buf) > _MAX_MANIFEST_BYTES:
@@ -634,9 +698,13 @@ class _OciRegistryClient:
                             f"OCI manifest for {repository}:{reference} exceeded "
                             f"{_MAX_MANIFEST_BYTES} bytes"
                         )
+                _check_cancelled(self._cancel_event)
                 raw = bytes(buf)
                 header_digest = resp.headers.get("docker-content-digest", "").strip()
                 media_type = resp.headers.get("content-type", "").split(";", 1)[0].strip()
+            except (httpx.HTTPError, OSError):
+                _check_cancelled(self._cancel_event)
+                raise
             finally:
                 resp.close()
 
@@ -758,10 +826,14 @@ class _OciRegistryClient:
             try:
                 resp.raise_for_status()
                 with tmp.open("wb") as fh:
-                    for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
+                    for chunk in resp.iter_bytes(chunk_size=65536):
                         _check_cancelled(self._cancel_event)
                         hasher.update(chunk)
                         fh.write(chunk)
+                _check_cancelled(self._cancel_event)
+            except (httpx.HTTPError, OSError):
+                _check_cancelled(self._cancel_event)
+                raise
             finally:
                 resp.close()
 
@@ -1184,7 +1256,7 @@ def _run_cancellable_subprocess(
     env: dict[str, str] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run *cmd* with DEVNULL stdin and POSIX session isolation, honouring *cancel_event*."""
+    """Run *cmd* with DEVNULL stdin, honouring *cancel_event* and *timeout*."""
     _check_cancelled(cancel_event)
     proc = subprocess.Popen(
         cmd,
@@ -1194,7 +1266,6 @@ def _run_cancellable_subprocess(
         text=True,
         env=env,
         creationflags=NO_WINDOW_CREATIONFLAGS,
-        start_new_session=(sys.platform != "win32"),
     )
     deadline = (time.monotonic() + timeout) if timeout is not None else None
     poll_interval = 0.2

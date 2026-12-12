@@ -1516,3 +1516,62 @@ async fn http_non_stdin_sse_disconnect_kills_child_and_releases_exclusivity() {
     let alive = unsafe { libc::kill(pid, 0) } == 0;
     assert!(!alive, "disconnected stream process {pid} should be killed");
 }
+
+#[tokio::test]
+async fn http_non_stdin_backpressured_timeout_releases_exclusivity_before_drain() {
+    let app_state = state();
+    let app = http_router(app_state.clone());
+
+    let response = post_json(
+        &app,
+        "/execute_stream",
+        json!({
+            "command": "yes 1234567890123456789012345678901234567890",
+            "timeout": 0.25,
+            "exclusive": true
+        }),
+        true,
+    )
+    .await;
+    // Hold the response stream open without draining so the 64-item channel fills.
+    let _undrained_body = response.into_body();
+    wait_until_idle(&app_state.exclusive_busy).await;
+}
+
+#[tokio::test]
+async fn http_non_stdin_stream_polls_stderr_without_stdout_starvation() {
+    let app = http_router(state());
+    let response = post_json(
+        &app,
+        "/execute_stream",
+        json!({
+            "command": "(yes out_line_0123456789 >&1) & p=$!; sleep 0.05; echo ERR_MARKER >&2; sleep 0.1; kill $p 2>/dev/null || true; wait $p 2>/dev/null || true",
+            "timeout": 5.0
+        }),
+        true,
+    )
+    .await;
+    let mut output = response.into_body().into_data_stream();
+    let mut saw_stderr_before_exit = false;
+    let mut saw_exit = false;
+    while let Some(chunk) = timeout(Duration::from_secs(5), output.next())
+        .await
+        .expect("stream should finish without starving")
+    {
+        let text = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
+        for line in text.lines() {
+            if let Some(payload) = line.strip_prefix("data: ") {
+                let value: Value = serde_json::from_str(payload).unwrap();
+                match value["stream"].as_str() {
+                    Some("stderr") if value["data"].as_str().unwrap_or("").contains("ERR_MARKER") => {
+                        saw_stderr_before_exit = true;
+                    }
+                    Some("exit") => saw_exit = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(saw_stderr_before_exit, "expected stderr marker while stdout was active");
+    assert!(saw_exit, "expected exit event");
+}

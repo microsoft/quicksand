@@ -33,15 +33,16 @@ _AUTO_STDIN: Any = object()
 
 
 class _TerminatedError(BaseException):
-    """Raised from blocking prompt input when SIGTERM arrives."""
+    """Raised from blocking prompt input or stdio writes when SIGTERM arrives."""
 
 
 class _SigtermState:
-    """Shared SIGTERM state across async execution and blocking prompt input."""
+    """Shared SIGTERM state across async execution and blocking stdio calls."""
 
     def __init__(self) -> None:
         self.terminated = False
         self.in_prompt = False
+        self.in_blocking_io = False
         self.cancel_handle: asyncio.Handle | None = None
 
     def cancel_pending(self) -> None:
@@ -659,7 +660,7 @@ async def _cmd_async(args: argparse.Namespace) -> int:
                 sigterm.terminated = True
                 if prev_sigterm is not None:
                     signal.signal(signal.SIGTERM, prev_sigterm)
-                if sigterm.in_prompt:
+                if sigterm.in_prompt or sigterm.in_blocking_io:
                     raise _TerminatedError
                 if not loop.is_closed():
                     sigterm.cancel_handle = loop.call_soon_threadsafe(main_task.cancel)
@@ -679,6 +680,7 @@ async def _cmd_async(args: argparse.Namespace) -> int:
                     user=args.user,
                     env=env,
                     timeout=timeout,
+                    sigterm=sigterm,
                 )
             finally:
                 try:
@@ -706,10 +708,6 @@ async def _cmd_async(args: argparse.Namespace) -> int:
                 sigterm=sigterm,
             ):
                 broken_pipe = True
-        except _TerminatedError:
-            sigterm.terminated = True
-            sigterm.cancel_pending()
-            return _SIGTERM_EXIT_CODE
         finally:
             try:
                 if started and args.output and not sigterm.terminated:
@@ -719,11 +717,15 @@ async def _cmd_async(args: argparse.Namespace) -> int:
                     if not _safe_print(f"Saved: {args.output}"):
                         broken_pipe = True
             finally:
-                if not _safe_print("\nStopping sandbox..."):
+                if not sigterm.terminated and not _safe_print("\nStopping sandbox..."):
                     broken_pipe = True
                 await sb.stop()
 
         return _BROKEN_PIPE_EXIT_CODE if broken_pipe else 0
+    except _TerminatedError:
+        sigterm.terminated = True
+        sigterm.cancel_pending()
+        return _SIGTERM_EXIT_CODE
     except asyncio.CancelledError:
         if sigterm.terminated:
             return _SIGTERM_EXIT_CODE
@@ -745,8 +747,17 @@ def _safe_print(*values: object, file: TextIO | None = None) -> bool:
         return False
 
 
-def _write_output(stream: TextIO, text: str) -> None:
+def _write_output(
+    stream: TextIO,
+    text: str,
+    *,
+    sigterm: _SigtermState | None = None,
+) -> None:
     """Write *text* as UTF-8 bytes when possible to avoid locale/CRLF issues."""
+    if sigterm is not None:
+        if sigterm.terminated:
+            raise _TerminatedError
+        sigterm.in_blocking_io = True
     try:
         buf = getattr(stream, "buffer", None)
         if buf is not None:
@@ -759,6 +770,9 @@ def _write_output(stream: TextIO, text: str) -> None:
     except BrokenPipeError:
         _silence_broken_stream(stream)
         raise
+    finally:
+        if sigterm is not None:
+            sigterm.in_blocking_io = False
 
 
 def _emit_unstreamed_stderr(
@@ -768,6 +782,7 @@ def _emit_unstreamed_stderr(
     saw_stderr: bool,
     streamed_digest: bytes,
     ended_with_newline: bool,
+    sigterm: _SigtermState | None = None,
 ) -> None:
     """Write *result_stderr* if it was not already streamed to ``sys.stderr``."""
     if not result_stderr:
@@ -779,10 +794,10 @@ def _emit_unstreamed_stderr(
         if result_digest == streamed_digest:
             return
         if not ended_with_newline:
-            _write_output(sys.stderr, "\n")
-    _write_output(sys.stderr, result_stderr)
+            _write_output(sys.stderr, "\n", sigterm=sigterm)
+    _write_output(sys.stderr, result_stderr, sigterm=sigterm)
     if not result_stderr.endswith("\n"):
-        _write_output(sys.stderr, "\n")
+        _write_output(sys.stderr, "\n", sigterm=sigterm)
 
 
 def _read_prompt(prompt: str = "$ ", *, sigterm: _SigtermState | None = None) -> str:
@@ -817,6 +832,7 @@ async def _run_command(
     env: dict[str, str] | None = None,
     stdin: AsyncIterator[bytes] | bytes | None = _AUTO_STDIN,
     timeout: float = _CLI_DEFAULT_TIMEOUT,
+    sigterm: _SigtermState | None = None,
 ) -> int:
     """Execute a single command in the sandbox and return its exit code."""
     supports_stdin = getattr(getattr(sb, "_agent_client", None), "supports_stdin", None)
@@ -835,7 +851,7 @@ async def _run_command(
     stderr_hash = hashlib.sha256()
 
     def _on_stdout(chunk: str) -> None:
-        _write_output(sys.stdout, chunk)
+        _write_output(sys.stdout, chunk, sigterm=sigterm)
 
     def _on_stderr(chunk: str) -> None:
         nonlocal saw_stderr, ended_with_newline
@@ -843,7 +859,7 @@ async def _run_command(
             saw_stderr = True
             ended_with_newline = chunk.endswith("\n")
             stderr_hash.update(chunk.encode("utf-8", errors="replace"))
-        _write_output(sys.stderr, chunk)
+        _write_output(sys.stderr, chunk, sigterm=sigterm)
 
     try:
         result = await sb.execute(
@@ -863,6 +879,7 @@ async def _run_command(
             saw_stderr=saw_stderr,
             streamed_digest=stderr_hash.digest(),
             ended_with_newline=ended_with_newline,
+            sigterm=sigterm,
         )
     except BrokenPipeError:
         return _BROKEN_PIPE_EXIT_CODE
@@ -877,6 +894,7 @@ async def _run_interactive_command(
     user: str | None = None,
     env: dict[str, str] | None = None,
     timeout: float = _CLI_DEFAULT_TIMEOUT,
+    sigterm: _SigtermState | None = None,
 ) -> bool:
     """Execute one command entered in the interactive shell.
 
@@ -887,7 +905,7 @@ async def _run_interactive_command(
     stderr_hash = hashlib.sha256()
 
     def _on_stdout(chunk: str) -> None:
-        _write_output(sys.stdout, chunk)
+        _write_output(sys.stdout, chunk, sigterm=sigterm)
 
     def _on_stderr(chunk: str) -> None:
         nonlocal saw_stderr, ended_with_newline
@@ -895,7 +913,7 @@ async def _run_interactive_command(
             saw_stderr = True
             ended_with_newline = chunk.endswith("\n")
             stderr_hash.update(chunk.encode("utf-8", errors="replace"))
-        _write_output(sys.stderr, chunk)
+        _write_output(sys.stderr, chunk, sigterm=sigterm)
 
     try:
         result = await sb.execute(
@@ -914,6 +932,7 @@ async def _run_interactive_command(
             saw_stderr=saw_stderr,
             streamed_digest=stderr_hash.digest(),
             ended_with_newline=ended_with_newline,
+            sigterm=sigterm,
         )
     except BrokenPipeError:
         return False
@@ -963,6 +982,7 @@ async def _run_interactive_shell(
             user=user,
             env=env,
             timeout=timeout,
+            sigterm=sigterm,
         ):
             return False
     return True

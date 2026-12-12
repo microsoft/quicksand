@@ -1580,3 +1580,59 @@ class TestImageResolverPypi:
         (save_dir / "manifest.json").write_text(bad_manifest.model_dump_json(), encoding="utf-8")
         with pytest.raises(RuntimeError, match="does not match the base disk"):
             ImageResolver().resolve(str(save_dir))
+
+    def test_pull_pypi_aborts_stalled_http_read_on_cancel(self, tmp_path: Path) -> None:
+        import socket
+        import threading
+        import time
+
+        from quicksand_core.qemu.oci import PullCancelledError
+
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+        release = threading.Event()
+        accepted = threading.Event()
+
+        def _serve() -> None:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            accepted.set()
+            try:
+                conn.recv(4096)
+                release.wait(10.0)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        cancel = threading.Event()
+
+        def _cancel_soon() -> None:
+            accepted.wait(2.0)
+            time.sleep(0.1)
+            cancel.set()
+
+        canceller = threading.Thread(target=_cancel_soon, daemon=True)
+        canceller.start()
+        t0 = time.monotonic()
+        try:
+            with pytest.raises(PullCancelledError):
+                pull_pypi_image(
+                    "pypi://quicksand-alpine",
+                    arch="arm64",
+                    cache_root=tmp_path / "cache",
+                    index_urls=[f"http://127.0.0.1:{port}/simple/"],
+                    cancel_event=cancel,
+                )
+            assert time.monotonic() - t0 < 3.0
+        finally:
+            release.set()
+            server.close()
+            t.join(timeout=2.0)
+            canceller.join(timeout=2.0)

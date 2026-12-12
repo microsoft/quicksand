@@ -778,8 +778,7 @@ async fn execute_stream(
     );
 
     tokio::spawn(async move {
-        let _guard = exclusive_guard;
-        run_command_stream(cmd, timeout_secs, timeout_duration, tx).await;
+        run_command_stream(cmd, timeout_secs, timeout_duration, tx, exclusive_guard).await;
     });
 
     let stream = ReceiverStream::new(rx).map(|event| {
@@ -1150,10 +1149,12 @@ async fn run_command_stream(
     timeout_secs: f64,
     timeout_duration: Duration,
     tx: tokio::sync::mpsc::Sender<StreamEvent>,
+    exclusive_guard: Option<ExclusiveGuard>,
 ) {
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            drop(exclusive_guard);
             let _ = tx.send(StreamEvent::Stderr(e.to_string())).await;
             let _ = tx.send(StreamEvent::Exit(-1)).await;
             return;
@@ -1197,6 +1198,13 @@ async fn run_command_stream(
     }
 
     let outcome = loop {
+        if tx.is_closed() {
+            break StreamOutcome::Disconnected;
+        }
+        if Instant::now() >= deadline {
+            break StreamOutcome::TimedOut;
+        }
+
         if stdout_done && stderr_done {
             break tokio::select! {
                 biased;
@@ -1212,8 +1220,9 @@ async fn run_command_stream(
             };
         }
 
+        // Unbiased select ensures continuous stdout cannot starve stderr;
+        // disconnect and deadline are also checked at the top of each iteration.
         tokio::select! {
-            biased;
             _ = tx.closed() => break StreamOutcome::Disconnected,
             _ = sleep_until(deadline) => break StreamOutcome::TimedOut,
             read_res = stdout_pipe.read(&mut stdout_buf), if !stdout_done => {
@@ -1266,11 +1275,13 @@ async fn run_command_stream(
     match outcome {
         StreamOutcome::Completed(exit_code) => {
             kill_guard.disarm();
+            drop(exclusive_guard);
             let _ = tx.send(StreamEvent::Exit(exit_code)).await;
         }
         StreamOutcome::TimedOut => {
             kill_guard.kill_now();
             let _ = child.wait().await;
+            drop(exclusive_guard);
             let _ = tx
                 .send(StreamEvent::Stderr(format!(
                     "Command timed out after {} seconds\n",
@@ -1282,6 +1293,7 @@ async fn run_command_stream(
         StreamOutcome::Disconnected => {
             kill_guard.kill_now();
             let _ = child.wait().await;
+            drop(exclusive_guard);
         }
     }
 }
@@ -1683,8 +1695,8 @@ async fn serve_virtio_serial(
                     user_pw.as_ref(),
                 );
                 tokio::spawn(async move {
-                    let _guard = exclusive_guard;
-                    run_command_stream(cmd, timeout_secs, timeout_duration, event_tx).await;
+                    run_command_stream(cmd, timeout_secs, timeout_duration, event_tx, exclusive_guard)
+                        .await;
                 });
                 tokio::spawn(async move {
                     while let Some(event) = event_rx.recv().await {

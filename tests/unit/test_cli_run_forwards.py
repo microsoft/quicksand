@@ -969,6 +969,73 @@ def test_broken_stderr_returns_141_without_silencing_stdout():
         proc.stdout.close()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGTERM blocked pipe test")
+def test_sigterm_while_blocked_on_full_stdout_pipe_stops_sandbox_and_returns_143():
+    import os
+    import select
+    import signal
+    import subprocess
+
+    repo_root = Path(__file__).parents[2]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [
+            str(repo_root / "packages" / "quicksand"),
+            str(repo_root / "packages" / "quicksand-core"),
+        ]
+    )
+    script = (
+        "import argparse, sys\n"
+        "from quicksand.cli.run import _add_arguments, cmd\n"
+        "from quicksand_core._types import ExecuteResult\n"
+        "import quicksand_core\n"
+        "class FakeSB:\n"
+        "    def __init__(self, **kw): pass\n"
+        "    async def start(self): pass\n"
+        "    async def execute(self, command, *, on_stdout=None, **kw):\n"
+        "        sys.stderr.write('BLOCKING\\n')\n"
+        "        sys.stderr.flush()\n"
+        "        if on_stdout:\n"
+        "            on_stdout('x' * (4 * 1024 * 1024))\n"
+        "        return ExecuteResult(stdout='', stderr='', exit_code=0)\n"
+        "    async def stop(self):\n"
+        "        sys.stderr.write('STOPPED\\n')\n"
+        "        sys.stderr.flush()\n"
+        "quicksand_core.Sandbox = FakeSB\n"
+        "p = argparse.ArgumentParser()\n"
+        "_add_arguments(p)\n"
+        "sys.exit(cmd(p.parse_args(['alpine:3.23', 'cmd'])))\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+    try:
+        ready, _, _ = select.select([proc.stderr], [], [], 5.0)
+        assert ready, "timed out waiting for child BLOCKING"
+        assert proc.stderr.readline() == b"BLOCKING\n"
+        # Give child a moment to block inside the pipe write without draining stdout.
+        import time
+
+        time.sleep(0.15)
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=5.0)
+        err = proc.stderr.read().decode("utf-8", errors="replace")
+        assert rc == 143, f"expected 143, got {rc}; stderr={err!r}"
+        assert "STOPPED\n" in err
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+        proc.stderr.close()
+
+
 def test_run_command_broken_pipe_exits_quietly_and_stops_sandbox(monkeypatch, capsys):
     stopped = False
 
