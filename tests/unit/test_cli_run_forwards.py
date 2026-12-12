@@ -634,6 +634,7 @@ def test_parser_preserves_post_image_options_without_command():
         ["ubuntu:24.04", "--egress", "public", "echo", "hi"],
         ["alpine:3.23", "-e", "A=1", "env"],
         ["alpine:3.23", "--unknown-flag"],
+        ["--", "alpine:3.23", "--memory=128M"],
     ],
 )
 def test_parser_rejects_option_after_image_without_separator(argv, capsys):
@@ -823,6 +824,123 @@ def test_sigterm_stops_sandbox_and_returns_143():
             proc.wait()
         proc.stdout.close()
         proc.stderr.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGTERM prompt test")
+def test_sigterm_at_interactive_prompt_stops_sandbox_and_returns_143():
+    import os
+    import select
+    import signal
+    import subprocess
+
+    repo_root = Path(__file__).parents[2]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [
+            str(repo_root / "packages" / "quicksand"),
+            str(repo_root / "packages" / "quicksand-core"),
+        ]
+    )
+    script = (
+        "import argparse, sys\n"
+        "from quicksand.cli.run import _add_arguments, cmd\n"
+        "import quicksand_core\n"
+        "class FakeSB:\n"
+        "    def __init__(self, **kw): pass\n"
+        "    async def start(self): pass\n"
+        "    async def stop(self):\n"
+        "        sys.stderr.write('STOPPED\\n')\n"
+        "        sys.stderr.flush()\n"
+        "quicksand_core.Sandbox = FakeSB\n"
+        "p = argparse.ArgumentParser()\n"
+        "_add_arguments(p)\n"
+        "sys.exit(cmd(p.parse_args(['alpine:3.23'])))\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-u", "-c", script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+    try:
+        out = b""
+        while b"$ " not in out:
+            ready, _, _ = select.select([proc.stdout], [], [], 5.0)
+            assert ready, f"timed out waiting for prompt; got {out!r}"
+            chunk = os.read(proc.stdout.fileno(), 256)
+            assert chunk, f"EOF before prompt; got {out!r}"
+            out += chunk
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=5.0)
+        err = proc.stderr.read().decode("utf-8", errors="replace")
+        assert rc == 143, f"expected 143, got {rc}; stderr={err!r}"
+        assert "STOPPED\n" in err
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdin.close()
+        proc.stdout.close()
+        proc.stderr.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGPIPE stderr test")
+def test_broken_stderr_returns_141_without_silencing_stdout():
+    import os
+    import subprocess
+
+    repo_root = Path(__file__).parents[2]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [
+            str(repo_root / "packages" / "quicksand"),
+            str(repo_root / "packages" / "quicksand-core"),
+        ]
+    )
+    script = (
+        "import argparse, sys\n"
+        "from quicksand.cli.run import _add_arguments, cmd\n"
+        "from quicksand_core._types import ExecuteResult\n"
+        "import quicksand_core\n"
+        "class FakeSB:\n"
+        "    def __init__(self, **kw): pass\n"
+        "    async def start(self): pass\n"
+        "    async def stop(self): pass\n"
+        "    async def execute(self, command, *, on_stdout=None, on_stderr=None, **kw):\n"
+        "        if on_stdout:\n"
+        "            on_stdout('OUT_OK\\n')\n"
+        "        for i in range(100000):\n"
+        "            if on_stderr:\n"
+        "                on_stderr(f'err {i}\\n')\n"
+        "        return ExecuteResult(stdout='', stderr='', exit_code=0)\n"
+        "quicksand_core.Sandbox = FakeSB\n"
+        "p = argparse.ArgumentParser()\n"
+        "_add_arguments(p)\n"
+        "sys.exit(cmd(p.parse_args(['alpine:3.23', 'cmd'])))\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+    try:
+        assert proc.stdout.readline() == b"OUT_OK\n"
+        proc.stderr.close()
+        rc = proc.wait(timeout=5.0)
+        assert rc == 141, f"expected 141, got {rc}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
 
 
 def test_run_command_broken_pipe_exits_quietly_and_stops_sandbox(monkeypatch, capsys):
