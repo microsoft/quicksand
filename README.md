@@ -41,27 +41,14 @@ Add `quick-sandbox` to your project to boot any Docker or OCI container image in
 uv add quick-sandbox  # or: pip install quick-sandbox
 ```
 
-Or include any of Quicksand's pre-built sandbox packages (`alpine`, `ubuntu`, `alpine-desktop`, `ubuntu-desktop`, `agent`, `cua`, or `all`):
+Want a base Linux image bundled right inside the wheel for offline first boot? Add the `alpine` or `ubuntu` extra:
 
 ```bash
-uv add 'quick-sandbox[alpine]'          # AlpineSandbox (bundled wheel, ~8 MB)
-uv add 'quick-sandbox[ubuntu]'          # UbuntuSandbox (bundled wheel, ~48 MB)
-uv add 'quick-sandbox[ubuntu-desktop]'  # UbuntuDesktopSandbox (GHCR OCI-backed)
-uv add 'quick-sandbox[agent]'           # AgentSandbox (GHCR OCI-backed)
+uv add 'quick-sandbox[alpine]'  # AlpineSandbox (~8 MB image bundled in wheel)
+uv add 'quick-sandbox[ubuntu]'  # UbuntuSandbox (~48 MB image bundled in wheel)
 ```
 
-Prefer to pre-cache an OCI or PyPI image without installing extras into your Python environment? Use `quicksand pull`:
-
-```bash
-quicksand pull python:3.12-slim
-quicksand pull pypi://quicksand-alpine
-```
-
-Prefer your own system QEMU instead of the bundled binary? Install `quicksand-core` and `quicksand-kernel` directly:
-
-```bash
-uv add quicksand-core quicksand-kernel
-```
+See the [Installation guide](docs/user-guide/01-installation.md) for other pre-built packages, `quicksand pull`, and using system QEMU.
 
 ## Usage
 

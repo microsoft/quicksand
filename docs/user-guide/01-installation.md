@@ -65,7 +65,7 @@ async with AlpineSandbox() as sb:
 
 ### Pre-built Packages
 
-Install any extra via `pip install 'quick-sandbox[<extra>]'` (or `all`, or comma-separated like `'quick-sandbox[ubuntu,alpine,agent]'`):
+Install any extra via `uv add 'quick-sandbox[<extra>]'` (or comma-separated like `'quick-sandbox[ubuntu,alpine,agent]'`):
 
 | Extra | Sandbox class | Backing image | Display |
 |-------|---------------|---------------|---------|
