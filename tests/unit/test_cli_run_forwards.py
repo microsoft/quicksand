@@ -323,6 +323,7 @@ def test_cmd_async_one_shot_execution_streams_output_and_exit_code(monkeypatch, 
             stdin=None,
             on_stdout=None,
             on_stderr=None,
+            capture_output=True,
         ):
             stdin_bytes = b""
             if stdin is not None:
@@ -474,6 +475,7 @@ def test_interactive_shell_does_not_duplicate_streamed_stderr(monkeypatch, capsy
             env=None,
             on_stdout=None,
             on_stderr=None,
+            capture_output=True,
         ):
             assert timeout == 120.0
             assert cwd == "/work"

@@ -409,6 +409,37 @@ class TestPullPypiImage:
                 http_client=httpx.Client(transport=httpx.MockTransport(downgrade_handler)),
             )
 
+    def test_pull_pypi_image_cancels_mid_download(self, tmp_path: Path) -> None:
+        import threading
+
+        from quicksand_core.qemu.oci import PullCancelledError
+
+        cancel = threading.Event()
+
+        class _SlowWheelStream(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b"part-1"
+                cancel.set()
+                yield b"part-2"
+
+        html = '<a href="https://files.example/pkg-1.0.0-py3-none-arm64.whl">whl</a>'
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/pkg/"):
+                return httpx.Response(200, text=html, request=request)
+            return httpx.Response(200, stream=_SlowWheelStream(), request=request)
+
+        with pytest.raises(PullCancelledError):
+            pull_pypi_image(
+                "pypi://pkg==1.0.0",
+                arch="arm64",
+                cache_root=tmp_path / "cache_cancel",
+                index_urls=["https://pypi.example/simple/"],
+                http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+                cancel_event=cancel,
+            )
+        assert not (tmp_path / "cache_cancel" / "pkg" / "1.0.0" / "arm64" / ".complete").exists()
+
 
 class TestImageResolverPypi:
     def test_uses_installed_package_first_and_falls_back_on_version_mismatch(

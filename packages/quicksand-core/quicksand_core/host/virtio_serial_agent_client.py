@@ -409,6 +409,7 @@ class VirtioSerialAgentClient:
         on_stderr: Callable[[str], None] | None = None,
         *,
         stdin: StdinSource | None = None,
+        capture_output: bool = True,
     ) -> dict[str, Any]:
         if self._writer is None or self._reader_task is None or self._writer_lock is None:
             raise RuntimeError("Not connected to agent")
@@ -439,7 +440,13 @@ class VirtioSerialAgentClient:
                     await writer.drain()
             except (ConnectionResetError, OSError) as error:
                 return {"error": {"message": f"Stream connection error: {error}"}}
-            return await self._consume_stream(queue, on_stdout, on_stderr, ready)
+            return await self._consume_stream(
+                queue,
+                on_stdout,
+                on_stderr,
+                ready,
+                capture_output=capture_output,
+            )
 
         try:
             if stdin is not None:
@@ -467,7 +474,11 @@ class VirtioSerialAgentClient:
         on_stdout: Callable[[str], None] | None,
         on_stderr: Callable[[str], None] | None,
         ready: asyncio.Event | None = None,
+        *,
+        capture_output: bool = True,
     ) -> dict[str, Any]:
+        capture_stdout = capture_output or on_stdout is None
+        capture_stderr = capture_output or on_stderr is None
         stdout_parts: list[str] = []
         stderr_parts: list[str] = []
         while True:
@@ -480,12 +491,14 @@ class VirtioSerialAgentClient:
                     ready.set()
             elif stream == "stdout":
                 data = frame.get("data", "")
-                stdout_parts.append(data)
+                if capture_stdout:
+                    stdout_parts.append(data)
                 if on_stdout:
                     on_stdout(data)
             elif stream == "stderr":
                 data = frame.get("data", "")
-                stderr_parts.append(data)
+                if capture_stderr:
+                    stderr_parts.append(data)
                 if on_stderr:
                     on_stderr(data)
             elif stream == "exit":

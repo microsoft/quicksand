@@ -108,12 +108,18 @@ def _is_missing_shell_error(stderr: str) -> bool:
 __all__ = ["ExecuteResult", "Sandbox", "SandboxConfig"]
 
 
-async def _run_thread_step(fn: Callable[[], Any]) -> Any:
+async def _run_thread_step(
+    fn: Callable[[], Any],
+    *,
+    on_cancel: Callable[[], None] | None = None,
+) -> Any:
     """Run *fn* on the default executor, joining the worker thread even under cancellation."""
     fut = asyncio.get_running_loop().run_in_executor(None, fn)
     try:
         return await asyncio.shield(fut)
     except BaseException:
+        if on_cancel is not None:
+            on_cancel()
         while not fut.done():
             with contextlib.suppress(BaseException):
                 await asyncio.shield(fut)
@@ -632,7 +638,7 @@ class Sandbox(
             self._launch_cancelled.clear()
 
             t = time.perf_counter()
-            await _run_thread_step(self._resolve_image)
+            await _run_thread_step(self._resolve_image, on_cancel=self._launch_cancelled.set)
             timing.resolve_image_s = round(time.perf_counter() - t, 4)
 
             t = time.perf_counter()

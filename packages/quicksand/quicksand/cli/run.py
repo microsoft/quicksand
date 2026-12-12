@@ -855,6 +855,7 @@ async def _run_command(
             stdin=stdin,
             on_stdout=_on_stdout,
             on_stderr=_on_stderr,
+            capture_output=False,
         )
         _emit_unstreamed_stderr(
             result.stderr,
@@ -905,6 +906,7 @@ async def _run_interactive_command(
             env=env,
             on_stdout=_on_stdout,
             on_stderr=_on_stderr,
+            capture_output=False,
         )
         _emit_unstreamed_stderr(
             result.stderr,

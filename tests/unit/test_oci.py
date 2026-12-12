@@ -635,3 +635,43 @@ class TestOciRegistryClientAndPull:
         mock_pull.assert_called_once_with("docker://alpine:3.23", arch="arm64")
         assert resolved.local_dir == fake_dir
         assert resolved.chain == [fake_dir / FilePatterns.LOCAL_IMAGE_QCOW2]
+
+    def test_pull_oci_cancels_blob_download_and_subprocess(self, tmp_path: Path) -> None:
+        import sys
+        import threading
+
+        from quicksand_core.qemu.oci import PullCancelledError, _run_cancellable_subprocess
+
+        cancel = threading.Event()
+
+        class _ChunkedStream(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b"chunk-1"
+                cancel.set()
+                yield b"chunk-2"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, stream=_ChunkedStream(), request=request)
+
+        client = _OciRegistryClient(
+            "reg.example",
+            client=httpx.Client(transport=httpx.MockTransport(handler)),
+            scheme="https",
+            cancel_event=cancel,
+        )
+        with pytest.raises(PullCancelledError):
+            client.download_blob("org/app", "sha256:" + "a" * 64, tmp_path / "blobs")
+
+        # _run_cancellable_subprocess terminates a long-running child promptly on cancel.
+        sub_cancel = threading.Event()
+        timer = threading.Timer(0.15, sub_cancel.set)
+        timer.start()
+        try:
+            with pytest.raises(PullCancelledError):
+                _run_cancellable_subprocess(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    timeout=10.0,
+                    cancel_event=sub_cancel,
+                )
+        finally:
+            timer.cancel()

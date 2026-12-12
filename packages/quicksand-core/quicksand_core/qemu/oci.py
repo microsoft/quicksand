@@ -24,8 +24,11 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
+import threading
+import time
 import urllib.parse
 import uuid
 from collections.abc import Iterator
@@ -158,6 +161,15 @@ _DEFAULT_MAX_OCI_BYTES = 16 * 1024 * 1024 * 1024  # 16 GiB uncompressed cap
 # =====================================================================
 # Reference parsing & cache paths
 # =====================================================================
+
+
+class PullCancelledError(RuntimeError):
+    """Raised when an image pull is cancelled before completion."""
+
+
+def _check_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise PullCancelledError("Image pull cancelled")
 
 
 def is_oci_ref(image: str) -> bool:
@@ -401,8 +413,10 @@ class _OciRegistryClient:
         *,
         client: httpx.Client | None = None,
         scheme: str | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         self.registry = registry
+        self._cancel_event = cancel_event
         if scheme is not None:
             self._scheme = scheme
         elif _is_local_registry(registry) and os.environ.get("QUICKSAND_OCI_INSECURE", "1") != "0":
@@ -545,6 +559,7 @@ class _OciRegistryClient:
         current_url = url
         current_headers = dict(headers)
         for _ in range(_MAX_REDIRECTS + 1):
+            _check_cancelled(self._cancel_event)
             same_origin = _url_origin(current_url) == origin
             req = self._client.build_request("GET", current_url, headers=current_headers)
             send_kwargs: dict[str, Any] = {"stream": stream, "follow_redirects": False}
@@ -612,6 +627,7 @@ class _OciRegistryClient:
                 resp.raise_for_status()
                 buf = bytearray()
                 for chunk in resp.iter_bytes():
+                    _check_cancelled(self._cancel_event)
                     buf.extend(chunk)
                     if len(buf) > _MAX_MANIFEST_BYTES:
                         raise RuntimeError(
@@ -743,6 +759,7 @@ class _OciRegistryClient:
                 resp.raise_for_status()
                 with tmp.open("wb") as fh:
                     for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
+                        _check_cancelled(self._cancel_event)
                         hasher.update(chunk)
                         fh.write(chunk)
             finally:
@@ -889,6 +906,7 @@ def merge_oci_layers_to_tar(
     *,
     max_entries: int = _DEFAULT_MAX_OCI_ENTRIES,
     max_uncompressed_bytes: int = _DEFAULT_MAX_OCI_BYTES,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[int, int]:
     """Merge OCI image layers (bottom-to-top) into a single POSIX PAX tar.
 
@@ -960,12 +978,15 @@ def merge_oci_layers_to_tar(
     seen_entries = 0
     seen_payload_bytes = 0
     for layer_idx, (blob_path, media_type) in enumerate(layers):
+        _check_cancelled(cancel_event)
         opaque_dirs: list[str] = []
         whiteouts: list[str] = []
         additions: list[tuple[int, str, bool, str | None]] = []
 
         with _open_layer_tar(blob_path, media_type) as tf:
             for member_idx, member in enumerate(tf):
+                if seen_entries % 256 == 0:
+                    _check_cancelled(cancel_event)
                 seen_entries += 1
                 if seen_entries > max_entries:
                     raise ValueError(f"OCI image exceeds maximum entry count ({max_entries})")
@@ -1021,8 +1042,11 @@ def merge_oci_layers_to_tar(
     entry_count = 0
     with tarfile.open(out_tar, "w", format=tarfile.PAX_FORMAT) as out_tf:
         for layer_idx, (blob_path, media_type) in enumerate(layers):
+            _check_cancelled(cancel_event)
             with _open_layer_tar(blob_path, media_type) as tf:
                 for member_idx, member in enumerate(tf):
+                    if member_idx % 256 == 0:
+                        _check_cancelled(cancel_event)
                     out_paths = inode_paths.get((layer_idx, member_idx))
                     if not out_paths:
                         continue
@@ -1153,6 +1177,64 @@ def _resolve_mkfs_kernel(target_arch: str) -> tuple[str, Path, Path, str]:
     )
 
 
+def _run_cancellable_subprocess(
+    cmd: list[str],
+    *,
+    timeout: float | None = None,
+    env: dict[str, str] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run *cmd* with DEVNULL stdin and POSIX session isolation, honouring *cancel_event*."""
+    _check_cancelled(cancel_event)
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        creationflags=NO_WINDOW_CREATIONFLAGS,
+        start_new_session=(sys.platform != "win32"),
+    )
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
+    poll_interval = 0.2
+    try:
+        while True:
+            _check_cancelled(cancel_event)
+            step_timeout: float | None
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(cmd, timeout or 0)
+                step_timeout = (
+                    min(poll_interval, remaining) if cancel_event is not None else remaining
+                )
+            else:
+                step_timeout = poll_interval if cancel_event is not None else None
+            try:
+                stdout, stderr = proc.communicate(timeout=step_timeout)
+                return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise
+                continue
+    except BaseException:
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+            try:
+                proc.communicate(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    proc.communicate(timeout=5.0)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+        raise
+
+
 def _build_ext4_qcow2_via_vm(
     rootfs_tar: Path,
     out_qcow2: Path,
@@ -1160,18 +1242,20 @@ def _build_ext4_qcow2_via_vm(
     disk_bytes: int,
     inodes: int,
     target_arch: str,
+    cancel_event: threading.Event | None = None,
 ) -> str:
     """Format *out_qcow2* as ext4 and extract *rootfs_tar* via ``quicksand-kernel``.
 
     Returns the ``quicksand-kernel`` version string used.
     """
+    _check_cancelled(cancel_event)
     vm_arch, kernel_path, initrd_path, kernel_version = _resolve_mkfs_kernel(target_arch)
     platform_cfg = get_platform_config_for_arch(vm_arch)
     runtime_info = get_runtime(platform_cfg)
 
     # Create a blank sparse qcow2 image on the host via bundled qemu-img.
     out_qcow2.parent.mkdir(parents=True, exist_ok=True)
-    create_res = subprocess.run(
+    create_res = _run_cancellable_subprocess(
         [
             str(runtime_info.qemu_img),
             "create",
@@ -1180,10 +1264,7 @@ def _build_ext4_qcow2_via_vm(
             str(out_qcow2),
             str(disk_bytes),
         ],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        creationflags=NO_WINDOW_CREATIONFLAGS,
+        cancel_event=cancel_event,
     )
     if create_res.returncode != 0:
         raise RuntimeError(f"qemu-img create failed: {create_res.stderr.strip()}")
@@ -1259,14 +1340,11 @@ def _build_ext4_qcow2_via_vm(
 
     logger.debug("Running mkfs VM (%s): %s", vm_arch, " ".join(cmd))
     try:
-        proc = subprocess.run(
+        proc = _run_cancellable_subprocess(
             cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
             timeout=_MKFS_TIMEOUT_SECS,
             env=env,
-            creationflags=NO_WINDOW_CREATIONFLAGS,
+            cancel_event=cancel_event,
         )
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(
@@ -1398,6 +1476,7 @@ def pull_oci_image(
     force: bool = False,
     http_client: httpx.Client | None = None,
     scheme: str | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> Path:
     """Pull an OCI image without Docker and return its cached image dir.
 
@@ -1417,6 +1496,7 @@ def pull_oci_image(
         http_client: Optional custom :class:`httpx.Client` (used in tests).
         scheme: Optional URL scheme override (``"http"`` or ``"https"``).
     """
+    _check_cancelled(cancel_event)
     parsed = parse_oci_ref(ref)
     target_arch = _normalize_target_arch(arch)
     root = Path(cache_root) if cache_root is not None else default_oci_cache_dir()
@@ -1511,7 +1591,12 @@ def pull_oci_image(
                 return None
         return None
 
-    with _OciRegistryClient(parsed.registry, client=http_client, scheme=scheme) as client:
+    with _OciRegistryClient(
+        parsed.registry,
+        client=http_client,
+        scheme=scheme,
+        cancel_event=cancel_event,
+    ) as client:
         try:
             manifest, manifest_digest = client.fetch_manifest(
                 parsed.repository,
@@ -1669,17 +1754,27 @@ def pull_oci_image(
     try:
         with tempfile.TemporaryDirectory(prefix="quicksand-oci-tar-") as tar_tmp:
             merged_tar = Path(tar_tmp) / "rootfs.tar"
-            total_bytes, entry_count = merge_oci_layers_to_tar(layer_files, merged_tar)
+            if cancel_event is not None:
+                total_bytes, entry_count = merge_oci_layers_to_tar(
+                    layer_files, merged_tar, cancel_event=cancel_event
+                )
+            else:
+                total_bytes, entry_count = merge_oci_layers_to_tar(layer_files, merged_tar)
             disk_bytes, inodes = _compute_disk_geometry(
                 total_bytes, entry_count, min_disk_bytes=label_min_disk_bytes
             )
             qcow2_path = tmp_dir / FilePatterns.LOCAL_IMAGE_QCOW2
+            mkfs_kwargs: dict[str, Any] = {
+                "disk_bytes": disk_bytes,
+                "inodes": inodes,
+                "target_arch": target_arch,
+            }
+            if cancel_event is not None:
+                mkfs_kwargs["cancel_event"] = cancel_event
             kernel_version = _build_ext4_qcow2_via_vm(
                 merged_tar,
                 qcow2_path,
-                disk_bytes=disk_bytes,
-                inodes=inodes,
-                target_arch=target_arch,
+                **mkfs_kwargs,
             )
 
         local_manifest = LocalImageManifest(
