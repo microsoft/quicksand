@@ -1937,4 +1937,34 @@ def test_cancellable_http_preserves_pool_fifo_and_cancels_waiters() -> None:
             assert pr_newer_a.connection is None
             assert pr_newer_b.connection is pr_b.connection
             handler_two._unmark_cancellable(id(req_wait_a))
+            pool_h2_two._requests.remove(pr_wait_a)
+            pool_h2_two._requests.remove(pr_newer_a)
+            pool_h2_two._requests.remove(pr_newer_b)
+
+            # 4c. Third-origin waiter (c.test) reserves only ONE busy connection to drain,
+            #     leaving the other busy H2 connection open for multiplexing.
+            req_wait_c = httpcore.Request("GET", "https://c.test/wait")
+            req_next_a = httpcore.Request("GET", "https://a.test/next")
+            req_next_b = httpcore.Request("GET", "https://b.test/next")
+            handler_two._mark_cancellable(id(req_wait_c), cancel_h2_two)
+            pr_wait_c = httpcore._sync.connection_pool.PoolRequest(req_wait_c)
+            pr_next_a = httpcore._sync.connection_pool.PoolRequest(req_next_a)
+            pr_next_b = httpcore._sync.connection_pool.PoolRequest(req_next_b)
+            pool_h2_two._requests.extend([pr_wait_c, pr_next_a, pr_next_b])
+            with pool_h2_two._optional_thread_lock:
+                pool_h2_two._assign_requests_to_connections()
+            assert pr_wait_c.connection is None
+            assert pr_next_a.connection is None
+            assert pr_next_b.connection is pr_b.connection
+
+            # 4d. A timed-out waiter is marked ineligible under the pool lock so a concurrent
+            #     slot release before unwinding cannot strand a freshly created connection.
+            with pytest.raises(httpcore.PoolTimeout):
+                pr_wait_c.wait_for_connection(timeout=0.0)
+            pool_h2_two._requests.remove(pr_a)
+            pr_a.connection.idle = True
+            with pool_h2_two._optional_thread_lock:
+                pool_h2_two._assign_requests_to_connections()
+            assert pr_wait_c.connection is None
+            handler_two._unmark_cancellable(id(req_wait_c))
             pool_h2_two._requests.clear()
