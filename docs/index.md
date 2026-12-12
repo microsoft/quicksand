@@ -4,7 +4,7 @@ layout: home
 hero:
   name: Quicksand
   # text: Full Linux VMs from Python
-  tagline: <span>Quicksand gives AI agents hardware-isolated Linux VMs with zero system dependencies. Install from PyPI on macOS, Windows, or Linux and boot any Docker or OCI container image with no Docker daemon or root privileges required.</span>
+  tagline: <span>Run any Docker container from Python, without requiring Docker on your users' machines. Add quick-sandbox as a Python dependency to boot hardware-isolated Linux VMs on macOS, Windows, and Linux with no Docker daemon, WSL2, root privileges, or cloud account to set up.</span>
   actions:
     - theme: brand
       text: Get Started
@@ -37,15 +37,20 @@ features:
     link: /user-guide/04-file-exchange
 ---
 
+## Why Quicksand?
+
+- **Ship container-backed Python tools with zero host setup:** Your users install your package like any other Python tool, with no Docker Desktop, daemon, or WSL2 to configure. Pull any Docker or OCI image on demand, or distribute a custom image as a PyPI wheel for offline boot and lockfile pinning.
+- **Sandbox AI agents locally with real VMs:** Ship hypervisor isolation directly inside your agent package. Sandboxes start offline by default and support domain allowlists, host-service forwarding, fast checkpoint/revert, multiple Linux users, and optional desktop control.
+
 ## Example: Boot Any Container Image in a Real VM
 
-Install directly from PyPI. Everything needed to boot Linux VMs is bundled — no Docker daemon and no root privileges required:
+Add `quick-sandbox` as a Python dependency:
 
 ```bash
-pip install quick-sandbox
+uv add quick-sandbox  # or: pip install quick-sandbox
 ```
 
-Boot any container image from Docker Hub, GHCR, MCR, or ECR in a real hardware-isolated Linux VM (~1.8s cold, ~0.6s warm):
+Boot any container image from Docker Hub, GHCR, MCR, or ECR in a hardware-isolated Linux VM (~1.8s cold, ~0.6s warm):
 
 ```python
 import asyncio
@@ -64,6 +69,6 @@ async def main():
 asyncio.run(main())
 ```
 
-Prefer an offline pre-built base image instead? Install `quick-sandbox[alpine]` (~8 MB) or `quick-sandbox[ubuntu]` (~48 MB) and use `AlpineSandbox()` / `UbuntuSandbox()` (or `Sandbox(image="pypi://quicksand-alpine")`).
+Prefer an offline pre-built base image instead? Install `quick-sandbox[alpine]` (~8 MB) or `quick-sandbox[ubuntu]` (~48 MB) and use `AlpineSandbox()` or `UbuntuSandbox()` (or `Sandbox(image="pypi://quicksand-alpine")`).
 
-No cloud account or host setup — just a normal user process with hypervisor-level isolation.
+No cloud account or host setup required, just a normal user process with hypervisor-level isolation.
