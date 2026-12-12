@@ -525,13 +525,42 @@ def _silence_broken_stream(stream: TextIO | None) -> None:
         pass
 
 
+def _write_best_effort(text: str, stream: TextIO | None) -> None:
+    """Write a short diagnostic without blocking on a full or broken pipe."""
+    if stream is None:
+        return
+    if sys.platform != "win32" and stream is sys.__stderr__ and hasattr(select, "poll"):
+        try:
+            fd = stream.fileno()
+        except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+            fd = -1
+        if fd >= 0:
+            try:
+                poller = select.poll()
+                poller.register(fd, select.POLLOUT)
+                events = poller.poll(0)
+                if not events:
+                    return
+                revents = events[0][1]
+                if revents & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+                    _silence_broken_stream(stream)
+                    return
+                if revents & select.POLLOUT:
+                    os.write(fd, text.encode("utf-8", errors="replace"))
+            except OSError:
+                _silence_broken_stream(stream)
+            return
+    with contextlib.suppress(BrokenPipeError, OSError):
+        stream.write(text)
+        stream.flush()
+
+
 def cmd(args: argparse.Namespace) -> int:
     """Run a command or interactive shell in a sandbox."""
     try:
         return asyncio.run(_cmd_async(args))
     except KeyboardInterrupt:
-        with contextlib.suppress(BrokenPipeError, OSError):
-            print("\nInterrupted.", file=sys.stderr, flush=True)
+        _write_best_effort("\nInterrupted.\n", sys.stderr)
         return 130
     except BrokenPipeError:
         _silence_broken_stream(sys.stdout)
@@ -672,10 +701,11 @@ async def _cmd_async(args: argparse.Namespace) -> int:
     try:
         if command_args:
             interrupted = False
+            exit_code = 0
             try:
                 await sb.start()
                 started = True
-                return await _run_command(
+                exit_code = await _run_command(
                     sb,
                     command_args,
                     cwd=args.workdir,
@@ -703,22 +733,21 @@ async def _cmd_async(args: argparse.Namespace) -> int:
                         )
                 finally:
                     await sb.stop()
+            return _SIGTERM_EXIT_CODE if sigterm.terminated else exit_code
 
         # Start sandbox and run interactive shell
         label = image
         broken_pipe = False
         interrupted = False
         if not _safe_print(f"Starting {label} sandbox...", sigterm=sigterm):
-            broken_pipe = True
+            return _SIGTERM_EXIT_CODE if sigterm.terminated else _BROKEN_PIPE_EXIT_CODE
         try:
             await sb.start()
             started = True
             if not _safe_print(
                 "Welcome to quicksand! Type 'exit' to quit.\n",
                 sigterm=sigterm,
-            ):
-                broken_pipe = True
-            if not await _run_interactive_shell(
+            ) or not await _run_interactive_shell(
                 sb,
                 cwd=args.workdir,
                 user=args.user,
@@ -733,20 +762,29 @@ async def _cmd_async(args: argparse.Namespace) -> int:
         finally:
             try:
                 if started and args.output and not sigterm.terminated and not interrupted:
-                    if not _safe_print(f"\nSaving as: {args.output}...", sigterm=sigterm):
+                    if not broken_pipe and not _safe_print(
+                        f"\nSaving as: {args.output}...", sigterm=sigterm
+                    ):
                         broken_pipe = True
                     await sb.save(args.output)
-                    if not _safe_print(f"Saved: {args.output}", sigterm=sigterm):
+                    if not broken_pipe and not _safe_print(
+                        f"Saved: {args.output}", sigterm=sigterm
+                    ):
                         broken_pipe = True
             finally:
-                if (
-                    not sigterm.terminated
-                    and not interrupted
-                    and not _safe_print("\nStopping sandbox...", sigterm=sigterm)
-                ):
-                    broken_pipe = True
-                await sb.stop()
+                try:
+                    if (
+                        not sigterm.terminated
+                        and not interrupted
+                        and not broken_pipe
+                        and not _safe_print("\nStopping sandbox...", sigterm=sigterm)
+                    ):
+                        broken_pipe = True
+                finally:
+                    await sb.stop()
 
+        if sigterm.terminated:
+            return _SIGTERM_EXIT_CODE
         return _BROKEN_PIPE_EXIT_CODE if broken_pipe else 0
     except _TerminatedError:
         sigterm.terminated = True

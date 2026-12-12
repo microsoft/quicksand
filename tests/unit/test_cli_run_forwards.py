@@ -1373,3 +1373,181 @@ def test_sigterm_right_before_execute_returns_exits_143_without_blocking():
         if proc.stdout:
             proc.stdout.close()
         proc.stderr.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signal/pipe teardown tests")
+def test_round4_sigterm_stopping_banner_late_sigterm_full_stderr_and_broken_banners(monkeypatch):
+    import os
+    import subprocess
+    import time
+
+    # 1. Broken pipe on startup banner exits 141 without calling start().
+    started = False
+    stopped = False
+
+    class BrokenStdout:
+        def write(self, _text: str) -> int:
+            raise BrokenPipeError
+
+        def flush(self) -> None:
+            pass
+
+    class NoBootSandbox:
+        def __init__(self, **kwargs):
+            pass
+
+        async def start(self):
+            nonlocal started
+            started = True
+
+        async def stop(self):
+            nonlocal stopped
+            stopped = True
+
+    monkeypatch.setattr("quicksand_core.Sandbox", NoBootSandbox)
+    monkeypatch.setattr(sys, "stdout", BrokenStdout())
+    parser = argparse.ArgumentParser()
+    _add_arguments(parser)
+    assert cmd(parser.parse_args(["alpine:3.23"])) == 141
+    assert not started
+    assert not stopped
+
+    # 2. Broken pipe on welcome banner skips interactive shell and still stops sandbox.
+    shell_entered = False
+    writes = 0
+    started = False
+    stopped = False
+
+    class FailOnWelcomeStdout:
+        def write(self, _text: str) -> int:
+            nonlocal writes
+            writes += 1
+            if writes >= 2:
+                raise BrokenPipeError
+            return len(_text)
+
+        def flush(self) -> None:
+            pass
+
+    async def _fail_if_shell_entered(*_a, **_kw):
+        nonlocal shell_entered
+        shell_entered = True
+        return True
+
+    monkeypatch.setattr(sys, "stdout", FailOnWelcomeStdout())
+    monkeypatch.setattr("quicksand.cli.run._run_interactive_shell", _fail_if_shell_entered)
+    assert cmd(parser.parse_args(["alpine:3.23"])) == 141
+    assert started
+    assert stopped
+    assert not shell_entered
+
+    # 3. SIGTERM during "Stopping sandbox..." banner still invokes sb.stop() and returns 143.
+    repo_root = Path(__file__).parents[2]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [
+            str(repo_root / "packages" / "quicksand"),
+            str(repo_root / "packages" / "quicksand-core"),
+        ]
+    )
+    script_banner = (
+        "import argparse, os, signal, sys\n"
+        "from quicksand.cli import run as cli_run\n"
+        "import quicksand_core\n"
+        "class FakeSB:\n"
+        "    def __init__(self, **kw): pass\n"
+        "    async def start(self): pass\n"
+        "    async def stop(self):\n"
+        "        sys.stderr.write('STOPPED_OK\\n')\n"
+        "        sys.stderr.flush()\n"
+        "orig_write = cli_run._write_output\n"
+        "def hook_write(stream, text, *, sigterm=None):\n"
+        "    if 'Stopping sandbox' in text and sigterm is not None:\n"
+        "        sigterm.in_blocking_io = True\n"
+        "        os.kill(os.getpid(), signal.SIGTERM)\n"
+        "    return orig_write(stream, text, sigterm=sigterm)\n"
+        "cli_run._write_output = hook_write\n"
+        "quicksand_core.Sandbox = FakeSB\n"
+        "p = argparse.ArgumentParser()\n"
+        "cli_run._add_arguments(p)\n"
+        "sys.exit(cli_run.cmd(p.parse_args(['alpine:3.23'])))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script_banner],
+        input=b"exit\n",
+        capture_output=True,
+        env=env,
+        timeout=5.0,
+    )
+    assert proc.returncode == 143, f"rc={proc.returncode}, err={proc.stderr!r}"
+    assert b"STOPPED_OK\n" in proc.stderr
+
+    # 4. Late SIGTERM right before one-shot command finishes returns 143 (not 0).
+    script_late = (
+        "import argparse, os, signal, sys\n"
+        "from quicksand.cli.run import _add_arguments, cmd\n"
+        "from quicksand_core._types import ExecuteResult\n"
+        "import quicksand_core\n"
+        "class FakeSB:\n"
+        "    def __init__(self, **kw): pass\n"
+        "    async def start(self): pass\n"
+        "    async def execute(self, command, **kw):\n"
+        "        os.kill(os.getpid(), signal.SIGTERM)\n"
+        "        return ExecuteResult(stdout='', stderr='', exit_code=0)\n"
+        "    async def stop(self): pass\n"
+        "quicksand_core.Sandbox = FakeSB\n"
+        "p = argparse.ArgumentParser()\n"
+        "_add_arguments(p)\n"
+        "sys.exit(cmd(p.parse_args(['alpine:3.23', 'true'])))\n"
+    )
+    proc2 = subprocess.run(
+        [sys.executable, "-c", script_late],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        env=env,
+        timeout=5.0,
+    )
+    assert proc2.returncode == 143, f"expected 143, got {proc2.returncode}"
+
+    # 5. Ctrl+C with a completely full stderr pipe does not hang printing 'Interrupted.'.
+    script_full_stderr = (
+        "import argparse, os, signal, sys\n"
+        "from quicksand.cli.run import _add_arguments, cmd\n"
+        "import quicksand_core\n"
+        "os.set_blocking(2, False)\n"
+        "try:\n"
+        "    while True:\n"
+        "        os.write(2, b'X' * 4096)\n"
+        "except BlockingIOError:\n"
+        "    pass\n"
+        "os.set_blocking(2, True)\n"
+        "class FakeSB:\n"
+        "    def __init__(self, **kw): pass\n"
+        "    async def start(self):\n"
+        "        raise KeyboardInterrupt\n"
+        "    async def stop(self): pass\n"
+        "quicksand_core.Sandbox = FakeSB\n"
+        "p = argparse.ArgumentParser()\n"
+        "_add_arguments(p)\n"
+        "sys.exit(cmd(p.parse_args(['alpine:3.23', 'true'])))\n"
+    )
+    proc3 = subprocess.Popen(
+        [sys.executable, "-c", script_full_stderr],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    try:
+        t0 = time.monotonic()
+        rc3 = proc3.wait(timeout=5.0)
+        assert rc3 == 130
+        assert time.monotonic() - t0 < 3.0
+    finally:
+        if proc3.poll() is None:
+            proc3.kill()
+            proc3.wait()
+        if proc3.stdout:
+            proc3.stdout.close()
+        if proc3.stderr:
+            proc3.stderr.close()

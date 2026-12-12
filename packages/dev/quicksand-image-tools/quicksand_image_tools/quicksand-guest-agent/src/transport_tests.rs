@@ -1122,6 +1122,40 @@ async fn serial_disconnect_cancels_active_stdin_executions() {
     serial.disconnect().await;
 }
 
+#[tokio::test]
+async fn serial_disconnect_cancels_silent_legacy_stream_execution() {
+    let serial = SerialTest::new();
+    let busy = Arc::clone(&serial.busy);
+    serial.authenticate().await;
+    serial
+        .send(
+            2,
+            "execute_stream",
+            json!({"command": "sleep 30", "exclusive": true}),
+        )
+        .await;
+    let wait_busy = timeout(Duration::from_secs(2), async {
+        while !busy.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(wait_busy.is_ok(), "legacy exclusive command did not acquire lock");
+
+    serial.disconnect().await;
+
+    let wait_released = timeout(Duration::from_secs(3), async {
+        while busy.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        wait_released.is_ok(),
+        "silent legacy execute_stream did not release exclusive lock on disconnect"
+    );
+}
+
 
 #[tokio::test]
 async fn http_argv_runs_without_a_shell_and_shell_field_is_honored() {

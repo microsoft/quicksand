@@ -1001,8 +1001,8 @@ class TestOciRegistryClientAndPull:
             with (
                 patch("quicksand_core.qemu.oci.socket.socket", _StalledSocket),
                 patch(
-                    "quicksand_core.qemu.oci.select.select",
-                    side_effect=lambda _r, _w, _x, timeout: (time.sleep(timeout), ([], [], []))[1],
+                    "quicksand_core.qemu.oci._wait_socket_connect_ready",
+                    side_effect=lambda _sock, timeout: (time.sleep(timeout), False)[1],
                 ),
                 httpx.Client(timeout=10.0) as tcp_client,
                 pytest.raises(PullCancelledError),
@@ -1012,3 +1012,249 @@ class TestOciRegistryClientAndPull:
             assert time.monotonic() - t0 < 2.0
         finally:
             tcp_canceller.join(timeout=2.0)
+
+    def test_cancellable_http_request_isolation_keepalive_tls_fallback_and_tar_cancel(
+        self, tmp_path
+    ):
+        """Regression tests for Round-4 cancellation edge cases:
+        1. Cancelling scope A on a shared client does not abort unrelated request B.
+        2. Cancelling scope A aborts a reused pre-existing keep-alive connection even
+           while scope B is concurrently active on the same shared client.
+        3. Pre-handshake TLS abort raises ConnectError, never AttributeError.
+        4. Per-address connect deadline falls back to a second address after timeout.
+        5. Mid-member OCI tar merge stops promptly when cancelled during a large member.
+        """
+        import errno as _errno
+        import socket
+        import ssl
+        import tarfile
+        import threading
+        import time
+        from typing import Any, cast
+
+        import httpcore
+        from httpcore._backends.sync import SyncStream
+        from quicksand_core.qemu.oci import (
+            PullCancelledError,
+            _cancellable_connect_tcp,
+            _cancellable_http,
+            _CancellableReader,
+            _StreamTracker,
+            _TrackedNetworkStream,
+            merge_oci_layers_to_tar,
+        )
+
+        class _TimeoutSocket:
+            def setsockopt(self, *_a, **_kw) -> None:
+                pass
+
+            def setblocking(self, *_a, **_kw) -> None:
+                pass
+
+            def connect_ex(self, _addr) -> int:
+                return _errno.EINPROGRESS
+
+            def close(self) -> None:
+                pass
+
+        # 1 & 2: Shared-client isolation + warmed keep-alive cancellation under overlap.
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        port = srv.getsockname()[1]
+        stop_srv = threading.Event()
+        slow_accepted = threading.Event()
+        release_unrelated = threading.Event()
+        keepalive_stall_entered = threading.Event()
+
+        def _handle_conn(conn: socket.socket) -> None:
+            try:
+                while not stop_srv.is_set():
+                    conn.settimeout(5.0)
+                    data = conn.recv(4096)
+                    if not data:
+                        return
+                    line = data.splitlines()[0]
+                    if b"/warm" in line:
+                        conn.sendall(
+                            b"HTTP/1.1 200 OK\r\n"
+                            b"Content-Length: 4\r\n"
+                            b"Connection: keep-alive\r\n\r\nwarm"
+                        )
+                    elif b"/stall-keepalive" in line:
+                        keepalive_stall_entered.set()
+                        stop_srv.wait(5.0)
+                        return
+                    elif b"/unrelated" in line:
+                        slow_accepted.set()
+                        release_unrelated.wait(5.0)
+                        conn.sendall(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        )
+                        return
+                    elif b"/stall-cancel" in line:
+                        stop_srv.wait(5.0)
+                        return
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+        def _accept_loop() -> None:
+            srv.settimeout(0.2)
+            while not stop_srv.is_set():
+                try:
+                    c, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=_handle_conn, args=(c,), daemon=True).start()
+
+        accept_th = threading.Thread(target=_accept_loop, daemon=True)
+        accept_th.start()
+        try:
+            with httpx.Client(timeout=5.0) as shared:
+                # Warm a keep-alive connection BEFORE entering any cancel scope.
+                assert shared.get(f"http://127.0.0.1:{port}/warm").text == "warm"
+
+                # Start an unrelated request outside scope A.
+                unrelated_result: list[str] = []
+                unrelated_err: list[BaseException] = []
+
+                def _run_unrelated() -> None:
+                    try:
+                        r = shared.get(f"http://127.0.0.1:{port}/unrelated")
+                        unrelated_result.append(r.text)
+                    except BaseException as exc:
+                        unrelated_err.append(exc)
+
+                unrelated_th = threading.Thread(target=_run_unrelated, daemon=True)
+                unrelated_th.start()
+                assert slow_accepted.wait(2.0)
+
+                # Two overlapping scopes: B stays alive while A cancels on keep-alive.
+                ev_a = threading.Event()
+                ev_b = threading.Event()
+                canceller = threading.Thread(
+                    target=lambda: (
+                        keepalive_stall_entered.wait(2.0),
+                        time.sleep(0.05),
+                        ev_a.set(),
+                    ),
+                    daemon=True,
+                )
+                canceller.start()
+                t0 = time.monotonic()
+                with (
+                    _cancellable_http(shared, ev_b),
+                    pytest.raises(PullCancelledError),
+                    _cancellable_http(shared, ev_a),
+                ):
+                    shared.get(f"http://127.0.0.1:{port}/stall-keepalive")
+                assert time.monotonic() - t0 < 2.0
+                canceller.join(timeout=2.0)
+
+                # Unrelated request must still complete cleanly!
+                release_unrelated.set()
+                unrelated_th.join(timeout=3.0)
+                assert unrelated_err == []
+                assert unrelated_result == ["ok"]
+        finally:
+            stop_srv.set()
+            srv.close()
+            accept_th.join(timeout=2.0)
+
+        # 3. Pre-handshake TLS abort raises ConnectError, never AttributeError.
+        s1, s2 = socket.socketpair()
+        try:
+            tracker = _StreamTracker()
+            tracked = _TrackedNetworkStream(SyncStream(s1), tracker)
+            real_ctx = ssl.create_default_context()
+
+            class _AbortingSslCtx:
+                def wrap_socket(self, sock, **kwargs):
+                    wrapped_sock = real_ctx.wrap_socket(sock, **kwargs)
+                    tracker.abort_all()
+                    return wrapped_sock
+
+            with pytest.raises(httpcore.ConnectError):
+                tracked.start_tls(
+                    cast(Any, _AbortingSslCtx()), server_hostname="example.com", timeout=2.0
+                )
+        finally:
+            s1.close()
+            s2.close()
+
+        # 4. Per-address deadline falls back to second address after first address times out.
+        srv_fb = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_fb.bind(("127.0.0.1", 0))
+        srv_fb.listen(2)
+        fb_port = srv_fb.getsockname()[1]
+        real_socket_cls = socket.socket
+
+        class _FirstTimesOutSocket:
+            calls = 0
+
+            def __new__(cls, af, socktype, proto):
+                cls.calls += 1
+                if cls.calls == 1:
+                    return _TimeoutSocket()
+                return real_socket_cls(af, socktype, proto)
+
+        fake_infos = [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("192.0.2.1", fb_port)),
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", fb_port)),
+        ]
+        try:
+            with (
+                patch("quicksand_core.qemu.oci._cancellable_getaddrinfo", return_value=fake_infos),
+                patch("quicksand_core.qemu.oci.socket.socket", _FirstTimesOutSocket),
+                patch(
+                    "quicksand_core.qemu.oci._wait_socket_connect_ready",
+                    side_effect=lambda s, timeout: (
+                        (time.sleep(timeout), False)[1] if isinstance(s, _TimeoutSocket) else True
+                    ),
+                ),
+            ):
+                sock = _cancellable_connect_tcp(
+                    "dual.invalid",
+                    fb_port,
+                    timeout=0.15,
+                    local_address=None,
+                    socket_options=None,
+                    cancel_event=threading.Event(),
+                )
+                sock.close()
+            assert _FirstTimesOutSocket.calls == 2
+        finally:
+            srv_fb.close()
+
+        # 5. Mid-member tar cancellation interrupts merge inside a single large member.
+        layer_path = tmp_path / "big-layer.tar"
+        with tarfile.open(layer_path, "w") as tf:
+            info = tarfile.TarInfo(name="big.bin")
+            info.size = 4 * 1024 * 1024
+            tf.addfile(info, io.BytesIO(b"\x00" * info.size))
+
+        tar_cancel = threading.Event()
+        reads_seen = 0
+        orig_cr_read = _CancellableReader.read
+
+        def _cancel_after_few_reads(self, size: int = -1) -> bytes:
+            nonlocal reads_seen
+            reads_seen += 1
+            if reads_seen >= 4:
+                tar_cancel.set()
+            return orig_cr_read(self, size)
+
+        with (
+            patch.object(_CancellableReader, "read", _cancel_after_few_reads),
+            pytest.raises(PullCancelledError),
+        ):
+            merge_oci_layers_to_tar(
+                [(layer_path, "application/vnd.oci.image.layer.v1.tar")],
+                tmp_path / "merged.tar",
+                cancel_event=tar_cancel,
+            )
+        assert reads_seen <= 6

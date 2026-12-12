@@ -29,13 +29,14 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
 import time
 import urllib.parse
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -398,18 +399,47 @@ _IN_PROGRESS_ERRNOS = frozenset(
     for e in (errno.EINPROGRESS, errno.EWOULDBLOCK, getattr(errno, "WSAEWOULDBLOCK", None))
     if e is not None
 )
+_DNS_MAX_CONCURRENT = 8
+_DNS_SEMAPHORE = threading.BoundedSemaphore(_DNS_MAX_CONCURRENT)
 
 
 def _abort_stream(stream: Any) -> None:
-    """Shut down an httpcore NetworkStream's socket so blocked I/O wakes immediately.
+    """Wake blocked I/O on an httpcore NetworkStream's socket.
 
-    Only calls ``shutdown(SHUT_RDWR)`` rather than ``close()`` so the request thread
-    owns fd teardown and OpenSSL/macOS cannot stall waiting on a concurrently closed fd.
+    On POSIX, calls ``socket.socket.shutdown(raw_sock, SHUT_RDWR)`` directly so
+    ``SSLSocket.shutdown()`` never clears ``_sslobj`` and the request thread
+    retains sole ownership of fd teardown (avoiding macOS OpenSSL close races).
+    On Windows, Winsock ``shutdown()`` does not unblock a pending ``recv()``, so
+    we also close the underlying socket handle directly via
+    ``socket.socket.close(raw_sock)``.
     """
     raw_sock = getattr(stream, "_sock", None)
-    if raw_sock is not None:
+    if raw_sock is None:
+        return
+    if isinstance(raw_sock, socket.socket):
         with contextlib.suppress(OSError):
-            raw_sock.shutdown(socket.SHUT_RDWR)
+            socket.socket.shutdown(raw_sock, socket.SHUT_RDWR)
+        if sys.platform == "win32":
+            with contextlib.suppress(OSError):
+                socket.socket.close(raw_sock)
+        return
+    with contextlib.suppress(OSError):
+        raw_sock.shutdown(socket.SHUT_RDWR)
+    if sys.platform == "win32":
+        with contextlib.suppress(OSError):
+            raw_sock.close()
+
+
+def _abort_connection_streams(conn: Any) -> None:
+    """Abort every ``_network_stream`` reachable through nested httpcore connections."""
+    seen: set[int] = set()
+    cur = conn
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        stream = getattr(cur, "_network_stream", None)
+        if stream is not None:
+            _abort_stream(stream)
+        cur = getattr(cur, "_connection", None)
 
 
 def _iter_client_pools(client: httpx.Client) -> list[Any]:
@@ -431,18 +461,6 @@ def _iter_client_pools(client: httpx.Client) -> list[Any]:
     return pools
 
 
-def _abort_httpx_client(client: httpx.Client) -> None:
-    """Shutdown active sockets across *client*'s pools so blocked reads wake immediately."""
-    for pool in _iter_client_pools(client):
-        for conn in list(getattr(pool, "_connections", ())):
-            for obj in (conn, getattr(conn, "_connection", None)):
-                if obj is None:
-                    continue
-                stream = getattr(obj, "_network_stream", None)
-                if stream is not None:
-                    _abort_stream(stream)
-
-
 class _StreamTracker:
     """Tracks live httpcore NetworkStreams from TCP connect through TLS and reads."""
 
@@ -450,6 +468,11 @@ class _StreamTracker:
         self._lock = threading.Lock()
         self._streams: set[Any] = set()
         self._aborted = False
+
+    @property
+    def is_aborted(self) -> bool:
+        with self._lock:
+            return self._aborted
 
     def add(self, stream: Any) -> None:
         with self._lock:
@@ -470,16 +493,49 @@ class _StreamTracker:
             _abort_stream(stream)
 
 
-@dataclasses.dataclass
 class _CancelScope:
-    """Per-request/thread cancellation state stored in ``_ACTIVE_CANCEL_SCOPE``."""
+    """Per-scope cancellation state routing only this scope's in-flight requests."""
 
-    cancel_event: threading.Event
-    tracker: _StreamTracker
+    def __init__(self, cancel_event: threading.Event) -> None:
+        self.cancel_event = cancel_event
+        self.fallback_tracker = _StreamTracker()
+        self._lock = threading.Lock()
+        self._active_requests: dict[int, tuple[Any, _StreamTracker]] = {}
+        self._aborted = False
+
+    def register_request(self, request: Any, tracker: _StreamTracker) -> None:
+        with self._lock:
+            self._active_requests[id(request)] = (request, tracker)
+            aborted = self._aborted
+        if aborted:
+            tracker.abort_all()
+
+    def unregister_request(self, request: Any) -> None:
+        with self._lock:
+            self._active_requests.pop(id(request), None)
+
+    def abort_active(self, pools: list[Any]) -> None:
+        with self._lock:
+            self._aborted = True
+            active = list(self._active_requests.values())
+        self.fallback_tracker.abort_all()
+        for _, req_tracker in active:
+            req_tracker.abort_all()
+        if not active:
+            return
+        req_ids = {id(req) for req, _ in active}
+        for pool in pools:
+            for pool_req in list(getattr(pool, "_requests", ())):
+                if id(getattr(pool_req, "request", None)) in req_ids:
+                    _abort_connection_streams(getattr(pool_req, "connection", None))
 
 
 _ACTIVE_CANCEL_SCOPE: contextvars.ContextVar[_CancelScope | None] = contextvars.ContextVar(
     "quicksand_http_cancel_scope",
+    default=None,
+)
+_ACTIVE_REQUEST_TRACKER: contextvars.ContextVar[_StreamTracker | None] = contextvars.ContextVar(
+    "quicksand_http_request_tracker",
     default=None,
 )
 _POOL_WRAP_LOCK = threading.Lock()
@@ -492,8 +548,20 @@ def _cancellable_getaddrinfo(
     timeout: float | None,
     cancel_event: threading.Event,
 ) -> list[Any]:
-    """Run ``socket.getaddrinfo`` in a daemon thread so DNS stalls respect cancellation."""
+    """Run ``socket.getaddrinfo`` in a bounded daemon worker so DNS stalls respect cancellation."""
     _check_cancelled(cancel_event)
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
+    while True:
+        step = 0.05
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"DNS lookup timed out for {host}:{port}")
+            step = min(step, remaining)
+        if _DNS_SEMAPHORE.acquire(timeout=step):
+            break
+        _check_cancelled(cancel_event)
+
     done = threading.Event()
     result: list[Any] = []
     error: list[BaseException] = []
@@ -504,18 +572,39 @@ def _cancellable_getaddrinfo(
         except BaseException as exc:
             error.append(exc)
         finally:
+            _DNS_SEMAPHORE.release()
             done.set()
 
-    threading.Thread(target=_resolve, name="quicksand-dns-resolve", daemon=True).start()
-    deadline = (time.monotonic() + timeout) if timeout is not None else None
-    while not done.wait(0.05):
+    try:
+        threading.Thread(target=_resolve, name="quicksand-dns-resolve", daemon=True).start()
+    except BaseException:
+        _DNS_SEMAPHORE.release()
+        raise
+
+    while True:
+        step = 0.05
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"DNS lookup timed out for {host}:{port}")
+            step = min(step, remaining)
+        if done.wait(step):
+            break
         _check_cancelled(cancel_event)
-        if deadline is not None and time.monotonic() >= deadline:
-            raise TimeoutError(f"DNS lookup timed out for {host}:{port}")
     _check_cancelled(cancel_event)
     if error:
         raise error[0]
     return result
+
+
+def _wait_socket_connect_ready(sock: socket.socket, timeout: float) -> bool:
+    """Wait up to *timeout* seconds for a non-blocking ``connect_ex`` socket to complete."""
+    if hasattr(select, "poll"):
+        poller = select.poll()
+        poller.register(sock, select.POLLOUT | select.POLLERR | select.POLLHUP)
+        return bool(poller.poll(max(1, int(timeout * 1000))))
+    _, writable, exceptional = select.select([], [sock], [sock], timeout)
+    return bool(writable or exceptional)
 
 
 def _cancellable_connect_tcp(
@@ -527,8 +616,7 @@ def _cancellable_connect_tcp(
     socket_options: Any,
     cancel_event: threading.Event,
 ) -> socket.socket:
-    """Dial TCP with cancellation polling across both DNS lookup and connect()."""
-    deadline = (time.monotonic() + timeout) if timeout is not None else None
+    """Dial TCP with cancellation polling across DNS lookup and per-address connect()."""
     infos = _cancellable_getaddrinfo(host, port, timeout=timeout, cancel_event=cancel_event)
     if not infos:
         raise OSError(f"getaddrinfo returned empty list for {host}:{port}")
@@ -536,6 +624,7 @@ def _cancellable_connect_tcp(
     last_err: OSError | None = None
     for af, socktype, proto, _, sa in infos:
         _check_cancelled(cancel_event)
+        addr_deadline = (time.monotonic() + timeout) if timeout is not None else None
         sock: socket.socket | None = None
         try:
             sock = socket.socket(af, socktype, proto)
@@ -547,13 +636,12 @@ def _cancellable_connect_tcp(
                 while True:
                     _check_cancelled(cancel_event)
                     step = 0.05
-                    if deadline is not None:
-                        remaining = deadline - time.monotonic()
+                    if addr_deadline is not None:
+                        remaining = addr_deadline - time.monotonic()
                         if remaining <= 0:
                             raise TimeoutError(f"Timed out connecting to {host}:{port}")
                         step = min(step, remaining)
-                    _, writable, exceptional = select.select([], [sock], [sock], step)
-                    if writable or exceptional:
+                    if _wait_socket_connect_ready(sock, step):
                         err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
                         break
             if err != 0:
@@ -564,16 +652,14 @@ def _cancellable_connect_tcp(
                 sock.setsockopt(*option)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             return sock
-        except PullCancelledError:
+        except BaseException as exc:
             if sock is not None:
                 with contextlib.suppress(OSError):
                     sock.close()
+            if isinstance(exc, OSError):
+                last_err = exc
+                continue
             raise
-        except OSError as exc:
-            last_err = exc
-            if sock is not None:
-                with contextlib.suppress(OSError):
-                    sock.close()
     assert last_err is not None
     raise last_err
 
@@ -625,11 +711,16 @@ class _TrackedNetworkStream:
         upgraded = SyncStream(ssl_sock)
         wrapped = _TrackedNetworkStream(upgraded, self._tracker)
         try:
+            if self._tracker.is_aborted:
+                raise httpcore.ConnectError("Connection cancelled before TLS handshake")
             ssl_sock.do_handshake()
         except TimeoutError as exc:
             wrapped.close()
             raise httpcore.ConnectTimeout(exc) from exc
-        except OSError as exc:
+        except httpcore.ConnectError:
+            wrapped.close()
+            raise
+        except (OSError, AttributeError, ValueError) as exc:
             wrapped.close()
             raise httpcore.ConnectError(exc) from exc
         finally:
@@ -642,6 +733,72 @@ class _TrackedNetworkStream:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._stream, name)
+
+
+class _TrackedResponseStream:
+    """Wraps an httpcore response stream to unregister request tracking on close."""
+
+    def __init__(self, stream: Any, on_release: Callable[[], None]) -> None:
+        self._stream = stream
+        self._on_release = on_release
+        self._released = False
+
+    def _release(self) -> None:
+        if not self._released:
+            self._released = True
+            self._on_release()
+
+    def __iter__(self) -> Iterator[bytes]:
+        try:
+            yield from self._stream
+        except BaseException:
+            self._release()
+            raise
+
+    def close(self) -> None:
+        # Unregister before returning the keep-alive connection to the pool so a
+        # concurrent thread borrowing it cannot be aborted by this scope.
+        self._release()
+        if hasattr(self._stream, "close"):
+            self._stream.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+class _CancellableHandleRequest:
+    """Refcounted ``pool.handle_request`` wrapper tracking per-request cancellation."""
+
+    def __init__(self, orig: Any, *, had_instance_attr: bool) -> None:
+        self._orig = orig
+        self._had_instance_attr = had_instance_attr
+        self._refcount = 0
+
+    def __call__(self, request: Any) -> Any:
+        scope = _ACTIVE_CANCEL_SCOPE.get()
+        if scope is None:
+            return self._orig(request)
+        _check_cancelled(scope.cancel_event)
+        req_tracker = _StreamTracker()
+        scope.register_request(request, req_tracker)
+        req_token = _ACTIVE_REQUEST_TRACKER.set(req_tracker)
+        try:
+            response = self._orig(request)
+        except BaseException:
+            scope.unregister_request(request)
+            raise
+        finally:
+            _ACTIVE_REQUEST_TRACKER.reset(req_token)
+
+        stream = getattr(response, "stream", None)
+        if stream is not None and hasattr(stream, "close"):
+            response.stream = _TrackedResponseStream(
+                stream,
+                lambda: scope.unregister_request(request),
+            )
+        else:
+            scope.unregister_request(request)
+        return response
 
 
 class _CancellableNetworkBackend:
@@ -670,6 +827,7 @@ class _CancellableNetworkBackend:
             )
 
         _check_cancelled(scope.cancel_event)
+        tracker = _ACTIVE_REQUEST_TRACKER.get() or scope.fallback_tracker
         import httpcore
         from httpcore._backends.sync import SyncBackend, SyncStream
 
@@ -687,7 +845,7 @@ class _CancellableNetworkBackend:
                 raise httpcore.ConnectTimeout(exc) from exc
             except OSError as exc:
                 raise httpcore.ConnectError(exc) from exc
-            return _TrackedNetworkStream(SyncStream(sock), scope.tracker)
+            return _TrackedNetworkStream(SyncStream(sock), tracker)
 
         stream = self._inner.connect_tcp(
             host,
@@ -696,15 +854,16 @@ class _CancellableNetworkBackend:
             local_address=local_address,
             socket_options=socket_options,
         )
-        return _TrackedNetworkStream(stream, scope.tracker)
+        return _TrackedNetworkStream(stream, tracker)
 
     def connect_unix_socket(self, *args: Any, **kwargs: Any) -> Any:
         scope = _ACTIVE_CANCEL_SCOPE.get()
         if scope is None:
             return self._inner.connect_unix_socket(*args, **kwargs)
         _check_cancelled(scope.cancel_event)
+        tracker = _ACTIVE_REQUEST_TRACKER.get() or scope.fallback_tracker
         stream = self._inner.connect_unix_socket(*args, **kwargs)
-        return _TrackedNetworkStream(stream, scope.tracker)
+        return _TrackedNetworkStream(stream, tracker)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -715,7 +874,7 @@ def _cancellable_http(
     client: httpx.Client,
     cancel_event: threading.Event | None,
 ) -> Iterator[None]:
-    """Abort in-flight DNS/TCP/TLS/proxy/HTTP I/O on *client* promptly on cancel."""
+    """Abort in-flight DNS/TCP/TLS/proxy/HTTP I/O for this scope promptly on cancel."""
     if cancel_event is None:
         yield
         return
@@ -729,18 +888,28 @@ def _cancellable_http(
             raise
         return
 
-    scope = _CancelScope(cancel_event=cancel_event, tracker=_StreamTracker())
-    wrapped_pools: list[tuple[Any, _CancellableNetworkBackend]] = []
+    scope = _CancelScope(cancel_event=cancel_event)
+    wrapped_backends: list[tuple[Any, _CancellableNetworkBackend]] = []
+    wrapped_handlers: list[tuple[Any, _CancellableHandleRequest]] = []
+    pools = _iter_client_pools(client)
     with _POOL_WRAP_LOCK:
-        for pool in _iter_client_pools(client):
+        for pool in pools:
             backend = getattr(pool, "_network_backend", None)
-            if backend is None:
-                continue
-            if not isinstance(backend, _CancellableNetworkBackend):
-                backend = _CancellableNetworkBackend(backend)
-                pool._network_backend = backend
-            backend._refcount += 1
-            wrapped_pools.append((pool, backend))
+            if backend is not None:
+                if not isinstance(backend, _CancellableNetworkBackend):
+                    backend = _CancellableNetworkBackend(backend)
+                    pool._network_backend = backend
+                backend._refcount += 1
+                wrapped_backends.append((pool, backend))
+
+            handler = getattr(pool, "handle_request", None)
+            if handler is not None:
+                if not isinstance(handler, _CancellableHandleRequest):
+                    had_attr = "handle_request" in getattr(pool, "__dict__", {})
+                    handler = _CancellableHandleRequest(handler, had_instance_attr=had_attr)
+                    pool.handle_request = handler
+                handler._refcount += 1
+                wrapped_handlers.append((pool, handler))
 
     token = _ACTIVE_CANCEL_SCOPE.set(scope)
     done = threading.Event()
@@ -748,11 +917,7 @@ def _cancellable_http(
     def _watch() -> None:
         while not done.is_set():
             if cancel_event.wait(0.05):
-                scope.tracker.abort_all()
-                with _POOL_WRAP_LOCK:
-                    exclusive = all(b._refcount <= 1 for _, b in wrapped_pools)
-                if exclusive:
-                    _abort_httpx_client(client)
+                scope.abort_active(pools)
                 done.wait(0.05)
 
     watcher = threading.Thread(target=_watch, name="quicksand-http-cancel", daemon=True)
@@ -767,10 +932,17 @@ def _cancellable_http(
         watcher.join(timeout=1.0)
         _ACTIVE_CANCEL_SCOPE.reset(token)
         with _POOL_WRAP_LOCK:
-            for pool, backend in wrapped_pools:
+            for pool, backend in wrapped_backends:
                 backend._refcount -= 1
                 if backend._refcount <= 0 and getattr(pool, "_network_backend", None) is backend:
                     pool._network_backend = backend._inner
+            for pool, handler in wrapped_handlers:
+                handler._refcount -= 1
+                if handler._refcount <= 0 and getattr(pool, "handle_request", None) is handler:
+                    if handler._had_instance_attr:
+                        pool.handle_request = handler._orig
+                    else:
+                        delattr(pool, "handle_request")
 
 
 def _is_local_registry(registry: str) -> bool:
@@ -1264,14 +1436,46 @@ def _normalize_tar_path(raw: str) -> str:
     return "/".join(parts)
 
 
+class _CancellableReader:
+    """Bounded read wrapper that checks *cancel_event* during streaming tar decompression."""
+
+    _MAX_CHUNK = 65536
+
+    def __init__(self, fh: Any, cancel_event: threading.Event | None) -> None:
+        self._fh = fh
+        self._cancel_event = cancel_event
+
+    def read(self, size: int = -1) -> bytes:
+        _check_cancelled(self._cancel_event)
+        bounded = self._MAX_CHUNK if (size is None or size < 0 or size > self._MAX_CHUNK) else size
+        data = self._fh.read(bounded)
+        _check_cancelled(self._cancel_event)
+        return data
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._fh, name)
+
+
 @contextlib.contextmanager
-def _open_layer_tar(blob_path: Path, media_type: str = "") -> Iterator[tarfile.TarFile]:
+def _open_layer_tar(
+    blob_path: Path,
+    media_type: str = "",
+    *,
+    cancel_event: threading.Event | None = None,
+) -> Iterator[tarfile.TarFile]:
     """Open an OCI layer blob (uncompressed, gzip, or zstd) as a streaming TarFile."""
     with blob_path.open("rb") as probe:
         magic = probe.read(4)
 
+    def _wrap(fh: Any) -> Any:
+        return _CancellableReader(fh, cancel_event) if cancel_event is not None else fh
+
     if magic[:2] == b"\x1f\x8b" or "gzip" in media_type:
-        with gzip.open(blob_path, "rb") as gz, tarfile.open(fileobj=gz, mode="r|") as tf:
+        with (
+            blob_path.open("rb") as raw_fh,
+            gzip.GzipFile(fileobj=_wrap(raw_fh), mode="rb") as gz,
+            tarfile.open(fileobj=_wrap(gz), mode="r|") as tf,
+        ):
             yield tf
         return
 
@@ -1281,8 +1485,9 @@ def _open_layer_tar(blob_path: Path, media_type: str = "") -> Iterator[tarfile.T
             _stdlib_zstd = importlib.import_module("compression.zstd")
 
             with (
-                _stdlib_zstd.open(blob_path, "rb") as zs,
-                tarfile.open(fileobj=zs, mode="r|") as tf,
+                blob_path.open("rb") as raw_fh,
+                _stdlib_zstd.open(_wrap(raw_fh), "rb") as zs,
+                tarfile.open(fileobj=_wrap(zs), mode="r|") as tf,
             ):
                 yield tf
             return
@@ -1294,8 +1499,8 @@ def _open_layer_tar(blob_path: Path, media_type: str = "") -> Iterator[tarfile.T
             dctx = zstandard.ZstdDecompressor()
             with (
                 blob_path.open("rb") as raw_fh,
-                dctx.stream_reader(raw_fh) as zs,
-                tarfile.open(fileobj=zs, mode="r|") as tf,
+                dctx.stream_reader(_wrap(raw_fh)) as zs,
+                tarfile.open(fileobj=_wrap(zs), mode="r|") as tf,
             ):
                 yield tf
             return
@@ -1305,7 +1510,10 @@ def _open_layer_tar(blob_path: Path, media_type: str = "") -> Iterator[tarfile.T
                 "or the 'zstandard' package (pip install zstandard)."
             ) from e
 
-    with tarfile.open(blob_path, mode="r|") as tf:
+    with (
+        blob_path.open("rb") as raw_fh,
+        tarfile.open(fileobj=_wrap(raw_fh), mode="r|") as tf,
+    ):
         yield tf
 
 
@@ -1392,7 +1600,7 @@ def merge_oci_layers_to_tar(
         whiteouts: list[str] = []
         additions: list[tuple[int, str, bool, str | None]] = []
 
-        with _open_layer_tar(blob_path, media_type) as tf:
+        with _open_layer_tar(blob_path, media_type, cancel_event=cancel_event) as tf:
             for member_idx, member in enumerate(tf):
                 if seen_entries % 256 == 0:
                     _check_cancelled(cancel_event)
@@ -1452,7 +1660,7 @@ def merge_oci_layers_to_tar(
     with tarfile.open(out_tar, "w", format=tarfile.PAX_FORMAT) as out_tf:
         for layer_idx, (blob_path, media_type) in enumerate(layers):
             _check_cancelled(cancel_event)
-            with _open_layer_tar(blob_path, media_type) as tf:
+            with _open_layer_tar(blob_path, media_type, cancel_event=cancel_event) as tf:
                 for member_idx, member in enumerate(tf):
                     if member_idx % 256 == 0:
                         _check_cancelled(cancel_event)

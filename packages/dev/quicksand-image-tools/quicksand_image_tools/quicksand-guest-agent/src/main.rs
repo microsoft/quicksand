@@ -1463,6 +1463,7 @@ async fn serve_virtio_serial(
     // Keep legacy output unchanged, but backpressure the new stdin executions.
     let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel::<serde_json::Value>(64);
     let writer_chan = Arc::clone(&chan);
+    let mut legacy_stream_tasks = tokio::task::JoinSet::new();
     let writer_task = tokio::spawn(async move {
         loop {
             let msg = tokio::select! {
@@ -1694,12 +1695,21 @@ async fn serve_virtio_serial(
                     env.as_ref(),
                     user_pw.as_ref(),
                 );
-                tokio::spawn(async move {
+                while legacy_stream_tasks.try_join_next().is_some() {}
+                legacy_stream_tasks.spawn(async move {
                     run_command_stream(cmd, timeout_secs, timeout_duration, event_tx, exclusive_guard)
                         .await;
                 });
                 tokio::spawn(async move {
-                    while let Some(event) = event_rx.recv().await {
+                    loop {
+                        let event = tokio::select! {
+                            biased;
+                            _ = out_tx.closed() => break,
+                            event = event_rx.recv() => match event {
+                                Some(event) => event,
+                                None => break,
+                            },
+                        };
                         let frame = match event {
                             StreamEvent::Stdout(text) => {
                                 serde_json::json!({"id": id, "stream": "stdout", "data": text})
@@ -1817,6 +1827,7 @@ async fn serve_virtio_serial(
             log(&format!("Virtio-serial writer task failed: {error}"));
         }
     }
+    while legacy_stream_tasks.join_next().await.is_some() {}
 }
 
 // ============================================================================
