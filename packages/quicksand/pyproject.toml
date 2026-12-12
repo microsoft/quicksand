@@ -1,7 +1,7 @@
 [project]
 name = "quick-sandbox"
 version = "0.16.1.dev0"
-description = "A VM harness for AI agents that works on macOS, Linux, and Windows."
+description = "Run any Docker container from Python in a hardware-isolated Linux VM, without requiring Docker."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"

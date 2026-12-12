@@ -2,16 +2,16 @@
 
 *See [Under the Hood: Docker & OCI Images](../under-the-hood/docker-images.md) for how OCI layers are pulled, merged, converted to ext4, and cached.*
 
-Quicksand lets you boot any OCI or Docker container image in a real hardware-isolated Linux VM on macOS, Windows, or Linux. Install directly from PyPI. **No Docker daemon and no root privileges required.**
+Quicksand lets your Python app or AI agent boot any Docker or OCI container image in a hardware-isolated Linux VM on macOS, Windows, or Linux. Add `quick-sandbox` as a Python dependency and your users never need Docker Desktop, a daemon, WSL2, or root privileges to run your container images.
 
-Pull and boot container images directly from Docker Hub, GHCR, MCR, ECR, or any OCI registry — including minimal, distroless, and `scratch` images — without modifying them.
+Pull and boot container images directly from Docker Hub, GHCR, MCR, ECR, or any OCI registry (including minimal, distroless, and `scratch` images) without modifying them.
 
 ## Boot Any Registry Image Without Docker or Root Privileges
 
-Install Quicksand from PyPI:
+Add Quicksand as a dependency:
 
 ```bash
-pip install quick-sandbox
+uv add quick-sandbox  # or: pip install quick-sandbox
 ```
 
 Pass any OCI image reference to `Sandbox` or `quicksand run`:
@@ -100,7 +100,7 @@ pypi_dir = pull_pypi_image("pypi://quicksand-alpine")
 When you need custom packages or files baked into an image from a local `Dockerfile` (or a local Docker image not pushed to a registry), install the dev extra and use `quicksand dev build-image`:
 
 ```bash
-pip install 'quick-sandbox[dev]'
+uv add --dev 'quick-sandbox[dev]'  # or: pip install 'quick-sandbox[dev]'
 ```
 
 `quicksand dev build-image` uses Docker on the host to build a Dockerfile or export a local Docker image for Quicksand:
@@ -126,17 +126,16 @@ quicksand run my-app
 
 Local images are stored in `~/.quicksand/images/<name>/` (or `<workspace>/.quicksand/images/<name>/` with `--workspace`). List or remove them with `quicksand list` and `quicksand clean <name>`.
 
-## OCI Image or PyPI Package?
+## Distributing Environments with Your Python Package
 
-Use OCI images directly by default. They need no packaging, work with any registry, and avoid PyPI's 100 MB wheel limit (up to 16 GiB uncompressed).
+When you are building a Python tool, library, or AI agent that depends on a Linux environment, Quicksand supports three distribution patterns so your end users never have to install Docker:
 
-Package a Dockerfile as a PyPI wheel when you want:
-
-- **Offline first boot.** The wheel ships a ready-to-boot disk image, skipping the initial registry pull.
-- **Lockfile pinning.** Declare the VM image in `pyproject.toml` / `uv.lock` like any other Python dependency.
-- **A custom Python API.** Ship a `Sandbox` subclass (like `UbuntuSandbox`) versioned with the image.
-
-Public PyPI caps wheels at 100 MB, so use OCI for large images (browsers, ML stacks).
+1. **Pull an OCI image on demand (default).** Depend on `quick-sandbox` and pass a registry reference to `Sandbox(image=...)`. Works with any public or private registry and avoids PyPI's 100 MB wheel limit (up to 16 GiB uncompressed). Pin a manifest digest (`@sha256:...`) for deterministic runs and offline reuse after first pull.
+2. **Ship a thin wrapper wheel pinned to your OCI image.** Publish a small pure-Python package exporting a `Sandbox` subclass pinned to your multi-arch OCI tag (the same pattern used by `quicksand-agent` and `quicksand-ubuntu-desktop`). Your users install a normal Python package and get a versioned Python API without the 100 MB PyPI wheel ceiling.
+3. **Bundle the disk image in a PyPI wheel.** Package a Dockerfile directly as a PyPI wheel (up to 100 MB, like `quicksand-alpine` and `quicksand-ubuntu`) when you want:
+   - **Offline first boot:** the wheel ships a ready-to-boot disk image, skipping the initial registry pull.
+   - **Lockfile pinning:** declare the VM image in `pyproject.toml` and `uv.lock` like any other Python dependency.
+   - **A custom Python API:** ship a `Sandbox` subclass versioned with the image.
 
 To scaffold a publishable image package:
 

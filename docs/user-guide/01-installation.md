@@ -4,21 +4,21 @@
 
 ## Install quicksand
 
-Install directly from PyPI to boot any OCI or Docker container image in a real hardware-isolated Linux VM. Everything needed to run Linux VMs — including QEMU and the guest Linux kernel — is bundled by default, with no Docker daemon and no root privileges required:
+Add `quick-sandbox` as a Python dependency to boot any Docker or OCI container image in a hardware-isolated Linux VM on macOS, Windows, or Linux. Your users install your package like any other Python tool, with no Docker daemon, WSL2, or root privileges required:
 
 ```bash
-pip install quick-sandbox
+uv add quick-sandbox  # or: pip install quick-sandbox
 ```
 
 Or include pre-built sandbox extras (see [Pre-built Packages](#pre-built-packages)):
 
 ```bash
-pip install 'quick-sandbox[alpine,ubuntu]'
+uv add 'quick-sandbox[alpine,ubuntu]'
 ```
 
-This installs the Python library, CLI, guest Linux kernel, and bundled QEMU on supported platforms (macOS ARM64, Linux x86_64/ARM64, Windows x86_64/ARM64) — no system QEMU installation needed.
+This installs the Python library, CLI, guest Linux kernel, and bundled QEMU on supported platforms (macOS ARM64, Linux x86_64/ARM64, Windows x86_64/ARM64), so no system QEMU installation is needed.
 
-Pre-built environments (`AlpineSandbox`, `UbuntuSandbox`, etc.) are available as `quick-sandbox` extras: `alpine` and `ubuntu` bundle their disk images in PyPI wheels (no download at runtime), while the four larger packages wrap multi-arch GHCR OCI images — see [OCI Images](../packages/oci-images.md).
+Pre-built environments (`AlpineSandbox`, `UbuntuSandbox`, etc.) are available as `quick-sandbox` extras: `alpine` and `ubuntu` bundle their disk images in PyPI wheels (no download at runtime), while the four larger packages wrap multi-arch GHCR OCI images (see [OCI Images](../packages/oci-images.md)).
 
 To declare it as a dependency in your `pyproject.toml`:
 

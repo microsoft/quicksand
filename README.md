@@ -7,43 +7,47 @@
 
 ![Quicksand](docs/banner-light.png)
 
-**Quicksand gives AI agents hardware-isolated Linux VMs with zero system dependencies.** Install from PyPI on macOS, Windows, or Linux and boot any Docker or OCI container image with no Docker daemon or root privileges required. Control execution, network isolation, host file mounts, and snapshot/restore through a clean async Python API.
+**Run any Docker container from Python, without requiring Docker on your users' machines.**
+
+Add `quick-sandbox` as a Python dependency and your app or AI agent can boot hardware-isolated Linux VMs on macOS, Windows, and Linux. Your users install your package like any other Python tool, with no Docker daemon, WSL2, root privileges, or cloud account to set up.
+
+```bash
+uv add quick-sandbox  # or: pip install quick-sandbox
+```
+
+```python
+from quicksand import Sandbox
+
+async with Sandbox(image="python:3.12-slim") as sb:
+    result = await sb.execute("python3 --version")
+    print(result.stdout)
+```
+
+## Why Quicksand?
+
+- **Ship container-backed Python tools with zero host setup:** Pull any Docker or OCI image on demand, or distribute a custom environment as a PyPI wheel for offline boot and lockfile pinning.
+- **Sandbox AI agents locally with real VMs:** Ship hypervisor isolation directly inside your agent package. Sandboxes start offline by default and support domain allowlists, host-service forwarding, fast checkpoint/revert, multiple Linux users, and optional desktop control.
 
 ## 🤝 Notable Projects
 
 - **[external-sandbox](https://github.com/prime-radiant-inc/external-sandbox):** Tools for running coding agents against external sandboxes.
 - **[MagenticLite](https://github.com/microsoft/magentic-ui):** An experimental agent that works across the browser and local file system.
 
-## 🚀 Recent Releases
-
-- **quick-sandbox v0.16.0 / quicksand-core v0.17.0 / quicksand-net v0.1.0** (2026-12-07)
-  - 🛡️ **Network firewall policies:** Control which domains, IPs, and ports a sandbox can reach with `NetworkPolicy` presets (`deny_all()`, `public()`, `lan()`) or custom `Egress`/`Ingress` rules, and update rules, mounts, or port forwards live on running sandboxes.
-- **quick-sandbox v0.14.0 / quicksand-core v0.15.0 / quicksand-kernel v0.1.0** (2026-12-03)
-  - 📦 **Dockerless OCI images:** Pull and boot container images directly from Docker Hub, GHCR, or any OCI registry via `Sandbox(image="docker://...")`, without Docker even installed.
-  - 🪶 **Smaller, unified images:** All shipped images now share `quicksand-kernel`, shrinking Alpine to ~8 MB and Ubuntu to ~48 MB (now published directly on PyPI).
-- **quick-sandbox v0.13.0 / quicksand-core v0.14.0** (2026-10-14)
-  - 🔁 **Bidirectional port forwarding:** `Forward(Guest(...), Host(...))` lets guests reach services on the host, such as proxies, databases, and APIs.
-- **quick-sandbox v0.12.0 / quicksand-core v0.13.0** (2026-09-14)
-  - 👥 **Guest OS users:** `create_user()` and `execute(user=...)` run commands as separate accounts with their own home directories.
-  - 📥 **Streaming stdin:** `execute(stdin=...)` streams input to commands while output streams back.
-
-See the [changelog](CHANGELOG.md) for details.
-
 ## Installation
 
-Install directly from PyPI to boot any OCI or Docker container image in a real VM. Bundled QEMU and the shared guest kernel are included by default (no Docker daemon and no root privileges required):
+Add `quick-sandbox` to your project to boot any Docker or OCI container image in a real VM:
 
 ```bash
-pip install quick-sandbox
+uv add quick-sandbox  # or: pip install quick-sandbox
 ```
 
 Or include any of Quicksand's pre-built sandbox packages (`alpine`, `ubuntu`, `alpine-desktop`, `ubuntu-desktop`, `agent`, `cua`, or `all`):
 
 ```bash
-pip install 'quick-sandbox[alpine]'          # AlpineSandbox (bundled wheel, ~8 MB)
-pip install 'quick-sandbox[ubuntu]'          # UbuntuSandbox (bundled wheel, ~48 MB)
-pip install 'quick-sandbox[ubuntu-desktop]'  # UbuntuDesktopSandbox (GHCR OCI-backed)
-pip install 'quick-sandbox[agent]'           # AgentSandbox (GHCR OCI-backed)
+uv add 'quick-sandbox[alpine]'          # AlpineSandbox (bundled wheel, ~8 MB)
+uv add 'quick-sandbox[ubuntu]'          # UbuntuSandbox (bundled wheel, ~48 MB)
+uv add 'quick-sandbox[ubuntu-desktop]'  # UbuntuDesktopSandbox (GHCR OCI-backed)
+uv add 'quick-sandbox[agent]'           # AgentSandbox (GHCR OCI-backed)
 ```
 
 Prefer to pre-cache an OCI or PyPI image without installing extras into your Python environment? Use `quicksand pull`:
@@ -56,7 +60,7 @@ quicksand pull pypi://quicksand-alpine
 Prefer your own system QEMU instead of the bundled binary? Install `quicksand-core` and `quicksand-kernel` directly:
 
 ```bash
-pip install quicksand-core quicksand-kernel
+uv add quicksand-core quicksand-kernel
 ```
 
 ## Usage
@@ -270,7 +274,22 @@ In addition to booting any OCI container image directly with `Sandbox(image=...)
 | `quick-sandbox[agent]` | `AgentSandbox` | `ghcr.io/microsoft/quicksand/agent` | Ubuntu 24.04 + Python 3.12, uv, build-essential, requests, pyyaml, ddgs, markitdown |
 | `quick-sandbox[cua]` | `CuaSandbox` | `ghcr.io/microsoft/quicksand/cua` | Ubuntu 24.04 + Python 3.12, Xvfb, x11vnc, noVNC, Playwright, Chromium |
 
-All images share `quicksand-kernel` at boot. `quicksand-alpine` and `quicksand-ubuntu` bundle their disk images directly in PyPI wheels; the four larger packages wrap multi-arch GHCR OCI images — see [OCI Images](docs/packages/oci-images.md).
+All images share `quicksand-kernel` at boot. `quicksand-alpine` and `quicksand-ubuntu` bundle their disk images directly in PyPI wheels; the four larger packages wrap multi-arch GHCR OCI images (see [OCI Images](docs/packages/oci-images.md)).
+
+## 🚀 Recent Releases
+
+- **quick-sandbox v0.16.0 / quicksand-core v0.17.0 / quicksand-net v0.1.0** (2026-12-07)
+  - 🛡️ **Network firewall policies:** Control which domains, IPs, and ports a sandbox can reach with `NetworkPolicy` presets (`deny_all()`, `public()`, `lan()`) or custom `Egress`/`Ingress` rules, and update rules, mounts, or port forwards live on running sandboxes.
+- **quick-sandbox v0.14.0 / quicksand-core v0.15.0 / quicksand-kernel v0.1.0** (2026-12-03)
+  - 📦 **Dockerless OCI images:** Pull and boot container images directly from Docker Hub, GHCR, or any OCI registry via `Sandbox(image="docker://...")`, without Docker even installed.
+  - 🪶 **Smaller, unified images:** All shipped images now share `quicksand-kernel`, shrinking Alpine to ~8 MB and Ubuntu to ~48 MB (now published directly on PyPI).
+- **quick-sandbox v0.13.0 / quicksand-core v0.14.0** (2026-10-14)
+  - 🔁 **Bidirectional port forwarding:** `Forward(Guest(...), Host(...))` lets guests reach services on the host, such as proxies, databases, and APIs.
+- **quick-sandbox v0.12.0 / quicksand-core v0.13.0** (2026-09-14)
+  - 👥 **Guest OS users:** `create_user()` and `execute(user=...)` run commands as separate accounts with their own home directories.
+  - 📥 **Streaming stdin:** `execute(stdin=...)` streams input to commands while output streams back.
+
+See the [changelog](CHANGELOG.md) for details.
 
 ## Building from source
 

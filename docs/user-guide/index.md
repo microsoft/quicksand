@@ -1,8 +1,13 @@
 # Quicksand: User Guide
 
-Quicksand runs any OCI or Docker container image inside a hardware-isolated Linux VM on macOS, Windows, or Linux — installed from PyPI with **no Docker daemon and no root privileges required**. Control every sandbox through an async Python API.
+Quicksand lets you run any Docker or OCI container image from Python without requiring Docker on your users' machines. Add `quick-sandbox` as a Python dependency and your app or AI agent can boot hardware-isolated Linux VMs on macOS, Windows, and Linux. Your users install your package like any other Python tool, with no Docker daemon, WSL2, root privileges, or cloud account to set up.
 
-The key capabilities:
+## Why Quicksand?
+
+- **Ship container-backed Python tools with zero host setup.** Pull any Docker or OCI image on demand, or package a custom environment as a PyPI wheel for offline boot and lockfile pinning.
+- **Sandbox AI agents locally with real VMs.** Ship hypervisor isolation directly inside your agent package, with default-deny networking, domain allowlists, host-service forwarding, checkpoint/revert, multiple Linux users, and optional desktop control.
+
+## Key capabilities
 
 - **Run any container image.** Boot unmodified Docker or OCI images, even distroless, with no Docker daemon or root privileges.
 - **Run commands.** Execute shell or direct argv commands and get stdout/stderr/exit code.
