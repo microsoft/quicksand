@@ -7,7 +7,7 @@ license = "MIT"
 
 [dependencies]
 # Async runtime - multi-threaded for concurrent request handling
-tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "process", "time", "fs", "macros", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "process", "signal", "time", "fs", "macros", "sync"] }
 
 # HTTP server - lightweight
 axum = { version = "0.7", default-features = false, features = ["json", "tokio", "http1"] }
