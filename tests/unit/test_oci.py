@@ -1258,3 +1258,106 @@ class TestOciRegistryClientAndPull:
                 cancel_event=tar_cancel,
             )
         assert reads_seen <= 6
+
+        # 6. Cancelled request queued on a saturated connection pool aborts promptly,
+        #    and an abort right before close() does not return a shut-down socket to the pool.
+        srv_pool = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_pool.bind(("127.0.0.1", 0))
+        srv_pool.listen(8)
+        pool_port = srv_pool.getsockname()[1]
+        stop_pool = threading.Event()
+        hold_release = threading.Event()
+        hold_entered = threading.Event()
+
+        def _handle_pool_conn(conn: socket.socket) -> None:
+            try:
+                while not stop_pool.is_set():
+                    conn.settimeout(5.0)
+                    req_bytes = conn.recv(4096)
+                    if not req_bytes:
+                        return
+                    line = req_bytes.splitlines()[0]
+                    if b"/hold" in line:
+                        hold_entered.set()
+                        conn.sendall(
+                            b"HTTP/1.1 200 OK\r\n"
+                            b"Content-Length: 4\r\n"
+                            b"Connection: keep-alive\r\n\r\nhi"
+                        )
+                        hold_release.wait(5.0)
+                        conn.sendall(b"!!")
+                    else:
+                        conn.sendall(
+                            b"HTTP/1.1 200 OK\r\n"
+                            b"Content-Length: 2\r\n"
+                            b"Connection: keep-alive\r\n\r\nok"
+                        )
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+        def _pool_accept() -> None:
+            srv_pool.settimeout(0.2)
+            while not stop_pool.is_set():
+                try:
+                    c, _ = srv_pool.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=_handle_pool_conn, args=(c,), daemon=True).start()
+
+        pool_accept_th = threading.Thread(target=_pool_accept, daemon=True)
+        pool_accept_th.start()
+        try:
+            with httpx.Client(
+                limits=httpx.Limits(max_connections=1),
+                timeout=5.0,
+            ) as single_client:
+                # 6a. Hold the single connection slot while a cancelled request waits for it.
+                holder_done = threading.Event()
+
+                def _hold_slot() -> None:
+                    with single_client.stream("GET", f"http://127.0.0.1:{pool_port}/hold") as r:
+                        chunks = r.iter_bytes()
+                        next(chunks)
+                        hold_release.wait(5.0)
+                        list(chunks)
+                    holder_done.set()
+
+                holder_th = threading.Thread(target=_hold_slot, daemon=True)
+                holder_th.start()
+                assert hold_entered.wait(2.0)
+
+                pool_cancel = threading.Event()
+                timer = threading.Timer(0.08, pool_cancel.set)
+                timer.start()
+                t0 = time.monotonic()
+                try:
+                    with (
+                        pytest.raises(PullCancelledError),
+                        _cancellable_http(single_client, pool_cancel),
+                    ):
+                        single_client.get(f"http://127.0.0.1:{pool_port}/queued")
+                    assert time.monotonic() - t0 < 1.5
+                finally:
+                    timer.cancel()
+                    hold_release.set()
+                    holder_th.join(timeout=3.0)
+                assert holder_done.is_set()
+
+                # 6b. Cancel after reading body but before close(); next request must still succeed.
+                late_cancel = threading.Event()
+                with (
+                    _cancellable_http(single_client, late_cancel),
+                    single_client.stream("GET", f"http://127.0.0.1:{pool_port}/ok") as resp,
+                ):
+                    assert resp.read() == b"ok"
+                    late_cancel.set()
+                    time.sleep(0.12)
+                assert single_client.get(f"http://127.0.0.1:{pool_port}/after").text == "ok"
+        finally:
+            stop_pool.set()
+            srv_pool.close()
+            pool_accept_th.join(timeout=2.0)

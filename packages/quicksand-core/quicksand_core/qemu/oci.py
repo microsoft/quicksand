@@ -493,6 +493,27 @@ class _StreamTracker:
             _abort_stream(stream)
 
 
+def _is_connection_shared(pool: Any, target_pr: Any, conn: Any) -> bool:
+    """Return True if another active PoolRequest in *pool* shares *conn* (e.g. HTTP/2)."""
+    if pool is None or conn is None:
+        return False
+    return any(
+        other_pr is not target_pr and getattr(other_pr, "connection", None) is conn
+        for other_pr in list(getattr(pool, "_requests", ()))
+    )
+
+
+class _ActiveRequest:
+    """Per-request ownership state coordinating socket abort vs. return to pool."""
+
+    def __init__(self, request: Any) -> None:
+        self.request = request
+        self.tracker = _StreamTracker()
+        self.lock = threading.Lock()
+        self.closed = False
+        self.aborted = False
+
+
 class _CancelScope:
     """Per-scope cancellation state routing only this scope's in-flight requests."""
 
@@ -500,34 +521,56 @@ class _CancelScope:
         self.cancel_event = cancel_event
         self.fallback_tracker = _StreamTracker()
         self._lock = threading.Lock()
-        self._active_requests: dict[int, tuple[Any, _StreamTracker]] = {}
+        self._active_requests: dict[int, _ActiveRequest] = {}
         self._aborted = False
 
-    def register_request(self, request: Any, tracker: _StreamTracker) -> None:
+    def register_request(self, request: Any) -> _ActiveRequest:
+        active_req = _ActiveRequest(request)
         with self._lock:
-            self._active_requests[id(request)] = (request, tracker)
+            self._active_requests[id(request)] = active_req
             aborted = self._aborted
         if aborted:
-            tracker.abort_all()
+            with active_req.lock:
+                if not active_req.closed:
+                    active_req.aborted = True
+                    active_req.tracker.abort_all()
+        return active_req
 
-    def unregister_request(self, request: Any) -> None:
+    def unregister_request(self, request: Any) -> bool:
+        """Mark *request* closed atomically with any in-flight abort; return True if aborted."""
         with self._lock:
-            self._active_requests.pop(id(request), None)
+            active_req = self._active_requests.pop(id(request), None)
+        if active_req is None:
+            return False
+        with active_req.lock:
+            active_req.closed = True
+            return active_req.aborted
 
     def abort_active(self, pools: list[Any]) -> None:
         with self._lock:
             self._aborted = True
-            active = list(self._active_requests.values())
+            active_reqs = list(self._active_requests.values())
         self.fallback_tracker.abort_all()
-        for _, req_tracker in active:
-            req_tracker.abort_all()
-        if not active:
-            return
-        req_ids = {id(req) for req, _ in active}
-        for pool in pools:
-            for pool_req in list(getattr(pool, "_requests", ())):
-                if id(getattr(pool_req, "request", None)) in req_ids:
-                    _abort_connection_streams(getattr(pool_req, "connection", None))
+        for active_req in active_reqs:
+            with active_req.lock:
+                if active_req.closed:
+                    continue
+                shared = False
+                matched_conns: list[Any] = []
+                for pool in pools:
+                    for pool_req in list(getattr(pool, "_requests", ())):
+                        if getattr(pool_req, "request", None) is active_req.request:
+                            conn = getattr(pool_req, "connection", None)
+                            if _is_connection_shared(pool, pool_req, conn):
+                                shared = True
+                            elif conn is not None:
+                                matched_conns.append(conn)
+                if shared:
+                    continue
+                active_req.aborted = True
+                active_req.tracker.abort_all()
+                for conn in matched_conns:
+                    _abort_connection_streams(conn)
 
 
 _ACTIVE_CANCEL_SCOPE: contextvars.ContextVar[_CancelScope | None] = contextvars.ContextVar(
@@ -735,35 +778,34 @@ class _TrackedNetworkStream:
         return getattr(self._stream, name)
 
 
-class _TrackedResponseStream:
-    """Wraps an httpcore response stream to unregister request tracking on close."""
+def _wrap_response_stream(response: Any, on_release: Callable[[], bool]) -> None:
+    """Hook ``response.stream.close`` so tracking releases before pool return."""
+    stream = getattr(response, "stream", None)
+    if stream is None or not hasattr(stream, "close"):
+        on_release()
+        return
+    orig_close = stream.close
+    released = False
 
-    def __init__(self, stream: Any, on_release: Callable[[], None]) -> None:
-        self._stream = stream
-        self._on_release = on_release
-        self._released = False
+    def _close() -> Any:
+        nonlocal released
+        if not released:
+            released = True
+            was_aborted = on_release()
+            if was_aborted:
+                pool_req = getattr(stream, "_pool_request", None)
+                pool = getattr(stream, "_pool", None)
+                conn = getattr(pool_req, "connection", None)
+                if (
+                    conn is not None
+                    and hasattr(conn, "close")
+                    and not _is_connection_shared(pool, pool_req, conn)
+                ):
+                    with contextlib.suppress(Exception):
+                        conn.close()
+        return orig_close()
 
-    def _release(self) -> None:
-        if not self._released:
-            self._released = True
-            self._on_release()
-
-    def __iter__(self) -> Iterator[bytes]:
-        try:
-            yield from self._stream
-        except BaseException:
-            self._release()
-            raise
-
-    def close(self) -> None:
-        # Unregister before returning the keep-alive connection to the pool so a
-        # concurrent thread borrowing it cannot be aborted by this scope.
-        self._release()
-        if hasattr(self._stream, "close"):
-            self._stream.close()
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._stream, name)
+    stream.close = _close
 
 
 class _CancellableHandleRequest:
@@ -778,26 +820,56 @@ class _CancellableHandleRequest:
         scope = _ACTIVE_CANCEL_SCOPE.get()
         if scope is None:
             return self._orig(request)
-        _check_cancelled(scope.cancel_event)
-        req_tracker = _StreamTracker()
-        scope.register_request(request, req_tracker)
-        req_token = _ACTIVE_REQUEST_TRACKER.set(req_tracker)
-        try:
-            response = self._orig(request)
-        except BaseException:
-            scope.unregister_request(request)
-            raise
-        finally:
-            _ACTIVE_REQUEST_TRACKER.reset(req_token)
 
-        stream = getattr(response, "stream", None)
-        if stream is not None and hasattr(stream, "close"):
-            response.stream = _TrackedResponseStream(
-                stream,
-                lambda: scope.unregister_request(request),
-            )
-        else:
-            scope.unregister_request(request)
+        import httpcore
+
+        orig_extensions = getattr(request, "extensions", None)
+        orig_timeouts = (
+            orig_extensions.get("timeout") if isinstance(orig_extensions, dict) else None
+        )
+        caller_pool_timeout = orig_timeouts.get("pool") if isinstance(orig_timeouts, dict) else None
+        pool_deadline = (
+            (time.monotonic() + caller_pool_timeout)
+            if isinstance(caller_pool_timeout, (int, float))
+            else None
+        )
+
+        while True:
+            _check_cancelled(scope.cancel_event)
+            step = 0.05
+            if pool_deadline is not None:
+                remaining = pool_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise httpcore.PoolTimeout("Timed out waiting for a connection from the pool")
+                step = min(step, remaining)
+
+            if isinstance(orig_extensions, dict):
+                patched = dict(orig_timeouts) if isinstance(orig_timeouts, dict) else {}
+                patched["pool"] = step
+                orig_extensions["timeout"] = patched
+
+            active_req = scope.register_request(request)
+            req_token = _ACTIVE_REQUEST_TRACKER.set(active_req.tracker)
+            try:
+                response = self._orig(request)
+                break
+            except httpcore.PoolTimeout:
+                scope.unregister_request(request)
+                _check_cancelled(scope.cancel_event)
+                if pool_deadline is not None and time.monotonic() >= pool_deadline:
+                    raise
+            except BaseException:
+                scope.unregister_request(request)
+                raise
+            finally:
+                _ACTIVE_REQUEST_TRACKER.reset(req_token)
+                if isinstance(orig_extensions, dict):
+                    if orig_timeouts is None:
+                        orig_extensions.pop("timeout", None)
+                    else:
+                        orig_extensions["timeout"] = orig_timeouts
+
+        _wrap_response_stream(response, lambda: scope.unregister_request(request))
         return response
 
 

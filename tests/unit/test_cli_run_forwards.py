@@ -1551,3 +1551,29 @@ def test_round4_sigterm_stopping_banner_late_sigterm_full_stderr_and_broken_bann
             proc3.stdout.close()
         if proc3.stderr:
             proc3.stderr.close()
+
+
+def test_write_best_effort_skips_redirected_windows_stderr(monkeypatch):
+    from typing import Any, cast
+
+    from quicksand.cli.run import _write_best_effort
+
+    wrote = False
+
+    class _RedirectedWinStderr:
+        def isatty(self) -> bool:
+            return False
+
+        def write(self, _text: str) -> int:
+            nonlocal wrote
+            wrote = True
+            return len(_text)
+
+        def flush(self) -> None:
+            pass
+
+    fake_err = _RedirectedWinStderr()
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "__stderr__", fake_err)
+    _write_best_effort("\nInterrupted.\n", cast(Any, fake_err))
+    assert not wrote

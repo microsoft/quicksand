@@ -529,27 +529,34 @@ def _write_best_effort(text: str, stream: TextIO | None) -> None:
     """Write a short diagnostic without blocking on a full or broken pipe."""
     if stream is None:
         return
-    if sys.platform != "win32" and stream is sys.__stderr__ and hasattr(select, "poll"):
-        try:
-            fd = stream.fileno()
-        except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
-            fd = -1
-        if fd >= 0:
+    if stream is sys.__stderr__:
+        if sys.platform == "win32":
             try:
-                poller = select.poll()
-                poller.register(fd, select.POLLOUT)
-                events = poller.poll(0)
-                if not events:
+                if not stream.isatty():
                     return
-                revents = events[0][1]
-                if revents & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+            except (AttributeError, OSError, ValueError):
+                return
+        elif hasattr(select, "poll"):
+            try:
+                fd = stream.fileno()
+            except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+                fd = -1
+            if fd >= 0:
+                try:
+                    poller = select.poll()
+                    poller.register(fd, select.POLLOUT)
+                    events = poller.poll(0)
+                    if not events:
+                        return
+                    revents = events[0][1]
+                    if revents & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+                        _silence_broken_stream(stream)
+                        return
+                    if revents & select.POLLOUT:
+                        os.write(fd, text.encode("utf-8", errors="replace"))
+                except OSError:
                     _silence_broken_stream(stream)
-                    return
-                if revents & select.POLLOUT:
-                    os.write(fd, text.encode("utf-8", errors="replace"))
-            except OSError:
-                _silence_broken_stream(stream)
-            return
+                return
     with contextlib.suppress(BrokenPipeError, OSError):
         stream.write(text)
         stream.flush()
