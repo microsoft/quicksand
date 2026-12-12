@@ -37,10 +37,10 @@ async with UbuntuSandbox(network=NetworkPolicy.public()) as sb:
 ```
 
 ```bash
-quicksand run ubuntu:24.04 --egress public                   # public internet
-quicksand run ubuntu:24.04 --egress pypi.org --egress 10.0.0.0/8
-quicksand run ubuntu:24.04 -p 8080:80 --ingress 127.0.0.1/32 # restrict inbound callers
-quicksand run ubuntu:24.04 --no-network                      # air-gapped (no NIC)
+quicksand run --egress public ubuntu:24.04                   # public internet
+quicksand run --egress pypi.org --egress 10.0.0.0/8 ubuntu:24.04
+quicksand run -p 8080:80 --ingress 127.0.0.1/32 ubuntu:24.04 # restrict inbound callers
+quicksand run --no-network ubuntu:24.04                      # air-gapped (no NIC)
 ```
 
 ## Port forwarding

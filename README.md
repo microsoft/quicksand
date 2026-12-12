@@ -78,7 +78,7 @@ Or run a command or interactive shell directly from the terminal with `uvx` (or 
 
 ```bash
 uvx quick-sandbox run python:3.12-slim python3 --version
-uvx quick-sandbox run -v .:/work -w /work -e MODE=ci python:3.12-slim pytest
+uvx quick-sandbox run -v .:/work -w /work -e MODE=ci python:3.12-slim python3 -m unittest
 uvx quick-sandbox run alpine:3.23
 ```
 

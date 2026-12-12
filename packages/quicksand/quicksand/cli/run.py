@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import io
+import math
 import os
 import sys
 import threading
@@ -19,6 +21,7 @@ if TYPE_CHECKING:
 
 GLOBAL_SAVES_DIR = Path.home() / ".quicksand" / "sandboxes"
 _STDIN_CHUNK_SIZE = 65536
+_CLI_DEFAULT_TIMEOUT = 86400.0  # 24h ceiling so CLI commands aren't cut off at 30s
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
@@ -42,7 +45,8 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         "command_args",
         nargs=argparse.REMAINDER,
         metavar="COMMAND",
-        help="Optional command and arguments to execute instead of an interactive shell",
+        help="Optional command and arguments to run instead of an interactive shell "
+        "(run options must precede IMAGE)",
     )
     parser.add_argument(
         "--arch",
@@ -138,6 +142,13 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         type=float,
         default=None,
         help="Boot timeout in seconds",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="Per-command timeout in seconds (default: 86400)",
     )
     parser.add_argument(
         "--accel",
@@ -336,11 +347,32 @@ def _piped_stdin() -> AsyncIterator[bytes] | None:
 
 
 async def _iter_piped_stdin(stream: BinaryIO) -> AsyncGenerator[bytes, None]:
-    """Stream chunks from *stream* via a daemon reader so cancellation never blocks."""
+    """Stream chunks from *stream* via a daemon reader so cancellation never blocks.
+
+    Reads from the raw OS file descriptor via ``os.read`` when available so the
+    daemon thread never holds ``BufferedReader``'s internal lock at interpreter
+    shutdown (which otherwise triggers ``_enter_buffered_busy`` / SIGABRT if the
+    upstream pipe stays open after the guest command exits).
+    """
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[bytes | Exception | None] = asyncio.Queue(maxsize=8)
     stop = threading.Event()
-    read_fn = getattr(stream, "read1", None) or stream.read
+
+    fd: int | None = None
+    try:
+        raw_fd = stream.fileno()
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        raw_fd = None
+    if isinstance(raw_fd, int) and raw_fd >= 0:
+        fd = raw_fd
+
+    if fd is not None:
+
+        def read_fn(size: int) -> bytes:
+            return os.read(fd, size)
+
+    else:
+        read_fn = getattr(stream, "read1", None) or stream.read
 
     def _enqueue(item: bytes | Exception | None) -> None:
         if stop.is_set() or loop.is_closed():
@@ -360,11 +392,12 @@ async def _iter_piped_stdin(stream: BinaryIO) -> AsyncGenerator[bytes, None]:
         try:
             while not stop.is_set():
                 chunk = read_fn(_STDIN_CHUNK_SIZE)
-                if not chunk:
+                if not chunk or stop.is_set():
                     break
                 _enqueue(chunk)
         except Exception as exc:
-            _enqueue(exc)
+            if not stop.is_set():
+                _enqueue(exc)
         finally:
             _enqueue(None)
 
@@ -383,7 +416,11 @@ async def _iter_piped_stdin(stream: BinaryIO) -> AsyncGenerator[bytes, None]:
 
 def cmd(args: argparse.Namespace) -> int:
     """Run a command or interactive shell in a sandbox."""
-    return asyncio.run(_cmd_async(args))
+    try:
+        return asyncio.run(_cmd_async(args))
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
 
 
 async def _cmd_async(args: argparse.Namespace) -> int:
@@ -413,6 +450,17 @@ async def _cmd_async(args: argparse.Namespace) -> int:
     except ValueError as e:
         print(f"Invalid -e/--env value: {e}", file=sys.stderr)
         return 1
+
+    # Validate command timeout
+    timeout = _CLI_DEFAULT_TIMEOUT
+    if args.timeout is not None:
+        if not math.isfinite(args.timeout) or args.timeout <= 0:
+            print(
+                f"Invalid --timeout value: {args.timeout} (must be a finite positive number)",
+                file=sys.stderr,
+            )
+            return 1
+        timeout = args.timeout
 
     # Parse port forwards (both directions share one list)
 
@@ -475,46 +523,52 @@ async def _cmd_async(args: argparse.Namespace) -> int:
     command_args = _normalize_command_args(args.command_args)
     sb = Sandbox(image=image, **config_kwargs)
 
+    started = False
     if command_args:
-        await sb.start()
-        exit_code = 0
         try:
-            exit_code = await _run_command(
+            await sb.start()
+            started = True
+            return await _run_command(
                 sb,
                 command_args,
                 cwd=args.workdir,
                 user=args.user,
                 env=env,
                 stdin=_piped_stdin(),
+                timeout=timeout,
             )
-        except KeyboardInterrupt:
-            print("\nInterrupted.", file=sys.stderr)
-            exit_code = 130
         finally:
-            if args.output:
-                print(f"Saving as: {args.output}...", file=sys.stderr)
-                await sb.save(args.output)
-                print(f"Saved: {args.output}", file=sys.stderr)
-            await sb.stop()
-        return exit_code
+            try:
+                if started and args.output:
+                    print(f"Saving as: {args.output}...", file=sys.stderr)
+                    await sb.save(args.output)
+                    print(f"Saved: {args.output}", file=sys.stderr)
+            finally:
+                await sb.stop()
 
     # Start sandbox and run interactive shell
     label = image
     print(f"Starting {label} sandbox...")
-    await sb.start()
-
     try:
+        await sb.start()
+        started = True
         print("Welcome to quicksand! Type 'exit' to quit.\n")
-        await _run_interactive_shell(sb, cwd=args.workdir, user=args.user, env=env)
-    except KeyboardInterrupt:
-        print("\nInterrupted.")
+        await _run_interactive_shell(
+            sb,
+            cwd=args.workdir,
+            user=args.user,
+            env=env,
+            timeout=timeout,
+        )
     finally:
-        if args.output:
-            print(f"\nSaving as: {args.output}...")
-            await sb.save(args.output)
-            print(f"Saved: {args.output}")
-        print("\nStopping sandbox...")
-        await sb.stop()
+        try:
+            if started and args.output:
+                print(f"\nSaving as: {args.output}...")
+                await sb.save(args.output)
+                print(f"Saved: {args.output}")
+        finally:
+            print("\nStopping sandbox...")
+            await sb.stop()
 
     return 0
 
@@ -526,9 +580,16 @@ async def _run_command(
     cwd: str | None = None,
     user: str | None = None,
     env: dict[str, str] | None = None,
-    stdin: AsyncIterator[bytes] | None = None,
+    stdin: AsyncIterator[bytes] | bytes | None = None,
+    timeout: float = _CLI_DEFAULT_TIMEOUT,
 ) -> int:
     """Execute a single command in the sandbox and return its exit code."""
+    # When stdin is a TTY (stdin=None), prefer the chunk-streaming stdin_streaming
+    # path with immediate EOF if supported so stdout/stderr preserve exact newlines
+    # and binary/non-UTF-8 output without falling back to line-buffered streaming.
+    if stdin is None and getattr(getattr(sb, "_agent_client", None), "supports_stdin", False):
+        stdin = b""
+
     saw_stderr = False
 
     def _on_stdout(chunk: str) -> None:
@@ -543,6 +604,7 @@ async def _run_command(
 
     result = await sb.execute(
         command,
+        timeout=timeout,
         cwd=cwd,
         user=user,
         env=env,
@@ -564,6 +626,7 @@ async def _run_interactive_shell(
     cwd: str | None = None,
     user: str | None = None,
     env: dict[str, str] | None = None,
+    timeout: float = _CLI_DEFAULT_TIMEOUT,
 ) -> None:
     """Run an interactive shell loop."""
     with contextlib.suppress(ImportError):
@@ -575,6 +638,9 @@ async def _run_interactive_shell(
         except EOFError:
             # Ctrl+D
             break
+        except KeyboardInterrupt:
+            print("^C")
+            continue
 
         if not command.strip():
             continue
@@ -597,6 +663,7 @@ async def _run_interactive_shell(
 
             result = await sb.execute(
                 command,
+                timeout=timeout,
                 cwd=cwd,
                 user=user,
                 env=env,

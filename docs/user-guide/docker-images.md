@@ -37,7 +37,7 @@ You can run any container image directly from the terminal without installing an
 uvx quick-sandbox run python:3.12-slim python3 --version
 
 # Mount the current directory, set env vars, workdir, and user
-uvx quick-sandbox run -v .:/work -w /work -e MODE=ci -u 1000:1000 python:3.12-slim pytest
+uvx quick-sandbox run -v .:/work -w /work -e MODE=ci -u 1000:1000 python:3.12-slim python3 -m unittest
 
 # Pipe stdin into a container or run a distroless image directly
 echo "hello" | uvx quick-sandbox run alpine:3.23 cat

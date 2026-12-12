@@ -14,6 +14,7 @@ from typing import BinaryIO, cast
 import pytest
 from quicksand.cli import _resolve_prog, main
 from quicksand.cli.run import (
+    _CLI_DEFAULT_TIMEOUT,
     _add_arguments,
     _cmd_async,
     _iter_piped_stdin,
@@ -21,7 +22,9 @@ from quicksand.cli.run import (
     _parse_env,
     _parse_forward,
     _resolve_network,
+    _run_command,
     _run_interactive_shell,
+    cmd,
 )
 from quicksand_core import (
     LAN,
@@ -313,6 +316,7 @@ def test_cmd_async_one_shot_execution_streams_output_and_exit_code(monkeypatch, 
             self,
             command,
             *,
+            timeout=None,
             cwd=None,
             user=None,
             env=None,
@@ -327,6 +331,7 @@ def test_cmd_async_one_shot_execution_streams_output_and_exit_code(monkeypatch, 
             calls.append(
                 {
                     "command": command,
+                    "timeout": timeout,
                     "cwd": cwd,
                     "user": user,
                     "env": env,
@@ -386,6 +391,7 @@ def test_cmd_async_one_shot_execution_streams_output_and_exit_code(monkeypatch, 
     assert calls == [
         {
             "command": ["python3", "-c", "print(1)"],
+            "timeout": _CLI_DEFAULT_TIMEOUT,
             "cwd": "/work",
             "user": "agent",
             "env": {"FOO": "bar"},
@@ -459,8 +465,17 @@ def test_interactive_shell_does_not_duplicate_streamed_stderr(monkeypatch, capsy
 
     class FakeSandbox:
         async def execute(
-            self, command, *, cwd=None, user=None, env=None, on_stdout=None, on_stderr=None
+            self,
+            command,
+            *,
+            timeout=None,
+            cwd=None,
+            user=None,
+            env=None,
+            on_stdout=None,
+            on_stderr=None,
         ):
+            assert timeout == 120.0
             assert cwd == "/work"
             assert user == "agent"
             assert env == {"X": "1"}
@@ -468,6 +483,125 @@ def test_interactive_shell_does_not_duplicate_streamed_stderr(monkeypatch, capsy
                 on_stderr("boom\n")
             return ExecuteResult(stdout="", stderr="boom\n", exit_code=1)
 
-    asyncio.run(_run_interactive_shell(FakeSandbox(), cwd="/work", user="agent", env={"X": "1"}))
+    asyncio.run(
+        _run_interactive_shell(
+            FakeSandbox(), cwd="/work", user="agent", env={"X": "1"}, timeout=120.0
+        )
+    )
     captured = capsys.readouterr()
     assert captured.err == "boom\n"
+
+
+@pytest.mark.parametrize("bad_timeout", ["0", "-5", "nan", "inf"])
+def test_cmd_async_rejects_invalid_timeout(bad_timeout, capsys):
+    parser = argparse.ArgumentParser()
+    _add_arguments(parser)
+    args = parser.parse_args(["--timeout", bad_timeout, "alpine:3.23", "true"])
+    rc = asyncio.run(_cmd_async(args))
+    assert rc == 1
+    assert "Invalid --timeout value" in capsys.readouterr().err
+
+
+def test_cmd_async_passes_custom_timeout(monkeypatch):
+    seen_timeout: list[float | None] = []
+
+    class FakeSandbox:
+        def __init__(self, **kwargs):
+            pass
+
+        async def start(self):
+            pass
+
+        async def execute(self, command, *, timeout=None, **kwargs):
+            seen_timeout.append(timeout)
+            return ExecuteResult(stdout="", stderr="", exit_code=0)
+
+        async def stop(self):
+            pass
+
+    monkeypatch.setattr("quicksand_core.Sandbox", FakeSandbox)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+
+    parser = argparse.ArgumentParser()
+    _add_arguments(parser)
+    args = parser.parse_args(["--timeout", "600", "alpine:3.23", "true"])
+    assert asyncio.run(_cmd_async(args)) == 0
+    assert seen_timeout == [600.0]
+
+
+def test_run_command_uses_empty_stdin_when_agent_supports_stdin():
+    seen: list[object] = []
+
+    class FakeSandbox:
+        def __init__(self, supports_stdin: bool):
+            self._agent_client = SimpleNamespace(supports_stdin=supports_stdin)
+
+        async def execute(self, command, *, stdin=None, **kwargs):
+            seen.append(stdin)
+            return ExecuteResult(stdout="", stderr="", exit_code=0)
+
+    asyncio.run(_run_command(FakeSandbox(True), ["printf", "abc"], stdin=None))
+    asyncio.run(_run_command(FakeSandbox(False), ["printf", "abc"], stdin=None))
+    assert seen == [b"", None]
+
+
+def test_cmd_handles_keyboard_interrupt_and_returns_130(monkeypatch, capsys):
+    def raise_interrupt(_coro):
+        _coro.close()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(asyncio, "run", raise_interrupt)
+    parser = argparse.ArgumentParser()
+    _add_arguments(parser)
+    args = parser.parse_args(["alpine:3.23", "sleep", "10"])
+
+    rc = cmd(args)
+    assert rc == 130
+    assert "Interrupted." in capsys.readouterr().err
+
+
+def test_iter_piped_stdin_open_pipe_exits_cleanly_without_abort():
+    """Leaving stdin pipe open after closing _iter_piped_stdin must not abort CPython."""
+    import os
+    import subprocess
+
+    repo_root = Path(__file__).parents[2]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [
+            str(repo_root / "packages" / "quicksand"),
+            str(repo_root / "packages" / "quicksand-core"),
+        ]
+    )
+    script = (
+        "import asyncio, sys\n"
+        "from quicksand.cli.run import _piped_stdin\n"
+        "async def main():\n"
+        "    ait = _piped_stdin()\n"
+        "    assert ait is not None\n"
+        "    first = await anext(ait)\n"
+        "    assert first == b'hi\\n', first\n"
+        "    await ait.aclose()\n"
+        "asyncio.run(main())\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    assert proc.stdin is not None
+    try:
+        proc.stdin.write(b"hi\n")
+        proc.stdin.flush()
+        # Keep proc.stdin open (no EOF!) while child shuts down.
+        rc = proc.wait(timeout=5.0)
+        stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+        assert rc == 0, f"expected rc=0, got {rc}; stderr={stderr!r}"
+    finally:
+        proc.stdin.close()
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
