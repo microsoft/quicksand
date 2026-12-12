@@ -16,6 +16,7 @@ Run:
 import argparse
 import asyncio
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -80,7 +81,7 @@ def format_output(
     chunks: list[tuple[str, str]],
     max_chars: int = MAX_OUTPUT_CHARS,
 ) -> str:
-    """Format interleaved stdout/stderr chunks for the model, truncating oversized output."""
+    """Format interleaved stdout/stderr chunks for the model, keeping head and tail."""
     lines = [f"exit_code: {exit_code}"]
     for stream, text in chunks:
         for line in text.splitlines():
@@ -89,8 +90,12 @@ def format_output(
     output = "\n".join(lines)
     if len(output) <= max_chars:
         return output
+    head = max_chars // 4
+    tail = max_chars - head
     omitted = len(output) - max_chars
-    return f"{output[:max_chars]}\n... [truncated {omitted} characters]"
+    return (
+        f"{output[:head]}\n... [truncated {omitted} characters] ...\n{output[len(output) - tail :]}"
+    )
 
 
 async def run_execute_tool(
@@ -113,7 +118,7 @@ async def run_execute_tool(
 
     command: str = args["command"]
 
-    cwd = args.get("cwd", default_cwd)
+    cwd = default_cwd if args.get("cwd") is None else args["cwd"]
     if not isinstance(cwd, str) or not cwd:
         return "Invalid arguments: 'cwd' must be a non-empty string."
 
@@ -124,9 +129,13 @@ async def run_execute_tool(
     ):
         return "Invalid arguments: 'env' must be an object mapping strings to strings."
 
-    raw_timeout = args.get("timeout", default_timeout)
-    if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
-        return "Invalid arguments: 'timeout' must be a number."
+    raw_timeout = default_timeout if args.get("timeout") is None else args["timeout"]
+    if (
+        isinstance(raw_timeout, bool)
+        or not isinstance(raw_timeout, (int, float))
+        or not math.isfinite(raw_timeout)
+    ):
+        return "Invalid arguments: 'timeout' must be a finite number."
     timeout = min(max(float(raw_timeout), 1.0), max_timeout)
 
     chunks: list[tuple[str, str]] = []
@@ -148,6 +157,9 @@ async def run_execute_tool(
         on_stdout=lambda chunk: record("stdout", chunk),
         on_stderr=lambda chunk: record("stderr", chunk),
     )
+    if chunks and chunks[-1][1] and not chunks[-1][1].endswith("\n"):
+        dest = sys.stderr if chunks[-1][0] == "stderr" else sys.stdout
+        print(file=dest, flush=True)
     print(f"  -> exit_code={result.exit_code}", flush=True)
     return format_output(result.exit_code, chunks)
 

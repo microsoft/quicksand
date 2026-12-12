@@ -42,6 +42,7 @@ This example uses the OpenAI Responses API directly (no agent framework required
 ```python
 import asyncio
 import json
+import math
 import os
 import sys
 from typing import Any
@@ -94,7 +95,63 @@ def format_output(exit_code: int, chunks: list[tuple[str, str]], max_chars: int 
     output = "\n".join(lines)
     if len(output) <= max_chars:
         return output
-    return f"{output[:max_chars]}\n... [truncated {len(output) - max_chars} chars]"
+    head = max_chars // 4
+    tail = max_chars - head
+    omitted = len(output) - max_chars
+    return f"{output[:head]}\n... [truncated {omitted} chars] ...\n{output[len(output) - tail:]}"
+
+
+async def run_execute_tool(sb: Sandbox, raw_arguments: str) -> str:
+    try:
+        args = json.loads(raw_arguments)
+    except json.JSONDecodeError as exc:
+        return f"Invalid JSON arguments: {exc}"
+
+    if not isinstance(args, dict) or not isinstance(args.get("command"), str):
+        return "Invalid arguments: 'command' must be a string."
+
+    cwd = "/workspace" if args.get("cwd") is None else args["cwd"]
+    if not isinstance(cwd, str) or not cwd:
+        return "Invalid arguments: 'cwd' must be a non-empty string."
+
+    env = args.get("env")
+    if env is not None and (
+        not isinstance(env, dict)
+        or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())
+    ):
+        return "Invalid arguments: 'env' must be an object mapping strings to strings."
+
+    raw_timeout = 30.0 if args.get("timeout") is None else args["timeout"]
+    if (
+        isinstance(raw_timeout, bool)
+        or not isinstance(raw_timeout, (int, float))
+        or not math.isfinite(raw_timeout)
+    ):
+        return "Invalid arguments: 'timeout' must be a finite number."
+    timeout = min(max(float(raw_timeout), 1.0), 120.0)
+
+    chunks: list[tuple[str, str]] = []
+
+    def record(stream: str, chunk: str) -> None:
+        dest = sys.stderr if stream == "stderr" else sys.stdout
+        print(chunk, end="", file=dest, flush=True)
+        if chunks and chunks[-1][0] == stream:
+            chunks[-1] = (stream, chunks[-1][1] + chunk)
+        else:
+            chunks.append((stream, chunk))
+
+    result = await sb.execute(
+        args["command"],
+        cwd=cwd,
+        env=env,
+        timeout=timeout,
+        on_stdout=lambda chunk: record("stdout", chunk),
+        on_stderr=lambda chunk: record("stderr", chunk),
+    )
+    if chunks and chunks[-1][1] and not chunks[-1][1].endswith("\n"):
+        dest = sys.stderr if chunks[-1][0] == "stderr" else sys.stdout
+        print(file=dest, flush=True)
+    return format_output(result.exit_code, chunks)
 
 
 async def run_agent(client: AsyncOpenAI, sb: Sandbox, task: str, *, max_turns: int = 15) -> str:
@@ -114,31 +171,15 @@ async def run_agent(client: AsyncOpenAI, sb: Sandbox, task: str, *, max_turns: i
 
         input_items.extend(response.output)
         for call in tool_calls:
-            args = json.loads(call.arguments)
-            timeout = min(max(float(args.get("timeout", 30)), 1.0), 120.0)
-            chunks: list[tuple[str, str]] = []
-
-            def record(stream: str, chunk: str, *, buf: list[tuple[str, str]] = chunks) -> None:
-                dest = sys.stderr if stream == "stderr" else sys.stdout
-                print(chunk, end="", file=dest, flush=True)
-                if buf and buf[-1][0] == stream:
-                    buf[-1] = (stream, buf[-1][1] + chunk)
-                else:
-                    buf.append((stream, chunk))
-
-            result = await sb.execute(
-                args["command"],
-                cwd=args.get("cwd", "/workspace"),
-                env=args.get("env"),
-                timeout=timeout,
-                on_stdout=lambda chunk: record("stdout", chunk),
-                on_stderr=lambda chunk: record("stderr", chunk),
-            )
+            if call.name != "execute":
+                output = f"Unknown tool: {call.name}"
+            else:
+                output = await run_execute_tool(sb, call.arguments)
             input_items.append(
                 {
                     "type": "function_call_output",
                     "call_id": call.call_id,
-                    "output": format_output(result.exit_code, chunks),
+                    "output": output,
                 }
             )
 
@@ -163,11 +204,12 @@ asyncio.run(main())
 
 A few details worth keeping in any production loop:
 
+- **Validate tool arguments on the host.** Because `env` is a dynamic key-value object and optional fields are omitted from `required`, the tool schema cannot use strict mode. Return validation errors as `function_call_output` strings so the model can self-correct instead of crashing the agent loop.
 - **Stream and interleave output.** `on_stdout` and `on_stderr` stream chunks live to the host while preserving chronological order between `stdout:` and `stderr:` lines in the tool output returned to the model.
 - **Clamp `timeout=` on the host.** Let the model request longer timeouts for slow builds/tests, but enforce a host-side ceiling. `sb.execute()` returns `exit_code == -1` on timeout instead of hanging your agent forever.
-- **Truncate `stdout`/`stderr`.** A runaway command (like `find /` or verbose build logs) can otherwise blow past your model's context window.
+- **Truncate `stdout`/`stderr` around head and tail.** A runaway command (like `find /` or verbose build logs) can otherwise blow past your model's context window; keeping both the start and the end preserves test summaries, final tracebacks, and timeout messages.
 - **Cap `max_turns`.** Always bound the tool loop on the host side.
-- **Each `execute()` is a fresh shell.** Remind the model in `instructions` that `cd` and shell variables do not persist across calls, and expose `cwd` and `env` on the tool so it can set them cleanly per command.
+- **Each `execute()` is a fresh shell.** Note in the tool description that each call runs in a fresh shell (so `cd` and shell variables do not persist across calls), and expose `cwd` and `env` on the tool so the model can set them cleanly per command.
 
 ## Working on local files
 
