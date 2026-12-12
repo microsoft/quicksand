@@ -1179,6 +1179,8 @@ async fn run_command_stream(
     let mut post_exit_wait = Duration::ZERO;
     let mut post_exit_stdout_bytes: usize = 0;
     let mut post_exit_stderr_bytes: usize = 0;
+    let mut post_exit_stdout_queued: usize = 0;
+    let mut post_exit_stderr_queued: usize = 0;
     let mut post_exit_stdout_max: usize = stdin_execution::POST_EXIT_MAX_DRAIN_BYTES;
     let mut post_exit_stderr_max: usize = stdin_execution::POST_EXIT_MAX_DRAIN_BYTES;
 
@@ -1235,8 +1237,11 @@ async fn run_command_stream(
             };
         }
 
+        let draining_queued = (stdout_active && post_exit_stdout_bytes < post_exit_stdout_queued)
+            || (stderr_active && post_exit_stderr_bytes < post_exit_stderr_queued);
+
         if let Some(code) = exit_code {
-            if post_exit_wait >= stdin_execution::POST_EXIT_MAX_WAIT {
+            if !draining_queued && post_exit_wait >= stdin_execution::POST_EXIT_MAX_WAIT {
                 if stdout_active {
                     let tail = stdout_decoder.decode(&[], true);
                     if !tail.is_empty() {
@@ -1261,12 +1266,20 @@ async fn run_command_stream(
             }
         }
 
-        let select_wait_start = exit_code.map(|_| Instant::now());
-        let effective_idle_deadline = idle_drain_deadline.map(|d| {
-            let max_at = Instant::now()
-                + stdin_execution::POST_EXIT_MAX_WAIT.saturating_sub(post_exit_wait);
-            d.min(max_at)
-        });
+        let select_wait_start = if exit_code.is_some() && !draining_queued {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        let effective_idle_deadline = if draining_queued {
+            None
+        } else {
+            idle_drain_deadline.map(|d| {
+                let max_at = Instant::now()
+                    + stdin_execution::POST_EXIT_MAX_WAIT.saturating_sub(post_exit_wait);
+                d.min(max_at)
+            })
+        };
 
         // Unbiased select ensures continuous stdout cannot starve stderr;
         // disconnect and deadline are also checked at the top of each iteration.
@@ -1291,6 +1304,8 @@ async fn run_command_stream(
                 } else {
                     stdin_execution::pipe_queued_bytes(std::os::fd::AsRawFd::as_raw_fd(&stderr_pipe))
                 };
+                post_exit_stdout_queued = queued_stdout;
+                post_exit_stderr_queued = queued_stderr;
                 post_exit_stdout_max =
                     queued_stdout.saturating_add(stdin_execution::POST_EXIT_MAX_DRAIN_BYTES);
                 post_exit_stderr_max =

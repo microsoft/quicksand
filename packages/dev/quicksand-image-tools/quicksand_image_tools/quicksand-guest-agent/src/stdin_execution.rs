@@ -381,10 +381,55 @@ impl Drop for Registration {
     }
 }
 
+fn wait_exited_without_reap(pid: i32, stop_wait: &AtomicBool) -> io::Result<()> {
+    if stop_wait.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        if stop_wait.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut siginfo,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_unreaped_zombie(pid: i32) -> bool {
+    let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut siginfo,
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+        )
+    };
+    rc == 0 && siginfo.si_pid == pid
+}
+
 struct ProcessGroup {
     child: Child,
     pgid: i32,
     armed: bool,
+    reaped: bool,
+    stop_wait: Arc<AtomicBool>,
+    exit_watcher: Option<tokio::task::JoinHandle<io::Result<()>>>,
 }
 
 impl ProcessGroup {
@@ -393,7 +438,21 @@ impl ProcessGroup {
             pgid: child.id().expect("new child has no PID") as i32,
             child,
             armed: true,
+            reaped: false,
+            stop_wait: Arc::new(AtomicBool::new(false)),
+            exit_watcher: None,
         }
+    }
+
+    fn start_exit_watcher(&mut self) {
+        if self.exit_watcher.is_some() || self.reaped {
+            return;
+        }
+        let pid = self.pgid;
+        let stop_wait = Arc::clone(&self.stop_wait);
+        self.exit_watcher = Some(tokio::task::spawn_blocking(move || {
+            wait_exited_without_reap(pid, &stop_wait)
+        }));
     }
 
     fn kill_group(&mut self) -> io::Result<()> {
@@ -402,7 +461,14 @@ impl ProcessGroup {
             let result = unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
             if result < 0 {
                 let error = io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ESRCH) {
+                // On macOS (XNU), kill(-pgid, SIGKILL) returns EPERM when the only
+                // remaining member of the group is the un-reaped zombie leader.
+                #[cfg(target_os = "macos")]
+                let macos_zombie_only_eperm =
+                    error.raw_os_error() == Some(libc::EPERM) && is_unreaped_zombie(self.pgid);
+                #[cfg(not(target_os = "macos"))]
+                let macos_zombie_only_eperm = false;
+                if error.raw_os_error() != Some(libc::ESRCH) && !macos_zombie_only_eperm {
                     return Err(error);
                 }
             }
@@ -411,14 +477,29 @@ impl ProcessGroup {
         Ok(())
     }
 
+    async fn reap(&mut self) -> io::Result<std::process::ExitStatus> {
+        let status = self.child.wait().await?;
+        self.reaped = true;
+        Ok(status)
+    }
+
     async fn terminate_and_reap(&mut self) -> io::Result<()> {
-        if let Err(group_error) = self.kill_group() {
-            // Still reap the direct child if signalling the group failed.
-            self.child.kill().await?;
-            return Err(group_error);
+        self.stop_wait.store(true, Ordering::SeqCst);
+        let group_result = self.kill_group();
+        if group_result.is_err() && !self.reaped {
+            // Still ensure the direct child exits so waitid wakes up before reaping.
+            let _ = self.child.start_kill();
         }
-        self.child.wait().await?;
-        Ok(())
+        // Wait for the non-reaping waitid thread to finish while the zombie still
+        // pins self.pgid, before reaping the leader below.
+        if let Some(handle) = self.exit_watcher.take() {
+            let _ = handle.await;
+        }
+        if !self.reaped {
+            self.child.wait().await?;
+            self.reaped = true;
+        }
+        group_result
     }
 }
 
@@ -536,6 +617,7 @@ async fn drive(
     let mut exit_code = None;
     let mut stdout_done = false;
     let mut stderr_done = false;
+    process.start_exit_watcher();
     loop {
         if stdout_done && stderr_done {
             if let Some(code) = exit_code {
@@ -545,15 +627,29 @@ async fn drive(
         // These are independent futures: a blocked pipe write or output send
         // cannot keep the child wait (or the outer cancellation) from progressing.
         tokio::select! {
-            result = process.child.wait(), if exit_code.is_none() => {
+            wait_res = async {
+                process
+                    .exit_watcher
+                    .as_mut()
+                    .expect("exit watcher started")
+                    .await
+            }, if exit_code.is_none() => {
+                process.exit_watcher.take();
                 input_closed.store(true, Ordering::SeqCst);
                 writer.take();
-                exit_code = Some(crate::exit_code_from_status(
-                    result.map_err(|error| format!("Failed to wait for command: {error}"))?,
-                ));
-                // Background descendants must not hold the pipes open after the
-                // command exits, or outlive an otherwise successful execution.
+                match wait_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => return Err(format!("Failed to wait for command: {error}")),
+                    Err(error) => return Err(format!("Failed to wait for command: {error}")),
+                }
+                // Signal the process group BEFORE reaping the zombie group leader so
+                // the kernel cannot recycle the numeric PGID in between.
                 process.kill_group().map_err(|error| format!("Failed to kill command descendants: {error}"))?;
+                let status = process
+                    .reap()
+                    .await
+                    .map_err(|error| format!("Failed to wait for command: {error}"))?;
+                exit_code = Some(crate::exit_code_from_status(status));
                 // Preserve every byte already queued in each pipe at exit (even on
                 // enlarged Linux pipes) while still bounding new post-exit output.
                 let stdout_queued = if stdout_done { 0 } else { pipe_queued_bytes(stdout_fd) };
@@ -676,7 +772,18 @@ async fn read_output(
         let queued = *exited.borrow_and_update();
         let length = if let Some(queued_at_exit) = queued {
             let max_bytes = queued_at_exit.saturating_add(POST_EXIT_MAX_DRAIN_BYTES);
-            if post_exit_bytes >= max_bytes || post_exit_wait >= POST_EXIT_MAX_WAIT {
+            if post_exit_bytes >= max_bytes {
+                0
+            } else if post_exit_bytes < queued_at_exit {
+                // Always finish draining bytes already queued in the kernel pipe
+                // at exit before applying the post-exit time limit.
+                let n = reader
+                    .read(&mut buffer)
+                    .await
+                    .map_err(|error| format!("Failed to read command output: {error}"))?;
+                post_exit_bytes += n;
+                n
+            } else if post_exit_wait >= POST_EXIT_MAX_WAIT {
                 0
             } else {
                 let wait_budget = POST_EXIT_DRAIN_GRACE
