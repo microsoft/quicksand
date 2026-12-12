@@ -1609,3 +1609,45 @@ async fn http_non_stdin_stream_polls_stderr_without_stdout_starvation() {
     assert!(saw_stderr_before_exit, "expected stderr marker while stdout was active");
     assert!(saw_exit, "expected exit event");
 }
+
+#[tokio::test]
+async fn http_non_stdin_stream_returns_promptly_with_background_job_alive() {
+    let app = http_router(state());
+    let response = post_json(
+        &app,
+        "/execute_stream",
+        json!({
+            "command": "sleep 30 & printf '%s' $!",
+            "timeout": 10.0
+        }),
+        true,
+    )
+    .await;
+    let mut output = response.into_body().into_data_stream();
+    let mut stdout = String::new();
+    let mut exit_code = None;
+    while let Some(chunk) = timeout(Duration::from_secs(3), output.next())
+        .await
+        .expect("interactive background job should not strand stream")
+    {
+        let text = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
+        for line in text.lines() {
+            if let Some(payload) = line.strip_prefix("data: ") {
+                let value: Value = serde_json::from_str(payload).unwrap();
+                match value["stream"].as_str() {
+                    Some("stdout") => stdout.push_str(value["data"].as_str().unwrap()),
+                    Some("exit") => exit_code = value["exit_code"].as_i64(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert_eq!(exit_code, Some(0));
+    let pid: i32 = stdout.trim().parse().expect("background pid");
+    // Background job must still be alive after the shell exits (interactive shell semantics).
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
+    assert!(alive, "expected background job pid {pid} to stay alive");
+}

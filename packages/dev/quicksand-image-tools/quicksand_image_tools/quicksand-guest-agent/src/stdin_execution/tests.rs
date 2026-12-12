@@ -591,12 +591,14 @@ async fn successful_exit_kills_background_descendants() {
 async fn setsid_descendant_holding_stdout_does_not_hang_after_exit() {
     let executions = StdinExecutions::default();
     let busy = Arc::new(AtomicBool::new(false));
-    let mut output = executions
-        .start(
-            request("setsid sh -c 'printf \"%s\" $$; exec sleep 30' </dev/null & sleep 0.1"),
-            Arc::clone(&busy),
-        )
-        .unwrap();
+    let cmd = "if command -v setsid >/dev/null 2>&1; then \
+        setsid sh -c 'printf \"%s\" $$; exec sleep 30' </dev/null & \
+        elif command -v perl >/dev/null 2>&1; then \
+        perl -MPOSIX -e 'POSIX::setsid(); $|=1; print $$; sleep 30' </dev/null & \
+        else \
+        python3 -c 'import os, sys, time; os.setsid(); sys.stdout.write(str(os.getpid())); sys.stdout.flush(); time.sleep(30)' </dev/null & \
+        fi; sleep 0.2";
+    let mut output = executions.start(request(cmd), Arc::clone(&busy)).unwrap();
     ready(&mut output).await;
     let (stdout, stderr, code) = finish(output).await;
     assert_eq!((stderr.as_str(), code), ("", 0));
@@ -604,5 +606,26 @@ async fn setsid_descendant_holding_stdout_does_not_hang_after_exit() {
     unsafe {
         libc::kill(pid, libc::SIGKILL);
     }
+    assert_clean(&executions, &busy);
+}
+
+#[tokio::test]
+async fn slow_output_consumer_receives_all_output_after_exit() {
+    let executions = StdinExecutions::default();
+    let busy = Arc::new(AtomicBool::new(false));
+    // Write 160 KiB (> 16 * 8 KiB channel capacity, leaving >24 KiB buffered in the
+    // kernel pipe + blocked send()) so the child exits while the consumer is stalled.
+    let expected_bytes = 20 * OUTPUT_CHUNK;
+    let mut output = executions
+        .start(
+            request(&format!("head -c {expected_bytes} /dev/zero | tr '\\0' 'a'")),
+            Arc::clone(&busy),
+        )
+        .unwrap();
+    ready(&mut output).await;
+    sleep(POST_EXIT_DRAIN_GRACE + Duration::from_millis(200)).await;
+    let (stdout, stderr, code) = finish(output).await;
+    assert_eq!((stderr.as_str(), code), ("", 0));
+    assert_eq!(stdout.len(), expected_bytes);
     assert_clean(&executions, &busy);
 }

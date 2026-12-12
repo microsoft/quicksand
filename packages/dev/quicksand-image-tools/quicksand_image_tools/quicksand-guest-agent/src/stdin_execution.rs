@@ -20,7 +20,7 @@ use tokio::{
 pub const MAX_STDIN_CHUNK: usize = 65_536;
 const MAX_ENCODED_CHUNK: usize = MAX_STDIN_CHUNK.div_ceil(3) * 4;
 const OUTPUT_CHUNK: usize = 8192;
-const POST_EXIT_DRAIN_GRACE: Duration = Duration::from_millis(500);
+pub(crate) const POST_EXIT_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 #[derive(Debug)]
 pub enum RequestError {
@@ -509,8 +509,9 @@ async fn drive(
         input,
         Arc::clone(&input_closed),
     )));
-    let stdout = read_output(stdout, false, output);
-    let stderr = read_output(stderr, true, output);
+    let (exited_tx, exited_rx) = watch::channel(false);
+    let stdout = read_output(stdout, false, output, exited_rx.clone());
+    let stderr = read_output(stderr, true, output, exited_rx);
     tokio::pin!(stdout, stderr);
     output
         .send(OutputEvent::Ready)
@@ -518,7 +519,6 @@ async fn drive(
         .map_err(|_| "Output transport closed".to_string())?;
 
     let mut exit_code = None;
-    let mut drain_deadline: Option<Instant> = None;
     let mut stdout_done = false;
     let mut stderr_done = false;
     loop {
@@ -539,12 +539,9 @@ async fn drive(
                 // Background descendants must not hold the pipes open after the
                 // command exits, or outlive an otherwise successful execution.
                 process.kill_group().map_err(|error| format!("Failed to kill command descendants: {error}"))?;
-                // Bound output drain in case a descendant created a new session
-                // (setsid) and still holds stdout/stderr open after kill_group().
-                drain_deadline = Some(Instant::now() + POST_EXIT_DRAIN_GRACE);
-            }
-            _ = async { sleep_until(drain_deadline.expect("drain deadline set")).await }, if drain_deadline.is_some() => {
-                return Ok(exit_code.expect("exit code set with drain deadline"));
+                // Signal output readers to bound idle waits for EOF (e.g. setsid
+                // descendants) without interrupting active draining or slow consumers.
+                let _ = exited_tx.send(true);
             }
             result = async { writer.as_mut().expect("input writer exists").await }, if writer.is_some() => {
                 writer.take();
@@ -651,14 +648,33 @@ async fn read_output(
     mut reader: impl AsyncRead + Unpin,
     is_stderr: bool,
     output: &mpsc::Sender<OutputEvent>,
+    mut exited: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let mut buffer = [0; OUTPUT_CHUNK];
     let mut decoder = Utf8Decoder::default();
     loop {
-        let length = reader
-            .read(&mut buffer)
-            .await
-            .map_err(|error| format!("Failed to read command output: {error}"))?;
+        let length = if *exited.borrow_and_update() {
+            // Only time out while waiting idly on an empty pipe after exit;
+            // output.send().await below is never cut short for slow consumers.
+            match tokio::time::timeout(POST_EXIT_DRAIN_GRACE, reader.read(&mut buffer)).await {
+                Ok(result) => {
+                    result.map_err(|error| format!("Failed to read command output: {error}"))?
+                }
+                Err(_) => 0,
+            }
+        } else {
+            tokio::select! {
+                result = reader.read(&mut buffer) => {
+                    result.map_err(|error| format!("Failed to read command output: {error}"))?
+                }
+                changed = exited.changed() => {
+                    if changed.is_ok() && *exited.borrow_and_update() {
+                        continue;
+                    }
+                    0
+                }
+            }
+        };
         let data = decoder.decode(&buffer[..length], length == 0);
         if !data.is_empty() {
             let event = if is_stderr {
