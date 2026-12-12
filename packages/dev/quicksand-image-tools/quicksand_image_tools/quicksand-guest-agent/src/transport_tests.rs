@@ -1706,7 +1706,7 @@ async fn http_non_stdin_stream_returns_promptly_for_chatty_background_job() {
         &app,
         "/execute_stream",
         json!({
-            "command": "(i=0; while [ $i -lt 12 ]; do echo tick; sleep 0.05; i=$((i+1)); done) & printf '%s\\n' $!",
+            "command": "(i=0; while [ $i -lt 50 ]; do echo tick; sleep 0.05; i=$((i+1)); done) & printf '%s\\n' $!",
             "timeout": 10.0
         }),
         true,

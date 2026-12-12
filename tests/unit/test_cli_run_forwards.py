@@ -2139,3 +2139,179 @@ def test_write_output_unbuffered_nonblocking_pipe_preserves_all_bytes_and_flags(
                 proc.wait()
             if proc.stderr is not None:
                 proc.stderr.close()
+
+
+def test_win311_pipe_enospc_retries_for_fifo_but_propagates_for_regular_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Win32 Py3.11 ENOSPC is retried on pipes (S_IFIFO) but propagates on regular files."""
+    import errno
+    import stat
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from quicksand.cli import run as cli_run
+
+    monkeypatch.setattr(cli_run.sys, "platform", "win32")
+
+    pipe_fd = 9901
+    file_fd = 9902
+    written_pipe = bytearray()
+    enospc_calls = 0
+
+    def fake_fstat(fd: int) -> Any:
+        if fd == pipe_fd:
+            return SimpleNamespace(st_mode=stat.S_IFIFO | 0o600)
+        return SimpleNamespace(st_mode=stat.S_IFREG | 0o600)
+
+    def fake_write(fd: int, data: Any) -> int:
+        nonlocal enospc_calls
+        if fd == file_fd:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        assert fd == pipe_fd
+        if enospc_calls < 2:
+            enospc_calls += 1
+            raise OSError(errno.ENOSPC, "No space left on device")
+        raw = bytes(data)
+        written_pipe.extend(raw)
+        return len(raw)
+
+    monkeypatch.setattr(cli_run.os, "fstat", fake_fstat)
+    monkeypatch.setattr(cli_run.os, "write", fake_write)
+
+    class _FakeStream:
+        def __init__(self, fd: int) -> None:
+            self._fd = fd
+
+        def flush(self) -> None:
+            pass
+
+        def fileno(self) -> int:
+            return self._fd
+
+    writer = cli_run._WinPipeWriter()
+    try:
+        writer.write(cast(Any, _FakeStream(pipe_fd)), "win311-pipe-ok")
+        assert written_pipe == b"win311-pipe-ok"
+        assert enospc_calls == 2
+
+        with pytest.raises(OSError) as exc_info:
+            writer.write(cast(Any, _FakeStream(file_fd)), "disk-full")
+        assert exc_info.value.errno == errno.ENOSPC
+    finally:
+        writer._queue.put(None)
+        writer._thread.join(timeout=2.0)
+
+
+def test_nonblocking_log_handler_handles_win311_pipe_enospc_without_aborting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Win32 Py3.11 ENOSPC on a stderr FIFO drops temporarily instead of aborting logging."""
+    import errno
+    import logging
+    import stat
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from quicksand.cli import run as cli_run
+
+    monkeypatch.setattr(cli_run.sys, "platform", "win32")
+
+    pipe_fd = 9911
+    file_fd = 9912
+    stalled = True
+    written = bytearray()
+
+    def fake_fstat(fd: int) -> Any:
+        if fd == pipe_fd:
+            return SimpleNamespace(st_mode=stat.S_IFIFO | 0o600)
+        return SimpleNamespace(st_mode=stat.S_IFREG | 0o600)
+
+    def fake_write(fd: int, data: Any) -> int:
+        if fd == file_fd or stalled:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        raw = bytes(data)
+        written.extend(raw)
+        return len(raw)
+
+    monkeypatch.setattr(cli_run.os, "fstat", fake_fstat)
+    monkeypatch.setattr(cli_run.os, "write", fake_write)
+
+    class _FakeStream:
+        def __init__(self, fd: int) -> None:
+            self._fd = fd
+
+        def fileno(self) -> int:
+            return self._fd
+
+    pipe_handler = cli_run._NonBlockingStreamHandler(cast(Any, _FakeStream(pipe_fd)), maxsize=4)
+    pipe_handler.setFormatter(logging.Formatter("%(message)s"))
+    logger = logging.getLogger("quicksand.test.win311_enospc")
+    logger.handlers.clear()
+    logger.propagate = False
+    logger.setLevel(logging.INFO)
+    logger.addHandler(pipe_handler)
+    try:
+        logger.warning("dropped-on-enospc")
+        pipe_handler.flush(timeout=1.0)
+        assert not pipe_handler._aborted
+
+        stalled = False
+        logger.warning("recovered-after-enospc")
+        pipe_handler.flush(timeout=1.0)
+        pipe_handler.close()
+        assert b"recovered-after-enospc\n" in bytes(written)
+    finally:
+        logger.removeHandler(pipe_handler)
+        pipe_handler.close()
+
+    file_handler = cli_run._NonBlockingStreamHandler(cast(Any, _FakeStream(file_fd)), maxsize=4)
+    file_handler.setFormatter(logging.Formatter("%(message)s"))
+    logger.addHandler(file_handler)
+    try:
+        logger.warning("genuine-disk-full")
+        file_handler.flush(timeout=1.0)
+        assert file_handler._aborted
+    finally:
+        logger.removeHandler(file_handler)
+        file_handler.close()
+
+
+def test_win_pipe_writer_interrupt_during_queue_put_marks_stalled_and_cancels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ctrl+C landing as _queue.put() returns still sets _stalled and cancels the write."""
+    import threading
+    from typing import Any, cast
+
+    from quicksand.cli import run as cli_run
+
+    class _FakeStream:
+        def flush(self) -> None:
+            pass
+
+        def fileno(self) -> int:
+            return 9921
+
+    writer = cli_run._WinPipeWriter()
+    captured_cancel: list[threading.Event] = []
+    real_put = writer._queue.put
+
+    def interrupting_put(item: Any, *args: Any, **kwargs: Any) -> None:
+        if item is not None:
+            _fd, _data, done, cancel, _err = item
+            captured_cancel.append(cancel)
+            done.set()
+            raise KeyboardInterrupt
+        real_put(item, *args, **kwargs)
+
+    monkeypatch.setattr(writer._queue, "put", interrupting_put)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            writer.write(cast(Any, _FakeStream()), "hello")
+        assert writer._stalled is True
+        assert len(captured_cancel) == 1
+        assert captured_cancel[0].is_set()
+    finally:
+        real_put(None)
+        writer._thread.join(timeout=2.0)

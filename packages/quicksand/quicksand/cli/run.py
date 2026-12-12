@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import errno
 import hashlib
 import io
 import logging
@@ -646,16 +647,38 @@ def _write_best_effort(text: str, stream: TextIO | None) -> None:
         stream.flush()
 
 
+def _stream_fileno(stream: Any) -> int | None:
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        return None
+    return fd if isinstance(fd, int) else None
+
+
+def _is_pipe_backpressure(exc: BaseException, fd: int | None) -> bool:
+    """Return True for nonblocking pipe backpressure, including Win32 Py3.11 ENOSPC."""
+    if isinstance(exc, BlockingIOError):
+        return True
+    if (
+        sys.platform == "win32"
+        and isinstance(exc, OSError)
+        and exc.errno == errno.ENOSPC
+        and fd is not None
+    ):
+        try:
+            return stat.S_ISFIFO(os.fstat(fd).st_mode)
+        except OSError:
+            return False
+    return False
+
+
 class _NonBlockingStreamHandler(logging.Handler):
     """Bounded async stderr log handler so a stalled pipe never blocks worker threads."""
 
     def __init__(self, stream: TextIO, *, maxsize: int = 4096) -> None:
         super().__init__()
         self._stream = stream
-        try:
-            self._fd: int | None = stream.fileno()
-        except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
-            self._fd = None
+        self._fd: int | None = _stream_fileno(stream)
         self._cond = threading.Condition()
         self._buf: deque[str] = deque()
         self._maxsize = maxsize
@@ -706,29 +729,34 @@ class _NonBlockingStreamHandler(logging.Handler):
                     return
                 try:
                     written = os.write(self._fd, view[offset:])
-                except BlockingIOError as exc:
+                except OSError as exc:
+                    if not _is_pipe_backpressure(exc, self._fd):
+                        raise
                     written = getattr(exc, "characters_written", 0) or 0
                     if written > 0:
                         offset += written
                     if offset < len(view) and not self._wait_for_write(deadline):
-                        raise
+                        raise BlockingIOError(errno.EAGAIN, "stderr pipe backpressure") from exc
                     continue
                 if written <= 0:
                     raise BrokenPipeError("short write")
                 offset += written
             return
+        fd = _stream_fileno(self._stream)
         offset = 0
         while offset < len(text):
             if self._aborted:
                 return
             try:
                 written = self._stream.write(text[offset:])
-            except BlockingIOError as exc:
+            except OSError as exc:
+                if not _is_pipe_backpressure(exc, fd):
+                    raise
                 written = getattr(exc, "characters_written", 0) or 0
                 if written > 0:
                     offset += written
                 if offset < len(text) and not self._wait_for_write(deadline):
-                    raise
+                    raise BlockingIOError(errno.EAGAIN, "stderr pipe backpressure") from exc
                 continue
             if written is None:
                 break
@@ -741,9 +769,11 @@ class _NonBlockingStreamHandler(logging.Handler):
             try:
                 self._stream.flush()
                 return
-            except BlockingIOError:
-                if not self._wait_for_write(deadline):
+            except OSError as exc:
+                if not _is_pipe_backpressure(exc, fd):
                     raise
+                if not self._wait_for_write(deadline):
+                    raise BlockingIOError(errno.EAGAIN, "stderr pipe backpressure") from exc
 
     def _run(self) -> None:
         while True:
@@ -1157,11 +1187,7 @@ def _wait_writable(stream: Any, *, sigterm: _SigtermState | None = None) -> None
     """Wait until *stream* is writable without modifying its descriptor flags."""
     if sigterm is not None and sigterm.terminated:
         raise _TerminatedError
-    fd: int | None = None
-    try:
-        fd = stream.fileno()
-    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
-        fd = None
+    fd = _stream_fileno(stream)
     if fd is not None and sys.platform != "win32":
         try:
             with selectors.DefaultSelector() as selector:
@@ -1177,14 +1203,17 @@ def _wait_writable(stream: Any, *, sigterm: _SigtermState | None = None) -> None
 
 
 def _flush_with_retry(target: Any, *, sigterm: _SigtermState | None = None) -> None:
-    """Flush *target*, retrying if an inherited nonblocking fd raises BlockingIOError."""
+    """Flush *target*, retrying on nonblocking pipe backpressure."""
+    fd = _stream_fileno(target)
     while True:
         if sigterm is not None and sigterm.terminated:
             raise _TerminatedError
         try:
             target.flush()
             return
-        except BlockingIOError:
+        except OSError as exc:
+            if not _is_pipe_backpressure(exc, fd):
+                raise
             _wait_writable(target, sigterm=sigterm)
 
 
@@ -1203,6 +1232,7 @@ def _write_stream_direct(
     buf = getattr(stream, "buffer", None)
     if buf is not None:
         _flush_with_retry(stream, sigterm=sigterm)
+        fd = _stream_fileno(buf)
         data = text.encode("utf-8", errors="replace")
         view = memoryview(data)
         offset = 0
@@ -1212,7 +1242,9 @@ def _write_stream_direct(
                 raise _TerminatedError
             try:
                 written = buf.write(view[offset:])
-            except BlockingIOError as exc:
+            except OSError as exc:
+                if not _is_pipe_backpressure(exc, fd):
+                    raise
                 written = getattr(exc, "characters_written", 0) or 0
                 if written > 0:
                     offset += written
@@ -1230,13 +1262,16 @@ def _write_stream_direct(
             offset += written
         _flush_with_retry(buf, sigterm=sigterm)
         return
+    fd = _stream_fileno(stream)
     offset = 0
     while offset < len(text):
         if sigterm is not None and sigterm.terminated:
             raise _TerminatedError
         try:
             written = stream.write(text[offset:])
-        except BlockingIOError as exc:
+        except OSError as exc:
+            if not _is_pipe_backpressure(exc, fd):
+                raise
             written = getattr(exc, "characters_written", 0) or 0
             if written > 0:
                 offset += written
@@ -1286,7 +1321,9 @@ class _WinPipeWriter:
                         break
                     try:
                         written = os.write(fd, view[offset:])
-                    except BlockingIOError as exc:
+                    except OSError as exc:
+                        if not _is_pipe_backpressure(exc, fd):
+                            raise
                         written = getattr(exc, "characters_written", 0) or 0
                         if written > 0:
                             offset += written
@@ -1304,6 +1341,8 @@ class _WinPipeWriter:
     def write(self, stream: TextIO, text: str, *, sigterm: _SigtermState | None = None) -> None:
         if self._stalled:
             raise BrokenPipeError("Output pipe stalled after interrupt")
+        if sigterm is not None and sigterm.terminated:
+            raise _TerminatedError
         _flush_with_retry(stream, sigterm=sigterm)
         fd = stream.fileno()
         data = text.encode("utf-8", errors="replace")
@@ -1312,8 +1351,8 @@ class _WinPipeWriter:
         done = threading.Event()
         cancel = threading.Event()
         err: list[BaseException] = []
-        self._queue.put((fd, data, done, cancel, err))
         try:
+            self._queue.put((fd, data, done, cancel, err))
             while not done.wait(0.05):
                 if sigterm is not None and sigterm.terminated:
                     self._stalled = True
