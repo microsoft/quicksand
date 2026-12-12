@@ -10,6 +10,7 @@ import io
 import math
 import os
 import signal
+import stat
 import sys
 import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
@@ -389,6 +390,10 @@ def _is_devnull(stream: BinaryIO) -> bool:
     try:
         fd = stream.fileno()
         if fd < 0:
+            return False
+        # Guard with S_ISCHR before sameopenfile: on Windows, pipes and NUL both
+        # report st_dev=0, st_ino=0, so sameopenfile alone mistakes pipes for NUL.
+        if not stat.S_ISCHR(os.fstat(fd).st_mode):
             return False
         with open(os.devnull, "rb") as devnull:
             return os.path.sameopenfile(fd, devnull.fileno())
@@ -897,6 +902,9 @@ async def _run_interactive_shell(
         import readline  # noqa: F401 - enables line editing in input()
 
     while True:
+        # Yield once so any queued signal cancellation (e.g. SIGTERM right as
+        # start() or execute() returned) fires before blocking in input().
+        await asyncio.sleep(0)
         try:
             command = _read_prompt("$ ")
         except EOFError:

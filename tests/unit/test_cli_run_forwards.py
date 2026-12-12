@@ -703,14 +703,38 @@ def test_run_command_legacy_agent_skips_devnull_but_passes_real_pipe(monkeypatch
         assert rc == 0
     assert seen_stdin == [None]
 
-    # 2. Real piped stdin -> async iterator passed through so core reports STDIN_UNSUPPORTED
+    # 2. Real piped stdin (including Windows-like FIFO stat with st_dev=0, st_ino=0)
+    #    -> async iterator passed through so core reports STDIN_UNSUPPORTED
     seen_stdin.clear()
-    monkeypatch.setattr(
-        sys, "stdin", SimpleNamespace(isatty=lambda: False, buffer=io.BytesIO(b"payload"))
-    )
-    rc = asyncio.run(_run_command(LegacySandbox(), ["cat"]))
-    assert rc == 0
-    assert seen_stdin[0] is not None
+    r_fd, w_fd = os.pipe()
+    try:
+        os.write(w_fd, b"payload")
+        os.close(w_fd)
+        w_fd = -1
+        with os.fdopen(r_fd, "rb") as pipe_reader:
+            r_fd = -1
+            orig_fstat = os.fstat
+            pipe_fd = pipe_reader.fileno()
+            real_pipe_mode = orig_fstat(pipe_fd).st_mode
+
+            def fake_windows_fstat(fd):
+                if fd == pipe_fd:
+                    return os.stat_result((real_pipe_mode, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+                st = orig_fstat(fd)
+                return os.stat_result((st.st_mode, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+
+            monkeypatch.setattr(os, "fstat", fake_windows_fstat)
+            monkeypatch.setattr(
+                sys, "stdin", SimpleNamespace(isatty=lambda: False, buffer=pipe_reader)
+            )
+            rc = asyncio.run(_run_command(LegacySandbox(), ["cat"]))
+            assert rc == 0
+            assert seen_stdin[0] is not None
+    finally:
+        if r_fd >= 0:
+            os.close(r_fd)
+        if w_fd >= 0:
+            os.close(w_fd)
 
 
 def test_interactive_shell_does_not_force_stdin_mode_so_background_jobs_persist(monkeypatch):
