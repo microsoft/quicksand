@@ -1638,22 +1638,36 @@ def test_http2_pool_isolation_and_atomic_detach() -> None:
     accept_th.start()
     nested_cancel = threading.Event()
     timer = threading.Timer(0.1, nested_cancel.set)
+    outer_cancel = threading.Event()
+    timer2 = threading.Timer(0.1, outer_cancel.set)
     try:
         with (
             httpx.Client(timeout=5.0) as outer_client,
             httpx.Client(timeout=5.0) as inner_client,
-            _cancellable_http(outer_client, nested_cancel),
         ):
-            timer.start()
-            t0 = time.monotonic()
+            with _cancellable_http(outer_client, nested_cancel):
+                timer.start()
+                t0 = time.monotonic()
+                with (
+                    pytest.raises(PullCancelledError),
+                    _cancellable_http(inner_client, nested_cancel),
+                ):
+                    inner_client.get(f"http://127.0.0.1:{nested_port}/stall")
+                assert time.monotonic() - t0 < 1.5
+
+            # Outer client making a request while inner scope is active must also cancel.
+            timer2.start()
+            t1 = time.monotonic()
             with (
                 pytest.raises(PullCancelledError),
-                _cancellable_http(inner_client, nested_cancel),
+                _cancellable_http(outer_client, outer_cancel),
+                _cancellable_http(inner_client, outer_cancel),
             ):
-                inner_client.get(f"http://127.0.0.1:{nested_port}/stall")
-            assert time.monotonic() - t0 < 1.5
+                outer_client.get(f"http://127.0.0.1:{nested_port}/stall-outer")
+            assert time.monotonic() - t1 < 1.5
     finally:
         timer.cancel()
+        timer2.cancel()
         srv_nested.close()
         for c in accepted_conns:
             with contextlib.suppress(OSError):
