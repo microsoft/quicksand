@@ -393,7 +393,7 @@ fn try_wait_exited_without_reap(pid: i32) -> io::Result<bool> {
             )
         };
         if rc == 0 {
-            return Ok(siginfo.si_pid == pid);
+            return Ok(unsafe { siginfo.si_pid() } == pid);
         }
         let err = io::Error::last_os_error();
         if err.kind() == io::ErrorKind::Interrupted {
@@ -403,7 +403,7 @@ fn try_wait_exited_without_reap(pid: i32) -> io::Result<bool> {
     }
 }
 
-async fn wait_exited_without_reap(pid: i32) -> io::Result<()> {
+pub(crate) async fn wait_exited_without_reap(pid: i32) -> io::Result<()> {
     let mut sigchld = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
     loop {
         if try_wait_exited_without_reap(pid)? {

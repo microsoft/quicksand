@@ -1161,7 +1161,8 @@ async fn run_command_stream(
         }
     };
 
-    let mut kill_guard = KillGroupOnDrop::new(child.id().map(|id| id as i32));
+    let child_pid = child.id().expect("new child has no PID") as i32;
+    let mut kill_guard = KillGroupOnDrop::new(Some(child_pid));
     let mut stdout_pipe = child.stdout.take().expect("stdout piped");
     let mut stderr_pipe = child.stderr.take().expect("stderr piped");
     let deadline = Instant::now() + timeout_duration;
@@ -1174,6 +1175,7 @@ async fn run_command_stream(
     let mut stderr_done = false;
     let mut stdout_capped = false;
     let mut stderr_capped = false;
+    let mut child_exited = false;
     let mut exit_code: Option<i32> = None;
     let mut idle_drain_deadline: Option<Instant> = None;
     let mut post_exit_wait = Duration::ZERO;
@@ -1183,9 +1185,11 @@ async fn run_command_stream(
     let mut post_exit_stderr_queued: usize = 0;
     let mut post_exit_stdout_max: usize = stdin_execution::POST_EXIT_MAX_DRAIN_BYTES;
     let mut post_exit_stderr_max: usize = stdin_execution::POST_EXIT_MAX_DRAIN_BYTES;
+    let exit_wait = stdin_execution::wait_exited_without_reap(child_pid);
+    tokio::pin!(exit_wait);
 
     enum StreamOutcome {
-        Completed(i32),
+        Completed,
         TimedOut,
         Disconnected,
     }
@@ -1220,19 +1224,20 @@ async fn run_command_stream(
         let stderr_active = !stderr_done && !stderr_capped;
 
         if !stdout_active && !stderr_active {
-            if let Some(code) = exit_code {
-                break StreamOutcome::Completed(code);
+            if child_exited {
+                break StreamOutcome::Completed;
             }
             break tokio::select! {
                 biased;
                 _ = tx.closed() => StreamOutcome::Disconnected,
                 _ = sleep_until(deadline) => StreamOutcome::TimedOut,
                 status = child.wait() => {
-                    let exit_code = match status {
+                    kill_guard.disarm();
+                    exit_code = Some(match status {
                         Ok(s) => exit_code_from_status(s),
                         Err(_) => -1,
-                    };
-                    StreamOutcome::Completed(exit_code)
+                    });
+                    StreamOutcome::Completed
                 }
             };
         }
@@ -1240,33 +1245,32 @@ async fn run_command_stream(
         let draining_queued = (stdout_active && post_exit_stdout_bytes < post_exit_stdout_queued)
             || (stderr_active && post_exit_stderr_bytes < post_exit_stderr_queued);
 
-        if let Some(code) = exit_code {
-            if !draining_queued && post_exit_wait >= stdin_execution::POST_EXIT_MAX_WAIT {
-                if stdout_active {
-                    let tail = stdout_decoder.decode(&[], true);
-                    if !tail.is_empty() {
-                        if let Some(early) =
-                            send_before_deadline(&tx, StreamEvent::Stdout(tail), deadline).await
-                        {
-                            break early;
-                        }
+        if child_exited && !draining_queued && post_exit_wait >= stdin_execution::POST_EXIT_MAX_WAIT
+        {
+            if stdout_active {
+                let tail = stdout_decoder.decode(&[], true);
+                if !tail.is_empty() {
+                    if let Some(early) =
+                        send_before_deadline(&tx, StreamEvent::Stdout(tail), deadline).await
+                    {
+                        break early;
                     }
                 }
-                if stderr_active {
-                    let tail = stderr_decoder.decode(&[], true);
-                    if !tail.is_empty() {
-                        if let Some(early) =
-                            send_before_deadline(&tx, StreamEvent::Stderr(tail), deadline).await
-                        {
-                            break early;
-                        }
-                    }
-                }
-                break StreamOutcome::Completed(code);
             }
+            if stderr_active {
+                let tail = stderr_decoder.decode(&[], true);
+                if !tail.is_empty() {
+                    if let Some(early) =
+                        send_before_deadline(&tx, StreamEvent::Stderr(tail), deadline).await
+                    {
+                        break early;
+                    }
+                }
+            }
+            break StreamOutcome::Completed;
         }
 
-        let select_wait_start = if exit_code.is_some() && !draining_queued {
+        let select_wait_start = if child_exited && !draining_queued {
             Some(Instant::now())
         } else {
             None
@@ -1286,14 +1290,17 @@ async fn run_command_stream(
         tokio::select! {
             _ = tx.closed() => break StreamOutcome::Disconnected,
             _ = sleep_until(deadline) => break StreamOutcome::TimedOut,
-            status = child.wait(), if exit_code.is_none() => {
-                // Disarm immediately once child.wait() reaps the group leader so a
-                // later disconnect/timeout can never signal a reused PGID.
-                kill_guard.disarm();
-                exit_code = Some(match status {
-                    Ok(s) => exit_code_from_status(s),
-                    Err(_) => -1,
-                });
+            wait_res = &mut exit_wait, if !child_exited => {
+                child_exited = true;
+                if wait_res.is_err() {
+                    // Fallback if waitid/SIGCHLD failed: disarm before reaping so
+                    // later cleanup can never signal a reused PGID.
+                    kill_guard.disarm();
+                    exit_code = Some(match child.wait().await {
+                        Ok(s) => exit_code_from_status(s),
+                        Err(_) => -1,
+                    });
+                }
                 let queued_stdout = if stdout_done {
                     0
                 } else {
@@ -1310,8 +1317,9 @@ async fn run_command_stream(
                     queued_stdout.saturating_add(stdin_execution::POST_EXIT_MAX_DRAIN_BYTES);
                 post_exit_stderr_max =
                     queued_stderr.saturating_add(stdin_execution::POST_EXIT_MAX_DRAIN_BYTES);
-                // Leave background children alive (for interactive shells), but
-                // bound post-exit pipe waits so inherited pipes don't strand the prompt.
+                // Keep the exited leader un-reaped until the stream completes so
+                // timeout or disconnect during post-exit drain can still safely
+                // kill the process group; on normal completion we disarm and reap.
                 idle_drain_deadline = Some(Instant::now() + stdin_execution::POST_EXIT_DRAIN_GRACE);
             }
             _ = async { sleep_until(effective_idle_deadline.expect("idle drain deadline set")).await }, if effective_idle_deadline.is_some() => {
@@ -1410,7 +1418,7 @@ async fn run_command_stream(
                         }
                     }
                 }
-                break StreamOutcome::Completed(exit_code.expect("exit code set with idle deadline"));
+                break StreamOutcome::Completed;
             }
             read_res = stdout_pipe.read(&mut stdout_buf), if stdout_active => {
                 if let Some(start) = select_wait_start {
@@ -1427,7 +1435,7 @@ async fn run_command_stream(
                         stdout_done = true;
                     }
                     Ok(n) => {
-                        if exit_code.is_some() {
+                        if child_exited {
                             post_exit_stdout_bytes += n;
                         }
                         let text = stdout_decoder.decode(&stdout_buf[..n], false);
@@ -1436,7 +1444,7 @@ async fn run_command_stream(
                                 break early;
                             }
                         }
-                        if exit_code.is_some() {
+                        if child_exited {
                             if post_exit_stdout_bytes >= post_exit_stdout_max {
                                 let tail = stdout_decoder.decode(&[], true);
                                 if !tail.is_empty() {
@@ -1468,7 +1476,7 @@ async fn run_command_stream(
                         stderr_done = true;
                     }
                     Ok(n) => {
-                        if exit_code.is_some() {
+                        if child_exited {
                             post_exit_stderr_bytes += n;
                         }
                         let text = stderr_decoder.decode(&stderr_buf[..n], false);
@@ -1477,7 +1485,7 @@ async fn run_command_stream(
                                 break early;
                             }
                         }
-                        if exit_code.is_some() {
+                        if child_exited {
                             if post_exit_stderr_bytes >= post_exit_stderr_max {
                                 let tail = stderr_decoder.decode(&[], true);
                                 if !tail.is_empty() {
@@ -1498,8 +1506,15 @@ async fn run_command_stream(
     };
 
     match outcome {
-        StreamOutcome::Completed(exit_code) => {
+        StreamOutcome::Completed => {
             kill_guard.disarm();
+            let final_exit_code = match exit_code {
+                Some(code) => code,
+                None => match child.wait().await {
+                    Ok(s) => exit_code_from_status(s),
+                    Err(_) => -1,
+                },
+            };
             drop(exclusive_guard);
             // Keep open pipes draining until EOF so background jobs that write
             // later (e.g. `python3 -m http.server &`) do not hit SIGPIPE/EPIPE.
@@ -1513,7 +1528,7 @@ async fn run_command_stream(
                     let _ = tokio::io::copy(&mut stderr_pipe, &mut tokio::io::sink()).await;
                 });
             }
-            let _ = tx.send(StreamEvent::Exit(exit_code)).await;
+            let _ = tx.send(StreamEvent::Exit(final_exit_code)).await;
         }
         StreamOutcome::TimedOut => {
             if exit_code.is_none() {

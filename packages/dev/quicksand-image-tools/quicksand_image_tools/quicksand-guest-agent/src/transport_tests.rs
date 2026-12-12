@@ -1711,3 +1711,64 @@ async fn http_non_stdin_stream_returns_promptly_for_chatty_background_job() {
     }
     assert!(alive, "expected chatty background job pid {pid} to keep running");
 }
+
+#[tokio::test]
+async fn http_non_stdin_stream_disconnect_during_post_exit_drain_kills_descendant() {
+    let app = http_router(state());
+    let response = post_json(
+        &app,
+        "/execute_stream",
+        json!({
+            "command": "(sleep 0.05; while :; do echo tick; sleep 0.05; done) & printf '%s\\n' $!; exit 0",
+            "timeout": 10.0
+        }),
+        true,
+    )
+    .await;
+    let mut output = response.into_body().into_data_stream();
+    let mut stdout = String::new();
+    let mut bg_pid: Option<i32> = None;
+    let mut saw_tick = false;
+    while let Some(chunk) = timeout(Duration::from_secs(3), output.next())
+        .await
+        .expect("stream should emit background pid and tick")
+    {
+        let text = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
+        for line in text.lines() {
+            if let Some(payload) = line.strip_prefix("data: ") {
+                let value: Value = serde_json::from_str(payload).unwrap();
+                if value["stream"].as_str() == Some("stdout") {
+                    stdout.push_str(value["data"].as_str().unwrap());
+                }
+            }
+        }
+        if bg_pid.is_none() {
+            bg_pid = stdout
+                .lines()
+                .find_map(|line| line.trim().parse::<i32>().ok());
+        }
+        if stdout.contains("tick") {
+            saw_tick = true;
+        }
+        if bg_pid.is_some() && saw_tick {
+            break;
+        }
+    }
+    let pid = bg_pid.expect("background pid");
+    assert!(saw_tick, "expected post-exit tick before disconnect");
+
+    // Disconnect while draining post-exit output: descendants must be killed.
+    drop(output);
+    let exited = timeout(Duration::from_secs(2), async {
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    if exited.is_err() {
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+        panic!("expected background descendant pid {pid} to be killed on disconnect during post-exit drain");
+    }
+}
