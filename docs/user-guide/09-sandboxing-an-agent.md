@@ -43,6 +43,7 @@ This example uses the OpenAI Responses API directly (no agent framework required
 import asyncio
 import json
 import os
+import sys
 from typing import Any
 
 from openai import AsyncOpenAI
@@ -84,18 +85,16 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def format_result(result, max_chars: int = 8_000) -> str:
-    def truncate(text: str) -> str:
-        if len(text) <= max_chars:
-            return text
-        return f"{text[:max_chars]}\n... [truncated {len(text) - max_chars} chars]"
+def format_output(exit_code: int, chunks: list[tuple[str, str]], max_chars: int = 8_000) -> str:
+    lines = [f"exit_code: {exit_code}"]
+    for stream, text in chunks:
+        for line in text.splitlines():
+            lines.append(f"{stream}: {line}")
 
-    parts = [f"exit_code: {result.exit_code}"]
-    if result.stdout:
-        parts.append(f"stdout:\n{truncate(result.stdout)}")
-    if result.stderr:
-        parts.append(f"stderr:\n{truncate(result.stderr)}")
-    return "\n".join(parts)
+    output = "\n".join(lines)
+    if len(output) <= max_chars:
+        return output
+    return f"{output[:max_chars]}\n... [truncated {len(output) - max_chars} chars]"
 
 
 async def run_agent(client: AsyncOpenAI, sb: Sandbox, task: str, *, max_turns: int = 15) -> str:
@@ -117,17 +116,29 @@ async def run_agent(client: AsyncOpenAI, sb: Sandbox, task: str, *, max_turns: i
         for call in tool_calls:
             args = json.loads(call.arguments)
             timeout = min(max(float(args.get("timeout", 30)), 1.0), 120.0)
+            chunks: list[tuple[str, str]] = []
+
+            def record(stream: str, chunk: str, *, buf: list[tuple[str, str]] = chunks) -> None:
+                dest = sys.stderr if stream == "stderr" else sys.stdout
+                print(chunk, end="", file=dest, flush=True)
+                if buf and buf[-1][0] == stream:
+                    buf[-1] = (stream, buf[-1][1] + chunk)
+                else:
+                    buf.append((stream, chunk))
+
             result = await sb.execute(
                 args["command"],
                 cwd=args.get("cwd", "/workspace"),
                 env=args.get("env"),
                 timeout=timeout,
+                on_stdout=lambda chunk: record("stdout", chunk),
+                on_stderr=lambda chunk: record("stderr", chunk),
             )
             input_items.append(
                 {
                     "type": "function_call_output",
                     "call_id": call.call_id,
-                    "output": format_result(result),
+                    "output": format_output(result.exit_code, chunks),
                 }
             )
 
@@ -152,6 +163,7 @@ asyncio.run(main())
 
 A few details worth keeping in any production loop:
 
+- **Stream and interleave output.** `on_stdout` and `on_stderr` stream chunks live to the host while preserving chronological order between `stdout:` and `stderr:` lines in the tool output returned to the model.
 - **Clamp `timeout=` on the host.** Let the model request longer timeouts for slow builds/tests, but enforce a host-side ceiling. `sb.execute()` returns `exit_code == -1` on timeout instead of hanging your agent forever.
 - **Truncate `stdout`/`stderr`.** A runaway command (like `find /` or verbose build logs) can otherwise blow past your model's context window.
 - **Cap `max_turns`.** Always bound the tool loop on the host side.

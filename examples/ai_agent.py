@@ -17,11 +17,12 @@ import argparse
 import asyncio
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
 from openai import AsyncOpenAI  # ty: ignore[unresolved-import]
-from quicksand import ExecuteResult, Mount, Sandbox
+from quicksand import Mount, Sandbox
 
 SYSTEM_PROMPT = (
     "You are a careful software engineering assistant with access to an isolated "
@@ -74,21 +75,22 @@ TOOLS: list[dict[str, Any]] = [
 MAX_OUTPUT_CHARS = 8_000
 
 
-def format_result(result: ExecuteResult, max_chars: int = MAX_OUTPUT_CHARS) -> str:
-    """Format an ExecuteResult for the model, truncating oversized output."""
+def format_output(
+    exit_code: int,
+    chunks: list[tuple[str, str]],
+    max_chars: int = MAX_OUTPUT_CHARS,
+) -> str:
+    """Format interleaved stdout/stderr chunks for the model, truncating oversized output."""
+    lines = [f"exit_code: {exit_code}"]
+    for stream, text in chunks:
+        for line in text.splitlines():
+            lines.append(f"{stream}: {line}")
 
-    def truncate(text: str) -> str:
-        if len(text) <= max_chars:
-            return text
-        omitted = len(text) - max_chars
-        return f"{text[:max_chars]}\n... [truncated {omitted} characters]"
-
-    parts = [f"exit_code: {result.exit_code}"]
-    if result.stdout:
-        parts.append(f"stdout:\n{truncate(result.stdout)}")
-    if result.stderr:
-        parts.append(f"stderr:\n{truncate(result.stderr)}")
-    return "\n".join(parts)
+    output = "\n".join(lines)
+    if len(output) <= max_chars:
+        return output
+    omitted = len(output) - max_chars
+    return f"{output[:max_chars]}\n... [truncated {omitted} characters]"
 
 
 async def run_execute_tool(
@@ -127,10 +129,27 @@ async def run_execute_tool(
         return "Invalid arguments: 'timeout' must be a number."
     timeout = min(max(float(raw_timeout), 1.0), max_timeout)
 
-    print(f"[turn {turn}] ({cwd}) $ {command}")
-    result = await sb.execute(command, cwd=cwd, env=env, timeout=timeout)
-    print(f"  -> exit_code={result.exit_code}")
-    return format_result(result)
+    chunks: list[tuple[str, str]] = []
+
+    def record(stream: str, chunk: str) -> None:
+        dest = sys.stderr if stream == "stderr" else sys.stdout
+        print(chunk, end="", file=dest, flush=True)
+        if chunks and chunks[-1][0] == stream:
+            chunks[-1] = (stream, chunks[-1][1] + chunk)
+        else:
+            chunks.append((stream, chunk))
+
+    print(f"[turn {turn}] ({cwd}) $ {command}", flush=True)
+    result = await sb.execute(
+        command,
+        cwd=cwd,
+        env=env,
+        timeout=timeout,
+        on_stdout=lambda chunk: record("stdout", chunk),
+        on_stderr=lambda chunk: record("stderr", chunk),
+    )
+    print(f"  -> exit_code={result.exit_code}", flush=True)
+    return format_output(result.exit_code, chunks)
 
 
 async def run_agent(
