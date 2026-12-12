@@ -9,6 +9,7 @@ import hashlib
 import io
 import math
 import os
+import select
 import signal
 import stat
 import sys
@@ -33,6 +34,20 @@ _AUTO_STDIN: Any = object()
 
 class _TerminatedError(BaseException):
     """Raised from blocking prompt input when SIGTERM arrives."""
+
+
+class _SigtermState:
+    """Shared SIGTERM state across async execution and blocking prompt input."""
+
+    def __init__(self) -> None:
+        self.terminated = False
+        self.in_prompt = False
+        self.cancel_handle: asyncio.Handle | None = None
+
+    def cancel_pending(self) -> None:
+        if self.cancel_handle is not None:
+            self.cancel_handle.cancel()
+            self.cancel_handle = None
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
@@ -442,7 +457,15 @@ async def _iter_piped_stdin(stream: BinaryIO) -> AsyncGenerator[bytes, None]:
     if fd is not None:
 
         def read_fn(size: int) -> bytes:
-            return os.read(fd, size)
+            while not stop.is_set():
+                try:
+                    return os.read(fd, size)
+                except BlockingIOError:
+                    try:
+                        select.select([fd], [], [], 0.1)
+                    except (OSError, ValueError):
+                        stop.wait(0.05)
+            return b""
 
     else:
         read_fn = getattr(stream, "read1", None) or stream.read
@@ -618,23 +641,31 @@ async def _cmd_async(args: argparse.Namespace) -> int:
     sb = Sandbox(image=image, **config_kwargs)
 
     started = False
-    terminated = False
+    sigterm = _SigtermState()
     loop = asyncio.get_running_loop()
     main_task = asyncio.current_task()
+    prev_sigterm: Any = None
     sigterm_installed = False
-    if sys.platform != "win32" and main_task is not None and hasattr(signal, "SIGTERM"):
+    if (
+        sys.platform != "win32"
+        and main_task is not None
+        and threading.current_thread() is threading.main_thread()
+        and hasattr(signal, "SIGTERM")
+    ):
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
 
-        def _on_sigterm() -> None:
-            nonlocal terminated, sigterm_installed
-            if not terminated:
-                terminated = True
-                sigterm_installed = False
-                loop.remove_signal_handler(signal.SIGTERM)
-                main_task.cancel()
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            if not sigterm.terminated:
+                sigterm.terminated = True
+                if prev_sigterm is not None:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+                if sigterm.in_prompt:
+                    raise _TerminatedError
+                if not loop.is_closed():
+                    sigterm.cancel_handle = loop.call_soon_threadsafe(main_task.cancel)
 
-        with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
-            loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
-            sigterm_installed = True
+        signal.signal(signal.SIGTERM, _on_sigterm)
+        sigterm_installed = True
 
     try:
         if command_args:
@@ -651,7 +682,7 @@ async def _cmd_async(args: argparse.Namespace) -> int:
                 )
             finally:
                 try:
-                    if started and args.output and not terminated:
+                    if started and args.output and not sigterm.terminated:
                         _safe_print(f"Saving as: {args.output}...", file=sys.stderr)
                         await sb.save(args.output)
                         _safe_print(f"Saved: {args.output}", file=sys.stderr)
@@ -672,14 +703,16 @@ async def _cmd_async(args: argparse.Namespace) -> int:
                 user=args.user,
                 env=env,
                 timeout=timeout,
+                sigterm=sigterm,
             ):
                 broken_pipe = True
         except _TerminatedError:
-            terminated = True
+            sigterm.terminated = True
+            sigterm.cancel_pending()
             return _SIGTERM_EXIT_CODE
         finally:
             try:
-                if started and args.output and not terminated:
+                if started and args.output and not sigterm.terminated:
                     if not _safe_print(f"\nSaving as: {args.output}..."):
                         broken_pipe = True
                     await sb.save(args.output)
@@ -692,13 +725,13 @@ async def _cmd_async(args: argparse.Namespace) -> int:
 
         return _BROKEN_PIPE_EXIT_CODE if broken_pipe else 0
     except asyncio.CancelledError:
-        if terminated:
+        if sigterm.terminated:
             return _SIGTERM_EXIT_CODE
         raise
     finally:
-        if sigterm_installed:
-            with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
-                loop.remove_signal_handler(signal.SIGTERM)
+        sigterm.cancel_pending()
+        if sigterm_installed and not sigterm.terminated and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 def _safe_print(*values: object, file: TextIO | None = None) -> bool:
@@ -752,28 +785,27 @@ def _emit_unstreamed_stderr(
         _write_output(sys.stderr, "\n")
 
 
-def _read_prompt(prompt: str = "$ ") -> str:
+def _read_prompt(prompt: str = "$ ", *, sigterm: _SigtermState | None = None) -> str:
     """Read a prompt line with SIGINT/SIGTERM interrupting input() under asyncio.run."""
-    is_main = threading.current_thread() is threading.main_thread()
-    has_sigterm = is_main and hasattr(signal, "SIGTERM")
-    prev_int = signal.getsignal(signal.SIGINT) if is_main else None
-    prev_term = signal.getsignal(signal.SIGTERM) if has_sigterm else None
-
-    def _raise_terminated(_signum: int, _frame: Any) -> None:
+    if sigterm is not None and sigterm.terminated:
+        sigterm.cancel_pending()
         raise _TerminatedError
-
+    is_main = threading.current_thread() is threading.main_thread()
+    prev_int = signal.getsignal(signal.SIGINT) if is_main else None
     if is_main:
         signal.signal(signal.SIGINT, signal.default_int_handler)
-        if has_sigterm:
-            signal.signal(signal.SIGTERM, _raise_terminated)
     try:
+        if sigterm is not None:
+            sigterm.in_prompt = True
+            if sigterm.terminated:
+                sigterm.cancel_pending()
+                raise _TerminatedError
         return input(prompt)
     finally:
-        if is_main:
-            if prev_int is not None:
-                signal.signal(signal.SIGINT, prev_int)
-            if has_sigterm and prev_term is not None:
-                signal.signal(signal.SIGTERM, prev_term)
+        if sigterm is not None:
+            sigterm.in_prompt = False
+        if is_main and prev_int is not None:
+            signal.signal(signal.SIGINT, prev_int)
 
 
 async def _run_command(
@@ -893,6 +925,7 @@ async def _run_interactive_shell(
     user: str | None = None,
     env: dict[str, str] | None = None,
     timeout: float = _CLI_DEFAULT_TIMEOUT,
+    sigterm: _SigtermState | None = None,
 ) -> bool:
     """Run an interactive shell loop.
 
@@ -902,11 +935,8 @@ async def _run_interactive_shell(
         import readline  # noqa: F401 - enables line editing in input()
 
     while True:
-        # Yield once so any queued signal cancellation (e.g. SIGTERM right as
-        # start() or execute() returned) fires before blocking in input().
-        await asyncio.sleep(0)
         try:
-            command = _read_prompt("$ ")
+            command = _read_prompt("$ ", sigterm=sigterm)
         except EOFError:
             # Ctrl+D
             break

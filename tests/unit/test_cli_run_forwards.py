@@ -1139,3 +1139,88 @@ def test_interactive_prompt_sigint_recovers_under_asyncio_run():
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX O_NONBLOCK pipe test")
+def test_iter_piped_stdin_handles_nonblocking_pipe():
+    import os
+    import threading
+    import time
+
+    r_fd, w_fd = os.pipe()
+    os.set_blocking(r_fd, False)
+
+    def _delayed_writer() -> None:
+        time.sleep(0.05)
+        os.write(w_fd, b"hello\n")
+        os.close(w_fd)
+
+    writer = threading.Thread(target=_delayed_writer, daemon=True)
+    writer.start()
+
+    async def _collect() -> list[bytes]:
+        with os.fdopen(r_fd, "rb", buffering=0) as reader:
+            return [chunk async for chunk in _iter_piped_stdin(reader)]
+
+    chunks = asyncio.run(asyncio.wait_for(_collect(), timeout=3.0))
+    writer.join(timeout=1.0)
+    assert b"".join(chunks) == b"hello\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGTERM transition test")
+def test_sigterm_right_before_execute_returns_exits_143_without_blocking():
+    import os
+    import subprocess
+
+    repo_root = Path(__file__).parents[2]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [
+            str(repo_root / "packages" / "quicksand"),
+            str(repo_root / "packages" / "quicksand-core"),
+        ]
+    )
+    script = (
+        "import argparse, os, signal, sys\n"
+        "from quicksand.cli.run import _add_arguments, cmd\n"
+        "from quicksand_core._types import ExecuteResult\n"
+        "import quicksand_core\n"
+        "class FakeSB:\n"
+        "    def __init__(self, **kw): pass\n"
+        "    async def start(self): pass\n"
+        "    async def execute(self, command, **kw):\n"
+        "        os.kill(os.getpid(), signal.SIGTERM)\n"
+        "        return ExecuteResult(stdout='', stderr='', exit_code=0)\n"
+        "    async def stop(self):\n"
+        "        sys.stderr.write('STOPPED\\n')\n"
+        "        sys.stderr.flush()\n"
+        "quicksand_core.Sandbox = FakeSB\n"
+        "p = argparse.ArgumentParser()\n"
+        "_add_arguments(p)\n"
+        "sys.exit(cmd(p.parse_args(['alpine:3.23'])))\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-u", "-c", script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    assert proc.stdin is not None
+    assert proc.stderr is not None
+    try:
+        # Feed one command and keep stdin open (do NOT close stdin or send exit).
+        proc.stdin.write(b"first\n")
+        proc.stdin.flush()
+        rc = proc.wait(timeout=5.0)
+        err = proc.stderr.read().decode("utf-8", errors="replace")
+        assert rc == 143, f"expected 143, got {rc}; stderr={err!r}"
+        assert "STOPPED\n" in err
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdin.close()
+        if proc.stdout:
+            proc.stdout.close()
+        proc.stderr.close()
