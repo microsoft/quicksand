@@ -537,6 +537,7 @@ def _detach_exclusive_connection(pool: Any, target_pr: Any, conn: Any) -> bool:
 
 
 def _wrap_pool_request_wait(
+    pool: Any,
     pool_request: Any,
     cancel_event: threading.Event,
 ) -> None:
@@ -547,33 +548,66 @@ def _wrap_pool_request_wait(
     if not callable(orig_wait):
         return
 
+    def _abort_if_cancelled() -> None:
+        if not cancel_event.is_set():
+            return
+        pool_lock = getattr(pool, "_optional_thread_lock", None)
+        lock_cm = pool_lock if pool_lock is not None else contextlib.nullcontext()
+        conn_to_close: Any = None
+        with lock_cm:
+            conn = getattr(pool_request, "connection", None)
+            if conn is not None and not conn.is_idle():
+                shared = any(
+                    other is not pool_request and getattr(other, "connection", None) is conn
+                    for other in getattr(pool, "_requests", ())
+                )
+                if not shared:
+                    conns = getattr(pool, "_connections", None)
+                    if isinstance(conns, list):
+                        with contextlib.suppress(ValueError):
+                            conns.remove(conn)
+                    conn_to_close = conn
+        if conn_to_close is not None and hasattr(conn_to_close, "close"):
+            with contextlib.suppress(Exception):
+                conn_to_close.close()
+        _check_cancelled(cancel_event)
+
     def _wait(timeout: float | None = None) -> Any:
         import httpcore
 
-        _check_cancelled(cancel_event)
-        if getattr(pool_request, "connection", None) is not None:
-            return pool_request.connection
+        _abort_if_cancelled()
+        conn = getattr(pool_request, "connection", None)
+        if conn is not None:
+            return conn
         if timeout == float("inf"):
             timeout = None
         deadline = (time.monotonic() + timeout) if isinstance(timeout, (int, float)) else None
         while getattr(pool_request, "connection", None) is None:
-            _check_cancelled(cancel_event)
+            _abort_if_cancelled()
             step = 0.05
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    conn = getattr(pool_request, "connection", None)
+                    if conn is not None:
+                        _abort_if_cancelled()
+                        return conn
                     raise httpcore.PoolTimeout("Timed out waiting for a connection from the pool")
                 step = min(step, remaining)
             try:
                 conn = orig_wait(timeout=step)
             except httpcore.PoolTimeout:
-                _check_cancelled(cancel_event)
+                _abort_if_cancelled()
                 if deadline is not None and time.monotonic() >= deadline:
+                    conn = getattr(pool_request, "connection", None)
+                    if conn is not None:
+                        _abort_if_cancelled()
+                        return conn
                     raise
                 continue
-            _check_cancelled(cancel_event)
+            _abort_if_cancelled()
             return conn
-        _check_cancelled(cancel_event)
+        _abort_if_cancelled()
         return pool_request.connection
 
     pool_request.wait_for_connection = _wait
@@ -628,10 +662,16 @@ class _CancellablePoolAssign:
                 if id(pr.request) in cancellable_reqs:
                     cancellable_conns.add(assigned)
 
+        draining_conns: set[Any] = set()
         for pool_request in [pr for pr in reqs if pr.is_queued()]:
             origin = pool_request.request.url.origin
             req_id = id(pool_request.request)
             is_cancellable = req_id in cancellable_reqs
+            cancel_event = cancellable_reqs.get(req_id) if is_cancellable else None
+            if is_cancellable and cancel_event is not None and cancel_event.is_set():
+                _wrap_pool_request_wait(pool, pool_request, cancel_event)
+                continue
+
             available_connections = [
                 connection
                 for connection in conns
@@ -640,7 +680,7 @@ class _CancellablePoolAssign:
                 and (
                     connection not in busy_conns
                     if is_cancellable
-                    else connection not in cancellable_conns
+                    else (connection not in cancellable_conns and connection not in draining_conns)
                 )
             ]
             idle_connections = [
@@ -664,9 +704,16 @@ class _CancellablePoolAssign:
                 conns.append(connection)
                 pool_request.assign_to_connection(connection)
             else:
-                cancel_event = cancellable_reqs.get(req_id)
-                if cancel_event is not None:
-                    _wrap_pool_request_wait(pool_request, cancel_event)
+                if is_cancellable:
+                    if cancel_event is not None:
+                        _wrap_pool_request_wait(pool, pool_request, cancel_event)
+                    matching_busy = [c for c in busy_conns if c.can_handle_request(origin)]
+                    if matching_busy:
+                        draining_conns.update(
+                            c for c in matching_busy if c not in cancellable_conns
+                        )
+                    else:
+                        draining_conns.update(c for c in busy_conns if c not in cancellable_conns)
                 continue
 
             busy_conns.add(connection)

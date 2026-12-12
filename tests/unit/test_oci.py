@@ -1691,13 +1691,15 @@ def test_cancellable_http_preserves_pool_fifo_and_cancels_waiters() -> None:
 
     class _Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
-            if self.path == "/hold":
+            if self.path in ("/hold", "/hold-close"):
                 holder_entered.set()
                 release_holder.wait(5.0)
             else:
                 with order_lock:
                     served_order.append(self.path)
             self.send_response(200)
+            if self.path == "/hold-close":
+                self.send_header("Connection", "close")
             self.send_header("Content-Length", "2")
             self.end_headers()
             self.wfile.write(b"ok")
@@ -1788,8 +1790,151 @@ def test_cancellable_http_preserves_pool_fifo_and_cancels_waiters() -> None:
             t_hold2.join(timeout=5.0)
             assert not t_hold2.is_alive()
             assert results.get("hold2") == 200
+
+            # 3. Cancelling simultaneously with a Connection: close release must not
+            #    strand an unconnected HTTPConnection in pool._connections.
+            for _ in range(5):
+                holder_entered.clear()
+                release_holder.clear()
+                results.clear()
+
+                t_hc = threading.Thread(target=_run, args=("hc", "/hold-close", None))
+                t_hc.start()
+                assert holder_entered.wait(2.0)
+
+                cancel_race = threading.Event()
+                t_race = threading.Thread(target=_run, args=("race", "/first", cancel_race))
+                t_race.start()
+                _wait_for_queue_len(pool, 2)
+
+                cancel_race.set()
+                release_holder.set()
+                t_hc.join(timeout=5.0)
+                t_race.join(timeout=5.0)
+                assert results.get("hc") == 200
+                assert isinstance(results.get("race"), PullCancelledError)
+
+                # Follow-up request must still get a slot (no permanently leaked connection).
+                follow_up = client.get(
+                    f"http://127.0.0.1:{port}/after",
+                    timeout=httpx.Timeout(2.0, pool=1.0),
+                )
+                assert follow_up.status_code == 200
     finally:
         release_holder.set()
         server.shutdown()
         server.server_close()
         srv_thread.join(timeout=2.0)
+
+    # 4. Older queued cancellable waiter drains a busy HTTP/2 connection so newer
+    #    same-origin requests cannot starve it, while unrelated-origin capacity stays open.
+    import httpcore
+
+    class _MockH2Conn:
+        def __init__(self, origin: httpcore.Origin) -> None:
+            self.origin = origin
+            self.idle = False
+
+        def can_handle_request(self, origin: httpcore.Origin) -> bool:
+            return origin == self.origin
+
+        def is_available(self) -> bool:
+            return True
+
+        def is_closed(self) -> bool:
+            return False
+
+        def is_idle(self) -> bool:
+            return self.idle
+
+        def has_expired(self) -> bool:
+            return False
+
+        def close(self) -> None:
+            pass
+
+    class _MockH2Pool(httpcore.ConnectionPool):
+        def create_connection(self, origin: httpcore.Origin) -> Any:
+            return _MockH2Conn(origin)
+
+    origin_a = httpcore.Origin(b"https", b"a.test", 443)
+    origin_b = httpcore.Origin(b"https", b"b.test", 443)
+
+    # 4a. max_connections=1: older exclusive waiter blocks newer same-origin H2 multiplexing.
+    pool_h2 = _MockH2Pool(max_connections=1)
+    transport_h2 = httpx.HTTPTransport()
+    transport_h2._pool = pool_h2
+    with httpx.Client(transport=transport_h2) as client_h2:
+        cancel_h2 = threading.Event()
+        with _cancellable_http(client_h2, cancel_h2):
+            handler_h2 = pool_h2.handle_request
+            from quicksand_core.qemu.oci import _CancellableHandleRequest
+
+            assert isinstance(handler_h2, _CancellableHandleRequest)
+            req_active = httpcore.Request("GET", "https://a.test/active")
+            req_waiter = httpcore.Request("GET", "https://a.test/waiter")
+            req_newer = httpcore.Request("GET", "https://a.test/newer")
+
+            pr_active = httpcore._sync.connection_pool.PoolRequest(req_active)
+            pool_h2._requests.append(pr_active)
+            with pool_h2._optional_thread_lock:
+                pool_h2._assign_requests_to_connections()
+            conn_a = pr_active.connection
+            assert isinstance(conn_a, _MockH2Conn)
+            assert conn_a.origin == origin_a
+
+            handler_h2._mark_cancellable(id(req_waiter), cancel_h2)
+            pr_waiter = httpcore._sync.connection_pool.PoolRequest(req_waiter)
+            pr_newer = httpcore._sync.connection_pool.PoolRequest(req_newer)
+            pool_h2._requests.extend([pr_waiter, pr_newer])
+            with pool_h2._optional_thread_lock:
+                pool_h2._assign_requests_to_connections()
+            assert pr_waiter.connection is None
+            assert pr_newer.connection is None
+
+            # Once active finishes and conn_a becomes idle, the older waiter gets it first.
+            pool_h2._requests.remove(pr_active)
+            conn_a.idle = True
+            with pool_h2._optional_thread_lock:
+                pool_h2._assign_requests_to_connections()
+            assert pr_waiter.connection is conn_a
+            assert pr_newer.connection is None
+            handler_h2._unmark_cancellable(id(req_waiter))
+            pool_h2._requests.clear()
+
+    # 4b. max_connections=2: draining origin_a does not block multiplexing on unrelated origin_b.
+    pool_h2_two = _MockH2Pool(max_connections=2)
+    transport_h2_two = httpx.HTTPTransport()
+    transport_h2_two._pool = pool_h2_two
+    with httpx.Client(transport=transport_h2_two) as client_h2_two:
+        cancel_h2_two = threading.Event()
+        with _cancellable_http(client_h2_two, cancel_h2_two):
+            handler_two = pool_h2_two.handle_request
+            assert isinstance(handler_two, _CancellableHandleRequest)
+            pr_a = httpcore._sync.connection_pool.PoolRequest(
+                httpcore.Request("GET", "https://a.test/1")
+            )
+            pr_b = httpcore._sync.connection_pool.PoolRequest(
+                httpcore.Request("GET", "https://b.test/1")
+            )
+            pool_h2_two._requests.extend([pr_a, pr_b])
+            with pool_h2_two._optional_thread_lock:
+                pool_h2_two._assign_requests_to_connections()
+            assert isinstance(pr_a.connection, _MockH2Conn) and pr_a.connection.origin == origin_a
+            assert isinstance(pr_b.connection, _MockH2Conn) and pr_b.connection.origin == origin_b
+
+            req_wait_a = httpcore.Request("GET", "https://a.test/wait")
+            req_newer_a = httpcore.Request("GET", "https://a.test/newer")
+            req_newer_b = httpcore.Request("GET", "https://b.test/newer")
+            handler_two._mark_cancellable(id(req_wait_a), cancel_h2_two)
+            pr_wait_a = httpcore._sync.connection_pool.PoolRequest(req_wait_a)
+            pr_newer_a = httpcore._sync.connection_pool.PoolRequest(req_newer_a)
+            pr_newer_b = httpcore._sync.connection_pool.PoolRequest(req_newer_b)
+            pool_h2_two._requests.extend([pr_wait_a, pr_newer_a, pr_newer_b])
+            with pool_h2_two._optional_thread_lock:
+                pool_h2_two._assign_requests_to_connections()
+            assert pr_wait_a.connection is None
+            assert pr_newer_a.connection is None
+            assert pr_newer_b.connection is pr_b.connection
+            handler_two._unmark_cancellable(id(req_wait_a))
+            pool_h2_two._requests.clear()
