@@ -754,11 +754,17 @@ def _write_output(
     sigterm: _SigtermState | None = None,
 ) -> None:
     """Write *text* as UTF-8 bytes when possible to avoid locale/CRLF issues."""
+    if sigterm is not None and sigterm.terminated:
+        raise _TerminatedError
+    is_main = sigterm is not None and threading.current_thread() is threading.main_thread()
+    prev_int = signal.getsignal(signal.SIGINT) if is_main else None
+    if is_main:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
     if sigterm is not None:
-        if sigterm.terminated:
-            raise _TerminatedError
         sigterm.in_blocking_io = True
     try:
+        if sigterm is not None and sigterm.terminated:
+            raise _TerminatedError
         buf = getattr(stream, "buffer", None)
         if buf is not None:
             stream.flush()
@@ -770,9 +776,14 @@ def _write_output(
     except BrokenPipeError:
         _silence_broken_stream(stream)
         raise
+    except (_TerminatedError, KeyboardInterrupt):
+        _silence_broken_stream(stream)
+        raise
     finally:
         if sigterm is not None:
             sigterm.in_blocking_io = False
+        if is_main and prev_int is not None:
+            signal.signal(signal.SIGINT, prev_int)
 
 
 def _emit_unstreamed_stderr(

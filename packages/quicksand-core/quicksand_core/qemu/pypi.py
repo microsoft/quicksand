@@ -637,7 +637,11 @@ def _send_following_redirects(
         except (httpx.HTTPError, OSError):
             _check_cancelled(cancel_event)
             raise
-        _check_cancelled(cancel_event)
+        try:
+            _check_cancelled(cancel_event)
+        except BaseException:
+            resp.close()
+            raise
         if resp.status_code not in _REDIRECT_STATUSES:
             return resp
         location = resp.headers.get("location")

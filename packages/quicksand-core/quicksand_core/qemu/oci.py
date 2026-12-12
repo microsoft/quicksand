@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import tarfile
 import tempfile
@@ -389,25 +390,158 @@ def _parse_bearer_challenge(header: str) -> dict[str, str] | None:
     return params
 
 
+def _abort_stream(stream: Any) -> None:
+    """Shut down and close an httpcore NetworkStream so blocked socket I/O wakes."""
+    raw_sock = getattr(stream, "_sock", None)
+    if raw_sock is not None:
+        with contextlib.suppress(OSError):
+            raw_sock.shutdown(socket.SHUT_RDWR)
+    with contextlib.suppress(Exception):
+        stream.close()
+
+
+def _iter_client_pools(client: httpx.Client) -> list[Any]:
+    """Return all httpcore pools attached to *client* (default transport + proxy mounts)."""
+    transports: list[Any] = []
+    default_transport = getattr(client, "_transport", None)
+    if default_transport is not None:
+        transports.append(default_transport)
+    mounts = getattr(client, "_mounts", None)
+    if isinstance(mounts, dict):
+        transports.extend(mounts.values())
+    pools: list[Any] = []
+    seen: set[int] = set()
+    for transport in transports:
+        pool = getattr(transport, "_pool", None)
+        if pool is not None and id(pool) not in seen:
+            seen.add(id(pool))
+            pools.append(pool)
+    return pools
+
+
 def _abort_httpx_client(client: httpx.Client) -> None:
-    """Shutdown active sockets on *client*'s httpcore pool so blocked reads wake immediately."""
-    transport = getattr(client, "_transport", None)
-    pool = getattr(transport, "_pool", None)
-    if pool is None:
-        return
-    for conn in list(getattr(pool, "_connections", ())):
-        for obj in (conn, getattr(conn, "_connection", None)):
-            if obj is None:
-                continue
-            stream = getattr(obj, "_network_stream", None)
-            if stream is None:
-                continue
-            raw_sock = getattr(stream, "_sock", None)
-            if raw_sock is not None:
-                with contextlib.suppress(OSError):
-                    raw_sock.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(Exception):
-                stream.close()
+    """Shutdown active sockets across *client*'s pools so blocked reads wake immediately."""
+    for pool in _iter_client_pools(client):
+        for conn in list(getattr(pool, "_connections", ())):
+            for obj in (conn, getattr(conn, "_connection", None)):
+                if obj is None:
+                    continue
+                stream = getattr(obj, "_network_stream", None)
+                if stream is not None:
+                    _abort_stream(stream)
+
+
+class _StreamTracker:
+    """Tracks live httpcore NetworkStreams from TCP connect through TLS and reads."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._streams: set[Any] = set()
+        self._aborted = False
+
+    def add(self, stream: Any) -> None:
+        with self._lock:
+            self._streams.add(stream)
+            aborted = self._aborted
+        if aborted:
+            _abort_stream(stream)
+
+    def discard(self, stream: Any) -> None:
+        with self._lock:
+            self._streams.discard(stream)
+
+    def abort_all(self) -> None:
+        with self._lock:
+            self._aborted = True
+            streams = list(self._streams)
+        for stream in streams:
+            _abort_stream(stream)
+
+
+class _TrackedNetworkStream:
+    """Proxy over an httpcore NetworkStream that registers TCP and TLS sockets."""
+
+    def __init__(self, stream: Any, tracker: _StreamTracker) -> None:
+        self._stream = stream
+        self._tracker = tracker
+        tracker.add(stream)
+
+    def start_tls(
+        self,
+        ssl_context: ssl.SSLContext,
+        server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        raw_sock = getattr(self._stream, "_sock", None)
+        if not isinstance(raw_sock, socket.socket) or isinstance(raw_sock, ssl.SSLSocket):
+            upgraded = self._stream.start_tls(
+                ssl_context, server_hostname=server_hostname, timeout=timeout
+            )
+            return _TrackedNetworkStream(upgraded, self._tracker)
+
+        import httpcore
+
+        try:
+            raw_sock.settimeout(timeout)
+            ssl_sock = ssl_context.wrap_socket(
+                raw_sock,
+                server_hostname=server_hostname,
+                do_handshake_on_connect=False,
+            )
+        except TimeoutError as exc:
+            self.close()
+            raise httpcore.ConnectTimeout(exc) from exc
+        except OSError as exc:
+            self.close()
+            raise httpcore.ConnectError(exc) from exc
+
+        upgraded = type(self._stream)(ssl_sock)
+        wrapped = _TrackedNetworkStream(upgraded, self._tracker)
+        try:
+            ssl_sock.do_handshake()
+        except TimeoutError as exc:
+            wrapped.close()
+            raise httpcore.ConnectTimeout(exc) from exc
+        except OSError as exc:
+            wrapped.close()
+            raise httpcore.ConnectError(exc) from exc
+        finally:
+            self._tracker.discard(self._stream)
+        return wrapped
+
+    def close(self) -> None:
+        self._tracker.discard(self._stream)
+        self._stream.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+class _TrackingNetworkBackend:
+    """Wraps an httpcore SyncBackend so connect/TLS/proxy sockets abort on cancel."""
+
+    def __init__(
+        self,
+        inner: Any,
+        tracker: _StreamTracker,
+        cancel_event: threading.Event,
+    ) -> None:
+        self._inner = inner
+        self._tracker = tracker
+        self._cancel_event = cancel_event
+
+    def connect_tcp(self, *args: Any, **kwargs: Any) -> Any:
+        _check_cancelled(self._cancel_event)
+        stream = self._inner.connect_tcp(*args, **kwargs)
+        return _TrackedNetworkStream(stream, self._tracker)
+
+    def connect_unix_socket(self, *args: Any, **kwargs: Any) -> Any:
+        _check_cancelled(self._cancel_event)
+        stream = self._inner.connect_unix_socket(*args, **kwargs)
+        return _TrackedNetworkStream(stream, self._tracker)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
 
 @contextlib.contextmanager
@@ -415,16 +549,25 @@ def _cancellable_http(
     client: httpx.Client,
     cancel_event: threading.Event | None,
 ) -> Iterator[None]:
-    """Abort in-flight HTTP reads on *client* promptly when *cancel_event* fires."""
+    """Abort in-flight HTTP/TLS/proxy I/O on *client* promptly when *cancel_event* fires."""
     if cancel_event is None:
         yield
         return
     _check_cancelled(cancel_event)
+    tracker = _StreamTracker()
+    wrapped_pools: list[tuple[Any, Any]] = []
+    for pool in _iter_client_pools(client):
+        orig_backend = getattr(pool, "_network_backend", None)
+        if orig_backend is not None:
+            pool._network_backend = _TrackingNetworkBackend(orig_backend, tracker, cancel_event)
+            wrapped_pools.append((pool, orig_backend))
+
     done = threading.Event()
 
     def _watch() -> None:
         while not done.is_set():
             if cancel_event.wait(0.1):
+                tracker.abort_all()
                 _abort_httpx_client(client)
                 done.wait(0.1)
 
@@ -438,6 +581,8 @@ def _cancellable_http(
     finally:
         done.set()
         watcher.join(timeout=1.0)
+        for pool, orig_backend in wrapped_pools:
+            pool._network_backend = orig_backend
 
 
 def _is_local_registry(registry: str) -> bool:
@@ -636,7 +781,11 @@ class _OciRegistryClient:
             except (httpx.HTTPError, OSError):
                 _check_cancelled(self._cancel_event)
                 raise
-            _check_cancelled(self._cancel_event)
+            try:
+                _check_cancelled(self._cancel_event)
+            except BaseException:
+                resp.close()
+                raise
             if resp.status_code not in (301, 302, 303, 307, 308):
                 return resp
             location = resp.headers.get("location")

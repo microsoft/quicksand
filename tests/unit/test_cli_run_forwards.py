@@ -969,12 +969,19 @@ def test_broken_stderr_returns_141_without_silencing_stdout():
         proc.stdout.close()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGTERM blocked pipe test")
-def test_sigterm_while_blocked_on_full_stdout_pipe_stops_sandbox_and_returns_143():
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX full-pipe signal test")
+@pytest.mark.parametrize(
+    ("sig_name", "expected_rc"),
+    [("SIGTERM", 143), ("SIGINT", 130)],
+)
+def test_signal_while_blocked_on_full_stdout_pipe_stops_sandbox_and_exits(
+    sig_name: str, expected_rc: int
+):
     import os
     import select
     import signal
     import subprocess
+    import time
 
     repo_root = Path(__file__).parents[2]
     env = os.environ.copy()
@@ -984,6 +991,8 @@ def test_sigterm_while_blocked_on_full_stdout_pipe_stops_sandbox_and_returns_143
             str(repo_root / "packages" / "quicksand-core"),
         ]
     )
+    # Stream sub-8 KiB chunks (matching guest-agent streaming) so BufferedWriter
+    # holds buffered bytes when the flush blocks on the full pipe.
     script = (
         "import argparse, sys\n"
         "from quicksand.cli.run import _add_arguments, cmd\n"
@@ -996,7 +1005,8 @@ def test_sigterm_while_blocked_on_full_stdout_pipe_stops_sandbox_and_returns_143
         "        sys.stderr.write('BLOCKING\\n')\n"
         "        sys.stderr.flush()\n"
         "        if on_stdout:\n"
-        "            on_stdout('x' * (4 * 1024 * 1024))\n"
+        "            for _ in range(1024):\n"
+        "                on_stdout('x' * 4096)\n"
         "        return ExecuteResult(stdout='', stderr='', exit_code=0)\n"
         "    async def stop(self):\n"
         "        sys.stderr.write('STOPPED\\n')\n"
@@ -1020,13 +1030,11 @@ def test_sigterm_while_blocked_on_full_stdout_pipe_stops_sandbox_and_returns_143
         assert ready, "timed out waiting for child BLOCKING"
         assert proc.stderr.readline() == b"BLOCKING\n"
         # Give child a moment to block inside the pipe write without draining stdout.
-        import time
-
         time.sleep(0.15)
-        proc.send_signal(signal.SIGTERM)
+        proc.send_signal(getattr(signal, sig_name))
         rc = proc.wait(timeout=5.0)
         err = proc.stderr.read().decode("utf-8", errors="replace")
-        assert rc == 143, f"expected 143, got {rc}; stderr={err!r}"
+        assert rc == expected_rc, f"expected {expected_rc}, got {rc}; stderr={err!r}"
         assert "STOPPED\n" in err
     finally:
         if proc.poll() is None:

@@ -739,3 +739,111 @@ class TestOciRegistryClientAndPull:
             server.close()
             t.join(timeout=2.0)
             canceller.join(timeout=2.0)
+
+    def test_pull_oci_aborts_tls_handshake_and_proxy_and_closes_on_post_send_cancel(self) -> None:
+        import socket
+        import threading
+        import time
+
+        from quicksand_core.qemu.oci import PullCancelledError, _cancellable_http
+
+        def _make_stalled_listener():
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            accepted = threading.Event()
+            release = threading.Event()
+
+            def _serve() -> None:
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                accepted.set()
+                try:
+                    conn.recv(4096)
+                    release.wait(10.0)
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+
+            th = threading.Thread(target=_serve, daemon=True)
+            th.start()
+            return srv, srv.getsockname()[1], accepted, release, th
+
+        # 1. Stalled TLS handshake aborts promptly.
+        srv, port, accepted, release, th = _make_stalled_listener()
+        cancel = threading.Event()
+        canceller = threading.Thread(
+            target=lambda: (accepted.wait(2.0), time.sleep(0.1), cancel.set()),
+            daemon=True,
+        )
+        canceller.start()
+        t0 = time.monotonic()
+        try:
+            with (
+                httpx.Client(timeout=10.0) as raw_client,
+                pytest.raises(PullCancelledError),
+                _cancellable_http(raw_client, cancel),
+            ):
+                raw_client.get(f"https://127.0.0.1:{port}/v2/")
+            assert time.monotonic() - t0 < 3.0
+        finally:
+            release.set()
+            srv.close()
+            th.join(timeout=2.0)
+            canceller.join(timeout=2.0)
+
+        # 2. Stalled HTTP proxy read aborts promptly.
+        srv, port, accepted, release, th = _make_stalled_listener()
+        cancel = threading.Event()
+        canceller = threading.Thread(
+            target=lambda: (accepted.wait(2.0), time.sleep(0.1), cancel.set()),
+            daemon=True,
+        )
+        canceller.start()
+        t0 = time.monotonic()
+        try:
+            with (
+                httpx.Client(proxy=f"http://127.0.0.1:{port}", timeout=10.0) as raw_client,
+                pytest.raises(PullCancelledError),
+                _cancellable_http(raw_client, cancel),
+            ):
+                raw_client.get("http://example.invalid/v2/")
+            assert time.monotonic() - t0 < 3.0
+        finally:
+            release.set()
+            srv.close()
+            th.join(timeout=2.0)
+            canceller.join(timeout=2.0)
+
+        # 3. Post-send cancellation closes the streaming response and frees the pool slot.
+        cancel = threading.Event()
+        closed_responses: list[bool] = []
+
+        class _TrackingStream(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b"ok"
+
+            def close(self) -> None:
+                closed_responses.append(True)
+
+        def _on_response(_resp: httpx.Response) -> None:
+            cancel.set()
+
+        raw_client = httpx.Client(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(200, stream=_TrackingStream(), request=req)
+            ),
+            event_hooks={"response": [_on_response]},
+        )
+        try:
+            oci_client = _OciRegistryClient(
+                "reg.example", client=raw_client, scheme="https", cancel_event=cancel
+            )
+            with pytest.raises(PullCancelledError):
+                oci_client._send_following_redirects("https://reg.example/v2/", {}, stream=True)
+            assert closed_responses == [True]
+        finally:
+            raw_client.close()

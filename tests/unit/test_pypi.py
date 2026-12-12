@@ -1636,3 +1636,37 @@ class TestImageResolverPypi:
             server.close()
             t.join(timeout=2.0)
             canceller.join(timeout=2.0)
+
+    def test_pull_pypi_post_send_cancel_closes_streaming_response(self) -> None:
+        import threading
+
+        from quicksand_core.qemu.oci import PullCancelledError
+        from quicksand_core.qemu.pypi import _send_following_redirects
+
+        cancel = threading.Event()
+        closed_responses: list[bool] = []
+
+        class _TrackingStream(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b"wheel"
+
+            def close(self) -> None:
+                closed_responses.append(True)
+
+        client = httpx.Client(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(200, stream=_TrackingStream(), request=req)
+            ),
+            event_hooks={"response": [lambda _resp: cancel.set()]},
+        )
+        try:
+            with pytest.raises(PullCancelledError):
+                _send_following_redirects(
+                    client,
+                    "https://pypi.example/files/pkg.whl",
+                    stream=True,
+                    cancel_event=cancel,
+                )
+            assert closed_responses == [True]
+        finally:
+            client.close()
