@@ -5,14 +5,16 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import io
 import math
 import os
+import signal
 import sys
 import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO, TextIO
 
 if TYPE_CHECKING:
     from typing import Literal
@@ -22,6 +24,7 @@ if TYPE_CHECKING:
 GLOBAL_SAVES_DIR = Path.home() / ".quicksand" / "sandboxes"
 _STDIN_CHUNK_SIZE = 65536
 _CLI_DEFAULT_TIMEOUT = 86400.0  # 24h ceiling so CLI commands aren't cut off at 30s
+_AUTO_STDIN: Any = object()
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
@@ -178,6 +181,29 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         default="warning",
         help="Log level (default: warning)",
     )
+
+    orig_parse_known_args = parser.parse_known_args
+
+    def _parse_known_args(args=None, namespace=None):
+        raw = list(sys.argv[1:] if args is None else args)
+        ns, extras = orig_parse_known_args(args, namespace)
+        cmd = list(ns.command_args or [])
+        explicit = False
+        if cmd and len(raw) > len(cmd) and raw[-len(cmd) - 1] == "--":
+            explicit = True
+        elif cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+            explicit = True
+        ns.command_args = cmd
+        ns._command_explicit = explicit
+        if cmd and cmd[0].startswith("-") and not explicit:
+            parser.error(
+                f"option {cmd[0]!r} must appear before IMAGE "
+                "(or pass '--' before a command starting with '-')"
+            )
+        return ns, extras
+
+    parser.parse_known_args = _parse_known_args  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
 
 
 def _resolve_save_name(name: str) -> Path | None:
@@ -520,7 +546,10 @@ async def _cmd_async(args: argparse.Namespace) -> int:
 
     # Unified image resolution: base name, save name, packaged image, or path
     image = args.image
-    command_args = _normalize_command_args(args.command_args)
+    if getattr(args, "_command_explicit", False):
+        command_args = list(args.command_args or [])
+    else:
+        command_args = _normalize_command_args(args.command_args)
     sb = Sandbox(image=image, **config_kwargs)
 
     started = False
@@ -534,7 +563,6 @@ async def _cmd_async(args: argparse.Namespace) -> int:
                 cwd=args.workdir,
                 user=args.user,
                 env=env,
-                stdin=_piped_stdin(),
                 timeout=timeout,
             )
         finally:
@@ -573,6 +601,55 @@ async def _cmd_async(args: argparse.Namespace) -> int:
     return 0
 
 
+def _write_output(stream: TextIO, text: str) -> None:
+    """Write *text* as UTF-8 bytes when possible to avoid locale/CRLF issues."""
+    buf = getattr(stream, "buffer", None)
+    if buf is not None:
+        stream.flush()
+        buf.write(text.encode("utf-8", errors="replace"))
+        buf.flush()
+        return
+    stream.write(text)
+    stream.flush()
+
+
+def _emit_unstreamed_stderr(
+    result_stderr: str,
+    *,
+    exit_code: int,
+    saw_stderr: bool,
+    streamed_digest: bytes,
+    ended_with_newline: bool,
+) -> None:
+    """Write *result_stderr* if it was not already streamed to ``sys.stderr``."""
+    if not result_stderr:
+        return
+    if saw_stderr:
+        if exit_code >= 0:
+            return
+        result_digest = hashlib.sha256(result_stderr.encode("utf-8", errors="replace")).digest()
+        if result_digest == streamed_digest:
+            return
+        if not ended_with_newline:
+            _write_output(sys.stderr, "\n")
+    _write_output(sys.stderr, result_stderr)
+    if not result_stderr.endswith("\n"):
+        _write_output(sys.stderr, "\n")
+
+
+def _read_prompt(prompt: str = "$ ") -> str:
+    """Read a prompt line with SIGINT mapped to KeyboardInterrupt under asyncio.run."""
+    is_main = threading.current_thread() is threading.main_thread()
+    prev_handler = signal.getsignal(signal.SIGINT) if is_main else None
+    if is_main:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        return input(prompt)
+    finally:
+        if is_main and prev_handler is not None:
+            signal.signal(signal.SIGINT, prev_handler)
+
+
 async def _run_command(
     sb,
     command: list[str],
@@ -580,27 +657,38 @@ async def _run_command(
     cwd: str | None = None,
     user: str | None = None,
     env: dict[str, str] | None = None,
-    stdin: AsyncIterator[bytes] | bytes | None = None,
+    stdin: AsyncIterator[bytes] | bytes | None = _AUTO_STDIN,
     timeout: float = _CLI_DEFAULT_TIMEOUT,
 ) -> int:
     """Execute a single command in the sandbox and return its exit code."""
-    # When stdin is a TTY (stdin=None), prefer the chunk-streaming stdin_streaming
-    # path with immediate EOF if supported so stdout/stderr preserve exact newlines
-    # and binary/non-UTF-8 output without falling back to line-buffered streaming.
-    if stdin is None and getattr(getattr(sb, "_agent_client", None), "supports_stdin", False):
+    supports_stdin = getattr(getattr(sb, "_agent_client", None), "supports_stdin", None)
+    if stdin is _AUTO_STDIN:
+        if supports_stdin is False:
+            stdin = None
+        else:
+            stdin = _piped_stdin()
+            if stdin is None and supports_stdin is True:
+                stdin = b""
+    elif stdin is None and supports_stdin is True:
+        # When stdin is a TTY (stdin=None), prefer the chunk-streaming stdin_streaming
+        # path with immediate EOF so stdout/stderr preserve exact newlines and UTF-8
+        # chunks without falling back to line-buffered streaming.
         stdin = b""
 
     saw_stderr = False
+    ended_with_newline = True
+    stderr_hash = hashlib.sha256()
 
     def _on_stdout(chunk: str) -> None:
-        sys.stdout.write(chunk)
-        sys.stdout.flush()
+        _write_output(sys.stdout, chunk)
 
     def _on_stderr(chunk: str) -> None:
-        nonlocal saw_stderr
-        saw_stderr = True
-        sys.stderr.write(chunk)
-        sys.stderr.flush()
+        nonlocal saw_stderr, ended_with_newline
+        if chunk:
+            saw_stderr = True
+            ended_with_newline = chunk.endswith("\n")
+            stderr_hash.update(chunk.encode("utf-8", errors="replace"))
+        _write_output(sys.stderr, chunk)
 
     result = await sb.execute(
         command,
@@ -612,12 +700,57 @@ async def _run_command(
         on_stdout=_on_stdout,
         on_stderr=_on_stderr,
     )
-    if not saw_stderr and result.stderr:
-        sys.stderr.write(result.stderr)
-        if not result.stderr.endswith("\n"):
-            sys.stderr.write("\n")
-        sys.stderr.flush()
+    _emit_unstreamed_stderr(
+        result.stderr,
+        exit_code=result.exit_code,
+        saw_stderr=saw_stderr,
+        streamed_digest=stderr_hash.digest(),
+        ended_with_newline=ended_with_newline,
+    )
     return result.exit_code if result.exit_code >= 0 else 1
+
+
+async def _run_interactive_command(
+    sb,
+    command: str,
+    *,
+    cwd: str | None = None,
+    user: str | None = None,
+    env: dict[str, str] | None = None,
+    timeout: float = _CLI_DEFAULT_TIMEOUT,
+) -> None:
+    """Execute one command entered in the interactive shell."""
+    saw_stderr = False
+    ended_with_newline = True
+    stderr_hash = hashlib.sha256()
+
+    def _on_stdout(chunk: str) -> None:
+        _write_output(sys.stdout, chunk)
+
+    def _on_stderr(chunk: str) -> None:
+        nonlocal saw_stderr, ended_with_newline
+        if chunk:
+            saw_stderr = True
+            ended_with_newline = chunk.endswith("\n")
+            stderr_hash.update(chunk.encode("utf-8", errors="replace"))
+        _write_output(sys.stderr, chunk)
+
+    result = await sb.execute(
+        command,
+        timeout=timeout,
+        cwd=cwd,
+        user=user,
+        env=env,
+        on_stdout=_on_stdout,
+        on_stderr=_on_stderr,
+    )
+    _emit_unstreamed_stderr(
+        result.stderr,
+        exit_code=result.exit_code,
+        saw_stderr=saw_stderr,
+        streamed_digest=stderr_hash.digest(),
+        ended_with_newline=ended_with_newline,
+    )
 
 
 async def _run_interactive_shell(
@@ -634,7 +767,7 @@ async def _run_interactive_shell(
 
     while True:
         try:
-            command = input("$ ")
+            command = _read_prompt("$ ")
         except EOFError:
             # Ctrl+D
             break
@@ -648,32 +781,11 @@ async def _run_interactive_shell(
         if command.strip() in ("exit", "quit"):
             break
 
-        try:
-            saw_stderr = False
-
-            def _on_stdout(chunk: str) -> None:
-                sys.stdout.write(chunk)
-                sys.stdout.flush()
-
-            def _on_stderr(chunk: str) -> None:
-                nonlocal saw_stderr
-                saw_stderr = True
-                sys.stderr.write(chunk)
-                sys.stderr.flush()
-
-            result = await sb.execute(
-                command,
-                timeout=timeout,
-                cwd=cwd,
-                user=user,
-                env=env,
-                on_stdout=_on_stdout,
-                on_stderr=_on_stderr,
-            )
-            if not saw_stderr and result.stderr:
-                sys.stderr.write(result.stderr)
-                if not result.stderr.endswith("\n"):
-                    sys.stderr.write("\n")
-                sys.stderr.flush()
-        except KeyboardInterrupt:
-            print("^C")
+        await _run_interactive_command(
+            sb,
+            command,
+            cwd=cwd,
+            user=user,
+            env=env,
+            timeout=timeout,
+        )

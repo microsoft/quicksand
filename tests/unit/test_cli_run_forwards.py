@@ -605,3 +605,160 @@ def test_iter_piped_stdin_open_pipe_exits_cleanly_without_abort():
             proc.stdout.close()
         if proc.stderr:
             proc.stderr.close()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["ubuntu:24.04", "--egress", "public"],
+        ["-p", "8080:80", "ubuntu:24.04", "--ingress", "127.0.0.1/32"],
+        ["alpine:3.23", "-e", "A=1", "env"],
+        ["alpine:3.23", "-h"],
+    ],
+)
+def test_parser_rejects_option_after_image_without_separator(argv, capsys):
+    parser = argparse.ArgumentParser()
+    _add_arguments(parser)
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(argv)
+    assert exc.value.code == 2
+    assert "must appear before IMAGE" in capsys.readouterr().err
+
+
+def test_parser_allows_dash_command_after_double_dash():
+    parser = argparse.ArgumentParser()
+    _add_arguments(parser)
+    args = parser.parse_args(["alpine:3.23", "--", "-weird-cmd", "--flag"])
+    assert args.image == "alpine:3.23"
+    assert args.command_args == ["-weird-cmd", "--flag"]
+
+    args2 = parser.parse_args(["alpine:3.23", "--", "--", "-weird"])
+    assert args2.command_args == ["--", "-weird"]
+
+
+def test_run_command_writes_utf8_bytes_to_buffer_without_crlf_or_locale_error(monkeypatch):
+    buf = io.BytesIO()
+
+    class Cp1252TextWrapper:
+        buffer = buf
+
+        def write(self, _text: str) -> int:
+            raise AssertionError("should write UTF-8 bytes directly to .buffer")
+
+        def flush(self) -> None:
+            pass
+
+    monkeypatch.setattr(sys, "stdout", Cp1252TextWrapper())
+
+    class FakeSandbox:
+        async def execute(self, command, *, on_stdout=None, **kwargs):
+            if on_stdout:
+                on_stdout("ok ✓\nline2")
+            return ExecuteResult(stdout="ok ✓\nline2", stderr="", exit_code=0)
+
+    rc = asyncio.run(_run_command(FakeSandbox(), ["echo"], stdin=None))
+    assert rc == 0
+    assert buf.getvalue() == "ok ✓\nline2".encode()
+
+
+def test_run_command_skips_piped_stdin_when_agent_lacks_stdin_support(monkeypatch):
+    reader_called = False
+
+    def fail_if_called():
+        nonlocal reader_called
+        reader_called = True
+        raise AssertionError("_piped_stdin should not run when supports_stdin is False")
+
+    monkeypatch.setattr("quicksand.cli.run._piped_stdin", fail_if_called)
+
+    seen_stdin: list[object] = []
+
+    class LegacySandbox:
+        _agent_client = SimpleNamespace(supports_stdin=False)
+
+        async def execute(self, command, *, stdin=None, **kwargs):
+            seen_stdin.append(stdin)
+            return ExecuteResult(stdout="", stderr="", exit_code=0)
+
+    rc = asyncio.run(_run_command(LegacySandbox(), ["echo", "hi"]))
+    assert rc == 0
+    assert seen_stdin == [None]
+    assert not reader_called
+
+
+def test_run_command_prints_transport_error_after_streamed_stderr(capsys):
+    class FailingTransportSandbox:
+        async def execute(self, command, *, on_stderr=None, **kwargs):
+            if on_stderr:
+                on_stderr("partial warning")
+            return ExecuteResult(stdout="", stderr="agent connection reset", exit_code=-1)
+
+    rc = asyncio.run(_run_command(FailingTransportSandbox(), ["run"], stdin=None))
+    assert rc == 1
+    assert capsys.readouterr().err == "partial warning\nagent connection reset\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGINT signal test")
+def test_interactive_prompt_sigint_recovers_under_asyncio_run():
+    import os
+    import select
+    import signal
+    import subprocess
+    import time
+
+    repo_root = Path(__file__).parents[2]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [
+            str(repo_root / "packages" / "quicksand"),
+            str(repo_root / "packages" / "quicksand-core"),
+        ]
+    )
+    script = (
+        "import asyncio\n"
+        "from quicksand.cli.run import _run_interactive_shell\n"
+        "from quicksand_core._types import ExecuteResult\n"
+        "class FakeSB:\n"
+        "    async def execute(self, cmd, *, on_stdout=None, **kw):\n"
+        "        if on_stdout:\n"
+        "            on_stdout(f'RAN:{cmd}\\n')\n"
+        "        return ExecuteResult(stdout=f'RAN:{cmd}\\n', stderr='', exit_code=0)\n"
+        "asyncio.run(_run_interactive_shell(FakeSB()))\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-u", "-c", script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+    try:
+        # Wait until the child has printed the first `$ ` prompt and blocked on input().
+        ready, _, _ = select.select([proc.stdout], [], [], 5.0)
+        assert ready, "timed out waiting for interactive prompt"
+        prefix = os.read(proc.stdout.fileno(), 64)
+        assert b"$ " in prefix
+        proc.send_signal(signal.SIGINT)
+        # Wait for the post-^C prompt before feeding the next command.
+        deadline = time.monotonic() + 5.0
+        post_sigint = b""
+        while b"^C" not in post_sigint and time.monotonic() < deadline:
+            ready, _, _ = select.select([proc.stdout], [], [], 0.5)
+            if ready:
+                chunk = os.read(proc.stdout.fileno(), 256)
+                if not chunk:
+                    break
+                post_sigint += chunk
+        assert b"^C" in post_sigint, f"expected ^C after SIGINT, got {post_sigint!r}"
+        proc.stdin.write(b"echo ok\nexit\n")
+        proc.stdin.flush()
+        out, err = proc.communicate(timeout=5.0)
+        assert proc.returncode == 0, f"rc={proc.returncode}, out={out!r}, err={err!r}"
+        assert b"RAN:echo ok\n" in out
+        assert err == b""
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
