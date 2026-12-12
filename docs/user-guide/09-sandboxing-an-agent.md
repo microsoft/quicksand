@@ -11,7 +11,7 @@ graph LR
     API["Model API<br/>(OpenAI / Azure / local)"]
 
     subgraph VM["Quicksand Linux VM (untrusted)"]
-        Tools["run_command -> sb.execute()<br/>NetworkPolicy.deny_all()"]
+        Tools["execute -> sb.execute()<br/>NetworkPolicy.deny_all()"]
     end
 
     Loop <-->|"prompts & tool calls"| API
@@ -37,7 +37,7 @@ No Docker daemon or root privileges are required.
 
 ## Minimal sandboxed agent
 
-This example uses the OpenAI Responses API directly (no agent framework required) to give a model a single `run_command` tool backed by `sb.execute()`:
+This example uses the OpenAI Responses API directly (no agent framework required) to give a model an `execute` tool backed by `sb.execute()`, with optional `cwd`, `env`, and `timeout` parameters:
 
 ```python
 import asyncio
@@ -51,15 +51,30 @@ from quicksand import Sandbox
 TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
-        "name": "run_command",
-        "strict": True,
-        "description": "Execute a shell command inside the isolated Linux VM.",
+        "name": "execute",
+        "description": (
+            "Execute a shell command inside the isolated Linux VM and return "
+            "its exit code, stdout, and stderr. Each call runs in a fresh shell."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "Shell command to run in /workspace.",
+                    "description": "Shell command to run inside the sandbox.",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Working directory inside the VM (default: /workspace).",
+                },
+                "env": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": "Extra environment variables for this command.",
+                },
+                "timeout": {
+                    "type": "number",
+                    "description": "Timeout in seconds (default: 30, max: 120).",
                 },
             },
             "required": ["command"],
@@ -88,7 +103,7 @@ async def run_agent(client: AsyncOpenAI, sb: Sandbox, task: str, *, max_turns: i
 
     for _ in range(max_turns):
         response = await client.responses.create(
-            model=os.environ.get("OPENAI_MODEL", "gpt-5.4"),
+            model=os.environ.get("OPENAI_MODEL", "gpt-6.2-sol"),
             instructions="You are a coding assistant in an offline Linux VM. Work in /workspace.",
             tools=TOOLS,
             input=input_items,
@@ -100,8 +115,14 @@ async def run_agent(client: AsyncOpenAI, sb: Sandbox, task: str, *, max_turns: i
 
         input_items.extend(response.output)
         for call in tool_calls:
-            command = json.loads(call.arguments)["command"]
-            result = await sb.execute(command, cwd="/workspace", timeout=30)
+            args = json.loads(call.arguments)
+            timeout = min(max(float(args.get("timeout", 30)), 1.0), 120.0)
+            result = await sb.execute(
+                args["command"],
+                cwd=args.get("cwd", "/workspace"),
+                env=args.get("env"),
+                timeout=timeout,
+            )
             input_items.append(
                 {
                     "type": "function_call_output",
@@ -131,10 +152,10 @@ asyncio.run(main())
 
 A few details worth keeping in any production loop:
 
-- **Bound every command with `timeout=`.** `sb.execute()` returns `exit_code == -1` on timeout instead of hanging your agent forever.
+- **Clamp `timeout=` on the host.** Let the model request longer timeouts for slow builds/tests, but enforce a host-side ceiling. `sb.execute()` returns `exit_code == -1` on timeout instead of hanging your agent forever.
 - **Truncate `stdout`/`stderr`.** A runaway command (like `find /` or verbose build logs) can otherwise blow past your model's context window.
 - **Cap `max_turns`.** Always bound the tool loop on the host side.
-- **Each `execute()` is a fresh shell.** Remind the model in `instructions` that `cd` does not persist across tool calls, or pass a consistent `cwd=`.
+- **Each `execute()` is a fresh shell.** Remind the model in `instructions` that `cd` and shell variables do not persist across calls, and expose `cwd` and `env` on the tool so it can set them cleanly per command.
 
 ## Working on local files
 

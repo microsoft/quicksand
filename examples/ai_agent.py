@@ -25,20 +25,21 @@ from quicksand import ExecuteResult, Mount, Sandbox
 
 SYSTEM_PROMPT = (
     "You are a careful software engineering assistant with access to an isolated "
-    "Linux VM via the run_command tool. Your working directory is /workspace. "
+    "Linux VM via the execute tool. Your default working directory is /workspace. "
     "The VM has no internet access. Run commands to inspect files, write code, "
     "and verify your work before answering."
 )
 
+DEFAULT_COMMAND_TIMEOUT = 30.0
+MAX_COMMAND_TIMEOUT = 120.0
+
 TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
-        "name": "run_command",
-        "strict": True,
+        "name": "execute",
         "description": (
             "Execute a shell command inside the isolated Linux VM and return "
-            "its exit code, stdout, and stderr. Each call runs in a fresh shell "
-            "in /workspace."
+            "its exit code, stdout, and stderr. Each call runs in a fresh shell."
         ),
         "parameters": {
             "type": "object",
@@ -46,6 +47,22 @@ TOOLS: list[dict[str, Any]] = [
                 "command": {
                     "type": "string",
                     "description": "Shell command to execute inside the sandbox.",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Working directory inside the VM (default: /workspace).",
+                },
+                "env": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": "Extra environment variables for this command.",
+                },
+                "timeout": {
+                    "type": "number",
+                    "description": (
+                        f"Timeout in seconds (default: {int(DEFAULT_COMMAND_TIMEOUT)}, "
+                        f"max: {int(MAX_COMMAND_TIMEOUT)})."
+                    ),
                 },
             },
             "required": ["command"],
@@ -74,6 +91,48 @@ def format_result(result: ExecuteResult, max_chars: int = MAX_OUTPUT_CHARS) -> s
     return "\n".join(parts)
 
 
+async def run_execute_tool(
+    sb: Sandbox,
+    raw_arguments: str,
+    *,
+    default_cwd: str = "/workspace",
+    default_timeout: float = DEFAULT_COMMAND_TIMEOUT,
+    max_timeout: float = MAX_COMMAND_TIMEOUT,
+    turn: int = 1,
+) -> str:
+    """Validate tool arguments and execute a command in the sandbox."""
+    try:
+        args = json.loads(raw_arguments)
+    except json.JSONDecodeError as exc:
+        return f"Invalid JSON arguments: {exc}"
+
+    if not isinstance(args, dict) or not isinstance(args.get("command"), str):
+        return "Invalid arguments: 'command' must be a string."
+
+    command: str = args["command"]
+
+    cwd = args.get("cwd", default_cwd)
+    if not isinstance(cwd, str) or not cwd:
+        return "Invalid arguments: 'cwd' must be a non-empty string."
+
+    env = args.get("env")
+    if env is not None and (
+        not isinstance(env, dict)
+        or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())
+    ):
+        return "Invalid arguments: 'env' must be an object mapping strings to strings."
+
+    raw_timeout = args.get("timeout", default_timeout)
+    if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+        return "Invalid arguments: 'timeout' must be a number."
+    timeout = min(max(float(raw_timeout), 1.0), max_timeout)
+
+    print(f"[turn {turn}] ({cwd}) $ {command}")
+    result = await sb.execute(command, cwd=cwd, env=env, timeout=timeout)
+    print(f"  -> exit_code={result.exit_code}")
+    return format_result(result)
+
+
 async def run_agent(
     client: AsyncOpenAI,
     sb: Sandbox,
@@ -82,7 +141,7 @@ async def run_agent(
     model: str,
     max_turns: int = 15,
     cwd: str = "/workspace",
-    command_timeout: float = 30.0,
+    command_timeout: float = DEFAULT_COMMAND_TIMEOUT,
 ) -> str:
     """Run an OpenAI Responses API tool loop against a Quicksand sandbox."""
     input_items: list[Any] = [{"role": "user", "content": task}]
@@ -102,18 +161,16 @@ async def run_agent(
         input_items.extend(response.output)
 
         for call in tool_calls:
-            if call.name != "run_command":
+            if call.name != "execute":
                 output = f"Unknown tool: {call.name}"
             else:
-                try:
-                    command = json.loads(call.arguments)["command"]
-                except (json.JSONDecodeError, KeyError, TypeError) as exc:
-                    output = f"Invalid arguments: {exc}"
-                else:
-                    print(f"[turn {turn}] $ {command}")
-                    result = await sb.execute(command, cwd=cwd, timeout=command_timeout)
-                    output = format_result(result)
-                    print(f"  -> exit_code={result.exit_code}")
+                output = await run_execute_tool(
+                    sb,
+                    call.arguments,
+                    default_cwd=cwd,
+                    default_timeout=command_timeout,
+                    turn=turn,
+                )
 
             input_items.append(
                 {
@@ -140,8 +197,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--model",
-        default=os.environ.get("OPENAI_MODEL", "gpt-5.4"),
-        help="OpenAI model name (default: $OPENAI_MODEL or gpt-5.4).",
+        default=os.environ.get("OPENAI_MODEL", "gpt-6.2-sol"),
+        help="OpenAI model name (default: $OPENAI_MODEL or gpt-6.2-sol).",
     )
     parser.add_argument(
         "--image",
