@@ -1,0 +1,220 @@
+# Sandboxing an AI Agent
+
+The safest way to sandbox an AI agent with Quicksand is to keep the **agent loop and API keys on the host** and execute only the **agent's tools inside the VM**.
+
+```mermaid
+graph LR
+    subgraph Host["Host Process (trusted)"]
+        Loop["Agent Loop<br/>(OPENAI_API_KEY stays here)"]
+    end
+
+    API["Model API<br/>(OpenAI / Azure / local)"]
+
+    subgraph VM["Quicksand Linux VM (untrusted)"]
+        Tools["run_command -> sb.execute()<br/>NetworkPolicy.deny_all()"]
+    end
+
+    Loop <-->|"prompts & tool calls"| API
+    Loop <-->|"commands & stdout/stderr"| Tools
+```
+
+With this split:
+
+- **No credentials inside the VM.** Even if the agent runs malicious code or is prompt-injected, `OPENAI_API_KEY` is never in the guest environment.
+- **Offline by default.** Sandboxes boot with `NetworkPolicy.deny_all()`, so code executed by the agent cannot exfiltrate data or talk to your LAN.
+- **Disposable state.** When the `async with Sandbox(...)` block exits, the VM and everything the agent wrote inside it are gone.
+
+## Prerequisites
+
+Install Quicksand and the OpenAI Python SDK, then set your API key:
+
+```bash
+pip install quick-sandbox openai
+export OPENAI_API_KEY="sk-..."
+```
+
+No Docker daemon or root privileges are required.
+
+## Minimal sandboxed agent
+
+This example uses the OpenAI Responses API directly (no agent framework required) to give a model a single `run_command` tool backed by `sb.execute()`:
+
+```python
+import asyncio
+import json
+import os
+from typing import Any
+
+from openai import AsyncOpenAI
+from quicksand import Sandbox
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "name": "run_command",
+        "strict": True,
+        "description": "Execute a shell command inside the isolated Linux VM.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "Shell command to run in /workspace.",
+                },
+            },
+            "required": ["command"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def format_result(result, max_chars: int = 8_000) -> str:
+    def truncate(text: str) -> str:
+        if len(text) <= max_chars:
+            return text
+        return f"{text[:max_chars]}\n... [truncated {len(text) - max_chars} chars]"
+
+    parts = [f"exit_code: {result.exit_code}"]
+    if result.stdout:
+        parts.append(f"stdout:\n{truncate(result.stdout)}")
+    if result.stderr:
+        parts.append(f"stderr:\n{truncate(result.stderr)}")
+    return "\n".join(parts)
+
+
+async def run_agent(client: AsyncOpenAI, sb: Sandbox, task: str, *, max_turns: int = 15) -> str:
+    input_items: list[Any] = [{"role": "user", "content": task}]
+
+    for _ in range(max_turns):
+        response = await client.responses.create(
+            model=os.environ.get("OPENAI_MODEL", "gpt-5.4"),
+            instructions="You are a coding assistant in an offline Linux VM. Work in /workspace.",
+            tools=TOOLS,
+            input=input_items,
+        )
+
+        tool_calls = [item for item in response.output if item.type == "function_call"]
+        if not tool_calls:
+            return response.output_text
+
+        input_items.extend(response.output)
+        for call in tool_calls:
+            command = json.loads(call.arguments)["command"]
+            result = await sb.execute(command, cwd="/workspace", timeout=30)
+            input_items.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": call.call_id,
+                    "output": format_result(result),
+                }
+            )
+
+    raise RuntimeError(f"Agent reached max_turns ({max_turns}) without finishing.")
+
+
+async def main() -> None:
+    client = AsyncOpenAI()
+    # Pulls python:3.12-slim on first run and boots it offline (NetworkPolicy.deny_all()).
+    async with Sandbox(image="python:3.12-slim") as sb:
+        await sb.execute("mkdir -p /workspace")
+        answer = await run_agent(
+            client,
+            sb,
+            "Write a Python module and unittest suite for computing primes in /workspace, run the tests, and report the results.",
+        )
+        print(answer)
+
+
+asyncio.run(main())
+```
+
+A few details worth keeping in any production loop:
+
+- **Bound every command with `timeout=`.** `sb.execute()` returns `exit_code == -1` on timeout instead of hanging your agent forever.
+- **Truncate `stdout`/`stderr`.** A runaway command (like `find /` or verbose build logs) can otherwise blow past your model's context window.
+- **Cap `max_turns`.** Always bound the tool loop on the host side.
+- **Each `execute()` is a fresh shell.** Remind the model in `instructions` that `cd` does not persist across tool calls, or pass a consistent `cwd=`.
+
+## Working on local files
+
+To let the agent inspect or edit a host directory, mount it into `/workspace` (see [File Exchange](04-file-exchange.md)):
+
+```python
+from quicksand import Mount, Sandbox
+
+# Read-only mount for code review, auditing, or log analysis
+async with Sandbox(
+    image="python:3.12-slim",
+    mounts=[Mount("./my-repo", "/workspace", readonly=True)],
+) as sb:
+    ...
+
+# Read-write mount when you want edits written back to the host
+async with Sandbox(
+    image="python:3.12-slim",
+    mounts=[Mount("./my-repo", "/workspace")],
+) as sb:
+    ...
+```
+
+CIFS mounts work even under the default `NetworkPolicy.deny_all()`, so the agent can read and edit your project without gaining internet access. If the agent runs `git` commands inside a mounted repository, pass `-c core.filemode=false` (for example, `git -c core.filemode=false status`) so synthesized CIFS permissions do not appear as mode-only diffs.
+
+## Rolling back mistakes with checkpoints
+
+If an agent installs broken packages or corrupts the environment mid-task, use `checkpoint()` and `revert()` to snap the entire VM (RAM and disk) back to a clean baseline without rebooting (see [Save and Rollback](05-save-and-rollback.md)):
+
+```python
+async with Sandbox(image="python:3.12-slim") as sb:
+    await sb.execute("mkdir -p /workspace")
+    await sb.checkpoint("clean")
+
+    for attempt in range(3):
+        answer = await run_agent(client, sb, task)
+        verify = await sb.execute("python3 -m unittest discover -s /workspace")
+        if verify.exit_code == 0:
+            break
+        await sb.revert("clean")  # Undo all agent changes before retrying
+```
+
+Note that `revert()` rolls back the VM's disk and RAM, not changes already written through a read-write host `Mount`. For full rollback isolation, copy files into the VM (or mount the host repo `readonly=True` and copy to `/workspace`) before checkpointing.
+
+## Scoping network access
+
+Keep the default `NetworkPolicy.deny_all()` whenever the task can run offline. If the agent needs to install packages or call a specific endpoint, allowlist only the domains it needs instead of opening the full internet (see [Network and Isolation](07-network-and-isolation.md)):
+
+```python
+from quicksand import Egress, NetworkPolicy, Sandbox
+
+policy = NetworkPolicy(
+    Egress.allow("pypi.org", "*.pythonhosted.org", ports=443),
+)
+
+async with Sandbox(image="python:3.12-slim", network=policy) as sb:
+    ...
+```
+
+All `NetworkPolicy` rules are enforced on the host outside the guest kernel, and block cloud metadata (IMDS), host loopback, and private LAN addresses by default.
+
+## Using other models and agent frameworks
+
+Nothing in Quicksand ties you to OpenAI:
+
+- **Azure OpenAI, Ollama, vLLM, or LiteLLM:** Pass `base_url=` and `api_key=` to `AsyncOpenAI(...)` (or set `OPENAI_BASE_URL`) and change the `model` string.
+- **Anthropic Messages API or agent frameworks (OpenAI Agents SDK, PydanticAI, LangGraph, Microsoft Agent Framework):** Wrap `await sb.execute(command, cwd="/workspace", timeout=30)` as a tool function in your framework of choice and keep the `async with Sandbox(...) as sb:` lifecycle around your agent run.
+- **Pre-built environments:** Swap `Sandbox(image="python:3.12-slim")` for `AgentSandbox()` (Python, `uv`, `build-essential`, and common utilities) or `UbuntuDesktopSandbox()` / `CuaSandbox()` if your agent also needs screenshot and mouse/keyboard tools (see [Desktop Control](06-desktop-control.md)).
+
+## Runnable example
+
+A full CLI-configurable version of this example is included in [`examples/ai_agent.py`](https://github.com/microsoft/quicksand/blob/main/examples/ai_agent.py):
+
+```bash
+pip install quick-sandbox openai
+export OPENAI_API_KEY="sk-..."
+
+# Run with the default coding task inside an offline python:3.12-slim VM
+python examples/ai_agent.py
+
+# Mount a local project read-only and ask the agent to inspect it
+python examples/ai_agent.py --workspace ./my-project --readonly "Summarize the architecture of this codebase"
+```

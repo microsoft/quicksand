@@ -22,6 +22,7 @@ export default withMermaid(
             { text: 'Desktop Control', link: '/user-guide/06-desktop-control' },
             { text: 'Network and Isolation', link: '/user-guide/07-network-and-isolation' },
             { text: 'Performance', link: '/user-guide/08-performance' },
+            { text: 'Sandboxing an AI Agent', link: '/user-guide/09-sandboxing-an-agent' },
           ],
         },
         {
@@ -84,6 +85,7 @@ export default withMermaid(
               { text: 'Desktop Control', link: '/user-guide/06-desktop-control' },
               { text: 'Network and Isolation', link: '/user-guide/07-network-and-isolation' },
               { text: 'Performance', link: '/user-guide/08-performance' },
+              { text: 'Sandboxing an AI Agent', link: '/user-guide/09-sandboxing-an-agent' },
             ],
           },
         ],
