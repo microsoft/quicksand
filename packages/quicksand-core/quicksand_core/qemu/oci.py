@@ -536,13 +536,57 @@ def _detach_exclusive_connection(pool: Any, target_pr: Any, conn: Any) -> bool:
         return True
 
 
+def _wrap_pool_request_wait(
+    pool_request: Any,
+    cancel_event: threading.Event,
+) -> None:
+    """Make ``pool_request.wait_for_connection`` cancellation-aware without re-queuing."""
+    if getattr(pool_request, "_quicksand_cancel_wrapped", False):
+        return
+    orig_wait = getattr(pool_request, "wait_for_connection", None)
+    if not callable(orig_wait):
+        return
+
+    def _wait(timeout: float | None = None) -> Any:
+        import httpcore
+
+        _check_cancelled(cancel_event)
+        if getattr(pool_request, "connection", None) is not None:
+            return pool_request.connection
+        if timeout == float("inf"):
+            timeout = None
+        deadline = (time.monotonic() + timeout) if isinstance(timeout, (int, float)) else None
+        while getattr(pool_request, "connection", None) is None:
+            _check_cancelled(cancel_event)
+            step = 0.05
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise httpcore.PoolTimeout("Timed out waiting for a connection from the pool")
+                step = min(step, remaining)
+            try:
+                conn = orig_wait(timeout=step)
+            except httpcore.PoolTimeout:
+                _check_cancelled(cancel_event)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise
+                continue
+            _check_cancelled(cancel_event)
+            return conn
+        _check_cancelled(cancel_event)
+        return pool_request.connection
+
+    pool_request.wait_for_connection = _wait
+    pool_request._quicksand_cancel_wrapped = True
+
+
 class _CancellablePoolAssign:
     """Refcounted ``pool._assign_requests_to_connections`` keeping cancelled requests exclusive.
 
     Runs under ``pool._optional_thread_lock`` so cancellable requests never share a
     connection (e.g. HTTP/2 multiplexing) with unrelated requests while preserving
-    ``max_connections``, ``pool=0``, idle keep-alive reuse, and all pool subclasses
-    (``ConnectionPool``, ``HTTPProxy``, ``SOCKSProxy``).
+    ``max_connections``, ``pool=0``, FIFO queue ordering, idle keep-alive reuse, and
+    all pool subclasses (``ConnectionPool``, ``HTTPProxy``, ``SOCKSProxy``).
     """
 
     def __init__(self, pool: Any, orig: Any, *, had_instance_attr: bool) -> None:
@@ -550,11 +594,11 @@ class _CancellablePoolAssign:
         self._orig = orig
         self._had_instance_attr = had_instance_attr
         self._refcount = 0
-        self.cancellable_request_ids: set[int] = set()
+        self.cancellable_requests: dict[int, threading.Event | None] = {}
 
     def __call__(self) -> list[Any]:
-        cancellable_ids = self.cancellable_request_ids
-        if not cancellable_ids:
+        cancellable_reqs = self.cancellable_requests
+        if not cancellable_reqs:
             return self._orig()
 
         pool = self._pool
@@ -581,12 +625,13 @@ class _CancellablePoolAssign:
             assigned = getattr(pr, "connection", None)
             if assigned is not None:
                 busy_conns.add(assigned)
-                if id(pr.request) in cancellable_ids:
+                if id(pr.request) in cancellable_reqs:
                     cancellable_conns.add(assigned)
 
         for pool_request in [pr for pr in reqs if pr.is_queued()]:
             origin = pool_request.request.url.origin
-            is_cancellable = id(pool_request.request) in cancellable_ids
+            req_id = id(pool_request.request)
+            is_cancellable = req_id in cancellable_reqs
             available_connections = [
                 connection
                 for connection in conns
@@ -619,6 +664,9 @@ class _CancellablePoolAssign:
                 conns.append(connection)
                 pool_request.assign_to_connection(connection)
             else:
+                cancel_event = cancellable_reqs.get(req_id)
+                if cancel_event is not None:
+                    _wrap_pool_request_wait(pool_request, cancel_event)
                 continue
 
             busy_conns.add(connection)
@@ -1010,13 +1058,13 @@ class _CancellableHandleRequest:
         self._assign_wrapper = assign_wrapper
         self._refcount = 0
 
-    def _mark_cancellable(self, req_id: int) -> None:
+    def _mark_cancellable(self, req_id: int, cancel_event: threading.Event | None = None) -> None:
         if self._assign_wrapper is None:
             return
         pool_lock = getattr(self._pool, "_optional_thread_lock", None)
         lock_cm = pool_lock if pool_lock is not None else contextlib.nullcontext()
         with lock_cm:
-            self._assign_wrapper.cancellable_request_ids.add(req_id)
+            self._assign_wrapper.cancellable_requests[req_id] = cancel_event
 
     def _unmark_cancellable(self, req_id: int) -> None:
         if self._assign_wrapper is None:
@@ -1024,7 +1072,7 @@ class _CancellableHandleRequest:
         pool_lock = getattr(self._pool, "_optional_thread_lock", None)
         lock_cm = pool_lock if pool_lock is not None else contextlib.nullcontext()
         with lock_cm:
-            self._assign_wrapper.cancellable_request_ids.discard(req_id)
+            self._assign_wrapper.cancellable_requests.pop(req_id, None)
 
     def __call__(self, request: Any) -> Any:
         active = _ACTIVE_CANCEL_SCOPE.get()
@@ -1032,66 +1080,20 @@ class _CancellableHandleRequest:
         if scope is None:
             return self._orig(request)
 
-        import httpcore
-
-        orig_extensions = getattr(request, "extensions", None)
-        orig_timeouts = (
-            orig_extensions.get("timeout") if isinstance(orig_extensions, dict) else None
-        )
-        caller_pool_timeout = orig_timeouts.get("pool") if isinstance(orig_timeouts, dict) else None
-        pool_deadline = (
-            (time.monotonic() + caller_pool_timeout)
-            if isinstance(caller_pool_timeout, (int, float))
-            else None
-        )
-
+        _check_cancelled(scope.cancel_event)
         req_id = id(request)
-        attempt = 0
-        while True:
-            _check_cancelled(scope.cancel_event)
-            step = 0.05
-            if pool_deadline is not None:
-                remaining = pool_deadline - time.monotonic()
-                if remaining <= 0:
-                    if attempt > 0:
-                        raise httpcore.PoolTimeout(
-                            "Timed out waiting for a connection from the pool"
-                        )
-                    step = 0.0
-                else:
-                    step = min(step, remaining)
-            attempt += 1
-
-            if isinstance(orig_extensions, dict):
-                patched = dict(orig_timeouts) if isinstance(orig_timeouts, dict) else {}
-                patched["pool"] = step
-                orig_extensions["timeout"] = patched
-
-            self._mark_cancellable(req_id)
-            active_req = scope.register_request(request)
-            req_token = _ACTIVE_REQUEST_TRACKER.set(active_req.tracker)
-            try:
-                response = self._orig(request)
-                break
-            except httpcore.PoolTimeout:
-                _, detached = scope.unregister_request(request)
-                _close_detached_conns(detached)
-                self._unmark_cancellable(req_id)
-                _check_cancelled(scope.cancel_event)
-                if pool_deadline is not None and time.monotonic() >= pool_deadline:
-                    raise
-            except BaseException:
-                _, detached = scope.unregister_request(request)
-                _close_detached_conns(detached)
-                self._unmark_cancellable(req_id)
-                raise
-            finally:
-                _ACTIVE_REQUEST_TRACKER.reset(req_token)
-                if isinstance(orig_extensions, dict):
-                    if orig_timeouts is None:
-                        orig_extensions.pop("timeout", None)
-                    else:
-                        orig_extensions["timeout"] = orig_timeouts
+        self._mark_cancellable(req_id, scope.cancel_event)
+        active_req = scope.register_request(request)
+        req_token = _ACTIVE_REQUEST_TRACKER.set(active_req.tracker)
+        try:
+            response = self._orig(request)
+        except BaseException:
+            _, detached = scope.unregister_request(request)
+            _close_detached_conns(detached)
+            self._unmark_cancellable(req_id)
+            raise
+        finally:
+            _ACTIVE_REQUEST_TRACKER.reset(req_token)
 
         _wrap_response_stream(
             response,

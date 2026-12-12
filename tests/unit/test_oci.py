@@ -1673,3 +1673,123 @@ def test_http2_pool_isolation_and_atomic_detach() -> None:
             with contextlib.suppress(OSError):
                 c.close()
         accept_th.join(timeout=2.0)
+
+
+def test_cancellable_http_preserves_pool_fifo_and_cancels_waiters() -> None:
+    """Pool-queue cancellation must keep FIFO order without re-queuing and still cancel waiters."""
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from typing import Any
+
+    from quicksand_core.qemu.oci import PullCancelledError, _cancellable_http
+
+    holder_entered = threading.Event()
+    release_holder = threading.Event()
+    served_order: list[str] = []
+    order_lock = threading.Lock()
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/hold":
+                holder_entered.set()
+                release_holder.wait(5.0)
+            else:
+                with order_lock:
+                    served_order.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    def _wait_for_queue_len(pool: Any, expected: int) -> None:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with pool._optional_thread_lock:
+                if len(pool._requests) >= expected:
+                    return
+            time.sleep(0.01)
+        raise AssertionError(f"pool._requests did not reach {expected}")
+
+    try:
+        with httpx.Client(
+            limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
+            timeout=httpx.Timeout(5.0, pool=2.0),
+        ) as client:
+            assert isinstance(client._transport, httpx.HTTPTransport)
+            pool = client._transport._pool
+            results: dict[str, Any] = {}
+
+            def _run(name: str, path: str, cancel: threading.Event | None) -> None:
+                try:
+                    if cancel is None:
+                        resp = client.get(f"http://127.0.0.1:{port}{path}")
+                    else:
+                        with _cancellable_http(client, cancel):
+                            resp = client.get(f"http://127.0.0.1:{port}{path}")
+                    results[name] = resp.status_code
+                except BaseException as exc:
+                    results[name] = exc
+
+            # 1. Older cancellable waiter must stay ahead of a newer waiter across poll ticks.
+            t_hold = threading.Thread(target=_run, args=("hold", "/hold", None))
+            t_hold.start()
+            assert holder_entered.wait(2.0)
+
+            cancel_fifo = threading.Event()
+            t_first = threading.Thread(target=_run, args=("first", "/first", cancel_fifo))
+            t_first.start()
+            _wait_for_queue_len(pool, 2)
+
+            t_second = threading.Thread(target=_run, args=("second", "/second", None))
+            t_second.start()
+            _wait_for_queue_len(pool, 3)
+
+            # Span multiple 50 ms cancellation poll intervals before releasing the connection.
+            time.sleep(0.18)
+            release_holder.set()
+
+            for th in (t_hold, t_first, t_second):
+                th.join(timeout=5.0)
+                assert not th.is_alive()
+
+            assert results == {"hold": 200, "first": 200, "second": 200}
+            assert served_order == ["/first", "/second"]
+
+            # 2. A queued cancellable waiter still aborts promptly when cancel_event fires.
+            holder_entered.clear()
+            release_holder.clear()
+            results.clear()
+
+            t_hold2 = threading.Thread(target=_run, args=("hold2", "/hold", None))
+            t_hold2.start()
+            assert holder_entered.wait(2.0)
+
+            cancel_wait = threading.Event()
+            t0 = time.monotonic()
+            t_wait = threading.Thread(target=_run, args=("wait", "/first", cancel_wait))
+            t_wait.start()
+            _wait_for_queue_len(pool, 2)
+            cancel_wait.set()
+            t_wait.join(timeout=2.0)
+            assert not t_wait.is_alive()
+            assert time.monotonic() - t0 < 1.5
+            assert isinstance(results.get("wait"), PullCancelledError)
+
+            release_holder.set()
+            t_hold2.join(timeout=5.0)
+            assert not t_hold2.is_alive()
+            assert results.get("hold2") == 200
+    finally:
+        release_holder.set()
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=2.0)
