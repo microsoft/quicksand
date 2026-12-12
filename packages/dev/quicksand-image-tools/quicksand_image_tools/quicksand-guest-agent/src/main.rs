@@ -1176,6 +1176,7 @@ async fn run_command_stream(
     let mut idle_drain_deadline: Option<Instant> = None;
     let mut post_exit_wait = Duration::ZERO;
     let mut post_exit_bytes: usize = 0;
+    let mut post_exit_max_bytes: usize = stdin_execution::POST_EXIT_MAX_DRAIN_BYTES;
 
     enum StreamOutcome {
         Completed(i32),
@@ -1228,7 +1229,7 @@ async fn run_command_stream(
         }
 
         if let Some(code) = exit_code {
-            if post_exit_bytes >= stdin_execution::POST_EXIT_MAX_DRAIN_BYTES
+            if post_exit_bytes >= post_exit_max_bytes
                 || post_exit_wait >= stdin_execution::POST_EXIT_MAX_WAIT
             {
                 if !stdout_done {
@@ -1268,10 +1269,26 @@ async fn run_command_stream(
             _ = tx.closed() => break StreamOutcome::Disconnected,
             _ = sleep_until(deadline) => break StreamOutcome::TimedOut,
             status = child.wait(), if exit_code.is_none() => {
+                // Disarm immediately once child.wait() reaps the group leader so a
+                // later disconnect/timeout can never signal a reused PGID.
+                kill_guard.disarm();
                 exit_code = Some(match status {
                     Ok(s) => exit_code_from_status(s),
                     Err(_) => -1,
                 });
+                let queued_stdout = if stdout_done {
+                    0
+                } else {
+                    stdin_execution::pipe_queued_bytes(std::os::fd::AsRawFd::as_raw_fd(&stdout_pipe))
+                };
+                let queued_stderr = if stderr_done {
+                    0
+                } else {
+                    stdin_execution::pipe_queued_bytes(std::os::fd::AsRawFd::as_raw_fd(&stderr_pipe))
+                };
+                post_exit_max_bytes = queued_stdout
+                    .saturating_add(queued_stderr)
+                    .saturating_add(stdin_execution::POST_EXIT_MAX_DRAIN_BYTES);
                 // Leave background children alive (for interactive shells), but
                 // bound post-exit pipe waits so inherited pipes don't strand the prompt.
                 idle_drain_deadline = Some(Instant::now() + stdin_execution::POST_EXIT_DRAIN_GRACE);
@@ -1282,7 +1299,7 @@ async fn run_command_stream(
                 }
                 // Drain any immediately-ready pipe bytes before completing so
                 // scheduling jitter cannot drop buffered output on slow consumers.
-                if post_exit_bytes < stdin_execution::POST_EXIT_MAX_DRAIN_BYTES {
+                if post_exit_bytes < post_exit_max_bytes {
                     if !stdout_done {
                         if let Ok(read_res) = tokio::time::timeout(Duration::ZERO, stdout_pipe.read(&mut stdout_buf)).await {
                             match read_res {
@@ -1440,8 +1457,10 @@ async fn run_command_stream(
             let _ = tx.send(StreamEvent::Exit(exit_code)).await;
         }
         StreamOutcome::TimedOut => {
-            kill_guard.kill_now();
-            let _ = child.wait().await;
+            if exit_code.is_none() {
+                kill_guard.kill_now();
+                let _ = child.wait().await;
+            }
             drop(exclusive_guard);
             let _ = tx
                 .send(StreamEvent::Stderr(format!(
@@ -1452,8 +1471,10 @@ async fn run_command_stream(
             let _ = tx.send(StreamEvent::Exit(-1)).await;
         }
         StreamOutcome::Disconnected => {
-            kill_guard.kill_now();
-            let _ = child.wait().await;
+            if exit_code.is_none() {
+                kill_guard.kill_now();
+                let _ = child.wait().await;
+            }
             drop(exclusive_guard);
         }
     }

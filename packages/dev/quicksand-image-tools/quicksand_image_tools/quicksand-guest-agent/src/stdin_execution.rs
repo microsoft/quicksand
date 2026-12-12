@@ -24,6 +24,16 @@ pub(crate) const POST_EXIT_DRAIN_GRACE: Duration = Duration::from_millis(250);
 pub(crate) const POST_EXIT_MAX_WAIT: Duration = Duration::from_millis(500);
 pub(crate) const POST_EXIT_MAX_DRAIN_BYTES: usize = 256 * 1024;
 
+pub(crate) fn pipe_queued_bytes(fd: std::os::fd::RawFd) -> usize {
+    let mut queued: libc::c_int = 0;
+    let rc = unsafe { libc::ioctl(fd, libc::FIONREAD, &mut queued) };
+    if rc == 0 && queued > 0 {
+        queued as usize
+    } else {
+        0
+    }
+}
+
 #[derive(Debug)]
 pub enum RequestError {
     Invalid(String),
@@ -506,14 +516,17 @@ async fn drive(
     let stdin = process.child.stdin.take().expect("stdin was piped");
     let stdout = process.child.stdout.take().expect("stdout was piped");
     let stderr = process.child.stderr.take().expect("stderr was piped");
+    let stdout_fd = std::os::fd::AsRawFd::as_raw_fd(&stdout);
+    let stderr_fd = std::os::fd::AsRawFd::as_raw_fd(&stderr);
     let mut writer = Some(Box::pin(write_input(
         stdin,
         input,
         Arc::clone(&input_closed),
     )));
-    let (exited_tx, exited_rx) = watch::channel(false);
-    let stdout = read_output(stdout, false, output, exited_rx.clone());
-    let stderr = read_output(stderr, true, output, exited_rx);
+    let (stdout_exited_tx, stdout_exited_rx) = watch::channel(None);
+    let (stderr_exited_tx, stderr_exited_rx) = watch::channel(None);
+    let stdout = read_output(stdout, false, output, stdout_exited_rx);
+    let stderr = read_output(stderr, true, output, stderr_exited_rx);
     tokio::pin!(stdout, stderr);
     output
         .send(OutputEvent::Ready)
@@ -541,9 +554,12 @@ async fn drive(
                 // Background descendants must not hold the pipes open after the
                 // command exits, or outlive an otherwise successful execution.
                 process.kill_group().map_err(|error| format!("Failed to kill command descendants: {error}"))?;
-                // Signal output readers to bound idle waits for EOF (e.g. setsid
-                // descendants) without interrupting active draining or slow consumers.
-                let _ = exited_tx.send(true);
+                // Preserve every byte already queued in each pipe at exit (even on
+                // enlarged Linux pipes) while still bounding new post-exit output.
+                let stdout_queued = if stdout_done { 0 } else { pipe_queued_bytes(stdout_fd) };
+                let stderr_queued = if stderr_done { 0 } else { pipe_queued_bytes(stderr_fd) };
+                let _ = stdout_exited_tx.send(Some(stdout_queued));
+                let _ = stderr_exited_tx.send(Some(stderr_queued));
             }
             result = async { writer.as_mut().expect("input writer exists").await }, if writer.is_some() => {
                 writer.take();
@@ -650,15 +666,17 @@ async fn read_output(
     mut reader: impl AsyncRead + Unpin,
     is_stderr: bool,
     output: &mpsc::Sender<OutputEvent>,
-    mut exited: watch::Receiver<bool>,
+    mut exited: watch::Receiver<Option<usize>>,
 ) -> Result<(), String> {
     let mut buffer = [0; OUTPUT_CHUNK];
     let mut decoder = Utf8Decoder::default();
     let mut post_exit_wait = Duration::ZERO;
     let mut post_exit_bytes: usize = 0;
     loop {
-        let length = if *exited.borrow_and_update() {
-            if post_exit_bytes >= POST_EXIT_MAX_DRAIN_BYTES || post_exit_wait >= POST_EXIT_MAX_WAIT {
+        let queued = *exited.borrow_and_update();
+        let length = if let Some(queued_at_exit) = queued {
+            let max_bytes = queued_at_exit.saturating_add(POST_EXIT_MAX_DRAIN_BYTES);
+            if post_exit_bytes >= max_bytes || post_exit_wait >= POST_EXIT_MAX_WAIT {
                 0
             } else {
                 let wait_budget = POST_EXIT_DRAIN_GRACE
@@ -683,7 +701,7 @@ async fn read_output(
                     result.map_err(|error| format!("Failed to read command output: {error}"))?
                 }
                 changed = exited.changed() => {
-                    if changed.is_ok() && *exited.borrow_and_update() {
+                    if changed.is_ok() && exited.borrow_and_update().is_some() {
                         continue;
                     }
                     0

@@ -234,7 +234,7 @@ fn utf8_decoder_preserves_split_characters_and_replaces_invalid_bytes() {
 async fn output_is_incremental_without_newlines_or_utf8_corruption() {
     let (mut producer, reader) = tokio::io::duplex(32);
     let (tx, mut rx) = mpsc::channel(4);
-    let (_exited_tx, exited_rx) = watch::channel(false);
+    let (_exited_tx, exited_rx) = watch::channel(None);
     let reader = tokio::spawn(async move { read_output(reader, false, &tx, exited_rx).await });
     producer.write_all(b"prompt:\xe2").await.unwrap();
     assert!(matches!(next(&mut rx).await, OutputEvent::Stdout { data } if data == "prompt:"));
@@ -643,4 +643,24 @@ async fn slow_output_consumer_receives_all_output_after_exit() {
     assert_eq!((stderr.as_str(), code), ("", 0));
     assert_eq!(stdout.len(), expected_bytes);
     assert_clean(&executions, &busy);
+}
+
+#[tokio::test]
+async fn post_exit_drain_preserves_enlarged_pipe_bytes_queued_at_exit() {
+    let queued = POST_EXIT_MAX_DRAIN_BYTES + 128 * 1024;
+    let (mut producer, reader) = tokio::io::duplex(queued);
+    let (tx, mut rx) = mpsc::channel(4);
+    let (exited_tx, exited_rx) = watch::channel(None);
+    producer.write_all(&vec![b'x'; queued]).await.unwrap();
+    drop(producer);
+    exited_tx.send(Some(queued)).unwrap();
+    let reader_task = tokio::spawn(async move { read_output(reader, false, &tx, exited_rx).await });
+    let mut received = 0usize;
+    while let Some(event) = rx.recv().await {
+        if let OutputEvent::Stdout { data } = event {
+            received += data.len();
+        }
+    }
+    reader_task.await.unwrap().unwrap();
+    assert_eq!(received, queued);
 }

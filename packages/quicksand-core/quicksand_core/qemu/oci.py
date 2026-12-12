@@ -651,8 +651,9 @@ def _close_detached_conns(conns: list[Any]) -> None:
 class _CancelScope:
     """Per-scope cancellation state routing only this scope's in-flight requests."""
 
-    def __init__(self, cancel_event: threading.Event) -> None:
+    def __init__(self, cancel_event: threading.Event, pools: tuple[Any, ...] = ()) -> None:
         self.cancel_event = cancel_event
+        self.pools = pools
         self.fallback_tracker = _StreamTracker()
         self._lock = threading.Lock()
         self._active_requests: dict[int, _ActiveRequest] = {}
@@ -1162,8 +1163,13 @@ def _cancellable_http(
         yield
         return
     _check_cancelled(cancel_event)
+    pools = _iter_client_pools(client)
     existing = _ACTIVE_CANCEL_SCOPE.get()
-    if existing is not None and existing.cancel_event is cancel_event:
+    if (
+        existing is not None
+        and existing.cancel_event is cancel_event
+        and all(any(p is ep for ep in existing.pools) for p in pools)
+    ):
         try:
             yield
         except (httpx.HTTPError, OSError):
@@ -1174,7 +1180,6 @@ def _cancellable_http(
     wrapped_backends: list[tuple[Any, _CancellableNetworkBackend]] = []
     wrapped_assigns: list[tuple[Any, _CancellablePoolAssign]] = []
     wrapped_handlers: list[tuple[Any, _CancellableHandleRequest]] = []
-    pools = _iter_client_pools(client)
     with _POOL_WRAP_LOCK:
         for pool in pools:
             backend = getattr(pool, "_network_backend", None)
@@ -1218,7 +1223,7 @@ def _cancellable_http(
                 handler._refcount += 1
                 wrapped_handlers.append((pool, handler))
 
-    scope = _CancelScope(cancel_event=cancel_event)
+    scope = _CancelScope(cancel_event=cancel_event, pools=tuple(pools))
     token = _ACTIVE_CANCEL_SCOPE.set(scope)
     done = threading.Event()
 

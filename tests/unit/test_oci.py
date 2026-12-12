@@ -1612,3 +1612,50 @@ def test_http2_pool_isolation_and_atomic_detach() -> None:
     finally:
         sock_a.close()
         sock_b.close()
+
+    # 6. Nested _cancellable_http with a different httpx.Client sharing the same
+    #    cancel_event must still wrap and cancel the inner client's stalled request.
+    import contextlib
+
+    srv_nested = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_nested.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv_nested.bind(("127.0.0.1", 0))
+    srv_nested.listen(4)
+    nested_port = srv_nested.getsockname()[1]
+    accepted_conns: list[socket.socket] = []
+
+    def _accept_and_stall() -> None:
+        while True:
+            try:
+                conn, _ = srv_nested.accept()
+            except OSError:
+                break
+            accepted_conns.append(conn)
+            with contextlib.suppress(OSError):
+                conn.recv(4096)
+
+    accept_th = threading.Thread(target=_accept_and_stall, daemon=True)
+    accept_th.start()
+    nested_cancel = threading.Event()
+    timer = threading.Timer(0.1, nested_cancel.set)
+    try:
+        with (
+            httpx.Client(timeout=5.0) as outer_client,
+            httpx.Client(timeout=5.0) as inner_client,
+            _cancellable_http(outer_client, nested_cancel),
+        ):
+            timer.start()
+            t0 = time.monotonic()
+            with (
+                pytest.raises(PullCancelledError),
+                _cancellable_http(inner_client, nested_cancel),
+            ):
+                inner_client.get(f"http://127.0.0.1:{nested_port}/stall")
+            assert time.monotonic() - t0 < 1.5
+    finally:
+        timer.cancel()
+        srv_nested.close()
+        for c in accepted_conns:
+            with contextlib.suppress(OSError):
+                c.close()
+        accept_th.join(timeout=2.0)
