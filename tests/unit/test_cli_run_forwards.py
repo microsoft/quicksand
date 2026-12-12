@@ -531,7 +531,7 @@ def test_cmd_async_passes_custom_timeout(monkeypatch):
     assert seen_timeout == [600.0]
 
 
-def test_run_command_uses_empty_stdin_when_agent_supports_stdin():
+def test_run_command_preserves_none_stdin_for_non_stdin_streaming():
     seen: list[object] = []
 
     class FakeSandbox:
@@ -544,7 +544,7 @@ def test_run_command_uses_empty_stdin_when_agent_supports_stdin():
 
     asyncio.run(_run_command(FakeSandbox(True), ["printf", "abc"], stdin=None))
     asyncio.run(_run_command(FakeSandbox(False), ["printf", "abc"], stdin=None))
-    assert seen == [b"", None]
+    assert seen == [None, None]
 
 
 def test_cmd_handles_keyboard_interrupt_and_returns_130(monkeypatch, capsys):
@@ -1716,18 +1716,11 @@ def test_read_prompt_propagates_sigterm_on_redirected_stdout(monkeypatch):
         cli_run._read_prompt("$ ", sigterm=sigterm)
 
 
-def test_read_prompt_ctrl_c_preserves_stdout_and_exits_if_detached(monkeypatch):
-    """Ctrl+C on a redirected prompt keeps stdout intact on POSIX and exits if detached."""
+def test_read_prompt_ctrl_c_unwinds_on_blocked_redirected_prompt(monkeypatch):
+    """Ctrl+C during a blocked redirected prompt write unwinds instead of printing ^C to it."""
     from typing import Any
 
     from quicksand.cli import run as cli_run
-
-    silenced = False
-    monkeypatch.setattr(
-        cli_run,
-        "_silence_broken_stream",
-        lambda _s: (_ for _ in ()).throw(AssertionError("must not silence stdout on prompt ^C")),
-    )
 
     class _InterruptingStdout:
         def isatty(self) -> bool:
@@ -1740,23 +1733,26 @@ def test_read_prompt_ctrl_c_preserves_stdout_and_exits_if_detached(monkeypatch):
             pass
 
     monkeypatch.setattr(sys, "stdout", _InterruptingStdout())
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(cli_run._PromptOutputInterruptedError):
         cli_run._read_prompt("$ ", sigterm=cli_run._SigtermState())
-    assert not silenced
 
-    # When a stalled Windows pipe detaches sys.stdout during _read_prompt,
-    # _run_interactive_shell must re-raise KeyboardInterrupt instead of continuing silently.
-    def _detach_and_interrupt(_prompt="$ ", *, sigterm=None):
-        sys.stdout = io.StringIO()
-        raise KeyboardInterrupt
+    # _run_interactive_shell must propagate _PromptOutputInterruptedError without
+    # attempting to print ^C to the stalled pipe.
+    printed_ctrl_c = False
 
-    monkeypatch.setattr(cli_run, "_read_prompt", _detach_and_interrupt)
-    with pytest.raises(KeyboardInterrupt):
+    def _forbid_safe_print(*_args, **_kwargs):
+        nonlocal printed_ctrl_c
+        printed_ctrl_c = True
+        return True
+
+    monkeypatch.setattr(cli_run, "_safe_print", _forbid_safe_print)
+    with pytest.raises(cli_run._PromptOutputInterruptedError):
         asyncio.run(cli_run._run_interactive_shell(cast(Any, object())))
+    assert not printed_ctrl_c
 
 
-def test_nonblocking_cli_log_handler_does_not_block_on_full_pipe():
-    """Redirected CLI logging must never block worker threads on a full stderr pipe."""
+def test_nonblocking_cli_log_handler_does_not_block_on_full_pipe(tmp_path):
+    """Redirected pipe logging never blocks workers; regular files and healthy pipes don't drop."""
     import logging
     import os
     import subprocess
@@ -1765,28 +1761,51 @@ def test_nonblocking_cli_log_handler_does_not_block_on_full_pipe():
 
     from quicksand.cli import run as cli_run
 
-    # 1. Normal readable pipe flushes all logged messages cleanly.
+    # 1. Regular file stderr is not flagged for lossy pipe buffering -> 0 drops on burst.
+    log_file = tmp_path / "run.log"
+    with open(log_file, "w", encoding="utf-8") as fh:
+        assert cli_run._is_nonblocking_log_target(fh) is False
+
+    # 2. Healthy pipe drains bursts cleanly without dropping records (including final error).
     r_fd, w_fd = os.pipe()
     w_stream = os.fdopen(w_fd, "w", encoding="utf-8")
     handler = cli_run._NonBlockingStreamHandler(w_stream)
     handler.setFormatter(logging.Formatter("%(name)s: %(message)s"))
     logger = logging.getLogger("quicksand.test.nonblocking")
-    logger.setLevel(logging.INFO)
+    logger.setLevel(logging.DEBUG)
     logger.propagate = False
     logger.addHandler(handler)
+    chunks: list[bytes] = []
+
+    def _drain_pipe() -> None:
+        while True:
+            data = os.read(r_fd, 65536)
+            if not data:
+                break
+            chunks.append(data)
+
+    import threading
+
+    reader = threading.Thread(target=_drain_pipe, daemon=True)
+    reader.start()
     try:
-        logger.info("hello log")
+        for i in range(500):
+            logger.debug("burst %d", i)
+        logger.error("FINAL ERROR")
         handler.flush(timeout=2.0)
         handler.close()
         w_stream.close()
-        assert os.read(r_fd, 128) == b"quicksand.test.nonblocking: hello log\n"
+        reader.join(timeout=2.0)
+        output = b"".join(chunks).decode("utf-8")
+        assert output.count("quicksand.test.nonblocking: burst ") == 500
+        assert "quicksand.test.nonblocking: FINAL ERROR\n" in output
     finally:
         logger.removeHandler(handler)
         if not w_stream.closed:
             w_stream.close()
         os.close(r_fd)
 
-    # 2. Full undrained stderr pipe in a subprocess: worker logs 500 large lines,
+    # 3. Full undrained stderr pipe in a subprocess: worker logs 5000 large lines,
     #    never blocks, and exits cleanly in <2s when aborted.
     repo_root = Path(__file__).resolve().parents[2]
     env = dict(os.environ)
@@ -1803,7 +1822,7 @@ def test_nonblocking_cli_log_handler_does_not_block_on_full_pipe():
         "log = logging.getLogger('worker')\n"
         "done = threading.Event()\n"
         "def _work():\n"
-        "    for i in range(500):\n"
+        "    for i in range(5000):\n"
         "        log.info('L' * 4096)\n"
         "    done.set()\n"
         "t = threading.Thread(target=_work)\n"

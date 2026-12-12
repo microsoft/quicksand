@@ -197,3 +197,40 @@ async def test_http_stream_capture_output_false_avoids_buffering():
         )
     assert "".join(stdout_chunks) == "prompt>accepted"
     assert result == {"result": {"stdout": "", "stderr": "", "exit_code": 0}}
+
+
+async def test_http_stream_preserves_unicode_line_separators_and_split_crlf():
+    """SSE framing must split only on CR/LF, not Unicode U+2028/U+2029 inside JSON strings."""
+    payload = "before\u2028middle\u2029nel\u0085after"
+    raw_event = f"data: {json.dumps({'stream': 'stdout', 'data': payload}, ensure_ascii=False)}\r\n"
+    raw_exit = 'data: {"stream": "exit", "exit_code": 0}\r\n\r\n'
+    raw_bytes = raw_event.encode("utf-8") + raw_exit.encode("utf-8")
+    # Split right inside the UTF-8 sequence for \u2028 AND between \r and \n.
+    sep_idx = raw_bytes.index("\u2028".encode())
+    cr_idx = raw_bytes.index(b"\r\n")
+    chunks = [
+        raw_bytes[: sep_idx + 1],
+        raw_bytes[sep_idx + 1 : cr_idx + 1],
+        raw_bytes[cr_idx + 1 :],
+    ]
+
+    class RawChunkStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for chunk in chunks:
+                yield chunk
+
+    class RawAgent:
+        async def handle(self, request: httpx.Request):
+            if request.url.path == "/authenticate":
+                return httpx.Response(200, json={"authenticated": True})
+            return httpx.Response(200, stream=RawChunkStream())
+
+    seen: list[str] = []
+    async with connected_client(RawAgent()) as client:
+        result = await client.send_stream_request(
+            {"command": "echo"},
+            timeout=2,
+            on_stdout=seen.append,
+        )
+    assert seen == [payload]
+    assert result == {"result": {"stdout": payload, "stderr": "", "exit_code": 0}}

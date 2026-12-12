@@ -7,7 +7,7 @@ import contextlib
 import json
 import logging
 import random
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import Any, TypeVar
 from uuid import uuid4
 
@@ -25,6 +25,43 @@ from ._stdin import (
 logger = logging.getLogger("quicksand.quicksand_guest_agent")
 
 T = TypeVar("T")
+
+
+async def _iter_sse_lines(response: httpx.Response) -> AsyncIterator[str]:
+    """Yield SSE lines split strictly on CR/LF (never Unicode line separators)."""
+    buf = bytearray()
+    pending_cr = False
+    async for chunk in response.aiter_bytes():
+        if not chunk:
+            continue
+        pos = 0
+        if pending_cr:
+            pending_cr = False
+            if chunk[0] == 0x0A:
+                pos = 1
+        n = len(chunk)
+        while pos < n:
+            lf = chunk.find(b"\n", pos)
+            cr = chunk.find(b"\r", pos)
+            if lf == -1 and cr == -1:
+                buf.extend(chunk[pos:])
+                break
+            if cr != -1 and (lf == -1 or cr < lf):
+                buf.extend(chunk[pos:cr])
+                yield bytes(buf).decode("utf-8", errors="replace")
+                buf.clear()
+                if cr + 1 < n:
+                    pos = cr + 2 if chunk[cr + 1] == 0x0A else cr + 1
+                else:
+                    pending_cr = True
+                    pos = n
+            else:
+                buf.extend(chunk[pos:lf])
+                yield bytes(buf).decode("utf-8", errors="replace")
+                buf.clear()
+                pos = lf + 1
+    if buf:
+        yield bytes(buf).decode("utf-8", errors="replace")
 
 
 async def _retry_on_transient_error(
@@ -375,7 +412,7 @@ class QuicksandGuestAgentClient:
                 if response.status_code != 200:
                     return {"error": {"message": f"HTTP {response.status_code}"}}
 
-                async for line in response.aiter_lines():
+                async for line in _iter_sse_lines(response):
                     if not line.startswith("data: "):
                         continue
                     try:

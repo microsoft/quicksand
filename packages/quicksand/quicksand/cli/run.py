@@ -41,6 +41,10 @@ class _TerminatedError(BaseException):
     """Raised from blocking prompt input or stdio writes when SIGTERM arrives."""
 
 
+class _PromptOutputInterruptedError(KeyboardInterrupt):
+    """Raised when Ctrl+C interrupts writing a redirected prompt to stdout."""
+
+
 class _SigtermState:
     """Shared SIGTERM state across async execution and blocking stdio calls."""
 
@@ -535,42 +539,20 @@ def _write_best_effort(text: str, stream: TextIO | None) -> None:
     if stream is None:
         return
     if stream is sys.__stderr__:
-        if sys.platform == "win32":
-            try:
-                if not stream.isatty():
-                    return
-            except (AttributeError, OSError, ValueError):
+        try:
+            if not stream.isatty():
                 return
-        elif hasattr(select, "poll"):
-            try:
-                fd = stream.fileno()
-            except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
-                fd = -1
-            if fd >= 0:
-                try:
-                    poller = select.poll()
-                    poller.register(fd, select.POLLOUT)
-                    events = poller.poll(0)
-                    if not events:
-                        return
-                    revents = events[0][1]
-                    if revents & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
-                        _silence_broken_stream(stream)
-                        return
-                    if revents & select.POLLOUT:
-                        os.write(fd, text.encode("utf-8", errors="replace"))
-                except OSError:
-                    _silence_broken_stream(stream)
-                return
+        except (AttributeError, OSError, ValueError):
+            return
     with contextlib.suppress(BrokenPipeError, OSError):
         stream.write(text)
         stream.flush()
 
 
 class _NonBlockingStreamHandler(logging.Handler):
-    """Bounded async stderr log handler so a full pipe never blocks worker threads."""
+    """Bounded async stderr log handler so a stalled pipe never blocks worker threads."""
 
-    def __init__(self, stream: TextIO, *, maxsize: int = 256) -> None:
+    def __init__(self, stream: TextIO, *, maxsize: int = 4096) -> None:
         super().__init__()
         self._stream = stream
         try:
@@ -581,6 +563,8 @@ class _NonBlockingStreamHandler(logging.Handler):
         self._buf: deque[str] = deque()
         self._maxsize = maxsize
         self._in_flight = False
+        self._stalled = False
+        self._dropped = 0
         self._aborted = False
         self._closed = False
         self._thread = threading.Thread(
@@ -615,8 +599,18 @@ class _NonBlockingStreamHandler(logging.Handler):
                     return
                 text = self._buf.popleft()
                 self._in_flight = True
+                if len(self._buf) < self._maxsize:
+                    self._cond.notify_all()
             try:
                 self._write_text(text)
+                with self._cond:
+                    self._stalled = False
+                    dropped = self._dropped
+                    self._dropped = 0
+                if dropped:
+                    self._write_text(
+                        f"quicksand: [{dropped} log record(s) dropped due to full stderr pipe]\n"
+                    )
             except OSError:
                 with self._cond:
                     self._aborted = True
@@ -638,9 +632,21 @@ class _NonBlockingStreamHandler(logging.Handler):
         with self._cond:
             if self._aborted or self._closed:
                 return
+            if len(self._buf) >= self._maxsize and not self._stalled:
+                deadline = time.monotonic() + 0.05
+                while len(self._buf) >= self._maxsize and not self._aborted and not self._closed:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self._stalled = True
+                        break
+                    self._cond.wait(remaining)
+            if self._aborted or self._closed:
+                return
             if len(self._buf) < self._maxsize:
                 self._buf.append(msg)
                 self._cond.notify()
+            else:
+                self._dropped += 1
 
     def abort(self) -> None:
         with self._cond:
@@ -665,18 +671,28 @@ class _NonBlockingStreamHandler(logging.Handler):
         super().close()
 
 
+def _is_nonblocking_log_target(stream: TextIO) -> bool:
+    """Return True for redirected streams that can stall (not TTYs or regular files)."""
+    try:
+        if stream.isatty():
+            return False
+    except (AttributeError, OSError, ValueError):
+        return False
+    try:
+        st = os.fstat(stream.fileno())
+        if stat.S_ISREG(st.st_mode):
+            return False
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        pass
+    return True
+
+
 def _configure_cli_logging(level: int) -> None:
     """Configure CLI logging without allowing a full redirected stderr pipe to block workers."""
     if logging.root.handlers:
         return
     stderr = sys.stderr
-    is_tty = False
-    if stderr is not None:
-        try:
-            is_tty = bool(stderr.isatty())
-        except (AttributeError, OSError, ValueError):
-            is_tty = False
-    if stderr is not None and not is_tty:
+    if stderr is not None and _is_nonblocking_log_target(stderr):
         logging.basicConfig(
             level=level,
             format="%(name)s: %(message)s",
@@ -1094,7 +1110,6 @@ def _write_output(
     text: str,
     *,
     sigterm: _SigtermState | None = None,
-    silence_on_interrupt: bool = True,
 ) -> None:
     """Write *text* as UTF-8 bytes when possible to avoid locale/CRLF issues."""
     if sigterm is not None and sigterm.terminated:
@@ -1115,16 +1130,10 @@ def _write_output(
             win_writer.write(stream, text, sigterm=sigterm)
             return
         _write_stream_direct(stream, text)
-    except (BrokenPipeError, _TerminatedError):
+    except (BrokenPipeError, _TerminatedError, KeyboardInterrupt):
         if win_writer is not None and win_writer._stalled:
             _detach_stalled_win_stream(stream)
         else:
-            _silence_broken_stream(stream)
-        raise
-    except KeyboardInterrupt:
-        if win_writer is not None and win_writer._stalled:
-            _detach_stalled_win_stream(stream)
-        elif silence_on_interrupt:
             _silence_broken_stream(stream)
         raise
     finally:
@@ -1174,9 +1183,12 @@ def _read_prompt(prompt: str = "$ ", *, sigterm: _SigtermState | None = None) ->
     use_tty_prompt = _is_interactive_tty_pair()
     if not use_tty_prompt and prompt:
         # Write prompt via _write_output so CPython's input(prompt) flush
-        # cannot swallow _TerminatedError on a full redirected stdout pipe,
-        # without silencing fd 1 on a recoverable Ctrl+C at the prompt.
-        _write_output(sys.stdout, prompt, sigterm=sigterm, silence_on_interrupt=False)
+        # cannot swallow _TerminatedError on a full redirected stdout pipe;
+        # distinguish Ctrl+C on a stalled prompt write from Ctrl+C during input().
+        try:
+            _write_output(sys.stdout, prompt, sigterm=sigterm)
+        except KeyboardInterrupt:
+            raise _PromptOutputInterruptedError from None
     is_main = threading.current_thread() is threading.main_thread()
     prev_int = signal.getsignal(signal.SIGINT) if is_main else None
     if is_main:
@@ -1207,16 +1219,8 @@ async def _run_command(
     sigterm: _SigtermState | None = None,
 ) -> int:
     """Execute a single command in the sandbox and return its exit code."""
-    supports_stdin = getattr(getattr(sb, "_agent_client", None), "supports_stdin", None)
     if stdin is _AUTO_STDIN:
-        stdin = _piped_stdin(skip_devnull=(supports_stdin is False))
-        if stdin is None and supports_stdin is True:
-            stdin = b""
-    elif stdin is None and supports_stdin is True:
-        # When stdin is a TTY (stdin=None), prefer the chunk-streaming stdin_streaming
-        # path with immediate EOF so stdout/stderr preserve exact newlines and UTF-8
-        # chunks without falling back to line-buffered streaming.
-        stdin = b""
+        stdin = _piped_stdin(skip_devnull=True)
 
     saw_stderr = False
     ended_with_newline = True
@@ -1328,7 +1332,6 @@ async def _run_interactive_shell(
         import readline  # noqa: F401 - enables line editing in input()
 
     while True:
-        orig_stdout = sys.stdout
         try:
             command = _read_prompt("$ ", sigterm=sigterm)
         except EOFError:
@@ -1337,9 +1340,9 @@ async def _run_interactive_shell(
         except BrokenPipeError:
             _silence_broken_stream(sys.stdout)
             return False
+        except _PromptOutputInterruptedError:
+            raise
         except KeyboardInterrupt:
-            if sys.stdout is not orig_stdout:
-                raise
             if not _safe_print("^C", sigterm=sigterm):
                 return False
             continue
