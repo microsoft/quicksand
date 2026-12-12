@@ -1392,76 +1392,134 @@ class TestOciRegistryClientAndPull:
             pool_accept_th.join(timeout=2.0)
 
 
-def test_http2_pool_isolation_and_atomic_detach(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Exclusive detach removes conn under pool lock; HTTP/2 pools get isolated per scope."""
+def test_http2_pool_isolation_and_atomic_detach() -> None:
+    """Cancellable requests stay exclusive within the pool's budget across all pool subclasses."""
     import threading
+    from typing import Any
 
     import httpcore
+    from httpcore._sync.interfaces import ConnectionInterface
     from quicksand_core.qemu.oci import (
         _cancellable_http,
-        _clone_isolated_http2_pool,
+        _CancellableHandleRequest,
         _detach_exclusive_connection,
     )
 
-    class _FakePool:
-        def __init__(self) -> None:
-            self._optional_thread_lock = threading.Lock()
-            self._connections: list[object] = []
-            self._requests: list[object] = []
+    class _FakeH2Conn(ConnectionInterface):
+        def __init__(self, origin: httpcore.Origin) -> None:
+            self._origin = origin
+            self.idle = False
 
-    class _FakePoolReq:
-        def __init__(self, conn: object) -> None:
-            self.connection = conn
+        def handle_request(self, request: httpcore.Request) -> httpcore.Response:
+            raise AssertionError("unexpected handle_request")
 
-    conn_a = object()
-    conn_b = object()
-    pool = _FakePool()
-    pr1 = _FakePoolReq(conn_a)
-    pr2 = _FakePoolReq(conn_a)
-    pr3 = _FakePoolReq(conn_b)
-    pool._connections = [conn_a, conn_b]
-    pool._requests = [pr1, pr2, pr3]
+        def can_handle_request(self, origin: httpcore.Origin) -> bool:
+            return origin == self._origin
 
-    # Shared connection (pr1 + pr2) is neither detached nor aborted.
-    assert _detach_exclusive_connection(pool, pr1, conn_a) is False
-    assert conn_a in pool._connections
+        def is_available(self) -> bool:
+            return True  # Like HTTP2Connection: available even while active.
 
-    # Exclusive connection (pr3 only) is atomically removed from pool._connections.
-    assert _detach_exclusive_connection(pool, pr3, conn_b) is True
-    assert conn_b not in pool._connections
+        def is_idle(self) -> bool:
+            return self.idle
 
-    # HTTP/2 pool is cloned into a per-scope isolated pool and closed on scope exit.
-    orig_h2_pool = httpcore.ConnectionPool(http1=True, http2=True, max_connections=4)
-    iso = _clone_isolated_http2_pool(orig_h2_pool)
-    assert iso is not None
-    assert iso is not orig_h2_pool
-    assert iso._http2 is True
-    assert iso._max_connections == 4
-    iso.close()
+        def is_closed(self) -> bool:
+            return False
 
-    with httpx.Client(timeout=2.0) as client:
-        # Simulate an HTTP/2-enabled pool on the client transport.
-        assert isinstance(client._transport, httpx.HTTPTransport)
-        transport_pool = client._transport._pool
-        assert isinstance(transport_pool, httpcore.ConnectionPool)
-        transport_pool._http2 = True
-        orig_calls = 0
-        orig_handle = transport_pool.handle_request
+        def has_expired(self) -> bool:
+            return False
 
-        def _counting_handle(req: httpcore.Request) -> httpcore.Response:
-            nonlocal orig_calls
-            orig_calls += 1
-            return orig_handle(req)
+        def close(self) -> None:
+            pass
 
-        monkeypatch.setattr(transport_pool, "handle_request", _counting_handle)
-        cancel = threading.Event()
-        # Calling into a non-listening localhost port goes through the isolated pool,
-        # never touching the shared client's original pool handler.
-        with (
-            _cancellable_http(client, cancel),
-            pytest.raises(httpx.ConnectError),
-        ):
-            client.get("http://127.0.0.1:1/test")
-        assert orig_calls == 0
-        transport_pool._http2 = False
-        orig_h2_pool.close()
+        def info(self) -> str:
+            return "fake-h2"
+
+    class _FakeSocksOrH2Pool(httpcore.ConnectionPool):
+        """Simulates ConnectionPool / HTTPProxy / SOCKSProxy with HTTP/2 multiplexing."""
+
+        def __init__(self, max_connections: int) -> None:
+            super().__init__(max_connections=max_connections, http1=True, http2=True)
+            self.created: list[_FakeH2Conn] = []
+
+        def create_connection(self, origin: httpcore.Origin) -> Any:
+            conn = _FakeH2Conn(origin)
+            self.created.append(conn)
+            return conn
+
+    origin = httpcore.Origin(b"https", b"example.test", 443)
+    req_bg = httpcore.Request("GET", "https://example.test/bg")
+    req_cancel = httpcore.Request("GET", "https://example.test/pull")
+    req_other = httpcore.Request("GET", "https://example.test/other")
+
+    # 1. Atomic detach removes exclusive conn under lock, leaves shared conn intact.
+    pool_detach = _FakeSocksOrH2Pool(max_connections=2)
+    conn_shared = _FakeH2Conn(origin)
+    conn_excl = _FakeH2Conn(origin)
+    pr_a = httpcore._sync.connection_pool.PoolRequest(req_bg)
+    pr_b = httpcore._sync.connection_pool.PoolRequest(req_other)
+    pr_c = httpcore._sync.connection_pool.PoolRequest(req_cancel)
+    pr_a.assign_to_connection(conn_shared)
+    pr_b.assign_to_connection(conn_shared)
+    pr_c.assign_to_connection(conn_excl)
+    pool_detach._connections = [conn_shared, conn_excl]
+    pool_detach._requests = [pr_a, pr_b, pr_c]
+    assert _detach_exclusive_connection(pool_detach, pr_a, conn_shared) is False
+    assert conn_shared in pool_detach._connections
+    assert _detach_exclusive_connection(pool_detach, pr_c, conn_excl) is True
+    assert conn_excl not in pool_detach._connections
+
+    # 2. With max_connections=2, a cancellable request never shares an active H2 conn
+    #    (even on a ConnectionPool subclass like SOCKSProxy) and another request won't join it.
+    pool2 = _FakeSocksOrH2Pool(max_connections=2)
+    transport2 = httpx.HTTPTransport()
+    transport2._pool = pool2
+    with httpx.Client(transport=transport2) as client2:
+        cancel2 = threading.Event()
+        with _cancellable_http(client2, cancel2):
+            handler = pool2.handle_request
+            assert isinstance(handler, _CancellableHandleRequest)
+            # Active background H2 request owns conn1.
+            pr_bg = httpcore._sync.connection_pool.PoolRequest(req_bg)
+            pool2._requests.append(pr_bg)
+            with pool2._optional_thread_lock:
+                pool2._assign_requests_to_connections()
+            conn1 = pr_bg.connection
+            assert conn1 is not None
+
+            # Cancellable request skips active conn1 and allocates dedicated conn2.
+            handler._mark_cancellable(id(req_cancel))
+            pr_can = httpcore._sync.connection_pool.PoolRequest(req_cancel)
+            pool2._requests.append(pr_can)
+            with pool2._optional_thread_lock:
+                pool2._assign_requests_to_connections()
+            conn2 = pr_can.connection
+            assert conn2 is not None
+            assert conn2 is not conn1
+
+            # Another unrelated request joins conn1, never conn2.
+            pr_oth = httpcore._sync.connection_pool.PoolRequest(req_other)
+            pool2._requests.append(pr_oth)
+            with pool2._optional_thread_lock:
+                pool2._assign_requests_to_connections()
+            assert pr_oth.connection is conn1
+            handler._unmark_cancellable(id(req_cancel))
+            pool2._requests.clear()
+
+    # 3. With max_connections=1, a cancellable request obeys the shared pool budget
+    #    and fails fast with PoolTimeout when pool=0 instead of opening a 2nd connection.
+    pool1 = _FakeSocksOrH2Pool(max_connections=1)
+    transport1 = httpx.HTTPTransport()
+    transport1._pool = pool1
+    with httpx.Client(transport=transport1) as client1:
+        cancel1 = threading.Event()
+        with _cancellable_http(client1, cancel1):
+            pr_bg1 = httpcore._sync.connection_pool.PoolRequest(req_bg)
+            pool1._requests.append(pr_bg1)
+            with pool1._optional_thread_lock:
+                pool1._assign_requests_to_connections()
+            assert len(pool1.created) == 1
+
+            with pytest.raises(httpx.PoolTimeout):
+                client1.get("https://example.test/pull", timeout=httpx.Timeout(2.0, pool=0.0))
+            assert len(pool1.created) == 1
+            pool1._requests.clear()

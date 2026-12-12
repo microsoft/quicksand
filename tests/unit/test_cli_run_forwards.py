@@ -1579,65 +1579,75 @@ def test_write_best_effort_skips_redirected_windows_stderr(monkeypatch):
     assert not wrote
 
 
-def test_win_pipe_writer_unblocks_on_interrupt_and_detaches_stream(monkeypatch):
-    import io
-    import threading
+def test_win_pipe_writer_unblocks_on_interrupt_and_exits_cleanly_with_logging():
+    """Windows pipe writer avoids BufferedWriter lock so logging & interpreter exit cleanly."""
+    import os
+    import subprocess
     import time
-    from typing import Any, cast
+    from pathlib import Path
 
     from quicksand.cli import run as cli_run
 
-    # 1. Normal FIFO writes complete and preserve data.
-    buf = io.StringIO()
+    # 1. Normal FIFO writes over a real OS pipe preserve UTF-8 output.
+    r_fd, w_fd = os.pipe()
     writer = cli_run._WinPipeWriter()
+    w_stream = os.fdopen(w_fd, "w", encoding="utf-8")
     try:
-        writer.write(cast(Any, buf), "hello ")
-        writer.write(cast(Any, buf), "world")
-        assert buf.getvalue() == "hello world"
+        writer.write(w_stream, "hello ")
+        writer.write(w_stream, "world\n")
+        w_stream.close()
+        received = os.read(r_fd, 64)
+        assert received == b"hello world\n"
     finally:
         writer._queue.put(None)
+        if not w_stream.closed:
+            w_stream.close()
+        os.close(r_fd)
 
-    # 2. A write blocked in a full pipe unblocks promptly on SIGTERM and marks stream stalled.
-    entered = threading.Event()
-    release = threading.Event()
-
-    class _BlockedPipe:
-        def isatty(self) -> bool:
-            return False
-
-        def fileno(self) -> int:
-            return 99
-
-        def write(self, _text: str) -> int:
-            entered.set()
-            release.wait(5.0)
-            return len(_text)
-
-        def flush(self) -> None:
-            pass
-
-    stalled_stream = _BlockedPipe()
-    sigterm = cli_run._SigtermState()
-
-    def _trigger_sigterm() -> None:
-        assert entered.wait(2.0)
-        sigterm.terminated = True
-
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(sys, "stdout", stalled_stream)
-    t = threading.Thread(target=_trigger_sigterm, daemon=True)
-    t.start()
+    # 2. Subprocess with logging.basicConfig() and a full undrained stderr pipe catches
+    #    interrupt, logs during teardown, and exits 130 without hanging or _enter_buffered_busy.
+    repo_root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [
+            str(repo_root / "packages" / "quicksand"),
+            str(repo_root / "packages" / "quicksand-core"),
+        ]
+    )
+    script = (
+        "import logging, sys, threading, time\n"
+        "from quicksand.cli import run as cli_run\n"
+        "sys.platform = 'win32'\n"
+        "logging.basicConfig(level=logging.INFO, stream=sys.stderr)\n"
+        "sigterm = cli_run._SigtermState()\n"
+        "def _trigger():\n"
+        "    time.sleep(0.15)\n"
+        "    sigterm.terminated = True\n"
+        "threading.Thread(target=_trigger, daemon=True).start()\n"
+        "try:\n"
+        "    cli_run._write_output(sys.stderr, 'X' * (2 * 1024 * 1024), sigterm=sigterm)\n"
+        "except cli_run._TerminatedError:\n"
+        "    logging.warning('teardown after stall')\n"
+        "    sys.exit(130)\n"
+        "sys.exit(1)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
     try:
         t0 = time.monotonic()
-        with pytest.raises(cli_run._TerminatedError):
-            cli_run._write_output(cast(Any, stalled_stream), "payload", sigterm=sigterm)
-        assert time.monotonic() - t0 < 1.5
-        # Stream was detached from sys.stdout to prevent exit-time flush hangs.
-        assert sys.stdout is not stalled_stream
-        # Subsequent writes to the stalled stream fail fast with BrokenPipeError.
-        sigterm.terminated = False
-        with pytest.raises(BrokenPipeError):
-            cli_run._write_output(cast(Any, stalled_stream), "more", sigterm=sigterm)
+        rc = proc.wait(timeout=5.0)
+        assert rc == 130, f"expected clean exit 130, got {rc}"
+        assert time.monotonic() - t0 < 3.0
     finally:
-        release.set()
-        t.join(timeout=2.0)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()

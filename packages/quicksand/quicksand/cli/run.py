@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import hashlib
 import io
+import logging
 import math
 import os
 import queue
@@ -836,12 +837,17 @@ def _write_stream_direct(stream: TextIO, text: str) -> None:
 
 
 class _WinPipeWriter:
-    """Offload redirected stream writes on Windows so Ctrl+C wakes the main thread."""
+    """Offload redirected fd writes on Windows so Ctrl+C wakes the main thread.
+
+    Writes directly with ``os.write(fd, ...)`` rather than ``BufferedWriter`` so
+    a stalled daemon thread never holds the ``BufferedWriter`` lock, avoiding
+    ``logging.shutdown()`` hangs and CPython ``_enter_buffered_busy`` aborts at exit.
+    """
 
     def __init__(self) -> None:
-        self._queue: queue.Queue[
-            tuple[TextIO, str, threading.Event, list[BaseException]] | None
-        ] = queue.Queue()
+        self._queue: queue.Queue[tuple[int, bytes, threading.Event, list[BaseException]] | None] = (
+            queue.Queue()
+        )
         self._stalled = False
         self._thread = threading.Thread(
             target=self._run,
@@ -855,22 +861,31 @@ class _WinPipeWriter:
             item = self._queue.get()
             if item is None:
                 return
-            stream, text, done, err = item
+            fd, data, done, err = item
             try:
-                _write_stream_direct(stream, text)
+                view = memoryview(data)
+                offset = 0
+                while offset < len(view):
+                    written = os.write(fd, view[offset:])
+                    if written <= 0:
+                        raise BrokenPipeError("Short write to output pipe")
+                    offset += written
             except BaseException as exc:
                 err.append(exc)
             finally:
-                stream = None  # type: ignore[assignment]
-                item = None
                 done.set()
 
     def write(self, stream: TextIO, text: str, *, sigterm: _SigtermState | None = None) -> None:
         if self._stalled:
             raise BrokenPipeError("Output pipe stalled after interrupt")
+        stream.flush()
+        fd = stream.fileno()
+        data = text.encode("utf-8", errors="replace")
+        if not data:
+            return
         done = threading.Event()
         err: list[BaseException] = []
-        self._queue.put((stream, text, done, err))
+        self._queue.put((fd, data, done, err))
         try:
             while not done.wait(0.05):
                 if sigterm is not None and sigterm.terminated:
@@ -916,11 +931,20 @@ def _get_win_pipe_writer(stream: TextIO) -> _WinPipeWriter | None:
 
 
 def _detach_stalled_win_stream(stream: TextIO) -> None:
-    """Avoid UCRT fd-lock deadlocks at interpreter exit after an interrupted Windows pipe write."""
+    """Redirect Python stdio and logging handlers away from a stalled Windows pipe."""
+    sink = io.StringIO()
     if stream is sys.stdout:
-        sys.stdout = io.StringIO()
+        sys.stdout = sink
     elif stream is sys.stderr:
-        sys.stderr = io.StringIO()
+        sys.stderr = sink
+    loggers: list[logging.Logger] = [logging.root]
+    for obj in list(logging.Logger.manager.loggerDict.values()):
+        if isinstance(obj, logging.Logger):
+            loggers.append(obj)
+    for logger in loggers:
+        for handler in list(logger.handlers):
+            if isinstance(handler, logging.StreamHandler) and handler.stream is stream:
+                handler.stream = sink
 
 
 def _write_output(
