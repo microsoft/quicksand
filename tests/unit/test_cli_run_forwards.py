@@ -492,7 +492,7 @@ def test_interactive_shell_does_not_duplicate_streamed_stderr(monkeypatch, capsy
     assert captured.err == "boom\n"
 
 
-@pytest.mark.parametrize("bad_timeout", ["0", "-5", "nan", "inf"])
+@pytest.mark.parametrize("bad_timeout", ["0", "-5", "nan", "inf", "1e20"])
 def test_cmd_async_rejects_invalid_timeout(bad_timeout, capsys):
     parser = argparse.ArgumentParser()
     _add_arguments(parser)
@@ -607,13 +607,33 @@ def test_iter_piped_stdin_open_pipe_exits_cleanly_without_abort():
             proc.stderr.close()
 
 
+def test_parser_preserves_post_image_options_without_command():
+    parser = argparse.ArgumentParser()
+    _add_arguments(parser)
+
+    args = parser.parse_args(["ubuntu:24.04", "--egress", "public"])
+    assert args.image == "ubuntu:24.04"
+    assert args.egress == ["public"]
+    assert args.command_args == []
+
+    args2 = parser.parse_args(["-p", "8080:80", "ubuntu:24.04", "--ingress", "127.0.0.1/32"])
+    assert args2.image == "ubuntu:24.04"
+    assert args2.port == ["8080:80"]
+    assert args2.ingress == ["127.0.0.1/32"]
+    assert args2.command_args == []
+
+    args3 = parser.parse_args(["-e", "A=1", "alpine:3.23", "-e", "B=2"])
+    assert args3.image == "alpine:3.23"
+    assert args3.env == ["A=1", "B=2"]
+    assert args3.command_args == []
+
+
 @pytest.mark.parametrize(
     "argv",
     [
-        ["ubuntu:24.04", "--egress", "public"],
-        ["-p", "8080:80", "ubuntu:24.04", "--ingress", "127.0.0.1/32"],
+        ["ubuntu:24.04", "--egress", "public", "echo", "hi"],
         ["alpine:3.23", "-e", "A=1", "env"],
-        ["alpine:3.23", "-h"],
+        ["alpine:3.23", "--unknown-flag"],
     ],
 )
 def test_parser_rejects_option_after_image_without_separator(argv, capsys):
@@ -661,15 +681,8 @@ def test_run_command_writes_utf8_bytes_to_buffer_without_crlf_or_locale_error(mo
     assert buf.getvalue() == "ok ✓\nline2".encode()
 
 
-def test_run_command_skips_piped_stdin_when_agent_lacks_stdin_support(monkeypatch):
-    reader_called = False
-
-    def fail_if_called():
-        nonlocal reader_called
-        reader_called = True
-        raise AssertionError("_piped_stdin should not run when supports_stdin is False")
-
-    monkeypatch.setattr("quicksand.cli.run._piped_stdin", fail_if_called)
+def test_run_command_legacy_agent_skips_devnull_but_passes_real_pipe(monkeypatch):
+    import os
 
     seen_stdin: list[object] = []
 
@@ -678,12 +691,138 @@ def test_run_command_skips_piped_stdin_when_agent_lacks_stdin_support(monkeypatc
 
         async def execute(self, command, *, stdin=None, **kwargs):
             seen_stdin.append(stdin)
+            if stdin is not None and hasattr(stdin, "aclose"):
+                await stdin.aclose()
             return ExecuteResult(stdout="", stderr="", exit_code=0)
 
-    rc = asyncio.run(_run_command(LegacySandbox(), ["echo", "hi"]))
-    assert rc == 0
+    # 1. /dev/null stdin (CI, subprocess.DEVNULL) -> stdin=None so legacy agent runs
+    with open(os.devnull, "rb") as devnull_bin:
+        monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False, buffer=devnull_bin))
+        rc = asyncio.run(_run_command(LegacySandbox(), ["echo", "hi"]))
+        assert rc == 0
     assert seen_stdin == [None]
-    assert not reader_called
+
+    # 2. Real piped stdin -> async iterator passed through so core reports STDIN_UNSUPPORTED
+    seen_stdin.clear()
+    monkeypatch.setattr(
+        sys, "stdin", SimpleNamespace(isatty=lambda: False, buffer=io.BytesIO(b"payload"))
+    )
+    rc = asyncio.run(_run_command(LegacySandbox(), ["cat"]))
+    assert rc == 0
+    assert seen_stdin[0] is not None
+
+
+def test_interactive_shell_uses_empty_stdin_when_agent_supports_stdin(monkeypatch):
+    inputs = iter(["echo hi", "exit"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs))
+
+    seen_stdin: list[object] = []
+
+    class ModernSandbox:
+        _agent_client = SimpleNamespace(supports_stdin=True)
+
+        async def execute(self, command, *, stdin=None, **kwargs):
+            seen_stdin.append(stdin)
+            return ExecuteResult(stdout="", stderr="", exit_code=0)
+
+    asyncio.run(_run_interactive_shell(ModernSandbox()))
+    assert seen_stdin == [b""]
+
+
+def test_run_command_broken_pipe_exits_quietly_and_stops_sandbox(monkeypatch, capsys):
+    stopped = False
+
+    class BrokenStdout:
+        def write(self, _text: str) -> int:
+            raise BrokenPipeError
+
+        def flush(self) -> None:
+            pass
+
+    class FakeSandbox:
+        def __init__(self, **kwargs):
+            pass
+
+        async def start(self):
+            pass
+
+        async def execute(self, command, *, on_stdout=None, **kwargs):
+            if on_stdout:
+                on_stdout("line 0\n")
+            return ExecuteResult(stdout="", stderr="", exit_code=0)
+
+        async def stop(self):
+            nonlocal stopped
+            stopped = True
+
+    monkeypatch.setattr("quicksand_core.Sandbox", FakeSandbox)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(sys, "stdout", BrokenStdout())
+
+    parser = argparse.ArgumentParser()
+    _add_arguments(parser)
+    args = parser.parse_args(["alpine:3.23", "seq", "100000"])
+    rc = cmd(args)
+    assert rc == 141
+    assert stopped
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGPIPE pipeline test")
+def test_run_command_broken_pipe_subprocess_has_no_traceback():
+    import os
+    import subprocess
+
+    repo_root = Path(__file__).parents[2]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [
+            str(repo_root / "packages" / "quicksand"),
+            str(repo_root / "packages" / "quicksand-core"),
+        ]
+    )
+    script = (
+        "import argparse, sys\n"
+        "from quicksand.cli.run import _add_arguments, cmd\n"
+        "from quicksand_core._types import ExecuteResult\n"
+        "import quicksand_core\n"
+        "class FakeSB:\n"
+        "    def __init__(self, **kw): pass\n"
+        "    async def start(self): pass\n"
+        "    async def stop(self): pass\n"
+        "    async def execute(self, command, *, on_stdout=None, **kw):\n"
+        "        for i in range(100000):\n"
+        "            if on_stdout:\n"
+        "                on_stdout(f'line {i}\\n')\n"
+        "        return ExecuteResult(stdout='', stderr='', exit_code=0)\n"
+        "quicksand_core.Sandbox = FakeSB\n"
+        "p = argparse.ArgumentParser()\n"
+        "_add_arguments(p)\n"
+        "sys.exit(cmd(p.parse_args(['alpine:3.23', 'seq', '100000'])))\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+    try:
+        first_line = proc.stdout.readline()
+        assert first_line == b"line 0\n"
+        # Close downstream reader early, just like `| head -1`.
+        proc.stdout.close()
+        rc = proc.wait(timeout=5.0)
+        err = proc.stderr.read().decode("utf-8", errors="replace")
+        assert rc == 141, f"expected 141, got {rc}; stderr={err!r}"
+        assert err == "", f"expected clean stderr on broken pipe, got {err!r}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stderr.close()
 
 
 def test_run_command_prints_transport_error_after_streamed_stderr(capsys):

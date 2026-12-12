@@ -24,6 +24,8 @@ if TYPE_CHECKING:
 GLOBAL_SAVES_DIR = Path.home() / ".quicksand" / "sandboxes"
 _STDIN_CHUNK_SIZE = 65536
 _CLI_DEFAULT_TIMEOUT = 86400.0  # 24h ceiling so CLI commands aren't cut off at 30s
+_CLI_MAX_TIMEOUT = 31_536_000.0  # 1 year ceiling; keeps guest Duration/Instant safe
+_BROKEN_PIPE_EXIT_CODE = 128 + getattr(signal, "SIGPIPE", 13)
 _AUTO_STDIN: Any = object()
 
 
@@ -186,6 +188,7 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
 
     def _parse_known_args(args=None, namespace=None):
         raw = list(sys.argv[1:] if args is None else args)
+        orig_ns_vars = dict(vars(namespace)) if namespace is not None else None
         ns, extras = orig_parse_known_args(args, namespace)
         cmd = list(ns.command_args or [])
         explicit = False
@@ -197,6 +200,27 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         ns.command_args = cmd
         ns._command_explicit = explicit
         if cmd and cmd[0].startswith("-") and not explicit:
+            # Preserve pre-COMMAND backwards compatibility for options-only
+            # invocations like `quicksand run ubuntu:24.04 --egress public`.
+            img_idx = len(raw) - len(cmd) - 1
+            if img_idx >= 0:
+                pre = raw[:img_idx]
+                if pre and pre[-1] == "--":
+                    pre = pre[:-1]
+                re_args = [*pre, *cmd, "--", raw[img_idx]]
+                re_ns_base = (
+                    argparse.Namespace(**orig_ns_vars)
+                    if orig_ns_vars is not None
+                    else argparse.Namespace()
+                )
+                re_ns, re_extras = orig_parse_known_args(re_args, re_ns_base)
+                if not re_extras and not re_ns.command_args and re_ns.image == ns.image:
+                    re_ns._command_explicit = False
+                    if namespace is not None:
+                        vars(namespace).clear()
+                        vars(namespace).update(vars(re_ns))
+                        return namespace, extras
+                    return re_ns, extras
             parser.error(
                 f"option {cmd[0]!r} must appear before IMAGE "
                 "(or pass '--' before a command starting with '-')"
@@ -356,7 +380,19 @@ def _normalize_command_args(raw: list[str] | None) -> list[str]:
     return args
 
 
-def _piped_stdin() -> AsyncIterator[bytes] | None:
+def _is_devnull(stream: BinaryIO) -> bool:
+    """Return True if *stream* refers to the OS null device (e.g. ``/dev/null``)."""
+    try:
+        fd = stream.fileno()
+        if fd < 0:
+            return False
+        with open(os.devnull, "rb") as devnull:
+            return os.path.sameopenfile(fd, devnull.fileno())
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        return False
+
+
+def _piped_stdin(*, skip_devnull: bool = False) -> AsyncIterator[bytes] | None:
     """Return an async byte iterator for ``sys.stdin`` when stdin is piped."""
     stdin = sys.stdin
     if stdin is None:
@@ -368,6 +404,8 @@ def _piped_stdin() -> AsyncIterator[bytes] | None:
         return None
     stream = getattr(stdin, "buffer", None)
     if stream is None:
+        return None
+    if skip_devnull and _is_devnull(stream):
         return None
     return _iter_piped_stdin(stream)
 
@@ -440,6 +478,20 @@ async def _iter_piped_stdin(stream: BinaryIO) -> AsyncGenerator[bytes, None]:
         stop.set()
 
 
+def _silence_broken_stdout() -> None:
+    """Point fd 1 at ``os.devnull`` so exit-time stdout flushes stay quiet."""
+    if sys.stdout is not sys.__stdout__:
+        return
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        pass
+
+
 def cmd(args: argparse.Namespace) -> int:
     """Run a command or interactive shell in a sandbox."""
     try:
@@ -447,6 +499,9 @@ def cmd(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)
         return 130
+    except BrokenPipeError:
+        _silence_broken_stdout()
+        return _BROKEN_PIPE_EXIT_CODE
 
 
 async def _cmd_async(args: argparse.Namespace) -> int:
@@ -480,9 +535,10 @@ async def _cmd_async(args: argparse.Namespace) -> int:
     # Validate command timeout
     timeout = _CLI_DEFAULT_TIMEOUT
     if args.timeout is not None:
-        if not math.isfinite(args.timeout) or args.timeout <= 0:
+        if not math.isfinite(args.timeout) or args.timeout <= 0 or args.timeout > _CLI_MAX_TIMEOUT:
             print(
-                f"Invalid --timeout value: {args.timeout} (must be a finite positive number)",
+                f"Invalid --timeout value: {args.timeout} "
+                f"(must be a finite number between 0 and {int(_CLI_MAX_TIMEOUT)})",
                 file=sys.stderr,
             )
             return 1
@@ -663,12 +719,9 @@ async def _run_command(
     """Execute a single command in the sandbox and return its exit code."""
     supports_stdin = getattr(getattr(sb, "_agent_client", None), "supports_stdin", None)
     if stdin is _AUTO_STDIN:
-        if supports_stdin is False:
-            stdin = None
-        else:
-            stdin = _piped_stdin()
-            if stdin is None and supports_stdin is True:
-                stdin = b""
+        stdin = _piped_stdin(skip_devnull=(supports_stdin is False))
+        if stdin is None and supports_stdin is True:
+            stdin = b""
     elif stdin is None and supports_stdin is True:
         # When stdin is a TTY (stdin=None), prefer the chunk-streaming stdin_streaming
         # path with immediate EOF so stdout/stderr preserve exact newlines and UTF-8
@@ -690,23 +743,27 @@ async def _run_command(
             stderr_hash.update(chunk.encode("utf-8", errors="replace"))
         _write_output(sys.stderr, chunk)
 
-    result = await sb.execute(
-        command,
-        timeout=timeout,
-        cwd=cwd,
-        user=user,
-        env=env,
-        stdin=stdin,
-        on_stdout=_on_stdout,
-        on_stderr=_on_stderr,
-    )
-    _emit_unstreamed_stderr(
-        result.stderr,
-        exit_code=result.exit_code,
-        saw_stderr=saw_stderr,
-        streamed_digest=stderr_hash.digest(),
-        ended_with_newline=ended_with_newline,
-    )
+    try:
+        result = await sb.execute(
+            command,
+            timeout=timeout,
+            cwd=cwd,
+            user=user,
+            env=env,
+            stdin=stdin,
+            on_stdout=_on_stdout,
+            on_stderr=_on_stderr,
+        )
+        _emit_unstreamed_stderr(
+            result.stderr,
+            exit_code=result.exit_code,
+            saw_stderr=saw_stderr,
+            streamed_digest=stderr_hash.digest(),
+            ended_with_newline=ended_with_newline,
+        )
+    except BrokenPipeError:
+        _silence_broken_stdout()
+        return _BROKEN_PIPE_EXIT_CODE
     return result.exit_code if result.exit_code >= 0 else 1
 
 
@@ -718,8 +775,11 @@ async def _run_interactive_command(
     user: str | None = None,
     env: dict[str, str] | None = None,
     timeout: float = _CLI_DEFAULT_TIMEOUT,
-) -> None:
-    """Execute one command entered in the interactive shell."""
+) -> bool:
+    """Execute one command entered in the interactive shell.
+
+    Returns False if the output pipe closed (BrokenPipeError).
+    """
     saw_stderr = False
     ended_with_newline = True
     stderr_hash = hashlib.sha256()
@@ -735,22 +795,30 @@ async def _run_interactive_command(
             stderr_hash.update(chunk.encode("utf-8", errors="replace"))
         _write_output(sys.stderr, chunk)
 
-    result = await sb.execute(
-        command,
-        timeout=timeout,
-        cwd=cwd,
-        user=user,
-        env=env,
-        on_stdout=_on_stdout,
-        on_stderr=_on_stderr,
-    )
-    _emit_unstreamed_stderr(
-        result.stderr,
-        exit_code=result.exit_code,
-        saw_stderr=saw_stderr,
-        streamed_digest=stderr_hash.digest(),
-        ended_with_newline=ended_with_newline,
-    )
+    execute_kwargs: dict[str, Any] = {
+        "timeout": timeout,
+        "cwd": cwd,
+        "user": user,
+        "env": env,
+        "on_stdout": _on_stdout,
+        "on_stderr": _on_stderr,
+    }
+    if getattr(getattr(sb, "_agent_client", None), "supports_stdin", None) is True:
+        execute_kwargs["stdin"] = b""
+
+    try:
+        result = await sb.execute(command, **execute_kwargs)
+        _emit_unstreamed_stderr(
+            result.stderr,
+            exit_code=result.exit_code,
+            saw_stderr=saw_stderr,
+            streamed_digest=stderr_hash.digest(),
+            ended_with_newline=ended_with_newline,
+        )
+    except BrokenPipeError:
+        _silence_broken_stdout()
+        return False
+    return True
 
 
 async def _run_interactive_shell(
@@ -781,11 +849,12 @@ async def _run_interactive_shell(
         if command.strip() in ("exit", "quit"):
             break
 
-        await _run_interactive_command(
+        if not await _run_interactive_command(
             sb,
             command,
             cwd=cwd,
             user=user,
             env=env,
             timeout=timeout,
-        )
+        ):
+            break
