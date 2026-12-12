@@ -1,6 +1,6 @@
 # Creating Images
 
-This guide covers publishing image packages to PyPI. To run an existing registry image you don't need one: pass it straight to `Sandbox(image="python:3.12-slim")`. See [Distributing Environments with Your Python Package](../user-guide/docker-images.md#distributing-environments-with-your-python-package) to decide.
+This guide covers publishing image packages to PyPI. To run an existing registry image you don't need one: pass it straight to `Sandbox(image="python:3.12-slim")`. See [Distributing Images with Your Python Package](../user-guide/docker-images.md#distributing-images-with-your-python-package) to decide.
 
 Quicksand ships two kinds of image packages under `packages/contrib/`:
 

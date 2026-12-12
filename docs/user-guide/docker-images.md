@@ -126,9 +126,9 @@ quicksand run my-app
 
 Local images are stored in `~/.quicksand/images/<name>/` (or `<workspace>/.quicksand/images/<name>/` with `--workspace`). List or remove them with `quicksand list` and `quicksand clean <name>`.
 
-## Distributing Environments with Your Python Package
+## Distributing Images with Your Python Package
 
-When you are building a Python tool, library, or AI agent that depends on a Linux environment, Quicksand supports three distribution patterns so your end users never have to install Docker:
+When you are building a Python tool, library, or AI agent that depends on a container image, Quicksand supports three distribution patterns so your end users never have to install Docker:
 
 1. **Pull an OCI image on demand (default).** Depend on `quick-sandbox` and pass a registry reference to `Sandbox(image=...)`. Works with any public or private registry and avoids PyPI's 100 MB wheel limit (up to 16 GiB uncompressed). Pin a manifest digest (`@sha256:...`) for deterministic runs and offline reuse after first pull.
 2. **Ship a thin wrapper wheel pinned to your OCI image.** Publish a small pure-Python package exporting a `Sandbox` subclass pinned to your multi-arch OCI tag (the same pattern used by `quicksand-agent` and `quicksand-ubuntu-desktop`). Your users install a normal Python package and get a versioned Python API without the 100 MB PyPI wheel ceiling.

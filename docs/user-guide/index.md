@@ -4,7 +4,7 @@ Quicksand lets you run any Docker or OCI container image from Python without req
 
 ## Why Quicksand?
 
-- **Ship container-backed Python tools with zero host setup.** Pull any Docker or OCI image on demand, or package a custom environment as a PyPI wheel for offline boot and lockfile pinning.
+- **Ship container-backed Python tools with zero host setup.** Pull any Docker or OCI image on demand, or package a custom image as a PyPI wheel for offline boot and lockfile pinning.
 - **Sandbox AI agents locally with real VMs.** Ship hypervisor isolation directly inside your agent package, with default-deny networking, domain allowlists, host-service forwarding, checkpoint/revert, multiple Linux users, and optional desktop control.
 
 ## Key capabilities

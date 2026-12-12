@@ -25,7 +25,7 @@ async with Sandbox(image="python:3.12-slim") as sb:
 
 ## Why Quicksand?
 
-- **Ship container-backed Python tools with zero host setup:** Pull any Docker or OCI image on demand, or distribute a custom environment as a PyPI wheel for offline boot and lockfile pinning.
+- **Ship container-backed Python tools with zero host setup:** Pull any Docker or OCI image on demand, or distribute a custom image as a PyPI wheel for offline boot and lockfile pinning.
 - **Sandbox AI agents locally with real VMs:** Ship hypervisor isolation directly inside your agent package. Sandboxes start offline by default and support domain allowlists, host-service forwarding, fast checkpoint/revert, multiple Linux users, and optional desktop control.
 
 ## 🤝 Notable Projects
