@@ -671,19 +671,79 @@ class _NonBlockingStreamHandler(logging.Handler):
         )
         self._thread.start()
 
+    def _wait_for_write(self, deadline: float) -> bool:
+        """Wait briefly for stderr to accept bytes; return False if aborted or timed out."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or self._aborted:
+            return False
+        if self._fd is not None and sys.platform != "win32":
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(self._fd, selectors.EVENT_WRITE)
+                    while not self._aborted:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return False
+                        if selector.select(timeout=min(0.01, remaining)):
+                            return not self._aborted
+                return False
+            except (OSError, ValueError):
+                pass
+        with self._cond:
+            if self._aborted:
+                return False
+            self._cond.wait(min(0.01, remaining))
+            return not self._aborted
+
     def _write_text(self, text: str) -> None:
+        deadline = time.monotonic() + 0.05
         if self._fd is not None:
             data = text.encode("utf-8", errors="replace")
             view = memoryview(data)
             offset = 0
             while offset < len(view):
-                written = os.write(self._fd, view[offset:])
+                if self._aborted:
+                    return
+                try:
+                    written = os.write(self._fd, view[offset:])
+                except BlockingIOError as exc:
+                    written = getattr(exc, "characters_written", 0) or 0
+                    if written > 0:
+                        offset += written
+                    if offset < len(view) and not self._wait_for_write(deadline):
+                        raise
+                    continue
                 if written <= 0:
                     raise BrokenPipeError("short write")
                 offset += written
             return
-        self._stream.write(text)
-        self._stream.flush()
+        offset = 0
+        while offset < len(text):
+            if self._aborted:
+                return
+            try:
+                written = self._stream.write(text[offset:])
+            except BlockingIOError as exc:
+                written = getattr(exc, "characters_written", 0) or 0
+                if written > 0:
+                    offset += written
+                if offset < len(text) and not self._wait_for_write(deadline):
+                    raise
+                continue
+            if written is None:
+                break
+            if written == 0:
+                if not self._wait_for_write(deadline):
+                    raise BlockingIOError("stderr stream did not accept bytes")
+                continue
+            offset += written
+        while not self._aborted:
+            try:
+                self._stream.flush()
+                return
+            except BlockingIOError:
+                if not self._wait_for_write(deadline):
+                    raise
 
     def _run(self) -> None:
         while True:
@@ -705,9 +765,19 @@ class _NonBlockingStreamHandler(logging.Handler):
                     dropped = self._dropped
                     self._dropped = 0
                 if dropped:
-                    self._write_text(
+                    notice = (
                         f"quicksand: [{dropped} log record(s) dropped due to full stderr pipe]\n"
                     )
+                    try:
+                        self._write_text(notice)
+                    except BlockingIOError:
+                        with self._cond:
+                            self._dropped += dropped
+                            self._stalled = True
+            except BlockingIOError:
+                with self._cond:
+                    self._dropped += 1
+                    self._stalled = True
             except OSError:
                 with self._cond:
                     self._aborted = True
@@ -1191,9 +1261,9 @@ class _WinPipeWriter:
     """
 
     def __init__(self) -> None:
-        self._queue: queue.Queue[tuple[int, bytes, threading.Event, list[BaseException]] | None] = (
-            queue.Queue()
-        )
+        self._queue: queue.Queue[
+            tuple[int, bytes, threading.Event, threading.Event, list[BaseException]] | None
+        ] = queue.Queue()
         self._stalled = False
         self._thread = threading.Thread(
             target=self._run,
@@ -1207,12 +1277,22 @@ class _WinPipeWriter:
             item = self._queue.get()
             if item is None:
                 return
-            fd, data, done, err = item
+            fd, data, done, cancel, err = item
             try:
                 view = memoryview(data)
                 offset = 0
                 while offset < len(view):
-                    written = os.write(fd, view[offset:])
+                    if cancel.is_set():
+                        break
+                    try:
+                        written = os.write(fd, view[offset:])
+                    except BlockingIOError as exc:
+                        written = getattr(exc, "characters_written", 0) or 0
+                        if written > 0:
+                            offset += written
+                        if offset < len(view) and cancel.wait(0.01):
+                            break
+                        continue
                     if written <= 0:
                         raise BrokenPipeError("Short write to output pipe")
                     offset += written
@@ -1224,21 +1304,24 @@ class _WinPipeWriter:
     def write(self, stream: TextIO, text: str, *, sigterm: _SigtermState | None = None) -> None:
         if self._stalled:
             raise BrokenPipeError("Output pipe stalled after interrupt")
-        stream.flush()
+        _flush_with_retry(stream, sigterm=sigterm)
         fd = stream.fileno()
         data = text.encode("utf-8", errors="replace")
         if not data:
             return
         done = threading.Event()
+        cancel = threading.Event()
         err: list[BaseException] = []
-        self._queue.put((fd, data, done, err))
+        self._queue.put((fd, data, done, cancel, err))
         try:
             while not done.wait(0.05):
                 if sigterm is not None and sigterm.terminated:
                     self._stalled = True
+                    cancel.set()
                     raise _TerminatedError
         except KeyboardInterrupt:
             self._stalled = True
+            cancel.set()
             raise
         if err:
             raise err[0]

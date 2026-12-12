@@ -1936,6 +1936,8 @@ def test_nonblocking_cli_log_handler_does_not_block_on_full_pipe(tmp_path):
 
 def test_write_stream_direct_handles_partial_and_blocking_writes() -> None:
     """_write_stream_direct completes partial writes, EAGAIN None, and BlockingIOError."""
+    from typing import Any, cast
+
     from quicksand.cli import run as cli_run
 
     class _FlakyRaw(io.RawIOBase):
@@ -1946,8 +1948,8 @@ def test_write_stream_direct_handles_partial_and_blocking_writes() -> None:
         def writable(self) -> bool:
             return True
 
-        def write(self, b: object) -> int | None:
-            data = bytes(memoryview(b))  # type: ignore[arg-type]
+        def write(self, b: Any) -> int | None:
+            data = bytes(memoryview(b))
             self.calls += 1
             if self.calls == 1:
                 return None
@@ -1961,9 +1963,115 @@ def test_write_stream_direct_handles_partial_and_blocking_writes() -> None:
             return len(data)
 
     raw = _FlakyRaw()
-    wrapper = io.TextIOWrapper(raw, encoding="utf-8", line_buffering=False, write_through=True)
+    wrapper = io.TextIOWrapper(
+        cast(Any, raw), encoding="utf-8", line_buffering=False, write_through=True
+    )
     cli_run._write_stream_direct(wrapper, "hello nonblocking world!")
     assert bytes(raw.received) == b"hello nonblocking world!"
+
+
+def test_win_pipe_writer_retries_blocking_io_after_partial_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_WinPipeWriter retries from the current offset after partial write + BlockingIOError."""
+    from typing import Any, cast
+
+    from quicksand.cli import run as cli_run
+
+    received = bytearray()
+    calls = 0
+
+    def _fake_os_write(fd: int, data: Any) -> int:
+        nonlocal calls
+        assert fd == 42
+        chunk = bytes(data)
+        calls += 1
+        if calls == 1:
+            received.extend(chunk[:3])
+            return 3
+        if calls == 2:
+            raise BlockingIOError(0, "would block")
+        received.extend(chunk)
+        return len(chunk)
+
+    class _FakeStream:
+        def flush(self) -> None:
+            pass
+
+        def fileno(self) -> int:
+            return 42
+
+    monkeypatch.setattr(cli_run.os, "write", _fake_os_write)
+    writer = cli_run._WinPipeWriter()
+    try:
+        writer.write(cast(Any, _FakeStream()), "hello windows pipe!")
+        assert bytes(received) == b"hello windows pipe!"
+        assert calls == 3
+    finally:
+        writer._queue.put(None)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX O_NONBLOCK pipe semantics")
+def test_nonblocking_log_handler_recovers_after_temporary_backpressure() -> None:
+    """Temporary BlockingIOError on a full nonblocking stderr pipe must not disable logging."""
+    import logging
+    import os
+
+    from quicksand.cli import run as cli_run
+
+    r_fd, w_fd = os.pipe()
+    os.set_blocking(w_fd, False)
+    os.set_blocking(r_fd, False)
+    w_stream = os.fdopen(w_fd, "w", encoding="utf-8")
+    handler = cli_run._NonBlockingStreamHandler(w_stream, maxsize=4)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    logger = logging.getLogger("quicksand.test.backpressure_recovery")
+    logger.handlers.clear()
+    logger.propagate = False
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        # Fill the nonblocking pipe completely before emitting a log record.
+        filler = b"X" * 4096
+        while True:
+            try:
+                os.write(w_fd, filler)
+            except BlockingIOError:
+                break
+
+        logger.warning("dropped-during-backpressure")
+        handler.flush(timeout=1.0)
+        assert not handler._aborted
+
+        # Drain the pipe and confirm subsequent warnings still come through.
+        while True:
+            try:
+                if not os.read(r_fd, 65536):
+                    break
+            except BlockingIOError:
+                break
+
+        logger.warning("recovered-after-drain")
+        handler.flush(timeout=1.0)
+        handler.close()
+        w_stream.close()
+
+        chunks: list[bytes] = []
+        while True:
+            try:
+                data = os.read(r_fd, 65536)
+                if not data:
+                    break
+                chunks.append(data)
+            except BlockingIOError:
+                break
+        output = b"".join(chunks).decode("utf-8", errors="replace")
+        assert "recovered-after-drain\n" in output
+    finally:
+        logger.removeHandler(handler)
+        if not w_stream.closed:
+            w_stream.close()
+        os.close(r_fd)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX O_NONBLOCK pipe semantics")
