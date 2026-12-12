@@ -338,11 +338,11 @@ def _piped_stdin() -> AsyncIterator[bytes] | None:
 async def _iter_piped_stdin(stream: BinaryIO) -> AsyncGenerator[bytes, None]:
     """Stream chunks from *stream* via a daemon reader so cancellation never blocks."""
     loop = asyncio.get_running_loop()
-    queue: asyncio.Queue[bytes | BaseException | None] = asyncio.Queue(maxsize=8)
+    queue: asyncio.Queue[bytes | Exception | None] = asyncio.Queue(maxsize=8)
     stop = threading.Event()
     read_fn = getattr(stream, "read1", None) or stream.read
 
-    def _enqueue(item: bytes | BaseException | None) -> None:
+    def _enqueue(item: bytes | Exception | None) -> None:
         if stop.is_set() or loop.is_closed():
             return
         fut = asyncio.run_coroutine_threadsafe(queue.put(item), loop)
@@ -363,7 +363,7 @@ async def _iter_piped_stdin(stream: BinaryIO) -> AsyncGenerator[bytes, None]:
                 if not chunk:
                     break
                 _enqueue(chunk)
-        except BaseException as exc:
+        except Exception as exc:
             _enqueue(exc)
         finally:
             _enqueue(None)
@@ -374,7 +374,7 @@ async def _iter_piped_stdin(stream: BinaryIO) -> AsyncGenerator[bytes, None]:
             item = await queue.get()
             if item is None:
                 break
-            if isinstance(item, BaseException):
+            if isinstance(item, Exception):
                 raise item
             yield item
     finally:
