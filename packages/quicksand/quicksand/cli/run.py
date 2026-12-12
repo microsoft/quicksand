@@ -931,11 +931,21 @@ def _get_win_pipe_writer(stream: TextIO) -> _WinPipeWriter | None:
 
 
 def _detach_stalled_win_stream(stream: TextIO) -> None:
-    """Redirect Python stdio and logging handlers away from a stalled Windows pipe."""
+    """Redirect non-TTY Python stdio and logging handlers away from a stalled Windows pipe."""
     sink = io.StringIO()
-    if stream is sys.stdout:
+    detached: set[int] = {id(stream)}
+    for cand in (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__):
+        if cand is None:
+            continue
+        if cand is stream or _should_use_win_pipe_writer(cand):
+            detached.add(id(cand))
+    with _WIN_PIPE_WRITERS_LOCK:
+        for tracked_stream, writer in list(_WIN_PIPE_WRITERS.items()):
+            if id(tracked_stream) in detached:
+                writer._stalled = True
+    if sys.stdout is not None and id(sys.stdout) in detached:
         sys.stdout = sink
-    elif stream is sys.stderr:
+    if sys.stderr is not None and id(sys.stderr) in detached:
         sys.stderr = sink
     loggers: list[logging.Logger] = [logging.root]
     for obj in list(logging.Logger.manager.loggerDict.values()):
@@ -943,7 +953,7 @@ def _detach_stalled_win_stream(stream: TextIO) -> None:
             loggers.append(obj)
     for logger in loggers:
         for handler in list(logger.handlers):
-            if isinstance(handler, logging.StreamHandler) and handler.stream is stream:
+            if isinstance(handler, logging.StreamHandler) and id(handler.stream) in detached:
                 handler.stream = sink
 
 
@@ -1016,11 +1026,23 @@ def _emit_unstreamed_stderr(
         _write_output(sys.stderr, "\n", sigterm=sigterm)
 
 
+def _is_interactive_tty_pair() -> bool:
+    try:
+        return bool(sys.stdin.isatty() and sys.stdout.isatty())
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
 def _read_prompt(prompt: str = "$ ", *, sigterm: _SigtermState | None = None) -> str:
     """Read a prompt line with SIGINT/SIGTERM interrupting input() under asyncio.run."""
     if sigterm is not None and sigterm.terminated:
         sigterm.cancel_pending()
         raise _TerminatedError
+    use_tty_prompt = _is_interactive_tty_pair()
+    if not use_tty_prompt and prompt:
+        # Write prompt via _write_output so CPython's input(prompt) flush
+        # cannot swallow _TerminatedError on a full redirected stdout pipe.
+        _write_output(sys.stdout, prompt, sigterm=sigterm)
     is_main = threading.current_thread() is threading.main_thread()
     prev_int = signal.getsignal(signal.SIGINT) if is_main else None
     if is_main:
@@ -1031,7 +1053,7 @@ def _read_prompt(prompt: str = "$ ", *, sigterm: _SigtermState | None = None) ->
             if sigterm.terminated:
                 sigterm.cancel_pending()
                 raise _TerminatedError
-        return input(prompt)
+        return input(prompt) if use_tty_prompt else input()
     finally:
         if sigterm is not None:
             sigterm.in_prompt = False

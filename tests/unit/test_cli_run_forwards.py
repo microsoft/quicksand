@@ -1651,3 +1651,66 @@ def test_win_pipe_writer_unblocks_on_interrupt_and_exits_cleanly_with_logging():
             proc.stdout.close()
         if proc.stderr:
             proc.stderr.close()
+
+    # 3. Merged 2>&1 pipe: stdout stalls on full pipe, stderr shares the same full pipe,
+    #    and teardown logging on stderr still exits 130 without hanging.
+    script_merged = (
+        "import logging, sys, threading, time\n"
+        "from quicksand.cli import run as cli_run\n"
+        "sys.platform = 'win32'\n"
+        "logging.basicConfig(level=logging.INFO, stream=sys.stderr)\n"
+        "sigterm = cli_run._SigtermState()\n"
+        "def _trigger():\n"
+        "    time.sleep(0.15)\n"
+        "    sigterm.terminated = True\n"
+        "threading.Thread(target=_trigger, daemon=True).start()\n"
+        "try:\n"
+        "    cli_run._write_output(sys.stdout, 'X' * (2 * 1024 * 1024), sigterm=sigterm)\n"
+        "except cli_run._TerminatedError:\n"
+        "    logging.warning('teardown after merged 2>&1 stall')\n"
+        "    sys.exit(130)\n"
+        "sys.exit(1)\n"
+    )
+    proc_merged = subprocess.Popen(
+        [sys.executable, "-c", script_merged],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        env=env,
+    )
+    try:
+        t0 = time.monotonic()
+        rc = proc_merged.wait(timeout=5.0)
+        assert rc == 130, f"expected clean exit 130 on 2>&1 pipe, got {rc}"
+        assert time.monotonic() - t0 < 3.0
+    finally:
+        if proc_merged.poll() is None:
+            proc_merged.kill()
+            proc_merged.wait()
+        if proc_merged.stdout:
+            proc_merged.stdout.close()
+
+
+def test_read_prompt_propagates_sigterm_on_redirected_stdout(monkeypatch):
+    """Redirected prompt flush must propagate _TerminatedError rather than swallowing it."""
+    from quicksand.cli import run as cli_run
+
+    sigterm = cli_run._SigtermState()
+
+    class _RaisingStdout:
+        def isatty(self) -> bool:
+            return False
+
+        def write(self, _text: str) -> int:
+            return len(_text)
+
+        def flush(self) -> None:
+            sigterm.terminated = True
+            raise cli_run._TerminatedError
+
+    monkeypatch.setattr(sys, "stdout", _RaisingStdout())
+    monkeypatch.setattr(
+        "builtins.input", lambda *_a: (_ for _ in ()).throw(AssertionError("blocked"))
+    )
+    with pytest.raises(cli_run._TerminatedError):
+        cli_run._read_prompt("$ ", sigterm=sigterm)

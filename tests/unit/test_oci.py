@@ -1395,11 +1395,13 @@ class TestOciRegistryClientAndPull:
 def test_http2_pool_isolation_and_atomic_detach() -> None:
     """Cancellable requests stay exclusive within the pool's budget across all pool subclasses."""
     import threading
+    import time
     from typing import Any
 
     import httpcore
     from httpcore._sync.interfaces import ConnectionInterface
     from quicksand_core.qemu.oci import (
+        PullCancelledError,
         _cancellable_http,
         _CancellableHandleRequest,
         _detach_exclusive_connection,
@@ -1409,6 +1411,8 @@ def test_http2_pool_isolation_and_atomic_detach() -> None:
         def __init__(self, origin: httpcore.Origin) -> None:
             self._origin = origin
             self.idle = False
+            self.closed = False
+            self.close_thread_id: int | None = None
 
         def handle_request(self, request: httpcore.Request) -> httpcore.Response:
             raise AssertionError("unexpected handle_request")
@@ -1423,13 +1427,14 @@ def test_http2_pool_isolation_and_atomic_detach() -> None:
             return self.idle
 
         def is_closed(self) -> bool:
-            return False
+            return self.closed
 
         def has_expired(self) -> bool:
             return False
 
         def close(self) -> None:
-            pass
+            self.closed = True
+            self.close_thread_id = threading.get_ident()
 
         def info(self) -> str:
             return "fake-h2"
@@ -1523,3 +1528,48 @@ def test_http2_pool_isolation_and_atomic_detach() -> None:
                 client1.get("https://example.test/pull", timeout=httpx.Timeout(2.0, pool=0.0))
             assert len(pool1.created) == 1
             pool1._requests.clear()
+
+    # 4. Pre-headers abort detaches H2 connection and closes it on the request thread
+    #    even when handle_request raises without returning a Response (no fd leak).
+    started_h2 = threading.Event()
+    aborted_h2 = threading.Event()
+
+    class _AbortBeforeHeadersH2Conn(_FakeH2Conn):
+        def handle_request(self, request: httpcore.Request) -> httpcore.Response:
+            started_h2.set()
+            aborted_h2.wait(2.0)
+            raise httpcore.ReadError("aborted before response headers")
+
+    class _PreHeaderPool(_FakeSocksOrH2Pool):
+        def create_connection(self, origin: httpcore.Origin) -> Any:
+            conn = _AbortBeforeHeadersH2Conn(origin)
+            self.created.append(conn)
+            return conn
+
+    pool_pre = _PreHeaderPool(max_connections=2)
+    transport_pre = httpx.HTTPTransport()
+    transport_pre._pool = pool_pre
+    cancel_pre = threading.Event()
+
+    def _trigger_pre_abort() -> None:
+        if started_h2.wait(2.0):
+            cancel_pre.set()
+            time.sleep(0.08)
+            aborted_h2.set()
+
+    trigger_th = threading.Thread(target=_trigger_pre_abort, daemon=True)
+    trigger_th.start()
+    try:
+        with httpx.Client(transport=transport_pre) as client_pre:
+            with (
+                pytest.raises((PullCancelledError, httpx.ReadError)),
+                _cancellable_http(client_pre, cancel_pre),
+            ):
+                client_pre.get("https://example.test/pre-headers")
+            assert len(pool_pre.created) == 1
+            conn_pre = pool_pre.created[0]
+            assert conn_pre not in pool_pre._connections
+            assert conn_pre.closed is True
+            assert conn_pre.close_thread_id == threading.get_ident()
+    finally:
+        trigger_th.join(timeout=2.0)

@@ -618,6 +618,15 @@ class _ActiveRequest:
         self.lock = threading.Lock()
         self.closed = False
         self.aborted = False
+        self.detached_conns: list[Any] = []
+
+
+def _close_detached_conns(conns: list[Any]) -> None:
+    """Close connections detached during abort on the request thread so fds never leak."""
+    for conn in conns:
+        if hasattr(conn, "close"):
+            with contextlib.suppress(Exception):
+                conn.close()
 
 
 class _CancelScope:
@@ -642,15 +651,17 @@ class _CancelScope:
                     active_req.tracker.abort_all()
         return active_req
 
-    def unregister_request(self, request: Any) -> bool:
-        """Mark *request* closed atomically with any in-flight abort; return True if aborted."""
+    def unregister_request(self, request: Any) -> tuple[bool, list[Any]]:
+        """Mark *request* closed atomically; return ``(aborted, detached_conns)``."""
         with self._lock:
             active_req = self._active_requests.pop(id(request), None)
         if active_req is None:
-            return False
+            return False, []
         with active_req.lock:
             active_req.closed = True
-            return active_req.aborted
+            detached = list(active_req.detached_conns)
+            active_req.detached_conns.clear()
+            return active_req.aborted, detached
 
     def abort_active(self, pools: list[Any]) -> None:
         with self._lock:
@@ -690,6 +701,8 @@ class _CancelScope:
                 active_req.aborted = True
                 active_req.tracker.abort_all()
                 for conn in matched_conns:
+                    if conn not in active_req.detached_conns:
+                        active_req.detached_conns.append(conn)
                     _abort_connection_streams(conn)
 
 
@@ -900,13 +913,14 @@ class _TrackedNetworkStream:
 
 def _wrap_response_stream(
     response: Any,
-    on_release: Callable[[], bool],
+    on_release: Callable[[], tuple[bool, list[Any]]],
     on_untrack: Callable[[], None] | None = None,
 ) -> None:
     """Hook ``response.stream.close`` so tracking releases before pool return."""
     stream = getattr(response, "stream", None)
     if stream is None or not hasattr(stream, "close"):
-        on_release()
+        _, detached = on_release()
+        _close_detached_conns(detached)
         if on_untrack is not None:
             on_untrack()
         return
@@ -917,13 +931,15 @@ def _wrap_response_stream(
         nonlocal released
         if not released:
             released = True
-            was_aborted = on_release()
+            was_aborted, detached = on_release()
+            _close_detached_conns(detached)
             if was_aborted:
                 pool_req = getattr(stream, "_pool_request", None)
                 pool = getattr(stream, "_pool", None)
                 conn = getattr(pool_req, "connection", None)
                 if (
                     conn is not None
+                    and conn not in detached
                     and hasattr(conn, "close")
                     and _detach_exclusive_connection(pool, pool_req, conn)
                 ):
@@ -1016,13 +1032,15 @@ class _CancellableHandleRequest:
                 response = self._orig(request)
                 break
             except httpcore.PoolTimeout:
-                scope.unregister_request(request)
+                _, detached = scope.unregister_request(request)
+                _close_detached_conns(detached)
                 self._unmark_cancellable(req_id)
                 _check_cancelled(scope.cancel_event)
                 if pool_deadline is not None and time.monotonic() >= pool_deadline:
                     raise
             except BaseException:
-                scope.unregister_request(request)
+                _, detached = scope.unregister_request(request)
+                _close_detached_conns(detached)
                 self._unmark_cancellable(req_id)
                 raise
             finally:
