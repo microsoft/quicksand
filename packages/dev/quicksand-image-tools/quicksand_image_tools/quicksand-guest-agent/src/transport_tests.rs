@@ -1380,12 +1380,7 @@ async fn assert_process_exited(pid: i32, desc: &str) {
         }
     })
     .await;
-    if exited.is_err() {
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-        }
-        panic!("{desc} (pid {pid})");
-    }
+    assert!(exited.is_ok(), "{desc} (pid {pid})");
 }
 
 #[tokio::test]
@@ -1711,7 +1706,7 @@ async fn http_non_stdin_stream_returns_promptly_for_chatty_background_job() {
         &app,
         "/execute_stream",
         json!({
-            "command": "(while :; do echo tick; sleep 0.05; done) & printf '%s\\n' $!",
+            "command": "(i=0; while [ $i -lt 40 ]; do echo tick; sleep 0.05; i=$((i+1)); done) & printf '%s\\n' $!",
             "timeout": 10.0
         }),
         true,
@@ -1744,8 +1739,10 @@ async fn http_non_stdin_stream_returns_promptly_for_chatty_background_job() {
     // Give the background loop another tick to verify it keeps running without SIGPIPE.
     tokio::time::sleep(Duration::from_millis(120)).await;
     let alive = is_process_alive(pid);
-    unsafe {
-        libc::kill(pid, libc::SIGKILL);
+    if alive {
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
     }
     assert!(alive, "expected chatty background job pid {pid} to keep running");
 }
@@ -1757,7 +1754,7 @@ async fn http_non_stdin_stream_disconnect_during_post_exit_drain_kills_descendan
         &app,
         "/execute_stream",
         json!({
-            "command": "(sleep 0.05; while :; do echo tick; sleep 0.05; done) & printf '%s\\n' $!; exit 0",
+            "command": "(sleep 0.05; i=0; while [ $i -lt 60 ]; do echo tick; sleep 0.05; i=$((i+1)); done) & printf '%s\\n' $!; exit 0",
             "timeout": 10.0
         }),
         true,

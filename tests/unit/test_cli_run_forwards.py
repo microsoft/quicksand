@@ -1932,3 +1932,102 @@ def test_nonblocking_cli_log_handler_does_not_block_on_full_pipe(tmp_path):
             proc.stdout.close()
         if proc.stderr:
             proc.stderr.close()
+
+
+def test_write_stream_direct_handles_partial_and_blocking_writes() -> None:
+    """_write_stream_direct completes partial writes, EAGAIN None, and BlockingIOError."""
+    from quicksand.cli import run as cli_run
+
+    class _FlakyRaw(io.RawIOBase):
+        def __init__(self) -> None:
+            self.received = bytearray()
+            self.calls = 0
+
+        def writable(self) -> bool:
+            return True
+
+        def write(self, b: object) -> int | None:
+            data = bytes(memoryview(b))  # type: ignore[arg-type]
+            self.calls += 1
+            if self.calls == 1:
+                return None
+            if self.calls == 2:
+                self.received.extend(data[:2])
+                return 2
+            if self.calls == 3:
+                self.received.extend(data[:3])
+                raise BlockingIOError(0, "would block", 3)
+            self.received.extend(data)
+            return len(data)
+
+    raw = _FlakyRaw()
+    wrapper = io.TextIOWrapper(raw, encoding="utf-8", line_buffering=False, write_through=True)
+    cli_run._write_stream_direct(wrapper, "hello nonblocking world!")
+    assert bytes(raw.received) == b"hello nonblocking world!"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX O_NONBLOCK pipe semantics")
+def test_write_output_unbuffered_nonblocking_pipe_preserves_all_bytes_and_flags() -> None:
+    """python -u with O_NONBLOCK stdout pipe neither drops bytes nor clears O_NONBLOCK."""
+    import os
+    import subprocess
+    import threading
+    import time
+
+    repo_root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [
+            str(repo_root / "packages" / "quicksand"),
+            str(repo_root / "packages" / "quicksand-core"),
+        ]
+    )
+    script = (
+        "import os, sys\n"
+        "from quicksand.cli import run as cli_run\n"
+        "chunk = 'A' * 8192\n"
+        "for _ in range(64):\n"
+        "    cli_run._write_output(sys.stdout, chunk)\n"
+        "assert not os.get_blocking(1), 'O_NONBLOCK was cleared on inherited stdout'\n"
+    )
+    r_fd, w_fd = os.pipe()
+    os.set_blocking(w_fd, False)
+    proc = None
+    chunks: list[bytes] = []
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-c", script],
+            stdin=subprocess.DEVNULL,
+            stdout=w_fd,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        os.close(w_fd)
+        w_fd = -1
+
+        def _drain() -> None:
+            # Delay briefly so the 64 KiB pipe buffer fills and forces EAGAIN/short writes.
+            time.sleep(0.05)
+            while True:
+                data = os.read(r_fd, 4096)
+                if not data:
+                    break
+                chunks.append(data)
+
+        reader = threading.Thread(target=_drain, daemon=True)
+        reader.start()
+        rc = proc.wait(timeout=10.0)
+        reader.join(timeout=5.0)
+        stderr_out = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+        assert rc == 0, f"subprocess failed (rc={rc}): {stderr_out}"
+        assert len(b"".join(chunks)) == 64 * 8192
+    finally:
+        if w_fd >= 0:
+            os.close(w_fd)
+        os.close(r_fd)
+        if proc is not None:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            if proc.stderr is not None:
+                proc.stderr.close()

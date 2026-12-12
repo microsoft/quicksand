@@ -12,6 +12,7 @@ import math
 import os
 import queue
 import select
+import selectors
 import signal
 import stat
 import sys
@@ -1082,16 +1083,103 @@ def _safe_print(
         return False
 
 
-def _write_stream_direct(stream: TextIO, text: str) -> None:
-    """Write and flush *text* to *stream* as UTF-8 bytes when possible."""
+def _wait_writable(stream: Any, *, sigterm: _SigtermState | None = None) -> None:
+    """Wait until *stream* is writable without modifying its descriptor flags."""
+    if sigterm is not None and sigterm.terminated:
+        raise _TerminatedError
+    fd: int | None = None
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        fd = None
+    if fd is not None and sys.platform != "win32":
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(fd, selectors.EVENT_WRITE)
+                while True:
+                    if sigterm is not None and sigterm.terminated:
+                        raise _TerminatedError
+                    if selector.select(timeout=0.05):
+                        return
+        except (OSError, ValueError):
+            pass
+    time.sleep(0.01)
+
+
+def _flush_with_retry(target: Any, *, sigterm: _SigtermState | None = None) -> None:
+    """Flush *target*, retrying if an inherited nonblocking fd raises BlockingIOError."""
+    while True:
+        if sigterm is not None and sigterm.terminated:
+            raise _TerminatedError
+        try:
+            target.flush()
+            return
+        except BlockingIOError:
+            _wait_writable(target, sigterm=sigterm)
+
+
+def _write_stream_direct(
+    stream: TextIO,
+    text: str,
+    *,
+    sigterm: _SigtermState | None = None,
+) -> None:
+    """Write and flush *text* to *stream* as UTF-8 bytes when possible.
+
+    Handles short writes, ``None`` returns from nonblocking ``RawIOBase``
+    streams (e.g. ``python -u`` with an inherited ``O_NONBLOCK`` pipe), and
+    ``BlockingIOError`` without altering the descriptor's flags.
+    """
     buf = getattr(stream, "buffer", None)
     if buf is not None:
-        stream.flush()
-        buf.write(text.encode("utf-8", errors="replace"))
-        buf.flush()
+        _flush_with_retry(stream, sigterm=sigterm)
+        data = text.encode("utf-8", errors="replace")
+        view = memoryview(data)
+        offset = 0
+        is_raw = isinstance(buf, io.RawIOBase)
+        while offset < len(view):
+            if sigterm is not None and sigterm.terminated:
+                raise _TerminatedError
+            try:
+                written = buf.write(view[offset:])
+            except BlockingIOError as exc:
+                written = getattr(exc, "characters_written", 0) or 0
+                if written > 0:
+                    offset += written
+                if offset < len(view):
+                    _wait_writable(buf, sigterm=sigterm)
+                continue
+            if written is None:
+                if is_raw:
+                    _wait_writable(buf, sigterm=sigterm)
+                    continue
+                break
+            if written == 0:
+                _wait_writable(buf, sigterm=sigterm)
+                continue
+            offset += written
+        _flush_with_retry(buf, sigterm=sigterm)
         return
-    stream.write(text)
-    stream.flush()
+    offset = 0
+    while offset < len(text):
+        if sigterm is not None and sigterm.terminated:
+            raise _TerminatedError
+        try:
+            written = stream.write(text[offset:])
+        except BlockingIOError as exc:
+            written = getattr(exc, "characters_written", 0) or 0
+            if written > 0:
+                offset += written
+            if offset < len(text):
+                _wait_writable(stream, sigterm=sigterm)
+            continue
+        if written is None:
+            break
+        if written == 0:
+            _wait_writable(stream, sigterm=sigterm)
+            continue
+        offset += written
+    _flush_with_retry(stream, sigterm=sigterm)
 
 
 class _WinPipeWriter:
@@ -1241,7 +1329,7 @@ def _write_output(
         if win_writer is not None:
             win_writer.write(stream, text, sigterm=sigterm)
             return
-        _write_stream_direct(stream, text)
+        _write_stream_direct(stream, text, sigterm=sigterm)
     except (BrokenPipeError, _TerminatedError, KeyboardInterrupt):
         if win_writer is not None and win_writer._stalled:
             _detach_stalled_win_stream(stream)
