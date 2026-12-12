@@ -172,3 +172,24 @@ def test_cli_run_rejects_removed_network_flag(legacy):
     _add_arguments(parser)
     with pytest.raises(SystemExit):
         parser.parse_args(["--network", legacy, "ubuntu"])
+
+
+@pytest.mark.asyncio
+async def test_interactive_shell_streams_stderr_once(monkeypatch, capsys):
+    from quicksand.cli.run import _run_interactive_shell
+    from quicksand_core import ExecuteResult
+
+    commands = iter(["sleep 60", "exit"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(commands))
+
+    class _FakeSandbox:
+        async def execute(self, _command, *, on_stdout=None, on_stderr=None):
+            if on_stderr is not None:
+                on_stderr("Stream timed out after 35s")
+            return ExecuteResult(stdout="", stderr="Stream timed out after 35s", exit_code=-1)
+
+    await _run_interactive_shell(_FakeSandbox())
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "Stream timed out after 35s\n"
