@@ -1304,3 +1304,56 @@ class TestPlatformFixes:
         assert len(seen_excludes) == 1
         assert {8080, 8081, 18081}.issubset(seen_excludes[0])
         assert 9090 not in seen_excludes[0]
+
+
+class TestSandboxExecuteErrorStreaming:
+    """Tests that agent/transport error responses match on_stderr streaming."""
+
+    @staticmethod
+    def _running_sandbox(error_message: str) -> Sandbox:
+        from quicksand_core.host.virtio_serial_agent_client import VirtioSerialAgentClient
+
+        sb = Sandbox(image="alpine")
+        sb._is_running = True
+        sb._process_manager = MagicMock(is_running=True)
+        client = AsyncMock(spec=VirtioSerialAgentClient)
+        client.send_stream_request.return_value = {"error": {"message": error_message}}
+        sb._agent_client = client
+        return sb
+
+    @pytest.mark.asyncio
+    async def test_execute_error_response_invokes_on_stderr(self):
+        sb = self._running_sandbox("Stream timed out after 35s")
+        stderr_chunks: list[str] = []
+
+        result = await sb.execute("sleep 60", on_stderr=stderr_chunks.append)
+
+        assert result.exit_code == -1
+        assert result.stdout == ""
+        assert result.stderr == "Stream timed out after 35s"
+        assert stderr_chunks == ["Stream timed out after 35s"]
+
+    @pytest.mark.asyncio
+    async def test_execute_empty_error_message_does_not_invoke_on_stderr(self):
+        sb = self._running_sandbox("")
+        stderr_chunks: list[str] = []
+
+        result = await sb.execute("true", on_stderr=stderr_chunks.append)
+
+        assert result.exit_code == -1
+        assert result.stderr == ""
+        assert stderr_chunks == []
+
+    @pytest.mark.asyncio
+    async def test_sandbox_user_execute_error_response_invokes_on_stderr(self):
+        from quicksand_core import SandboxUser
+
+        sb = self._running_sandbox("User 'alice' does not exist")
+        user = SandboxUser(sb, "alice", uid=1000, gid=1000, home="/home/alice")
+        stderr_chunks: list[str] = []
+
+        result = await user.execute("whoami", on_stderr=stderr_chunks.append)
+
+        assert result.exit_code == -1
+        assert result.stderr == "User 'alice' does not exist"
+        assert stderr_chunks == ["User 'alice' does not exist"]

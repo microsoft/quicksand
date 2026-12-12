@@ -75,8 +75,11 @@ result = await sb.execute(
 )
 ```
 
-The callbacks receive chunks of output as the command runs. The final
-`ExecuteResult` still contains the complete stdout and stderr.
+The callbacks receive chunks of output as the command runs. When the command
+completes, the final `ExecuteResult` contains the complete stdout and stderr. If
+an agent or transport error interrupts execution (such as a host-side timeout or
+dropped connection), `on_stderr` receives the error message and `ExecuteResult`
+returns `exit_code == -1` with that message in `stderr`.
 
 ## Streaming stdin
 
