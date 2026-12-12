@@ -803,15 +803,19 @@ async fn read_output(
                 }
             }
         } else {
+            // Biased toward the exit notification so bytes counted in the exit
+            // FIONREAD snapshot are never consumed by the pre-exit read branch
+            // without advancing post_exit_bytes.
             tokio::select! {
-                result = reader.read(&mut buffer) => {
-                    result.map_err(|error| format!("Failed to read command output: {error}"))?
-                }
+                biased;
                 changed = exited.changed() => {
                     if changed.is_ok() && exited.borrow_and_update().is_some() {
                         continue;
                     }
                     0
+                }
+                result = reader.read(&mut buffer) => {
+                    result.map_err(|error| format!("Failed to read command output: {error}"))?
                 }
             }
         };

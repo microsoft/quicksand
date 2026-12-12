@@ -664,3 +664,38 @@ async fn post_exit_drain_preserves_enlarged_pipe_bytes_queued_at_exit() {
     reader_task.await.unwrap().unwrap();
     assert_eq!(received, queued);
 }
+
+#[tokio::test]
+async fn read_output_polls_exit_notification_before_ready_pipe_bytes() {
+    // Run multiple iterations so an unbiased select! would reliably trigger the race.
+    for _ in 0..16 {
+        let payload = b"queued-before-exit";
+        let (mut producer, reader) = tokio::io::duplex(1024);
+        let (tx, mut rx) = mpsc::channel(4);
+        let (exited_tx, exited_rx) = watch::channel(None);
+
+        let reader_task =
+            tokio::spawn(async move { read_output(reader, false, &tx, exited_rx).await });
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        // Make both pipe data and the exit notification ready while keeping
+        // producer open (like a descendant holding stdout open after exit).
+        producer.write_all(payload).await.unwrap();
+        exited_tx.send(Some(payload.len())).unwrap();
+
+        let result = timeout(POST_EXIT_DRAIN_GRACE + Duration::from_secs(2), reader_task)
+            .await
+            .expect("read_output must not hang waiting past queued bytes when writer stays open");
+        result.unwrap().unwrap();
+
+        let mut received = String::new();
+        while let Ok(event) = rx.try_recv() {
+            if let OutputEvent::Stdout { data } = event {
+                received.push_str(&data);
+            }
+        }
+        assert_eq!(received.as_bytes(), payload);
+        drop(producer);
+    }
+}
