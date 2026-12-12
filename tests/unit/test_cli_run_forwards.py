@@ -1577,3 +1577,67 @@ def test_write_best_effort_skips_redirected_windows_stderr(monkeypatch):
     monkeypatch.setattr(sys, "__stderr__", fake_err)
     _write_best_effort("\nInterrupted.\n", cast(Any, fake_err))
     assert not wrote
+
+
+def test_win_pipe_writer_unblocks_on_interrupt_and_detaches_stream(monkeypatch):
+    import io
+    import threading
+    import time
+    from typing import Any, cast
+
+    from quicksand.cli import run as cli_run
+
+    # 1. Normal FIFO writes complete and preserve data.
+    buf = io.StringIO()
+    writer = cli_run._WinPipeWriter()
+    try:
+        writer.write(cast(Any, buf), "hello ")
+        writer.write(cast(Any, buf), "world")
+        assert buf.getvalue() == "hello world"
+    finally:
+        writer._queue.put(None)
+
+    # 2. A write blocked in a full pipe unblocks promptly on SIGTERM and marks stream stalled.
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _BlockedPipe:
+        def isatty(self) -> bool:
+            return False
+
+        def fileno(self) -> int:
+            return 99
+
+        def write(self, _text: str) -> int:
+            entered.set()
+            release.wait(5.0)
+            return len(_text)
+
+        def flush(self) -> None:
+            pass
+
+    stalled_stream = _BlockedPipe()
+    sigterm = cli_run._SigtermState()
+
+    def _trigger_sigterm() -> None:
+        assert entered.wait(2.0)
+        sigterm.terminated = True
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "stdout", stalled_stream)
+    t = threading.Thread(target=_trigger_sigterm, daemon=True)
+    t.start()
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(cli_run._TerminatedError):
+            cli_run._write_output(cast(Any, stalled_stream), "payload", sigterm=sigterm)
+        assert time.monotonic() - t0 < 1.5
+        # Stream was detached from sys.stdout to prevent exit-time flush hangs.
+        assert sys.stdout is not stalled_stream
+        # Subsequent writes to the stalled stream fail fast with BrokenPipeError.
+        sigterm.terminated = False
+        with pytest.raises(BrokenPipeError):
+            cli_run._write_output(cast(Any, stalled_stream), "more", sigterm=sigterm)
+    finally:
+        release.set()
+        t.join(timeout=2.0)

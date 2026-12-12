@@ -9,11 +9,13 @@ import hashlib
 import io
 import math
 import os
+import queue
 import select
 import signal
 import stat
 import sys
 import threading
+import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, TextIO
@@ -821,6 +823,106 @@ def _safe_print(
         return False
 
 
+def _write_stream_direct(stream: TextIO, text: str) -> None:
+    """Write and flush *text* to *stream* as UTF-8 bytes when possible."""
+    buf = getattr(stream, "buffer", None)
+    if buf is not None:
+        stream.flush()
+        buf.write(text.encode("utf-8", errors="replace"))
+        buf.flush()
+        return
+    stream.write(text)
+    stream.flush()
+
+
+class _WinPipeWriter:
+    """Offload redirected stream writes on Windows so Ctrl+C wakes the main thread."""
+
+    def __init__(self) -> None:
+        self._queue: queue.Queue[
+            tuple[TextIO, str, threading.Event, list[BaseException]] | None
+        ] = queue.Queue()
+        self._stalled = False
+        self._thread = threading.Thread(
+            target=self._run,
+            name="quicksand-win-pipe-writer",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            stream, text, done, err = item
+            try:
+                _write_stream_direct(stream, text)
+            except BaseException as exc:
+                err.append(exc)
+            finally:
+                stream = None  # type: ignore[assignment]
+                item = None
+                done.set()
+
+    def write(self, stream: TextIO, text: str, *, sigterm: _SigtermState | None = None) -> None:
+        if self._stalled:
+            raise BrokenPipeError("Output pipe stalled after interrupt")
+        done = threading.Event()
+        err: list[BaseException] = []
+        self._queue.put((stream, text, done, err))
+        try:
+            while not done.wait(0.05):
+                if sigterm is not None and sigterm.terminated:
+                    self._stalled = True
+                    raise _TerminatedError
+        except KeyboardInterrupt:
+            self._stalled = True
+            raise
+        if err:
+            raise err[0]
+
+
+_WIN_PIPE_WRITERS: weakref.WeakKeyDictionary[TextIO, _WinPipeWriter] = weakref.WeakKeyDictionary()
+_WIN_PIPE_WRITERS_LOCK = threading.Lock()
+
+
+def _should_use_win_pipe_writer(stream: TextIO) -> bool:
+    """Return True for redirected OS-backed streams on Windows."""
+    if sys.platform != "win32":
+        return False
+    try:
+        stream.fileno()
+        return not stream.isatty()
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        return False
+
+
+def _get_win_pipe_writer(stream: TextIO) -> _WinPipeWriter | None:
+    with _WIN_PIPE_WRITERS_LOCK:
+        try:
+            writer = _WIN_PIPE_WRITERS.get(stream)
+        except TypeError:
+            return None
+        if writer is None:
+            writer = _WinPipeWriter()
+            try:
+                _WIN_PIPE_WRITERS[stream] = writer
+            except TypeError:
+                writer._queue.put(None)
+                return None
+            weakref.finalize(stream, writer._queue.put, None)
+        return writer
+
+
+def _detach_stalled_win_stream(stream: TextIO) -> None:
+    """Avoid UCRT fd-lock deadlocks at interpreter exit after an interrupted Windows pipe write."""
+    if stream is sys.stdout:
+        sys.stdout = io.StringIO()
+    elif stream is sys.stderr:
+        sys.stderr = io.StringIO()
+
+
 def _write_output(
     stream: TextIO,
     text: str,
@@ -830,33 +932,38 @@ def _write_output(
     """Write *text* as UTF-8 bytes when possible to avoid locale/CRLF issues."""
     if sigterm is not None and sigterm.terminated:
         raise _TerminatedError
-    is_main = sigterm is not None and threading.current_thread() is threading.main_thread()
-    prev_int = signal.getsignal(signal.SIGINT) if is_main else None
-    if is_main:
+    is_main = threading.current_thread() is threading.main_thread()
+    use_win_writer = is_main and _should_use_win_pipe_writer(stream)
+    win_writer = _get_win_pipe_writer(stream) if use_win_writer else None
+    restore_int = sigterm is not None and is_main
+    prev_int = signal.getsignal(signal.SIGINT) if restore_int else None
+    if restore_int:
         signal.signal(signal.SIGINT, signal.default_int_handler)
     if sigterm is not None:
         sigterm.in_blocking_io = True
     try:
         if sigterm is not None and sigterm.terminated:
             raise _TerminatedError
-        buf = getattr(stream, "buffer", None)
-        if buf is not None:
-            stream.flush()
-            buf.write(text.encode("utf-8", errors="replace"))
-            buf.flush()
+        if win_writer is not None:
+            win_writer.write(stream, text, sigterm=sigterm)
             return
-        stream.write(text)
-        stream.flush()
+        _write_stream_direct(stream, text)
     except BrokenPipeError:
-        _silence_broken_stream(stream)
+        if win_writer is not None and win_writer._stalled:
+            _detach_stalled_win_stream(stream)
+        else:
+            _silence_broken_stream(stream)
         raise
     except (_TerminatedError, KeyboardInterrupt):
-        _silence_broken_stream(stream)
+        if win_writer is not None and win_writer._stalled:
+            _detach_stalled_win_stream(stream)
+        else:
+            _silence_broken_stream(stream)
         raise
     finally:
         if sigterm is not None:
             sigterm.in_blocking_io = False
-        if is_main and prev_int is not None:
+        if restore_int and prev_int is not None:
             signal.signal(signal.SIGINT, prev_int)
 
 

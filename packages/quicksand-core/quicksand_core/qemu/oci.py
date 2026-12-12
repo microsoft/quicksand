@@ -493,14 +493,68 @@ class _StreamTracker:
             _abort_stream(stream)
 
 
-def _is_connection_shared(pool: Any, target_pr: Any, conn: Any) -> bool:
-    """Return True if another active PoolRequest in *pool* shares *conn* (e.g. HTTP/2)."""
-    if pool is None or conn is None:
+def _detach_exclusive_connection(pool: Any, target_pr: Any, conn: Any) -> bool:
+    """Atomically detach *conn* from *pool* if no other request shares it.
+
+    Holding ``pool._optional_thread_lock`` across both the sharing check and
+    removal from ``pool._connections`` prevents another request (e.g. an HTTP/2
+    stream) from being assigned to *conn* before its socket is shut down.
+    """
+    if conn is None:
         return False
-    return any(
-        other_pr is not target_pr and getattr(other_pr, "connection", None) is conn
-        for other_pr in list(getattr(pool, "_requests", ()))
-    )
+    if pool is None:
+        return True
+    pool_lock = getattr(pool, "_optional_thread_lock", None)
+    lock_cm = pool_lock if pool_lock is not None else contextlib.nullcontext()
+    with lock_cm:
+        for other_pr in getattr(pool, "_requests", ()):
+            if other_pr is not target_pr and getattr(other_pr, "connection", None) is conn:
+                return False
+        conns = getattr(pool, "_connections", None)
+        if isinstance(conns, list):
+            with contextlib.suppress(ValueError):
+                conns.remove(conn)
+        return True
+
+
+def _clone_isolated_http2_pool(pool: Any) -> Any | None:
+    """Create a per-scope pool for HTTP/2 clients so cancellation never shares sockets."""
+    if not getattr(pool, "_http2", False):
+        return None
+    import httpcore
+
+    if type(pool) is httpcore.ConnectionPool:
+        return httpcore.ConnectionPool(
+            ssl_context=getattr(pool, "_ssl_context", None),
+            max_connections=getattr(pool, "_max_connections", 10),
+            max_keepalive_connections=getattr(pool, "_max_keepalive_connections", None),
+            keepalive_expiry=getattr(pool, "_keepalive_expiry", None),
+            http1=getattr(pool, "_http1", True),
+            http2=True,
+            retries=getattr(pool, "_retries", 0),
+            local_address=getattr(pool, "_local_address", None),
+            uds=getattr(pool, "_uds", None),
+            network_backend=getattr(pool, "_network_backend", None),
+            socket_options=getattr(pool, "_socket_options", None),
+        )
+    if type(pool) is httpcore.HTTPProxy:
+        return httpcore.HTTPProxy(
+            proxy_url=pool._proxy_url,
+            proxy_headers=getattr(pool, "_proxy_headers", None),
+            ssl_context=getattr(pool, "_ssl_context", None),
+            proxy_ssl_context=getattr(pool, "_proxy_ssl_context", None),
+            max_connections=getattr(pool, "_max_connections", 10),
+            max_keepalive_connections=getattr(pool, "_max_keepalive_connections", None),
+            keepalive_expiry=getattr(pool, "_keepalive_expiry", None),
+            http1=getattr(pool, "_http1", True),
+            http2=True,
+            retries=getattr(pool, "_retries", 0),
+            local_address=getattr(pool, "_local_address", None),
+            uds=getattr(pool, "_uds", None),
+            network_backend=getattr(pool, "_network_backend", None),
+            socket_options=getattr(pool, "_socket_options", None),
+        )
+    return None
 
 
 class _ActiveRequest:
@@ -517,8 +571,13 @@ class _ActiveRequest:
 class _CancelScope:
     """Per-scope cancellation state routing only this scope's in-flight requests."""
 
-    def __init__(self, cancel_event: threading.Event) -> None:
+    def __init__(
+        self,
+        cancel_event: threading.Event,
+        isolated_pools: dict[int, Any] | None = None,
+    ) -> None:
         self.cancel_event = cancel_event
+        self.isolated_pools: dict[int, Any] = isolated_pools or {}
         self.fallback_tracker = _StreamTracker()
         self._lock = threading.Lock()
         self._active_requests: dict[int, _ActiveRequest] = {}
@@ -558,12 +617,26 @@ class _CancelScope:
                 shared = False
                 matched_conns: list[Any] = []
                 for pool in pools:
-                    for pool_req in list(getattr(pool, "_requests", ())):
-                        if getattr(pool_req, "request", None) is active_req.request:
+                    pool_lock = getattr(pool, "_optional_thread_lock", None)
+                    lock_cm = pool_lock if pool_lock is not None else contextlib.nullcontext()
+                    with lock_cm:
+                        reqs = list(getattr(pool, "_requests", ()))
+                        for pool_req in reqs:
+                            if getattr(pool_req, "request", None) is not active_req.request:
+                                continue
                             conn = getattr(pool_req, "connection", None)
-                            if _is_connection_shared(pool, pool_req, conn):
+                            if conn is None:
+                                continue
+                            if any(
+                                other is not pool_req and getattr(other, "connection", None) is conn
+                                for other in reqs
+                            ):
                                 shared = True
-                            elif conn is not None:
+                            else:
+                                conns = getattr(pool, "_connections", None)
+                                if isinstance(conns, list):
+                                    with contextlib.suppress(ValueError):
+                                        conns.remove(conn)
                                 matched_conns.append(conn)
                 if shared:
                     continue
@@ -799,7 +872,7 @@ def _wrap_response_stream(response: Any, on_release: Callable[[], bool]) -> None
                 if (
                     conn is not None
                     and hasattr(conn, "close")
-                    and not _is_connection_shared(pool, pool_req, conn)
+                    and _detach_exclusive_connection(pool, pool_req, conn)
                 ):
                     with contextlib.suppress(Exception):
                         conn.close()
@@ -811,7 +884,8 @@ def _wrap_response_stream(response: Any, on_release: Callable[[], bool]) -> None
 class _CancellableHandleRequest:
     """Refcounted ``pool.handle_request`` wrapper tracking per-request cancellation."""
 
-    def __init__(self, orig: Any, *, had_instance_attr: bool) -> None:
+    def __init__(self, pool: Any, orig: Any, *, had_instance_attr: bool) -> None:
+        self._pool = pool
         self._orig = orig
         self._had_instance_attr = had_instance_attr
         self._refcount = 0
@@ -822,6 +896,9 @@ class _CancellableHandleRequest:
             return self._orig(request)
 
         import httpcore
+
+        iso_pool = scope.isolated_pools.get(id(self._pool))
+        target_handle_request = iso_pool.handle_request if iso_pool is not None else self._orig
 
         orig_extensions = getattr(request, "extensions", None)
         orig_timeouts = (
@@ -834,14 +911,21 @@ class _CancellableHandleRequest:
             else None
         )
 
+        attempt = 0
         while True:
             _check_cancelled(scope.cancel_event)
             step = 0.05
             if pool_deadline is not None:
                 remaining = pool_deadline - time.monotonic()
                 if remaining <= 0:
-                    raise httpcore.PoolTimeout("Timed out waiting for a connection from the pool")
-                step = min(step, remaining)
+                    if attempt > 0:
+                        raise httpcore.PoolTimeout(
+                            "Timed out waiting for a connection from the pool"
+                        )
+                    step = 0.0
+                else:
+                    step = min(step, remaining)
+            attempt += 1
 
             if isinstance(orig_extensions, dict):
                 patched = dict(orig_timeouts) if isinstance(orig_timeouts, dict) else {}
@@ -851,7 +935,7 @@ class _CancellableHandleRequest:
             active_req = scope.register_request(request)
             req_token = _ACTIVE_REQUEST_TRACKER.set(active_req.tracker)
             try:
-                response = self._orig(request)
+                response = target_handle_request(request)
                 break
             except httpcore.PoolTimeout:
                 scope.unregister_request(request)
@@ -960,9 +1044,9 @@ def _cancellable_http(
             raise
         return
 
-    scope = _CancelScope(cancel_event=cancel_event)
     wrapped_backends: list[tuple[Any, _CancellableNetworkBackend]] = []
     wrapped_handlers: list[tuple[Any, _CancellableHandleRequest]] = []
+    isolated_pools: dict[int, Any] = {}
     pools = _iter_client_pools(client)
     with _POOL_WRAP_LOCK:
         for pool in pools:
@@ -974,22 +1058,28 @@ def _cancellable_http(
                 backend._refcount += 1
                 wrapped_backends.append((pool, backend))
 
+            iso_pool = _clone_isolated_http2_pool(pool)
+            if iso_pool is not None:
+                isolated_pools[id(pool)] = iso_pool
+
             handler = getattr(pool, "handle_request", None)
             if handler is not None:
                 if not isinstance(handler, _CancellableHandleRequest):
                     had_attr = "handle_request" in getattr(pool, "__dict__", {})
-                    handler = _CancellableHandleRequest(handler, had_instance_attr=had_attr)
+                    handler = _CancellableHandleRequest(pool, handler, had_instance_attr=had_attr)
                     pool.handle_request = handler
                 handler._refcount += 1
                 wrapped_handlers.append((pool, handler))
 
+    scope = _CancelScope(cancel_event=cancel_event, isolated_pools=isolated_pools)
+    watch_pools = [*pools, *isolated_pools.values()]
     token = _ACTIVE_CANCEL_SCOPE.set(scope)
     done = threading.Event()
 
     def _watch() -> None:
         while not done.is_set():
             if cancel_event.wait(0.05):
-                scope.abort_active(pools)
+                scope.abort_active(watch_pools)
                 done.wait(0.05)
 
     watcher = threading.Thread(target=_watch, name="quicksand-http-cancel", daemon=True)
@@ -1003,6 +1093,9 @@ def _cancellable_http(
         done.set()
         watcher.join(timeout=1.0)
         _ACTIVE_CANCEL_SCOPE.reset(token)
+        for iso_pool in isolated_pools.values():
+            with contextlib.suppress(Exception):
+                iso_pool.close()
         with _POOL_WRAP_LOCK:
             for pool, backend in wrapped_backends:
                 backend._refcount -= 1
