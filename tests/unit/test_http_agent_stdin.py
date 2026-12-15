@@ -163,8 +163,36 @@ async def test_http_input_is_never_retried_after_lost_acknowledgement():
     assert agent.stream.closed
 
 
-@pytest.mark.parametrize("wait_for_cancel", [False, True])
-async def test_lost_acknowledgement_does_not_swallow_producer_cancellation(wait_for_cancel):
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_cancelling_gathered_stdin_reads_preserves_command_result(interrupted):
+    agent = HttpAgent()
+    errors = []
+
+    async def source():
+        yield b"first"
+        agent.stream.events.put_nowait(None if interrupted else {"stream": "exit", "exit_code": 0})
+        await asyncio.gather(asyncio.gather(asyncio.Event().wait()), return_exceptions=True)
+
+    async with connected_client(agent) as client:
+        sb = Sandbox(image="alpine")
+        sb._is_running = True
+        sb._process_manager = MagicMock(is_running=True)
+        sb._agent_client = client
+        result = await sb.execute("cat", stdin=source(), on_stderr=errors.append)
+
+    assert result.stdout == "prompt>accepted"
+    assert result.exit_code == (-1 if interrupted else 0)
+    assert errors == (["Guest stream ended without an exit status"] if interrupted else [])
+    assert result.stderr == "".join(errors)
+
+
+@pytest.mark.parametrize(
+    ("wait_for_cancel", "message"),
+    [(False, "producer cancelled"), (True, "producer cancelled"), (True, None)],
+)
+async def test_lost_acknowledgement_does_not_swallow_producer_cancellation(
+    wait_for_cancel, message
+):
     async def source():
         try:
             yield b"once"
@@ -175,11 +203,13 @@ async def test_lost_acknowledgement_does_not_swallow_producer_cancellation(wait_
                 else:
                     await asyncio.sleep(0.02)
             finally:
-                raise asyncio.CancelledError("producer cancelled")
+                if message is None:
+                    raise asyncio.CancelledError
+                raise asyncio.CancelledError(message)
 
     agent = HttpAgent(fail_input=True)
     async with connected_client(agent) as client, asyncio.timeout(1):
-        with pytest.raises(asyncio.CancelledError, match="producer cancelled"):
+        with pytest.raises(asyncio.CancelledError, match=message):
             await client.send_stream_request({"command": "cat"}, timeout=2, stdin=source())
     assert agent.stream.closed
     assert any(request.url.path == "/cancel" for request in agent.requests)
