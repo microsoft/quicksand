@@ -21,7 +21,7 @@ from ._stdin import (
     run_with_stdin,
     validate_stdin,
 )
-from ._stream import ExecutionStream
+from ._stream import ExecutionStream, receive_with_timeout
 
 logger = logging.getLogger("quicksand.quicksand_guest_agent")
 
@@ -389,7 +389,7 @@ class QuicksandGuestAgentClient:
                         wait_for_release=wait_for_release,
                     )
                 else:
-                    terminal = await receive()
+                    terminal = await receive_with_timeout(receive(), timeout)
             finally:
                 message = await (closing if closing is not None else close_response())
                 if message is not None:

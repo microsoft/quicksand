@@ -29,6 +29,7 @@ STDIN_UNSUPPORTED = (
     "For OCI images, upgrade quicksand-kernel on the host and start a new sandbox."
 )
 _CANCEL_TIMEOUT = 2.0
+_PRODUCER_READ_GRACE = 0.05
 _PRODUCER_CLOSE_GRACE = 0.8
 
 SendRequest = Callable[
@@ -42,66 +43,67 @@ def validate_stdin(source: StdinSource) -> None:
         raise TypeError("stdin must be str, bytes, or an async iterable of bytes")
 
 
-class _StreamShutdown:
+class _InputShutdown:
     def __init__(self) -> None:
-        self.closing_input = False
-        self._stops: dict[asyncio.Task[Any], object] = {}
+        self._closing = False
+        self._stop: object | None = None
 
-    def cancel(self, task: asyncio.Task[Any]) -> None:
+    def _cancel(self, task: asyncio.Task[None]) -> None:
         marker = object()
         if task.cancel(marker):
-            self._stops[task] = marker
+            self._stop = marker
 
-    async def wait_for_input(self, task: asyncio.Task[None]) -> None:
-        if not self.closing_input:
-            # Let a ready read deliver its own result before interrupting it.
-            # An existing cancellation may need longer to unwind, but its
-            # count can stay nonzero even after it has been handled.
-            grace = _PRODUCER_CLOSE_GRACE if task.cancelling() else 0
-            await asyncio.wait({task}, timeout=grace)
-            if not self.closing_input:
-                self.cancel(task)
-        if not task.done():
+    async def stop(self, task: asyncio.Task[None]) -> None:
+        if task.done():
+            return
+        try:
+            if not self._closing:
+                # A read may already be unwinding a generator's finally block.
+                grace = _PRODUCER_CLOSE_GRACE if task.cancelling() else _PRODUCER_READ_GRACE
+                await asyncio.wait({task}, timeout=grace)
+                if not self._closing:
+                    self._cancel(task)
+            if not task.done():
+                await asyncio.wait({task}, timeout=_PRODUCER_CLOSE_GRACE)
+            if not task.done() and task.cancelling():
+                await asyncio.wait({task}, timeout=_PRODUCER_CLOSE_GRACE)
+        except asyncio.CancelledError:
+            # The caller may have interrupted the wait before we stopped the
+            # read. Its first cancellation can start a separate finalizer.
+            task.cancel()
             await asyncio.wait({task}, timeout=_PRODUCER_CLOSE_GRACE)
-        if not task.done() and task.cancelling():
-            await asyncio.wait({task}, timeout=_PRODUCER_CLOSE_GRACE)
+            raise
+        finally:
+            self._cancel(task)
 
     @contextlib.contextmanager
-    def suppress_stop(self, task: asyncio.Task[Any] | None) -> Iterator[None]:
+    def operation(self, *, closing: bool = False) -> Iterator[None]:
+        self._closing = closing
         try:
             yield
         except asyncio.CancelledError as error:
-            if task is None or task not in self._stops:
+            if self._stop is None:
                 raise
-            # gather() may return a sibling's cancellation message or no
-            # message. A producer can also replace that cancellation itself.
-            marker = self._stops[task]
-            if error.args and error.args[0] is marker:
+            if error.args and error.args[0] is self._stop:
                 return
+            # A cancelled gathered read can inherit an unrelated sibling's
+            # message. A finalizer may instead raise a new cancellation while
+            # handling our stop, even if a nested gather stripped its marker.
             previous = error.__context__
             if isinstance(previous, asyncio.CancelledError):
-                if previous.args and previous.args[0] is marker:
+                if previous.args and previous.args[0] is self._stop:
                     raise
-                if not previous.args and error.args:
+                if closing and not previous.args:
                     raise
-
-    async def close_input(self, iterator: AsyncIterator[bytes]) -> None:
-        close = getattr(iterator, "aclose", None)
-        if close is not None:
-            task = asyncio.current_task()
-            assert task is not None
-            # The interrupted read or write has finished. Its stop request
-            # must not carry over to the iterator's separate close operation.
-            if task in self._stops:
-                del self._stops[task]
+        finally:
+            # A stop belongs only to this operation, never to the read error
+            # already propagating through aclose() or a subsequent operation.
+            if self._stop is not None:
+                task = asyncio.current_task()
+                assert task is not None
                 task.uncancel()
-            self.closing_input = True
-            try:
-                # Interrupting a stalled close must not replace a pending read error.
-                with self.suppress_stop(task):
-                    await close()
-            finally:
-                self.closing_input = False
+                self._stop = None
+            self._closing = False
 
 
 async def _cancel_execution(stdin_id: str, send_request: SendRequest) -> None:
@@ -135,8 +137,12 @@ async def run_with_stdin(
     wait_for_release: Callable[[], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     input_error: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-    shutdown = _StreamShutdown()
+    shutdown = _InputShutdown()
     cancellation: asyncio.Task[None] | None = None
+    stopped_output = False
+
+    def input_stopped() -> bool:
+        return stopped_output or output_task.done()
 
     def cancel_guest() -> None:
         nonlocal cancellation
@@ -166,28 +172,34 @@ async def run_with_stdin(
         if not isinstance(chunk, bytes):
             raise TypeError("stdin chunks must be bytes")
         for offset in range(0, len(chunk), STDIN_CHUNK_SIZE):
-            if output_task.done() or await send_input(chunk[offset : offset + STDIN_CHUNK_SIZE]):
+            if input_stopped() or await send_input(chunk[offset : offset + STDIN_CHUNK_SIZE]):
                 return True
-        return output_task.done()
+        return input_stopped()
 
     async def feed() -> None:
-        await ready.wait()
-        if output_task.done():
-            return
-        if isinstance(source, (str, bytes)):
-            if await send_chunk(source.encode("utf-8") if isinstance(source, str) else source):
-                return
-        else:
-            iterator = aiter(source)
-            try:
-                with shutdown.suppress_stop(asyncio.current_task()):
+        iterator: AsyncIterator[bytes] | None = None
+        try:
+            with shutdown.operation():
+                await ready.wait()
+                if input_stopped():
+                    return
+                if isinstance(source, (str, bytes)):
+                    data = source.encode("utf-8") if isinstance(source, str) else source
+                    if await send_chunk(data):
+                        return
+                else:
+                    iterator = aiter(source)
                     async for chunk in iterator:
                         if await send_chunk(chunk):
                             return
-            finally:
-                await shutdown.close_input(iterator)
-        if not output_task.done() and not output_task.cancelling():
-            await send_input(None)
+        finally:
+            close = getattr(iterator, "aclose", None)
+            if close is not None:
+                with shutdown.operation(closing=True):
+                    await close()
+        if not input_stopped():
+            with shutdown.operation():
+                await send_input(None)
 
     output_task = asyncio.create_task(response)
     input_task = asyncio.create_task(feed())
@@ -219,29 +231,20 @@ async def run_with_stdin(
             raise
         result = {"error": {"message": f"Stream timed out after {timeout}s"}}
     finally:
-        shutdown.cancel(output_task)
+        stopped_output = output_task.cancel()
         if result is None or "error" in result:
             cancel_guest()
         try:
-            if not input_task.done():
-                await shutdown.wait_for_input(input_task)
-        except asyncio.CancelledError:
-            result = None
-            raise
+            await shutdown.stop(input_task)
         finally:
-            if result is None:
-                # A caller abort takes precedence over cooperative read cleanup.
-                input_task.cancel()
-            else:
-                shutdown.cancel(input_task)
             try:
                 await asyncio.gather(input_task, output_task, return_exceptions=True)
             finally:
                 if cancellation is not None:
                     await cancellation
         if result is not None:
-            for task in (input_task, output_task):
-                with shutdown.suppress_stop(task):
-                    task.result()
+            input_task.result()
+            if not (stopped_output and output_task.cancelled()):
+                output_task.result()
     # A write can report an acknowledgement error while it is being stopped.
     return input_error.result() if input_error.done() else result
