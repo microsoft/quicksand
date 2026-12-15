@@ -225,6 +225,55 @@ async def test_disconnect_does_not_cancel_unwinding_producer_twice():
     assert agent.stream.closed
 
 
+@pytest.mark.parametrize("stale_count", [False, True])
+async def test_exit_stops_producer_after_it_handles_its_own_cancellation(stale_count):
+    agent = HttpAgent()
+    exit_frame = {"stream": "exit", "exit_code": 0}
+
+    async def source():
+        if stale_count:
+            # A handled TaskGroup failure can leave this count nonzero on Python 3.12.
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.sleep(0)
+            agent.stream.events.put_nowait(exit_frame)
+        else:
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0):
+                    try:
+                        await asyncio.Event().wait()
+                    finally:
+                        agent.stream.events.put_nowait(exit_frame)
+                        await asyncio.sleep(0.01)
+        await asyncio.Event().wait()
+        yield b"unused"
+
+    async with connected_client(agent) as client, asyncio.timeout(1):
+        result = await client.send_stream_request({"command": "cat"}, timeout=0.12, stdin=source())
+        assert client._lock is not None and not client._lock.locked()
+    assert result["result"]["exit_code"] == 0
+    assert agent.stream.closed
+
+
+async def test_stdin_write_failure_preserves_error_unwinding_in_close():
+    async def source():
+        try:
+            yield b"once"
+        finally:
+            try:
+                raise OSError("flush failed")
+            finally:
+                await asyncio.Event().wait()
+
+    agent = HttpAgent(fail_input=True)
+    async with connected_client(agent) as client, asyncio.timeout(1):
+        with pytest.raises(OSError, match="flush failed"):
+            await client.send_stream_request({"command": "cat"}, timeout=2, stdin=source())
+    assert agent.stream.closed
+
+
 async def test_stdin_write_failure_preserves_producers_own_timeout():
     async def source():
         try:

@@ -119,9 +119,9 @@ request returns an error, Quicksand reports it through `stderr` and `exit_code`
 as above. It doesn't retry the write because the command may already have
 received the bytes. It requests cancellation immediately and gives the input
 producer a short grace period to close. Keep cleanup in the producer's `finally`
-block brief: Quicksand waits for a cancellation already in progress to finish
-instead of interrupting it a second time. Exceptions from the input producer
-still propagate to the caller after the command is cancelled.
+block brief and let cancellation propagate. If the producer is handling its own
+timeout, Quicksand waits briefly before asking it to stop. Exceptions from the
+input producer still propagate to the caller after the command is cancelled.
 
 ## Running as separate users
 

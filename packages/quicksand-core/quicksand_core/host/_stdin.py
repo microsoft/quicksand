@@ -49,10 +49,21 @@ class _StreamShutdown:
         self._cancelled: set[asyncio.Task[Any]] = set()
 
     def cancel(self, task: asyncio.Task[Any]) -> None:
-        # A second cancellation would interrupt exception unwinding, including
-        # a producer's own asyncio.timeout() converting cancellation to TimeoutError.
-        if not task.cancelling() and task.cancel(_STREAM_STOP):
+        if task not in self._cancelled and task.cancel(_STREAM_STOP):
             self._cancelled.add(task)
+
+    async def wait_for_input(self, task: asyncio.Task[None], close_timeout: float) -> None:
+        # A producer may be unwinding its own timeout. Give it time to finish,
+        # but cancelling() can stay nonzero even after cancellation was handled.
+        if not self.closing_input and task not in self._cancelled:
+            if task.cancelling():
+                await asyncio.wait({task}, timeout=_PRODUCER_CLOSE_GRACE)
+            if not self.closing_input:
+                self.cancel(task)
+        if not task.done():
+            await asyncio.wait({task}, timeout=close_timeout)
+        if self.closing_input and task.cancelling():
+            await asyncio.wait({task}, timeout=_PRODUCER_CLOSE_GRACE)
 
     @contextlib.contextmanager
     def suppress_stop(self, task: asyncio.Task[Any] | None) -> Iterator[None]:
@@ -67,6 +78,15 @@ class _StreamShutdown:
                 raise
             if not error.args and isinstance(error.__context__, asyncio.CancelledError):
                 raise
+            # Cancelling an aclose() suspended in a finally block replaces
+            # its pending exception. GeneratorExit is normal generator shutdown.
+            pending = error.__context__
+            if (
+                self.closing_input
+                and pending is not None
+                and not isinstance(pending, GeneratorExit)
+            ):
+                raise pending from pending.__cause__
 
     async def close_input(self, iterator: AsyncIterator[bytes]) -> None:
         close = getattr(iterator, "aclose", None)
@@ -119,16 +139,13 @@ async def run_with_stdin(
     loop = asyncio.get_running_loop()
     input_error: asyncio.Future[dict[str, Any]] = loop.create_future()
     shutdown = _StreamShutdown()
-    unconfirmed_write = False
 
     async def send_input(data: bytes | None) -> bool:
-        nonlocal unconfirmed_write
         params: dict[str, Any] = {"stdin_id": stdin_id}
         if data is None:
             params["eof"] = True
         else:
             params["data"] = base64.b64encode(data).decode("ascii")
-        unconfirmed_write = True
         reply = await send_request(QuicksandGuestAgentMethod.STDIN, params, timeout)
         if "error" in reply:
             # Wake the coordinator before the producer's aclose() can block.
@@ -139,7 +156,6 @@ async def run_with_stdin(
             raise RuntimeError("Invalid stdin acknowledgement from guest agent")
         if data is None and not ack["closed"]:
             raise RuntimeError("Guest agent did not acknowledge stdin EOF")
-        unconfirmed_write = False
         return ack["closed"]
 
     async def send_chunk(chunk: bytes) -> bool:
@@ -197,23 +213,19 @@ async def run_with_stdin(
         return result
     finally:
         shutdown.cancel(output_task)
-        if not shutdown.closing_input:
+        if not shutdown.closing_input and not input_task.cancelling():
             shutdown.cancel(input_task)
         cancel_guest = result is None or "error" in result
-        close_timeout = None
-        if cancel_guest:
-            # Cancelling a pending read or write can start the producer's finalizer.
-            close_timeout = _PRODUCER_CLOSE_GRACE
-        elif shutdown.closing_input or unconfirmed_write:
+        close_timeout = _PRODUCER_CLOSE_GRACE
+        if not cancel_guest:
             close_timeout = max(_PRODUCER_CLOSE_GRACE, expires_at - loop.time())
         try:
             if cancel_guest:
                 await _cancel_execution(stdin_id, send_request)
-            if close_timeout is not None and not input_task.done():
-                await asyncio.wait({input_task}, timeout=close_timeout)
+            if not input_task.done():
+                await shutdown.wait_for_input(input_task, close_timeout)
         finally:
-            if close_timeout is not None and not input_task.done():
-                shutdown.cancel(input_task)
+            shutdown.cancel(input_task)
             await asyncio.gather(input_task, output_task, return_exceptions=True)
         if result is not None:
             for task in (input_task, output_task):
