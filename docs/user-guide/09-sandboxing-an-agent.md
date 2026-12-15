@@ -208,11 +208,12 @@ async def run_execute_tool(sb: Sandbox, raw_arguments: str) -> str:
 async def run_agent(client: AsyncOpenAI, sb: Sandbox, task: str, *, max_turns: int = 15) -> str:
     input_items: list[Any] = [{"role": "user", "content": task}]
 
-    for _ in range(max_turns):
+    for turn in range(1, max_turns + 1):
         response = await client.responses.create(
             model=os.environ.get("OPENAI_MODEL", "gpt-6.2-sol"),
             instructions="You are a coding assistant in an offline Linux VM. Work in /workspace.",
             tools=TOOLS,
+            tool_choice="none" if turn == max_turns else "auto",
             input=input_items,
         )
 
@@ -232,6 +233,8 @@ async def run_agent(client: AsyncOpenAI, sb: Sandbox, task: str, *, max_turns: i
                             raise RuntimeError(f"Model refused: {part.refusal}")
             raise RuntimeError("Model returned neither a final answer nor a tool call.")
 
+        if turn == max_turns:
+            break
         input_items.extend(response.output)
         for call in tool_calls:
             if call.name != "execute":
@@ -276,7 +279,7 @@ A few details worth keeping in any production loop:
 - **Stream and interleave output.** `on_stdout` and `on_stderr` print chunks live. The tool result labels lines `stdout:` or `stderr:` in the order the callbacks received them.
 - **Clamp `timeout=` on the host.** Each request gets 1–120 seconds. Passing `stdin=b""` sends EOF immediately and selects [stdin-enabled execution](03-running-commands.md#streaming-stdin), so the guest terminates the command's process group on timeout and returns `exit_code == -1`. Older images may need a guest agent update for stdin support.
 - **Limit what goes to the model.** The tool keeps the beginning and a rolling end of the log, so the model can see test summaries, tracebacks, and timeout messages. The 8,000-character budget includes the exit code, labels, and truncation marker. Quicksand still collects the full output in `ExecuteResult`.
-- **Cap `max_turns`.** Always bound the tool loop on the host side.
+- **Reserve the last turn for the answer.** Disable tools on that turn and reject any further calls. There would be no turn left to send their results back to the model.
 - **Each `execute()` is a fresh shell.** Note in the tool description that each call runs in a fresh shell (so `cd` and shell variables do not persist across calls), and expose `cwd` and `env` on the tool so the model can set them cleanly per command.
 
 ## Working on local files
@@ -315,7 +318,7 @@ async def run_verified(client: AsyncOpenAI, task: str) -> str:
 
         for _ in range(3):
             answer = await run_agent(client, sb, task)
-            verify = await sb.execute("python3 -m unittest discover -s /workspace", stdin=b"")
+            verify = await sb.execute("python3 -m unittest discover", cwd="/workspace", stdin=b"")
             if verify.exit_code == 0:
                 break
             await sb.revert("clean")

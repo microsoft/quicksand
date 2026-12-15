@@ -224,6 +224,7 @@ async def run_agent(
             model=model,
             instructions=SYSTEM_PROMPT,
             tools=TOOLS,
+            tool_choice="none" if turn == max_turns else "auto",
             input=input_items,
         )
 
@@ -243,6 +244,8 @@ async def run_agent(
                             raise RuntimeError(f"Model refused: {part.refusal}")
             raise RuntimeError("Model returned neither a final answer nor a tool call.")
 
+        if turn == max_turns:
+            break
         input_items.extend(response.output)
 
         for call in tool_calls:

@@ -73,7 +73,7 @@ async def test_agent_returns_interleaved_output_for_the_matching_call(agent):
     ]
     sb = SimpleNamespace(execute=execute)
 
-    assert await agent.run_agent(client, sb, "task", model="test") == "done"
+    assert await agent.run_agent(client, sb, "task", model="test", max_turns=2) == "done"
     assert client.responses.create.await_args.kwargs["input"] == [
         {"role": "user", "content": "task"},
         call,
@@ -83,6 +83,25 @@ async def test_agent_returns_interleaved_output_for_the_matching_call(agent):
             "output": "exit_code: 0\nstdout: first\nstderr: warning\nstdout: last",
         },
     ]
+
+
+async def test_last_model_turn_does_not_execute_unreportable_command(agent):
+    sb = AsyncMock()
+    client = AsyncMock()
+    client.responses.create.return_value = SimpleNamespace(
+        status="completed",
+        output=[
+            SimpleNamespace(
+                type="function_call",
+                name="execute",
+                call_id="last",
+                arguments='{"command":"touch marker"}',
+            )
+        ],
+    )
+    with pytest.raises(RuntimeError, match="max_turns"):
+        await agent.run_agent(client, sb, "task", model="test", max_turns=1)
+    sb.execute.assert_not_awaited()
 
 
 @pytest.mark.parametrize("timeout", ["true", "1e999", "NaN"])
