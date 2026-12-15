@@ -116,7 +116,7 @@ async def test_exit_before_input_does_not_consume_producer():
     send.assert_not_awaited()
 
 
-async def test_early_exit_closes_a_blocked_producer():
+async def test_successful_early_exit_waits_for_slow_producer_cleanup():
     ready = asyncio.Event()
     producing = asyncio.Event()
     closed = asyncio.Event()
@@ -127,20 +127,19 @@ async def test_early_exit_closes_a_blocked_producer():
             producing.set()
             await asyncio.Event().wait()
         finally:
+            await asyncio.sleep(0.35)
             closed.set()
 
     async def response():
         ready.set()
         await producing.wait()
-        return _RESULT
+        return {"stream": "exit", "exit_code": 0}
 
     send = AsyncMock(return_value={"result": {"closed": False}})
-    assert (
-        await run_with_stdin(
-            response(), source(), stdin_id="test", ready=ready, send_request=send, timeout=2
-        )
-        == _RESULT
+    result = await run_with_stdin(
+        response(), source(), stdin_id="test", ready=ready, send_request=send, timeout=2
     )
+    assert result["exit_code"] == 0
     assert closed.is_set()
     assert send.await_count == 1
 
