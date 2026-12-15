@@ -378,6 +378,29 @@ async def test_lost_acknowledgement_does_not_swallow_producer_cancellation(wait,
     assert any(request.url.path == "/cancel" for request in agent.requests)
 
 
+@pytest.mark.parametrize("sibling_first", [False, True])
+async def test_close_propagates_upstream_cancellation_after_interrupted_gather(sibling_first):
+    async def source():
+        try:
+            yield b"once"
+        finally:
+            loop = asyncio.get_running_loop()
+            unused = loop.create_future()
+            unused.cancel("unused")
+            pending = asyncio.Event().wait()
+            reads = (unused, pending) if sibling_first else (pending, unused)
+            try:
+                await asyncio.gather(*reads, return_exceptions=True)
+            finally:
+                upstream = loop.create_future()
+                upstream.cancel("source failed")
+                await upstream
+
+    async with connected_client(HttpAgent(fail_input=True)) as client, asyncio.timeout(2):
+        with pytest.raises(asyncio.CancelledError, match="source failed"):
+            await client.send_stream_request({"command": "cat"}, timeout=2, stdin=source())
+
+
 @pytest.mark.parametrize("failed_output", [False, True])
 async def test_input_failure_cancels_guest_before_http_release(failed_output):
     closing = asyncio.Event()
@@ -560,6 +583,7 @@ async def test_http_close_after_slow_producer_cleanup_preserves_success():
 async def test_read_failure_during_http_release_propagates():
     agent = HttpAgent()
     closing = asyncio.Event()
+    finished = asyncio.Event()
 
     async def source():
         yield b"first"
@@ -569,10 +593,11 @@ async def test_read_failure_during_http_release_propagates():
         finally:
             await closing.wait()
             await asyncio.sleep(0.01)
+            finished.set()
 
     async def close():
         closing.set()
-        await asyncio.sleep(0)
+        await finished.wait()
         agent.stream.closed = True
 
     async with connected_client(agent) as client:
@@ -582,6 +607,44 @@ async def test_read_failure_during_http_release_propagates():
         ):
             await client.send_stream_request({"command": "cat"}, timeout=2, stdin=source())
     assert agent.stream.closed
+
+
+@pytest.mark.parametrize("cancel_caller", [False, True])
+async def test_finished_command_leaves_later_queue_input_for_next_consumer(cancel_caller):
+    agent = HttpAgent()
+    reading = asyncio.Event()
+    released = asyncio.Event()
+    queue = asyncio.Queue()
+
+    async def source():
+        yield b"first"
+        reading.set()
+        yield await queue.get()
+
+    async def close():
+        released.set()
+        agent.stream.closed = True
+
+    async with connected_client(agent) as client, asyncio.timeout(2):
+        with patch.object(agent.stream, "aclose", close):
+            task = asyncio.create_task(
+                client.send_stream_request({"command": "cat"}, timeout=2, stdin=source())
+            )
+            await reading.wait()
+            if cancel_caller:
+                task.cancel()
+            else:
+                agent.stream.events.put_nowait({"stream": "exit", "exit_code": 0})
+            await released.wait()
+            await asyncio.sleep(0.02)
+            queue.put_nowait(b"next command")
+            if cancel_caller:
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                assert (await task)["result"]["exit_code"] == 0
+    assert agent.received == b"first"
+    assert queue.get_nowait() == b"next command"
 
 
 async def test_upstream_cancellation_scheduled_on_http_release_propagates():

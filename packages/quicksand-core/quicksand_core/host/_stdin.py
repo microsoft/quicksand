@@ -29,7 +29,6 @@ STDIN_UNSUPPORTED = (
     "For OCI images, upgrade quicksand-kernel on the host and start a new sandbox."
 )
 _CANCEL_TIMEOUT = 2.0
-_PRODUCER_READ_GRACE = 0.05
 _PRODUCER_CLOSE_GRACE = 0.8
 
 SendRequest = Callable[
@@ -45,28 +44,37 @@ def validate_stdin(source: StdinSource) -> None:
 
 class _InputShutdown:
     def __init__(self) -> None:
+        self._task: asyncio.Task[None] | None = None
         self._closing = False
+        self._close_timer: asyncio.TimerHandle | None = None
         self._stop: object | None = None
 
-    def _cancel(self, task: asyncio.Task[None]) -> None:
+    def _cancel(self) -> None:
+        assert self._task is not None
         marker = object()
-        if task.cancel(marker):
+        if self._task.cancel(marker):
             self._stop = marker
+
+    def _limit_close(self) -> None:
+        self._close_timer = asyncio.get_running_loop().call_later(
+            _PRODUCER_CLOSE_GRACE, self._cancel
+        )
 
     async def stop(self, task: asyncio.Task[None]) -> None:
         if task.done():
             return
+        self._task = task
         try:
-            if not self._closing:
-                # A read may already be unwinding a generator's finally block.
-                grace = _PRODUCER_CLOSE_GRACE if task.cancelling() else _PRODUCER_READ_GRACE
-                await asyncio.wait({task}, timeout=grace)
+            if self._closing:
+                self._limit_close()
+            else:
+                # Let already scheduled results run, but don't wait for new
+                # data that belongs to the next consumer of the input source.
+                await asyncio.sleep(0)
                 if not self._closing:
-                    self._cancel(task)
+                    self._cancel()
             if not task.done():
-                await asyncio.wait({task}, timeout=_PRODUCER_CLOSE_GRACE)
-            if not task.done() and task.cancelling():
-                await asyncio.wait({task}, timeout=_PRODUCER_CLOSE_GRACE)
+                await asyncio.wait({task}, timeout=_CANCEL_TIMEOUT)
         except asyncio.CancelledError:
             # The caller may have interrupted the wait before we stopped the
             # read. Its first cancellation can start a separate finalizer.
@@ -74,11 +82,16 @@ class _InputShutdown:
             await asyncio.wait({task}, timeout=_PRODUCER_CLOSE_GRACE)
             raise
         finally:
-            self._cancel(task)
+            if not self._closing or self._stop is not None:
+                self._cancel()
 
     @contextlib.contextmanager
     def operation(self, *, closing: bool = False) -> Iterator[None]:
         self._closing = closing
+        # aclose() can start after even the last read cancellation. Give
+        # it its own deadline rather than relying on a pending read timer.
+        if closing and self._task is not None:
+            self._limit_close()
         try:
             yield
         except asyncio.CancelledError as error:
@@ -90,18 +103,19 @@ class _InputShutdown:
             # message. A finalizer may instead raise a new cancellation while
             # handling our stop, even if a nested gather stripped its marker.
             previous = error.__context__
-            if isinstance(previous, asyncio.CancelledError):
-                if previous.args and previous.args[0] is self._stop:
-                    raise
-                if closing and not previous.args:
-                    raise
+            if isinstance(previous, asyncio.CancelledError) and (
+                closing or (previous.args and previous.args[0] is self._stop)
+            ):
+                raise
         finally:
+            if self._close_timer is not None:
+                self._close_timer.cancel()
+                self._close_timer = None
             # A stop belongs only to this operation, never to the read error
             # already propagating through aclose() or a subsequent operation.
             if self._stop is not None:
-                task = asyncio.current_task()
-                assert task is not None
-                task.uncancel()
+                assert self._task is not None
+                self._task.uncancel()
                 self._stop = None
             self._closing = False
 

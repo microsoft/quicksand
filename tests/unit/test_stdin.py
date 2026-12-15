@@ -234,6 +234,41 @@ async def test_exit_during_producer_close_preserves_read_error(error_type):
     assert closed.is_set()
 
 
+async def test_iterator_close_gets_its_own_deadline_after_a_stalled_read(monkeypatch):
+    monkeypatch.setattr("quicksand_core.host._stdin._CANCEL_TIMEOUT", 0.1)
+    monkeypatch.setattr("quicksand_core.host._stdin._PRODUCER_CLOSE_GRACE", 0.04)
+    ready = asyncio.Event()
+    reading = asyncio.Event()
+    closing = asyncio.Event()
+
+    class Source:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            reading.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.Event().wait()
+
+        async def aclose(self):
+            closing.set()
+            await asyncio.Event().wait()
+
+    async def response():
+        ready.set()
+        await reading.wait()
+        return _RESULT
+
+    async with asyncio.timeout(1):
+        result = await run_with_stdin(
+            response(), Source(), stdin_id="test", ready=ready, send_request=AsyncMock(), timeout=2
+        )
+    assert result == _RESULT
+    assert closing.is_set()
+
+
 @pytest.mark.parametrize("command_exits", [False, True])
 async def test_lost_stdin_ack_interrupts_blocked_producer_cleanup(command_exits):
     ready = asyncio.Event()
