@@ -10,9 +10,10 @@ import socket
 import struct
 import sys
 from collections.abc import Awaitable, Callable
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
+from quicksand_core import Sandbox
 from quicksand_core._types import QuicksandGuestAgentMethod
 from quicksand_core.host.virtio_serial_agent_client import VirtioSerialAgentClient
 
@@ -356,6 +357,34 @@ async def test_stream_request_accumulates_multi_frame_output() -> None:
         ("out", "world\n"),
         ("err", "warn\n"),
     ]
+
+
+async def test_execute_preserves_output_before_stream_error():
+    async def handler(msg):
+        return [
+            {"id": msg["id"], "stream": "stdout", "data": "working\n"},
+            {"id": msg["id"], "stream": "stderr", "data": "warning\n"},
+            {"id": msg["id"], "error": {"message": "connection closed"}},
+        ]
+
+    stdout: list[str] = []
+    stderr: list[str] = []
+    async with FakeAgent(handler) as agent:
+        client = await _connected_client(agent)
+        try:
+            sb = Sandbox(image="alpine")
+            sb._is_running = True
+            sb._process_manager = MagicMock(is_running=True)
+            sb._agent_client = client
+            result = await sb.execute("test", on_stdout=stdout.append, on_stderr=stderr.append)
+        finally:
+            await client.close()
+
+    assert result.exit_code == -1
+    assert stdout == ["working\n"]
+    assert stderr == ["warning\n", "connection closed"]
+    assert result.stdout == "".join(stdout)
+    assert result.stderr == "".join(stderr)
 
 
 async def test_legacy_agent_rejects_stdin_without_consuming_it():

@@ -21,6 +21,7 @@ from ._stdin import (
     run_with_stdin,
     validate_stdin,
 )
+from ._stream import ExecutionStream
 
 logger = logging.getLogger("quicksand.quicksand_guest_agent")
 
@@ -324,10 +325,11 @@ class QuicksandGuestAgentClient:
         if self._lock is None:
             self._lock = asyncio.Lock()
         async with self._lock:
-            response = self._receive_stream(params, timeout, on_stdout, on_stderr, ready)
+            stream = ExecutionStream(on_stdout, on_stderr, ready)
+            response = self._receive_stream(params, timeout, stream)
             if stdin is not None:
                 assert stdin_id is not None and ready is not None
-                return await run_with_stdin(
+                terminal = await run_with_stdin(
                     response,
                     stdin,
                     stdin_id=stdin_id,
@@ -335,21 +337,17 @@ class QuicksandGuestAgentClient:
                     send_request=self.send_request,
                     timeout=timeout,
                 )
-            return await response
+            else:
+                terminal = await response
+            return stream.finish(terminal)
 
     async def _receive_stream(
         self,
         params: dict[str, Any],
         timeout: float,
-        on_stdout: Callable[[str], None] | None,
-        on_stderr: Callable[[str], None] | None,
-        ready: asyncio.Event | None,
+        stream: ExecutionStream,
     ) -> dict[str, Any]:
         assert self._client is not None
-        stdout_parts: list[str] = []
-        stderr_parts: list[str] = []
-        exit_code = -1
-        exited = False
         try:
             async with self._client.stream(
                 "POST",
@@ -368,41 +366,15 @@ class QuicksandGuestAgentClient:
                     try:
                         event = json.loads(line[6:])
                     except json.JSONDecodeError:
-                        if ready is not None:
+                        if stream.ready is not None:
                             return {"error": {"message": "Invalid guest stream event"}}
                         continue
                     if not isinstance(event, dict):
                         return {"error": {"message": "Invalid guest stream event"}}
-                    if "error" in event:
-                        return {"error": event["error"]}
-                    stream = event.get("stream")
-                    if stream == "ready":
-                        if ready is not None:
-                            ready.set()
-                    elif stream == "stdout":
-                        data = event.get("data", "")
-                        stdout_parts.append(data)
-                        if on_stdout:
-                            on_stdout(data)
-                    elif stream == "stderr":
-                        data = event.get("data", "")
-                        stderr_parts.append(data)
-                        if on_stderr:
-                            on_stderr(data)
-                    elif stream == "exit":
-                        exit_code = event.get("exit_code", -1)
-                        exited = True
-                        break
+                    if stream.feed(event):
+                        return event
 
-            if ready is not None and not exited:
-                return {"error": {"message": "Guest stream ended without an exit status"}}
-            return {
-                "result": {
-                    "stdout": "".join(stdout_parts),
-                    "stderr": "".join(stderr_parts),
-                    "exit_code": exit_code,
-                }
-            }
+            return {"error": {"message": "Guest stream ended without an exit status"}}
         except httpx.TransportError as error:
             return {"error": {"message": f"Stream connection error: {error}"}}
         except httpx.HTTPStatusError as error:

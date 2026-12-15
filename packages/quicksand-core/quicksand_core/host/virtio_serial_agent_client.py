@@ -33,6 +33,7 @@ from ._stdin import (
     run_with_stdin,
     validate_stdin,
 )
+from ._stream import ExecutionStream
 
 logger = logging.getLogger("quicksand.virtio_agent")
 
@@ -429,6 +430,7 @@ class VirtioSerialAgentClient:
 
         msg = {"id": request_id, "method": "execute_stream", "params": params}
 
+        stream = ExecutionStream(on_stdout, on_stderr, ready)
         writer = self._writer
         writer_lock = self._writer_lock
 
@@ -439,12 +441,15 @@ class VirtioSerialAgentClient:
                     await writer.drain()
             except (ConnectionResetError, OSError) as error:
                 return {"error": {"message": f"Stream connection error: {error}"}}
-            return await self._consume_stream(queue, on_stdout, on_stderr, ready)
+            while True:
+                frame = await queue.get()
+                if stream.feed(frame):
+                    return frame
 
         try:
             if stdin is not None:
                 assert stdin_id is not None and ready is not None
-                return await run_with_stdin(
+                terminal = await run_with_stdin(
                     receive(),
                     stdin,
                     stdin_id=stdin_id,
@@ -452,47 +457,13 @@ class VirtioSerialAgentClient:
                     send_request=self.send_request,
                     timeout=timeout,
                 )
-            try:
-                return await asyncio.wait_for(receive(), timeout=timeout)
-            except TimeoutError:
-                return {"error": {"message": f"Stream timed out after {timeout}s"}}
+            else:
+                try:
+                    terminal = await asyncio.wait_for(receive(), timeout=timeout)
+                except TimeoutError:
+                    terminal = {"error": {"message": f"Stream timed out after {timeout}s"}}
+            return stream.finish(terminal)
         finally:
             # Drop any further frames for this id (the reader will log+skip
             # them once we're no longer registered).
             self._pending_streams.pop(request_id, None)
-
-    async def _consume_stream(
-        self,
-        queue: asyncio.Queue[dict],
-        on_stdout: Callable[[str], None] | None,
-        on_stderr: Callable[[str], None] | None,
-        ready: asyncio.Event | None = None,
-    ) -> dict[str, Any]:
-        stdout_parts: list[str] = []
-        stderr_parts: list[str] = []
-        while True:
-            frame = await queue.get()
-            if "error" in frame:
-                return {"error": frame["error"]}
-            stream = frame.get("stream")
-            if stream == "ready":
-                if ready is not None:
-                    ready.set()
-            elif stream == "stdout":
-                data = frame.get("data", "")
-                stdout_parts.append(data)
-                if on_stdout:
-                    on_stdout(data)
-            elif stream == "stderr":
-                data = frame.get("data", "")
-                stderr_parts.append(data)
-                if on_stderr:
-                    on_stderr(data)
-            elif stream == "exit":
-                return {
-                    "result": {
-                        "stdout": "".join(stdout_parts),
-                        "stderr": "".join(stderr_parts),
-                        "exit_code": frame.get("exit_code", -1),
-                    }
-                }

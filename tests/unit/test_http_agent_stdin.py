@@ -50,7 +50,8 @@ class HttpAgent:
             self.stdin_id = params.get("stdin_id")
             if self.stdin_id is None:
                 self.stream.events.put_nowait({"stream": "stdout", "data": "legacy"})
-                self.stream.events.put_nowait({"stream": "exit", "exit_code": 0})
+                if not self.omit_exit:
+                    self.stream.events.put_nowait({"stream": "exit", "exit_code": 0})
             else:
                 self.stream.events.put_nowait({"stream": "ready"})
                 self.stream.events.put_nowait({"stream": "stdout", "data": "prompt>"})
@@ -169,14 +170,17 @@ async def test_http_timeout_cancels_command_and_closes_producer():
     async with connected_client(agent) as client:
         result = await client.send_stream_request({"command": "cat"}, timeout=0.1, stdin=source())
     assert "timed out" in result["error"]["message"]
+    assert result["error"]["stdout"].startswith("prompt>")
     assert closed.is_set()
     assert any(request.url.path == "/cancel" for request in agent.requests)
     assert agent.stream.closed
 
 
-async def test_http_missing_exit_status_is_an_error():
+@pytest.mark.parametrize("stdin", [None, b"unused"])
+async def test_http_missing_exit_status_preserves_partial_output(stdin):
     agent = HttpAgent(omit_exit=True)
     async with connected_client(agent) as client:
-        result = await client.send_stream_request({"command": "cat"}, timeout=2, stdin=b"unused")
+        result = await client.send_stream_request({"command": "cat"}, timeout=2, stdin=stdin)
     assert "without an exit status" in result["error"]["message"]
-    assert any(request.url.path == "/cancel" for request in agent.requests)
+    assert result["error"]["stdout"] == ("prompt>" if stdin is not None else "legacy")
+    assert any(request.url.path == "/cancel" for request in agent.requests) == (stdin is not None)

@@ -1318,8 +1318,18 @@ class TestSandboxExecuteErrorStreaming:
         sb._process_manager = MagicMock(is_running=True)
         client = AsyncMock(spec=VirtioSerialAgentClient)
         client.send_stream_request.return_value = {"error": {"message": error_message}}
+        client.send_request.return_value = {"error": {"message": error_message, "ambiguous": True}}
         sb._agent_client = client
         return sb
+
+    @pytest.mark.asyncio
+    async def test_non_streaming_timeout_accepts_transport_metadata(self):
+        sb = self._running_sandbox("Request timed out after 35s")
+
+        result = await sb.execute("sleep 60")
+
+        assert result.exit_code == -1
+        assert result.stderr == "Request timed out after 35s"
 
     @pytest.mark.asyncio
     async def test_execute_error_response_invokes_on_stderr(self):
