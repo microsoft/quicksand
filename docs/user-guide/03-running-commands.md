@@ -117,8 +117,9 @@ Input consumption stops when the command exits. Cancelling the call or reaching
 its timeout terminates the stdin-enabled command's process group. If a stdin
 request returns an error, Quicksand reports it through `stderr` and `exit_code`
 as above. It doesn't retry the write because the command may already have
-received the bytes. Exceptions from the input producer still propagate to
-the caller after the command is cancelled.
+received the bytes. It requests cancellation immediately and gives the input
+producer a short grace period to close. Exceptions from the input producer
+still propagate to the caller after the command is cancelled.
 
 ## Running as separate users
 
