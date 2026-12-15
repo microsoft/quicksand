@@ -164,7 +164,9 @@ async def test_http_input_is_never_retried_after_lost_acknowledgement():
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
-@pytest.mark.parametrize("read", ["nested", "handled", "cancelled-first", "cancelled-last"])
+@pytest.mark.parametrize(
+    "read", ["nested", "handled", "shielded", "cancelled-first", "cancelled-last"]
+)
 async def test_cancelling_gathered_stdin_reads_preserves_command_result(interrupted, read):
     agent = HttpAgent()
     errors = []
@@ -182,6 +184,13 @@ async def test_cancelling_gathered_stdin_reads_preserves_command_result(interrup
                 await previous
             except asyncio.CancelledError:
                 await asyncio.gather(asyncio.gather(pending), return_exceptions=True)
+        elif read == "shielded":
+            sibling = asyncio.create_task(asyncio.Event().wait())
+            sibling.cancel("unused")
+            try:
+                await asyncio.shield(sibling)
+            except asyncio.CancelledError:
+                await asyncio.gather(pending, sibling, return_exceptions=True)
         else:
             auxiliary = asyncio.get_running_loop().create_future()
             auxiliary.cancel("unused")
@@ -339,6 +348,7 @@ async def test_stdin_write_failure_preserves_producers_own_timeout():
         ("direct", "producer cancelled"),
         ("direct", None),
         ("nested", "producer cancelled"),
+        ("nested", None),
     ],
 )
 async def test_lost_acknowledgement_does_not_swallow_producer_cancellation(wait, message):
@@ -505,18 +515,20 @@ async def test_http_close_failure_preserves_output():
     assert "failed to close" in result["error"]["message"]
 
 
-async def test_http_stalled_close_respects_timeout_and_releases_execution_lock():
-    agent = HttpAgent()
+@pytest.mark.parametrize(("stdin", "output"), [(b"", "prompt>"), (None, "legacy")])
+async def test_http_stalled_close_respects_timeout_and_releases_execution_lock(stdin, output):
+    agent = HttpAgent(omit_exit=stdin is None)
 
     async def close():
         await asyncio.Event().wait()
 
     async with connected_client(agent) as client, asyncio.timeout(1):
         with patch.object(agent.stream, "aclose", close):
-            result = await client.send_stream_request({"command": "cat"}, timeout=0.08, stdin=b"")
+            result = await client.send_stream_request({"command": "cat"}, timeout=0.08, stdin=stdin)
         assert "timed out" in result["error"]["message"]
-        assert result["error"]["stdout"] == "prompt>"
+        assert result["error"]["stdout"] == output
         agent.stream = EventStream()
+        agent.omit_exit = False
         next_result = await client.send_stream_request({"command": "echo legacy"}, timeout=0.2)
         assert next_result["result"]["stdout"] == "legacy"
 
@@ -556,6 +568,7 @@ async def test_read_failure_during_http_release_propagates():
             raise OSError("producer failed")
         finally:
             await closing.wait()
+            await asyncio.sleep(0.01)
 
     async def close():
         closing.set()
@@ -615,8 +628,10 @@ async def test_successful_exit_does_not_wait_out_command_budget_for_close():
     assert agent.stream.closed
 
 
-async def test_caller_cancellation_interrupts_cleanup_of_a_stopped_read():
+@pytest.mark.parametrize("during_release", [False, True])
+async def test_caller_cancellation_interrupts_cleanup_of_a_stopped_read(during_release):
     agent = HttpAgent()
+    released = asyncio.Event()
     closing = asyncio.Event()
     release = asyncio.Event()
 
@@ -629,21 +644,30 @@ async def test_caller_cancellation_interrupts_cleanup_of_a_stopped_read():
             closing.set()
             await release.wait()
 
+    async def close():
+        agent.stream.closed = True
+        released.set()
+
     async with connected_client(agent) as client:
-        task = asyncio.create_task(
-            client.send_stream_request({"command": "cat"}, timeout=5, stdin=source())
-        )
-        try:
-            await asyncio.wait_for(closing.wait(), timeout=1)
-            task.cancel("caller stopped")
-            done, _ = await asyncio.wait({task}, timeout=0.5)
-            assert task in done
-            with pytest.raises(asyncio.CancelledError, match="caller stopped"):
-                await task
-            assert client._lock is not None and not client._lock.locked()
-        finally:
-            release.set()
-            await asyncio.gather(task, return_exceptions=True)
+        with patch.object(agent.stream, "aclose", close):
+            task = asyncio.create_task(
+                client.send_stream_request({"command": "cat"}, timeout=5, stdin=source())
+            )
+            try:
+                if during_release:
+                    await asyncio.wait_for(released.wait(), timeout=1)
+                    await asyncio.sleep(0)
+                else:
+                    await asyncio.wait_for(closing.wait(), timeout=1)
+                task.cancel("caller stopped")
+                done, _ = await asyncio.wait({task}, timeout=2 if during_release else 0.5)
+                assert task in done
+                with pytest.raises(asyncio.CancelledError, match="caller stopped"):
+                    await task
+                assert client._lock is not None and not client._lock.locked()
+            finally:
+                release.set()
+                await asyncio.gather(task, return_exceptions=True)
     assert agent.stream.closed
 
 

@@ -1,9 +1,22 @@
 """Output shared by the HTTP and virtio-serial execution streams."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
+
+
+async def receive_with_timeout(
+    response: Awaitable[dict[str, Any]], timeout: float
+) -> dict[str, Any]:
+    deadline = asyncio.timeout(timeout)
+    try:
+        async with deadline:
+            return await response
+    except TimeoutError:
+        if not deadline.expired():
+            raise
+        return {"error": {"message": f"Stream timed out after {timeout}s"}}
 
 
 @dataclass

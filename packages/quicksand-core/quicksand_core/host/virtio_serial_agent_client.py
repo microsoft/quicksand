@@ -33,7 +33,7 @@ from ._stdin import (
     run_with_stdin,
     validate_stdin,
 )
-from ._stream import ExecutionStream
+from ._stream import ExecutionStream, receive_with_timeout
 
 logger = logging.getLogger("quicksand.virtio_agent")
 
@@ -458,14 +458,7 @@ class VirtioSerialAgentClient:
                     timeout=timeout,
                 )
             else:
-                deadline = asyncio.timeout(timeout)
-                try:
-                    async with deadline:
-                        terminal = await receive()
-                except TimeoutError:
-                    if not deadline.expired():
-                        raise
-                    terminal = {"error": {"message": f"Stream timed out after {timeout}s"}}
+                terminal = await receive_with_timeout(receive(), timeout)
             return stream.finish(terminal)
         finally:
             # Drop any further frames for this id (the reader will log+skip

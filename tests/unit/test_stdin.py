@@ -200,7 +200,8 @@ async def test_exit_preserves_stdin_failure_returned_during_write_shutdown():
     assert methods == [QuicksandGuestAgentMethod.STDIN, QuicksandGuestAgentMethod.CANCEL]
 
 
-async def test_exit_during_producer_close_preserves_read_error():
+@pytest.mark.parametrize("error_type", [OSError, asyncio.CancelledError])
+async def test_exit_during_producer_close_preserves_read_error(error_type):
     ready = asyncio.Event()
     closing = asyncio.Event()
     closed = asyncio.Event()
@@ -210,11 +211,15 @@ async def test_exit_during_producer_close_preserves_read_error():
             return self
 
         async def __anext__(self):
-            raise OSError("producer read failed")
+            raise error_type("producer read failed")
 
         async def aclose(self):
             closing.set()
-            await asyncio.sleep(0.02)
+            if error_type is asyncio.CancelledError:
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.Event().wait()
+            else:
+                await asyncio.sleep(0.02)
             closed.set()
 
     async def response():
@@ -222,7 +227,7 @@ async def test_exit_during_producer_close_preserves_read_error():
         await closing.wait()
         return {"stream": "exit", "exit_code": 0}
 
-    with pytest.raises(OSError, match="producer read failed"):
+    with pytest.raises(error_type, match="producer read failed"):
         await run_with_stdin(
             response(), Source(), stdin_id="test", ready=ready, send_request=AsyncMock(), timeout=2
         )
@@ -360,6 +365,35 @@ async def test_cancellation_before_ready_still_cancels_remote_command():
         await task
     assert send.await_args is not None
     assert send.await_args.args[0] == QuicksandGuestAgentMethod.CANCEL
+
+
+async def test_cancelled_execution_does_not_send_a_newly_ready_chunk():
+    ready = asyncio.Event()
+    producing = asyncio.Event()
+    release = asyncio.Event()
+    send = AsyncMock(return_value={"result": {"cancelled": True, "closed": False}})
+
+    async def source():
+        producing.set()
+        await release.wait()
+        yield b"late"
+
+    async def response():
+        ready.set()
+        await asyncio.Event().wait()
+        return _RESULT
+
+    task = asyncio.create_task(
+        run_with_stdin(
+            response(), source(), stdin_id="test", ready=ready, send_request=send, timeout=2
+        )
+    )
+    await producing.wait()
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert [call.args[0] for call in send.await_args_list] == [QuicksandGuestAgentMethod.CANCEL]
 
 
 @pytest.mark.parametrize("stalled_cleanup", [False, True])
