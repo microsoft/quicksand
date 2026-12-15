@@ -100,7 +100,8 @@ async def run_with_stdin(
             params["data"] = base64.b64encode(data).decode("ascii")
         return await send_request(QuicksandGuestAgentMethod.STDIN, params, timeout)
 
-    input_error: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+    loop = asyncio.get_running_loop()
+    input_error: asyncio.Future[dict[str, Any]] = loop.create_future()
     unconfirmed_write = False
 
     async def feed() -> None:
@@ -128,7 +129,8 @@ async def run_with_stdin(
 
     output_task = asyncio.create_task(response)
     input_task = asyncio.create_task(feed())
-    deadline = asyncio.timeout(timeout)
+    expires_at = loop.time() + timeout
+    deadline = asyncio.timeout_at(expires_at)
     result: dict[str, Any] | None = None
     try:
         async with deadline:
@@ -136,8 +138,11 @@ async def run_with_stdin(
                 (output_task, input_task, input_error), return_when=asyncio.FIRST_COMPLETED
             )
             if input_task in done:
-                await input_task
-            result = input_error.result() if input_error.done() else await output_task
+                input_task.result()
+                if not input_error.done() and not output_task.done():
+                    # Keep cancellation of the receiver explicit in the cleanup below.
+                    await asyncio.wait({output_task})
+            result = input_error.result() if input_error.done() else output_task.result()
         return result
     except TimeoutError:
         if not deadline.expired():
@@ -149,28 +154,27 @@ async def run_with_stdin(
         )
         return result
     finally:
-        output_task.cancel()
-        # A failed write already started aclose(); cancelling a pending write starts it too.
-        if not input_error.done():
-            input_task.cancel()
-        cancel_guest = result is None or "error" in result
-        # A guest failure can precede a failed write acknowledgement, but a -1
-        # exit alone doesn't imply that the producer is stuck closing a write.
-        limit_cleanup = input_error.done() or (
-            unconfirmed_write
-            and result is not None
-            and ("error" in result or result.get("exit_code") == -1)
-        )
+        cancelled_output = output_task.cancel()
+        cancelled_input = not input_error.done() and input_task.cancel()
+        close_timeout = None
+        if input_error.done():
+            close_timeout = _PRODUCER_CLOSE_GRACE
+        elif unconfirmed_write and result is not None:
+            # An exit during a write is not a failed acknowledgement. Allow the
+            # remaining command budget before interrupting a blocked finalizer.
+            close_timeout = max(_PRODUCER_CLOSE_GRACE, expires_at - loop.time())
         try:
-            if cancel_guest:
+            if result is None or "error" in result:
                 await _cancel_execution(stdin_id, send_request)
-            if limit_cleanup and not input_task.done():
-                await asyncio.wait({input_task}, timeout=_PRODUCER_CLOSE_GRACE)
+            if close_timeout is not None and not input_task.done():
+                await asyncio.wait({input_task}, timeout=close_timeout)
         finally:
-            if limit_cleanup and not input_task.done():
-                input_task.cancel()
-            cleanup = await asyncio.gather(input_task, output_task, return_exceptions=True)
+            if close_timeout is not None and not input_task.done():
+                cancelled_input = input_task.cancel() or cancelled_input
+            await asyncio.gather(input_task, output_task, return_exceptions=True)
         if result is not None:
-            for error in cleanup:
-                if isinstance(error, Exception):
-                    raise error
+            # Suppress only cancellations we requested, not a caller's CancelledError.
+            if not (cancelled_input and input_task.cancelled()):
+                input_task.result()
+            if not (cancelled_output and output_task.cancelled()):
+                output_task.result()

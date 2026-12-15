@@ -163,6 +163,22 @@ async def test_http_input_is_never_retried_after_lost_acknowledgement():
     assert agent.stream.closed
 
 
+async def test_lost_acknowledgement_does_not_swallow_producer_cancellation():
+    async def source():
+        try:
+            yield b"once"
+        finally:
+            await asyncio.sleep(0.02)
+            raise asyncio.CancelledError("producer cancelled")
+
+    agent = HttpAgent(fail_input=True)
+    async with connected_client(agent) as client:
+        with pytest.raises(asyncio.CancelledError, match="producer cancelled"):
+            await client.send_stream_request({"command": "cat"}, timeout=2, stdin=source())
+    assert agent.stream.closed
+    assert any(request.url.path == "/cancel" for request in agent.requests)
+
+
 async def test_http_stdin_write_error_delivered_once_across_both_channels():
     message = "Failed to write stdin: I/O error"
     stderr = []
@@ -228,6 +244,22 @@ async def test_http_close_failure_preserves_output():
     assert "failed to close" in result["error"]["message"]
 
 
+async def test_http_stalled_close_respects_timeout_and_releases_execution_lock():
+    agent = HttpAgent()
+
+    async def close():
+        await asyncio.Event().wait()
+
+    async with connected_client(agent) as client, asyncio.timeout(1):
+        with patch.object(agent.stream, "aclose", close):
+            result = await client.send_stream_request({"command": "cat"}, timeout=0.08, stdin=b"")
+        assert "timed out" in result["error"]["message"]
+        assert result["error"]["stdout"] == "prompt>"
+        agent.stream = EventStream()
+        next_result = await client.send_stream_request({"command": "echo legacy"}, timeout=0.2)
+        assert next_result["result"]["stdout"] == "legacy"
+
+
 async def test_http_close_failure_does_not_mask_callback_error():
     chunks = []
 
@@ -249,7 +281,8 @@ async def test_http_close_failure_does_not_mask_callback_error():
     assert chunks == ["legacy"]
 
 
-async def test_stdin_failure_during_callback_error_does_not_interrupt_http_close():
+@pytest.mark.parametrize("error_type", [ValueError, asyncio.CancelledError])
+async def test_stdin_failure_during_callback_error_does_not_interrupt_http_close(error_type):
     agent = HttpAgent(write_error="failed write")
 
     async def source():
@@ -259,7 +292,7 @@ async def test_stdin_failure_during_callback_error_does_not_interrupt_http_close
             await asyncio.sleep(0.1)
 
     def fail(chunk):
-        raise ValueError("sink failed")
+        raise error_type("sink failed")
 
     async def close():
         await asyncio.sleep(0.03)
@@ -268,7 +301,7 @@ async def test_stdin_failure_during_callback_error_does_not_interrupt_http_close
     async with connected_client(agent) as client:
         with (
             patch.object(agent.stream, "aclose", close),
-            pytest.raises(ValueError, match="sink failed"),
+            pytest.raises(error_type, match="sink failed"),
         ):
             await client.send_stream_request(
                 {"command": "cat"}, timeout=2, stdin=source(), on_stderr=fail
