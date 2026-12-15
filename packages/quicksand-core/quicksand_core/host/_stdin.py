@@ -156,8 +156,10 @@ async def run_with_stdin(
         cancel_guest = result is None or "error" in result
         # A guest failure can precede a failed write acknowledgement, but a -1
         # exit alone doesn't imply that the producer is stuck closing a write.
-        limit_cleanup = unconfirmed_write and (
-            cancel_guest or (result is not None and result.get("exit_code") == -1)
+        limit_cleanup = input_error.done() or (
+            unconfirmed_write
+            and result is not None
+            and ("error" in result or result.get("exit_code") == -1)
         )
         try:
             if cancel_guest:

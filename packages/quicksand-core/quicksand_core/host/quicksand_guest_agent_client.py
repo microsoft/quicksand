@@ -337,48 +337,41 @@ class QuicksandGuestAgentClient:
             self._lock = asyncio.Lock()
         async with self._lock:
             stream = ExecutionStream(on_stdout, on_stderr, ready)
-            response = self._receive_stream(params, timeout, stream)
-            if stdin is not None:
-                assert stdin_id is not None and ready is not None
-                terminal = await run_with_stdin(
-                    response,
-                    stdin,
-                    stdin_id=stdin_id,
-                    ready=ready,
-                    send_request=self.send_request,
-                    timeout=timeout,
-                )
-            else:
-                terminal = await response
-            return stream.finish(terminal)
+            events = self._stream_events(params, timeout)
 
-    async def _receive_stream(
-        self,
-        params: dict[str, Any],
-        timeout: float,
-        stream: ExecutionStream,
-    ) -> dict[str, Any]:
-        events = self._stream_events(params, timeout)
-        terminal = None
-        try:
-            async for event in events:
-                if stream.feed(event):
-                    terminal = event
-                    break
-        except _GuestStreamError as error:
-            return {"error": {"message": str(error)}}
-        finally:
+            async def receive() -> dict[str, Any]:
+                try:
+                    async for event in events:
+                        if stream.feed(event):
+                            return event
+                except _GuestStreamError as error:
+                    return {"error": {"message": str(error)}}
+                return {"error": {"message": "Guest stream ended without an exit status"}}
+
+            terminal = None
             try:
-                await events.aclose()
-            except _GuestStreamError as error:
-                if terminal is None or "error" in terminal:
-                    # Don't mask a callback exception, cancellation or guest error.
-                    logger.warning("Failed to close interrupted guest stream: %s", error)
+                if stdin is not None:
+                    assert stdin_id is not None and ready is not None
+                    terminal = await run_with_stdin(
+                        receive(),
+                        stdin,
+                        stdin_id=stdin_id,
+                        ready=ready,
+                        send_request=self.send_request,
+                        timeout=timeout,
+                    )
                 else:
-                    terminal = {"error": {"message": str(error)}}
-        if terminal is None:
-            return {"error": {"message": "Guest stream ended without an exit status"}}
-        return terminal
+                    terminal = await receive()
+            finally:
+                # Close after the stdin coordinator has observed any callback exception.
+                try:
+                    await events.aclose()
+                except _GuestStreamError as error:
+                    if terminal is None or "error" in terminal:
+                        logger.warning("Failed to close interrupted guest stream: %s", error)
+                    else:
+                        terminal = {"error": {"message": str(error)}}
+            return stream.finish(terminal)
 
     async def _stream_events(
         self, params: dict[str, Any], timeout: float
