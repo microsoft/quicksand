@@ -186,6 +186,26 @@ async def test_cancelling_gathered_stdin_reads_preserves_command_result(interrup
     assert result.stderr == "".join(errors)
 
 
+@pytest.mark.parametrize("slow_first", [False, True])
+async def test_gathered_cleanup_after_interrupted_stdin_read_preserves_error(slow_first):
+    agent = HttpAgent()
+
+    async def source():
+        try:
+            yield b"first"
+            agent.stream.events.put_nowait(None)
+            await asyncio.Event().wait()
+        finally:
+            delays = (0.85, 0) if slow_first else (0, 0.85)
+            await asyncio.gather(*(asyncio.sleep(d) for d in delays), return_exceptions=True)
+
+    async with connected_client(agent) as client:
+        result = await client.send_stream_request({"command": "cat"}, timeout=2, stdin=source())
+    assert result["error"]["stdout"] == "prompt>accepted"
+    assert "without an exit status" in result["error"]["message"]
+    assert agent.stream.closed
+
+
 @pytest.mark.parametrize(
     ("wait_for_cancel", "message"),
     [(False, "producer cancelled"), (True, "producer cancelled"), (True, None)],

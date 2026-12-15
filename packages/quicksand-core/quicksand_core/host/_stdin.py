@@ -6,6 +6,7 @@ import asyncio
 import base64
 import contextlib
 import logging
+from collections import Counter
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterator
 from typing import Any
 
@@ -46,26 +47,32 @@ def validate_stdin(source: StdinSource) -> None:
 class _StreamShutdown:
     def __init__(self) -> None:
         self.closing_input = False
-        self._cancelled: set[asyncio.Task[Any]] = set()
+        self._cancellations: Counter[asyncio.Task[Any]] = Counter()
 
     def cancel(self, task: asyncio.Task[Any]) -> None:
         if task.cancel(_STREAM_STOP):
-            self._cancelled.add(task)
+            self._cancellations[task] += 1
 
     @contextlib.contextmanager
     def suppress_stop(self, task: asyncio.Task[Any] | None) -> Iterator[None]:
         try:
             yield
         except asyncio.CancelledError as error:
-            if task not in self._cancelled:
+            if task is None:
                 raise
-            # Nested gather() can drop the marker. A replacement cancellation
-            # raised by the producer while handling ours still belongs to it.
-            if error.args:
-                if error.args[0] is not _STREAM_STOP:
+            # gather() can drop the marker on both the interrupted read and
+            # its stalled finalizer. Only account for stops we actually sent.
+            remaining = self._cancellations[task]
+            current: BaseException | None = error
+            while isinstance(current, asyncio.CancelledError):
+                if not remaining:
                     raise
-            elif isinstance(error.__context__, asyncio.CancelledError):
-                raise
+                if current.args:
+                    if current.args[0] is not _STREAM_STOP:
+                        raise
+                    break
+                remaining -= 1
+                current = current.__context__
 
     async def close_input(self, iterator: AsyncIterator[bytes]) -> None:
         close = getattr(iterator, "aclose", None)
@@ -73,7 +80,7 @@ class _StreamShutdown:
             task = asyncio.current_task()
             assert task is not None
             # Stopping a pending read or write did not cancel this new close.
-            self._cancelled.discard(task)
+            self._cancellations.pop(task, None)
             self.closing_input = True
             try:
                 # Interrupting a stalled close must not replace a pending read error.
