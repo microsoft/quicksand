@@ -4,7 +4,7 @@ import { withMermaid } from 'vitepress-plugin-mermaid'
 export default withMermaid(
   defineConfig({
     title: 'Quicksand',
-    description: 'Run any Docker container from Python in a hardware-isolated Linux VM, without requiring Docker.',
+    description: 'Run Docker images as Linux VMs with a single Python dependency. No Docker required.',
     base: '/quicksand/',
 
     themeConfig: {

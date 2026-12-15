@@ -1,7 +1,7 @@
 [project]
 name = "quick-sandbox"
 version = "0.16.1.dev0"
-description = "Run any Docker container from Python in a hardware-isolated Linux VM, without requiring Docker."
+description = "Run Docker images as Linux VMs with a single Python dependency. No Docker required."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"

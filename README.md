@@ -7,9 +7,9 @@
 
 ![Quicksand](docs/banner-light.png)
 
-**Run any Docker container from Python, without requiring Docker on your users' machines.**
+**Run Docker images as Linux VMs with a single Python dependency. No Docker required.**
 
-Add `quick-sandbox` as a Python dependency and your app or AI agent can boot hardware-isolated Linux VMs on macOS, Windows, and Linux. Your users install your package like any other Python tool, with no Docker daemon, WSL2, root privileges, or cloud account to set up.
+With `quick-sandbox`, your app or AI agent can boot hardware-isolated VMs on macOS, Windows, and Linux. Your users install your package as usual, without WSL2, root privileges, or a cloud account.
 
 ```bash
 uv add quick-sandbox  # or: pip install quick-sandbox
