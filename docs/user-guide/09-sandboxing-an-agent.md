@@ -151,6 +151,15 @@ def format_output(
     return header + take(head, tail=False) + marker + take(budget - head, tail=True)
 
 
+def write_console(text: str, stream: str = "stdout") -> None:
+    dest = sys.stderr if stream == "stderr" else sys.stdout
+    try:
+        dest.write(text)
+    except UnicodeEncodeError:
+        dest.write(text.encode(dest.encoding, errors="backslashreplace").decode(dest.encoding))
+    dest.flush()
+
+
 async def run_execute_tool(sb: Sandbox, raw_arguments: str) -> str:
     try:
         args = json.loads(raw_arguments)
@@ -185,9 +194,8 @@ async def run_execute_tool(sb: Sandbox, raw_arguments: str) -> str:
     def record(stream: str, chunk: str) -> None:
         if not chunk:
             return
-        dest = sys.stderr if stream == "stderr" else sys.stdout
-        print(chunk, end="", file=dest, flush=True)
         output.append(stream, chunk)
+        write_console(chunk, stream)
 
     result = await sb.execute(
         args["command"],
@@ -200,8 +208,7 @@ async def run_execute_tool(sb: Sandbox, raw_arguments: str) -> str:
     )
     chunks = output.chunks()
     if chunks and not chunks[-1][1].endswith("\n"):
-        dest = sys.stderr if chunks[-1][0] == "stderr" else sys.stdout
-        print(file=dest, flush=True)
+        write_console("\n", chunks[-1][0])
     return format_output(result.exit_code, chunks)
 
 
@@ -266,7 +273,7 @@ async def main() -> None:
             sb,
             "Write a Python module and unittest suite for computing primes in /workspace, run the tests, and report the results.",
         )
-        print(answer)
+        write_console(answer + "\n")
 
 
 asyncio.run(main())
@@ -354,7 +361,7 @@ All `NetworkPolicy` rules are enforced on the host outside the guest kernel, and
 Nothing in Quicksand ties you to OpenAI:
 
 - **Azure OpenAI, Ollama, vLLM, or LiteLLM:** Pass `base_url=` and `api_key=` to `AsyncOpenAI(...)` (or set `OPENAI_BASE_URL`) and change the `model` string.
-- **Anthropic Messages API or agent frameworks (OpenAI Agents SDK, PydanticAI, LangGraph, Microsoft Agent Framework):** Wrap `await sb.execute(command, cwd="/workspace", timeout=30)` as a tool function in your framework of choice and keep the `async with Sandbox(...) as sb:` lifecycle around your agent run.
+- **Anthropic Messages API or agent frameworks (OpenAI Agents SDK, PydanticAI, LangGraph, Microsoft Agent Framework):** Wrap `await sb.execute(command, cwd="/workspace", timeout=30, stdin=b"")` as a tool function in your framework of choice and keep the `async with Sandbox(...) as sb:` lifecycle around your agent run.
 - **Pre-built environments:** Swap `Sandbox(image="python:3.12-slim")` for `AgentSandbox()` (Python, `uv`, `build-essential`, and common utilities) or `UbuntuDesktopSandbox()` / `CuaSandbox()` if your agent also needs screenshot and mouse/keyboard tools (see [Desktop Control](06-desktop-control.md)).
 
 ## Runnable example

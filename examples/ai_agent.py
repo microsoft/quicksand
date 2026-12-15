@@ -144,6 +144,15 @@ def format_output(
     return header + take(head, tail=False) + marker + take(budget - head, tail=True)
 
 
+def write_console(text: str, stream: str = "stdout") -> None:
+    dest = sys.stderr if stream == "stderr" else sys.stdout
+    try:
+        dest.write(text)
+    except UnicodeEncodeError:
+        dest.write(text.encode(dest.encoding, errors="backslashreplace").decode(dest.encoding))
+    dest.flush()
+
+
 async def run_execute_tool(
     sb: Sandbox,
     raw_arguments: str,
@@ -186,11 +195,10 @@ async def run_execute_tool(
     def record(stream: str, chunk: str) -> None:
         if not chunk:
             return
-        dest = sys.stderr if stream == "stderr" else sys.stdout
-        print(chunk, end="", file=dest, flush=True)
         output.append(stream, chunk)
+        write_console(chunk, stream)
 
-    print(f"[turn {turn}] ({cwd}) $ {command}", flush=True)
+    write_console(f"[turn {turn}] ({cwd}) $ {command}\n")
     result = await sb.execute(
         command,
         cwd=cwd,
@@ -202,9 +210,8 @@ async def run_execute_tool(
     )
     chunks = output.chunks()
     if chunks and not chunks[-1][1].endswith("\n"):
-        dest = sys.stderr if chunks[-1][0] == "stderr" else sys.stdout
-        print(file=dest, flush=True)
-    print(f"  -> exit_code={result.exit_code}", flush=True)
+        write_console("\n", chunks[-1][0])
+    write_console(f"  -> exit_code={result.exit_code}\n")
     return format_output(result.exit_code, chunks)
 
 
@@ -331,8 +338,7 @@ async def main() -> None:
                 model=args.model,
                 max_turns=args.max_turns,
             )
-        print("\n--- Final Answer ---\n")
-        print(answer)
+        write_console(f"\n--- Final Answer ---\n\n{answer}\n")
 
 
 if __name__ == "__main__":

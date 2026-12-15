@@ -3,6 +3,8 @@
 import importlib.util
 import json
 import sys
+from contextlib import redirect_stderr, redirect_stdout
+from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -102,6 +104,28 @@ async def test_last_model_turn_does_not_execute_unreportable_command(agent):
     with pytest.raises(RuntimeError, match="max_turns"):
         await agent.run_agent(client, sb, "task", model="test", max_turns=1)
     sb.execute.assert_not_awaited()
+
+
+async def test_console_encoding_does_not_change_tool_output(agent):
+    async def execute(command, *, on_stdout, on_stderr, **kwargs):
+        on_stdout("\u2713 Passed\n")
+        on_stderr("\u2192 Warning\n")
+        return ExecuteResult(stdout="\u2713 Passed\n", stderr="\u2192 Warning\n", exit_code=0)
+
+    with (
+        TextIOWrapper(BytesIO(), encoding="cp1252") as stdout,
+        TextIOWrapper(BytesIO(), encoding="cp1252") as stderr,
+        redirect_stdout(stdout),
+        redirect_stderr(stderr),
+    ):
+        output = await agent.run_execute_tool(
+            SimpleNamespace(execute=execute), json.dumps({"command": "echo \u2713"})
+        )
+        stdout.seek(0)
+        stderr.seek(0)
+        assert "\\u2713 Passed" in stdout.read()
+        assert "\\u2192 Warning" in stderr.read()
+    assert output == "exit_code: 0\nstdout: \u2713 Passed\nstderr: \u2192 Warning"
 
 
 @pytest.mark.parametrize("timeout", ["true", "1e999", "NaN"])
