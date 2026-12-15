@@ -333,18 +333,25 @@ async def test_stdin_write_failure_preserves_producers_own_timeout():
 
 
 @pytest.mark.parametrize(
-    ("wait_for_cancel", "message"),
-    [(False, "producer cancelled"), (True, "producer cancelled"), (True, None)],
+    ("wait", "message"),
+    [
+        ("brief", "producer cancelled"),
+        ("direct", "producer cancelled"),
+        ("direct", None),
+        ("nested", "producer cancelled"),
+    ],
 )
-async def test_lost_acknowledgement_does_not_swallow_producer_cancellation(
-    wait_for_cancel, message
-):
+async def test_lost_acknowledgement_does_not_swallow_producer_cancellation(wait, message):
     async def source():
         try:
             yield b"once"
         finally:
             try:
-                if wait_for_cancel:
+                if wait == "nested":
+                    await asyncio.gather(
+                        asyncio.gather(asyncio.Event().wait()), return_exceptions=True
+                    )
+                elif wait == "direct":
                     await asyncio.Event().wait()
                 else:
                     await asyncio.sleep(0.02)
@@ -359,6 +366,42 @@ async def test_lost_acknowledgement_does_not_swallow_producer_cancellation(
             await client.send_stream_request({"command": "cat"}, timeout=2, stdin=source())
     assert agent.stream.closed
     assert any(request.url.path == "/cancel" for request in agent.requests)
+
+
+@pytest.mark.parametrize("failed_output", [False, True])
+async def test_input_failure_cancels_guest_before_http_release(failed_output):
+    closing = asyncio.Event()
+    failed = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class Agent(HttpAgent):
+        async def handle(self, request):
+            if request.url.path == "/stdin":
+                terminal = (
+                    {"error": {"message": "read failed"}}
+                    if failed_output
+                    else {"stream": "exit", "exit_code": 0}
+                )
+                self.stream.events.put_nowait(terminal)
+                await closing.wait()
+                await asyncio.sleep(0.01)
+                failed.set()
+                raise httpx.ReadError("lost acknowledgement")
+            if request.url.path == "/cancel":
+                cancelled.set()
+            return await super().handle(request)
+
+    async def close():
+        closing.set()
+        await failed.wait()
+        await cancelled.wait()
+
+    agent = Agent()
+    async with connected_client(agent) as client, asyncio.timeout(1):
+        with patch.object(agent.stream, "aclose", close):
+            result = await client.send_stream_request({"command": "cat"}, timeout=5, stdin=b"x")
+    assert "lost acknowledgement" in result["error"]["message"]
+    assert [r.url.path for r in agent.requests].count("/cancel") == 1
 
 
 async def test_http_stdin_write_error_delivered_once_across_both_channels():
@@ -525,6 +568,50 @@ async def test_read_failure_during_http_release_propagates():
             pytest.raises(OSError, match="producer failed"),
         ):
             await client.send_stream_request({"command": "cat"}, timeout=2, stdin=source())
+    assert agent.stream.closed
+
+
+async def test_upstream_cancellation_scheduled_on_http_release_propagates():
+    agent = HttpAgent()
+    loop = asyncio.get_running_loop()
+    upstream = loop.create_future()
+
+    async def source():
+        yield b"first"
+        agent.stream.events.put_nowait({"stream": "exit", "exit_code": 0})
+        await upstream
+
+    async def close():
+        loop.call_soon(upstream.cancel, "upstream abort")
+        agent.stream.closed = True
+
+    async with connected_client(agent) as client:
+        with (
+            patch.object(agent.stream, "aclose", close),
+            pytest.raises(asyncio.CancelledError, match="upstream abort"),
+        ):
+            await client.send_stream_request({"command": "cat"}, timeout=2, stdin=source())
+    assert agent.stream.closed
+
+
+async def test_successful_exit_does_not_wait_out_command_budget_for_close():
+    agent = HttpAgent()
+
+    class Source:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise StopAsyncIteration
+
+        async def aclose(self):
+            agent.stream.events.put_nowait({"stream": "exit", "exit_code": 0})
+            await asyncio.Event().wait()
+
+    async with connected_client(agent) as client, asyncio.timeout(1.5):
+        result = await client.send_stream_request({"command": "cat"}, timeout=35, stdin=Source())
+        assert client._lock is not None and not client._lock.locked()
+    assert result["result"]["exit_code"] == 0
     assert agent.stream.closed
 
 
