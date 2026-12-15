@@ -128,6 +128,22 @@ async def test_console_encoding_does_not_change_tool_output(agent):
     assert output == "exit_code: 0\nstdout: \u2713 Passed\nstderr: \u2192 Warning"
 
 
+async def test_output_limit_stops_the_command_and_reports_both_streams(agent, monkeypatch):
+    monkeypatch.setattr(agent, "MAX_STREAM_CHARS", 10_000)
+
+    async def execute(command, *, on_stdout, on_stderr, **kwargs):
+        on_stdout("x" * 9_995)
+        on_stderr("warn\n")
+        on_stdout("!")
+        pytest.fail("The command was not interrupted at the combined limit")
+
+    output = await agent.run_execute_tool(SimpleNamespace(execute=execute), '{"command":"test"}')
+    assert len(output) <= 8_000
+    assert output.startswith("exit_code: -1\nstdout: x")
+    assert "\nstderr: warn\nstderr: " in output
+    assert "10,000" in output and "cancellation requested" in output
+
+
 @pytest.mark.parametrize("timeout", ["true", "1e999", "NaN"])
 async def test_invalid_timeout_does_not_run_a_command(agent, timeout):
     sb = AsyncMock()

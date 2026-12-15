@@ -52,6 +52,7 @@ from typing import Any
 from openai import AsyncOpenAI
 from quicksand import Sandbox
 
+MAX_STREAM_CHARS = 1_000_000
 MAX_OUTPUT_CHARS = 8_000
 
 TOOLS: list[dict[str, Any]] = [
@@ -91,6 +92,10 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+class OutputLimitExceeded(RuntimeError):
+    """Stop a command before Quicksand accumulates an unbounded result."""
+
+
 class OutputBuffer:
     """Keep only the beginning and a rolling end of the log until we add labels."""
 
@@ -99,8 +104,14 @@ class OutputBuffer:
         self._tail: deque[tuple[str, str]] = deque()
         self._head_left = MAX_OUTPUT_CHARS
         self._tail_size = 0
+        self._remaining = MAX_STREAM_CHARS
 
     def append(self, stream: str, text: str) -> None:
+        if len(text) > self._remaining:
+            raise OutputLimitExceeded(
+                f"Command exceeded {MAX_STREAM_CHARS:,} output characters; cancellation requested."
+            )
+        self._remaining -= len(text)
         n = min(self._head_left, len(text))
         if n:
             self._head.append((stream, text[:n]))
@@ -191,7 +202,13 @@ async def run_execute_tool(sb: Sandbox, raw_arguments: str) -> str:
     ):
         return "Invalid arguments: 'timeout' must be a finite number."
     timeout = float(min(max(raw_timeout, 1.0), 120.0))
+    _, report = await execute_bounded(sb, args["command"], cwd=cwd, env=env, timeout=timeout)
+    return report
 
+
+async def execute_bounded(
+    sb: Sandbox, command: str, *, cwd: str, env: dict[str, str] | None, timeout: float
+) -> tuple[int, str]:
     output = OutputBuffer()
 
     def record(stream: str, chunk: str) -> None:
@@ -200,19 +217,28 @@ async def run_execute_tool(sb: Sandbox, raw_arguments: str) -> str:
         output.append(stream, chunk)
         write_console(chunk, stream)
 
-    result = await sb.execute(
-        args["command"],
-        cwd=cwd,
-        env=env,
-        timeout=timeout,
-        stdin=b"",  # Send EOF immediately and get process-group cleanup on timeout.
-        on_stdout=lambda chunk: record("stdout", chunk),
-        on_stderr=lambda chunk: record("stderr", chunk),
-    )
+    diagnostic = ""
+    try:
+        result = await sb.execute(
+            command,
+            cwd=cwd,
+            env=env,
+            timeout=timeout,
+            stdin=b"",  # Send EOF immediately and get process-group cleanup on timeout.
+            on_stdout=lambda chunk: record("stdout", chunk),
+            on_stderr=lambda chunk: record("stderr", chunk),
+        )
+        exit_code = result.exit_code
+    except OutputLimitExceeded as error:
+        exit_code = -1
+        diagnostic = f"\nstderr: {error}"
+        write_console(f"\n{error}\n", "stderr")
+
     chunks = output.chunks()
-    if chunks and not chunks[-1][1].endswith("\n"):
+    if not diagnostic and chunks and not chunks[-1][1].endswith("\n"):
         write_console("\n", chunks[-1][0])
-    return format_output(result.exit_code, chunks)
+    report = format_output(exit_code, chunks, MAX_OUTPUT_CHARS - len(diagnostic)) + diagnostic
+    return exit_code, report
 
 
 async def run_agent(client: AsyncOpenAI, sb: Sandbox, task: str, *, max_turns: int = 15) -> str:
@@ -288,7 +314,7 @@ A few details worth keeping in any production loop:
 - **Check model responses.** Only execute calls from a completed response. Report failures, incomplete responses, and refusals instead of treating missing text as a final answer.
 - **Stream and interleave output.** `on_stdout` and `on_stderr` print chunks live. The tool result labels lines `stdout:` or `stderr:` in the order the callbacks received them.
 - **Clamp `timeout=` on the host.** Each request gets 1–120 seconds. Passing `stdin=b""` sends EOF immediately and selects [stdin-enabled execution](03-running-commands.md#streaming-stdin), so the guest terminates the command's process group on timeout and returns `exit_code == -1`. Older images may need a guest agent update for stdin support.
-- **Limit what goes to the model.** The tool keeps the beginning and a rolling end of the log, so the model can see test summaries, tracebacks, and timeout messages. The 8,000-character budget includes the exit code, labels, and truncation marker. Quicksand still collects the full output in `ExecuteResult`.
+- **Limit output twice.** Quicksand collects streamed output for `ExecuteResult`, so the callbacks request cancellation if stdout and stderr together exceed 1,000,000 characters. The model gets at most 8,000 characters per command, including the exit code, stream labels, truncation marker, and any cancellation notice. Keeping both ends of the log preserves test summaries and tracebacks.
 - **Reserve the last turn for the answer.** Disable tools on that turn and reject any further calls. There would be no turn left to send their results back to the model.
 - **Each `execute()` is a fresh shell.** Note in the tool description that each call runs in a fresh shell (so `cd` and shell variables do not persist across calls), and expose `cwd` and `env` on the tool so the model can set them cleanly per command.
 
@@ -328,15 +354,14 @@ async def run_verified(client: AsyncOpenAI, task: str) -> str:
 
         for _ in range(3):
             answer = await run_agent(client, sb, task)
-            verify = await sb.execute("python3 -m unittest discover", cwd="/workspace", stdin=b"")
-            if verify.exit_code == 0:
+            code, report = await execute_bounded(
+                sb, "python3 -m unittest discover", cwd="/workspace", env=None, timeout=30
+            )
+            if code == 0:
                 break
             await sb.revert("clean")
         else:
-            raise RuntimeError(
-                f"Verification failed after 3 attempts (exit {verify.exit_code}):\n"
-                f"{verify.stdout}{verify.stderr}"
-            )
+            raise RuntimeError(f"Verification failed after 3 attempts:\n{report}")
         return answer
 ```
 
@@ -364,7 +389,7 @@ All `NetworkPolicy` rules are enforced on the host outside the guest kernel, and
 Nothing in Quicksand ties you to OpenAI:
 
 - **Azure OpenAI, Ollama, vLLM, or LiteLLM:** Pass `base_url=` and `api_key=` to `AsyncOpenAI(...)` (or set `OPENAI_BASE_URL`) and change the `model` string.
-- **Anthropic Messages API or agent frameworks (OpenAI Agents SDK, PydanticAI, LangGraph, Microsoft Agent Framework):** Wrap `await sb.execute(command, cwd="/workspace", timeout=30, stdin=b"")` as a tool function in your framework of choice and keep the `async with Sandbox(...) as sb:` lifecycle around your agent run.
+- **Anthropic Messages API or agent frameworks (OpenAI Agents SDK, PydanticAI, LangGraph, Microsoft Agent Framework):** Expose `run_execute_tool` through your framework's tool interface to keep the same validation, timeout, and output limits. Keep the `async with Sandbox(...) as sb:` lifecycle around the agent run.
 - **Pre-built environments:** Use `AgentSandbox()` (`quick-sandbox[agent]`) for Python, `uv`, and build tools, or `CuaSandbox()` (`quick-sandbox[cua]`) for browser automation with Playwright, Chromium, and Xvfb.
 - **Desktop control:** Use `UbuntuDesktopSandbox()` or `AlpineDesktopSandbox()` for [screenshots, keyboard, and mouse input](06-desktop-control.md). Both enable the display by default.
 

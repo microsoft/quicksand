@@ -32,6 +32,7 @@ from quicksand import Mount, Sandbox
 DEFAULT_CWD = "/workspace"
 DEFAULT_COMMAND_TIMEOUT = 30.0
 MAX_COMMAND_TIMEOUT = 120.0
+MAX_STREAM_CHARS = 1_000_000
 MAX_OUTPUT_CHARS = 8_000
 
 SYSTEM_PROMPT = (
@@ -81,6 +82,10 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+class OutputLimitExceeded(RuntimeError):
+    """Stop a command before Quicksand accumulates an unbounded result."""
+
+
 class OutputBuffer:
     """Keep only the beginning and a rolling end of the log until we add labels."""
 
@@ -89,8 +94,14 @@ class OutputBuffer:
         self._tail: deque[tuple[str, str]] = deque()
         self._head_left = MAX_OUTPUT_CHARS
         self._tail_size = 0
+        self._remaining = MAX_STREAM_CHARS
 
     def append(self, stream: str, text: str) -> None:
+        if len(text) > self._remaining:
+            raise OutputLimitExceeded(
+                f"Command exceeded {MAX_STREAM_CHARS:,} output characters; cancellation requested."
+            )
+        self._remaining -= len(text)
         n = min(self._head_left, len(text))
         if n:
             self._head.append((stream, text[:n]))
@@ -202,20 +213,28 @@ async def run_execute_tool(
         write_console(chunk, stream)
 
     write_console(f"[turn {turn}] ({cwd}) $ {command}\n")
-    result = await sb.execute(
-        command,
-        cwd=cwd,
-        env=env,
-        timeout=timeout,
-        stdin=b"",  # Send EOF immediately and get process-group cleanup on timeout.
-        on_stdout=lambda chunk: record("stdout", chunk),
-        on_stderr=lambda chunk: record("stderr", chunk),
-    )
+    diagnostic = ""
+    try:
+        result = await sb.execute(
+            command,
+            cwd=cwd,
+            env=env,
+            timeout=timeout,
+            stdin=b"",  # Send EOF immediately and get process-group cleanup on timeout.
+            on_stdout=lambda chunk: record("stdout", chunk),
+            on_stderr=lambda chunk: record("stderr", chunk),
+        )
+        exit_code = result.exit_code
+    except OutputLimitExceeded as error:
+        exit_code = -1
+        diagnostic = f"\nstderr: {error}"
+        write_console(f"\n{error}\n", "stderr")
+
     chunks = output.chunks()
-    if chunks and not chunks[-1][1].endswith("\n"):
+    if not diagnostic and chunks and not chunks[-1][1].endswith("\n"):
         write_console("\n", chunks[-1][0])
-    write_console(f"  -> exit_code={result.exit_code}\n")
-    return format_output(result.exit_code, chunks)
+    write_console(f"  -> exit_code={exit_code}\n")
+    return format_output(exit_code, chunks, MAX_OUTPUT_CHARS - len(diagnostic)) + diagnostic
 
 
 async def run_agent(
