@@ -75,8 +75,11 @@ result = await sb.execute(
 )
 ```
 
-The callbacks receive chunks of output as the command runs. The final
-`ExecuteResult` still contains the complete stdout and stderr.
+The callbacks receive chunks as the command runs. `ExecuteResult` retains the
+same stdout and stderr, even if a host timeout or dropped connection interrupts
+the stream. In that case, `exit_code` is `-1` and Quicksand appends the error
+message to `stderr`, delivering it once as the last `on_stderr` chunk. You don't
+need to print `result.stderr` again.
 
 ## Streaming stdin
 
@@ -110,9 +113,20 @@ Async iterables must yield `bytes`, including for binary data. Quicksand splits
 large chunks automatically. Omitting `stdin` preserves the usual execution
 behavior.
 
-Input consumption stops when the command exits. Cancelling the call or reaching
-its timeout terminates the stdin-enabled command's process group. Exceptions
-from the input producer propagate to the caller after the command is cancelled.
+Quicksand stops requesting input when the command exits. An outstanding read can
+still finish while the HTTP response is being released. Quicksand interrupts it
+on release or at the command deadline, whichever comes first. Wait for `execute()`
+to finish before reusing the input source.
+
+Cancelling the call or reaching its timeout terminates the stdin-enabled command's
+process group. If a stdin request returns an error, Quicksand reports it through
+`stderr` and `exit_code` as above and requests cancellation immediately. It doesn't
+retry the write because the command may already have received the bytes.
+
+The producer has a short grace period to close, independent of the command timeout.
+Keep cleanup in the producer's `finally` block brief and let cancellation propagate.
+Quicksand can interrupt a stalled `aclose()`. Exceptions that escape the input
+producer still propagate to the caller.
 
 ## Running as separate users
 

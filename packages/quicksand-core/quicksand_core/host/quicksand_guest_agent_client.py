@@ -7,7 +7,7 @@ import contextlib
 import json
 import logging
 import random
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
 from typing import Any, TypeVar
 from uuid import uuid4
 
@@ -21,10 +21,15 @@ from ._stdin import (
     run_with_stdin,
     validate_stdin,
 )
+from ._stream import ExecutionStream, receive_with_timeout
 
 logger = logging.getLogger("quicksand.quicksand_guest_agent")
 
 T = TypeVar("T")
+
+
+class _GuestStreamError(Exception):
+    """Failure of the guest HTTP stream, distinct from errors in caller callbacks."""
 
 
 async def _retry_on_transient_error(
@@ -289,10 +294,17 @@ class QuicksandGuestAgentClient:
         try:
             response = await self._client.post(f"/{method.value}", json=params, timeout=timeout)
             if response.status_code != 200:
+                if method == QuicksandGuestAgentMethod.STDIN and response.status_code == 500:
+                    # Use the same pipe-write diagnostic as the guest's stderr event.
+                    with contextlib.suppress(ValueError):
+                        body = response.json()
+                        detail = body.get("detail") if isinstance(body, dict) else None
+                        if isinstance(detail, str) and detail:
+                            return {"error": {"message": detail, "code": response.status_code}}
                 return {"error": {"message": f"HTTP {response.status_code}: {response.text}"}}
             return {"result": response.json()}
         except (httpx.TransportError, json.JSONDecodeError) as error:
-            return {"error": {"message": f"Input connection error: {error}"}}
+            return {"error": {"message": f"Input connection error: {error}", "ambiguous": True}}
 
     async def send_stream_request(
         self,
@@ -324,89 +336,103 @@ class QuicksandGuestAgentClient:
         if self._lock is None:
             self._lock = asyncio.Lock()
         async with self._lock:
-            response = self._receive_stream(params, timeout, on_stdout, on_stderr, ready)
-            if stdin is not None:
-                assert stdin_id is not None and ready is not None
-                return await run_with_stdin(
-                    response,
-                    stdin,
-                    stdin_id=stdin_id,
-                    ready=ready,
-                    send_request=self.send_request,
-                    timeout=timeout,
-                )
-            return await response
+            stream = ExecutionStream(on_stdout, on_stderr, ready)
+            response_stack = contextlib.AsyncExitStack()
+            events = self._stream_events(params, timeout, response_stack)
 
-    async def _receive_stream(
-        self,
-        params: dict[str, Any],
-        timeout: float,
-        on_stdout: Callable[[str], None] | None,
-        on_stderr: Callable[[str], None] | None,
-        ready: asyncio.Event | None,
-    ) -> dict[str, Any]:
-        assert self._client is not None
-        stdout_parts: list[str] = []
-        stderr_parts: list[str] = []
-        exit_code = -1
-        exited = False
-        try:
-            async with self._client.stream(
-                "POST",
-                "/execute_stream",
-                json=params,
-                timeout=httpx.Timeout(timeout, connect=Timeouts.GUEST_AGENT_CONNECT),
-            ) as response:
-                if response.status_code == 401:
-                    return {"error": {"message": "Authentication failed"}}
-                if response.status_code != 200:
-                    return {"error": {"message": f"HTTP {response.status_code}"}}
+            async def close_response() -> str | None:
+                await events.aclose()
+                close_timeout = min(timeout, Timeouts.GUEST_AGENT_HTTP)
+                try:
+                    async with asyncio.timeout(close_timeout):
+                        await response_stack.aclose()
+                except (TimeoutError, httpx.TransportError, httpx.HTTPStatusError) as error:
+                    return (
+                        f"Stream close timed out after {close_timeout}s"
+                        if isinstance(error, TimeoutError)
+                        else f"Stream connection error: {error}"
+                    )
+                return None
 
-                async for line in response.aiter_lines():
-                    if not line.startswith("data: "):
-                        continue
-                    try:
-                        event = json.loads(line[6:])
-                    except json.JSONDecodeError:
-                        if ready is not None:
-                            return {"error": {"message": "Invalid guest stream event"}}
-                        continue
-                    if not isinstance(event, dict):
-                        return {"error": {"message": "Invalid guest stream event"}}
-                    if "error" in event:
-                        return {"error": event["error"]}
-                    stream = event.get("stream")
-                    if stream == "ready":
-                        if ready is not None:
-                            ready.set()
-                    elif stream == "stdout":
-                        data = event.get("data", "")
-                        stdout_parts.append(data)
-                        if on_stdout:
-                            on_stdout(data)
-                    elif stream == "stderr":
-                        data = event.get("data", "")
-                        stderr_parts.append(data)
-                        if on_stderr:
-                            on_stderr(data)
-                    elif stream == "exit":
-                        exit_code = event.get("exit_code", -1)
-                        exited = True
-                        break
+            closing: asyncio.Task[str | None] | None = None
 
-            if ready is not None and not exited:
+            async def receive() -> dict[str, Any]:
+                nonlocal closing
+                try:
+                    async for event in events:
+                        if stream.feed(event):
+                            return event
+                except _GuestStreamError as error:
+                    return {"error": {"message": str(error)}}
+                finally:
+                    if stdin is not None:
+                        # Even on timeout, release the response independently
+                        # of input cleanup, which may itself need the connection.
+                        closing = asyncio.create_task(close_response())
                 return {"error": {"message": "Guest stream ended without an exit status"}}
-            return {
-                "result": {
-                    "stdout": "".join(stdout_parts),
-                    "stderr": "".join(stderr_parts),
-                    "exit_code": exit_code,
-                }
-            }
+
+            async def wait_for_release() -> None:
+                assert closing is not None
+                await asyncio.shield(closing)
+
+            terminal = None
+            try:
+                if stdin is not None:
+                    assert stdin_id is not None and ready is not None
+                    terminal = await run_with_stdin(
+                        receive(),
+                        stdin,
+                        stdin_id=stdin_id,
+                        ready=ready,
+                        send_request=self.send_request,
+                        timeout=timeout,
+                        wait_for_release=wait_for_release,
+                    )
+                else:
+                    terminal = await receive_with_timeout(receive(), timeout)
+            finally:
+                message = await (closing if closing is not None else close_response())
+                if message is not None:
+                    if terminal is None or "error" in terminal:
+                        logger.warning("Failed to close interrupted guest stream: %s", message)
+                    else:
+                        terminal = {"error": {"message": message}}
+            return stream.finish(terminal)
+
+    async def _stream_events(
+        self, params: dict[str, Any], timeout: float, stack: contextlib.AsyncExitStack
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        assert self._client is not None
+        try:
+            response = await stack.enter_async_context(
+                self._client.stream(
+                    "POST",
+                    "/execute_stream",
+                    json=params,
+                    timeout=httpx.Timeout(timeout, connect=Timeouts.GUEST_AGENT_CONNECT),
+                )
+            )
+            if response.status_code == 401:
+                raise _GuestStreamError("Authentication failed")
+            if response.status_code != 200:
+                raise _GuestStreamError(f"HTTP {response.status_code}")
+
+            async for line in response.aiter_lines():
+                if not line.startswith("data: "):
+                    continue
+                try:
+                    event = json.loads(line[6:])
+                except json.JSONDecodeError as error:
+                    if "stdin_id" in params:
+                        raise _GuestStreamError("Invalid guest stream event") from error
+                    continue
+                if not isinstance(event, dict):
+                    raise _GuestStreamError("Invalid guest stream event")
+                yield event
         except httpx.TransportError as error:
-            return {"error": {"message": f"Stream connection error: {error}"}}
+            raise _GuestStreamError(f"Stream connection error: {error}") from error
         except httpx.HTTPStatusError as error:
-            return {"error": {"message": str(error)}}
+            raise _GuestStreamError(str(error)) from error
 
 
 # Alias for backwards compatibility

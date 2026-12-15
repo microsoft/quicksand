@@ -378,13 +378,23 @@ async def _run_interactive_shell(sb) -> None:
         if command.strip() in ("exit", "quit"):
             break
 
+        last_char = ""
+        last_stream = sys.stdout
+
+        def _write(chunk: str, *, stream=sys.stdout) -> None:
+            nonlocal last_char, last_stream
+            if chunk:
+                last_char = chunk[-1]
+                last_stream = stream
+                print(chunk, end="", file=stream, flush=True)
+
         try:
-            result = await sb.execute(
+            await sb.execute(
                 command,
-                on_stdout=lambda s: print(s, end="", flush=True),
-                on_stderr=lambda s: print(s, end="", file=sys.stderr, flush=True),
+                on_stdout=_write,
+                on_stderr=lambda s: _write(s, stream=sys.stderr),
             )
-            if result.exit_code != 0 and result.stderr:
-                print(result.stderr, end="", file=sys.stderr)
+            if last_char and last_char != "\n":
+                print(file=last_stream, flush=True)
         except KeyboardInterrupt:
             print("^C")
