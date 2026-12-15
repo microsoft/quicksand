@@ -184,6 +184,14 @@ async def _connected_client(agent: FakeAgent) -> VirtioSerialAgentClient:
     return client
 
 
+def _running_sandbox(client: VirtioSerialAgentClient) -> Sandbox:
+    sb = Sandbox(image="alpine")
+    sb._is_running = True
+    sb._process_manager = MagicMock(is_running=True)
+    sb._agent_client = client
+    return sb
+
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
@@ -372,10 +380,7 @@ async def test_execute_preserves_output_before_stream_error():
     async with FakeAgent(handler) as agent:
         client = await _connected_client(agent)
         try:
-            sb = Sandbox(image="alpine")
-            sb._is_running = True
-            sb._process_manager = MagicMock(is_running=True)
-            sb._agent_client = client
+            sb = _running_sandbox(client)
             result = await sb.execute("test", on_stdout=stdout.append, on_stderr=stderr.append)
         finally:
             await client.close()
@@ -402,10 +407,7 @@ async def test_execute_disconnect_during_stdin_ack_returns_output():
     async with FakeAgent(handler, capabilities=["stdin_streaming"]) as agent:
         client = await _connected_client(agent)
         try:
-            sb = Sandbox(image="alpine")
-            sb._is_running = True
-            sb._process_manager = MagicMock(is_running=True)
-            sb._agent_client = client
+            sb = _running_sandbox(client)
             result = await sb.execute("cat", stdin=b"once", on_stderr=stderr.append)
             assert not client._pending
             assert not client._pending_streams
@@ -417,6 +419,42 @@ async def test_execute_disconnect_during_stdin_ack_returns_output():
     assert len(stderr) == 2
     assert stderr[0] == "warning\n"
     assert "Connection error" in stderr[1]
+    assert result.stderr == "".join(stderr)
+
+
+@pytest.mark.parametrize("ack_position", [0, 1, 2])
+async def test_stdin_write_error_delivered_once_across_both_channels(ack_position):
+    message = "Failed to write stdin: I/O error"
+    execution_id = None
+
+    async def handler(msg):
+        nonlocal execution_id
+        if msg["method"] == "execute_stream":
+            execution_id = msg["id"]
+            return [
+                {"id": execution_id, "stream": "ready"},
+                {"id": execution_id, "stream": "stderr", "data": "warning\n"},
+            ]
+        if msg["method"] == "cancel":
+            return [{"id": msg["id"], "result": {"cancelled": False}}]
+        frames: list[dict] = [
+            {"id": execution_id, "stream": "stderr", "data": message},
+            {"id": execution_id, "stream": "exit", "exit_code": -1},
+        ]
+        frames.insert(ack_position, {"id": msg["id"], "error": {"message": message}})
+        return frames
+
+    stderr: list[str] = []
+    async with FakeAgent(handler, capabilities=["stdin_streaming"]) as agent:
+        client = await _connected_client(agent)
+        try:
+            sb = _running_sandbox(client)
+            result = await sb.execute("cat", stdin=b"once", on_stderr=stderr.append)
+        finally:
+            await client.close()
+
+    assert result.exit_code == -1
+    assert stderr == ["warning\n", message]
     assert result.stderr == "".join(stderr)
 
 

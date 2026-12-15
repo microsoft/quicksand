@@ -99,7 +99,10 @@ async def run_with_stdin(
             params["data"] = base64.b64encode(data).decode("ascii")
         return await send_request(QuicksandGuestAgentMethod.STDIN, params, timeout)
 
-    async def feed() -> dict[str, Any] | None:
+    input_error: dict[str, Any] | None = None
+
+    async def feed() -> None:
+        nonlocal input_error
         await ready.wait()
         async with contextlib.aclosing(_stdin_chunks(source)) as chunks:
             while not output_task.done():
@@ -108,7 +111,9 @@ async def run_with_stdin(
                     break
                 reply = await send_input(chunk)
                 if "error" in reply:
-                    return reply
+                    # Closing the producer can yield long enough for a successful exit to arrive.
+                    input_error = {"stream": "stdin", "error": reply["error"]}
+                    return
                 ack = reply.get("result")
                 if not isinstance(ack, dict) or not isinstance(ack.get("closed"), bool):
                     raise RuntimeError("Invalid stdin acknowledgement from guest agent")
@@ -116,7 +121,6 @@ async def run_with_stdin(
                     break
                 if chunk is None:
                     raise RuntimeError("Guest agent did not acknowledge stdin EOF")
-        return None
 
     output_task = asyncio.create_task(response)
     input_task = asyncio.create_task(feed())
@@ -128,10 +132,8 @@ async def run_with_stdin(
                 (output_task, input_task), return_when=asyncio.FIRST_COMPLETED
             )
             if input_task in done:
-                result = await input_task
-                if result is not None:
-                    return result
-            result = await output_task
+                await input_task
+            result = input_error if input_error is not None else await output_task
         return result
     except TimeoutError:
         if not deadline.expired():

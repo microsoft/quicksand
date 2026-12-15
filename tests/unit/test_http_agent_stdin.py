@@ -6,10 +6,11 @@ import asyncio
 import base64
 import json
 from contextlib import asynccontextmanager
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from quicksand_core import Sandbox
 from quicksand_core.host.quicksand_guest_agent_client import QuicksandGuestAgentClient
 
 
@@ -27,10 +28,11 @@ class EventStream(httpx.AsyncByteStream):
 
 
 class HttpAgent:
-    def __init__(self, *, supports_stdin=True, fail_input=False, omit_exit=False):
+    def __init__(self, *, supports_stdin=True, fail_input=False, omit_exit=False, write_error=None):
         self.supports_stdin = supports_stdin
         self.fail_input = fail_input
         self.omit_exit = omit_exit
+        self.write_error = write_error
         self.requests = []
         self.received = bytearray()
         self.stream = EventStream()
@@ -64,6 +66,10 @@ class HttpAgent:
         assert endpoint == "/stdin"
         if self.fail_input:
             raise httpx.ReadError("lost acknowledgement")
+        if self.write_error:
+            self.stream.events.put_nowait({"stream": "stderr", "data": self.write_error})
+            self.stream.events.put_nowait({"stream": "exit", "exit_code": -1})
+            return httpx.Response(500, json={"detail": self.write_error})
         if params.get("eof"):
             self.stream.events.put_nowait({"stream": "exit", "exit_code": 0})
             self.stream.events.put_nowait(None)
@@ -155,6 +161,22 @@ async def test_http_input_is_never_retried_after_lost_acknowledgement():
     assert endpoints.count("/stdin") == 1
     assert endpoints.count("/cancel") == 1
     assert agent.stream.closed
+
+
+async def test_http_stdin_write_error_delivered_once_across_both_channels():
+    message = "Failed to write stdin: I/O error"
+    stderr = []
+    async with connected_client(HttpAgent(write_error=message)) as client:
+        sb = Sandbox(image="alpine")
+        sb._is_running = True
+        sb._process_manager = MagicMock(is_running=True)
+        sb._agent_client = client
+        result = await sb.execute("cat", stdin=b"once", on_stderr=stderr.append)
+
+    assert result.exit_code == -1
+    assert result.stdout == "prompt>"
+    assert stderr == [message]
+    assert result.stderr == message
 
 
 async def test_http_timeout_cancels_command_and_closes_producer():

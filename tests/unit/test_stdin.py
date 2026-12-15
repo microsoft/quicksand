@@ -145,6 +145,38 @@ async def test_early_exit_closes_a_blocked_producer():
     assert send.await_count == 1
 
 
+async def test_lost_stdin_ack_wins_over_success_during_producer_cleanup():
+    ready = asyncio.Event()
+    closing = asyncio.Event()
+
+    async def source():
+        try:
+            yield b"once"
+        finally:
+            closing.set()
+            await asyncio.Event().wait()
+
+    async def response():
+        ready.set()
+        await closing.wait()
+        return {"stream": "exit", "exit_code": 0}
+
+    send = AsyncMock(
+        side_effect=[
+            {"error": {"message": "lost acknowledgement"}},
+            {"result": {"cancelled": False}},
+        ]
+    )
+    result = await run_with_stdin(
+        response(), source(), stdin_id="test", ready=ready, send_request=send, timeout=2
+    )
+    assert result["error"]["message"] == "lost acknowledgement"
+    assert [call.args[0] for call in send.await_args_list] == [
+        QuicksandGuestAgentMethod.STDIN,
+        QuicksandGuestAgentMethod.CANCEL,
+    ]
+
+
 @pytest.mark.parametrize("error_type", [ValueError, TimeoutError, RuntimeError])
 async def test_producer_errors_cancel_command_and_propagate(error_type):
     ready = asyncio.Event()
