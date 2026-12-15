@@ -2,9 +2,11 @@
 
 The agent loop and API key stay on the host while every command the model
 requests runs inside an isolated, offline Quicksand Linux VM.
+Command output goes to the model provider, even for read-only workspaces.
+Changes to writable workspaces persist on the host.
 
 Install:
-    pip install quick-sandbox openai
+    pip install --upgrade quick-sandbox openai
 
 Run:
     export OPENAI_API_KEY="sk-..."
@@ -19,6 +21,7 @@ import json
 import math
 import os
 import sys
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +42,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "name": "execute",
+        "strict": False,
         "description": (
             "Execute a shell command inside the isolated Linux VM and return "
             "its exit code, stdout, and stderr. Each call runs in a fresh shell."
@@ -81,21 +85,34 @@ def format_output(
     chunks: list[tuple[str, str]],
     max_chars: int = MAX_OUTPUT_CHARS,
 ) -> str:
-    """Format interleaved stdout/stderr chunks for the model, keeping head and tail."""
-    lines = [f"exit_code: {exit_code}"]
-    for stream, text in chunks:
-        for line in text.splitlines():
-            lines.append(f"{stream}: {line}")
+    """Keep the start and end of a log without losing the stream labels."""
+    header = f"exit_code: {exit_code}"
+    lines: list[tuple[str, str]] = []
+    for stream, group in groupby(chunks, key=lambda chunk: chunk[0]):
+        text = "".join(part for _, part in group)
+        label = f"\n{stream}: "
+        lines.extend((label, line) for line in text.splitlines())
 
-    output = "\n".join(lines)
-    if len(output) <= max_chars:
-        return output
-    head = max_chars // 4
-    tail = max_chars - head
-    omitted = len(output) - max_chars
-    return (
-        f"{output[:head]}\n... [truncated {omitted} characters] ...\n{output[len(output) - tail :]}"
-    )
+    if len(header) + sum(len(label) + len(line) for label, line in lines) <= max_chars:
+        return header + "".join(label + line for label, line in lines)
+
+    def take(budget: int, *, tail: bool) -> str:
+        parts: list[str] = []
+        for label, line in reversed(lines) if tail else lines:
+            budget -= len(label)
+            if budget <= 0:
+                break
+            fragment = line[-budget:] if tail else line[:budget]
+            parts.append(label + fragment)
+            budget -= len(fragment)
+        return "".join(reversed(parts) if tail else parts)
+
+    marker = "\n... [truncated] ..."
+    budget = max_chars - len(header) - len(marker)
+    if budget <= 0:
+        return (header + marker)[:max_chars]
+    head = budget // 4
+    return header + take(head, tail=False) + marker + take(budget - head, tail=True)
 
 
 async def run_execute_tool(
@@ -110,7 +127,7 @@ async def run_execute_tool(
     """Validate tool arguments and execute a command in the sandbox."""
     try:
         args = json.loads(raw_arguments)
-    except json.JSONDecodeError as exc:
+    except ValueError as exc:
         return f"Invalid JSON arguments: {exc}"
 
     if not isinstance(args, dict) or not isinstance(args.get("command"), str):
@@ -133,20 +150,19 @@ async def run_execute_tool(
     if (
         isinstance(raw_timeout, bool)
         or not isinstance(raw_timeout, (int, float))
-        or not math.isfinite(raw_timeout)
+        or (isinstance(raw_timeout, float) and not math.isfinite(raw_timeout))
     ):
         return "Invalid arguments: 'timeout' must be a finite number."
-    timeout = min(max(float(raw_timeout), 1.0), max_timeout)
+    timeout = float(min(max(raw_timeout, 1.0), max_timeout))
 
     chunks: list[tuple[str, str]] = []
 
     def record(stream: str, chunk: str) -> None:
+        if not chunk:
+            return
         dest = sys.stderr if stream == "stderr" else sys.stdout
         print(chunk, end="", file=dest, flush=True)
-        if chunks and chunks[-1][0] == stream:
-            chunks[-1] = (stream, chunks[-1][1] + chunk)
-        else:
-            chunks.append((stream, chunk))
+        chunks.append((stream, chunk))
 
     print(f"[turn {turn}] ({cwd}) $ {command}", flush=True)
     result = await sb.execute(
@@ -157,7 +173,7 @@ async def run_execute_tool(
         on_stdout=lambda chunk: record("stdout", chunk),
         on_stderr=lambda chunk: record("stderr", chunk),
     )
-    if chunks and chunks[-1][1] and not chunks[-1][1].endswith("\n"):
+    if chunks and not chunks[-1][1].endswith("\n"):
         dest = sys.stderr if chunks[-1][0] == "stderr" else sys.stdout
         print(file=dest, flush=True)
     print(f"  -> exit_code={result.exit_code}", flush=True)
@@ -185,9 +201,21 @@ async def run_agent(
             input=input_items,
         )
 
+        if response.status != "completed":
+            detail = response.error or response.incomplete_details
+            raise RuntimeError(f"Model response {response.status}: {detail}")
+
         tool_calls = [item for item in response.output if item.type == "function_call"]
         if not tool_calls:
-            return response.output_text
+            answer = response.output_text
+            if answer.strip():
+                return answer
+            for item in response.output:
+                if item.type == "message":
+                    for part in item.content:
+                        if part.type == "refusal":
+                            raise RuntimeError(f"Model refused: {part.refusal}")
+            raise RuntimeError("Model returned neither a final answer nor a tool call.")
 
         input_items.extend(response.output)
 
@@ -240,7 +268,7 @@ def parse_args() -> argparse.Namespace:
         "--workspace",
         type=Path,
         default=None,
-        help="Optional host directory to mount at /workspace inside the VM.",
+        help="Mount a host directory at /workspace. File contents may reach the model provider.",
     )
     parser.add_argument(
         "--readonly",
@@ -258,26 +286,28 @@ def parse_args() -> argparse.Namespace:
 
 async def main() -> None:
     args = parse_args()
-    client = AsyncOpenAI()
 
     mounts = []
     if args.workspace is not None:
         workspace = args.workspace.resolve()
         mounts.append(Mount(str(workspace), "/workspace", readonly=args.readonly))
 
-    # Default network policy is NetworkPolicy.deny_all(): the VM has no internet
-    # access and never sees OPENAI_API_KEY.
     async with Sandbox(image=args.image, mounts=mounts) as sb:
         if not mounts:
-            await sb.execute("mkdir -p /workspace")
+            setup = await sb.execute("mkdir -p /workspace")
+            if setup.exit_code != 0:
+                raise RuntimeError(
+                    f"Cannot create /workspace (exit {setup.exit_code}): {setup.stderr}"
+                )
 
-        answer = await run_agent(
-            client,
-            sb,
-            args.task,
-            model=args.model,
-            max_turns=args.max_turns,
-        )
+        async with AsyncOpenAI() as client:
+            answer = await run_agent(
+                client,
+                sb,
+                args.task,
+                model=args.model,
+                max_turns=args.max_turns,
+            )
         print("\n--- Final Answer ---\n")
         print(answer)
 

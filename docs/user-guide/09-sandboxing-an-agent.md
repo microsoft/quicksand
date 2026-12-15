@@ -1,6 +1,6 @@
 # Sandboxing an AI Agent
 
-The safest way to sandbox an AI agent with Quicksand is to keep the **agent loop and API keys on the host** and execute only the **agent's tools inside the VM**.
+Keep the **agent loop and API key on the host** and run the **model's commands inside a Quicksand VM**. The host calls the model API, executes tool requests in the VM, and sends the results back to the model.
 
 ```mermaid
 graph LR
@@ -14,22 +14,22 @@ graph LR
         Tools["execute -> sb.execute()<br/>NetworkPolicy.deny_all()"]
     end
 
-    Loop <-->|"prompts & tool calls"| API
+    Loop <-->|"prompts, tool calls & results"| API
     Loop <-->|"commands & stdout/stderr"| Tools
 ```
 
 With this split:
 
-- **No credentials inside the VM.** Even if the agent runs malicious code or is prompt-injected, `OPENAI_API_KEY` is never in the guest environment.
-- **Offline by default.** Sandboxes boot with `NetworkPolicy.deny_all()`, so code executed by the agent cannot exfiltrate data or talk to your LAN.
-- **Disposable state.** When the `async with Sandbox(...)` block exits, the VM and everything the agent wrote inside it are gone.
+- **Host-side credentials.** The host reads `OPENAI_API_KEY` without passing it to the guest. Keep credentials out of the image and mounted files too.
+- **No direct guest Internet or LAN access by default.** `NetworkPolicy.deny_all()` restricts the VM's network, not the host's API requests. The model provider receives command output, which can include contents of read-only files.
+- **Disposable VM-local state.** Exiting `async with Sandbox(...)` discards changes inside the VM. Changes to writable host mounts persist.
 
 ## Prerequisites
 
-Install Quicksand and the OpenAI Python SDK, then set your API key:
+Install Quicksand and the OpenAI Python SDK, then set your API key. Streaming agent and transport errors requires `quicksand-core` 0.17.1 or later.
 
 ```bash
-pip install quick-sandbox openai
+pip install --upgrade quick-sandbox openai
 export OPENAI_API_KEY="sk-..."
 ```
 
@@ -45,6 +45,7 @@ import json
 import math
 import os
 import sys
+from itertools import groupby
 from typing import Any
 
 from openai import AsyncOpenAI
@@ -54,6 +55,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "name": "execute",
+        "strict": False,
         "description": (
             "Execute a shell command inside the isolated Linux VM and return "
             "its exit code, stdout, and stderr. Each call runs in a fresh shell."
@@ -87,24 +89,39 @@ TOOLS: list[dict[str, Any]] = [
 
 
 def format_output(exit_code: int, chunks: list[tuple[str, str]], max_chars: int = 8_000) -> str:
-    lines = [f"exit_code: {exit_code}"]
-    for stream, text in chunks:
-        for line in text.splitlines():
-            lines.append(f"{stream}: {line}")
+    header = f"exit_code: {exit_code}"
+    lines: list[tuple[str, str]] = []
+    for stream, group in groupby(chunks, key=lambda chunk: chunk[0]):
+        text = "".join(part for _, part in group)
+        label = f"\n{stream}: "
+        lines.extend((label, line) for line in text.splitlines())
 
-    output = "\n".join(lines)
-    if len(output) <= max_chars:
-        return output
-    head = max_chars // 4
-    tail = max_chars - head
-    omitted = len(output) - max_chars
-    return f"{output[:head]}\n... [truncated {omitted} chars] ...\n{output[len(output) - tail:]}"
+    if len(header) + sum(len(label) + len(line) for label, line in lines) <= max_chars:
+        return header + "".join(label + line for label, line in lines)
+
+    def take(budget: int, *, tail: bool) -> str:
+        parts: list[str] = []
+        for label, line in reversed(lines) if tail else lines:
+            budget -= len(label)
+            if budget <= 0:
+                break
+            fragment = line[-budget:] if tail else line[:budget]
+            parts.append(label + fragment)
+            budget -= len(fragment)
+        return "".join(reversed(parts) if tail else parts)
+
+    marker = "\n... [truncated] ..."
+    budget = max_chars - len(header) - len(marker)
+    if budget <= 0:
+        return (header + marker)[:max_chars]
+    head = budget // 4
+    return header + take(head, tail=False) + marker + take(budget - head, tail=True)
 
 
 async def run_execute_tool(sb: Sandbox, raw_arguments: str) -> str:
     try:
         args = json.loads(raw_arguments)
-    except json.JSONDecodeError as exc:
+    except ValueError as exc:
         return f"Invalid JSON arguments: {exc}"
 
     if not isinstance(args, dict) or not isinstance(args.get("command"), str):
@@ -125,20 +142,19 @@ async def run_execute_tool(sb: Sandbox, raw_arguments: str) -> str:
     if (
         isinstance(raw_timeout, bool)
         or not isinstance(raw_timeout, (int, float))
-        or not math.isfinite(raw_timeout)
+        or (isinstance(raw_timeout, float) and not math.isfinite(raw_timeout))
     ):
         return "Invalid arguments: 'timeout' must be a finite number."
-    timeout = min(max(float(raw_timeout), 1.0), 120.0)
+    timeout = float(min(max(raw_timeout, 1.0), 120.0))
 
     chunks: list[tuple[str, str]] = []
 
     def record(stream: str, chunk: str) -> None:
+        if not chunk:
+            return
         dest = sys.stderr if stream == "stderr" else sys.stdout
         print(chunk, end="", file=dest, flush=True)
-        if chunks and chunks[-1][0] == stream:
-            chunks[-1] = (stream, chunks[-1][1] + chunk)
-        else:
-            chunks.append((stream, chunk))
+        chunks.append((stream, chunk))
 
     result = await sb.execute(
         args["command"],
@@ -148,7 +164,7 @@ async def run_execute_tool(sb: Sandbox, raw_arguments: str) -> str:
         on_stdout=lambda chunk: record("stdout", chunk),
         on_stderr=lambda chunk: record("stderr", chunk),
     )
-    if chunks and chunks[-1][1] and not chunks[-1][1].endswith("\n"):
+    if chunks and not chunks[-1][1].endswith("\n"):
         dest = sys.stderr if chunks[-1][0] == "stderr" else sys.stdout
         print(file=dest, flush=True)
     return format_output(result.exit_code, chunks)
@@ -165,9 +181,21 @@ async def run_agent(client: AsyncOpenAI, sb: Sandbox, task: str, *, max_turns: i
             input=input_items,
         )
 
+        if response.status != "completed":
+            detail = response.error or response.incomplete_details
+            raise RuntimeError(f"Model response {response.status}: {detail}")
+
         tool_calls = [item for item in response.output if item.type == "function_call"]
         if not tool_calls:
-            return response.output_text
+            answer = response.output_text
+            if answer.strip():
+                return answer
+            for item in response.output:
+                if item.type == "message":
+                    for part in item.content:
+                        if part.type == "refusal":
+                            raise RuntimeError(f"Model refused: {part.refusal}")
+            raise RuntimeError("Model returned neither a final answer nor a tool call.")
 
         input_items.extend(response.output)
         for call in tool_calls:
@@ -186,11 +214,15 @@ async def run_agent(client: AsyncOpenAI, sb: Sandbox, task: str, *, max_turns: i
     raise RuntimeError(f"Agent reached max_turns ({max_turns}) without finishing.")
 
 
+async def prepare_workspace(sb: Sandbox) -> None:
+    setup = await sb.execute("mkdir -p /workspace")
+    if setup.exit_code != 0:
+        raise RuntimeError(f"Cannot create /workspace (exit {setup.exit_code}): {setup.stderr}")
+
+
 async def main() -> None:
-    client = AsyncOpenAI()
-    # Pulls python:3.12-slim on first run and boots it offline (NetworkPolicy.deny_all()).
-    async with Sandbox(image="python:3.12-slim") as sb:
-        await sb.execute("mkdir -p /workspace")
+    async with AsyncOpenAI() as client, Sandbox(image="python:3.12-slim") as sb:
+        await prepare_workspace(sb)
         answer = await run_agent(
             client,
             sb,
@@ -204,16 +236,17 @@ asyncio.run(main())
 
 A few details worth keeping in any production loop:
 
-- **Validate tool arguments on the host.** Because `env` is a dynamic key-value object and optional fields are omitted from `required`, the tool schema cannot use strict mode. Return validation errors as `function_call_output` strings so the model can self-correct instead of crashing the agent loop.
-- **Stream and interleave output.** `on_stdout` and `on_stderr` stream chunks live to the host while preserving chronological order between `stdout:` and `stderr:` lines in the tool output returned to the model.
+- **Validate tool arguments on the host.** This example uses `strict: false` for the optional fields and arbitrary `env` keys. Return argument errors as `function_call_output` strings so the model can correct its request.
+- **Check model responses.** Only execute calls from a completed response. Report failures, incomplete responses, and refusals instead of treating missing text as a final answer.
+- **Stream and interleave output.** `on_stdout` and `on_stderr` print chunks live. The tool result labels lines `stdout:` or `stderr:` in the order the callbacks received them.
 - **Clamp `timeout=` on the host.** Let the model request longer timeouts for slow builds/tests, but enforce a host-side ceiling. `sb.execute()` returns `exit_code == -1` on timeout instead of hanging your agent forever.
-- **Truncate `stdout`/`stderr` around head and tail.** A runaway command (like `find /` or verbose build logs) can otherwise blow past your model's context window; keeping both the start and the end preserves test summaries, final tracebacks, and timeout messages.
+- **Limit what goes to the model.** The 8,000-character budget includes the exit code, labels, and truncation marker. Keeping the end preserves test summaries, tracebacks, and timeout messages. This limits the model input, not the output collected by the host.
 - **Cap `max_turns`.** Always bound the tool loop on the host side.
 - **Each `execute()` is a fresh shell.** Note in the tool description that each call runs in a fresh shell (so `cd` and shell variables do not persist across calls), and expose `cwd` and `env` on the tool so the model can set them cleanly per command.
 
 ## Working on local files
 
-To let the agent inspect or edit a host directory, mount it into `/workspace` (see [File Exchange](04-file-exchange.md)):
+Mount only files you're prepared to share with the model provider. A read-only mount prevents writes, not reads or inclusion in tool output. To share a host directory, mount it into `/workspace` (see [File Exchange](04-file-exchange.md)):
 
 ```python
 from quicksand import Mount, Sandbox
@@ -240,16 +273,23 @@ CIFS mounts work even under the default `NetworkPolicy.deny_all()`, so the agent
 If an agent installs broken packages or corrupts the environment mid-task, use `checkpoint()` and `revert()` to snap the entire VM (RAM and disk) back to a clean baseline without rebooting (see [Save and Rollback](05-save-and-rollback.md)):
 
 ```python
-async with Sandbox(image="python:3.12-slim") as sb:
-    await sb.execute("mkdir -p /workspace")
-    await sb.checkpoint("clean")
+async def run_verified(client: AsyncOpenAI, task: str) -> str:
+    async with Sandbox(image="python:3.12-slim") as sb:
+        await prepare_workspace(sb)
+        await sb.checkpoint("clean")
 
-    for attempt in range(3):
-        answer = await run_agent(client, sb, task)
-        verify = await sb.execute("python3 -m unittest discover -s /workspace")
-        if verify.exit_code == 0:
-            break
-        await sb.revert("clean")  # Undo all agent changes before retrying
+        for _ in range(3):
+            answer = await run_agent(client, sb, task)
+            verify = await sb.execute("python3 -m unittest discover -s /workspace")
+            if verify.exit_code == 0:
+                break
+            await sb.revert("clean")
+        else:
+            raise RuntimeError(
+                f"Verification failed after 3 attempts (exit {verify.exit_code}):\n"
+                f"{verify.stdout}{verify.stderr}"
+            )
+        return answer
 ```
 
 Note that `revert()` rolls back the VM's disk and RAM, not changes already written through a read-write host `Mount`. For full rollback isolation, copy files into the VM (or mount the host repo `readonly=True` and copy to `/workspace`) before checkpointing.
@@ -284,7 +324,7 @@ Nothing in Quicksand ties you to OpenAI:
 A full CLI-configurable version of this example is included in [`examples/ai_agent.py`](https://github.com/microsoft/quicksand/blob/main/examples/ai_agent.py):
 
 ```bash
-pip install quick-sandbox openai
+pip install --upgrade quick-sandbox openai
 export OPENAI_API_KEY="sk-..."
 
 # Run with the default coding task inside an offline python:3.12-slim VM

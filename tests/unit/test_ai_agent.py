@@ -1,0 +1,123 @@
+"""Exercise the AI agent example without an API key, OpenAI SDK, or VM."""
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from quicksand import ExecuteResult
+
+
+@pytest.fixture
+def agent(monkeypatch):
+    path = Path(__file__).resolve().parents[2] / "examples" / "ai_agent.py"
+    spec = importlib.util.spec_from_file_location("ai_agent", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "openai", MagicMock())
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_long_line_keeps_both_stream_labels_within_budget(agent):
+    output = agent.format_output(1, [("stderr", "start" + "x" * 10_000 + "end\n")])
+
+    assert len(output) <= 8_000
+    header, head, marker, tail = output.splitlines()
+    assert header == "exit_code: 1"
+    assert head.startswith("stderr: start")
+    assert "truncated" in marker
+    assert tail.startswith("stderr: ") and tail.endswith("end")
+
+
+async def test_agent_returns_interleaved_output_for_the_matching_call(agent):
+    async def execute(command, *, timeout, on_stdout, on_stderr, **kwargs):
+        assert timeout == 120.0
+        on_stdout("fir")
+        on_stdout("st\n")
+        on_stderr("warning\n")
+        on_stdout("last")
+        return ExecuteResult(stdout="first\nlast", stderr="warning\n", exit_code=0)
+
+    call = SimpleNamespace(
+        type="function_call",
+        name="execute",
+        call_id="call_1",
+        arguments=json.dumps({"command": "test", "timeout": 10**310}),
+    )
+    client = AsyncMock()
+    client.responses.create.side_effect = [
+        SimpleNamespace(status="completed", output=[call]),
+        SimpleNamespace(status="completed", output=[], output_text="done"),
+    ]
+    sb = SimpleNamespace(execute=execute)
+
+    assert await agent.run_agent(client, sb, "task", model="test") == "done"
+    assert client.responses.create.await_args.kwargs["input"] == [
+        {"role": "user", "content": "task"},
+        call,
+        {
+            "type": "function_call_output",
+            "call_id": "call_1",
+            "output": "exit_code: 0\nstdout: first\nstderr: warning\nstdout: last",
+        },
+    ]
+
+
+@pytest.mark.parametrize("timeout", ["true", "1e999", "NaN"])
+async def test_invalid_timeout_does_not_run_a_command(agent, timeout):
+    sb = AsyncMock()
+    output = await agent.run_execute_tool(sb, '{"command": "test", "timeout": ' + timeout + "}")
+
+    assert "finite number" in output
+    sb.execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize("status", ["failed", "incomplete"])
+async def test_unfinished_response_neither_executes_calls_nor_returns_partial_text(agent, status):
+    client = AsyncMock()
+    sb = AsyncMock()
+    client.responses.create.return_value = SimpleNamespace(
+        status=status,
+        error="provider error" if status == "failed" else None,
+        incomplete_details="token limit",
+        output=[
+            SimpleNamespace(type="function_call", name="execute", arguments='{"command":"ls"}')
+        ],
+        output_text="partial answer",
+    )
+
+    with pytest.raises(
+        RuntimeError, match="provider error" if status == "failed" else "token limit"
+    ):
+        await agent.run_agent(client, sb, "task", model="test")
+    sb.execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize("refusal", ["Cannot complete this task", None])
+async def test_no_final_answer_is_reported(agent, refusal):
+    client = AsyncMock()
+    content = [SimpleNamespace(type="refusal", refusal=refusal)] if refusal else []
+    client.responses.create.return_value = SimpleNamespace(
+        status="completed",
+        output=[SimpleNamespace(type="message", content=content)],
+        output_text="" if refusal else "  ",
+    )
+    with pytest.raises(RuntimeError, match=refusal or "neither a final answer nor a tool call"):
+        await agent.run_agent(client, AsyncMock(), "task", model="test")
+
+
+async def test_failed_workspace_setup_stops_before_model_request(agent, monkeypatch):
+    sb = AsyncMock()
+    sb.__aenter__.return_value = sb
+    sb.execute.return_value = ExecuteResult(stdout="", stderr="Read-only file system", exit_code=1)
+    monkeypatch.setattr(sys, "argv", ["ai_agent.py"])
+    monkeypatch.setattr(agent, "Sandbox", MagicMock(return_value=sb))
+    monkeypatch.setattr(agent, "run_agent", AsyncMock())
+
+    with pytest.raises(RuntimeError, match="Read-only file system"):
+        await agent.main()
+    agent.run_agent.assert_not_awaited()

@@ -31,8 +31,11 @@ pip install 'quick-sandbox[dev]'
 Install the desktop wrapper (`pip install 'quick-sandbox[ubuntu-desktop]'`) or let `Sandbox(image="ghcr.io/microsoft/quicksand/ubuntu-desktop")` pull directly from GHCR.
 
 **For the AI agent example:**
+Use `quicksand-core` 0.17.1 or newer to stream agent and transport errors.
+Command output goes to the model provider, including output from read-only workspaces.
+
 ```bash
-pip install openai
+pip install --upgrade quick-sandbox openai
 export OPENAI_API_KEY="sk-..."
 ```
 
