@@ -179,6 +179,55 @@ async def test_http_stdin_write_error_delivered_once_across_both_channels():
     assert result.stderr == message
 
 
+async def test_exit_before_stdin_ack_bounds_producer_cleanup():
+    class DelayedAckAgent(HttpAgent):
+        async def handle(self, request):
+            response = await super().handle(request)
+            if request.url.path == "/stdin":
+                await asyncio.Event().wait()
+            return response
+
+    closing = asyncio.Event()
+
+    async def source():
+        try:
+            yield b"once"
+        finally:
+            closing.set()
+            await asyncio.Event().wait()
+
+    agent = DelayedAckAgent(write_error="failed write")
+    async with connected_client(agent) as client, asyncio.timeout(1):
+        result = await client.send_stream_request({"command": "cat"}, timeout=0.1, stdin=source())
+        assert client._lock is not None and not client._lock.locked()
+    assert closing.is_set()
+    assert result["result"]["exit_code"] == -1
+    assert result["result"]["stderr"] == "failed write"
+
+
+@pytest.mark.parametrize("stdin", [None, b""])
+async def test_http_callback_failure_is_not_a_transport_error(stdin):
+    def fail(chunk):
+        raise httpx.ReadTimeout("sink timed out")
+
+    agent = HttpAgent()
+    async with connected_client(agent) as client:
+        with pytest.raises(httpx.ReadTimeout, match="sink timed out"):
+            await client.send_stream_request(
+                {"command": "echo"}, timeout=2, on_stdout=fail, stdin=stdin
+            )
+    assert agent.stream.closed
+
+
+async def test_http_close_failure_preserves_output():
+    agent = HttpAgent()
+    async with connected_client(agent) as client:
+        with patch.object(agent.stream, "aclose", side_effect=httpx.ReadError("failed to close")):
+            result = await client.send_stream_request({"command": "echo legacy"}, timeout=2)
+    assert result["error"]["stdout"] == "legacy"
+    assert "failed to close" in result["error"]["message"]
+
+
 async def test_http_timeout_cancels_command_and_closes_producer():
     agent = HttpAgent()
     closed = asyncio.Event()

@@ -458,9 +458,13 @@ class VirtioSerialAgentClient:
                     timeout=timeout,
                 )
             else:
+                deadline = asyncio.timeout(timeout)
                 try:
-                    terminal = await asyncio.wait_for(receive(), timeout=timeout)
+                    async with deadline:
+                        terminal = await receive()
                 except TimeoutError:
+                    if not deadline.expired():
+                        raise
                     terminal = {"error": {"message": f"Stream timed out after {timeout}s"}}
             return stream.finish(terminal)
         finally:

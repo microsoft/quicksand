@@ -85,7 +85,7 @@ class _ExecutionMixin(_SandboxProtocol):
             or transport reports an error, including while sending stdin,
             the result retains the output received so far, appends the error
             to stderr, and has exit_code -1. Exceptions from the input
-            producer still propagate.
+            producer or output callbacks still propagate.
         """
         if not self.is_running:
             raise RuntimeError("Sandbox is not running")
