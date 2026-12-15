@@ -273,16 +273,11 @@ async def run_agent(
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run an AI agent inside a Quicksand VM.")
+    parser = argparse.ArgumentParser(description="Run an AI agent's commands in a Quicksand VM.")
     parser.add_argument(
         "task",
         nargs="?",
-        default=(
-            "Create a small Python module in /workspace/stats.py that computes mean, "
-            "median, and standard deviation, write unit tests for it, run them, and "
-            "report the results."
-        ),
-        help="Prompt for the agent.",
+        help="Prompt for the agent. Required with --workspace.",
     )
     parser.add_argument(
         "--model",
@@ -298,7 +293,10 @@ def parse_args() -> argparse.Namespace:
         "--workspace",
         type=Path,
         default=None,
-        help="Mount a host directory at /workspace. File contents may reach the model provider.",
+        help=(
+            "Mount an existing host directory at /workspace. File contents may reach the "
+            "model provider. Changes persist on the host unless you use --readonly."
+        ),
     )
     parser.add_argument(
         "--readonly",
@@ -311,7 +309,25 @@ def parse_args() -> argparse.Namespace:
         default=15,
         help="Maximum model turns before stopping (default: 15).",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.max_turns < 1:
+        parser.error("--max-turns must be positive")
+    if args.readonly and args.workspace is None:
+        parser.error("--readonly requires --workspace")
+    if args.workspace is not None:
+        if not args.workspace.is_dir():
+            parser.error(f"--workspace must be an existing directory: {args.workspace}")
+        if args.task is None:
+            parser.error("a task is required with --workspace")
+    if args.task is None:
+        args.task = (
+            "Create a small Python module in /workspace/stats.py that computes mean, "
+            "median, and standard deviation, write unit tests for it, run them, and "
+            "report the results."
+        )
+    elif not args.task.strip():
+        parser.error("task must not be empty")
+    return args
 
 
 async def main() -> None:
@@ -319,8 +335,8 @@ async def main() -> None:
 
     mounts = []
     if args.workspace is not None:
-        workspace = args.workspace.resolve()
-        mounts.append(Mount(str(workspace), "/workspace", readonly=args.readonly))
+        workspace = args.workspace.resolve(strict=True)
+        mounts.append(Mount(str(workspace), DEFAULT_CWD, readonly=args.readonly))
 
     async with Sandbox(image=args.image, mounts=mounts) as sb:
         if not mounts:

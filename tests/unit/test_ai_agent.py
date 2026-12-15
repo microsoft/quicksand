@@ -171,6 +171,28 @@ async def test_no_final_answer_is_reported(agent, refusal):
         await agent.run_agent(client, AsyncMock(), "task", model="test")
 
 
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (["--workspace", ".", "--readonly"], "task is required with --workspace"),
+        (["--workspace", "."], "task is required with --workspace"),
+        (["--workspace", "missing", "--readonly", "inspect"], "existing directory"),
+        (["--readonly"], "--readonly requires --workspace"),
+        (["--max-turns", "0"], "--max-turns must be positive"),
+    ],
+)
+async def test_invalid_cli_options_fail_before_sandbox_startup(
+    agent, tmp_path, monkeypatch, capsys, options, message
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["ai_agent.py", *options])
+    monkeypatch.setattr(agent, "Sandbox", MagicMock())
+    with pytest.raises(SystemExit):
+        await agent.main()
+    assert message in capsys.readouterr().err
+    agent.Sandbox.assert_not_called()
+
+
 async def test_failed_workspace_setup_stops_before_model_request(agent, monkeypatch):
     sb = AsyncMock()
     sb.__aenter__.return_value = sb

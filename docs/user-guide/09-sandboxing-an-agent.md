@@ -366,7 +366,7 @@ Nothing in Quicksand ties you to OpenAI:
 
 ## Runnable example
 
-A full CLI-configurable version of this example is included in [`examples/ai_agent.py`](https://github.com/microsoft/quicksand/blob/main/examples/ai_agent.py):
+The [CLI example](https://github.com/microsoft/quicksand/blob/main/examples/ai_agent.py) runs the default coding task only inside a disposable workspace. To use `--workspace`, supply an existing host directory and an explicit task. Add `--readonly` to prevent writes to that directory.
 
 ```bash
 pip install --upgrade quick-sandbox openai
