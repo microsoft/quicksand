@@ -168,6 +168,9 @@ async def run_execute_tool(sb: Sandbox, raw_arguments: str) -> str:
 
     if not isinstance(args, dict) or not isinstance(args.get("command"), str):
         return "Invalid arguments: 'command' must be a string."
+    fields = TOOLS[0]["parameters"]["properties"]
+    if args.keys() - fields.keys():
+        return f"Invalid arguments: only {', '.join(fields)} are supported."
 
     cwd = "/workspace" if args.get("cwd") is None else args["cwd"]
     if not isinstance(cwd, str) or not cwd:

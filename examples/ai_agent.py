@@ -167,6 +167,9 @@ async def run_execute_tool(
 
     if not isinstance(args, dict) or not isinstance(args.get("command"), str):
         return "Invalid arguments: 'command' must be a string."
+    fields = TOOLS[0]["parameters"]["properties"]
+    if args.keys() - fields.keys():
+        return f"Invalid arguments: only {', '.join(fields)} are supported."
 
     command: str = args["command"]
 

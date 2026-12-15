@@ -137,6 +137,13 @@ async def test_invalid_timeout_does_not_run_a_command(agent, timeout):
     sb.execute.assert_not_awaited()
 
 
+async def test_misspelled_cwd_does_not_run_in_default_workspace(agent):
+    sb = AsyncMock()
+    output = await agent.run_execute_tool(sb, '{"command":"make test","workdir":"/tmp/build"}')
+    assert output.startswith("Invalid arguments") and "cwd" in output
+    sb.execute.assert_not_awaited()
+
+
 @pytest.mark.parametrize("status", ["failed", "incomplete"])
 async def test_unfinished_response_neither_executes_calls_nor_returns_partial_text(agent, status):
     client = AsyncMock()
