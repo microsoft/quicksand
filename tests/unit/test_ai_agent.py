@@ -69,9 +69,12 @@ async def test_agent_returns_interleaved_output_for_the_matching_call(agent):
         arguments=json.dumps({"command": "test", "timeout": 10**310}),
     )
     client = AsyncMock()
+    message = SimpleNamespace(
+        type="message", content=[SimpleNamespace(type="output_text", text="done")]
+    )
     client.responses.create.side_effect = [
         SimpleNamespace(status="completed", output=[call]),
-        SimpleNamespace(status="completed", output=[], output_text="done"),
+        SimpleNamespace(status="completed", output=[message], output_text="done"),
     ]
     sb = SimpleNamespace(execute=execute)
 
@@ -192,6 +195,37 @@ async def test_no_final_answer_is_reported(agent, refusal):
     )
     with pytest.raises(RuntimeError, match=refusal or "neither a final answer nor a tool call"):
         await agent.run_agent(client, AsyncMock(), "task", model="test")
+
+
+@pytest.mark.parametrize("final", ["answer", "refusal", "missing"])
+async def test_commentary_is_not_a_final_answer(agent, final):
+    progress = SimpleNamespace(
+        type="message",
+        phase="commentary",
+        content=[SimpleNamespace(type="output_text", text="I will check.")],
+    )
+    items = [progress]
+    if final != "missing":
+        part = (
+            SimpleNamespace(type="refusal", refusal="Cannot complete this task")
+            if final == "refusal"
+            else SimpleNamespace(type="output_text", text="All tests passed.")
+        )
+        items.append(SimpleNamespace(type="message", phase="final_answer", content=[part]))
+    client = AsyncMock()
+    client.responses.create.return_value = SimpleNamespace(
+        status="completed",
+        output=items,
+        output_text="I will check." + ("All tests passed." if final == "answer" else ""),
+    )
+    if final == "answer":
+        assert (
+            await agent.run_agent(client, AsyncMock(), "task", model="test") == "All tests passed."
+        )
+    else:
+        expected = "Cannot complete" if final == "refusal" else "neither a final answer"
+        with pytest.raises(RuntimeError, match=expected):
+            await agent.run_agent(client, AsyncMock(), "task", model="test")
 
 
 @pytest.mark.parametrize(

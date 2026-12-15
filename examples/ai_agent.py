@@ -261,16 +261,22 @@ async def run_agent(
             detail = response.error or response.incomplete_details
             raise RuntimeError(f"Model response {response.status}: {detail}")
 
+        answer_parts: list[str] = []
+        for item in response.output:
+            if item.type != "message":
+                continue
+            phase = getattr(item, "phase", None)
+            for part in item.content:
+                if part.type == "refusal":
+                    raise RuntimeError(f"Model refused: {part.refusal}")
+                if part.type == "output_text" and phase in (None, "final_answer"):
+                    answer_parts.append(part.text)
+
         tool_calls = [item for item in response.output if item.type == "function_call"]
         if not tool_calls:
-            answer = response.output_text
+            answer = "".join(answer_parts)
             if answer.strip():
                 return answer
-            for item in response.output:
-                if item.type == "message":
-                    for part in item.content:
-                        if part.type == "refusal":
-                            raise RuntimeError(f"Model refused: {part.refusal}")
             raise RuntimeError("Model returned neither a final answer nor a tool call.")
 
         if turn == max_turns:

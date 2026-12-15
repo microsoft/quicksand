@@ -257,16 +257,22 @@ async def run_agent(client: AsyncOpenAI, sb: Sandbox, task: str, *, max_turns: i
             detail = response.error or response.incomplete_details
             raise RuntimeError(f"Model response {response.status}: {detail}")
 
+        answer_parts: list[str] = []
+        for item in response.output:
+            if item.type != "message":
+                continue
+            phase = getattr(item, "phase", None)
+            for part in item.content:
+                if part.type == "refusal":
+                    raise RuntimeError(f"Model refused: {part.refusal}")
+                if part.type == "output_text" and phase in (None, "final_answer"):
+                    answer_parts.append(part.text)
+
         tool_calls = [item for item in response.output if item.type == "function_call"]
         if not tool_calls:
-            answer = response.output_text
+            answer = "".join(answer_parts)
             if answer.strip():
                 return answer
-            for item in response.output:
-                if item.type == "message":
-                    for part in item.content:
-                        if part.type == "refusal":
-                            raise RuntimeError(f"Model refused: {part.refusal}")
             raise RuntimeError("Model returned neither a final answer nor a tool call.")
 
         if turn == max_turns:
@@ -311,7 +317,7 @@ asyncio.run(main())
 A few details worth keeping in any production loop:
 
 - **Validate tool arguments on the host.** This example uses `strict: false` for the optional fields and arbitrary `env` keys. Return argument errors as `function_call_output` strings so the model can correct its request.
-- **Check model responses.** Only execute calls from a completed response. Report failures, incomplete responses, and refusals instead of treating missing text as a final answer.
+- **Check model responses.** Only execute calls from a completed response without a refusal. Read the message parts directly: `response.output_text` also includes intermediate commentary, which isn't a final answer.
 - **Stream and interleave output.** `on_stdout` and `on_stderr` print chunks live. The tool result labels lines `stdout:` or `stderr:` in the order the callbacks received them.
 - **Clamp `timeout=` on the host.** Each request gets 1–120 seconds. Passing `stdin=b""` sends EOF immediately and selects [stdin-enabled execution](03-running-commands.md#streaming-stdin), so the guest terminates the command's process group on timeout and returns `exit_code == -1`. If the guest lacks `stdin_streaming`, upgrade [quicksand-kernel](../packages/quicksand-kernel.md) on the host and start a new sandbox. That package supplies the guest agent, not the container image.
 - **Limit output twice.** Quicksand collects streamed output for `ExecuteResult`, so the callbacks request cancellation if stdout and stderr together exceed 1,000,000 characters. The model gets at most 8,000 characters per command, including the exit code, stream labels, truncation marker, and any cancellation notice. Keeping both ends of the log preserves test summaries and tracebacks.
