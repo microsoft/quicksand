@@ -257,7 +257,7 @@ async def test_exit_stops_producer_after_it_handles_its_own_cancellation(stale_c
     assert agent.stream.closed
 
 
-async def test_stdin_write_failure_preserves_error_unwinding_in_close():
+async def test_stdin_write_failure_preserves_error_from_slow_close():
     async def source():
         try:
             yield b"once"
@@ -265,13 +265,38 @@ async def test_stdin_write_failure_preserves_error_unwinding_in_close():
             try:
                 raise OSError("flush failed")
             finally:
-                await asyncio.Event().wait()
+                await asyncio.sleep(0.7)
 
     agent = HttpAgent(fail_input=True)
     async with connected_client(agent) as client, asyncio.timeout(1):
         with pytest.raises(OSError, match="flush failed"):
             await client.send_stream_request({"command": "cat"}, timeout=2, stdin=source())
     assert agent.stream.closed
+
+
+async def test_interrupting_close_does_not_raise_a_handled_timeout():
+    async def source():
+        try:
+            yield b"once"
+        finally:
+            try:
+                async with asyncio.timeout(0):
+                    await asyncio.Event().wait()
+            except TimeoutError:
+                await asyncio.Event().wait()
+
+    agent = HttpAgent(fail_input=True)
+    errors = []
+    async with connected_client(agent) as client, asyncio.timeout(1):
+        sb = Sandbox(image="alpine")
+        sb._is_running = True
+        sb._process_manager = MagicMock(is_running=True)
+        sb._agent_client = client
+        result = await sb.execute("cat", stdin=source(), on_stderr=errors.append)
+    assert result.exit_code == -1
+    assert result.stdout == "prompt>"
+    assert "lost acknowledgement" in result.stderr
+    assert errors == [result.stderr]
 
 
 async def test_stdin_write_failure_preserves_producers_own_timeout():
@@ -460,6 +485,64 @@ async def test_http_close_after_slow_producer_cleanup_preserves_success():
             )
     assert agent.stream.closed
     assert result["result"]["exit_code"] == 0
+
+
+async def test_read_failure_during_http_release_propagates():
+    agent = HttpAgent()
+    closing = asyncio.Event()
+
+    async def source():
+        yield b"first"
+        agent.stream.events.put_nowait({"stream": "exit", "exit_code": 0})
+        try:
+            raise OSError("producer failed")
+        finally:
+            await closing.wait()
+
+    async def close():
+        closing.set()
+        await asyncio.sleep(0)
+        agent.stream.closed = True
+
+    async with connected_client(agent) as client:
+        with (
+            patch.object(agent.stream, "aclose", close),
+            pytest.raises(OSError, match="producer failed"),
+        ):
+            await client.send_stream_request({"command": "cat"}, timeout=2, stdin=source())
+    assert agent.stream.closed
+
+
+async def test_caller_cancellation_interrupts_cleanup_of_a_stopped_read():
+    agent = HttpAgent()
+    closing = asyncio.Event()
+    release = asyncio.Event()
+
+    async def source():
+        try:
+            yield b"first"
+            agent.stream.events.put_nowait({"stream": "exit", "exit_code": 0})
+            await asyncio.Event().wait()
+        finally:
+            closing.set()
+            await release.wait()
+
+    async with connected_client(agent) as client:
+        task = asyncio.create_task(
+            client.send_stream_request({"command": "cat"}, timeout=5, stdin=source())
+        )
+        try:
+            await asyncio.wait_for(closing.wait(), timeout=1)
+            task.cancel("caller stopped")
+            done, _ = await asyncio.wait({task}, timeout=0.5)
+            assert task in done
+            with pytest.raises(asyncio.CancelledError, match="caller stopped"):
+                await task
+            assert client._lock is not None and not client._lock.locked()
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+    assert agent.stream.closed
 
 
 @pytest.mark.parametrize("cancel_caller", [False, True])
