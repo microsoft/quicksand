@@ -81,9 +81,11 @@ class _ExecutionMixin(_SandboxProtocol):
         image's ``ENV`` is applied under any explicit ``env``.
 
         Returns:
-            ExecuteResult with stdout, stderr, and exit_code. If a stream
-            is interrupted, the result retains the output received so far,
-            appends the error to stderr, and has exit_code -1.
+            ExecuteResult with stdout, stderr, and exit_code. If the agent
+            or transport reports an error, including while sending stdin,
+            the result retains the output received so far, appends the error
+            to stderr, and has exit_code -1. Exceptions from the input
+            producer still propagate.
         """
         if not self.is_running:
             raise RuntimeError("Sandbox is not running")

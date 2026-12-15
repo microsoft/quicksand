@@ -387,6 +387,39 @@ async def test_execute_preserves_output_before_stream_error():
     assert result.stderr == "".join(stderr)
 
 
+async def test_execute_disconnect_during_stdin_ack_returns_output():
+    async def handler(msg):
+        if msg["method"] == "stdin":
+            await agent.disconnect_all()
+            return []
+        return [
+            {"id": msg["id"], "stream": "ready"},
+            {"id": msg["id"], "stream": "stdout", "data": "prompt>"},
+            {"id": msg["id"], "stream": "stderr", "data": "warning\n"},
+        ]
+
+    stderr: list[str] = []
+    async with FakeAgent(handler, capabilities=["stdin_streaming"]) as agent:
+        client = await _connected_client(agent)
+        try:
+            sb = Sandbox(image="alpine")
+            sb._is_running = True
+            sb._process_manager = MagicMock(is_running=True)
+            sb._agent_client = client
+            result = await sb.execute("cat", stdin=b"once", on_stderr=stderr.append)
+            assert not client._pending
+            assert not client._pending_streams
+        finally:
+            await client.close()
+
+    assert result.exit_code == -1
+    assert result.stdout == "prompt>"
+    assert len(stderr) == 2
+    assert stderr[0] == "warning\n"
+    assert "Connection error" in stderr[1]
+    assert result.stderr == "".join(stderr)
+
+
 async def test_legacy_agent_rejects_stdin_without_consuming_it():
     produced = []
 

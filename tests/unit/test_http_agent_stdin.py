@@ -148,8 +148,9 @@ async def test_http_legacy_output_streaming_is_unchanged():
 async def test_http_input_is_never_retried_after_lost_acknowledgement():
     agent = HttpAgent(fail_input=True)
     async with connected_client(agent) as client:
-        with pytest.raises(RuntimeError, match="lost acknowledgement"):
-            await client.send_stream_request({"command": "cat"}, timeout=2, stdin=b"once")
+        result = await client.send_stream_request({"command": "cat"}, timeout=2, stdin=b"once")
+    assert "lost acknowledgement" in result["error"]["message"]
+    assert result["error"]["stdout"] == "prompt>"
     endpoints = [request.url.path for request in agent.requests]
     assert endpoints.count("/stdin") == 1
     assert endpoints.count("/cancel") == 1

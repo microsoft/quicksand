@@ -91,31 +91,32 @@ async def run_with_stdin(
     send_request: SendRequest,
     timeout: float,
 ) -> dict[str, Any]:
-    async def send_input(data: bytes | None) -> bool:
+    async def send_input(data: bytes | None) -> dict[str, Any]:
         params: dict[str, Any] = {"stdin_id": stdin_id}
         if data is None:
             params["eof"] = True
         else:
             params["data"] = base64.b64encode(data).decode("ascii")
-        reply = await send_request(QuicksandGuestAgentMethod.STDIN, params, timeout)
-        if "error" in reply:
-            raise RuntimeError(f"Failed to send stdin: {reply['error']['message']}")
-        result = reply.get("result")
-        if not isinstance(result, dict) or not isinstance(result.get("closed"), bool):
-            raise RuntimeError("Invalid stdin acknowledgement from guest agent")
-        if data is None and not result["closed"]:
-            raise RuntimeError("Guest agent did not acknowledge stdin EOF")
-        return result["closed"]
+        return await send_request(QuicksandGuestAgentMethod.STDIN, params, timeout)
 
-    async def feed() -> None:
+    async def feed() -> dict[str, Any] | None:
         await ready.wait()
         async with contextlib.aclosing(_stdin_chunks(source)) as chunks:
             while not output_task.done():
                 chunk = await anext(chunks, None)
                 if output_task.done():
-                    return
-                if await send_input(chunk):
-                    return
+                    break
+                reply = await send_input(chunk)
+                if "error" in reply:
+                    return reply
+                ack = reply.get("result")
+                if not isinstance(ack, dict) or not isinstance(ack.get("closed"), bool):
+                    raise RuntimeError("Invalid stdin acknowledgement from guest agent")
+                if ack["closed"]:
+                    break
+                if chunk is None:
+                    raise RuntimeError("Guest agent did not acknowledge stdin EOF")
+        return None
 
     output_task = asyncio.create_task(response)
     input_task = asyncio.create_task(feed())
@@ -127,7 +128,9 @@ async def run_with_stdin(
                 (output_task, input_task), return_when=asyncio.FIRST_COMPLETED
             )
             if input_task in done:
-                await input_task
+                result = await input_task
+                if result is not None:
+                    return result
             result = await output_task
         return result
     except TimeoutError:

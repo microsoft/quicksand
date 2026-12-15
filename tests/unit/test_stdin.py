@@ -145,7 +145,7 @@ async def test_early_exit_closes_a_blocked_producer():
     assert send.await_count == 1
 
 
-@pytest.mark.parametrize("error_type", [ValueError, TimeoutError])
+@pytest.mark.parametrize("error_type", [ValueError, TimeoutError, RuntimeError])
 async def test_producer_errors_cancel_command_and_propagate(error_type):
     ready = asyncio.Event()
     send = AsyncMock(return_value={"result": {"closed": False}})
