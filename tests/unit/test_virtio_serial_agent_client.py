@@ -602,6 +602,7 @@ async def test_cancel_during_stdin_ack_cleans_up_pending_requests():
         try:
             yield b"first"
         finally:
+            await asyncio.sleep(0.35)
             closed.set()
 
     async def handler(msg):

@@ -249,6 +249,33 @@ async def test_http_close_failure_does_not_mask_callback_error():
     assert chunks == ["legacy"]
 
 
+async def test_stdin_failure_during_callback_error_does_not_interrupt_http_close():
+    agent = HttpAgent(write_error="failed write")
+
+    async def source():
+        try:
+            yield b"once"
+        finally:
+            await asyncio.sleep(0.1)
+
+    def fail(chunk):
+        raise ValueError("sink failed")
+
+    async def close():
+        await asyncio.sleep(0.03)
+        agent.stream.closed = True
+
+    async with connected_client(agent) as client:
+        with (
+            patch.object(agent.stream, "aclose", close),
+            pytest.raises(ValueError, match="sink failed"),
+        ):
+            await client.send_stream_request(
+                {"command": "cat"}, timeout=2, stdin=source(), on_stderr=fail
+            )
+    assert agent.stream.closed
+
+
 async def test_http_timeout_cancels_command_and_closes_producer():
     agent = HttpAgent()
     closed = asyncio.Event()
