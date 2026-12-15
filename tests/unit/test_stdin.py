@@ -116,14 +116,16 @@ async def test_exit_before_input_does_not_consume_producer():
     send.assert_not_awaited()
 
 
-async def test_successful_early_exit_waits_for_slow_producer_cleanup():
+@pytest.mark.parametrize(("exit_code", "write_first"), [(0, True), (-1, True), (-1, False)])
+async def test_exit_without_pending_write_waits_for_producer_cleanup(exit_code, write_first):
     ready = asyncio.Event()
     producing = asyncio.Event()
     closed = asyncio.Event()
 
     async def source():
         try:
-            yield b"first"
+            if write_first:
+                yield b"first"
             producing.set()
             await asyncio.Event().wait()
         finally:
@@ -133,15 +135,15 @@ async def test_successful_early_exit_waits_for_slow_producer_cleanup():
     async def response():
         ready.set()
         await producing.wait()
-        return {"stream": "exit", "exit_code": 0}
+        return {"stream": "exit", "exit_code": exit_code}
 
     send = AsyncMock(return_value={"result": {"closed": False}})
     result = await run_with_stdin(
         response(), source(), stdin_id="test", ready=ready, send_request=send, timeout=2
     )
-    assert result["exit_code"] == 0
+    assert result["exit_code"] == exit_code
     assert closed.is_set()
-    assert send.await_count == 1
+    assert send.await_count == int(write_first)
 
 
 @pytest.mark.parametrize("command_exits", [False, True])
