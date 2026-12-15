@@ -164,14 +164,29 @@ async def test_http_input_is_never_retried_after_lost_acknowledgement():
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
-async def test_cancelling_gathered_stdin_reads_preserves_command_result(interrupted):
+@pytest.mark.parametrize("read", ["nested", "handled", "cancelled-first", "cancelled-last"])
+async def test_cancelling_gathered_stdin_reads_preserves_command_result(interrupted, read):
     agent = HttpAgent()
     errors = []
 
     async def source():
         yield b"first"
         agent.stream.events.put_nowait(None if interrupted else {"stream": "exit", "exit_code": 0})
-        await asyncio.gather(asyncio.gather(asyncio.Event().wait()), return_exceptions=True)
+        pending = asyncio.Event().wait()
+        if read == "nested":
+            await asyncio.gather(asyncio.gather(pending), return_exceptions=True)
+        elif read == "handled":
+            previous = asyncio.get_running_loop().create_future()
+            previous.cancel("old read")
+            try:
+                await previous
+            except asyncio.CancelledError:
+                await asyncio.gather(asyncio.gather(pending), return_exceptions=True)
+        else:
+            auxiliary = asyncio.get_running_loop().create_future()
+            auxiliary.cancel("unused")
+            reads = (auxiliary, pending) if read == "cancelled-first" else (pending, auxiliary)
+            await asyncio.gather(*reads, return_exceptions=True)
 
     async with connected_client(agent) as client:
         sb = Sandbox(image="alpine")
@@ -650,6 +665,35 @@ async def test_http_timeout_cancels_command_and_closes_producer():
     assert result["error"]["stdout"].startswith("prompt>")
     assert closed.is_set()
     assert any(request.url.path == "/cancel" for request in agent.requests)
+    assert agent.stream.closed
+
+
+async def test_http_timeout_releases_response_before_joining_producer():
+    agent = HttpAgent()
+    released = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def source():
+        try:
+            yield b"first"
+            await asyncio.Event().wait()
+        finally:
+            await released.wait()
+            closed.set()
+
+    async def close():
+        agent.stream.closed = True
+        released.set()
+
+    async with connected_client(agent) as client, asyncio.timeout(1):
+        with patch.object(agent.stream, "aclose", close):
+            result = await client.send_stream_request(
+                {"command": "cat"}, timeout=0.1, stdin=source()
+            )
+        assert client._lock is not None and not client._lock.locked()
+    assert "timed out" in result["error"]["message"]
+    assert result["error"]["stdout"] == "prompt>accepted"
+    assert closed.is_set()
     assert agent.stream.closed
 
 

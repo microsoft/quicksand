@@ -30,7 +30,6 @@ STDIN_UNSUPPORTED = (
 )
 _CANCEL_TIMEOUT = 2.0
 _PRODUCER_CLOSE_GRACE = 0.8
-_STREAM_STOP = object()
 
 SendRequest = Callable[
     [QuicksandGuestAgentMethod, dict[str, Any], float],
@@ -46,23 +45,24 @@ def validate_stdin(source: StdinSource) -> None:
 class _StreamShutdown:
     def __init__(self) -> None:
         self.closing_input = False
-        self._cancelled: set[asyncio.Task[Any]] = set()
+        self._stops: dict[asyncio.Task[Any], object] = {}
 
     def cancel(self, task: asyncio.Task[Any]) -> None:
-        if task not in self._cancelled and task.cancel(_STREAM_STOP):
-            self._cancelled.add(task)
+        marker = object()
+        if task.cancel(marker):
+            self._stops[task] = marker
 
     async def wait_for_input(self, task: asyncio.Task[None], close_timeout: float) -> None:
         # A producer may be unwinding its own timeout. Give it time to finish,
         # but cancelling() can stay nonzero even after cancellation was handled.
-        if not self.closing_input and task not in self._cancelled:
+        if not self.closing_input and task not in self._stops:
             if task.cancelling():
                 await asyncio.wait({task}, timeout=_PRODUCER_CLOSE_GRACE)
             if not self.closing_input:
                 self.cancel(task)
         if not task.done():
             await asyncio.wait({task}, timeout=close_timeout)
-        if self.closing_input and task.cancelling():
+        if not task.done() and task.cancelling():
             await asyncio.wait({task}, timeout=_PRODUCER_CLOSE_GRACE)
 
     @contextlib.contextmanager
@@ -70,13 +70,20 @@ class _StreamShutdown:
         try:
             yield
         except asyncio.CancelledError as error:
-            if task not in self._cancelled:
+            if task is None or task not in self._stops:
                 raise
-            # gather() can drop the marker. A replacement cancellation raised
-            # while handling ours still belongs to the producer.
-            if error.args and error.args[0] is not _STREAM_STOP:
-                raise
-            if not error.args and isinstance(error.__context__, asyncio.CancelledError):
+            # gather() can replace our marker with any child's cancellation
+            # message. Only a new exception raised while handling this exact
+            # stop is evidence that the producer replaced the cancellation.
+            marker = self._stops[task]
+            if error.args and error.args[0] is marker:
+                return
+            previous = error.__context__
+            if (
+                isinstance(previous, asyncio.CancelledError)
+                and previous.args
+                and previous.args[0] is marker
+            ):
                 raise
 
     async def close_input(self, iterator: AsyncIterator[bytes]) -> None:
@@ -86,8 +93,8 @@ class _StreamShutdown:
             assert task is not None
             # The interrupted read or write has finished. Its stop request
             # must not carry over to the iterator's separate close operation.
-            if task in self._cancelled:
-                self._cancelled.remove(task)
+            if task in self._stops:
+                del self._stops[task]
                 task.uncancel()
             self.closing_input = True
             try:
@@ -126,7 +133,7 @@ async def run_with_stdin(
     ready: asyncio.Event,
     send_request: SendRequest,
     timeout: float,
-    release_response: Callable[[], Awaitable[None]] | None = None,
+    wait_for_release: Callable[[], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     loop = asyncio.get_running_loop()
     input_error: asyncio.Future[dict[str, Any]] = loop.create_future()
@@ -198,8 +205,8 @@ async def run_with_stdin(
             terminal = output_task.result()
             # Let an in-flight read finish while the transport releases its
             # response. The command deadline no longer applies to teardown.
-            if release_response is not None and not input_task.done():
-                await release_response()
+            if wait_for_release is not None and not input_task.done():
+                await wait_for_release()
             result = input_error.result() if input_error.done() else terminal
         return result
     except TimeoutError:

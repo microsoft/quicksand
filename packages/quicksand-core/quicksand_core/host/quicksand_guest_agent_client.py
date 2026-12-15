@@ -340,15 +340,6 @@ class QuicksandGuestAgentClient:
             response_stack = contextlib.AsyncExitStack()
             events = self._stream_events(params, timeout, response_stack)
 
-            async def receive() -> dict[str, Any]:
-                try:
-                    async for event in events:
-                        if stream.feed(event):
-                            return event
-                except _GuestStreamError as error:
-                    return {"error": {"message": str(error)}}
-                return {"error": {"message": "Guest stream ended without an exit status"}}
-
             async def close_response() -> str | None:
                 await events.aclose()
                 close_timeout = min(timeout, Timeouts.GUEST_AGENT_HTTP)
@@ -365,10 +356,23 @@ class QuicksandGuestAgentClient:
 
             closing: asyncio.Task[str | None] | None = None
 
-            async def release_response() -> None:
+            async def receive() -> dict[str, Any]:
                 nonlocal closing
-                # Caller cancellation must not interrupt connection release.
-                closing = asyncio.create_task(close_response())
+                try:
+                    async for event in events:
+                        if stream.feed(event):
+                            return event
+                except _GuestStreamError as error:
+                    return {"error": {"message": str(error)}}
+                finally:
+                    if stdin is not None:
+                        # Even on timeout, release the response independently
+                        # of input cleanup, which may itself need the connection.
+                        closing = asyncio.create_task(close_response())
+                return {"error": {"message": "Guest stream ended without an exit status"}}
+
+            async def wait_for_release() -> None:
+                assert closing is not None
                 await asyncio.shield(closing)
 
             terminal = None
@@ -382,7 +386,7 @@ class QuicksandGuestAgentClient:
                         ready=ready,
                         send_request=self.send_request,
                         timeout=timeout,
-                        release_response=release_response,
+                        wait_for_release=wait_for_release,
                     )
                 else:
                     terminal = await receive()

@@ -335,7 +335,8 @@ async def test_cancellation_before_ready_still_cancels_remote_command():
     assert send.await_args.args[0] == QuicksandGuestAgentMethod.CANCEL
 
 
-async def test_timeout_cancels_command_and_stops_producer():
+@pytest.mark.parametrize("stalled_cleanup", [False, True])
+async def test_timeout_cancels_command_and_stops_producer(stalled_cleanup):
     ready = asyncio.Event()
     closed = asyncio.Event()
     send = AsyncMock(return_value={"result": {"closed": False}})
@@ -346,15 +347,18 @@ async def test_timeout_cancels_command_and_stops_producer():
             await asyncio.Event().wait()
         finally:
             closed.set()
+            if stalled_cleanup:
+                await asyncio.Event().wait()
 
     async def response():
         ready.set()
         await asyncio.Event().wait()
         return _RESULT
 
-    result = await run_with_stdin(
-        response(), source(), stdin_id="test", ready=ready, send_request=send, timeout=0.1
-    )
+    async with asyncio.timeout(2.5):
+        result = await run_with_stdin(
+            response(), source(), stdin_id="test", ready=ready, send_request=send, timeout=0.1
+        )
     assert "timed out" in result["error"]["message"]
     assert closed.is_set()
     assert send.await_args is not None
