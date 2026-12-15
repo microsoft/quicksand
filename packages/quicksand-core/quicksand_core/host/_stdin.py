@@ -101,14 +101,17 @@ async def run_with_stdin(
         return await send_request(QuicksandGuestAgentMethod.STDIN, params, timeout)
 
     input_error: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+    unconfirmed_write = False
 
     async def feed() -> None:
+        nonlocal unconfirmed_write
         await ready.wait()
         async with contextlib.aclosing(_stdin_chunks(source)) as chunks:
             while not output_task.done():
                 chunk = await anext(chunks, None)
                 if output_task.done():
                     break
+                unconfirmed_write = True
                 reply = await send_input(chunk)
                 if "error" in reply:
                     # Wake the coordinator before the producer's aclose() can block.
@@ -117,10 +120,11 @@ async def run_with_stdin(
                 ack = reply.get("result")
                 if not isinstance(ack, dict) or not isinstance(ack.get("closed"), bool):
                     raise RuntimeError("Invalid stdin acknowledgement from guest agent")
+                if chunk is None and not ack["closed"]:
+                    raise RuntimeError("Guest agent did not acknowledge stdin EOF")
+                unconfirmed_write = False
                 if ack["closed"]:
                     break
-                if chunk is None:
-                    raise RuntimeError("Guest agent did not acknowledge stdin EOF")
 
     output_task = asyncio.create_task(response)
     input_task = asyncio.create_task(feed())
@@ -150,9 +154,11 @@ async def run_with_stdin(
         if not input_error.done():
             input_task.cancel()
         cancel_guest = result is None or "error" in result
-        # The guest's -1 exit can precede a failed stdin acknowledgement. Ordinary
-        # command exits should let producer cleanup finish without a second cancellation.
-        limit_cleanup = cancel_guest or (result is not None and result.get("exit_code") == -1)
+        # A guest failure can precede a failed write acknowledgement, but a -1
+        # exit alone doesn't imply that the producer is stuck closing a write.
+        limit_cleanup = unconfirmed_write and (
+            cancel_guest or (result is not None and result.get("exit_code") == -1)
+        )
         try:
             if cancel_guest:
                 await _cancel_execution(stdin_id, send_request)

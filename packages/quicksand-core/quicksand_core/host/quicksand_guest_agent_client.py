@@ -358,14 +358,27 @@ class QuicksandGuestAgentClient:
         timeout: float,
         stream: ExecutionStream,
     ) -> dict[str, Any]:
+        events = self._stream_events(params, timeout)
+        terminal = None
         try:
-            async with contextlib.aclosing(self._stream_events(params, timeout)) as events:
-                async for event in events:
-                    if stream.feed(event):
-                        return event
+            async for event in events:
+                if stream.feed(event):
+                    terminal = event
+                    break
         except _GuestStreamError as error:
             return {"error": {"message": str(error)}}
-        return {"error": {"message": "Guest stream ended without an exit status"}}
+        finally:
+            try:
+                await events.aclose()
+            except _GuestStreamError as error:
+                if terminal is None or "error" in terminal:
+                    # Don't mask a callback exception, cancellation or guest error.
+                    logger.warning("Failed to close interrupted guest stream: %s", error)
+                else:
+                    terminal = {"error": {"message": str(error)}}
+        if terminal is None:
+            return {"error": {"message": "Guest stream ended without an exit status"}}
+        return terminal
 
     async def _stream_events(
         self, params: dict[str, Any], timeout: float

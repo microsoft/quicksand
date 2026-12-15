@@ -228,6 +228,27 @@ async def test_http_close_failure_preserves_output():
     assert "failed to close" in result["error"]["message"]
 
 
+async def test_http_close_failure_does_not_mask_callback_error():
+    chunks = []
+
+    def fail(chunk):
+        chunks.append(chunk)
+        raise ValueError("sink failed")
+
+    agent = HttpAgent()
+    async with connected_client(agent) as client:
+        sb = Sandbox(image="alpine")
+        sb._is_running = True
+        sb._process_manager = MagicMock(is_running=True)
+        sb._agent_client = client
+        with (
+            patch.object(agent.stream, "aclose", side_effect=httpx.ReadError("failed to close")),
+            pytest.raises(ValueError, match="sink failed"),
+        ):
+            await sb.execute("echo legacy", on_stdout=fail, on_stderr=fail)
+    assert chunks == ["legacy"]
+
+
 async def test_http_timeout_cancels_command_and_closes_producer():
     agent = HttpAgent()
     closed = asyncio.Event()
