@@ -181,6 +181,36 @@ async def test_lost_stdin_ack_interrupts_blocked_producer_cleanup(command_exits)
     ]
 
 
+async def test_failed_stdin_write_allows_async_producer_cleanup():
+    ready = asyncio.Event()
+    cancelled = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def source():
+        try:
+            yield b"once"
+        finally:
+            await cancelled.wait()
+            await asyncio.sleep(0.01)
+            closed.set()
+
+    async def response():
+        ready.set()
+        await asyncio.Event().wait()
+
+    async def send(method, params, timeout):
+        if method == QuicksandGuestAgentMethod.CANCEL:
+            cancelled.set()
+            return {"result": {"cancelled": True}}
+        return {"error": {"message": "write failed"}}
+
+    result = await run_with_stdin(
+        response(), source(), stdin_id="test", ready=ready, send_request=send, timeout=2
+    )
+    assert result["error"]["message"] == "write failed"
+    assert closed.is_set()
+
+
 @pytest.mark.parametrize("error_type", [ValueError, TimeoutError, RuntimeError])
 async def test_producer_errors_cancel_command_and_propagate(error_type):
     ready = asyncio.Event()
