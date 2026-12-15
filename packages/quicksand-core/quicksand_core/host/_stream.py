@@ -38,5 +38,14 @@ class ExecutionStream:
     def finish(self, frame: dict[str, Any]) -> dict[str, Any]:
         output = {"stdout": "".join(self._stdout), "stderr": "".join(self._stderr)}
         if "error" in frame:
-            return {"error": {**frame["error"], **output}}
+            error = frame["error"]
+            # The guest reports a failed pipe write on both the stdin request and stderr.
+            if (
+                frame.get("stream") == "stdin"
+                and not error.get("ambiguous")
+                and self._stderr
+                and self._stderr[-1] == error["message"]
+            ):
+                return {"result": {**output, "exit_code": -1}}
+            return {"error": {**error, **output}}
         return {"result": {**output, "exit_code": frame.get("exit_code", -1)}}

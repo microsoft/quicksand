@@ -290,10 +290,17 @@ class QuicksandGuestAgentClient:
         try:
             response = await self._client.post(f"/{method.value}", json=params, timeout=timeout)
             if response.status_code != 200:
+                if method == QuicksandGuestAgentMethod.STDIN and response.status_code == 500:
+                    # Use the same pipe-write diagnostic as the guest's stderr event.
+                    with contextlib.suppress(ValueError):
+                        body = response.json()
+                        detail = body.get("detail") if isinstance(body, dict) else None
+                        if isinstance(detail, str) and detail:
+                            return {"error": {"message": detail, "code": response.status_code}}
                 return {"error": {"message": f"HTTP {response.status_code}: {response.text}"}}
             return {"result": response.json()}
         except (httpx.TransportError, json.JSONDecodeError) as error:
-            return {"error": {"message": f"Input connection error: {error}"}}
+            return {"error": {"message": f"Input connection error: {error}", "ambiguous": True}}
 
     async def send_stream_request(
         self,
