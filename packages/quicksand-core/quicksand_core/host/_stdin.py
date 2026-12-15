@@ -6,7 +6,7 @@ import asyncio
 import base64
 import contextlib
 import logging
-from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Coroutine, Iterator
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterator
 from typing import Any
 
 from .._types import QuicksandGuestAgentMethod, StdinSource
@@ -43,40 +43,40 @@ def validate_stdin(source: StdinSource) -> None:
         raise TypeError("stdin must be str, bytes, or an async iterable of bytes")
 
 
-@contextlib.contextmanager
-def _suppress_stream_stop() -> Iterator[None]:
-    try:
-        yield
-    except asyncio.CancelledError as error:
-        if not error.args or error.args[0] is not _STREAM_STOP:
-            raise
+class _StreamShutdown:
+    def __init__(self) -> None:
+        self.closing_input = False
+        self._cancelled: set[asyncio.Task[Any]] = set()
 
+    def cancel(self, task: asyncio.Task[Any]) -> None:
+        if task.cancel(_STREAM_STOP):
+            self._cancelled.add(task)
 
-async def _stdin_chunks(source: StdinSource, closing: asyncio.Event) -> AsyncGenerator[bytes, None]:
-    if isinstance(source, str):
-        source = source.encode("utf-8")
-    if isinstance(source, bytes):
-        for offset in range(0, len(source), STDIN_CHUNK_SIZE):
-            yield source[offset : offset + STDIN_CHUNK_SIZE]
-        return
+    @contextlib.contextmanager
+    def suppress_stop(self, task: asyncio.Task[Any] | None) -> Iterator[None]:
+        try:
+            yield
+        except asyncio.CancelledError as error:
+            if task not in self._cancelled:
+                raise
+            # Nested gather() can drop the marker. A replacement cancellation
+            # raised by the producer while handling ours still belongs to it.
+            if error.args:
+                if error.args[0] is not _STREAM_STOP:
+                    raise
+            elif isinstance(error.__context__, asyncio.CancelledError):
+                raise
 
-    iterator = aiter(source)
-    try:
-        async for chunk in iterator:
-            if not isinstance(chunk, bytes):
-                raise TypeError("stdin chunks must be bytes")
-            for offset in range(0, len(chunk), STDIN_CHUNK_SIZE):
-                yield chunk[offset : offset + STDIN_CHUNK_SIZE]
-    finally:
+    async def close_input(self, iterator: AsyncIterator[bytes]) -> None:
         close = getattr(iterator, "aclose", None)
         if close is not None:
-            closing.set()
+            self.closing_input = True
             try:
                 # Interrupting a stalled close must not replace a pending read error.
-                with _suppress_stream_stop():
+                with self.suppress_stop(asyncio.current_task()):
                     await close()
             finally:
-                closing.clear()
+                self.closing_input = False
 
 
 async def _cancel_execution(stdin_id: str, send_request: SendRequest) -> None:
@@ -108,41 +108,57 @@ async def run_with_stdin(
     send_request: SendRequest,
     timeout: float,
 ) -> dict[str, Any]:
-    async def send_input(data: bytes | None) -> dict[str, Any]:
+    loop = asyncio.get_running_loop()
+    input_error: asyncio.Future[dict[str, Any]] = loop.create_future()
+    shutdown = _StreamShutdown()
+    unconfirmed_write = False
+
+    async def send_input(data: bytes | None) -> bool:
+        nonlocal unconfirmed_write
         params: dict[str, Any] = {"stdin_id": stdin_id}
         if data is None:
             params["eof"] = True
         else:
             params["data"] = base64.b64encode(data).decode("ascii")
-        return await send_request(QuicksandGuestAgentMethod.STDIN, params, timeout)
+        unconfirmed_write = True
+        reply = await send_request(QuicksandGuestAgentMethod.STDIN, params, timeout)
+        if "error" in reply:
+            # Wake the coordinator before the producer's aclose() can block.
+            input_error.set_result({"stream": "stdin", "error": reply["error"]})
+            return True
+        ack = reply.get("result")
+        if not isinstance(ack, dict) or not isinstance(ack.get("closed"), bool):
+            raise RuntimeError("Invalid stdin acknowledgement from guest agent")
+        if data is None and not ack["closed"]:
+            raise RuntimeError("Guest agent did not acknowledge stdin EOF")
+        unconfirmed_write = False
+        return ack["closed"]
 
-    loop = asyncio.get_running_loop()
-    input_error: asyncio.Future[dict[str, Any]] = loop.create_future()
-    closing = asyncio.Event()
-    unconfirmed_write = False
+    async def send_chunk(chunk: bytes) -> bool:
+        if not isinstance(chunk, bytes):
+            raise TypeError("stdin chunks must be bytes")
+        for offset in range(0, len(chunk), STDIN_CHUNK_SIZE):
+            if output_task.done() or await send_input(chunk[offset : offset + STDIN_CHUNK_SIZE]):
+                return True
+        return output_task.done()
 
     async def feed() -> None:
-        nonlocal unconfirmed_write
         await ready.wait()
-        async with contextlib.aclosing(_stdin_chunks(source, closing)) as chunks:
-            while not output_task.done():
-                chunk = await anext(chunks, None)
-                if output_task.done():
-                    break
-                unconfirmed_write = True
-                reply = await send_input(chunk)
-                if "error" in reply:
-                    # Wake the coordinator before the producer's aclose() can block.
-                    input_error.set_result({"stream": "stdin", "error": reply["error"]})
-                    return
-                ack = reply.get("result")
-                if not isinstance(ack, dict) or not isinstance(ack.get("closed"), bool):
-                    raise RuntimeError("Invalid stdin acknowledgement from guest agent")
-                if chunk is None and not ack["closed"]:
-                    raise RuntimeError("Guest agent did not acknowledge stdin EOF")
-                unconfirmed_write = False
-                if ack["closed"]:
-                    break
+        if output_task.done():
+            return
+        if isinstance(source, (str, bytes)):
+            if await send_chunk(source.encode("utf-8") if isinstance(source, str) else source):
+                return
+        else:
+            iterator = aiter(source)
+            try:
+                async for chunk in iterator:
+                    if await send_chunk(chunk):
+                        return
+            finally:
+                await shutdown.close_input(iterator)
+        if not output_task.done():
+            await send_input(None)
 
     output_task = asyncio.create_task(response)
     input_task = asyncio.create_task(feed())
@@ -171,12 +187,12 @@ async def run_with_stdin(
         )
         return result
     finally:
-        output_task.cancel(_STREAM_STOP)
-        if not closing.is_set():
-            input_task.cancel(_STREAM_STOP)
+        shutdown.cancel(output_task)
+        if not shutdown.closing_input:
+            shutdown.cancel(input_task)
         cancel_guest = result is None or "error" in result
         close_timeout = None
-        if closing.is_set() or (unconfirmed_write and result is not None):
+        if shutdown.closing_input or (unconfirmed_write and result is not None):
             close_timeout = _PRODUCER_CLOSE_GRACE
             # Only a normal exit can spend the remaining command budget on cleanup.
             if not cancel_guest:
@@ -188,9 +204,9 @@ async def run_with_stdin(
                 await asyncio.wait({input_task}, timeout=close_timeout)
         finally:
             if close_timeout is not None and not input_task.done():
-                input_task.cancel(_STREAM_STOP)
+                shutdown.cancel(input_task)
             await asyncio.gather(input_task, output_task, return_exceptions=True)
         if result is not None:
             for task in (input_task, output_task):
-                with _suppress_stream_stop():
+                with shutdown.suppress_stop(task):
                     task.result()
