@@ -52,16 +52,17 @@ class _StreamShutdown:
         if task.cancel(marker):
             self._stops[task] = marker
 
-    async def wait_for_input(self, task: asyncio.Task[None], close_timeout: float) -> None:
-        # A producer may be unwinding its own timeout. Give it time to finish,
-        # but cancelling() can stay nonzero even after cancellation was handled.
-        if not self.closing_input and task not in self._stops:
-            if task.cancelling():
-                await asyncio.wait({task}, timeout=_PRODUCER_CLOSE_GRACE)
+    async def wait_for_input(self, task: asyncio.Task[None]) -> None:
+        if not self.closing_input:
+            # Let a ready read deliver its own result before interrupting it.
+            # An existing cancellation may need longer to unwind, but its
+            # count can stay nonzero even after it has been handled.
+            grace = _PRODUCER_CLOSE_GRACE if task.cancelling() else 0
+            await asyncio.wait({task}, timeout=grace)
             if not self.closing_input:
                 self.cancel(task)
         if not task.done():
-            await asyncio.wait({task}, timeout=close_timeout)
+            await asyncio.wait({task}, timeout=_PRODUCER_CLOSE_GRACE)
         if not task.done() and task.cancelling():
             await asyncio.wait({task}, timeout=_PRODUCER_CLOSE_GRACE)
 
@@ -72,19 +73,17 @@ class _StreamShutdown:
         except asyncio.CancelledError as error:
             if task is None or task not in self._stops:
                 raise
-            # gather() can replace our marker with any child's cancellation
-            # message. Only a new exception raised while handling this exact
-            # stop is evidence that the producer replaced the cancellation.
+            # gather() may return a sibling's cancellation message or no
+            # message. A producer can also replace that cancellation itself.
             marker = self._stops[task]
             if error.args and error.args[0] is marker:
                 return
             previous = error.__context__
-            if (
-                isinstance(previous, asyncio.CancelledError)
-                and previous.args
-                and previous.args[0] is marker
-            ):
-                raise
+            if isinstance(previous, asyncio.CancelledError):
+                if previous.args and previous.args[0] is marker:
+                    raise
+                if not previous.args and error.args:
+                    raise
 
     async def close_input(self, iterator: AsyncIterator[bytes]) -> None:
         close = getattr(iterator, "aclose", None)
@@ -135,9 +134,14 @@ async def run_with_stdin(
     timeout: float,
     wait_for_release: Callable[[], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
-    loop = asyncio.get_running_loop()
-    input_error: asyncio.Future[dict[str, Any]] = loop.create_future()
+    input_error: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
     shutdown = _StreamShutdown()
+    cancellation: asyncio.Task[None] | None = None
+
+    def cancel_guest() -> None:
+        nonlocal cancellation
+        if cancellation is None:
+            cancellation = asyncio.create_task(_cancel_execution(stdin_id, send_request))
 
     async def send_input(data: bytes | None) -> bool:
         params: dict[str, Any] = {"stdin_id": stdin_id}
@@ -147,7 +151,8 @@ async def run_with_stdin(
             params["data"] = base64.b64encode(data).decode("ascii")
         reply = await send_request(QuicksandGuestAgentMethod.STDIN, params, timeout)
         if "error" in reply:
-            # Wake the coordinator before the producer's aclose() can block.
+            # Neither HTTP release nor a producer's aclose() should delay cancellation.
+            cancel_guest()
             input_error.set_result({"stream": "stdin", "error": reply["error"]})
             return True
         ack = reply.get("result")
@@ -186,8 +191,7 @@ async def run_with_stdin(
 
     output_task = asyncio.create_task(response)
     input_task = asyncio.create_task(feed())
-    expires_at = loop.time() + timeout
-    deadline = asyncio.timeout_at(expires_at)
+    deadline = asyncio.timeout(timeout)
     result: dict[str, Any] | None = None
     try:
         async with deadline:
@@ -203,34 +207,24 @@ async def run_with_stdin(
             result = input_error.result()
         else:
             terminal = output_task.result()
+            if "error" in terminal:
+                cancel_guest()
             # Let an in-flight read finish while the transport releases its
             # response. The command deadline no longer applies to teardown.
             if wait_for_release is not None and not input_task.done():
                 await wait_for_release()
-            result = input_error.result() if input_error.done() else terminal
-        return result
+            result = terminal
     except TimeoutError:
         if not deadline.expired():
             raise
-        result = (
-            input_error.result()
-            if input_error.done()
-            else {"error": {"message": f"Stream timed out after {timeout}s"}}
-        )
-        return result
+        result = {"error": {"message": f"Stream timed out after {timeout}s"}}
     finally:
         shutdown.cancel(output_task)
-        if not shutdown.closing_input and not input_task.cancelling():
-            shutdown.cancel(input_task)
-        cancel_guest = result is None or "error" in result
-        close_timeout = _PRODUCER_CLOSE_GRACE
-        if not cancel_guest:
-            close_timeout = max(_PRODUCER_CLOSE_GRACE, expires_at - loop.time())
+        if result is None or "error" in result:
+            cancel_guest()
         try:
-            if cancel_guest:
-                await _cancel_execution(stdin_id, send_request)
             if not input_task.done():
-                await shutdown.wait_for_input(input_task, close_timeout)
+                await shutdown.wait_for_input(input_task)
         except asyncio.CancelledError:
             result = None
             raise
@@ -240,8 +234,14 @@ async def run_with_stdin(
                 input_task.cancel()
             else:
                 shutdown.cancel(input_task)
-            await asyncio.gather(input_task, output_task, return_exceptions=True)
+            try:
+                await asyncio.gather(input_task, output_task, return_exceptions=True)
+            finally:
+                if cancellation is not None:
+                    await cancellation
         if result is not None:
             for task in (input_task, output_task):
                 with shutdown.suppress_stop(task):
                     task.result()
+    # A write can report an acknowledgement error while it is being stopped.
+    return input_error.result() if input_error.done() else result

@@ -173,6 +173,33 @@ async def test_exit_during_write_preserves_producer_cleanup_error():
         )
 
 
+async def test_exit_preserves_stdin_failure_returned_during_write_shutdown():
+    ready = asyncio.Event()
+    writing = asyncio.Event()
+    methods = []
+
+    async def response():
+        ready.set()
+        await writing.wait()
+        return {"stream": "exit", "exit_code": 0}
+
+    async def send(method, params, timeout):
+        methods.append(method)
+        if method == QuicksandGuestAgentMethod.CANCEL:
+            return {"result": {"cancelled": False}}
+        writing.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return {"error": {"message": "failed to close acknowledgement"}}
+
+    result = await run_with_stdin(
+        response(), b"payload", stdin_id="test", ready=ready, send_request=send, timeout=2
+    )
+    assert result["error"]["message"] == "failed to close acknowledgement"
+    assert methods == [QuicksandGuestAgentMethod.STDIN, QuicksandGuestAgentMethod.CANCEL]
+
+
 async def test_exit_during_producer_close_preserves_read_error():
     ready = asyncio.Event()
     closing = asyncio.Event()
