@@ -349,6 +349,28 @@ class QuicksandGuestAgentClient:
                     return {"error": {"message": str(error)}}
                 return {"error": {"message": "Guest stream ended without an exit status"}}
 
+            async def close_response() -> str | None:
+                await events.aclose()
+                close_timeout = min(timeout, Timeouts.GUEST_AGENT_HTTP)
+                try:
+                    async with asyncio.timeout(close_timeout):
+                        await response_stack.aclose()
+                except (TimeoutError, httpx.TransportError, httpx.HTTPStatusError) as error:
+                    return (
+                        f"Stream close timed out after {close_timeout}s"
+                        if isinstance(error, TimeoutError)
+                        else f"Stream connection error: {error}"
+                    )
+                return None
+
+            closing: asyncio.Task[str | None] | None = None
+
+            async def release_response() -> None:
+                nonlocal closing
+                # Caller cancellation must not interrupt connection release.
+                closing = asyncio.create_task(close_response())
+                await asyncio.shield(closing)
+
             terminal = None
             try:
                 if stdin is not None:
@@ -360,23 +382,13 @@ class QuicksandGuestAgentClient:
                         ready=ready,
                         send_request=self.send_request,
                         timeout=timeout,
+                        release_response=release_response,
                     )
                 else:
                     terminal = await receive()
             finally:
-                # Producer cleanup may outlast the command deadline. Give HTTP
-                # teardown its own bounded window to release the connection.
-                await events.aclose()
-                close_timeout = min(timeout, Timeouts.GUEST_AGENT_HTTP)
-                try:
-                    async with asyncio.timeout(close_timeout):
-                        await response_stack.aclose()
-                except (TimeoutError, httpx.TransportError, httpx.HTTPStatusError) as error:
-                    message = (
-                        f"Stream close timed out after {close_timeout}s"
-                        if isinstance(error, TimeoutError)
-                        else f"Stream connection error: {error}"
-                    )
+                message = await (closing if closing is not None else close_response())
+                if message is not None:
                     if terminal is None or "error" in terminal:
                         logger.warning("Failed to close interrupted guest stream: %s", message)
                     else:

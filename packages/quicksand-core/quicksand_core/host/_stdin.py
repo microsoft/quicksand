@@ -29,7 +29,7 @@ STDIN_UNSUPPORTED = (
     "For OCI images, upgrade quicksand-kernel on the host and start a new sandbox."
 )
 _CANCEL_TIMEOUT = 2.0
-_PRODUCER_CLOSE_GRACE = 0.5
+_PRODUCER_CLOSE_GRACE = 0.8
 _STREAM_STOP = object()
 
 SendRequest = Callable[
@@ -78,15 +78,6 @@ class _StreamShutdown:
                 raise
             if not error.args and isinstance(error.__context__, asyncio.CancelledError):
                 raise
-            # Cancelling an aclose() suspended in a finally block replaces
-            # its pending exception. GeneratorExit is normal generator shutdown.
-            pending = error.__context__
-            if (
-                self.closing_input
-                and pending is not None
-                and not isinstance(pending, GeneratorExit)
-            ):
-                raise pending from pending.__cause__
 
     async def close_input(self, iterator: AsyncIterator[bytes]) -> None:
         close = getattr(iterator, "aclose", None)
@@ -135,6 +126,7 @@ async def run_with_stdin(
     ready: asyncio.Event,
     send_request: SendRequest,
     timeout: float,
+    release_response: Callable[[], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     loop = asyncio.get_running_loop()
     input_error: asyncio.Future[dict[str, Any]] = loop.create_future()
@@ -200,7 +192,15 @@ async def run_with_stdin(
                 if not input_error.done() and not output_task.done():
                     # Keep cancellation of the receiver explicit in the cleanup below.
                     await asyncio.wait({output_task})
-            result = input_error.result() if input_error.done() else output_task.result()
+        if input_error.done():
+            result = input_error.result()
+        else:
+            terminal = output_task.result()
+            # Let an in-flight read finish while the transport releases its
+            # response. The command deadline no longer applies to teardown.
+            if release_response is not None and not input_task.done():
+                await release_response()
+            result = input_error.result() if input_error.done() else terminal
         return result
     except TimeoutError:
         if not deadline.expired():
@@ -224,8 +224,15 @@ async def run_with_stdin(
                 await _cancel_execution(stdin_id, send_request)
             if not input_task.done():
                 await shutdown.wait_for_input(input_task, close_timeout)
+        except asyncio.CancelledError:
+            result = None
+            raise
         finally:
-            shutdown.cancel(input_task)
+            if result is None:
+                # A caller abort takes precedence over cooperative read cleanup.
+                input_task.cancel()
+            else:
+                shutdown.cancel(input_task)
             await asyncio.gather(input_task, output_task, return_exceptions=True)
         if result is not None:
             for task in (input_task, output_task):
