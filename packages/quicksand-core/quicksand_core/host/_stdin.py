@@ -65,7 +65,7 @@ class _InputPump(Generator[object, None, None], Coroutine[object, None, None]):
         self._closing = False
         self._close_timer: asyncio.TimerHandle | None = None
         self._stop_requested = False
-        self._stop: asyncio.CancelledError | None = None
+        self._stops: list[asyncio.CancelledError] = []
 
     def __await__(self) -> Generator[object, None, None]:
         return self
@@ -77,7 +77,9 @@ class _InputPump(Generator[object, None, None], Coroutine[object, None, None]):
 
     def throw(self, error: BaseException | type[BaseException], /, *args: Any) -> object:
         if self._stop_requested and isinstance(error, asyncio.CancelledError):
-            self._stop = error
+            # TaskGroup may re-raise the first interruption after a second
+            # one arrives while it waits for its children to finish.
+            self._stops.append(error)
         self._stop_requested = False
         self._waiting = self._feed.throw(error, *args)
         return self._waiting
@@ -121,7 +123,7 @@ class _InputPump(Generator[object, None, None], Coroutine[object, None, None]):
             await asyncio.wait({task}, timeout=_PRODUCER_CLOSE_GRACE)
             raise
         finally:
-            if not self._closing or self._stop is not None:
+            if not self._closing or self._stops:
                 self._cancel(task)
 
     @contextlib.contextmanager
@@ -136,7 +138,7 @@ class _InputPump(Generator[object, None, None], Coroutine[object, None, None]):
         try:
             yield
         except asyncio.CancelledError as error:
-            if error is not self._stop:
+            if not any(error is stop for stop in self._stops):
                 raise
         finally:
             if self._close_timer is not None:
@@ -144,9 +146,9 @@ class _InputPump(Generator[object, None, None], Coroutine[object, None, None]):
                 self._close_timer = None
             # A stop belongs only to this operation, never to the read error
             # already propagating through aclose() or a subsequent operation.
-            if self._stop is not None:
+            for _ in self._stops:
                 task.uncancel()
-                self._stop = None
+            self._stops.clear()
             self._closing = False
 
 
@@ -259,21 +261,21 @@ async def run_with_stdin(
                 if not input_error.done() and not output_task.done():
                     # Keep cancellation of the receiver explicit in the cleanup below.
                     await asyncio.wait({output_task})
-        if input_error.done():
-            result = input_error.result()
-        else:
-            terminal = output_task.result()
-            if "error" in terminal:
-                cancel_guest()
-            # Let an in-flight read finish while the transport releases its
-            # response. The command deadline no longer applies to teardown.
-            if wait_for_release is not None and not input_task.done():
-                await wait_for_release()
-            result = terminal
+            if input_error.done():
+                result = input_error.result()
+            else:
+                result = output_task.result()
+                if "error" in result:
+                    cancel_guest()
+                # Preserve in-flight input failures during response release,
+                # but never extend a read past the original command deadline.
+                if wait_for_release is not None and not input_task.done():
+                    await wait_for_release()
     except TimeoutError:
         if not deadline.expired():
             raise
-        result = {"error": {"message": f"Stream timed out after {timeout}s"}}
+        if result is None:
+            result = {"error": {"message": f"Stream timed out after {timeout}s"}}
     finally:
         stopped_output = output_task.cancel()
         if result is None or "error" in result:
@@ -286,9 +288,8 @@ async def run_with_stdin(
             finally:
                 if cancellation is not None:
                     await cancellation
-        if result is not None:
-            input_task.result()
-            if not (stopped_output and output_task.cancelled()):
-                output_task.result()
+    input_task.result()
+    if not (stopped_output and output_task.cancelled()):
+        output_task.result()
     # A write can report an acknowledgement error while it is being stopped.
     return input_error.result() if input_error.done() else result

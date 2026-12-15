@@ -113,16 +113,20 @@ Async iterables must yield `bytes`, including for binary data. Quicksand splits
 large chunks automatically. Omitting `stdin` preserves the usual execution
 behavior.
 
-Input consumption stops when the command exits. Cancelling the call or reaching
-its timeout terminates the stdin-enabled command's process group. If a stdin
-request returns an error, Quicksand reports it through `stderr` and `exit_code`
-as above. It doesn't retry the write because the command may already have
-received the bytes. It requests cancellation immediately on failure. Once the
-command ends, Quicksand interrupts pending reads rather than waiting for another
-chunk. The producer has a short grace period to close, independent of the
-command timeout. Keep cleanup in the producer's `finally` block brief and let
-cancellation propagate. Quicksand can interrupt a stalled `aclose()`.
-Exceptions that escape the input producer still propagate to the caller.
+Quicksand stops requesting input when the command exits. An outstanding read can
+still finish while the HTTP response is being released. Quicksand interrupts it
+on release or at the command deadline, whichever comes first. Wait for `execute()`
+to finish before reusing the input source.
+
+Cancelling the call or reaching its timeout terminates the stdin-enabled command's
+process group. If a stdin request returns an error, Quicksand reports it through
+`stderr` and `exit_code` as above and requests cancellation immediately. It doesn't
+retry the write because the command may already have received the bytes.
+
+The producer has a short grace period to close, independent of the command timeout.
+Keep cleanup in the producer's `finally` block brief and let cancellation propagate.
+Quicksand can interrupt a stalled `aclose()`. Exceptions that escape the input
+producer still propagate to the caller.
 
 ## Running as separate users
 

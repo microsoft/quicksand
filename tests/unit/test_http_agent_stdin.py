@@ -678,6 +678,35 @@ async def test_finished_command_leaves_later_queue_input_for_next_consumer(cance
     assert queue.get_nowait() == b"next command"
 
 
+async def test_http_response_release_does_not_extend_the_stdin_read_deadline():
+    agent = HttpAgent()
+    queue = asyncio.Queue()
+
+    async def source():
+        yield b"first"
+        await asyncio.sleep(0.18)
+        agent.stream.events.put_nowait({"stream": "exit", "exit_code": 0})
+        yield await queue.get()
+
+    async def close():
+        # The exit arrived on time, but the next input arrives after the
+        # command deadline and before the HTTP response is released.
+        await asyncio.sleep(0.17)
+        queue.put_nowait(b"next command")
+        await asyncio.sleep(0.02)
+        agent.stream.closed = True
+
+    async with connected_client(agent) as client:
+        with patch.object(agent.stream, "aclose", close):
+            result = await client.send_stream_request(
+                {"command": "cat"}, timeout=0.3, stdin=source()
+            )
+    assert result["result"]["exit_code"] == 0
+    assert agent.stream.closed
+    assert agent.received == b"first"
+    assert queue.get_nowait() == b"next command"
+
+
 async def test_upstream_cancellation_scheduled_on_http_release_propagates():
     agent = HttpAgent()
     loop = asyncio.get_running_loop()
