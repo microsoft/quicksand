@@ -290,6 +290,45 @@ async def test_http_close_after_slow_producer_cleanup_preserves_success():
     assert result["result"]["exit_code"] == 0
 
 
+@pytest.mark.parametrize("cancel_caller", [False, True])
+async def test_abort_during_producer_close_releases_http_lock_promptly(cancel_caller):
+    agent = HttpAgent()
+    closing = asyncio.Event()
+
+    class Source:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise StopAsyncIteration
+
+        async def aclose(self):
+            closing.set()
+            await asyncio.Event().wait()
+
+    def fail(chunk):
+        raise ValueError("sink failed")
+
+    async with connected_client(agent) as client, asyncio.timeout(1):
+        task = asyncio.create_task(
+            client.send_stream_request(
+                {"command": "cat"}, timeout=5, stdin=Source(), on_stderr=fail
+            )
+        )
+        await closing.wait()
+        if cancel_caller:
+            task.cancel("caller stopped")
+            with pytest.raises(asyncio.CancelledError, match="caller stopped"):
+                await task
+        else:
+            agent.stream.events.put_nowait({"stream": "stderr", "data": "warning"})
+            with pytest.raises(ValueError, match="sink failed"):
+                await task
+        assert client._lock is not None and not client._lock.locked()
+        assert agent.stream.closed
+    assert any(request.url.path == "/cancel" for request in agent.requests)
+
+
 async def test_http_close_failure_does_not_mask_callback_error():
     chunks = []
 

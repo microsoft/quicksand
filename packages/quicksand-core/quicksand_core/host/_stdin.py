@@ -174,15 +174,15 @@ async def run_with_stdin(
         output_task.cancel(_STREAM_STOP)
         if not closing.is_set():
             input_task.cancel(_STREAM_STOP)
+        cancel_guest = result is None or "error" in result
         close_timeout = None
-        if input_error.done():
+        if closing.is_set() or (unconfirmed_write and result is not None):
             close_timeout = _PRODUCER_CLOSE_GRACE
-        elif closing.is_set() or (unconfirmed_write and result is not None):
-            # A command exit isn't a write failure. Give an in-flight write
-            # or finalizer the remaining command budget to clean up.
-            close_timeout = max(_PRODUCER_CLOSE_GRACE, expires_at - loop.time())
+            # Only a normal exit can spend the remaining command budget on cleanup.
+            if not cancel_guest:
+                close_timeout = max(close_timeout, expires_at - loop.time())
         try:
-            if result is None or "error" in result:
+            if cancel_guest:
                 await _cancel_execution(stdin_id, send_request)
             if close_timeout is not None and not input_task.done():
                 await asyncio.wait({input_task}, timeout=close_timeout)
