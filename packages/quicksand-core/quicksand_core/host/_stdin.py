@@ -25,8 +25,8 @@ def parse_capabilities(raw: object) -> frozenset[str]:
 
 
 STDIN_UNSUPPORTED = (
-    "This guest image does not support streaming stdin. "
-    "Update or rebuild the image with a guest agent that supports stdin_streaming."
+    "This guest agent does not support streaming stdin (stdin_streaming). "
+    "For OCI images, upgrade quicksand-kernel on the host and start a new sandbox."
 )
 _CANCEL_TIMEOUT = 2.0
 _PRODUCER_CLOSE_GRACE = 0.25

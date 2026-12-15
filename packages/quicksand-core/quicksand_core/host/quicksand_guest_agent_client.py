@@ -336,10 +336,9 @@ class QuicksandGuestAgentClient:
         if self._lock is None:
             self._lock = asyncio.Lock()
         async with self._lock:
-            expires_at = asyncio.get_running_loop().time() + timeout
             stream = ExecutionStream(on_stdout, on_stderr, ready)
-            response = contextlib.AsyncExitStack()
-            events = self._stream_events(params, timeout, response)
+            response_stack = contextlib.AsyncExitStack()
+            events = self._stream_events(params, timeout, response_stack)
 
             async def receive() -> dict[str, Any]:
                 try:
@@ -365,15 +364,16 @@ class QuicksandGuestAgentClient:
                 else:
                     terminal = await receive()
             finally:
-                # The receiver can be cancelled mid-read. Close the HTTP response
-                # separately, after coordination, within the original deadline.
+                # Producer cleanup may outlast the command deadline. Give HTTP
+                # teardown its own bounded window to release the connection.
                 await events.aclose()
+                close_timeout = min(timeout, Timeouts.GUEST_AGENT_HTTP)
                 try:
-                    async with asyncio.timeout_at(expires_at):
-                        await response.aclose()
+                    async with asyncio.timeout(close_timeout):
+                        await response_stack.aclose()
                 except (TimeoutError, httpx.TransportError, httpx.HTTPStatusError) as error:
                     message = (
-                        f"Stream timed out after {timeout}s"
+                        f"Stream close timed out after {close_timeout}s"
                         if isinstance(error, TimeoutError)
                         else f"Stream connection error: {error}"
                     )

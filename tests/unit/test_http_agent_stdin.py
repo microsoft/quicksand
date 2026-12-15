@@ -260,6 +260,30 @@ async def test_http_stalled_close_respects_timeout_and_releases_execution_lock()
         assert next_result["result"]["stdout"] == "legacy"
 
 
+async def test_http_close_after_slow_producer_cleanup_preserves_success():
+    agent = HttpAgent()
+
+    async def source():
+        try:
+            yield b"first"
+            agent.stream.events.put_nowait({"stream": "exit", "exit_code": 0})
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0.15)
+
+    async def close():
+        await asyncio.sleep(0)
+        agent.stream.closed = True
+
+    async with connected_client(agent) as client:
+        with patch.object(agent.stream, "aclose", close):
+            result = await client.send_stream_request(
+                {"command": "cat"}, timeout=0.1, stdin=source()
+            )
+    assert agent.stream.closed
+    assert result["result"]["exit_code"] == 0
+
+
 async def test_http_close_failure_does_not_mask_callback_error():
     chunks = []
 
