@@ -75,11 +75,11 @@ result = await sb.execute(
 )
 ```
 
-The callbacks receive chunks of output as the command runs. When the command
-completes, the final `ExecuteResult` contains the complete stdout and stderr. If
-an agent or transport error interrupts execution (such as a host-side timeout or
-dropped connection), `on_stderr` receives the error message and `ExecuteResult`
-returns `exit_code == -1` with that message in `stderr`.
+The callbacks receive chunks as the command runs. `ExecuteResult` retains the
+same stdout and stderr, even if a host timeout or dropped connection interrupts
+the stream. In that case, `exit_code` is `-1` and Quicksand appends the error
+message to `stderr`, delivering it once as the last `on_stderr` chunk. You don't
+need to print `result.stderr` again.
 
 ## Streaming stdin
 

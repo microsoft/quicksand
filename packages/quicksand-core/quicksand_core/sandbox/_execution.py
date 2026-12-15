@@ -59,8 +59,8 @@ class _ExecutionMixin(_SandboxProtocol):
                        as it arrives. When provided, the command is executed
                        in streaming mode over the active agent transport.
             on_stderr: Optional callback invoked with each chunk of stderr
-                       as it arrives. When provided, the command is executed
-                       in streaming mode over the active agent transport.
+                       as it arrives, including a final diagnostic if the
+                       guest agent or transport reports an error.
             exclusive: If True, the guest agent will reject other requests
                        while this command is running. Used for system commands
                        like sync/fstrim that need exclusive access.
@@ -81,7 +81,9 @@ class _ExecutionMixin(_SandboxProtocol):
         image's ``ENV`` is applied under any explicit ``env``.
 
         Returns:
-            ExecuteResult with stdout, stderr, and exit_code.
+            ExecuteResult with stdout, stderr, and exit_code. If a stream
+            is interrupted, the result retains the output received so far,
+            appends the error to stderr, and has exit_code -1.
         """
         if not self.is_running:
             raise RuntimeError("Sandbox is not running")
@@ -144,7 +146,9 @@ class _ExecutionMixin(_SandboxProtocol):
             error = AgentErrorBody(**response["error"])
             if on_stderr is not None and error.message:
                 on_stderr(error.message)
-            return ExecuteResult(stdout="", stderr=error.message, exit_code=-1)
+            return ExecuteResult(
+                stdout=error.stdout, stderr=error.stderr + error.message, exit_code=-1
+            )
 
         result = ExecuteResponseResult(**response["result"])
         return ExecuteResult(stdout=result.stdout, stderr=result.stderr, exit_code=result.exit_code)
