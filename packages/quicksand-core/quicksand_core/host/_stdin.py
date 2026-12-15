@@ -6,7 +6,6 @@ import asyncio
 import base64
 import contextlib
 import logging
-from collections import Counter
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterator
 from typing import Any
 
@@ -47,40 +46,38 @@ def validate_stdin(source: StdinSource) -> None:
 class _StreamShutdown:
     def __init__(self) -> None:
         self.closing_input = False
-        self._cancellations: Counter[asyncio.Task[Any]] = Counter()
+        self._cancelled: set[asyncio.Task[Any]] = set()
 
     def cancel(self, task: asyncio.Task[Any]) -> None:
-        if task.cancel(_STREAM_STOP):
-            self._cancellations[task] += 1
+        # A second cancellation would interrupt exception unwinding, including
+        # a producer's own asyncio.timeout() converting cancellation to TimeoutError.
+        if not task.cancelling() and task.cancel(_STREAM_STOP):
+            self._cancelled.add(task)
 
     @contextlib.contextmanager
     def suppress_stop(self, task: asyncio.Task[Any] | None) -> Iterator[None]:
         try:
             yield
         except asyncio.CancelledError as error:
-            if task is None:
+            if task not in self._cancelled:
                 raise
-            # gather() can drop the marker on both the interrupted read and
-            # its stalled finalizer. Only account for stops we actually sent.
-            remaining = self._cancellations[task]
-            current: BaseException | None = error
-            while isinstance(current, asyncio.CancelledError):
-                if not remaining:
-                    raise
-                if current.args:
-                    if current.args[0] is not _STREAM_STOP:
-                        raise
-                    break
-                remaining -= 1
-                current = current.__context__
+            # gather() can drop the marker. A replacement cancellation raised
+            # while handling ours still belongs to the producer.
+            if error.args and error.args[0] is not _STREAM_STOP:
+                raise
+            if not error.args and isinstance(error.__context__, asyncio.CancelledError):
+                raise
 
     async def close_input(self, iterator: AsyncIterator[bytes]) -> None:
         close = getattr(iterator, "aclose", None)
         if close is not None:
             task = asyncio.current_task()
             assert task is not None
-            # Stopping a pending read or write did not cancel this new close.
-            self._cancellations.pop(task, None)
+            # The interrupted read or write has finished. Its stop request
+            # must not carry over to the iterator's separate close operation.
+            if task in self._cancelled:
+                self._cancelled.remove(task)
+                task.uncancel()
             self.closing_input = True
             try:
                 # Interrupting a stalled close must not replace a pending read error.
