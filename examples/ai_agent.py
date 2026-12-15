@@ -12,7 +12,7 @@ Run:
     export OPENAI_API_KEY="sk-..."
     python examples/ai_agent.py
     python examples/ai_agent.py "Write a prime-number script in /workspace and test it"
-    python examples/ai_agent.py --workspace ./my-project "Run pytest and summarize any failures"
+    python examples/ai_agent.py --workspace ./my-project --readonly "Run python -m unittest"
 """
 
 import argparse
@@ -21,6 +21,7 @@ import json
 import math
 import os
 import sys
+from collections import deque
 from itertools import groupby
 from pathlib import Path
 from typing import Any
@@ -28,15 +29,17 @@ from typing import Any
 from openai import AsyncOpenAI  # ty: ignore[unresolved-import]
 from quicksand import Mount, Sandbox
 
+DEFAULT_CWD = "/workspace"
+DEFAULT_COMMAND_TIMEOUT = 30.0
+MAX_COMMAND_TIMEOUT = 120.0
+MAX_OUTPUT_CHARS = 8_000
+
 SYSTEM_PROMPT = (
     "You are a careful software engineering assistant with access to an isolated "
-    "Linux VM via the execute tool. Your default working directory is /workspace. "
+    f"Linux VM via the execute tool. Your default working directory is {DEFAULT_CWD}. "
     "The VM has no internet access. Run commands to inspect files, write code, "
     "and verify your work before answering."
 )
-
-DEFAULT_COMMAND_TIMEOUT = 30.0
-MAX_COMMAND_TIMEOUT = 120.0
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -56,7 +59,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "cwd": {
                     "type": "string",
-                    "description": "Working directory inside the VM (default: /workspace).",
+                    "description": f"Working directory inside the VM (default: {DEFAULT_CWD}).",
                 },
                 "env": {
                     "type": "object",
@@ -77,7 +80,33 @@ TOOLS: list[dict[str, Any]] = [
     },
 ]
 
-MAX_OUTPUT_CHARS = 8_000
+
+class OutputBuffer:
+    """Keep only the beginning and a rolling end of the log until we add labels."""
+
+    def __init__(self) -> None:
+        self._head: list[tuple[str, str]] = []
+        self._tail: deque[tuple[str, str]] = deque()
+        self._head_left = MAX_OUTPUT_CHARS
+        self._tail_size = 0
+
+    def append(self, stream: str, text: str) -> None:
+        n = min(self._head_left, len(text))
+        if n:
+            self._head.append((stream, text[:n]))
+            self._head_left -= n
+        if n == len(text):
+            return
+
+        suffix = text[max(n, len(text) - MAX_OUTPUT_CHARS) :]
+        self._tail.append((stream, suffix))
+        self._tail_size += len(suffix)
+        # Drop whole chunks so a series of tiny writes never recopies a long line.
+        while self._tail_size - len(self._tail[0][1]) >= MAX_OUTPUT_CHARS:
+            self._tail_size -= len(self._tail.popleft()[1])
+
+    def chunks(self) -> list[tuple[str, str]]:
+        return [*self._head, *self._tail]
 
 
 def format_output(
@@ -119,9 +148,6 @@ async def run_execute_tool(
     sb: Sandbox,
     raw_arguments: str,
     *,
-    default_cwd: str = "/workspace",
-    default_timeout: float = DEFAULT_COMMAND_TIMEOUT,
-    max_timeout: float = MAX_COMMAND_TIMEOUT,
     turn: int = 1,
 ) -> str:
     """Validate tool arguments and execute a command in the sandbox."""
@@ -135,7 +161,7 @@ async def run_execute_tool(
 
     command: str = args["command"]
 
-    cwd = default_cwd if args.get("cwd") is None else args["cwd"]
+    cwd = DEFAULT_CWD if args.get("cwd") is None else args["cwd"]
     if not isinstance(cwd, str) or not cwd:
         return "Invalid arguments: 'cwd' must be a non-empty string."
 
@@ -146,23 +172,23 @@ async def run_execute_tool(
     ):
         return "Invalid arguments: 'env' must be an object mapping strings to strings."
 
-    raw_timeout = default_timeout if args.get("timeout") is None else args["timeout"]
+    raw_timeout = DEFAULT_COMMAND_TIMEOUT if args.get("timeout") is None else args["timeout"]
     if (
         isinstance(raw_timeout, bool)
         or not isinstance(raw_timeout, (int, float))
         or (isinstance(raw_timeout, float) and not math.isfinite(raw_timeout))
     ):
         return "Invalid arguments: 'timeout' must be a finite number."
-    timeout = float(min(max(raw_timeout, 1.0), max_timeout))
+    timeout = float(min(max(raw_timeout, 1.0), MAX_COMMAND_TIMEOUT))
 
-    chunks: list[tuple[str, str]] = []
+    output = OutputBuffer()
 
     def record(stream: str, chunk: str) -> None:
         if not chunk:
             return
         dest = sys.stderr if stream == "stderr" else sys.stdout
         print(chunk, end="", file=dest, flush=True)
-        chunks.append((stream, chunk))
+        output.append(stream, chunk)
 
     print(f"[turn {turn}] ({cwd}) $ {command}", flush=True)
     result = await sb.execute(
@@ -170,9 +196,11 @@ async def run_execute_tool(
         cwd=cwd,
         env=env,
         timeout=timeout,
+        stdin=b"",  # Send EOF immediately and get process-group cleanup on timeout.
         on_stdout=lambda chunk: record("stdout", chunk),
         on_stderr=lambda chunk: record("stderr", chunk),
     )
+    chunks = output.chunks()
     if chunks and not chunks[-1][1].endswith("\n"):
         dest = sys.stderr if chunks[-1][0] == "stderr" else sys.stdout
         print(file=dest, flush=True)
@@ -187,8 +215,6 @@ async def run_agent(
     *,
     model: str,
     max_turns: int = 15,
-    cwd: str = "/workspace",
-    command_timeout: float = DEFAULT_COMMAND_TIMEOUT,
 ) -> str:
     """Run an OpenAI Responses API tool loop against a Quicksand sandbox."""
     input_items: list[Any] = [{"role": "user", "content": task}]
@@ -223,13 +249,7 @@ async def run_agent(
             if call.name != "execute":
                 output = f"Unknown tool: {call.name}"
             else:
-                output = await run_execute_tool(
-                    sb,
-                    call.arguments,
-                    default_cwd=cwd,
-                    default_timeout=command_timeout,
-                    turn=turn,
-                )
+                output = await run_execute_tool(sb, call.arguments, turn=turn)
 
             input_items.append(
                 {
@@ -294,7 +314,7 @@ async def main() -> None:
 
     async with Sandbox(image=args.image, mounts=mounts) as sb:
         if not mounts:
-            setup = await sb.execute("mkdir -p /workspace")
+            setup = await sb.execute("mkdir -p /workspace", stdin=b"")
             if setup.exit_code != 0:
                 raise RuntimeError(
                     f"Cannot create /workspace (exit {setup.exit_code}): {setup.stderr}"

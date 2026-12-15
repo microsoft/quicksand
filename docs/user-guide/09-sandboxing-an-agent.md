@@ -35,7 +35,7 @@ export OPENAI_API_KEY="sk-..."
 
 No Docker daemon or root privileges are required.
 
-## Minimal sandboxed agent
+## A sandboxed coding agent
 
 This example uses the OpenAI Responses API directly (no agent framework required) to give a model an `execute` tool backed by `sb.execute()`, with optional `cwd`, `env`, and `timeout` parameters:
 
@@ -45,11 +45,14 @@ import json
 import math
 import os
 import sys
+from collections import deque
 from itertools import groupby
 from typing import Any
 
 from openai import AsyncOpenAI
 from quicksand import Sandbox
+
+MAX_OUTPUT_CHARS = 8_000
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -88,7 +91,37 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def format_output(exit_code: int, chunks: list[tuple[str, str]], max_chars: int = 8_000) -> str:
+class OutputBuffer:
+    """Keep only the beginning and a rolling end of the log until we add labels."""
+
+    def __init__(self) -> None:
+        self._head: list[tuple[str, str]] = []
+        self._tail: deque[tuple[str, str]] = deque()
+        self._head_left = MAX_OUTPUT_CHARS
+        self._tail_size = 0
+
+    def append(self, stream: str, text: str) -> None:
+        n = min(self._head_left, len(text))
+        if n:
+            self._head.append((stream, text[:n]))
+            self._head_left -= n
+        if n == len(text):
+            return
+
+        suffix = text[max(n, len(text) - MAX_OUTPUT_CHARS) :]
+        self._tail.append((stream, suffix))
+        self._tail_size += len(suffix)
+        # Drop whole chunks so a series of tiny writes never recopies a long line.
+        while self._tail_size - len(self._tail[0][1]) >= MAX_OUTPUT_CHARS:
+            self._tail_size -= len(self._tail.popleft()[1])
+
+    def chunks(self) -> list[tuple[str, str]]:
+        return [*self._head, *self._tail]
+
+
+def format_output(
+    exit_code: int, chunks: list[tuple[str, str]], max_chars: int = MAX_OUTPUT_CHARS
+) -> str:
     header = f"exit_code: {exit_code}"
     lines: list[tuple[str, str]] = []
     for stream, group in groupby(chunks, key=lambda chunk: chunk[0]):
@@ -147,23 +180,25 @@ async def run_execute_tool(sb: Sandbox, raw_arguments: str) -> str:
         return "Invalid arguments: 'timeout' must be a finite number."
     timeout = float(min(max(raw_timeout, 1.0), 120.0))
 
-    chunks: list[tuple[str, str]] = []
+    output = OutputBuffer()
 
     def record(stream: str, chunk: str) -> None:
         if not chunk:
             return
         dest = sys.stderr if stream == "stderr" else sys.stdout
         print(chunk, end="", file=dest, flush=True)
-        chunks.append((stream, chunk))
+        output.append(stream, chunk)
 
     result = await sb.execute(
         args["command"],
         cwd=cwd,
         env=env,
         timeout=timeout,
+        stdin=b"",  # Send EOF immediately and get process-group cleanup on timeout.
         on_stdout=lambda chunk: record("stdout", chunk),
         on_stderr=lambda chunk: record("stderr", chunk),
     )
+    chunks = output.chunks()
     if chunks and not chunks[-1][1].endswith("\n"):
         dest = sys.stderr if chunks[-1][0] == "stderr" else sys.stdout
         print(file=dest, flush=True)
@@ -215,7 +250,7 @@ async def run_agent(client: AsyncOpenAI, sb: Sandbox, task: str, *, max_turns: i
 
 
 async def prepare_workspace(sb: Sandbox) -> None:
-    setup = await sb.execute("mkdir -p /workspace")
+    setup = await sb.execute("mkdir -p /workspace", stdin=b"")
     if setup.exit_code != 0:
         raise RuntimeError(f"Cannot create /workspace (exit {setup.exit_code}): {setup.stderr}")
 
@@ -239,8 +274,8 @@ A few details worth keeping in any production loop:
 - **Validate tool arguments on the host.** This example uses `strict: false` for the optional fields and arbitrary `env` keys. Return argument errors as `function_call_output` strings so the model can correct its request.
 - **Check model responses.** Only execute calls from a completed response. Report failures, incomplete responses, and refusals instead of treating missing text as a final answer.
 - **Stream and interleave output.** `on_stdout` and `on_stderr` print chunks live. The tool result labels lines `stdout:` or `stderr:` in the order the callbacks received them.
-- **Clamp `timeout=` on the host.** Let the model request longer timeouts for slow builds/tests, but enforce a host-side ceiling. `sb.execute()` returns `exit_code == -1` on timeout instead of hanging your agent forever.
-- **Limit what goes to the model.** The 8,000-character budget includes the exit code, labels, and truncation marker. Keeping the end preserves test summaries, tracebacks, and timeout messages. This limits the model input, not the output collected by the host.
+- **Clamp `timeout=` on the host.** Each request gets 1–120 seconds. Passing `stdin=b""` sends EOF immediately and selects [stdin-enabled execution](03-running-commands.md#streaming-stdin), so the guest terminates the command's process group on timeout and returns `exit_code == -1`. Older images may need a guest agent update for stdin support.
+- **Limit what goes to the model.** The tool keeps the beginning and a rolling end of the log, so the model can see test summaries, tracebacks, and timeout messages. The 8,000-character budget includes the exit code, labels, and truncation marker. Quicksand still collects the full output in `ExecuteResult`.
 - **Cap `max_turns`.** Always bound the tool loop on the host side.
 - **Each `execute()` is a fresh shell.** Note in the tool description that each call runs in a fresh shell (so `cd` and shell variables do not persist across calls), and expose `cwd` and `env` on the tool so the model can set them cleanly per command.
 
@@ -280,7 +315,7 @@ async def run_verified(client: AsyncOpenAI, task: str) -> str:
 
         for _ in range(3):
             answer = await run_agent(client, sb, task)
-            verify = await sb.execute("python3 -m unittest discover -s /workspace")
+            verify = await sb.execute("python3 -m unittest discover -s /workspace", stdin=b"")
             if verify.exit_code == 0:
                 break
             await sb.revert("clean")

@@ -23,7 +23,9 @@ def agent(monkeypatch):
 
 
 def test_long_line_keeps_both_stream_labels_within_budget(agent):
-    output = agent.format_output(1, [("stderr", "start" + "x" * 10_000 + "end\n")])
+    log = agent.OutputBuffer()
+    log.append("stderr", "start" + "x" * 100_000 + "end\n")
+    output = agent.format_output(1, log.chunks())
 
     assert len(output) <= 8_000
     header, head, marker, tail = output.splitlines()
@@ -33,8 +35,24 @@ def test_long_line_keeps_both_stream_labels_within_budget(agent):
     assert tail.startswith("stderr: ") and tail.endswith("end")
 
 
+def test_rolling_log_keeps_late_errors_without_retaining_every_chunk(agent):
+    log = agent.OutputBuffer()
+    log.append("stdout", "begin\n")
+    for _ in range(40_000):
+        log.append("stdout", "ok\n")
+    log.append("stderr", "timed out")
+
+    chunks = log.chunks()
+    assert sum(len(text) for _, text in chunks) <= 3 * agent.MAX_OUTPUT_CHARS
+    output = agent.format_output(-1, chunks)
+    assert len(output) <= 8_000
+    assert output.startswith("exit_code: -1\nstdout: begin\n")
+    assert output.endswith("\nstderr: timed out")
+
+
 async def test_agent_returns_interleaved_output_for_the_matching_call(agent):
-    async def execute(command, *, timeout, on_stdout, on_stderr, **kwargs):
+    async def execute(command, *, stdin, timeout, on_stdout, on_stderr, **kwargs):
+        assert stdin == b""
         assert timeout == 120.0
         on_stdout("fir")
         on_stdout("st\n")
