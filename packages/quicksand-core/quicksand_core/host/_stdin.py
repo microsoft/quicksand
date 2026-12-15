@@ -6,7 +6,7 @@ import asyncio
 import base64
 import contextlib
 import logging
-from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Coroutine
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Coroutine, Iterator
 from typing import Any
 
 from .._types import QuicksandGuestAgentMethod, StdinSource
@@ -30,6 +30,7 @@ STDIN_UNSUPPORTED = (
 )
 _CANCEL_TIMEOUT = 2.0
 _PRODUCER_CLOSE_GRACE = 0.25
+_STREAM_STOP = object()
 
 SendRequest = Callable[
     [QuicksandGuestAgentMethod, dict[str, Any], float],
@@ -42,7 +43,16 @@ def validate_stdin(source: StdinSource) -> None:
         raise TypeError("stdin must be str, bytes, or an async iterable of bytes")
 
 
-async def _stdin_chunks(source: StdinSource) -> AsyncGenerator[bytes, None]:
+@contextlib.contextmanager
+def _suppress_stream_stop() -> Iterator[None]:
+    try:
+        yield
+    except asyncio.CancelledError as error:
+        if not error.args or error.args[0] is not _STREAM_STOP:
+            raise
+
+
+async def _stdin_chunks(source: StdinSource, closing: asyncio.Event) -> AsyncGenerator[bytes, None]:
     if isinstance(source, str):
         source = source.encode("utf-8")
     if isinstance(source, bytes):
@@ -60,7 +70,13 @@ async def _stdin_chunks(source: StdinSource) -> AsyncGenerator[bytes, None]:
     finally:
         close = getattr(iterator, "aclose", None)
         if close is not None:
-            await close()
+            closing.set()
+            try:
+                # Interrupting a stalled close must not replace a pending read error.
+                with _suppress_stream_stop():
+                    await close()
+            finally:
+                closing.clear()
 
 
 async def _cancel_execution(stdin_id: str, send_request: SendRequest) -> None:
@@ -102,12 +118,13 @@ async def run_with_stdin(
 
     loop = asyncio.get_running_loop()
     input_error: asyncio.Future[dict[str, Any]] = loop.create_future()
+    closing = asyncio.Event()
     unconfirmed_write = False
 
     async def feed() -> None:
         nonlocal unconfirmed_write
         await ready.wait()
-        async with contextlib.aclosing(_stdin_chunks(source)) as chunks:
+        async with contextlib.aclosing(_stdin_chunks(source, closing)) as chunks:
             while not output_task.done():
                 chunk = await anext(chunks, None)
                 if output_task.done():
@@ -154,14 +171,15 @@ async def run_with_stdin(
         )
         return result
     finally:
-        cancelled_output = output_task.cancel()
-        cancelled_input = not input_error.done() and input_task.cancel()
+        output_task.cancel(_STREAM_STOP)
+        if not closing.is_set():
+            input_task.cancel(_STREAM_STOP)
         close_timeout = None
         if input_error.done():
             close_timeout = _PRODUCER_CLOSE_GRACE
-        elif unconfirmed_write and result is not None:
-            # An exit during a write is not a failed acknowledgement. Allow the
-            # remaining command budget before interrupting a blocked finalizer.
+        elif closing.is_set() or (unconfirmed_write and result is not None):
+            # A command exit isn't a write failure. Give an in-flight write
+            # or finalizer the remaining command budget to clean up.
             close_timeout = max(_PRODUCER_CLOSE_GRACE, expires_at - loop.time())
         try:
             if result is None or "error" in result:
@@ -170,11 +188,9 @@ async def run_with_stdin(
                 await asyncio.wait({input_task}, timeout=close_timeout)
         finally:
             if close_timeout is not None and not input_task.done():
-                cancelled_input = input_task.cancel() or cancelled_input
+                input_task.cancel(_STREAM_STOP)
             await asyncio.gather(input_task, output_task, return_exceptions=True)
         if result is not None:
-            # Suppress only cancellations we requested, not a caller's CancelledError.
-            if not (cancelled_input and input_task.cancelled()):
-                input_task.result()
-            if not (cancelled_output and output_task.cancelled()):
-                output_task.result()
+            for task in (input_task, output_task):
+                with _suppress_stream_stop():
+                    task.result()

@@ -173,6 +173,35 @@ async def test_exit_during_write_preserves_producer_cleanup_error():
         )
 
 
+async def test_exit_during_producer_close_preserves_read_error():
+    ready = asyncio.Event()
+    closing = asyncio.Event()
+    closed = asyncio.Event()
+
+    class Source:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise OSError("producer read failed")
+
+        async def aclose(self):
+            closing.set()
+            await asyncio.sleep(0.02)
+            closed.set()
+
+    async def response():
+        ready.set()
+        await closing.wait()
+        return {"stream": "exit", "exit_code": 0}
+
+    with pytest.raises(OSError, match="producer read failed"):
+        await run_with_stdin(
+            response(), Source(), stdin_id="test", ready=ready, send_request=AsyncMock(), timeout=2
+        )
+    assert closed.is_set()
+
+
 @pytest.mark.parametrize("command_exits", [False, True])
 async def test_lost_stdin_ack_interrupts_blocked_producer_cleanup(command_exits):
     ready = asyncio.Event()

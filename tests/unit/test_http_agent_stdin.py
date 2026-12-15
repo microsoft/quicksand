@@ -163,16 +163,22 @@ async def test_http_input_is_never_retried_after_lost_acknowledgement():
     assert agent.stream.closed
 
 
-async def test_lost_acknowledgement_does_not_swallow_producer_cancellation():
+@pytest.mark.parametrize("wait_for_cancel", [False, True])
+async def test_lost_acknowledgement_does_not_swallow_producer_cancellation(wait_for_cancel):
     async def source():
         try:
             yield b"once"
         finally:
-            await asyncio.sleep(0.02)
-            raise asyncio.CancelledError("producer cancelled")
+            try:
+                if wait_for_cancel:
+                    await asyncio.Event().wait()
+                else:
+                    await asyncio.sleep(0.02)
+            finally:
+                raise asyncio.CancelledError("producer cancelled")
 
     agent = HttpAgent(fail_input=True)
-    async with connected_client(agent) as client:
+    async with connected_client(agent) as client, asyncio.timeout(1):
         with pytest.raises(asyncio.CancelledError, match="producer cancelled"):
             await client.send_stream_request({"command": "cat"}, timeout=2, stdin=source())
     assert agent.stream.closed
