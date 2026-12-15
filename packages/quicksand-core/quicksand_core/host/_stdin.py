@@ -99,10 +99,9 @@ async def run_with_stdin(
             params["data"] = base64.b64encode(data).decode("ascii")
         return await send_request(QuicksandGuestAgentMethod.STDIN, params, timeout)
 
-    input_error: dict[str, Any] | None = None
+    input_error: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
 
     async def feed() -> None:
-        nonlocal input_error
         await ready.wait()
         async with contextlib.aclosing(_stdin_chunks(source)) as chunks:
             while not output_task.done():
@@ -111,8 +110,8 @@ async def run_with_stdin(
                     break
                 reply = await send_input(chunk)
                 if "error" in reply:
-                    # Closing the producer can yield long enough for a successful exit to arrive.
-                    input_error = {"stream": "stdin", "error": reply["error"]}
+                    # Wake the coordinator before the producer's aclose() can block.
+                    input_error.set_result({"stream": "stdin", "error": reply["error"]})
                     return
                 ack = reply.get("result")
                 if not isinstance(ack, dict) or not isinstance(ack.get("closed"), bool):
@@ -129,16 +128,20 @@ async def run_with_stdin(
     try:
         async with deadline:
             done, _ = await asyncio.wait(
-                (output_task, input_task), return_when=asyncio.FIRST_COMPLETED
+                (output_task, input_task, input_error), return_when=asyncio.FIRST_COMPLETED
             )
             if input_task in done:
                 await input_task
-            result = input_error if input_error is not None else await output_task
+            result = input_error.result() if input_error.done() else await output_task
         return result
     except TimeoutError:
         if not deadline.expired():
             raise
-        result = {"error": {"message": f"Stream timed out after {timeout}s"}}
+        result = (
+            input_error.result()
+            if input_error.done()
+            else {"error": {"message": f"Stream timed out after {timeout}s"}}
+        )
         return result
     finally:
         input_task.cancel()
