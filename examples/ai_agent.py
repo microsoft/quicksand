@@ -276,6 +276,14 @@ async def run_agent(
 
 
 def parse_args() -> argparse.Namespace:
+    def workspace_dir(value: str) -> Path:
+        if not value.strip():
+            raise argparse.ArgumentTypeError("workspace path must not be empty")
+        path = Path(value)
+        if not path.is_dir():
+            raise argparse.ArgumentTypeError(f"expected an existing directory: {path}")
+        return path.resolve(strict=True)
+
     parser = argparse.ArgumentParser(description="Run an AI agent's commands in a Quicksand VM.")
     parser.add_argument(
         "task",
@@ -294,7 +302,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--workspace",
-        type=Path,
+        type=workspace_dir,
         default=None,
         help=(
             "Mount an existing host directory at /workspace. File contents may reach the "
@@ -317,11 +325,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--max-turns must be positive")
     if args.readonly and args.workspace is None:
         parser.error("--readonly requires --workspace")
-    if args.workspace is not None:
-        if not args.workspace.is_dir():
-            parser.error(f"--workspace must be an existing directory: {args.workspace}")
-        if args.task is None:
-            parser.error("a task is required with --workspace")
+    if args.workspace is not None and args.task is None:
+        parser.error("a task is required with --workspace")
     if args.task is None:
         args.task = (
             "Create a small Python module in /workspace/stats.py that computes mean, "
@@ -338,8 +343,7 @@ async def main() -> None:
 
     mounts = []
     if args.workspace is not None:
-        workspace = args.workspace.resolve(strict=True)
-        mounts.append(Mount(str(workspace), DEFAULT_CWD, readonly=args.readonly))
+        mounts.append(Mount(str(args.workspace), DEFAULT_CWD, readonly=args.readonly))
 
     async with Sandbox(image=args.image, mounts=mounts) as sb:
         if not mounts:

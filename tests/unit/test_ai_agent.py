@@ -183,6 +183,7 @@ async def test_no_final_answer_is_reported(agent, refusal):
     [
         (["--workspace", ".", "--readonly"], "task is required with --workspace"),
         (["--workspace", "."], "task is required with --workspace"),
+        (["--workspace", "", "inspect"], "must not be empty"),
         (["--workspace", "missing", "--readonly", "inspect"], "existing directory"),
         (["--readonly"], "--readonly requires --workspace"),
         (["--max-turns", "0"], "--max-turns must be positive"),

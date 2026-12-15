@@ -365,7 +365,8 @@ Nothing in Quicksand ties you to OpenAI:
 
 - **Azure OpenAI, Ollama, vLLM, or LiteLLM:** Pass `base_url=` and `api_key=` to `AsyncOpenAI(...)` (or set `OPENAI_BASE_URL`) and change the `model` string.
 - **Anthropic Messages API or agent frameworks (OpenAI Agents SDK, PydanticAI, LangGraph, Microsoft Agent Framework):** Wrap `await sb.execute(command, cwd="/workspace", timeout=30, stdin=b"")` as a tool function in your framework of choice and keep the `async with Sandbox(...) as sb:` lifecycle around your agent run.
-- **Pre-built environments:** Swap `Sandbox(image="python:3.12-slim")` for `AgentSandbox()` (Python, `uv`, `build-essential`, and common utilities) or `UbuntuDesktopSandbox()` / `CuaSandbox()` if your agent also needs screenshot and mouse/keyboard tools (see [Desktop Control](06-desktop-control.md)).
+- **Pre-built environments:** Use `AgentSandbox()` (`quick-sandbox[agent]`) for Python, `uv`, and build tools, or `CuaSandbox()` (`quick-sandbox[cua]`) for browser automation with Playwright, Chromium, and Xvfb.
+- **Desktop control:** Use `UbuntuDesktopSandbox()` or `AlpineDesktopSandbox()` for [screenshots, keyboard, and mouse input](06-desktop-control.md). Both enable the display by default.
 
 ## Runnable example
 
