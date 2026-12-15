@@ -269,6 +269,37 @@ async def test_iterator_close_gets_its_own_deadline_after_a_stalled_read(monkeyp
     assert closing.is_set()
 
 
+@pytest.mark.parametrize("terminal", [_RESULT, {"error": {"message": "connection closed"}}])
+async def test_task_group_can_propagate_the_first_of_two_read_interruptions(monkeypatch, terminal):
+    monkeypatch.setattr("quicksand_core.host._stdin._CANCEL_TIMEOUT", 0.03)
+    ready = asyncio.Event()
+    reading = asyncio.Event()
+
+    async def reader():
+        reading.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0.08)
+
+    async def source():
+        async with asyncio.TaskGroup() as group:
+            group.create_task(reader())
+            await asyncio.Event().wait()
+        yield b"unused"
+
+    async def response():
+        ready.set()
+        await reading.wait()
+        return terminal
+
+    send = AsyncMock(return_value={"result": {"cancelled": True}})
+    result = await run_with_stdin(
+        response(), source(), stdin_id="test", ready=ready, send_request=send, timeout=2
+    )
+    assert result == terminal
+
+
 @pytest.mark.parametrize("command_exits", [False, True])
 async def test_lost_stdin_ack_interrupts_blocked_producer_cleanup(command_exits):
     ready = asyncio.Event()
