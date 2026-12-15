@@ -401,6 +401,37 @@ async def test_close_propagates_upstream_cancellation_after_interrupted_gather(s
             await client.send_stream_request({"command": "cat"}, timeout=2, stdin=source())
 
 
+@pytest.mark.parametrize("fail_input", [False, True])
+async def test_close_draining_cancelled_job_preserves_execution_result(fail_input):
+    agent = HttpAgent(fail_input=fail_input)
+
+    class Source:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if fail_input:
+                return b"once"
+            raise StopAsyncIteration
+
+        async def aclose(self):
+            if not fail_input:
+                agent.stream.events.put_nowait({"stream": "exit", "exit_code": 0})
+            job = asyncio.create_task(asyncio.Event().wait())
+            job.cancel("unused")
+            try:
+                await job
+            except asyncio.CancelledError:
+                await asyncio.gather(asyncio.Event().wait(), job, return_exceptions=True)
+
+    async with connected_client(agent) as client, asyncio.timeout(2):
+        result = await client.send_stream_request({"command": "cat"}, timeout=5, stdin=Source())
+    if fail_input:
+        assert "lost acknowledgement" in result["error"]["message"]
+    else:
+        assert result["result"]["exit_code"] == 0
+
+
 @pytest.mark.parametrize("failed_output", [False, True])
 async def test_input_failure_cancels_guest_before_http_release(failed_output):
     closing = asyncio.Event()

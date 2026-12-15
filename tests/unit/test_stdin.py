@@ -431,6 +431,45 @@ async def test_cancelled_execution_does_not_send_a_newly_ready_chunk():
     assert [call.args[0] for call in send.await_args_list] == [QuicksandGuestAgentMethod.CANCEL]
 
 
+@pytest.mark.parametrize("cancel_caller", [False, True])
+async def test_pending_read_does_not_take_input_queued_at_shutdown(cancel_caller):
+    ready = asyncio.Event()
+    reading = asyncio.Event()
+    exiting = asyncio.Event()
+    queue = asyncio.Queue()
+
+    async def source():
+        reading.set()
+        yield await queue.get()
+
+    async def response():
+        ready.set()
+        await exiting.wait()
+        return _RESULT
+
+    send = AsyncMock(return_value={"result": {"cancelled": True}})
+    task = asyncio.create_task(
+        run_with_stdin(
+            response(), source(), stdin_id="test", ready=ready, send_request=send, timeout=2
+        )
+    )
+    await reading.wait()
+    if cancel_caller:
+        task.cancel()
+    else:
+        exiting.set()
+        # Run the receiver and notify its waiter.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    queue.put_nowait(b"next")
+    if cancel_caller:
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        assert await task == _RESULT
+    assert queue.get_nowait() == b"next"
+
+
 @pytest.mark.parametrize("stalled_cleanup", [False, True])
 async def test_timeout_cancels_command_and_stops_producer(stalled_cleanup):
     ready = asyncio.Event()
