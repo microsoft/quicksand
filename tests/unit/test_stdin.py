@@ -146,6 +146,33 @@ async def test_exit_without_pending_write_waits_for_producer_cleanup(exit_code, 
     assert send.await_count == int(write_first)
 
 
+async def test_exit_during_write_preserves_producer_cleanup_error():
+    ready = asyncio.Event()
+    writing = asyncio.Event()
+
+    async def source():
+        try:
+            yield b"once"
+        finally:
+            await asyncio.sleep(0.35)
+            raise RuntimeError("producer cleanup failed")
+
+    async def response():
+        ready.set()
+        await writing.wait()
+        return {"stream": "exit", "exit_code": -1}
+
+    async def send(method, params, timeout):
+        writing.set()
+        await asyncio.sleep(0.05)
+        return {"result": {"closed": True}}
+
+    with pytest.raises(RuntimeError, match="producer cleanup failed"):
+        await run_with_stdin(
+            response(), source(), stdin_id="test", ready=ready, send_request=send, timeout=2
+        )
+
+
 @pytest.mark.parametrize("command_exits", [False, True])
 async def test_lost_stdin_ack_interrupts_blocked_producer_cleanup(command_exits):
     ready = asyncio.Event()

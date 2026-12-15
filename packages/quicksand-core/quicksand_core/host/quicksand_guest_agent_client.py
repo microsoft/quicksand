@@ -336,8 +336,10 @@ class QuicksandGuestAgentClient:
         if self._lock is None:
             self._lock = asyncio.Lock()
         async with self._lock:
+            expires_at = asyncio.get_running_loop().time() + timeout
             stream = ExecutionStream(on_stdout, on_stderr, ready)
-            events = self._stream_events(params, timeout)
+            response = contextlib.AsyncExitStack()
+            events = self._stream_events(params, timeout, response)
 
             async def receive() -> dict[str, Any]:
                 try:
@@ -363,44 +365,54 @@ class QuicksandGuestAgentClient:
                 else:
                     terminal = await receive()
             finally:
-                # Close after the stdin coordinator has observed any callback exception.
+                # The receiver can be cancelled mid-read. Close the HTTP response
+                # separately, after coordination, within the original deadline.
+                await events.aclose()
                 try:
-                    await events.aclose()
-                except _GuestStreamError as error:
+                    async with asyncio.timeout_at(expires_at):
+                        await response.aclose()
+                except (TimeoutError, httpx.TransportError, httpx.HTTPStatusError) as error:
+                    message = (
+                        f"Stream timed out after {timeout}s"
+                        if isinstance(error, TimeoutError)
+                        else f"Stream connection error: {error}"
+                    )
                     if terminal is None or "error" in terminal:
-                        logger.warning("Failed to close interrupted guest stream: %s", error)
+                        logger.warning("Failed to close interrupted guest stream: %s", message)
                     else:
-                        terminal = {"error": {"message": str(error)}}
+                        terminal = {"error": {"message": message}}
             return stream.finish(terminal)
 
     async def _stream_events(
-        self, params: dict[str, Any], timeout: float
+        self, params: dict[str, Any], timeout: float, stack: contextlib.AsyncExitStack
     ) -> AsyncGenerator[dict[str, Any], None]:
         assert self._client is not None
         try:
-            async with self._client.stream(
-                "POST",
-                "/execute_stream",
-                json=params,
-                timeout=httpx.Timeout(timeout, connect=Timeouts.GUEST_AGENT_CONNECT),
-            ) as response:
-                if response.status_code == 401:
-                    raise _GuestStreamError("Authentication failed")
-                if response.status_code != 200:
-                    raise _GuestStreamError(f"HTTP {response.status_code}")
+            response = await stack.enter_async_context(
+                self._client.stream(
+                    "POST",
+                    "/execute_stream",
+                    json=params,
+                    timeout=httpx.Timeout(timeout, connect=Timeouts.GUEST_AGENT_CONNECT),
+                )
+            )
+            if response.status_code == 401:
+                raise _GuestStreamError("Authentication failed")
+            if response.status_code != 200:
+                raise _GuestStreamError(f"HTTP {response.status_code}")
 
-                async for line in response.aiter_lines():
-                    if not line.startswith("data: "):
-                        continue
-                    try:
-                        event = json.loads(line[6:])
-                    except json.JSONDecodeError as error:
-                        if "stdin_id" in params:
-                            raise _GuestStreamError("Invalid guest stream event") from error
-                        continue
-                    if not isinstance(event, dict):
-                        raise _GuestStreamError("Invalid guest stream event")
-                    yield event
+            async for line in response.aiter_lines():
+                if not line.startswith("data: "):
+                    continue
+                try:
+                    event = json.loads(line[6:])
+                except json.JSONDecodeError as error:
+                    if "stdin_id" in params:
+                        raise _GuestStreamError("Invalid guest stream event") from error
+                    continue
+                if not isinstance(event, dict):
+                    raise _GuestStreamError("Invalid guest stream event")
+                yield event
         except httpx.TransportError as error:
             raise _GuestStreamError(f"Stream connection error: {error}") from error
         except httpx.HTTPStatusError as error:
