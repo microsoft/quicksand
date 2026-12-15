@@ -145,7 +145,8 @@ async def test_early_exit_closes_a_blocked_producer():
     assert send.await_count == 1
 
 
-async def test_lost_stdin_ack_wins_over_success_during_producer_cleanup():
+@pytest.mark.parametrize("command_exits", [False, True])
+async def test_lost_stdin_ack_interrupts_blocked_producer_cleanup(command_exits):
     ready = asyncio.Event()
     closing = asyncio.Event()
 
@@ -159,6 +160,8 @@ async def test_lost_stdin_ack_wins_over_success_during_producer_cleanup():
     async def response():
         ready.set()
         await closing.wait()
+        if not command_exits:
+            await asyncio.Event().wait()
         return {"stream": "exit", "exit_code": 0}
 
     send = AsyncMock(
@@ -167,9 +170,10 @@ async def test_lost_stdin_ack_wins_over_success_during_producer_cleanup():
             {"result": {"cancelled": False}},
         ]
     )
-    result = await run_with_stdin(
-        response(), source(), stdin_id="test", ready=ready, send_request=send, timeout=2
-    )
+    async with asyncio.timeout(1):
+        result = await run_with_stdin(
+            response(), source(), stdin_id="test", ready=ready, send_request=send, timeout=5
+        )
     assert result["error"]["message"] == "lost acknowledgement"
     assert [call.args[0] for call in send.await_args_list] == [
         QuicksandGuestAgentMethod.STDIN,
