@@ -149,13 +149,17 @@ async def run_with_stdin(
         # A failed write already started aclose(); cancelling a pending write starts it too.
         if not input_error.done():
             input_task.cancel()
+        cancel_guest = result is None or "error" in result
+        # The guest's -1 exit can precede a failed stdin acknowledgement. Ordinary
+        # command exits should let producer cleanup finish without a second cancellation.
+        limit_cleanup = cancel_guest or (result is not None and result.get("exit_code") == -1)
         try:
-            if result is None or "error" in result:
+            if cancel_guest:
                 await _cancel_execution(stdin_id, send_request)
-            if not input_task.done():
+            if limit_cleanup and not input_task.done():
                 await asyncio.wait({input_task}, timeout=_PRODUCER_CLOSE_GRACE)
         finally:
-            if not input_task.done():
+            if limit_cleanup and not input_task.done():
                 input_task.cancel()
             cleanup = await asyncio.gather(input_task, output_task, return_exceptions=True)
         if result is not None:
