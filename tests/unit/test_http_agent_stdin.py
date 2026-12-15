@@ -206,6 +206,43 @@ async def test_gathered_cleanup_after_interrupted_stdin_read_preserves_error(slo
     assert agent.stream.closed
 
 
+async def test_disconnect_does_not_cancel_unwinding_producer_twice():
+    agent = HttpAgent()
+
+    async def source():
+        try:
+            yield b"once"
+            agent.stream.events.put_nowait(None)
+            await asyncio.Event().wait()
+        except asyncio.CancelledError as error:
+            raise OSError("producer failed") from error
+        finally:
+            await asyncio.sleep(0.65)
+
+    async with connected_client(agent) as client:
+        with pytest.raises(OSError, match="producer failed"):
+            await client.send_stream_request({"command": "cat"}, timeout=2, stdin=source())
+    assert agent.stream.closed
+
+
+async def test_stdin_write_failure_preserves_producers_own_timeout():
+    async def source():
+        try:
+            yield b"once"
+        finally:
+            async with asyncio.timeout(0.1):
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    await asyncio.sleep(0.6)
+
+    agent = HttpAgent(fail_input=True)
+    async with connected_client(agent) as client:
+        with pytest.raises(TimeoutError):
+            await client.send_stream_request({"command": "cat"}, timeout=2, stdin=source())
+    assert agent.stream.closed
+
+
 @pytest.mark.parametrize(
     ("wait_for_cancel", "message"),
     [(False, "producer cancelled"), (True, "producer cancelled"), (True, None)],
