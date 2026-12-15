@@ -29,7 +29,7 @@ STDIN_UNSUPPORTED = (
     "For OCI images, upgrade quicksand-kernel on the host and start a new sandbox."
 )
 _CANCEL_TIMEOUT = 2.0
-_PRODUCER_CLOSE_GRACE = 0.25
+_PRODUCER_CLOSE_GRACE = 0.5
 _STREAM_STOP = object()
 
 SendRequest = Callable[
@@ -70,10 +70,14 @@ class _StreamShutdown:
     async def close_input(self, iterator: AsyncIterator[bytes]) -> None:
         close = getattr(iterator, "aclose", None)
         if close is not None:
+            task = asyncio.current_task()
+            assert task is not None
+            # Stopping a pending read or write did not cancel this new close.
+            self._cancelled.discard(task)
             self.closing_input = True
             try:
                 # Interrupting a stalled close must not replace a pending read error.
-                with self.suppress_stop(asyncio.current_task()):
+                with self.suppress_stop(task):
                     await close()
             finally:
                 self.closing_input = False
@@ -152,12 +156,13 @@ async def run_with_stdin(
         else:
             iterator = aiter(source)
             try:
-                async for chunk in iterator:
-                    if await send_chunk(chunk):
-                        return
+                with shutdown.suppress_stop(asyncio.current_task()):
+                    async for chunk in iterator:
+                        if await send_chunk(chunk):
+                            return
             finally:
                 await shutdown.close_input(iterator)
-        if not output_task.done():
+        if not output_task.done() and not output_task.cancelling():
             await send_input(None)
 
     output_task = asyncio.create_task(response)
@@ -192,11 +197,11 @@ async def run_with_stdin(
             shutdown.cancel(input_task)
         cancel_guest = result is None or "error" in result
         close_timeout = None
-        if shutdown.closing_input or (unconfirmed_write and result is not None):
+        if cancel_guest:
+            # Cancelling a pending read or write can start the producer's finalizer.
             close_timeout = _PRODUCER_CLOSE_GRACE
-            # Only a normal exit can spend the remaining command budget on cleanup.
-            if not cancel_guest:
-                close_timeout = max(close_timeout, expires_at - loop.time())
+        elif shutdown.closing_input or unconfirmed_write:
+            close_timeout = max(_PRODUCER_CLOSE_GRACE, expires_at - loop.time())
         try:
             if cancel_guest:
                 await _cancel_execution(stdin_id, send_request)

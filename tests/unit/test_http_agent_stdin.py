@@ -231,14 +231,17 @@ async def test_http_stdin_write_error_delivered_once_across_both_channels():
     assert result.stderr == message
 
 
-async def test_exit_before_stdin_ack_bounds_producer_cleanup():
-    class DelayedAckAgent(HttpAgent):
-        async def handle(self, request):
-            response = await super().handle(request)
-            if request.url.path == "/stdin":
-                await asyncio.Event().wait()
-            return response
+class DelayedAckAgent(HttpAgent):
+    async def handle(self, request):
+        response = await super().handle(request)
+        if request.url.path == "/stdin":
+            if not self.write_error:
+                self.stream.events.put_nowait({"stream": "exit", "exit_code": 0})
+            await asyncio.Event().wait()
+        return response
 
+
+async def test_exit_before_stdin_ack_bounds_producer_cleanup():
     closing = asyncio.Event()
 
     async def source():
@@ -255,6 +258,39 @@ async def test_exit_before_stdin_ack_bounds_producer_cleanup():
     assert closing.is_set()
     assert result["result"]["exit_code"] == -1
     assert result["result"]["stderr"] == "failed write"
+
+
+async def test_callback_failure_during_pending_write_bounds_producer_cleanup():
+    async def source():
+        try:
+            yield b"once"
+        finally:
+            await asyncio.Event().wait()
+
+    def fail(chunk):
+        raise ValueError("sink failed")
+
+    agent = DelayedAckAgent(write_error="failed write")
+    async with connected_client(agent) as client, asyncio.timeout(1):
+        with pytest.raises(ValueError, match="sink failed"):
+            await client.send_stream_request(
+                {"command": "cat"}, timeout=5, stdin=source(), on_stderr=fail
+            )
+        assert client._lock is not None and not client._lock.locked()
+        assert agent.stream.closed
+
+
+async def test_stopping_pending_write_does_not_suppress_cancellation_from_close():
+    async def source():
+        try:
+            yield b"once"
+        finally:
+            await asyncio.sleep(0)
+            raise asyncio.CancelledError
+
+    async with connected_client(DelayedAckAgent()) as client:
+        with pytest.raises(asyncio.CancelledError):
+            await client.send_stream_request({"command": "cat"}, timeout=2, stdin=source())
 
 
 @pytest.mark.parametrize("stdin", [None, b""])
