@@ -392,6 +392,30 @@ async def test_execute_preserves_output_before_stream_error():
     assert result.stderr == "".join(stderr)
 
 
+async def test_stderr_callback_timeout_is_not_a_stream_timeout():
+    async def handler(msg):
+        return [
+            {"id": msg["id"], "stream": "stderr", "data": "warning\n"},
+            {"id": msg["id"], "stream": "exit", "exit_code": 0},
+        ]
+
+    chunks = []
+
+    def fail(chunk):
+        chunks.append(chunk)
+        raise TimeoutError("sink timed out")
+
+    async with FakeAgent(handler) as agent:
+        client = await _connected_client(agent)
+        try:
+            sb = _running_sandbox(client)
+            with pytest.raises(TimeoutError, match="sink timed out"):
+                await sb.execute("test", on_stderr=fail)
+        finally:
+            await client.close()
+    assert chunks == ["warning\n"]
+
+
 async def test_execute_disconnect_during_stdin_ack_returns_output():
     async def handler(msg):
         if msg["method"] == "stdin":
