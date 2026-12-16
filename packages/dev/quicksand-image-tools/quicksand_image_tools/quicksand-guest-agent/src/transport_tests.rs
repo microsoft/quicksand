@@ -534,7 +534,7 @@ async fn http_disconnection_before_ready_cancels_execution() {
 }
 
 #[tokio::test]
-async fn http_legacy_execution_shapes_and_line_streaming_are_unchanged() {
+async fn http_legacy_execution_shapes_and_raw_streaming() {
     let app = http_router(state());
     let response = post_json(&app, "/execute", json!({"command": "printf legacy"}), true).await;
     assert_eq!(
@@ -544,19 +544,29 @@ async fn http_legacy_execution_shapes_and_line_streaming_are_unchanged() {
     let response = post_json(
         &app,
         "/execute_stream",
-        json!({"command": "printf legacy"}),
+        json!({"command": "printf 'legacy\\rno-nl'"}),
         true,
     )
     .await;
     let mut output = response.into_body().into_data_stream();
-    assert_eq!(
-        sse_next(&mut output).await,
-        json!({"stream": "stdout", "data": "legacy\n"})
-    );
-    assert_eq!(
-        sse_next(&mut output).await,
-        json!({"stream": "exit", "exit_code": 0})
-    );
+    let mut stdout = String::new();
+    let mut exit_code = None;
+    while let Some(event) = timeout(Duration::from_secs(3), output.next()).await.unwrap() {
+        let bytes = event.unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        for line in text.lines() {
+            if let Some(payload) = line.strip_prefix("data: ") {
+                let value: Value = serde_json::from_str(payload).unwrap();
+                match value["stream"].as_str() {
+                    Some("stdout") => stdout.push_str(value["data"].as_str().unwrap()),
+                    Some("exit") => exit_code = value["exit_code"].as_i64(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert_eq!(stdout, "legacy\rno-nl");
+    assert_eq!(exit_code, Some(0));
 }
 
 struct SerialTest {
@@ -658,16 +668,20 @@ async fn serial_controls_require_authentication_and_legacy_execution_still_works
         json!({"id": 13, "result": {"stdout": "legacy", "stderr": "", "exit_code": 0}})
     );
     serial
-        .send(14, "execute_stream", json!({"command": "printf legacy"}))
+        .send(14, "execute_stream", json!({"command": "printf 'legacy\\rno-nl'"}))
         .await;
-    assert_eq!(
-        serial.recv().await,
-        json!({"id": 14, "stream": "stdout", "data": "legacy\n"})
-    );
-    assert_eq!(
-        serial.recv().await,
-        json!({"id": 14, "stream": "exit", "exit_code": 0})
-    );
+    let mut stdout = String::new();
+    let exit_code = loop {
+        let frame = serial.recv().await;
+        assert_eq!(frame["id"], 14);
+        match frame["stream"].as_str() {
+            Some("stdout") => stdout.push_str(frame["data"].as_str().unwrap()),
+            Some("exit") => break frame["exit_code"].as_i64().unwrap(),
+            other => panic!("unexpected frame: {other:?} ({frame})"),
+        }
+    };
+    assert_eq!(stdout, "legacy\rno-nl");
+    assert_eq!(exit_code, 0);
     serial.disconnect().await;
 }
 
@@ -1108,6 +1122,40 @@ async fn serial_disconnect_cancels_active_stdin_executions() {
     serial.disconnect().await;
 }
 
+#[tokio::test]
+async fn serial_disconnect_cancels_silent_legacy_stream_execution() {
+    let serial = SerialTest::new();
+    let busy = Arc::clone(&serial.busy);
+    serial.authenticate().await;
+    serial
+        .send(
+            2,
+            "execute_stream",
+            json!({"command": "sleep 30", "exclusive": true}),
+        )
+        .await;
+    let wait_busy = timeout(Duration::from_secs(2), async {
+        while !busy.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(wait_busy.is_ok(), "legacy exclusive command did not acquire lock");
+
+    serial.disconnect().await;
+
+    let wait_released = timeout(Duration::from_secs(3), async {
+        while busy.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        wait_released.is_ok(),
+        "silent legacy execute_stream did not release exclusive lock on disconnect"
+    );
+}
+
 
 #[tokio::test]
 async fn http_argv_runs_without_a_shell_and_shell_field_is_honored() {
@@ -1291,4 +1339,462 @@ async fn http_and_serial_execute_apply_env() {
         json!({"id": 40, "result": {"stdout": "serial-env", "stderr": "", "exit_code": 0}})
     );
     serial.disconnect().await;
+}
+
+fn is_process_alive(pid: i32) -> bool {
+    if unsafe { libc::kill(pid, 0) } < 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some((_, rest)) = stat.rsplit_once(')') {
+                if let Some(state) = rest.trim_start().chars().next() {
+                    return !matches!(state, 'Z' | 'X');
+                }
+            }
+        } else {
+            return false;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if let Ok(output) = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+        {
+            let state = String::from_utf8_lossy(&output.stdout);
+            let trimmed = state.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('Z') {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+async fn assert_process_exited(pid: i32, desc: &str) {
+    let exited = timeout(Duration::from_secs(2), async {
+        while is_process_alive(pid) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(exited.is_ok(), "{desc} (pid {pid})");
+}
+
+#[tokio::test]
+async fn non_stdin_timeout_kills_process_group_and_releases_exclusivity() {
+    let app_state = state();
+    let app = http_router(app_state.clone());
+
+    // /execute must enforce timeout asynchronously and kill the child's process group.
+    let pid_file = CommandSideEffect::new("http-exec-timeout-pid");
+    let pid_path = pid_file.path.display().to_string();
+    let response = post_json(
+        &app,
+        "/execute",
+        json!({
+            "command": format!("sleep 30 & echo $! > \"{pid_path}\"; wait"),
+            "timeout": 0.2,
+            "exclusive": true
+        }),
+        true,
+    )
+    .await;
+    let body = response_json(response).await;
+    assert_eq!(body["exit_code"], -1);
+    assert!(body["stderr"].as_str().unwrap().contains("timed out"));
+    wait_until_idle(&app_state.exclusive_busy).await;
+    let pid: i32 = std::fs::read_to_string(&pid_file.path)
+        .expect("descendant pid file should exist")
+        .trim()
+        .parse()
+        .expect("valid descendant pid");
+    assert_process_exited(pid, "timed-out descendant should be killed").await;
+
+    // /execute_stream must also kill the timed-out child process group.
+    let stream_pid_file = CommandSideEffect::new("http-stream-timeout-pid");
+    let stream_pid_path = stream_pid_file.path.display().to_string();
+    let response = post_json(
+        &app,
+        "/execute_stream",
+        json!({
+            "command": format!("sleep 30 & echo $! > \"{stream_pid_path}\"; wait"),
+            "timeout": 0.2,
+            "exclusive": true
+        }),
+        true,
+    )
+    .await;
+    let mut output = response.into_body().into_data_stream();
+    let mut stderr = String::new();
+    let mut exit_code = None;
+    while let Some(chunk) = timeout(Duration::from_secs(3), output.next()).await.unwrap() {
+        let text = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
+        for line in text.lines() {
+            if let Some(payload) = line.strip_prefix("data: ") {
+                let value: Value = serde_json::from_str(payload).unwrap();
+                match value["stream"].as_str() {
+                    Some("stderr") => stderr.push_str(value["data"].as_str().unwrap()),
+                    Some("exit") => exit_code = value["exit_code"].as_i64(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert_eq!(exit_code, Some(-1));
+    assert!(stderr.contains("timed out"));
+    wait_until_idle(&app_state.exclusive_busy).await;
+    let pid: i32 = std::fs::read_to_string(&stream_pid_file.path)
+        .expect("stream descendant pid file should exist")
+        .trim()
+        .parse()
+        .expect("valid stream descendant pid");
+    assert_process_exited(pid, "timed-out stream descendant should be killed").await;
+}
+
+#[tokio::test]
+async fn signal_exit_codes_follow_posix_convention() {
+    let app = http_router(state());
+    let expected = 128 + libc::SIGKILL;
+
+    let response = post_json(&app, "/execute", json!({"command": "kill -9 $$"}), true).await;
+    assert_eq!(response_json(response).await["exit_code"], expected);
+
+    let response = post_json(
+        &app,
+        "/execute_stream",
+        json!({"command": "kill -9 $$"}),
+        true,
+    )
+    .await;
+    let mut output = response.into_body().into_data_stream();
+    let mut exit_code = None;
+    while let Some(chunk) = timeout(Duration::from_secs(3), output.next()).await.unwrap() {
+        let text = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
+        for line in text.lines() {
+            if let Some(payload) = line.strip_prefix("data: ") {
+                let value: Value = serde_json::from_str(payload).unwrap();
+                if value["stream"] == "exit" {
+                    exit_code = value["exit_code"].as_i64();
+                }
+            }
+        }
+    }
+    assert_eq!(exit_code, Some(i64::from(expected)));
+
+    // Stdin execution path also reports 128 + signal.
+    let response = post_json(
+        &app,
+        "/execute_stream",
+        json!({"command": "kill -9 $$", "stdin_id": ID}),
+        true,
+    )
+    .await;
+    let mut output = response.into_body().into_data_stream();
+    let mut stdin_exit = None;
+    while let Some(chunk) = timeout(Duration::from_secs(3), output.next()).await.unwrap() {
+        let text = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
+        for line in text.lines() {
+            if let Some(payload) = line.strip_prefix("data: ") {
+                let value: Value = serde_json::from_str(payload).unwrap();
+                if value["stream"] == "exit" {
+                    stdin_exit = value["exit_code"].as_i64();
+                }
+            }
+        }
+    }
+    assert_eq!(stdin_exit, Some(i64::from(expected)));
+}
+
+#[tokio::test]
+async fn non_stdin_endpoints_reject_invalid_timeouts() {
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, f64::MAX] {
+        assert!(parse_timeout(bad).is_err(), "expected error for {bad}");
+    }
+
+    let app = http_router(state());
+    for bad in [-1.0, 1e300] {
+        for path in ["/execute", "/execute_stream"] {
+            let response = post_json(
+                &app,
+                path,
+                json!({"command": "echo hi", "timeout": bad}),
+                true,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path} {bad}");
+        }
+    }
+
+    let serial = SerialTest::new();
+    serial.authenticate().await;
+    serial
+        .send(50, "execute", json!({"command": "echo hi", "timeout": -5.0}))
+        .await;
+    let reply = serial.recv().await;
+    assert_eq!(reply["id"], 50);
+    assert!(reply["error"]["message"].is_string());
+
+    serial
+        .send(
+            51,
+            "execute_stream",
+            json!({"command": "echo hi", "timeout": -5.0}),
+        )
+        .await;
+    let err = serial.recv().await;
+    assert_eq!(err["id"], 51);
+    assert!(err["error"]["message"].is_string());
+    let exit = serial.recv().await;
+    assert_eq!(exit, json!({"id": 51, "stream": "exit", "exit_code": -1}));
+    serial.disconnect().await;
+}
+
+#[tokio::test]
+async fn http_non_stdin_sse_disconnect_kills_child_and_releases_exclusivity() {
+    let app_state = state();
+    let app = http_router(app_state.clone());
+    let pid_file = CommandSideEffect::new("http-stream-disconnect-pid");
+    let pid_path = pid_file.path.display().to_string();
+
+    let response = post_json(
+        &app,
+        "/execute_stream",
+        json!({
+            "command": format!("echo $$ > \"{pid_path}\"; printf ready; exec sleep 30"),
+            "timeout": 10.0,
+            "exclusive": true
+        }),
+        true,
+    )
+    .await;
+    let mut output = response.into_body().into_data_stream();
+    let first = sse_next(&mut output).await;
+    assert_eq!(first, json!({"stream": "stdout", "data": "ready"}));
+    drop(output);
+
+    wait_until_idle(&app_state.exclusive_busy).await;
+    let pid: i32 = std::fs::read_to_string(&pid_file.path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_process_exited(pid, "disconnected stream process should be killed").await;
+}
+
+#[tokio::test]
+async fn http_non_stdin_backpressured_timeout_releases_exclusivity_before_drain() {
+    let app_state = state();
+    let app = http_router(app_state.clone());
+
+    let response = post_json(
+        &app,
+        "/execute_stream",
+        json!({
+            "command": "yes 1234567890123456789012345678901234567890",
+            "timeout": 0.25,
+            "exclusive": true
+        }),
+        true,
+    )
+    .await;
+    // Hold the response stream open without draining so the 64-item channel fills.
+    let _undrained_body = response.into_body();
+    wait_until_idle(&app_state.exclusive_busy).await;
+}
+
+#[tokio::test]
+async fn http_non_stdin_stream_polls_stderr_without_stdout_starvation() {
+    let app = http_router(state());
+    let response = post_json(
+        &app,
+        "/execute_stream",
+        json!({
+            "command": "(yes out_line_0123456789 >&1) & p=$!; sleep 0.05; echo ERR_MARKER >&2; sleep 0.1; kill $p 2>/dev/null || true; wait $p 2>/dev/null || true",
+            "timeout": 5.0
+        }),
+        true,
+    )
+    .await;
+    let mut output = response.into_body().into_data_stream();
+    let mut saw_stderr_before_exit = false;
+    let mut saw_exit = false;
+    while let Some(chunk) = timeout(Duration::from_secs(5), output.next())
+        .await
+        .expect("stream should finish without starving")
+    {
+        let text = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
+        for line in text.lines() {
+            if let Some(payload) = line.strip_prefix("data: ") {
+                let value: Value = serde_json::from_str(payload).unwrap();
+                match value["stream"].as_str() {
+                    Some("stderr") if value["data"].as_str().unwrap_or("").contains("ERR_MARKER") => {
+                        saw_stderr_before_exit = true;
+                    }
+                    Some("exit") => saw_exit = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(saw_stderr_before_exit, "expected stderr marker while stdout was active");
+    assert!(saw_exit, "expected exit event");
+}
+
+#[tokio::test]
+async fn http_non_stdin_stream_returns_promptly_and_background_job_can_write_later() {
+    let app = http_router(state());
+    let marker = std::env::temp_dir().join(format!(
+        "quicksand-bg-write-{}.done",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&marker);
+    let cmd = format!(
+        "(sleep 0.6; echo late-out; echo late-err >&2; printf ok > '{}') & printf '%s' $!",
+        marker.display()
+    );
+    let response = post_json(
+        &app,
+        "/execute_stream",
+        json!({
+            "command": cmd,
+            "timeout": 10.0
+        }),
+        true,
+    )
+    .await;
+    let mut output = response.into_body().into_data_stream();
+    let mut stdout = String::new();
+    let mut exit_code = None;
+    while let Some(chunk) = timeout(Duration::from_secs(3), output.next())
+        .await
+        .expect("interactive background job should not strand stream")
+    {
+        let text = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
+        for line in text.lines() {
+            if let Some(payload) = line.strip_prefix("data: ") {
+                let value: Value = serde_json::from_str(payload).unwrap();
+                match value["stream"].as_str() {
+                    Some("stdout") => stdout.push_str(value["data"].as_str().unwrap()),
+                    Some("exit") => exit_code = value["exit_code"].as_i64(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert_eq!(exit_code, Some(0));
+    let _pid: i32 = stdout.trim().parse().expect("background pid");
+    // Background job writes to inherited stdout/stderr AFTER the stream completes
+    // and must not be killed by SIGPIPE/EPIPE before writing the marker file.
+    timeout(Duration::from_secs(3), async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("background job should survive writing to stdout/stderr after prompt returns");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "ok");
+    let _ = fs::remove_file(&marker);
+}
+
+#[tokio::test]
+async fn http_non_stdin_stream_returns_promptly_for_chatty_background_job() {
+    let app = http_router(state());
+    let response = post_json(
+        &app,
+        "/execute_stream",
+        json!({
+            "command": "(i=0; while [ $i -lt 50 ]; do echo tick; sleep 0.05; i=$((i+1)); done) & printf '%s\\n' $!",
+            "timeout": 10.0
+        }),
+        true,
+    )
+    .await;
+    let mut output = response.into_body().into_data_stream();
+    let mut stdout = String::new();
+    let mut exit_code = None;
+    while let Some(chunk) = timeout(Duration::from_secs(3), output.next())
+        .await
+        .expect("chatty background job should not strand stream")
+    {
+        let text = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
+        for line in text.lines() {
+            if let Some(payload) = line.strip_prefix("data: ") {
+                let value: Value = serde_json::from_str(payload).unwrap();
+                match value["stream"].as_str() {
+                    Some("stdout") => stdout.push_str(value["data"].as_str().unwrap()),
+                    Some("exit") => exit_code = value["exit_code"].as_i64(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert_eq!(exit_code, Some(0));
+    let pid: i32 = stdout
+        .lines()
+        .find_map(|line| line.trim().parse::<i32>().ok())
+        .expect("background pid");
+    // Give the background loop another tick to verify it keeps running without SIGPIPE;
+    // the bounded loop self-terminates shortly after without needing an explicit SIGKILL.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        is_process_alive(pid),
+        "expected chatty background job pid {pid} to keep running"
+    );
+}
+
+#[tokio::test]
+async fn http_non_stdin_stream_disconnect_during_post_exit_drain_kills_descendant() {
+    let app = http_router(state());
+    let response = post_json(
+        &app,
+        "/execute_stream",
+        json!({
+            "command": "(sleep 0.05; i=0; while [ $i -lt 60 ]; do echo tick; sleep 0.05; i=$((i+1)); done) & printf '%s\\n' $!; exit 0",
+            "timeout": 10.0
+        }),
+        true,
+    )
+    .await;
+    let mut output = response.into_body().into_data_stream();
+    let mut stdout = String::new();
+    let mut bg_pid: Option<i32> = None;
+    let mut saw_tick = false;
+    while let Some(chunk) = timeout(Duration::from_secs(3), output.next())
+        .await
+        .expect("stream should emit background pid and tick")
+    {
+        let text = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
+        for line in text.lines() {
+            if let Some(payload) = line.strip_prefix("data: ") {
+                let value: Value = serde_json::from_str(payload).unwrap();
+                if value["stream"].as_str() == Some("stdout") {
+                    stdout.push_str(value["data"].as_str().unwrap());
+                }
+            }
+        }
+        if bg_pid.is_none() {
+            bg_pid = stdout
+                .lines()
+                .find_map(|line| line.trim().parse::<i32>().ok());
+        }
+        if stdout.contains("tick") {
+            saw_tick = true;
+        }
+        if bg_pid.is_some() && saw_tick {
+            break;
+        }
+    }
+    let pid = bg_pid.expect("background pid");
+    assert!(saw_tick, "expected post-exit tick before disconnect");
+
+    // Disconnect while draining post-exit output: descendants must be killed.
+    drop(output);
+    assert_process_exited(
+        pid,
+        "expected background descendant to be killed on disconnect during post-exit drain",
+    )
+    .await;
 }

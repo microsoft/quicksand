@@ -7,7 +7,7 @@ import contextlib
 import json
 import logging
 import random
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from typing import Any, TypeVar
 from uuid import uuid4
 
@@ -26,6 +26,43 @@ from ._stream import ExecutionStream, receive_with_timeout
 logger = logging.getLogger("quicksand.quicksand_guest_agent")
 
 T = TypeVar("T")
+
+
+async def _iter_sse_lines(response: httpx.Response) -> AsyncIterator[str]:
+    """Yield SSE lines split strictly on CR/LF (never Unicode line separators)."""
+    buf = bytearray()
+    pending_cr = False
+    async for chunk in response.aiter_bytes():
+        if not chunk:
+            continue
+        pos = 0
+        if pending_cr:
+            pending_cr = False
+            if chunk[0] == 0x0A:
+                pos = 1
+        n = len(chunk)
+        while pos < n:
+            lf = chunk.find(b"\n", pos)
+            cr = chunk.find(b"\r", pos)
+            if lf == -1 and cr == -1:
+                buf.extend(chunk[pos:])
+                break
+            if cr != -1 and (lf == -1 or cr < lf):
+                buf.extend(chunk[pos:cr])
+                yield bytes(buf).decode("utf-8", errors="replace")
+                buf.clear()
+                if cr + 1 < n:
+                    pos = cr + 2 if chunk[cr + 1] == 0x0A else cr + 1
+                else:
+                    pending_cr = True
+                    pos = n
+            else:
+                buf.extend(chunk[pos:lf])
+                yield bytes(buf).decode("utf-8", errors="replace")
+                buf.clear()
+                pos = lf + 1
+    if buf:
+        yield bytes(buf).decode("utf-8", errors="replace")
 
 
 class _GuestStreamError(Exception):
@@ -314,11 +351,13 @@ class QuicksandGuestAgentClient:
         on_stderr: Callable[[str], None] | None = None,
         *,
         stdin: StdinSource | None = None,
+        capture_output: bool = True,
     ) -> dict[str, Any]:
         """POST to /execute_stream and parse SSE events, invoking callbacks.
 
-        Accumulates full stdout/stderr and returns them along with exit_code
-        in the same shape as send_request(): {"result": {...}} or {"error": {...}}.
+        Accumulates full stdout/stderr (unless ``capture_output=False`` with
+        callbacks) and returns them along with exit_code in the same shape as
+        send_request(): {"result": {...}} or {"error": {...}}.
         """
         if self._client is None:
             raise RuntimeError("Not connected to quicksand guest agent")
@@ -336,7 +375,7 @@ class QuicksandGuestAgentClient:
         if self._lock is None:
             self._lock = asyncio.Lock()
         async with self._lock:
-            stream = ExecutionStream(on_stdout, on_stderr, ready)
+            stream = ExecutionStream(on_stdout, on_stderr, ready, capture_output=capture_output)
             response_stack = contextlib.AsyncExitStack()
             events = self._stream_events(params, timeout, response_stack)
 
@@ -417,7 +456,7 @@ class QuicksandGuestAgentClient:
             if response.status_code != 200:
                 raise _GuestStreamError(f"HTTP {response.status_code}")
 
-            async for line in response.aiter_lines():
+            async for line in _iter_sse_lines(response):
                 if not line.startswith("data: "):
                     continue
                 try:

@@ -84,7 +84,8 @@ data: {"stream": "exit", "exit_code": 0}
 ```
 
 Callbacks fire for each chunk as it arrives. Both transports retain the output
-received so far if the stream fails. The host appends any final agent or
+received so far if the stream fails, unless `capture_output=False` disables
+buffering for that stream's callback. The host appends any final agent or
 transport diagnostic to `stderr`, calls `on_stderr` once for that diagnostic,
 and returns `exit_code=-1`.
 

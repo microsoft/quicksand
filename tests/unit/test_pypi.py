@@ -409,6 +409,37 @@ class TestPullPypiImage:
                 http_client=httpx.Client(transport=httpx.MockTransport(downgrade_handler)),
             )
 
+    def test_pull_pypi_image_cancels_mid_download(self, tmp_path: Path) -> None:
+        import threading
+
+        from quicksand_core.qemu.oci import PullCancelledError
+
+        cancel = threading.Event()
+
+        class _SlowWheelStream(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b"part-1"
+                cancel.set()
+                yield b"part-2"
+
+        html = '<a href="https://files.example/pkg-1.0.0-py3-none-arm64.whl">whl</a>'
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/pkg/"):
+                return httpx.Response(200, text=html, request=request)
+            return httpx.Response(200, stream=_SlowWheelStream(), request=request)
+
+        with pytest.raises(PullCancelledError):
+            pull_pypi_image(
+                "pypi://pkg==1.0.0",
+                arch="arm64",
+                cache_root=tmp_path / "cache_cancel",
+                index_urls=["https://pypi.example/simple/"],
+                http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+                cancel_event=cancel,
+            )
+        assert not (tmp_path / "cache_cancel" / "pkg" / "1.0.0" / "arm64" / ".complete").exists()
+
 
 class TestImageResolverPypi:
     def test_uses_installed_package_first_and_falls_back_on_version_mismatch(
@@ -1549,3 +1580,93 @@ class TestImageResolverPypi:
         (save_dir / "manifest.json").write_text(bad_manifest.model_dump_json(), encoding="utf-8")
         with pytest.raises(RuntimeError, match="does not match the base disk"):
             ImageResolver().resolve(str(save_dir))
+
+    def test_pull_pypi_aborts_stalled_http_read_on_cancel(self, tmp_path: Path) -> None:
+        import socket
+        import threading
+        import time
+
+        from quicksand_core.qemu.oci import PullCancelledError
+
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+        release = threading.Event()
+        accepted = threading.Event()
+
+        def _serve() -> None:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            accepted.set()
+            try:
+                conn.recv(4096)
+                release.wait(10.0)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        cancel = threading.Event()
+
+        def _cancel_soon() -> None:
+            accepted.wait(2.0)
+            time.sleep(0.1)
+            cancel.set()
+
+        canceller = threading.Thread(target=_cancel_soon, daemon=True)
+        canceller.start()
+        t0 = time.monotonic()
+        try:
+            with pytest.raises(PullCancelledError):
+                pull_pypi_image(
+                    "pypi://quicksand-alpine",
+                    arch="arm64",
+                    cache_root=tmp_path / "cache",
+                    index_urls=[f"http://127.0.0.1:{port}/simple/"],
+                    cancel_event=cancel,
+                )
+            assert time.monotonic() - t0 < 3.0
+        finally:
+            release.set()
+            server.close()
+            t.join(timeout=2.0)
+            canceller.join(timeout=2.0)
+
+    def test_pull_pypi_post_send_cancel_closes_streaming_response(self) -> None:
+        import threading
+
+        from quicksand_core.qemu.oci import PullCancelledError
+        from quicksand_core.qemu.pypi import _send_following_redirects
+
+        cancel = threading.Event()
+        closed_responses: list[bool] = []
+
+        class _TrackingStream(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b"wheel"
+
+            def close(self) -> None:
+                closed_responses.append(True)
+
+        client = httpx.Client(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(200, stream=_TrackingStream(), request=req)
+            ),
+            event_hooks={"response": [lambda _resp: cancel.set()]},
+        )
+        try:
+            with pytest.raises(PullCancelledError):
+                _send_following_redirects(
+                    client,
+                    "https://pypi.example/files/pkg.whl",
+                    stream=True,
+                    cancel_event=cancel,
+                )
+            assert closed_responses == [True]
+        finally:
+            client.close()

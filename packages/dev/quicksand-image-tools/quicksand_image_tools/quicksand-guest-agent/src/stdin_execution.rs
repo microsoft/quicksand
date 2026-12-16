@@ -20,6 +20,19 @@ use tokio::{
 pub const MAX_STDIN_CHUNK: usize = 65_536;
 const MAX_ENCODED_CHUNK: usize = MAX_STDIN_CHUNK.div_ceil(3) * 4;
 const OUTPUT_CHUNK: usize = 8192;
+pub(crate) const POST_EXIT_DRAIN_GRACE: Duration = Duration::from_millis(250);
+pub(crate) const POST_EXIT_MAX_WAIT: Duration = Duration::from_millis(500);
+pub(crate) const POST_EXIT_MAX_DRAIN_BYTES: usize = 256 * 1024;
+
+pub(crate) fn pipe_queued_bytes(fd: std::os::fd::RawFd) -> usize {
+    let mut queued: libc::c_int = 0;
+    let rc = unsafe { libc::ioctl(fd, libc::FIONREAD, &mut queued) };
+    if rc == 0 && queued > 0 {
+        queued as usize
+    } else {
+        0
+    }
+}
 
 #[derive(Debug)]
 pub enum RequestError {
@@ -368,10 +381,45 @@ impl Drop for Registration {
     }
 }
 
+fn try_wait_exited_without_reap(pid: i32) -> io::Result<bool> {
+    let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut siginfo,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if rc == 0 {
+            return Ok(unsafe { siginfo.si_pid() } == pid);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+pub(crate) async fn wait_exited_without_reap(pid: i32) -> io::Result<()> {
+    let mut sigchld = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
+    loop {
+        if try_wait_exited_without_reap(pid)? {
+            return Ok(());
+        }
+        if sigchld.recv().await.is_none() {
+            return Err(io::Error::other("SIGCHLD signal stream closed"));
+        }
+    }
+}
+
 struct ProcessGroup {
     child: Child,
     pgid: i32,
     armed: bool,
+    reaped: bool,
 }
 
 impl ProcessGroup {
@@ -380,6 +428,7 @@ impl ProcessGroup {
             pgid: child.id().expect("new child has no PID") as i32,
             child,
             armed: true,
+            reaped: false,
         }
     }
 
@@ -389,7 +438,14 @@ impl ProcessGroup {
             let result = unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
             if result < 0 {
                 let error = io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ESRCH) {
+                // On macOS (XNU), kill(-pgid, SIGKILL) returns EPERM when the only
+                // remaining member of the group is the un-reaped zombie leader.
+                #[cfg(target_os = "macos")]
+                let macos_zombie_only_eperm = error.raw_os_error() == Some(libc::EPERM)
+                    && try_wait_exited_without_reap(self.pgid).unwrap_or(false);
+                #[cfg(not(target_os = "macos"))]
+                let macos_zombie_only_eperm = false;
+                if error.raw_os_error() != Some(libc::ESRCH) && !macos_zombie_only_eperm {
                     return Err(error);
                 }
             }
@@ -398,13 +454,25 @@ impl ProcessGroup {
         Ok(())
     }
 
+    async fn reap(&mut self) -> io::Result<std::process::ExitStatus> {
+        let status = self.child.wait().await?;
+        self.reaped = true;
+        Ok(status)
+    }
+
     async fn terminate_and_reap(&mut self) -> io::Result<()> {
         if let Err(group_error) = self.kill_group() {
             // Still reap the direct child if signalling the group failed.
-            self.child.kill().await?;
+            if !self.reaped {
+                self.child.kill().await?;
+                self.reaped = true;
+            }
             return Err(group_error);
         }
-        self.child.wait().await?;
+        if !self.reaped {
+            self.child.wait().await?;
+            self.reaped = true;
+        }
         Ok(())
     }
 }
@@ -503,13 +571,17 @@ async fn drive(
     let stdin = process.child.stdin.take().expect("stdin was piped");
     let stdout = process.child.stdout.take().expect("stdout was piped");
     let stderr = process.child.stderr.take().expect("stderr was piped");
+    let stdout_fd = std::os::fd::AsRawFd::as_raw_fd(&stdout);
+    let stderr_fd = std::os::fd::AsRawFd::as_raw_fd(&stderr);
     let mut writer = Some(Box::pin(write_input(
         stdin,
         input,
         Arc::clone(&input_closed),
     )));
-    let stdout = read_output(stdout, false, output);
-    let stderr = read_output(stderr, true, output);
+    let (stdout_exited_tx, stdout_exited_rx) = watch::channel(None);
+    let (stderr_exited_tx, stderr_exited_rx) = watch::channel(None);
+    let stdout = read_output(stdout, false, output, stdout_exited_rx);
+    let stderr = read_output(stderr, true, output, stderr_exited_rx);
     tokio::pin!(stdout, stderr);
     output
         .send(OutputEvent::Ready)
@@ -519,6 +591,8 @@ async fn drive(
     let mut exit_code = None;
     let mut stdout_done = false;
     let mut stderr_done = false;
+    let exit_wait = wait_exited_without_reap(process.pgid);
+    tokio::pin!(exit_wait);
     loop {
         if stdout_done && stderr_done {
             if let Some(code) = exit_code {
@@ -528,14 +602,24 @@ async fn drive(
         // These are independent futures: a blocked pipe write or output send
         // cannot keep the child wait (or the outer cancellation) from progressing.
         tokio::select! {
-            result = process.child.wait(), if exit_code.is_none() => {
+            wait_res = &mut exit_wait, if exit_code.is_none() => {
                 input_closed.store(true, Ordering::SeqCst);
                 writer.take();
-                exit_code = Some(result.map_err(|error| format!("Failed to wait for command: {error}"))?
-                    .code().unwrap_or(-1));
-                // Background descendants must not hold the pipes open after the
-                // command exits, or outlive an otherwise successful execution.
+                wait_res.map_err(|error| format!("Failed to wait for command: {error}"))?;
+                // Signal the process group BEFORE reaping the zombie group leader so
+                // the kernel cannot recycle the numeric PGID in between.
                 process.kill_group().map_err(|error| format!("Failed to kill command descendants: {error}"))?;
+                let status = process
+                    .reap()
+                    .await
+                    .map_err(|error| format!("Failed to wait for command: {error}"))?;
+                exit_code = Some(crate::exit_code_from_status(status));
+                // Preserve every byte already queued in each pipe at exit (even on
+                // enlarged Linux pipes) while still bounding new post-exit output.
+                let stdout_queued = if stdout_done { 0 } else { pipe_queued_bytes(stdout_fd) };
+                let stderr_queued = if stderr_done { 0 } else { pipe_queued_bytes(stderr_fd) };
+                let _ = stdout_exited_tx.send(Some(stdout_queued));
+                let _ = stderr_exited_tx.send(Some(stderr_queued));
             }
             result = async { writer.as_mut().expect("input writer exists").await }, if writer.is_some() => {
                 writer.take();
@@ -595,12 +679,12 @@ async fn write_input(
 }
 
 #[derive(Default)]
-struct Utf8Decoder {
+pub(crate) struct Utf8Decoder {
     pending: Vec<u8>,
 }
 
 impl Utf8Decoder {
-    fn decode(&mut self, bytes: &[u8], eof: bool) -> String {
+    pub(crate) fn decode(&mut self, bytes: &[u8], eof: bool) -> String {
         self.pending.extend_from_slice(bytes);
         let mut text = String::new();
         let mut consumed = 0;
@@ -642,14 +726,63 @@ async fn read_output(
     mut reader: impl AsyncRead + Unpin,
     is_stderr: bool,
     output: &mpsc::Sender<OutputEvent>,
+    mut exited: watch::Receiver<Option<usize>>,
 ) -> Result<(), String> {
     let mut buffer = [0; OUTPUT_CHUNK];
     let mut decoder = Utf8Decoder::default();
+    let mut post_exit_wait = Duration::ZERO;
+    let mut post_exit_bytes: usize = 0;
     loop {
-        let length = reader
-            .read(&mut buffer)
-            .await
-            .map_err(|error| format!("Failed to read command output: {error}"))?;
+        let queued = *exited.borrow_and_update();
+        let length = if let Some(queued_at_exit) = queued {
+            let max_bytes = queued_at_exit.saturating_add(POST_EXIT_MAX_DRAIN_BYTES);
+            if post_exit_bytes >= max_bytes {
+                0
+            } else if post_exit_bytes < queued_at_exit {
+                // Always finish draining bytes already queued in the kernel pipe
+                // at exit before applying the post-exit time limit.
+                let n = reader
+                    .read(&mut buffer)
+                    .await
+                    .map_err(|error| format!("Failed to read command output: {error}"))?;
+                post_exit_bytes += n;
+                n
+            } else if post_exit_wait >= POST_EXIT_MAX_WAIT {
+                0
+            } else {
+                let wait_budget = POST_EXIT_DRAIN_GRACE
+                    .min(POST_EXIT_MAX_WAIT.saturating_sub(post_exit_wait));
+                let wait_start = Instant::now();
+                // Only time out while waiting idly on the pipe after exit;
+                // output.send().await below is never cut short for slow consumers.
+                match tokio::time::timeout(wait_budget, reader.read(&mut buffer)).await {
+                    Ok(result) => {
+                        post_exit_wait += wait_start.elapsed();
+                        let n = result
+                            .map_err(|error| format!("Failed to read command output: {error}"))?;
+                        post_exit_bytes += n;
+                        n
+                    }
+                    Err(_) => 0,
+                }
+            }
+        } else {
+            // Biased toward the exit notification so bytes counted in the exit
+            // FIONREAD snapshot are never consumed by the pre-exit read branch
+            // without advancing post_exit_bytes.
+            tokio::select! {
+                biased;
+                changed = exited.changed() => {
+                    if changed.is_ok() && exited.borrow_and_update().is_some() {
+                        continue;
+                    }
+                    0
+                }
+                result = reader.read(&mut buffer) => {
+                    result.map_err(|error| format!("Failed to read command output: {error}"))?
+                }
+            }
+        };
         let data = decoder.decode(&buffer[..length], length == 0);
         if !data.is_empty() {
             let event = if is_stderr {

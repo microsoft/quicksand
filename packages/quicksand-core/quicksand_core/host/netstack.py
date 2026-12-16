@@ -358,6 +358,7 @@ class NetStackProcess:
                         stdout=subprocess.PIPE,
                         stderr=log_file,
                         creationflags=NO_WINDOW_CREATIONFLAGS,
+                        start_new_session=(sys.platform != "win32"),
                     )
                 self._proc = proc
 

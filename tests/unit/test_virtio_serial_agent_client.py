@@ -367,7 +367,8 @@ async def test_stream_request_accumulates_multi_frame_output() -> None:
     ]
 
 
-async def test_execute_preserves_output_before_stream_error():
+@pytest.mark.parametrize("capture_output", [True, False])
+async def test_execute_preserves_output_before_stream_error(capture_output):
     async def handler(msg):
         return [
             {"id": msg["id"], "stream": "stdout", "data": "working\n"},
@@ -381,15 +382,20 @@ async def test_execute_preserves_output_before_stream_error():
         client = await _connected_client(agent)
         try:
             sb = _running_sandbox(client)
-            result = await sb.execute("test", on_stdout=stdout.append, on_stderr=stderr.append)
+            result = await sb.execute(
+                "test",
+                on_stdout=stdout.append,
+                on_stderr=stderr.append,
+                capture_output=capture_output,
+            )
         finally:
             await client.close()
 
     assert result.exit_code == -1
     assert stdout == ["working\n"]
     assert stderr == ["warning\n", "connection closed"]
-    assert result.stdout == "".join(stdout)
-    assert result.stderr == "".join(stderr)
+    assert result.stdout == ("".join(stdout) if capture_output else "")
+    assert result.stderr == ("".join(stderr) if capture_output else "connection closed")
 
 
 async def test_stderr_callback_timeout_is_not_a_stream_timeout():
@@ -658,4 +664,43 @@ async def test_cancel_before_write_cancels_registered_future():
             assert not client._pending
         finally:
             client._writer_lock.release()
+            await client.close()
+
+
+async def test_stream_capture_output_false_skips_buffering_but_preserves_errors():
+    async def handler(msg):
+        rid = msg["id"]
+        if msg["params"].get("command") == "ok":
+            return [
+                {"id": rid, "stream": "stdout", "data": "big-out"},
+                {"id": rid, "stream": "stderr", "data": "big-err"},
+                {"id": rid, "stream": "exit", "exit_code": 0},
+            ]
+        return [{"id": rid, "error": {"message": "agent boom"}}]
+
+    async with FakeAgent(handler) as agent:
+        client = await _connected_client(agent)
+        try:
+            out: list[str] = []
+            err: list[str] = []
+            res = await client.send_stream_request(
+                {"command": "ok"},
+                timeout=2,
+                on_stdout=out.append,
+                on_stderr=err.append,
+                capture_output=False,
+            )
+            assert out == ["big-out"]
+            assert err == ["big-err"]
+            assert res == {"result": {"stdout": "", "stderr": "", "exit_code": 0}}
+
+            err_res = await client.send_stream_request(
+                {"command": "fail"},
+                timeout=2,
+                on_stdout=out.append,
+                on_stderr=err.append,
+                capture_output=False,
+            )
+            assert err_res == {"error": {"message": "agent boom", "stdout": "", "stderr": ""}}
+        finally:
             await client.close()

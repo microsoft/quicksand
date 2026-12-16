@@ -153,7 +153,11 @@ class _LifecycleMixin(_SandboxProtocol):
         """Resolve config.image to concrete paths using ImageResolver."""
         from ..qemu.image_resolver import ImageResolver
 
-        self._image = ImageResolver().resolve(self.config.image, arch=self.config.arch)
+        self._image = ImageResolver().resolve(
+            self.config.image,
+            arch=self.config.arch,
+            cancel_event=self._launch_cancelled,
+        )
 
     def _detect_accelerator(self) -> None:
         """Resolve config.accel to a concrete Accelerator and adjust boot timeout."""

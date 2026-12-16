@@ -95,6 +95,7 @@ class _SandboxProtocol(Protocol):
         *,
         stdin: StdinSource | None = None,
         env: dict[str, str] | None = None,
+        capture_output: bool = True,
     ) -> ExecuteResult: ...
 
     async def save(

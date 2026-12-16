@@ -75,11 +75,15 @@ result = await sb.execute(
 )
 ```
 
-The callbacks receive chunks as the command runs. `ExecuteResult` retains the
+The callbacks receive chunks as the command runs. By default, `ExecuteResult` retains the
 same stdout and stderr, even if a host timeout or dropped connection interrupts
 the stream. In that case, `exit_code` is `-1` and Quicksand appends the error
 message to `stderr`, delivering it once as the last `on_stderr` chunk. You don't
 need to print `result.stderr` again.
+
+For large outputs, set `capture_output=False` to avoid buffering chunks sent
+to callbacks. The result still includes output from streams without a callback
+and any final agent or transport diagnostic.
 
 ## Streaming stdin
 

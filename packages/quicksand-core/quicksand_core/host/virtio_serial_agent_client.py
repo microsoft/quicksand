@@ -410,6 +410,7 @@ class VirtioSerialAgentClient:
         on_stderr: Callable[[str], None] | None = None,
         *,
         stdin: StdinSource | None = None,
+        capture_output: bool = True,
     ) -> dict[str, Any]:
         if self._writer is None or self._reader_task is None or self._writer_lock is None:
             raise RuntimeError("Not connected to agent")
@@ -430,7 +431,7 @@ class VirtioSerialAgentClient:
 
         msg = {"id": request_id, "method": "execute_stream", "params": params}
 
-        stream = ExecutionStream(on_stdout, on_stderr, ready)
+        stream = ExecutionStream(on_stdout, on_stderr, ready, capture_output=capture_output)
         writer = self._writer
         writer_lock = self._writer_lock
 

@@ -468,7 +468,8 @@ async def test_input_failure_cancels_guest_before_http_release(failed_output):
     assert [r.url.path for r in agent.requests].count("/cancel") == 1
 
 
-async def test_http_stdin_write_error_delivered_once_across_both_channels():
+@pytest.mark.parametrize("capture_output", [True, False])
+async def test_http_stdin_write_error_delivered_once_across_both_channels(capture_output):
     message = "Failed to write stdin: I/O error"
     stderr = []
     async with connected_client(HttpAgent(write_error=message)) as client:
@@ -476,7 +477,9 @@ async def test_http_stdin_write_error_delivered_once_across_both_channels():
         sb._is_running = True
         sb._process_manager = MagicMock(is_running=True)
         sb._agent_client = client
-        result = await sb.execute("cat", stdin=b"once", on_stderr=stderr.append)
+        result = await sb.execute(
+            "cat", stdin=b"once", on_stderr=stderr.append, capture_output=capture_output
+        )
 
     assert result.exit_code == -1
     assert result.stdout == "prompt>"
@@ -939,3 +942,57 @@ async def test_http_missing_exit_status_preserves_partial_output(stdin):
     assert "without an exit status" in result["error"]["message"]
     assert result["error"]["stdout"] == ("prompt>" if stdin is not None else "legacy")
     assert any(request.url.path == "/cancel" for request in agent.requests) == (stdin is not None)
+
+
+async def test_http_stream_capture_output_false_avoids_buffering():
+    agent = HttpAgent()
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+    async with connected_client(agent) as client:
+        result = await client.send_stream_request(
+            {"command": "cat"},
+            timeout=2,
+            on_stdout=stdout_chunks.append,
+            on_stderr=stderr_chunks.append,
+            stdin=b"hello",
+            capture_output=False,
+        )
+    assert "".join(stdout_chunks) == "prompt>accepted"
+    assert result == {"result": {"stdout": "", "stderr": "", "exit_code": 0}}
+
+
+async def test_http_stream_preserves_unicode_line_separators_and_split_crlf():
+    """SSE framing must split only on CR/LF, not Unicode U+2028/U+2029 inside JSON strings."""
+    payload = "before\u2028middle\u2029nel\u0085after"
+    raw_event = f"data: {json.dumps({'stream': 'stdout', 'data': payload}, ensure_ascii=False)}\r\n"
+    raw_exit = 'data: {"stream": "exit", "exit_code": 0}\r\n\r\n'
+    raw_bytes = raw_event.encode("utf-8") + raw_exit.encode("utf-8")
+    # Split right inside the UTF-8 sequence for \u2028 AND between \r and \n.
+    sep_idx = raw_bytes.index("\u2028".encode())
+    cr_idx = raw_bytes.index(b"\r\n")
+    chunks = [
+        raw_bytes[: sep_idx + 1],
+        raw_bytes[sep_idx + 1 : cr_idx + 1],
+        raw_bytes[cr_idx + 1 :],
+    ]
+
+    class RawChunkStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for chunk in chunks:
+                yield chunk
+
+    class RawAgent:
+        async def handle(self, request: httpx.Request):
+            if request.url.path == "/authenticate":
+                return httpx.Response(200, json={"authenticated": True})
+            return httpx.Response(200, stream=RawChunkStream())
+
+    seen: list[str] = []
+    async with connected_client(RawAgent()) as client:
+        result = await client.send_stream_request(
+            {"command": "echo"},
+            timeout=2,
+            on_stdout=seen.append,
+        )
+    assert seen == [payload]
+    assert result == {"result": {"stdout": payload, "stderr": "", "exit_code": 0}}

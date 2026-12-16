@@ -24,6 +24,7 @@ import dataclasses
 import hashlib
 import logging
 import struct
+import threading
 from importlib.metadata import EntryPoint, entry_points
 from pathlib import Path
 
@@ -594,7 +595,13 @@ class ImageResolver:
     # Public: image resolution
     # =================================================================
 
-    def resolve(self, image: str, *, arch: str | None = None) -> ResolvedImage:
+    def resolve(
+        self,
+        image: str,
+        *,
+        arch: str | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> ResolvedImage:
         """Resolve an image reference to concrete paths.
 
         Args:
@@ -605,6 +612,8 @@ class ImageResolver:
             arch: Force a specific image architecture (e.g. ``"amd64"``).
                   When set, the sandbox will use TCG emulation if the host
                   architecture differs.
+            cancel_event: Optional event checked during remote pulls so callers
+                (e.g. ``Sandbox.start()``) can abort cold downloads promptly.
         """
         from .oci import OciImageNotFoundError, is_oci_ref, parse_oci_ref, pull_oci_image
         from .pypi import is_pypi_ref, parse_pypi_ref, pull_pypi_image
@@ -613,7 +622,11 @@ class ImageResolver:
         #     registry, bypassing local saves, local images, and packages.
         if is_oci_ref(image):
             logger.info("Resolving OCI image without Docker: %s", image)
-            cached_dir = pull_oci_image(image, arch=arch)
+            cached_dir = (
+                pull_oci_image(image, arch=arch, cancel_event=cancel_event)
+                if cancel_event is not None
+                else pull_oci_image(image, arch=arch)
+            )
             return self._resolve_local_image(cached_dir, arch=arch)
 
         # 0b. Explicit PyPI scheme (pypi://[<index>/]<pkg>[==<ver>]) — uses the
@@ -637,7 +650,11 @@ class ImageResolver:
                         installed = dataclasses.replace(installed, guest_arch=image_arch)
                 return installed
             logger.info("Resolving PyPI image wheel: %s", image)
-            cached_dir = pull_pypi_image(image, arch=arch)
+            cached_dir = (
+                pull_pypi_image(image, arch=arch, cancel_event=cancel_event)
+                if cancel_event is not None
+                else pull_pypi_image(image, arch=arch)
+            )
             resolved_cached = self._resolve_local_image(cached_dir, arch=arch)
             cached_ver = parsed_pypi.version
             if cached_ver is None:
@@ -699,7 +716,11 @@ class ImageResolver:
             if parsed_oci is not None:
                 logger.info("Resolving OCI image without Docker: %s", image)
                 try:
-                    cached_dir = pull_oci_image(image, arch=arch)
+                    cached_dir = (
+                        pull_oci_image(image, arch=arch, cancel_event=cancel_event)
+                        if cancel_event is not None
+                        else pull_oci_image(image, arch=arch)
+                    )
                 except OciImageNotFoundError as exc:
                     auth_hint = (
                         " (HTTP 401; if this is a private registry image, configure credentials "

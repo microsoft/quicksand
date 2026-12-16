@@ -1,3 +1,5 @@
+import sys
+
 from quicksand.cli import main
 
-main()
+sys.exit(main())

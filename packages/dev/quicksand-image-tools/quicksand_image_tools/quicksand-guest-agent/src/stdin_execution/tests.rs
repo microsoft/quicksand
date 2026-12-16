@@ -234,7 +234,8 @@ fn utf8_decoder_preserves_split_characters_and_replaces_invalid_bytes() {
 async fn output_is_incremental_without_newlines_or_utf8_corruption() {
     let (mut producer, reader) = tokio::io::duplex(32);
     let (tx, mut rx) = mpsc::channel(4);
-    let reader = tokio::spawn(async move { read_output(reader, false, &tx).await });
+    let (_exited_tx, exited_rx) = watch::channel(None);
+    let reader = tokio::spawn(async move { read_output(reader, false, &tx, exited_rx).await });
     producer.write_all(b"prompt:\xe2").await.unwrap();
     assert!(matches!(next(&mut rx).await, OutputEvent::Stdout { data } if data == "prompt:"));
     producer.write_all(b"\x82").await.unwrap();
@@ -585,4 +586,116 @@ async fn successful_exit_kills_background_descendants() {
     assert_eq!((stderr.as_str(), code), ("", 0));
     assert_process_stopped(stdout.parse().unwrap()).await;
     assert_clean(&executions, &busy);
+}
+
+#[tokio::test]
+async fn setsid_descendant_holding_stdout_does_not_hang_after_exit() {
+    let executions = StdinExecutions::default();
+    let busy = Arc::new(AtomicBool::new(false));
+    let cmd = "if command -v setsid >/dev/null 2>&1; then \
+        setsid sh -c 'printf \"%s\" $$; exec sleep 30' </dev/null & \
+        elif command -v perl >/dev/null 2>&1; then \
+        perl -MPOSIX -e 'POSIX::setsid(); $|=1; print $$; sleep 30' </dev/null & \
+        else \
+        python3 -c 'import os, sys, time; os.setsid(); sys.stdout.write(str(os.getpid())); sys.stdout.flush(); time.sleep(30)' </dev/null & \
+        fi; sleep 0.2";
+    let mut output = executions.start(request(cmd), Arc::clone(&busy)).unwrap();
+    ready(&mut output).await;
+    let (stdout, stderr, code) = finish(output).await;
+    assert_eq!((stderr.as_str(), code), ("", 0));
+    let pid: i32 = stdout.trim().parse().expect("setsid descendant pid");
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
+    assert_clean(&executions, &busy);
+}
+
+#[tokio::test]
+async fn slow_output_consumer_receives_all_output_after_exit() {
+    let executions = StdinExecutions::default();
+    let busy = Arc::new(AtomicBool::new(false));
+    let marker = std::env::temp_dir().join(format!(
+        "quicksand-slow-consumer-{}.done",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&marker);
+    // Write 18 * OUTPUT_CHUNK (144 KiB: 16 chunks fill channel, 1 sits in pending
+    // output.send(), 1 sits unread in the kernel pipe), then touch marker and exit.
+    let expected_bytes = 18 * OUTPUT_CHUNK;
+    let cmd = format!(
+        "head -c {expected_bytes} /dev/zero | tr '\\0' 'a'; printf done > '{}'",
+        marker.display()
+    );
+    let mut output = executions.start(request(&cmd), Arc::clone(&busy)).unwrap();
+    ready(&mut output).await;
+    // Wait until the child has finished writing all bytes and is exiting.
+    timeout(Duration::from_secs(3), async {
+        while !marker.exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("child should finish writing while consumer is paused");
+    let _ = std::fs::remove_file(&marker);
+    // Hold the consumer paused longer than POST_EXIT_MAX_WAIT after child exit.
+    sleep(POST_EXIT_MAX_WAIT + Duration::from_millis(150)).await;
+    let (stdout, stderr, code) = finish(output).await;
+    assert_eq!((stderr.as_str(), code), ("", 0));
+    assert_eq!(stdout.len(), expected_bytes);
+    assert_clean(&executions, &busy);
+}
+
+#[tokio::test]
+async fn post_exit_drain_preserves_enlarged_pipe_bytes_queued_at_exit() {
+    let queued = POST_EXIT_MAX_DRAIN_BYTES + 128 * 1024;
+    let (mut producer, reader) = tokio::io::duplex(queued);
+    let (tx, mut rx) = mpsc::channel(4);
+    let (exited_tx, exited_rx) = watch::channel(None);
+    producer.write_all(&vec![b'x'; queued]).await.unwrap();
+    drop(producer);
+    exited_tx.send(Some(queued)).unwrap();
+    let reader_task = tokio::spawn(async move { read_output(reader, false, &tx, exited_rx).await });
+    let mut received = 0usize;
+    while let Some(event) = rx.recv().await {
+        if let OutputEvent::Stdout { data } = event {
+            received += data.len();
+        }
+    }
+    reader_task.await.unwrap().unwrap();
+    assert_eq!(received, queued);
+}
+
+#[tokio::test]
+async fn read_output_polls_exit_notification_before_ready_pipe_bytes() {
+    // Run multiple iterations so an unbiased select! would reliably trigger the race.
+    for _ in 0..16 {
+        let payload = b"queued-before-exit";
+        let (mut producer, reader) = tokio::io::duplex(1024);
+        let (tx, mut rx) = mpsc::channel(4);
+        let (exited_tx, exited_rx) = watch::channel(None);
+
+        let reader_task =
+            tokio::spawn(async move { read_output(reader, false, &tx, exited_rx).await });
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        // Make both pipe data and the exit notification ready while keeping
+        // producer open (like a descendant holding stdout open after exit).
+        producer.write_all(payload).await.unwrap();
+        exited_tx.send(Some(payload.len())).unwrap();
+
+        let result = timeout(POST_EXIT_DRAIN_GRACE + Duration::from_secs(2), reader_task)
+            .await
+            .expect("read_output must not hang waiting past queued bytes when writer stays open");
+        result.unwrap().unwrap();
+
+        let mut received = String::new();
+        while let Ok(event) = rx.try_recv() {
+            if let OutputEvent::Stdout { data } = event {
+                received.push_str(&data);
+            }
+        }
+        assert_eq!(received.as_bytes(), payload);
+        drop(producer);
+    }
 }

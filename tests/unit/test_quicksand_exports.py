@@ -191,6 +191,10 @@ class TestQuickSandboxPackaging:
         assert "kernel" in extras
         assert "net" in extras
 
+        scripts = data["project"]["scripts"]
+        assert scripts["quicksand"] == "quicksand.cli:main"
+        assert scripts["quick-sandbox"] == "quicksand.cli:main"
+
     def test_quicksand_net_linux_static_elf_and_platform_filter(self, tmp_path, monkeypatch):
         """Static Linux wheels get compound manylinux+musllinux tags and pass release filtering."""
         import importlib.util

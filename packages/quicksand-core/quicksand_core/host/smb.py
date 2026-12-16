@@ -756,6 +756,7 @@ class QuicksandSMBUnixServer(_ConfigBackedSMBServer):
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                start_new_session=(sys.platform != "win32"),
             )
             self._proc = proc
 
