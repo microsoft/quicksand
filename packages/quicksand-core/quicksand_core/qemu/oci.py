@@ -1939,11 +1939,12 @@ def merge_oci_layers_to_tar(
 
     Applies OCI whiteouts (``.wh.<name>`` and ``.wh..wh..opq``) per the OCI
     Image Spec (whiteouts hide lower-layer entries only, never same-layer
-    additions) purely in memory without touching the host filesystem. Preserves
+    additions) without extracting the layers onto the host filesystem. Preserves
     hardlink payloads across arbitrary link chains even when an upper layer
     whiteouts earlier link targets.
 
-    Returns ``(total_payload_bytes, entry_count)``.
+    Returns ``(total_payload_bytes, entry_count)``. Raises ``PullCancelledError``
+    if the merge observes that ``cancel_event`` is set.
     """
     # Pass 1: per-layer streaming scan applying whiteouts to lower layers first,
     # then applying this layer's additions in O(N) total time.
@@ -2521,6 +2522,9 @@ def pull_oci_image(
         force: Rebuild even if the resolved digest is already cached.
         http_client: Optional custom :class:`httpx.Client` (used in tests).
         scheme: Optional URL scheme override (``"http"`` or ``"https"``).
+        cancel_event: Set this ``threading.Event`` from another thread to
+            request cancellation. The pull raises ``PullCancelledError``
+            when it observes the request.
     """
     _check_cancelled(cancel_event)
     parsed = parse_oci_ref(ref)

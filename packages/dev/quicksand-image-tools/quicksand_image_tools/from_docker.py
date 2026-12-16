@@ -97,7 +97,7 @@ def build_image_from_docker(
         workspace: Store the image under ``<workspace>/.quicksand/images/``
             instead of the global ``~/.quicksand/images/``.
         platform: Docker platform (``linux/amd64`` or ``linux/arm64``).
-            Defaults to the host platform.
+            If omitted, use the architecture of the image Docker resolves.
         rebuild: Pull and rebuild even if the stored image matches the
             source's current image ID.
         log: Logger for progress output.

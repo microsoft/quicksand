@@ -11,9 +11,8 @@ Docker image, including distroless and scratch images. The kernel is Alpine's
 Usage:
     from quicksand_kernel import get_kernel
 
-    k = get_kernel()           # host architecture
-    k = get_kernel("amd64")    # explicit guest architecture
-    print(k.kernel, k.initrd, k.version)
+    k = get_kernel()
+    print(k.arch, k.kernel, k.initrd, k.version)
 """
 
 from __future__ import annotations
@@ -55,7 +54,8 @@ def get_kernel(arch: str | None = None) -> KernelArtifacts:
 
     Args:
         arch: Guest architecture (``"arm64"`` or ``"amd64"``, aliases accepted).
-            Defaults to the host architecture.
+            Defaults to the host architecture. An explicit architecture
+            selects installed artifacts; it does not download another kernel.
 
     Raises:
         FileNotFoundError: If the artifacts for *arch* are not installed.

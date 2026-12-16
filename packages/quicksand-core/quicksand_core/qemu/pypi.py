@@ -897,6 +897,18 @@ def pull_pypi_image(
     Returns a standard local image directory containing ``image.qcow2`` and
     ``manifest.json`` under ``~/.quicksand/cache/pypi/``. Does not mutate the
     active Python environment.
+
+    Args:
+        ref: PyPI image reference, optionally including an index and version.
+        arch: Target guest architecture. Defaults to the host architecture.
+        cache_root: Override the image cache directory.
+        force: Download and extract the wheel even if already cached.
+        index_urls: Package indexes to query instead of the defaults. Cannot
+            be combined with an index in ``ref``.
+        http_client: Optional caller-owned ``httpx.Client``.
+        cancel_event: Set this ``threading.Event`` from another thread to
+            request cancellation. The pull raises ``PullCancelledError``
+            when it observes the request.
     """
     _check_cancelled(cancel_event)
     parsed = parse_pypi_ref(ref)

@@ -29,7 +29,7 @@ If the bundled package isn't installed, Quicksand falls back to system QEMU on `
 
 ## Shared kernel (`quicksand-kernel`)
 
-`quicksand-kernel` (~15 MB platform wheel, installed automatically with `quick-sandbox` or via `pip install quicksand-kernel`) bundles Alpine's `linux-virt` kernel (~10 MB) and an initramfs (~4 MB) containing:
+`quicksand-kernel` (~15 MB platform wheel, installed automatically with `quick-sandbox` or via `pip install quicksand-kernel`) bundles Alpine's `linux-virt` kernel (~10 MB) and an initramfs (~5 MB) containing:
 
 - `quicksand-init` (PID 1 init and on-demand `modprobe` multi-call binary)
 - The static musl guest agent (`quicksand-guest-agent`)

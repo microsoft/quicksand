@@ -43,7 +43,7 @@ def main() -> int:
             "Dockerfile with any FROM. Exports the filesystem unmodified into "
             ".quicksand/images/<name>/ ready for Sandbox(image=<name>) booted with "
             "quicksand-kernel. Without --name, SOURCE must be a Dockerfile and the raw "
-            "qcow2 is written to -o/--output."
+            "qcow2 is written to -o/--output or the image cache."
         ),
     )
     build_parser.add_argument(
@@ -57,7 +57,7 @@ def main() -> int:
     )
     build_parser.add_argument(
         "--platform",
-        help="Docker platform, e.g. linux/amd64 or linux/arm64 (default: host)",
+        help="Docker platform, e.g. linux/amd64 or linux/arm64",
     )
     build_parser.add_argument(
         "--rebuild",
@@ -126,7 +126,7 @@ def cmd_build_image(args: argparse.Namespace) -> int:
 
     With ``--name``, any Docker image or Dockerfile is exported unmodified into
     a local pristine image. Without ``--name``, SOURCE must be a Dockerfile and
-    the raw qcow2 is written to ``-o``/``--output``.
+    the raw qcow2 is written to ``-o``/``--output`` or the image cache.
     """
     if args.name:
         return cmd_build_image_named(args)

@@ -49,7 +49,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     build_parser.add_argument(
         "--platform",
         default=None,
-        help="Docker platform, e.g. linux/amd64 or linux/arm64 (default: host)",
+        help="Docker platform, e.g. linux/amd64 or linux/arm64 (default: resolved image platform)",
     )
     build_parser.add_argument(
         "--rebuild",

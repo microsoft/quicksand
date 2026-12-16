@@ -23,7 +23,7 @@ async with Sandbox(image="python:3.12-slim") as sb:
     print(result.stdout)
 ```
 
-Or run any container straight from your terminal with zero setup:
+Or use `uvx` (included with `uv`) to run a command without adding Quicksand to a project:
 
 ```bash
 uvx quick-sandbox run python:3.12-slim python3 -c "print('hello from a VM')"
