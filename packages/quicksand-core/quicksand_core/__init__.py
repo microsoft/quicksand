@@ -2,7 +2,7 @@
 Quicksand Core provides the VM sandbox implementation that powers the quicksand
 agent harness. Includes save/load, file sharing, and cross-platform support.
 
-For the user-facing package, use `quicksand` instead.
+For the user-facing package, install ``quick-sandbox`` and import ``quicksand``.
 """
 
 import logging

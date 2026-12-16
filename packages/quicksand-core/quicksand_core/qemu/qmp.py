@@ -281,7 +281,7 @@ class QMPClient:
     # ------------------------------------------------------------------
 
     async def query_mice(self) -> list[dict]:
-        """Query the connected mouse devices and current pointer position.
+        """Query the connected mouse devices.
 
         Returns a list of mouse device dicts.  Each dict includes at least
         ``name``, ``absolute`` (whether the device uses absolute coords),

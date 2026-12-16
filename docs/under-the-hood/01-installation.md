@@ -69,10 +69,10 @@ quicksand-qemu is in `_SKIP` — never retagged. Each runner produces exactly on
 
 | Runner | QEMU Binary | Wheel Tag |
 |--------|-------------|-----------|
-| `[linux, x64]` | qemu-system-x86_64 (Linux) | `manylinux_<major>_<minor>_x86_64` |
-| `[linux, arm64]` | qemu-system-aarch64 (Linux) | `manylinux_<major>_<minor>_aarch64` |
-| `[macos, arm64]` | qemu-system-aarch64 (macOS) | `macosx_11_0_arm64` |
-| `[windows, x64]` | qemu-system-x86_64.exe | `win_amd64` |
+| `ubuntu-24.04` | qemu-system-x86_64 (Linux) | `manylinux_<major>_<minor>_x86_64` |
+| `ubuntu-24.04-arm` | qemu-system-aarch64 (Linux) | `manylinux_<major>_<minor>_aarch64` |
+| `macos-15` | qemu-system-aarch64 (macOS) | `macosx_11_0_arm64` |
+| `windows-2025` | qemu-system-x86_64.exe | `win_amd64` |
 | `windows-11-arm` | qemu-system-aarch64.exe | `win_arm64` ¹ |
 
 Linux manylinux versions are derived from versioned symbols in the bundled ELF
@@ -97,8 +97,8 @@ operating systems. Retag runs only on `RETAG_RUNNERS`; these are the two image b
 
 | Runner | Builds | Retag produces |
 |--------|--------|----------------|
-| `[linux, x64]` | `manylinux_2_17_x86_64` | + `macosx_10_13_x86_64`, `win_amd64` |
-| `[linux, arm64]` | `manylinux_2_17_aarch64` | + `macosx_11_0_arm64`, `win_arm64` |
+| `ubuntu-24.04` | `manylinux_2_17_x86_64` | + `macosx_10_13_x86_64`, `win_amd64` |
+| `ubuntu-24.04-arm` | `manylinux_2_17_aarch64` | + `macosx_11_0_arm64`, `win_arm64` |
 
 #### quicksand-qemu: host → pip install
 

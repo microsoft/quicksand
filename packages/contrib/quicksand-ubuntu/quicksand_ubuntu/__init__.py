@@ -36,7 +36,7 @@ class UbuntuSandbox(Sandbox):
             result = await sb.execute("cat /etc/os-release")
 
         async with UbuntuSandbox(network=NetworkPolicy.public(), save="my-env") as sb:
-            await sb.execute("pip install numpy")
+            await sb.execute("apt-get update && apt-get install -y python3-numpy")
     """
 
     def __init__(

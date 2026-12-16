@@ -32,7 +32,7 @@ if sb.image_config and sb.image_config.default_command:
     result = await sb.execute(sb.image_config.default_command)
 ```
 
-`execute()` automatically applies the image's `ENV` variables (merged with any explicit `env=`) and defaults `cwd` to the image's `WORKDIR`. `USER` is recorded rather than applied automatically — pass `user=sb.image_config.user` (or any username, numeric UID, or `user:group` / `uid:gid` pair such as `"1000"` or `"65532:65532"`) to drop privileges.
+`execute()` merges `env=` over the image's `ENV` and defaults `cwd` to the image's `WORKDIR`. The image's `USER` is recorded, not applied automatically. Pass `user=sb.image_config.user` to use it. With `user=` set, the default working directory is the user's home instead.
 
 ## Options
 
@@ -40,10 +40,10 @@ if sb.image_config and sb.image_config.default_command:
 result = await sb.execute(
     "make test",
     timeout=300,               # Max execution time in seconds (default: 30)
-    cwd="/home/user/project",  # Working directory (default: image WORKDIR or "/")
+    cwd="/home/user/project",  # Explicit working directory
     shell="/bin/bash",         # Shell to use for string commands (default: /bin/sh)
     env={"CI": "1"},           # Extra environment variables (merged with image ENV)
-    user="quicksand",          # Optional username, UID, or user:group / uid:gid
+    user="1000:1000",          # Optional username, UID, or user:group / uid:gid
 )
 ```
 
@@ -55,7 +55,7 @@ if result.exit_code != 0:
     print(f"Failed: {result.stderr}")
 ```
 
-An `exit_code` of 0 means success. Anything else is a failure. The command itself never throws an exception on failure. You check `exit_code` instead.
+An `exit_code` of 0 means success. A nonzero command exit is a result, not an exception. If the guest agent or transport reports an error, `exit_code` is `-1`. Exceptions from your output callbacks or input producer still propagate.
 
 ## Streaming output
 
@@ -69,7 +69,7 @@ def on_stderr(chunk: str):
     print(f"[stderr] {chunk}", end="")
 
 result = await sb.execute(
-    "apt install -y python3",
+    "echo starting; sleep 1; echo finished",
     on_stdout=on_stdout,
     on_stderr=on_stderr,
 )
@@ -144,10 +144,12 @@ result = await sb.execute("cat input.txt", user="alice")
 await sb.delete_user("alice")  # Stops the user's processes and removes its home
 ```
 
-User-scoped commands run with that account's UID, GID, supplementary groups, and
-`HOME`, `USER`, and `LOGNAME`. The working directory defaults to the user's home;
-an explicit `cwd` overrides it. `SandboxUser.execute()` accepts the same stdin
-and output-streaming options as `Sandbox.execute()`.
+The guest sets `HOME`, `USER`, and `LOGNAME` after applying `env=`. Names must
+exist in the guest. A numeric UID without a matching account defaults to GID 0
+and `HOME=/`; pass an explicit pair such as `"65532:65532"` to select the GID.
+An explicit group or an unmapped UID clears supplementary groups.
+`SandboxUser.execute()` accepts the same stdin and output-streaming options as
+`Sandbox.execute()`.
 
 Usernames must match `[a-z_][a-z0-9_-]*` and contain at most 32 characters.
 Pass `remove_home=False` to `delete_user()` to keep the home directory. These are
@@ -160,7 +162,7 @@ Commands run in independent shell sessions. There's no persistent shell state be
 ```python
 # Each execute() is a fresh shell — cd doesn't persist
 await sb.execute("cd /tmp")
-result = await sb.execute("pwd")  # still "/" — not /tmp
+result = await sb.execute("pwd")  # back to the default working directory
 
 # Use && to chain commands in one shell session
 result = await sb.execute("cd /tmp && pwd")  # "/tmp"
@@ -171,7 +173,7 @@ result = await sb.execute("pwd", cwd="/tmp")  # "/tmp"
 
 ## Common patterns
 
-**Install packages:**
+**Install packages** (Ubuntu with `network=NetworkPolicy.public()`):
 ```python
 await sb.execute("apt update && apt install -y python3 git curl")
 ```
@@ -191,6 +193,6 @@ installed = result.exit_code == 0
 **Capture JSON output:**
 ```python
 import json
-result = await sb.execute("cat /etc/os-release | jq -R -s '.'")
+result = await sb.execute("""echo '{"status": "ready"}'""")
 data = json.loads(result.stdout)
 ```

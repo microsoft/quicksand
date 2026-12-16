@@ -43,7 +43,7 @@ class _ExecutionMixin(_SandboxProtocol):
         env: dict[str, str] | None = None,
     ) -> ExecuteResult:
         """
-        Execute a shell command inside the sandbox.
+        Run a shell command or an argument list inside the sandbox.
 
         Args:
             command: A shell command line, run as ``<shell> -c <command>``, or
@@ -64,21 +64,18 @@ class _ExecutionMixin(_SandboxProtocol):
             exclusive: If True, the guest agent will reject other requests
                        while this command is running. Used for system commands
                        like sync/fstrim that need exclusive access.
-            user: Optional OS user to run the command as. The command runs
-                  with that user's uid/gid/groups and HOME, defaulting cwd to
-                  the user's home directory. The user must already exist (see
-                  ``create_user``). Prefer obtaining a ``SandboxUser`` via
-                  ``create_user`` and calling ``.execute()`` on it.
+            user: Guest username or numeric UID, optionally followed by a
+                  colon and a group name or GID. Names must exist in the
+                  guest. An unmapped UID defaults to GID 0 and HOME=/.
+                  To create a named account, use ``create_user``.
             stdin: Input bytes, a UTF-8 string, or an async iterable of byte
                    chunks. Iterable exhaustion closes stdin. Input is consumed
                    incrementally and stops when the command exits.
-            env: Extra environment variables for the command. Merged over the
-                 source Docker image's ``ENV`` for images built with
-                 ``quicksand dev build-image``.
+            env: Extra environment variables merged over the image's ``ENV``.
+                 If ``user`` is set, the guest sets HOME, USER, and LOGNAME last.
 
-        Image defaults: for images built from a Docker image, ``cwd`` falls
-        back to the image's ``WORKDIR`` (unless ``user`` is given) and the
-        image's ``ENV`` is applied under any explicit ``env``.
+        With no explicit ``cwd``, the command starts in the selected user's
+        home, or in the image's ``WORKDIR`` if no user is specified.
 
         Returns:
             ExecuteResult with stdout, stderr, and exit_code. If the agent
@@ -86,6 +83,10 @@ class _ExecutionMixin(_SandboxProtocol):
             the result retains the output received so far, appends the error
             to stderr, and has exit_code -1. Exceptions from the input
             producer or output callbacks still propagate.
+
+        Raises:
+            RuntimeError: If the sandbox is not running or the agent is not connected.
+            ValueError: If the argument list is empty.
         """
         if not self.is_running:
             raise RuntimeError("Sandbox is not running")

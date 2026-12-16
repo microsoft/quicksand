@@ -180,7 +180,7 @@ async with UbuntuSandbox() as sb:
 
 ### Save and load
 
-Save the VM's disk state to a directory. Load it later, even on a different machine.
+Save the VM's disk changes to a directory. Load them later on any machine with the same backing image.
 
 ```python
 from quicksand import NetworkPolicy, Sandbox, UbuntuSandbox

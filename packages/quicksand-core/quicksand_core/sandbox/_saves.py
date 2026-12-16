@@ -130,12 +130,12 @@ class _SaveMixin(_SandboxProtocol):
         """Save the sandbox disk state to a directory.
 
         The sandbox keeps running after the save (hot save via QMP). Only disk
-        state is saved — no RAM state is included. The saved directory can be
-        shared and loaded on any machine via ``SandboxConfig(image="save-name")``.
+        state is saved — no RAM state is included. Load the save with
+        ``Sandbox(image="save-name")`` on a machine with the same backing image.
 
         Args:
             name: Save name (e.g. "my-env"). Written to ``<workspace>/<name>/``.
-            workspace: Parent directory for saves. Defaults to ``$CWD/.quicksand/``.
+            workspace: Parent directory for saves. Defaults to ``$CWD/.quicksand/sandboxes/``.
             compress: Compress overlay qcow2 files to reduce save size.
                 Slower but produces smaller saves for distribution.
             delete_checkpoints: If True, delete all active in-session checkpoint

@@ -24,7 +24,7 @@ Traditional VM tools bake a Linux kernel, initramfs, `systemd`/OpenRC, and an ag
 └──────────────────────────────────────────────────────────┘
 ```
 
-At boot, `quicksand-init` mounts `/dev/vda`, stages the static guest agent and on-demand `modprobe` helper into a tmpfs at `/run/quicksand`, pivots into the container rootfs, and runs the agent as a child of PID 1. Because mounts (`mount(2)`), filesystem resize (`EXT4_IOC_RESIZE_FS`), disk sync (`syncfs`), and direct argv execution (`execve`) all run inside the static musl agent, even `scratch` or distroless images work with full sandbox features.
+At boot, `quicksand-init` mounts `/dev/vda`, stages the static guest agent and on-demand `modprobe` helper into a tmpfs at `/run/quicksand`, pivots into the container rootfs, and runs the agent as a child of PID 1. The static musl agent handles mounts (`mount(2)`), filesystem resize (`EXT4_IOC_RESIZE_FS`), disk sync (`sync(2)`), and direct argv execution without relying on tools in the image.
 
 ## OCI Pull & Ext4 Conversion Pipeline
 
@@ -78,7 +78,7 @@ Because this runs under native hardware acceleration (`HVF`/`KVM`/`WHPX`), forma
 │   ├── image.qcow2
 │   ├── manifest.json               # LocalImageManifest + OCI ImageConfig
 │   └── .complete                   # Atomic completion marker
-└── tags/<registry>/<repo>/<tag>    # Last resolved digest for offline fallback
+└── tags/v2/<hash>.json             # Resolved digest keyed by reference and architecture
 ```
 
 - Digest-pinned refs (`@sha256:...`) hit `images/v2/<digest>/` directly with zero network calls (using the cached platform-manifest pointer for multi-arch index digests).
@@ -90,7 +90,7 @@ Implemented in `packages/quicksand-core/quicksand_core/qemu/pypi.py`. For `pypi:
 
 1. For default-index refs (`pypi://<package>[==<version>]`), uses a matching installed `quicksand.images` entry point if present.
 2. Otherwise queries the PEP 503 index — either the inline custom index URL (`https://<host>/<index-path>/`, or `http://` for loopback hosts `localhost`, `127.0.0.1`, `::1`), `QUICKSAND_PYPI_INDEX_URL` when set, or default PyPI + the Quicksand index — preferring platform wheels over `any` stubs.
-3. Verifies the wheel `#sha256=` and manifest `image_sha256`, and rejects qcow2 files with a backing file.
+3. Checks the wheel `#sha256=` and manifest `image_sha256` when provided, and rejects qcow2 files with a backing file.
 4. Extracts to `~/.quicksand/cache/pypi/<package>/<version>/<arch>/` (or `~/.quicksand/cache/pypi/_indexes/<hash>/<package>/<version>/<arch>/` for inline custom indexes so they never collide with PyPI). The virtualenv is never touched.
 
 ## Image Resolution Order
