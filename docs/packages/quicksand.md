@@ -26,7 +26,13 @@ async def main():
 asyncio.run(main())
 ```
 
-No Docker daemon, WSL2, or host setup required.
+To run a command from the terminal without installing Quicksand into your project, use `uvx`:
+
+```bash
+uvx quick-sandbox run python:3.12-slim python3 --version
+```
+
+After installation, `quick-sandbox` and `quicksand` invoke the same [CLI](../user-guide/docker-images.md#running-from-the-terminal-with-uvx).
 
 Or install an offline pre-built base image (`quick-sandbox[alpine]` ~8 MB, or `quick-sandbox[ubuntu]` ~48 MB):
 
@@ -99,5 +105,5 @@ Key components:
 ## Requirements
 
 - Python 3.11+
-- No system dependencies (QEMU and `quicksand-kernel` are bundled)
+- QEMU and `quicksand-kernel` are bundled on [supported platforms](../user-guide/01-installation.md#requirements). Intel Macs need system QEMU.
 - No Docker daemon and no root privileges required for running container images (Docker is only needed for building custom Dockerfiles locally via `quicksand dev build-image`)

@@ -14,19 +14,21 @@ from quicksand_kernel import get_kernel
 k = get_kernel()          # host architecture
 print(k.kernel)           # .../quicksand-arm64.kernel
 print(k.initrd)           # .../quicksand-arm64.initrd
-print(k.version)          # 6.18.55-0-virt
+print(k.version)          # Linux release string
 ```
+
+The wheel contains one architecture. `get_kernel("amd64")` or `get_kernel("arm64")` raises `FileNotFoundError` if that architecture's files are not installed.
 
 ## What is inside
 
 | File | Contents |
 |------|----------|
 | `quicksand-<arch>.kernel` | Alpine's `linux-virt` kernel (`vmlinuz`). About 10 MB. |
-| `quicksand-<arch>.initrd` | gzip newc cpio with `/init`, the guest agent, `/sbin/mke2fs`, and modules. About 4 MB. |
+| `quicksand-<arch>.initrd` | gzip newc cpio with `/init`, the guest agent, `/sbin/mke2fs`, and modules. About 5 MB. |
 | `quicksand-<arch>.version` | The Linux release string. |
 | `licenses/COPYING`, `licenses/COPYING.LGPL`, `licenses/SOURCES.md` | GPL-2.0/LGPL-2.1 license texts and upstream kernel / Alpine aports source URLs. |
 
-- **Boot-critical modules** (`virtio_mmio`, `virtio_pci`, `virtio_console`, `virtio_blk`, `virtio_net`, `ext4`) are listed in `/modules/boot.load` and loaded eagerly by `/init`.
+- **Boot-critical modules** (`virtio_mmio`, `virtio_pci`, `virtio_console`, `virtio_blk`, `virtio_net`, `ext4`) are listed in `/modules/boot.load` and loaded by `/init` unless built into the kernel.
 - **On-demand modules** (`9pnet_virtio`, `9p`, `cifs`, `virtio_gpu`, `virtio_input`, `evdev`, `uinput`, `ehci_pci`, `usbhid`, `hid_generic`, `crypto/*`, `nls/*`) ship with filtered `modules.dep` and `modules.alias` tables and load on demand via `/run/quicksand/modprobe` (a multi-call entry point of `quicksand-init`).
 - **Fast loading & size**: Modules are stored decompressed so `finit_module` loads them without in-kernel decompression. Each complete platform wheel is ~15 MB and publishes directly to PyPI.
 

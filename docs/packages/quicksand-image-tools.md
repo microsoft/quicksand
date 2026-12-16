@@ -45,13 +45,13 @@ Options:
 
 | Flag | Meaning |
 |------|---------|
-| `--platform linux/amd64` | Export the rootfs for a specific architecture (defaults to host). Booting a foreign-arch image requires matching target-arch `quicksand-kernel` artifacts (or copying the resolved directory with `cp -rL` to a matching host). |
+| `--platform linux/amd64` | Select a platform instead of using the architecture Docker resolves. Booting a foreign-arch image requires matching target-arch `quicksand-kernel` artifacts (or copying the resolved directory with `cp -rL` to a matching host). |
 | `--rebuild` | Pull and rebuild even when the cached image ID matches (for example, when a tag has moved). Saves from an earlier build are rejected on restore rather than attached to the new disk. |
 | `--workspace DIR` | Store under `DIR/.quicksand/images/` instead of `~/.quicksand/images/`. Images in `$CWD/.quicksand/images/` take precedence over global ones. |
 
 Any container image works, including Alpine, Ubuntu, Debian, distroless, and `scratch`:
 
-- **Image metadata (`sb.image_config`)**: The manifest records `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, and `CMD` (including `default_command`). `execute()` applies `ENV` and uses `WORKDIR` as the default working directory.
+- **Image metadata (`sb.image_config`)**: The manifest records `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, and `CMD`. `execute()` applies `ENV` and defaults to `WORKDIR` unless you select a user, in which case it defaults to that user's home. An explicit `cwd=` takes precedence.
 - **User switching**: `USER` is recorded rather than applied automatically; pass `user=sb.image_config.user` (username, numeric UID, `user:group`, or `uid:gid`) to `execute()` to drop privileges.
 - **No guest tooling required**: The guest agent in `quicksand-kernel` mounts shares, grows the root filesystem (`disk_size`), and flushes disks (`save()`) via syscalls — no `sudo`, `mount`, or `resize2fs` needed inside the image.
 - **Shell-less images**: Images without `/bin/sh` run commands via argv lists, e.g. `execute(["/usr/bin/python3", "-c", "..."])`.
@@ -107,9 +107,9 @@ Use `build_image()` for a raw qcow2 rather than a named image. Pass `manifest_pa
 
 Convert a Docker image reference or a Dockerfile into a local pristine quicksand image. Also available as `quicksand dev build-image`.
 
-### `quicksand-image-tools build-image <dockerfile> [-o output.qcow2] [--cache-dir dir] [--platform P]`
+### `quicksand-image-tools build-image <dockerfile> [-o output.qcow2] [--cache-dir dir] [--platform P] [--rebuild]`
 
-Raw mode. Build a Dockerfile to a pristine qcow2 file.
+Raw mode. Without `-o`, the qcow2 file is written to the image cache. Use `--rebuild` to bypass a cache hit.
 
 ### `quicksand-image-tools package init <name> [--from IMAGE] [-o DIR]`
 
@@ -167,6 +167,7 @@ Returns the `Path` to the Rust guest-agent and `quicksand-init` crate (`quicksan
 ## Requirements
 
 - Docker must be installed and running to build images (ext4/qcow2 conversion runs inside Docker — no host QEMU required to build or scaffold)
+- Named builds (`--name`) also require `quicksand-kernel`, included with `quick-sandbox[dev]`
 - Host QEMU (bundled in `quick-sandbox`, or system QEMU) is only needed to boot the resulting sandbox
 
 ## License

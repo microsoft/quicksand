@@ -39,7 +39,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
 
 If your image needs background services started on boot (such as Xorg/Xfce4 or Xvfb/Chromium), install an executable script at `/etc/quicksand/boot`. `quicksand-init` runs it in the background after `switch_root` and logs output to `/var/log/quicksand-boot.log`.
 
-OCI `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, and `CMD` from the Dockerfile are captured in `manifest.json` during build and exposed on `sb.image_config`. `ENV` and `WORKDIR` are applied automatically to `execute()` calls, while `USER`, `ENTRYPOINT`, and `CMD` are recorded as metadata (pass `user=sb.image_config.user` explicitly if you want to drop privileges).
+OCI `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, and `CMD` from the Dockerfile are captured in `manifest.json` and exposed on `sb.image_config`. `execute()` applies `ENV` and defaults to `WORKDIR`. To select the image's user, pass `user=sb.image_config.user`; this defaults the working directory to that user's home unless you specify `cwd=`. `ENTRYPOINT` and `CMD` are metadata, not startup commands.
 
 ## Build and test
 

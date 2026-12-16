@@ -4,6 +4,20 @@ All notable changes to the quicksand project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [quick-sandbox v0.16.2, quicksand-core v0.17.2, quicksand-kernel v0.2.2, quicksand-image-tools v0.9.2] - 2026-12-16
+
+### Added
+- **quick-sandbox:** Run `uvx quick-sandbox run python:3.12-slim python3 --version` without installing Docker or adding a project dependency. The existing `quicksand` command remains available (#94).
+- **quick-sandbox:** `run [OPTIONS] IMAGE [COMMAND ...]` executes a command directly without a shell, forwards piped stdin, keeps stdout clean for pipelines, and returns the guest exit code. Pass `-e/--env`, `-w/--workdir`, `-u/--user`, and `--timeout` before the image. Omit the command for an interactive prompt (#94).
+- **quicksand-core:** `Sandbox.execute()` and `SandboxUser.execute()` accept `capture_output=False` to avoid buffering output sent to callbacks. `pull_oci_image()` and `pull_pypi_image()` accept a `cancel_event` to interrupt image pulls (#94).
+
+### Changed
+- **quicksand-kernel, quicksand-image-tools:** The guest agent reports signal exits as 128 plus the signal number. One-shot commands clean up remaining processes in their group on exit. The shared initramfs supplies the update without rebuilding container images (#94).
+
+### Fixed
+- **quicksand-core:** HTTP command streaming preserves Unicode line separators in output (#94).
+- **quicksand-kernel, quicksand-image-tools:** The guest agent drains output queued at exit without waiting indefinitely on pipes held open by background jobs, and stops command process groups on timeout (#94).
+
 ## [quick-sandbox v0.16.1, quicksand-core v0.17.1, quicksand-net v0.1.1, quicksand-smb v0.6.1, quicksand-kernel v0.2.1, quicksand-image-tools v0.9.1, quicksand-alpine v0.12.1, quicksand-ubuntu v0.12.1, quicksand-alpine-desktop v0.11.1, quicksand-ubuntu-desktop v0.11.1, quicksand-agent v0.6.1, quicksand-cua v0.5.1] - 2026-12-15
 
 ### Added

@@ -74,19 +74,20 @@ class _ExecutionMixin(_SandboxProtocol):
                    incrementally and stops when the command exits.
             env: Extra environment variables merged over the image's ``ENV``.
                  If ``user`` is set, the guest sets HOME, USER, and LOGNAME last.
-            capture_output: If False, don't buffer output sent to a callback.
-                            Streams without a callback are still captured, as
-                            are final agent or transport diagnostics.
+            capture_output: If False, don't buffer chunks sent to a callback,
+                            including diagnostics streamed as stderr. Streams
+                            without a callback are still captured.
 
         With no explicit ``cwd``, the command starts in the selected user's
         home, or in the image's ``WORKDIR`` if no user is specified.
 
         Returns:
-            ExecuteResult with stdout, stderr, and exit_code. If the agent
-            or transport reports an error, including while sending stdin,
-            the result retains the captured output so far, appends the error
-            to stderr, and has exit_code -1. Exceptions from the input
-            producer or output callbacks still propagate.
+            ExecuteResult with stdout, stderr, and exit_code. A guest process
+            terminated by a signal returns 128 plus the signal number. An agent
+            or transport error response, including a failed stdin write,
+            retains captured output, adds its message to stderr even with
+            capture_output=False, and sets exit_code to -1. Exceptions from
+            the input producer or output callbacks still propagate.
 
         Raises:
             RuntimeError: If the sandbox is not running or the agent is not connected.

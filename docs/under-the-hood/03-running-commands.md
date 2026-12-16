@@ -83,11 +83,12 @@ data: {"stream": "stdout", "data": "Building dependency tree..."}
 data: {"stream": "exit", "exit_code": 0}
 ```
 
-Callbacks fire for each chunk as it arrives. Both transports retain the output
-received so far if the stream fails, unless `capture_output=False` disables
-buffering for that stream's callback. The host appends any final agent or
-transport diagnostic to `stderr`, calls `on_stderr` once for that diagnostic,
-and returns `exit_code=-1`.
+Callbacks fire for each chunk as it arrives. With `capture_output=False`,
+neither transport accumulates chunks delivered to a callback. This includes
+guest diagnostics sent as stderr frames before an `exit` frame with code `-1`.
+For a separate error response, the host retains captured output, adds the
+message to `stderr`, delivers it once to `on_stderr` if supplied, and returns
+`exit_code=-1`.
 
 ## Incremental stdin
 
@@ -116,6 +117,10 @@ original stream while input is being supplied.
 Cancellation uses HTTP `POST /cancel` or serial method `cancel`, with the same
 `stdin_id`. The agent terminates the execution's process group and releases its
 input and exclusive-command state. Guest timeouts perform the same cleanup.
+On normal exit, stdin-enabled commands also stop remaining processes in the
+group and drain output already queued in the pipes. One-shot CLI commands use
+this mode even without piped input, sending EOF immediately. Interactive
+commands omit `stdin` so background jobs can outlive the command that started them.
 
 ## Guest user identity
 

@@ -55,7 +55,7 @@ if result.exit_code != 0:
     print(f"Failed: {result.stderr}")
 ```
 
-An `exit_code` of 0 means success. A nonzero command exit is a result, not an exception. If the guest agent or transport reports an error, `exit_code` is `-1`. Exceptions from your output callbacks or input producer still propagate.
+An `exit_code` of 0 means success. A nonzero command exit is a result, not an exception. If a signal terminates the guest process, the exit code is 128 plus the signal number. If the guest agent or transport reports an error, `exit_code` is `-1`. Exceptions from your output callbacks or input producer still propagate.
 
 ## Streaming output
 
@@ -82,8 +82,10 @@ message to `stderr`, delivering it once as the last `on_stderr` chunk. You don't
 need to print `result.stderr` again.
 
 For large outputs, set `capture_output=False` to avoid buffering chunks sent
-to callbacks. The result still includes output from streams without a callback
-and any final agent or transport diagnostic.
+to callbacks. For example, supplying only `on_stdout` still captures `stderr`.
+If you supply `on_stderr`, read guest diagnostics such as command timeouts
+from that callback. A separate error response, such as a failed stdin write
+or dropped connection, still contributes its message to `result.stderr`.
 
 ## Streaming stdin
 
@@ -122,8 +124,9 @@ still finish while the HTTP response is being released. Quicksand interrupts it
 on release or at the command deadline, whichever comes first. Wait for `execute()`
 to finish before reusing the input source.
 
-Cancelling the call or reaching its timeout terminates the stdin-enabled command's
-process group. If a stdin request returns an error, Quicksand reports it through
+When you pass `stdin`, the guest agent stops the rest of the command's process
+group when the command exits, times out, or is cancelled. If a stdin request
+returns an error, Quicksand reports it through
 `stderr` and `exit_code` as above and requests cancellation immediately. It doesn't
 retry the write because the command may already have received the bytes.
 

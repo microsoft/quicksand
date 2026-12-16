@@ -30,7 +30,10 @@ asyncio.run(main())
 
 ### Running from the terminal with `uvx`
 
-You can run any container image directly from the terminal without installing anything globally. Both `quick-sandbox` and `quicksand` invoke the same CLI:
+With `uv` installed, use `uvx quick-sandbox run [OPTIONS] IMAGE [COMMAND ...]`.
+Put Quicksand options **before the image**. Everything after the image is the
+guest command and its arguments. If you installed the package, `quick-sandbox`
+and `quicksand` invoke the same CLI.
 
 ```bash
 # Run a one-shot command (clean stdout, exits with the guest exit code)
@@ -43,11 +46,20 @@ uvx quick-sandbox run -v .:/work -w /work -e MODE=ci -u 1000:1000 python:3.12-sl
 echo "hello" | uvx quick-sandbox run alpine:3.23 cat
 uvx quick-sandbox run gcr.io/distroless/python3-debian12 /usr/bin/python3 -c "print(2 + 2)"
 
-# Open an interactive shell when no command is given
+# Open a prompt that runs each line in a fresh /bin/sh
 uvx quick-sandbox run alpine:3.23
 ```
 
-One-shot commands run directly as `argv` (no `/bin/sh` wrapper required), forward piped stdin, keep stdout clean for pipelines, and exit with the guest process's exit code. Sandboxes remain offline by default; pass `--egress public` or `--egress pypi.org` when a command needs network access.
+One-shot commands run directly without a shell. They read piped or redirected
+stdin, keep stdout clean for pipelines, and return the guest process's exit
+code. For shell syntax, pass a shell explicitly, for example
+`uvx quick-sandbox run alpine:3.23 sh -c 'pwd && ls'`.
+
+Omitting the command opens a prompt instead of running the image's `ENTRYPOINT`
+or `CMD`. Both modes support `-e KEY=VALUE` (or `-e KEY` to copy a host variable
+if set), `-w DIR`, `-u USER[:GROUP]`, and `--timeout SECONDS` (default: 86,400
+per command). Guest outbound access is blocked by default. Use `--egress public`
+or `--egress pypi.org` before the image to allow it.
 
 ### Caching and startup speed
 
@@ -85,7 +97,7 @@ Container images do not need a shell, init system, `sudo`, or guest utilities:
       result = await sb.execute(["/usr/bin/python3", "-c", "print(2 + 2)"])
       print(result.stdout)  # 4
   ```
-- **Image metadata (`ENV` and `WORKDIR`)**: OCI `ENV` entries and `WORKDIR` are imported automatically into every `execute()` call and exposed on `sb.image_config`.
+- **Image metadata**: `env=` overrides individual image `ENV` values. Unless you set `cwd=`, commands start in the image's `WORKDIR` or, with `user=`, the selected user's home. The image's `USER` is available on `sb.image_config` but is not applied automatically.
 - **Mounts, disk resize, and saves**: host mounts (`cifs`, plus `9p` on macOS/Linux), disk resizing (`disk_size`), `checkpoint()`, and `save()` work out of the box even without `mount`, `resize2fs`, or other guest utilities.
 
 ### Pre-pulling from the CLI or Python
@@ -109,6 +121,11 @@ print(ref.registry, ref.repository, ref.tag)
 image_dir = pull_oci_image("python:3.12-slim")
 pypi_dir = pull_pypi_image("pypi://quicksand-alpine")
 ```
+
+Both helpers are synchronous. To cancel a pull, pass a `threading.Event` as
+`cancel_event=` and set it from another thread. When the pull observes the
+request, it raises `quicksand_core.qemu.oci.PullCancelledError`, a subclass of
+`RuntimeError`.
 
 ## Build from a Local Dockerfile
 
