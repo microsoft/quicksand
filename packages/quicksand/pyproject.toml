@@ -1,6 +1,6 @@
 [project]
 name = "quick-sandbox"
-version = "0.16.2"
+version = "0.16.3.dev0"
 description = "Run Docker images as Linux VMs with a single Python dependency. No Docker required."
 readme = "README.md"
 requires-python = ">=3.11"
