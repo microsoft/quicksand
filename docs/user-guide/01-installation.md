@@ -39,18 +39,18 @@ quicksand pull pypi://quicksand-alpine
 quicksand pull ghcr.io/microsoft/quicksand/ubuntu-desktop
 ```
 
-That's enough to start using Quicksand:
+`quicksand pull` caches the image without installing a Python package. Use `Sandbox` with the same reference:
 
 ```python
-from quicksand import AlpineSandbox, Sandbox
+from quicksand import Sandbox
 
 # Boot any OCI registry image without Docker
 async with Sandbox(image="python:3.12-slim") as sb:
     result = await sb.execute("python3 --version")
     print(result.stdout)
 
-# Or use an installed pre-built sandbox package
-async with AlpineSandbox() as sb:
+# Or use the PyPI image without the alpine extra
+async with Sandbox(image="pypi://quicksand-alpine") as sb:
     result = await sb.execute("echo hello")
     print(result.stdout)
 ```
@@ -65,7 +65,7 @@ async with AlpineSandbox() as sb:
 
 ### Pre-built Packages
 
-Install any extra via `uv add 'quick-sandbox[<extra>]'` (or comma-separated like `'quick-sandbox[ubuntu,alpine,agent]'`):
+Install any extra via `uv add 'quick-sandbox[<extra>]'`. If you used `quick-sandbox[all]`, replace it with the extras you need, for example `quick-sandbox[ubuntu,alpine,agent]`.
 
 | Extra | Sandbox class | Backing image | Display |
 |-------|---------------|---------------|---------|

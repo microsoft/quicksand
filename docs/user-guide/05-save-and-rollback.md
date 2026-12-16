@@ -30,22 +30,22 @@ You can create multiple checkpoints:
 
 ```python
 await sb.checkpoint("step-1")
-await sb.execute("pip install pandas")
+await sb.execute("touch /tmp/first")
 
 await sb.checkpoint("step-2")
-await sb.execute("pip install sklearn")
+await sb.execute("touch /tmp/second")
 
 # Jump back to any checkpoint
-await sb.revert("step-1")  # pandas is gone, sklearn is gone
+await sb.revert("step-1")  # Both files are gone
 ```
 
 Reverting restores the VM's RAM, disk, and device state completely, including running processes and open local files. The VM continues from the exact point when `checkpoint()` was called.
 
-> **Network state boundary:** `revert()` restores VM RAM and disk only, not host-side `sb.network` rules or active connections — re-apply policy with `await sb.network.update(...)` if you changed it after checkpointing.
+> **Host state is not rolled back.** `revert()` does not undo writes to host mounts or restore host-side network rules or active connections. Re-apply policy with `await sb.network.update(...)` if you changed it after checkpointing.
 
 ## Saves (persist to disk)
 
-A save copies the VM's disk state to a directory on the host. Unlike checkpoints, saves survive across sessions.
+A save copies the VM's disk changes to a directory on the host. Unlike checkpoints, saves survive across sessions. The base image is not copied: restoring a save requires the same backing disk, even on another machine.
 
 **Manual save.** The VM keeps running.
 
@@ -83,7 +83,7 @@ Saves work with all image sources: OCI container images, local built images, and
 ```python
 manifest = await sb.save(
     "my-env",
-    workspace="/custom/path",    # Save location (default: .quicksand/)
+    workspace="/custom/path",    # Parent directory (default: .quicksand/sandboxes/)
     compress=True,               # Compress disk data for smaller saves
     delete_checkpoints=True,     # Delete in-session checkpoints before saving
 )
@@ -124,13 +124,13 @@ for approach in approaches:
     await sb.revert("clean")
 ```
 
-**Progressive saves:**
+**Progressive saves** (Ubuntu with `network=NetworkPolicy.public()`):
 ```python
-await sb.execute("apt install -y build-essential")
+await sb.execute("apt-get update && apt-get install -y build-essential")
 await sb.save("base-tools")
-await sb.execute("apt install -y python3 python3-pip")
+await sb.execute("apt-get install -y python3-venv && python3 -m venv /opt/venv")
 await sb.save("python-env")
-await sb.execute("pip install -r requirements.txt")
+await sb.execute("/opt/venv/bin/pip install -r requirements.txt")
 await sb.save("project-ready")
 ```
 

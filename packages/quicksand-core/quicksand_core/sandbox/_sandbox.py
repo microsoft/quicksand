@@ -146,12 +146,14 @@ class Sandbox(
 
     Manual save (VM keeps running)::
 
-        async with UbuntuSandbox(network=NetworkPolicy.public()) as sb:
-            await sb.execute("apt-get update && apt-get install -y python3")
+        from quicksand_core import Sandbox
+
+        async with Sandbox(image="python:3.12-slim") as sb:
+            await sb.execute("echo hello > /tmp/message")
             await sb.save("my-save")
 
         async with Sandbox(image="my-save") as sb:
-            await sb.execute("python3 --version")
+            result = await sb.execute("cat /tmp/message")
     """
 
     def __init__(

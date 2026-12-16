@@ -65,7 +65,7 @@ sb.execute("ls /")
 
 ## Direct argv execution
 
-When `execute()` receives a `list[str]`, the host sends `argv` instead of a shell command string (gated on the agent's `argv` capability). The static musl guest agent invokes the executable directly via `execvp` semantics without spawning `/bin/sh`, allowing distroless and `scratch` images without a shell to run commands.
+When `execute()` receives a `list[str]`, the host sends it as `argv` with an empty `command` string. The guest agent runs the executable directly without spawning `/bin/sh`, so distroless and `scratch` images can run commands without a shell.
 
 ## Streaming
 
@@ -83,7 +83,10 @@ data: {"stream": "stdout", "data": "Building dependency tree..."}
 data: {"stream": "exit", "exit_code": 0}
 ```
 
-The HTTP connection stays open until the command finishes. Callbacks fire for each chunk as it arrives.
+Callbacks fire for each chunk as it arrives. Both transports retain the output
+received so far if the stream fails. The host appends any final agent or
+transport diagnostic to `stderr`, calls `on_stderr` once for that diagnostic,
+and returns `exit_code=-1`.
 
 ## Incremental stdin
 
@@ -117,8 +120,9 @@ input and exclusive-command state. Guest timeouts perform the same cleanup.
 
 Both execution methods accept an optional `user`. The guest resolves the account
 before launching a command, sets `HOME`, `USER`, and `LOGNAME`, and changes to its
-home unless `cwd` is supplied. Before executing the shell, the child initializes
-supplementary groups and drops its GID and UID. This also applies to commands
+home unless `cwd` is supplied. Before running the program, the child initializes
+supplementary groups (or clears them for an explicit group or unmapped UID)
+and sets its GID and UID. This also applies to commands
 with streaming stdin; input is written to the already user-scoped child pipe.
 
 The authenticated `create_user` and `delete_user` methods (or HTTP endpoints with

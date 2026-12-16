@@ -36,10 +36,10 @@ sb = Sandbox(
     ],
     disk_size="10G",             # Expand disk (default: image size)
     accel="auto",                # Hardware acceleration (default: auto-detect)
-    boot_timeout=None,           # Override boot timeout in seconds (default: auto)
+    boot_timeout=120.0,          # Boot timeout in seconds (omit for platform defaults)
     extra_qemu_args=[],          # Escape hatch for advanced QEMU flags
     save=None,                   # Auto-save VM state under this name on stop
-    workspace=None,              # Base directory for saves/local images (default: CWD)
+    workspace=None,              # Auto-save parent (default: .quicksand/sandboxes/)
 )
 ```
 
@@ -107,11 +107,11 @@ await sb.stop()  # auto-saves if save= was set
 ```python
 sb.is_running       # bool — is the VM running?
 sb.image_config     # ImageConfig | None — container ENV, WORKDIR, ENTRYPOINT, CMD, USER
-sb.accelerator      # Accelerator enum — KVM, HVF, WHPX, or TCG
+sb.accelerator      # Accelerator | None — KVM, HVF, WHPX, or TCG after startup
 sb.vnc_port         # int | None — VNC port for debugging (if display enabled)
 sb.boot_timeout     # float — effective boot timeout in seconds
 sb.boot_timing      # BootTiming | None — per-phase boot timing breakdown
-sb.qemu_command     # list[str] — assembled QEMU command line
+sb.qemu_command     # list[str] | None — QEMU command line after startup
 sb.mounts           # MountController — list(), mount(), unmount() (await or async with)
 sb.port_forwards    # PortForwardsController — list(), add(), remove(), clear()
 sb.network          # NetworkController — policy, update(), egress, ingress, events()

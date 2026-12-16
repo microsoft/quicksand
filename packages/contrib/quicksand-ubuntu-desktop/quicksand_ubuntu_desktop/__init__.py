@@ -31,6 +31,8 @@ class UbuntuDesktopSandbox(Sandbox):
 
     Usage::
 
+        from quicksand import Key, UbuntuDesktopSandbox
+
         async with UbuntuDesktopSandbox() as sb:
             await sb.screenshot("boot.png")
             await sb.type_text("hello")
@@ -59,7 +61,11 @@ class UbuntuDesktopSandbox(Sandbox):
         )
 
     async def wait_for_desktop(self, timeout: float | None = None) -> None:
-        """Wait until the guest Xfce desktop session on :0 is ready."""
+        """Wait for the shipped Xfce session on :0, using the boot timeout by default.
+
+        Startup already waits when the display is enabled. Custom images without
+        the shipped desktop readiness hook skip this check.
+        """
         await self._wait_for_shipped_desktop(
             timeout=timeout,
             check_boot_hook=True,
