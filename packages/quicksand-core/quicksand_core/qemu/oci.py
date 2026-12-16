@@ -2508,8 +2508,8 @@ def pull_oci_image(
 
     The returned directory is a standard Quicksand local image directory
     (``manifest.json`` + ``image.qcow2``) cached under
-    ``~/.quicksand/cache/oci/images/<digest>/`` so subsequent launches and
-    ``save()``/``restore()`` are instant.
+    ``~/.quicksand/cache/oci/images/v2/<digest>/``. Tags are checked against
+    the registry on subsequent pulls. Cached digest pins skip that check.
 
     Args:
         ref: OCI image reference, either schemeless (``"alpine:3.23"``,

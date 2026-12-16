@@ -4,7 +4,7 @@
 
 ## Boot time
 
-Measured with `quicksand benchmark -n 5` on macOS ARM64 (Apple M3 Max, HVF):
+Measured with `quicksand benchmark <image> -n 5` on macOS ARM64 (Apple M3 Max, HVF):
 
 | Image | Boot p50 | Boot p95 |
 |-------|----------|----------|

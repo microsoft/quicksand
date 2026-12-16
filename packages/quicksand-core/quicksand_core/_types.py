@@ -1529,6 +1529,9 @@ class AgentErrorBody:
 
     message: str
     code: int = -1
+    ambiguous: bool = False
+    stdout: str = ""
+    stderr: str = ""
 
 
 @dataclass

@@ -9,7 +9,7 @@ Desktop sandboxes give agents a full graphical Linux environment. This includes 
 Use `UbuntuDesktopSandbox` or `AlpineDesktopSandbox` (from `pip install 'quick-sandbox[ubuntu-desktop]'` or `quick-sandbox[alpine-desktop]`):
 
 ```python
-from quicksand import UbuntuDesktopSandbox
+from quicksand import Sandbox, UbuntuDesktopSandbox
 
 async with UbuntuDesktopSandbox() as sb:
     await sb.screenshot("screen.png")
@@ -25,7 +25,7 @@ async with Sandbox(
     await sb.screenshot("screen.png")
 ```
 
-Both a desktop image and `enable_display=True` are needed (`UbuntuDesktopSandbox` and `AlpineDesktopSandbox` enable `enable_display=True` and `memory="1G"` by default). Headless images don't have a desktop environment installed.
+`UbuntuDesktopSandbox` and `AlpineDesktopSandbox` default to `enable_display=True`, `memory="1G"`, and `cpus=2`. Startup waits for the shipped Xfce desktop to be ready. A headless image does not gain a desktop just by enabling the display.
 
 ## Screenshots
 
@@ -33,7 +33,7 @@ Both a desktop image and `enable_display=True` are needed (`UbuntuDesktopSandbox
 await sb.screenshot("screen.png")
 ```
 
-Captures the current screen as a PNG file on the host. Works regardless of what the guest is doing, even during boot or when the desktop is loading.
+Captures the running VM's display as a PNG file on the host.
 
 ## Keyboard
 
@@ -84,9 +84,11 @@ width, height = await sb.query_display_size()
 # e.g., (1024, 768)
 ```
 
-**Get the current mouse position:**
+**Inspect the mouse device** (not the cursor coordinates):
 ```python
 mouse = await sb.query_mouse_position()
+if mouse:
+    print(mouse["name"], mouse["absolute"])
 ```
 
 **Connect a VNC viewer for debugging:**
@@ -121,7 +123,7 @@ while not done:
         await sb.press_key(*action.keys)
 ```
 
-**Open a URL in the browser:**
+**Open a URL in the browser** (start the sandbox with `network=NetworkPolicy.public()` for internet access):
 ```python
 # Ubuntu desktop (run as desktop user so Firefox matches XAUTHORITY ownership;
 # detach stdio so execute() returns immediately instead of waiting for EOF)

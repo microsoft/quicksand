@@ -44,7 +44,7 @@ class _ExecutionMixin(_SandboxProtocol):
         capture_output: bool = True,
     ) -> ExecuteResult:
         """
-        Execute a shell command inside the sandbox.
+        Run a shell command or an argument list inside the sandbox.
 
         Args:
             command: A shell command line, run as ``<shell> -c <command>``, or
@@ -60,34 +60,37 @@ class _ExecutionMixin(_SandboxProtocol):
                        as it arrives. When provided, the command is executed
                        in streaming mode over the active agent transport.
             on_stderr: Optional callback invoked with each chunk of stderr
-                       as it arrives. When provided, the command is executed
-                       in streaming mode over the active agent transport.
+                       as it arrives, including a final diagnostic if the
+                       guest agent or transport reports an error.
             exclusive: If True, the guest agent will reject other requests
                        while this command is running. Used for system commands
                        like sync/fstrim that need exclusive access.
-            user: Optional OS user to run the command as. The command runs
-                  with that user's uid/gid/groups and HOME, defaulting cwd to
-                  the user's home directory. The user must already exist (see
-                  ``create_user``). Prefer obtaining a ``SandboxUser`` via
-                  ``create_user`` and calling ``.execute()`` on it.
+            user: Guest username or numeric UID, optionally followed by a
+                  colon and a group name or GID. Names must exist in the
+                  guest. An unmapped UID defaults to GID 0 and HOME=/.
+                  To create a named account, use ``create_user``.
             stdin: Input bytes, a UTF-8 string, or an async iterable of byte
                    chunks. Iterable exhaustion closes stdin. Input is consumed
                    incrementally and stops when the command exits.
-            env: Extra environment variables for the command. Merged over the
-                 source Docker image's ``ENV`` for images built with
-                 ``quicksand dev build-image``.
-            capture_output: When False and streaming via ``on_stdout`` /
-                            ``on_stderr``, omit buffering streamed chunks into
-                            the returned ``ExecuteResult`` to keep memory O(1)
-                            for large streams. Transport errors are still
-                            returned in ``ExecuteResult.stderr``.
+            env: Extra environment variables merged over the image's ``ENV``.
+                 If ``user`` is set, the guest sets HOME, USER, and LOGNAME last.
+            capture_output: If False, don't buffer output sent to a callback.
+                            Streams without a callback are still captured, as
+                            are final agent or transport diagnostics.
 
-        Image defaults: for images built from a Docker image, ``cwd`` falls
-        back to the image's ``WORKDIR`` (unless ``user`` is given) and the
-        image's ``ENV`` is applied under any explicit ``env``.
+        With no explicit ``cwd``, the command starts in the selected user's
+        home, or in the image's ``WORKDIR`` if no user is specified.
 
         Returns:
-            ExecuteResult with stdout, stderr, and exit_code.
+            ExecuteResult with stdout, stderr, and exit_code. If the agent
+            or transport reports an error, including while sending stdin,
+            the result retains the captured output so far, appends the error
+            to stderr, and has exit_code -1. Exceptions from the input
+            producer or output callbacks still propagate.
+
+        Raises:
+            RuntimeError: If the sandbox is not running or the agent is not connected.
+            ValueError: If the argument list is empty.
         """
         if not self.is_running:
             raise RuntimeError("Sandbox is not running")
@@ -158,7 +161,11 @@ class _ExecutionMixin(_SandboxProtocol):
 
         if "error" in response:
             error = AgentErrorBody(**response["error"])
-            return ExecuteResult(stdout="", stderr=error.message, exit_code=-1)
+            if on_stderr is not None and error.message:
+                on_stderr(error.message)
+            return ExecuteResult(
+                stdout=error.stdout, stderr=error.stderr + error.message, exit_code=-1
+            )
 
         result = ExecuteResponseResult(**response["result"])
         return ExecuteResult(stdout=result.stdout, stderr=result.stderr, exit_code=result.exit_code)

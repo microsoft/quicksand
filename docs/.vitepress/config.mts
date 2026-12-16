@@ -4,7 +4,7 @@ import { withMermaid } from 'vitepress-plugin-mermaid'
 export default withMermaid(
   defineConfig({
     title: 'Quicksand',
-    description: 'Run any Docker container from Python in a hardware-isolated Linux VM, without requiring Docker.',
+    description: 'Run Docker images as Linux VMs with a single Python dependency. No Docker required.',
     base: '/quicksand/',
 
     themeConfig: {
@@ -22,6 +22,7 @@ export default withMermaid(
             { text: 'Desktop Control', link: '/user-guide/06-desktop-control' },
             { text: 'Network and Isolation', link: '/user-guide/07-network-and-isolation' },
             { text: 'Performance', link: '/user-guide/08-performance' },
+            { text: 'Sandboxing an AI Agent', link: '/user-guide/09-sandboxing-an-agent' },
           ],
         },
         {
@@ -84,6 +85,7 @@ export default withMermaid(
               { text: 'Desktop Control', link: '/user-guide/06-desktop-control' },
               { text: 'Network and Isolation', link: '/user-guide/07-network-and-isolation' },
               { text: 'Performance', link: '/user-guide/08-performance' },
+              { text: 'Sandboxing an AI Agent', link: '/user-guide/09-sandboxing-an-agent' },
             ],
           },
         ],

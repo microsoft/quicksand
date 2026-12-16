@@ -30,6 +30,15 @@ pip install 'quick-sandbox[dev]'
 **For desktop examples:**
 Install the desktop wrapper (`pip install 'quick-sandbox[ubuntu-desktop]'`) or let `Sandbox(image="ghcr.io/microsoft/quicksand/ubuntu-desktop")` pull directly from GHCR.
 
+**For the AI agent example:**
+Use `quicksand-core` 0.17.1 or newer to stream agent and transport errors.
+Command output goes to the model provider, including output from read-only workspaces.
+
+```bash
+pip install --upgrade quick-sandbox openai
+export OPENAI_API_KEY="sk-..."
+```
+
 ## Examples
 
 | File | Description | Requires |
@@ -44,6 +53,7 @@ Install the desktop wrapper (`pip install 'quick-sandbox[ubuntu-desktop]'`) or l
 | `error_handling.py` | Exit codes, stderr, timeouts | qemu + ubuntu |
 | `custom_image.py` | Use a custom image from Dockerfile | qemu + dev (Docker) |
 | `gui_input.py` | Desktop GUI automation (keyboard, mouse) | qemu (pulls `ghcr.io/microsoft/quicksand/ubuntu-desktop`) |
+| `ai_agent.py` | Sandboxed AI agent using the OpenAI Responses API | qemu + `openai` (`OPENAI_API_KEY`, pulls `python:3.12-slim`) |
 
 ## Running
 

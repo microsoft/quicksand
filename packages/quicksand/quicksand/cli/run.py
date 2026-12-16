@@ -6,7 +6,6 @@ import argparse
 import asyncio
 import contextlib
 import errno
-import hashlib
 import io
 import logging
 import math
@@ -28,7 +27,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO, TextIO
 if TYPE_CHECKING:
     from typing import Literal
 
-    from quicksand_core._types import Forward, NetworkPolicy, NetworkRule
+    from quicksand_core._types import ExecuteResult, Forward, NetworkPolicy, NetworkRule
 
 GLOBAL_SAVES_DIR = Path.home() / ".quicksand" / "sandboxes"
 _STDIN_CHUNK_SIZE = 65536
@@ -1465,29 +1464,39 @@ def _write_output(
             signal.signal(signal.SIGINT, prev_int)
 
 
-def _emit_unstreamed_stderr(
-    result_stderr: str,
-    *,
-    exit_code: int,
-    saw_stderr: bool,
-    streamed_digest: bytes,
-    ended_with_newline: bool,
-    sigterm: _SigtermState | None = None,
-) -> None:
-    """Write *result_stderr* if it was not already streamed to ``sys.stderr``."""
-    if not result_stderr:
-        return
-    if saw_stderr:
-        if exit_code >= 0:
-            return
-        result_digest = hashlib.sha256(result_stderr.encode("utf-8", errors="replace")).digest()
-        if result_digest == streamed_digest:
-            return
-        if not ended_with_newline:
-            _write_output(sys.stderr, "\n", sigterm=sigterm)
-    _write_output(sys.stderr, result_stderr, sigterm=sigterm)
-    if not result_stderr.endswith("\n"):
-        _write_output(sys.stderr, "\n", sigterm=sigterm)
+class _CommandOutput:
+    """Stream a command's output without replaying diagnostics or joining the next prompt."""
+
+    def __init__(self, sigterm: _SigtermState | None) -> None:
+        self._sigterm = sigterm
+        self._last_stderr = ""
+        self._unterminated: TextIO | None = None
+
+    def _write(self, stream: TextIO, chunk: str) -> None:
+        if chunk:
+            _write_output(stream, chunk, sigterm=self._sigterm)
+            self._unterminated = None if chunk.endswith("\n") else stream
+
+    def stdout(self, chunk: str) -> None:
+        self._write(sys.stdout, chunk)
+
+    def stderr(self, chunk: str) -> None:
+        if chunk:
+            self._last_stderr = chunk
+        self._write(sys.stderr, chunk)
+
+    def finish(self, result: ExecuteResult, *, interactive: bool) -> None:
+        # With capture_output=False the returned error is the final diagnostic,
+        # not the concatenation of all earlier stderr chunks.
+        if result.stderr and (result.exit_code < 0 or not self._last_stderr):
+            if result.stderr != self._last_stderr:
+                if self._last_stderr and not self._last_stderr.endswith("\n"):
+                    self.stderr("\n")
+                self.stderr(result.stderr)
+            if not result.stderr.endswith("\n"):
+                self.stderr("\n")
+        if interactive and self._unterminated is not None:
+            _write_output(self._unterminated, "\n", sigterm=self._sigterm)
 
 
 def _is_interactive_tty_pair() -> bool:
@@ -1550,21 +1559,7 @@ async def _run_command(
         # and piped-stdin runs) instead of hanging until --timeout.
         stdin = b""
 
-    saw_stderr = False
-    ended_with_newline = True
-    stderr_hash = hashlib.sha256()
-
-    def _on_stdout(chunk: str) -> None:
-        _write_output(sys.stdout, chunk, sigterm=sigterm)
-
-    def _on_stderr(chunk: str) -> None:
-        nonlocal saw_stderr, ended_with_newline
-        if chunk:
-            saw_stderr = True
-            ended_with_newline = chunk.endswith("\n")
-            stderr_hash.update(chunk.encode("utf-8", errors="replace"))
-        _write_output(sys.stderr, chunk, sigterm=sigterm)
-
+    output = _CommandOutput(sigterm)
     try:
         result = await sb.execute(
             command,
@@ -1573,18 +1568,11 @@ async def _run_command(
             user=user,
             env=env,
             stdin=stdin,
-            on_stdout=_on_stdout,
-            on_stderr=_on_stderr,
+            on_stdout=output.stdout,
+            on_stderr=output.stderr,
             capture_output=False,
         )
-        _emit_unstreamed_stderr(
-            result.stderr,
-            exit_code=result.exit_code,
-            saw_stderr=saw_stderr,
-            streamed_digest=stderr_hash.digest(),
-            ended_with_newline=ended_with_newline,
-            sigterm=sigterm,
-        )
+        output.finish(result, interactive=False)
     except BrokenPipeError:
         return _BROKEN_PIPE_EXIT_CODE
     return result.exit_code if result.exit_code >= 0 else 1
@@ -1604,21 +1592,7 @@ async def _run_interactive_command(
 
     Returns False if the output pipe closed (BrokenPipeError).
     """
-    saw_stderr = False
-    ended_with_newline = True
-    stderr_hash = hashlib.sha256()
-
-    def _on_stdout(chunk: str) -> None:
-        _write_output(sys.stdout, chunk, sigterm=sigterm)
-
-    def _on_stderr(chunk: str) -> None:
-        nonlocal saw_stderr, ended_with_newline
-        if chunk:
-            saw_stderr = True
-            ended_with_newline = chunk.endswith("\n")
-            stderr_hash.update(chunk.encode("utf-8", errors="replace"))
-        _write_output(sys.stderr, chunk, sigterm=sigterm)
-
+    output = _CommandOutput(sigterm)
     try:
         result = await sb.execute(
             command,
@@ -1626,18 +1600,11 @@ async def _run_interactive_command(
             cwd=cwd,
             user=user,
             env=env,
-            on_stdout=_on_stdout,
-            on_stderr=_on_stderr,
+            on_stdout=output.stdout,
+            on_stderr=output.stderr,
             capture_output=False,
         )
-        _emit_unstreamed_stderr(
-            result.stderr,
-            exit_code=result.exit_code,
-            saw_stderr=saw_stderr,
-            streamed_digest=stderr_hash.digest(),
-            ended_with_newline=ended_with_newline,
-            sigterm=sigterm,
-        )
+        output.finish(result, interactive=True)
     except BrokenPipeError:
         return False
     return True

@@ -4,7 +4,7 @@ layout: home
 hero:
   name: Quicksand
   # text: Full Linux VMs from Python
-  tagline: <span>Run any Docker container from Python, without requiring Docker on your users' machines. Add quick-sandbox as a Python dependency to boot hardware-isolated Linux VMs on macOS, Windows, and Linux with no Docker daemon, WSL2, root privileges, or cloud account to set up.</span>
+  tagline: <span>Run Docker images as Linux VMs with a single Python dependency. No Docker required.</span>
   actions:
     - theme: brand
       text: Get Started
@@ -17,8 +17,8 @@ hero:
       link: /under-the-hood/
 
 features:
-  - title: 📦 Run Any Container
-    details: Boot any Docker or OCI image, even distroless, in a real VM. No Docker daemon, no root privileges.
+  - title: 📦 Run Docker & OCI Images
+    details: Boot unmodified images, even distroless ones, as Linux VMs on macOS, Windows, and Linux. No root privileges required.
     link: /user-guide/docker-images
   - title: ⚡ Run Commands
     details: Execute shell or direct argv commands inside a VM and get stdout, stderr, and exit code back.

@@ -68,7 +68,7 @@ On first launch, Quicksand pulls the matching `linux/amd64` or `linux/arm64` var
 | `pypi://my-index.example.com/simple/my-img==1.0.0` | Custom PEP 503 index (HTTPS by default; HTTP for loopback) |
 
 ::: tip Offline and deterministic runs
-Pinning a platform manifest digest (`alpine@sha256:...`) skips registry checks completely once the image is in `~/.quicksand/cache/oci/`. For tag or multi-arch index references, if the registry cannot be reached, Quicksand falls back to the last cached digest. Version-pinned `pypi://...==x.y.z` refs also boot offline once cached.
+Pinning a manifest digest (`alpine@sha256:...`) skips registry checks once the image is cached for that platform. This also works for a multi-arch index digest once its platform-specific mapping is cached. Tags check the registry and fall back to the last cached digest on network errors. Version-pinned `pypi://...==x.y.z` refs also boot offline once cached.
 :::
 
 ### Private registries

@@ -27,11 +27,7 @@ DEFAULT_CACHE_DIR = Path.home() / ".cache/quicksand/images"
 
 
 def get_agent_source_dir() -> Path:
-    """Get the path to the Rust agent source directory.
-
-    This is used by image packages to set up symlinks for multi-stage
-    Docker builds that compile the Rust agent.
-    """
+    """Return the Rust guest agent and init sources used to build ``quicksand-kernel``."""
     if not AGENT_SOURCE_DIR.exists():
         raise RuntimeError(f"Agent source directory not found at {AGENT_SOURCE_DIR}")
     return AGENT_SOURCE_DIR
@@ -990,21 +986,30 @@ def build_image(
         output_path: Where to save the resulting qcow2 image.
                     If None, saves to cache directory with a hash-based name.
         cache_dir: Directory for cached images. Defaults to ~/.cache/quicksand/images/
-        force: Rebuild the image, pull parent images, and bypass Docker's layer cache.
-               Also enabled by QUICKSAND_REBUILD_IMAGES=1.
+        force: Rebuild the qcow2 even on a cache hit. Also enabled by
+               ``QUICKSAND_REBUILD_IMAGES=1``.
         log: Optional logger for progress output.
         platform: Docker platform for the build (e.g. ``linux/amd64``).
-                  Defaults to the host platform.
+                  Defaults to ``DOCKER_DEFAULT_PLATFORM`` or the host platform.
         pull: Whether to pass ``--pull`` to ``docker build`` (defaults to *force*).
-        manifest_path: Optional path to write OCI config metadata (``{"config": ...}``).
+        no_cache: Whether to pass ``--no-cache`` to Docker. Defaults to true for
+            forced builds, forwarded Python indexes, or Dockerfiles using
+            ``id=python_indexes``. Does not force a qcow2 rebuild.
+        manifest_path: Optional path for the architecture, OCI config, and disk SHA-256.
         extra_context_files: Optional mapping of relative paths to file bytes staged
-            into a temporary build context alongside ``dockerfile.parent``.
+            in a temporary copy of the Dockerfile's build context.
+        forward_python_indexes: Forward host Python index settings as a BuildKit
+            secret named ``python_indexes``.
+        min_fs_size_mb: Minimum ext4 filesystem size in MiB, with a 1 GiB floor.
+        snapshot_dir: Also stage the disk and any requested manifest in this
+            separate directory while holding the output lock.
 
     Returns:
         Path to the built qcow2 image.
 
     Raises:
         RuntimeError: If Docker is not available or build fails.
+        ValueError: If output, manifest, or snapshot paths conflict.
     """
     import json
 

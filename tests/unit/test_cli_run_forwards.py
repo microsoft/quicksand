@@ -1212,11 +1212,14 @@ def test_run_command_broken_pipe_subprocess_has_no_traceback():
         proc.stderr.close()
 
 
-def test_run_command_prints_transport_error_after_streamed_stderr(capsys):
+@pytest.mark.parametrize("stream_error", [False, True])
+def test_run_command_prints_transport_error_after_streamed_stderr(capsys, stream_error):
     class FailingTransportSandbox:
         async def execute(self, command, *, on_stderr=None, **kwargs):
             if on_stderr:
-                on_stderr("partial warning")
+                on_stderr("partial warning\n" if stream_error else "partial warning")
+                if stream_error:
+                    on_stderr("agent connection reset")
             return ExecuteResult(stdout="", stderr="agent connection reset", exit_code=-1)
 
     rc = asyncio.run(_run_command(FailingTransportSandbox(), ["run"], stdin=None))
@@ -2315,3 +2318,24 @@ def test_win_pipe_writer_interrupt_during_queue_put_marks_stalled_and_cancels(
     finally:
         real_put(None)
         writer._thread.join(timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_interactive_shell_streams_stderr_once(monkeypatch, capsys):
+    commands = iter(["printf hello", "sleep 60", "exit"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(commands))
+
+    class _FakeSandbox:
+        async def execute(self, command, *, on_stdout, on_stderr, **kwargs):
+            if command == "printf hello":
+                on_stdout("hello")
+                return ExecuteResult(stdout="", stderr="", exit_code=0)
+            on_stderr("warning\n")
+            on_stderr("Stream timed out after 35s")
+            return ExecuteResult(stdout="", stderr="Stream timed out after 35s", exit_code=-1)
+
+    await _run_interactive_shell(_FakeSandbox())
+
+    captured = capsys.readouterr()
+    assert captured.out == "$ hello\n$ $ "
+    assert captured.err == "warning\nStream timed out after 35s\n"

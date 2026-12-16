@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           clean: true
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv run poe ${{ matrix.task }}
   rust-guest-agent:
     runs-on: ubuntu-latest
@@ -54,7 +54,7 @@ jobs:
         with:
           go-version-file: packages/quicksand-net/go.mod
           cache-dependency-path: packages/quicksand-net/go.sum
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.13"
       - name: Check go.mod / go.sum tidiness
@@ -223,7 +223,7 @@ jobs:
         with:
           go-version-file: packages/quicksand-net/go.mod
           cache-dependency-path: packages/quicksand-net/go.sum
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.13"
       - name: Configure KVM access and unprivileged loopback port 80

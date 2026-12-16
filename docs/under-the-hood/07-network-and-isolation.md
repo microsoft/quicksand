@@ -103,7 +103,7 @@ UbuntuSandbox(
 
 Port wiring (`Forward`) and inbound filtering (`Ingress`) are decoupled:
 
-- **Listeners (`Forward`)**: Each `Forward(Host, Guest)` opens a TCP or UDP host listener managed by `quicksand-net` (including ephemeral `Host(0)`). IPv4 binds (`0.0.0.0`, `127.0.0.1`) use `tcp4`/`udp4` and IPv6 binds (`::`, `::1`) use `tcp6`/`udp6` (`IPV6_V6ONLY`), so `0.0.0.0` and `::` can coexist on the same port. Runtime forwards are managed via `sb.port_forwards.{add, list, remove, clear}` (`await` or `async with`).
+- **Listeners (`Forward`)**: Each `Forward(Host, Guest)` opens a TCP or UDP host listener managed by `quicksand-net` (including ephemeral `Host(0)`). IPv4 binds (`0.0.0.0`, `127.0.0.1`) use `tcp4`/`udp4` and IPv6 binds (`::`, `::1`) use `tcp6`/`udp6` (`IPV6_V6ONLY`), so `0.0.0.0` and `::` can coexist on the same port. Use `await` with `sb.port_forwards.add()`, `list()`, `remove()`, and `clear()`. Only `add()` also supports `async with` for a temporary forward.
 - **Filtering (`Ingress`)**: Rules evaluate top-to-bottom by source CIDR, guest port, and protocol; unmatched callers on declared forwards are allowed unless a trailing `Ingress.deny(...)` rejects them (binding non-loopback `0.0.0.0` without `Ingress` rules logs a warning). Policy updates immediately revoke disallowed active connections.
 
 ## Guest forwarding

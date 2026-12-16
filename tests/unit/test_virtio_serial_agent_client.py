@@ -10,9 +10,10 @@ import socket
 import struct
 import sys
 from collections.abc import Awaitable, Callable
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
+from quicksand_core import Sandbox
 from quicksand_core._types import QuicksandGuestAgentMethod
 from quicksand_core.host.virtio_serial_agent_client import VirtioSerialAgentClient
 
@@ -181,6 +182,14 @@ async def _connected_client(agent: FakeAgent) -> VirtioSerialAgentClient:
     with _patch_connect(agent.client_sock):
         await client.connect(timeout=5.0)
     return client
+
+
+def _running_sandbox(client: VirtioSerialAgentClient) -> Sandbox:
+    sb = Sandbox(image="alpine")
+    sb._is_running = True
+    sb._process_manager = MagicMock(is_running=True)
+    sb._agent_client = client
+    return sb
 
 
 # ---------------------------------------------------------------------------
@@ -358,6 +367,127 @@ async def test_stream_request_accumulates_multi_frame_output() -> None:
     ]
 
 
+@pytest.mark.parametrize("capture_output", [True, False])
+async def test_execute_preserves_output_before_stream_error(capture_output):
+    async def handler(msg):
+        return [
+            {"id": msg["id"], "stream": "stdout", "data": "working\n"},
+            {"id": msg["id"], "stream": "stderr", "data": "warning\n"},
+            {"id": msg["id"], "error": {"message": "connection closed"}},
+        ]
+
+    stdout: list[str] = []
+    stderr: list[str] = []
+    async with FakeAgent(handler) as agent:
+        client = await _connected_client(agent)
+        try:
+            sb = _running_sandbox(client)
+            result = await sb.execute(
+                "test",
+                on_stdout=stdout.append,
+                on_stderr=stderr.append,
+                capture_output=capture_output,
+            )
+        finally:
+            await client.close()
+
+    assert result.exit_code == -1
+    assert stdout == ["working\n"]
+    assert stderr == ["warning\n", "connection closed"]
+    assert result.stdout == ("".join(stdout) if capture_output else "")
+    assert result.stderr == ("".join(stderr) if capture_output else "connection closed")
+
+
+async def test_stderr_callback_timeout_is_not_a_stream_timeout():
+    async def handler(msg):
+        return [
+            {"id": msg["id"], "stream": "stderr", "data": "warning\n"},
+            {"id": msg["id"], "stream": "exit", "exit_code": 0},
+        ]
+
+    chunks = []
+
+    def fail(chunk):
+        chunks.append(chunk)
+        raise TimeoutError("sink timed out")
+
+    async with FakeAgent(handler) as agent:
+        client = await _connected_client(agent)
+        try:
+            sb = _running_sandbox(client)
+            with pytest.raises(TimeoutError, match="sink timed out"):
+                await sb.execute("test", on_stderr=fail)
+        finally:
+            await client.close()
+    assert chunks == ["warning\n"]
+
+
+async def test_execute_disconnect_during_stdin_ack_returns_output():
+    async def handler(msg):
+        if msg["method"] == "stdin":
+            await agent.disconnect_all()
+            return []
+        return [
+            {"id": msg["id"], "stream": "ready"},
+            {"id": msg["id"], "stream": "stdout", "data": "prompt>"},
+            {"id": msg["id"], "stream": "stderr", "data": "warning\n"},
+        ]
+
+    stderr: list[str] = []
+    async with FakeAgent(handler, capabilities=["stdin_streaming"]) as agent:
+        client = await _connected_client(agent)
+        try:
+            sb = _running_sandbox(client)
+            result = await sb.execute("cat", stdin=b"once", on_stderr=stderr.append)
+            assert not client._pending
+            assert not client._pending_streams
+        finally:
+            await client.close()
+
+    assert result.exit_code == -1
+    assert result.stdout == "prompt>"
+    assert len(stderr) == 2
+    assert stderr[0] == "warning\n"
+    assert "Connection error" in stderr[1]
+    assert result.stderr == "".join(stderr)
+
+
+@pytest.mark.parametrize("ack_position", [0, 1, 2])
+async def test_stdin_write_error_delivered_once_across_both_channels(ack_position):
+    message = "Failed to write stdin: I/O error"
+    execution_id = None
+
+    async def handler(msg):
+        nonlocal execution_id
+        if msg["method"] == "execute_stream":
+            execution_id = msg["id"]
+            return [
+                {"id": execution_id, "stream": "ready"},
+                {"id": execution_id, "stream": "stderr", "data": "warning\n"},
+            ]
+        if msg["method"] == "cancel":
+            return [{"id": msg["id"], "result": {"cancelled": False}}]
+        frames: list[dict] = [
+            {"id": execution_id, "stream": "stderr", "data": message},
+            {"id": execution_id, "stream": "exit", "exit_code": -1},
+        ]
+        frames.insert(ack_position, {"id": msg["id"], "error": {"message": message}})
+        return frames
+
+    stderr: list[str] = []
+    async with FakeAgent(handler, capabilities=["stdin_streaming"]) as agent:
+        client = await _connected_client(agent)
+        try:
+            sb = _running_sandbox(client)
+            result = await sb.execute("cat", stdin=b"once", on_stderr=stderr.append)
+        finally:
+            await client.close()
+
+    assert result.exit_code == -1
+    assert stderr == ["warning\n", message]
+    assert result.stderr == "".join(stderr)
+
+
 async def test_legacy_agent_rejects_stdin_without_consuming_it():
     produced = []
 
@@ -478,6 +608,7 @@ async def test_cancel_during_stdin_ack_cleans_up_pending_requests():
         try:
             yield b"first"
         finally:
+            await asyncio.sleep(0.35)
             closed.set()
 
     async def handler(msg):
@@ -570,6 +701,6 @@ async def test_stream_capture_output_false_skips_buffering_but_preserves_errors(
                 on_stderr=err.append,
                 capture_output=False,
             )
-            assert err_res == {"error": {"message": "agent boom"}}
+            assert err_res == {"error": {"message": "agent boom", "stdout": "", "stderr": ""}}
         finally:
             await client.close()

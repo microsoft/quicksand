@@ -99,7 +99,7 @@ async def main():
 asyncio.run(main())
 ```
 
-`build_image(dockerfile, output_path=None, *, manifest_path=None)` is the lower-level call that builds any standard Dockerfile to a raw pristine qcow2 (and writes an OCI `manifest.json` when `manifest_path` is provided).
+Use `build_image()` for a raw qcow2 rather than a named image. Pass `manifest_path` to write a separate manifest.
 
 ## CLI Reference
 
@@ -130,24 +130,29 @@ Build a local pristine image from a Docker reference or Dockerfile path.
 
 Returns the `Path` to the image directory.
 
-### `build_image(dockerfile, output_path=None, cache_dir=None, force=False, log=None, *, platform=None, pull=None, no_cache=None, manifest_path=None, extra_context_files=None, forward_python_indexes=False, min_fs_size_mb=None)`
+### `build_image(dockerfile, output_path=None, cache_dir=None, force=False, log=None, *, platform=None, pull=None, no_cache=None, manifest_path=None, extra_context_files=None, forward_python_indexes=False, min_fs_size_mb=None, snapshot_dir=None)`
 
 Build a pristine VM image from a standard Dockerfile.
 
 - `dockerfile`: Path to a Dockerfile
 - `output_path`: Where to save the qcow2 image (default: cached by hash)
 - `cache_dir`: Cache directory (default: `~/.cache/quicksand/images/`)
-- `force`: Rebuild and bypass Docker's layer cache
+- `force`: Rebuild the qcow2 even on a cache hit (also enabled by `QUICKSAND_REBUILD_IMAGES=1`)
 - `log`: Optional logger for progress output
-- `platform`: Docker platform such as `linux/amd64`
+- `platform`: Docker platform such as `linux/amd64` (defaults to `DOCKER_DEFAULT_PLATFORM` or the host platform)
 - `pull`: Whether to pass `--pull` to `docker build` (defaults to `force`)
 - `no_cache`: Whether to pass `--no-cache` to `docker build` (defaults to `True` when `force` or `forward_python_indexes` is set, or when the Dockerfile mounts the `python_indexes` secret)
-- `manifest_path`: Optional path to write `manifest.json` with image `arch` and OCI `config`
+- `manifest_path`: Optional path to write `manifest.json` with `arch`, OCI `config`, and `image_sha256`
 - `extra_context_files`: Optional mapping of relative paths to bytes injected into the staged build context
 - `forward_python_indexes`: Forward host `PIP_*`/`UV_*` index env vars via a BuildKit secret (`id=python_indexes`)
-- `min_fs_size_mb`: Optional minimum ext4 rootfs size in MB
+- `min_fs_size_mb`: Minimum ext4 rootfs size in MiB, with a 1 GiB floor
+- `snapshot_dir`: Also stage the disk and any requested manifest in a separate directory while holding the output lock
 
 Returns the `Path` to the built qcow2 image.
+
+### `scaffold(name, *, base_image="ubuntu:24.04", output_dir=None)`
+
+Create a starter image package and return its directory (default: `./<name>`). The destination must be empty or not yet exist.
 
 ### `get_agent_source_dir()`
 

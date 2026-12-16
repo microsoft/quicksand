@@ -40,7 +40,7 @@ Every image — OCI container images, local builds, and shipped rootfs packages 
 
 ### Windows ARM64 and interpreter architecture
 
-quicksand-qemu 0.5.12 packages are single-architecture wheels: `win_amd64` contains x86_64
+quicksand-qemu 0.6.0 packages are single-architecture wheels: `win_amd64` contains x86_64
 executables and `win_arm64` contains ARM64 executables, directly in `bin/`.
 Windows ARM64 can run x86_64 Python through emulation, which affects wheel selection:
 
@@ -63,22 +63,22 @@ architecture. That is backward compatibility, not the layout of the current rele
 
 ### Platform wheel matrix
 
-#### quicksand-qemu: build runners → wheels
+#### quicksand-qemu 0.6.0: build runners → wheels
 
 quicksand-qemu is in `_SKIP` — never retagged. Each runner produces exactly one wheel.
 
 | Runner | QEMU Binary | Wheel Tag |
 |--------|-------------|-----------|
-| `[linux, x64]` | qemu-system-x86_64 (Linux) | `manylinux_<major>_<minor>_x86_64` |
-| `[linux, arm64]` | qemu-system-aarch64 (Linux) | `manylinux_<major>_<minor>_aarch64` |
-| `[macos, arm64]` | qemu-system-aarch64 (macOS) | `macosx_11_0_arm64` |
-| `[windows, x64]` | qemu-system-x86_64.exe | `win_amd64` |
+| `ubuntu-24.04` | qemu-system-x86_64 (Linux) | `manylinux_<major>_<minor>_x86_64` |
+| `ubuntu-24.04-arm` | qemu-system-aarch64 (Linux) | `manylinux_<major>_<minor>_aarch64` |
+| `macos-15` | qemu-system-aarch64 (macOS) | `macosx_10_13_universal2` |
+| `windows-2025` | qemu-system-x86_64.exe | `win_amd64` |
 | `windows-11-arm` | qemu-system-aarch64.exe | `win_arm64` ¹ |
 
 Linux manylinux versions are derived from versioned symbols in the bundled ELF
 binaries and libraries. They are not fixed at glibc 2.17; pip selects a wheel
 compatible with the host's glibc version.
-The published quicksand-qemu 0.5.12 Linux wheels require glibc 2.38 or newer.
+The published quicksand-qemu 0.6.0 Linux wheels require glibc 2.38 or newer.
 On older systems, use a compatible system QEMU instead.
 
 With quicksand-build-tools 0.6.0, custom Linux build hooks must pass the bundled
@@ -97,8 +97,8 @@ operating systems. Retag runs only on `RETAG_RUNNERS`; these are the two image b
 
 | Runner | Builds | Retag produces |
 |--------|--------|----------------|
-| `[linux, x64]` | `manylinux_2_17_x86_64` | + `macosx_10_13_x86_64`, `win_amd64` |
-| `[linux, arm64]` | `manylinux_2_17_aarch64` | + `macosx_11_0_arm64`, `win_arm64` |
+| `ubuntu-24.04` | `manylinux_2_17_x86_64` | + `macosx_10_13_x86_64`, `win_amd64` |
+| `ubuntu-24.04-arm` | `manylinux_2_17_aarch64` | + `macosx_11_0_arm64`, `win_arm64` |
 
 #### quicksand-qemu: host → pip install
 
@@ -106,16 +106,16 @@ operating systems. Retag runs only on `RETAG_RUNNERS`; these are the two image b
 |---------|----------|-------------|-----------|------------------|----------|
 | Linux | x86_64 | x86_64 | compatible `manylinux_*_x86_64` | qemu-system-x86_64 | KVM ✅ |
 | Linux | arm64 | arm64 | compatible `manylinux_*_aarch64` | qemu-system-aarch64 | KVM ✅ |
-| macOS Intel | x86_64 | x86_64 | — (no wheel) | system QEMU (Homebrew) | HVF ✅ |
-| macOS Apple Silicon | arm64 | arm64 | `macosx_11_0_arm64` | qemu-system-aarch64 | HVF ✅ |
-| macOS Rosetta | arm64 | x86_64 | — (no wheel) | system QEMU (Homebrew) | TCG ❌ |
+| macOS Intel | x86_64 | x86_64 | — (skipped by marker) | system QEMU (Homebrew) | HVF ✅ |
+| macOS Apple Silicon | arm64 | arm64 | `macosx_10_13_universal2` | qemu-system-aarch64 | HVF ✅ |
+| macOS Rosetta | arm64 | x86_64 | — (skipped by marker) | system QEMU (Homebrew) | TCG ❌ |
 | Windows | x86_64 | x86_64 | `win_amd64` | qemu-system-x86_64 | WHPX ✅ |
 | Windows | arm64 | x86_64 (emulated) | `win_amd64` | architecture mismatch; use native Python | — |
 | Windows | arm64 | arm64 (native) | `win_arm64` | qemu-system-aarch64 | WHPX ✅ |
 
 **Notes:**
 
-- **No macOS x86_64 QEMU wheel** — Intel macOS has no `quicksand-qemu` wheel and falls back to system QEMU 7.2+ (for example via Homebrew).
+- **macOS QEMU is ARM64 only.** Despite the `universal2` tag, the 0.6.0 wheel contains only an ARM64 QEMU executable. `quick-sandbox` skips it on Intel macOS; use system QEMU 7.2+ (for example via Homebrew).
 - **`quicksand-net` wheels** — published for Linux (`x86_64`, `aarch64` — `manylinux_2_17` + `musllinux_1_1`), macOS (`macosx_13_0_universal2` covering Apple Silicon, Intel, and Rosetta on macOS 13.0+, matching Go 1.27), and Windows (`AMD64`, `ARM64`). Unsupported CPU architectures skip `quicksand-net` via PEP 508 markers; source builds require Go 1.27.3 (or Go 1.21+ with `GOTOOLCHAIN=auto`).
 - **Rosetta Python** — rare; gets no bundled QEMU wheel and falls back to system QEMU with software emulation (TCG).
 - **Acceleration** — requires support in both the host and QEMU build; the table lists the preferred accelerator, not a guarantee on every host.

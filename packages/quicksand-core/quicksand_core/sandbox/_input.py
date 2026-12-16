@@ -194,10 +194,10 @@ class _InputMixin(_SandboxProtocol):
                 Path(tmp_path).unlink()
 
     async def query_mouse_position(self) -> dict | None:
-        """Return information about the current mouse device and position.
+        """Return mouse device information, not cursor coordinates.
 
-        Returns the dict for the currently-active mouse device from QMP
-        ``query-mice``, or ``None`` if no mouse device is found.  The dict
+        Returns the active device from QMP ``query-mice``, falling back to
+        the first device, or ``None`` if no mouse device is found. The dict
         includes at least ``name``, ``absolute``, and ``current``.
 
         Requires ``enable_display=True``.

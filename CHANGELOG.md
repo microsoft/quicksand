@@ -4,6 +4,24 @@ All notable changes to the quicksand project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [quick-sandbox v0.16.1, quicksand-core v0.17.1, quicksand-net v0.1.1, quicksand-smb v0.6.1, quicksand-kernel v0.2.1, quicksand-image-tools v0.9.1, quicksand-alpine v0.12.1, quicksand-ubuntu v0.12.1, quicksand-alpine-desktop v0.11.1, quicksand-ubuntu-desktop v0.11.1, quicksand-agent v0.6.1, quicksand-cua v0.5.1] - 2026-12-15
+
+### Added
+- **quick-sandbox:** A [sandboxed AI agent guide](docs/user-guide/09-sandboxing-an-agent.md) and [runnable example](examples/ai_agent.py) use the OpenAI Responses API on the host and stream command output from a disposable VM with outbound access denied by default (#93).
+
+### Changed
+- **quick-sandbox:** Requires `quicksand-core>=0.17.1,<0.18.0` so the interactive shell receives the final error diagnostic (#95).
+- **Image packages:** Clarified which Alpine and Ubuntu images ship in wheels, how the desktop, agent, and browser environments are pulled from GHCR, and how to use the desktop input APIs (#91).
+- **quicksand-image-tools, quicksand-kernel, quicksand-net, quicksand-smb:** Updated documentation for image builds, kernel boot and conversion, network binary lookup, and platform-specific file sharing. No runtime changes in these or the six image packages (#91).
+
+### Removed
+- **quick-sandbox:** The `all` extra was removed (#92). Replace `quick-sandbox[all]` with the extras you use, such as `quick-sandbox[ubuntu,agent]`. For all six environments and the image tools, use `quick-sandbox[alpine,ubuntu,alpine-desktop,ubuntu-desktop,agent,cua,dev]`.
+
+### Fixed
+- **quicksand-core:** If the guest agent or transport reports an error, `execute()` retains output received so far, appends the diagnostic to `stderr`, delivers it once to `on_stderr`, and returns `exit_code=-1` (#95).
+- **quicksand-core:** Failed stdin writes now report the error and request cancellation without retrying the write. Stream cleanup bounds pending reads and preserves exceptions from input producers and output callbacks (#95).
+- **quick-sandbox:** The interactive shell no longer repeats stderr on failure or places the next prompt on the same line as unterminated output (#95).
+
 ## [quick-sandbox v0.16.0, quicksand-core v0.17.0, quicksand-net v0.1.0, quicksand-smb v0.6.0, quicksand-qemu v0.6.0, quicksand-kernel v0.2.0, quicksand-image-tools v0.9.0, quicksand-alpine v0.12.0, quicksand-ubuntu v0.12.0, quicksand-alpine-desktop v0.11.0, quicksand-ubuntu-desktop v0.11.0, quicksand-agent v0.6.0, quicksand-cua v0.5.0] - 2026-12-07
 
 Host-enforced network egress/ingress policy via the new `quicksand-net` userspace network stack, multi-arch GHCR OCI publishing for >100 MB images, symmetric contrib image packages, unambiguous `Sandbox(image=)` resolution, `quicksand pull`, and inline custom PEP 503 `pypi://` indexes.
