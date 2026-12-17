@@ -4,6 +4,20 @@ All notable changes to the quicksand project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [quick-sandbox v0.17.0, quicksand-core v0.18.0, quicksand-image-tools v0.9.3, quicksand-kernel v0.2.3, quicksand-alpine v0.12.2, quicksand-ubuntu v0.12.2, quicksand-alpine-desktop v0.11.2, quicksand-ubuntu-desktop v0.11.2, quicksand-agent v0.6.2, quicksand-cua v0.5.2] - 2026-12-17
+
+### Added
+- **quick-sandbox, quicksand-core:** Choose when to pull images with `quicksand run --pull=missing|always|never` or `Sandbox(..., pull=PullPolicy.Missing)`. The default checks local builds and cached images first. `PullPolicy.Always` checks the remote source and `PullPolicy.Never` requires a local copy.
+- **quicksand-core:** Restore a named save with `Sandbox.load("my-env")` or a directory with `Sandbox.load("./my-env")`.
+
+### Changed
+- **quick-sandbox, quicksand-core:** Bare image names no longer search the working directory or select saves. Replace `Sandbox(image="my-env")` with `Sandbox.load("my-env")` for a named save. Explicit paths still work with `image=` and `quicksand run ./my-env`.
+- **quick-sandbox, quicksand-core, quicksand-image-tools:** Managed images, saves and caches share `QUICKSAND_HOME` (default `~/.quicksand`). `quicksand clean` only removes recognized managed data. `quicksand dev build-image --workspace` shows the explicit path to launch the build.
+- **quicksand-kernel and the six image packages:** Added support for `quicksand-core` 0.18.x while retaining the previously supported core versions.
+
+### Fixed
+- **quicksand-core:** Restores check that the backing image matches the saved disk. Host mounts cannot overlap `QUICKSAND_HOME`, even when read-only, and a writable mount cannot cover a read-only mount.
+
 ## [quick-sandbox v0.16.3, quicksand-core v0.17.3] - 2026-12-17
 
 ### Fixed

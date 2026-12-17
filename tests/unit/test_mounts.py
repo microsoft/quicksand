@@ -121,7 +121,7 @@ class TestMountShares:
     @pytest.mark.asyncio
     @patch("quicksand_core.sandbox._mounts.create_smb_server")
     @patch("quicksand_core.sandbox._mounts.asyncio.sleep", new_callable=AsyncMock)
-    async def test_mounts_single_share(self, mock_sleep, mock_create_server):
+    async def test_mounts_single_share(self, mock_sleep, mock_create_server, tmp_path):
         """Test mounting a single share via CIFS."""
         calls: list[tuple] = []
 
@@ -135,11 +135,11 @@ class TestMountShares:
         mock_server.supports_byte_range_locks = False
         mock_create_server.return_value = mock_server
 
-        mounts = [Mount(host="/host/data", guest="/mnt/data")]
+        mounts = [Mount(host=tmp_path, guest="/mnt/data")]
         sb = _MockSandbox(mock_send, mounts)
         await sb._mount_shares()
 
-        mock_server.add_share.assert_called_once_with("/host/data", False)
+        mock_server.add_share.assert_called_once_with(str(tmp_path.resolve()), False)
         assert len(calls) == 1
         method, params = calls[0]
         assert method == QuicksandGuestAgentMethod.MOUNT
@@ -152,7 +152,7 @@ class TestMountShares:
     @pytest.mark.asyncio
     @patch("quicksand_core.sandbox._mounts.create_smb_server")
     @patch("quicksand_core.sandbox._mounts.asyncio.sleep", new_callable=AsyncMock)
-    async def test_mounts_readonly_share(self, mock_sleep, mock_create_server):
+    async def test_mounts_readonly_share(self, mock_sleep, mock_create_server, tmp_path):
         """Test mounting a readonly share via CIFS."""
         calls: list[tuple] = []
 
@@ -165,11 +165,11 @@ class TestMountShares:
         mock_server.credentials = ("guest", "")
         mock_create_server.return_value = mock_server
 
-        mounts = [Mount(host="/host/data", guest="/mnt/data", readonly=True)]
+        mounts = [Mount(host=tmp_path, guest="/mnt/data", readonly=True)]
         sb = _MockSandbox(mock_send, mounts)
         await sb._mount_shares()
 
-        mock_server.add_share.assert_called_once_with("/host/data", True)
+        mock_server.add_share.assert_called_once_with(str(tmp_path.resolve()), True)
         assert calls[0][1]["readonly"] is True
 
     @pytest.mark.asyncio
@@ -277,7 +277,7 @@ class TestDynamicMount:
 
     @pytest.mark.asyncio
     @patch("quicksand_core.sandbox._mounts.create_smb_server")
-    async def test_mount_returns_handle(self, mock_create_server):
+    async def test_mount_returns_handle(self, mock_create_server, tmp_path):
         """Test that mount() returns a MountHandle."""
         calls: list[tuple] = []
 
@@ -292,10 +292,10 @@ class TestDynamicMount:
         mock_create_server.return_value = mock_server
 
         sb = _MockSandbox(mock_send)
-        handle = await sb.mount("/host/data", "/mnt/data")
+        handle = await sb.mount(tmp_path, "/mnt/data")
 
         assert isinstance(handle, MountHandle)
-        assert handle.host == "/host/data"
+        assert handle.host == str(tmp_path.resolve())
         assert handle.guest == "/mnt/data"
         assert handle.readonly is False
         assert handle in sb.active_mounts
@@ -582,7 +582,7 @@ class TestMountValidation:
             with pytest.raises(ValueError) as exc_info:
                 SandboxConfig(image="ubuntu", mounts=[m])
             msg = str(exc_info.value)
-            assert str(host_path) in msg
+            assert repr(str(host_path)) in msg
             assert "/mnt/x" in msg
             assert str(qs_home.resolve()) in msg
             assert "QUICKSAND_HOME=" in msg
