@@ -21,7 +21,6 @@ import time
 import weakref
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, TextIO
 
 if TYPE_CHECKING:
@@ -29,7 +28,6 @@ if TYPE_CHECKING:
 
     from quicksand_core._types import ExecuteResult, Forward, NetworkPolicy, NetworkRule
 
-GLOBAL_SAVES_DIR = Path.home() / ".quicksand" / "sandboxes"
 _STDIN_CHUNK_SIZE = 65536
 _CLI_DEFAULT_TIMEOUT = 86400.0  # 24h ceiling so CLI commands aren't cut off at 30s
 _CLI_MAX_TIMEOUT = 31_536_000.0  # 1 year ceiling; keeps guest Duration/Instant safe
@@ -72,11 +70,14 @@ def register(subparsers: argparse._SubParsersAction) -> None:
 
 def _add_arguments(parser: argparse.ArgumentParser) -> None:
     """Add run command arguments to the parser."""
+    from quicksand_core import PullPolicy
+
     parser.add_argument(
         "image",
         metavar="IMAGE",
-        help="Image to boot: OCI ref (python:3.12-slim, oci://..., docker://...), "
-        "PyPI image (pypi://quicksand-alpine), local image, save name, or path",
+        help="Managed build name, OCI reference (python:3.12-slim, oci://ubuntu, docker://...), "
+        "PyPI image (pypi://quicksand-alpine), or explicit path to an image or save. "
+        "Bare names never select saves.",
     )
     parser.add_argument(
         "command_args",
@@ -84,6 +85,15 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="COMMAND",
         help="Optional command and arguments to run instead of an interactive shell "
         "(run options must precede IMAGE)",
+    )
+    parser.add_argument(
+        "--pull",
+        type=PullPolicy,
+        choices=list(PullPolicy),
+        default=PullPolicy.Missing,
+        help="missing: prefer local builds and cached images (default); "
+        "always: skip local builds and check the registry or index; "
+        "never: require a local copy. Explicit paths stay local.",
     )
     parser.add_argument(
         "--arch",
@@ -95,7 +105,8 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         "-o",
         "--output",
         metavar="NAME_OR_PATH",
-        help="Save sandbox state on exit (name or path)",
+        help="Save disk state on exit under $QUICKSAND_HOME/sandboxes/ (default "
+        "~/.quicksand/sandboxes/) or at an explicit path such as ./my-save",
     )
     parser.add_argument(
         "--memory",
@@ -113,7 +124,7 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         "--mount",
         action="append",
         metavar="HOST:GUEST",
-        help="Mount host directory into sandbox (can be repeated)",
+        help="Mount a host directory (repeatable). The host path must not overlap QUICKSAND_HOME.",
     )
     parser.add_argument(
         "-e",
@@ -259,38 +270,6 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         return ns, extras
 
     parser.parse_known_args = _parse_known_args  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
-
-
-def _resolve_save_name(name: str) -> Path | None:
-    """Resolve a save name to an existing save directory.
-
-    Precedence:
-    1. Literal path (if contains /)
-    2. Directory in project-local sandboxes
-    3. Directory in user-global sandboxes
-
-    Returns None if not found.
-    """
-    if "/" in name or "\\" in name:
-        p = Path(name)
-        return p if p.exists() else None
-
-    for base_dir in [Path.cwd() / ".quicksand" / "sandboxes", GLOBAL_SAVES_DIR]:
-        candidate = base_dir / name
-        if candidate.exists():
-            return candidate
-
-    return None
-
-
-def _save_output_path(name: str) -> Path:
-    """Resolve an output save name to a path (for writing).
-
-    Literal paths are used as-is. Plain names go to ~/.quicksand/sandboxes/<name>/.
-    """
-    if "/" in name or "\\" in name:
-        return Path(name)
-    return GLOBAL_SAVES_DIR / name
 
 
 def _parse_forward(spec: str, *, guest_to_host: bool) -> Forward:
@@ -907,8 +886,13 @@ def _abort_cli_log_handlers() -> None:
 
 def cmd(args: argparse.Namespace) -> int:
     """Run a command or interactive shell in a sandbox."""
+    from quicksand_core.qemu.image_resolver import ImageNotCachedError
+
     try:
         return asyncio.run(_cmd_async(args))
+    except ImageNotCachedError as exc:
+        _safe_print(f"Error: {exc}", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         _abort_cli_log_handlers()
         _write_best_effort("\nInterrupted.\n", sys.stderr)
@@ -1013,6 +997,7 @@ async def _cmd_async(args: argparse.Namespace) -> int:
 
     # Common config kwargs
     config_kwargs: dict = {
+        "pull": args.pull,
         "memory": args.memory,
         "cpus": args.cpus,
         "mounts": mounts,
@@ -1029,13 +1014,17 @@ async def _cmd_async(args: argparse.Namespace) -> int:
     if args.arch is not None:
         config_kwargs["arch"] = args.arch
 
-    # Unified image resolution: base name, save name, packaged image, or path
     image = args.image
     if getattr(args, "_command_explicit", False):
         command_args = list(args.command_args or [])
     else:
         command_args = _normalize_command_args(args.command_args)
-    sb = Sandbox(image=image, **config_kwargs)
+
+    try:
+        sb = Sandbox(image=image, **config_kwargs)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
 
     started = False
     sigterm = _SigtermState()

@@ -78,6 +78,13 @@ Mount("/host/data", "/mnt/data", readonly=True)
 handle = await sb.mounts.mount("/host/data", "/mnt/data", readonly=True)
 ```
 
+## Mount validation rules
+
+Quicksand resolves host paths, including symlinks, before checking boot-time CIFS and 9p mounts and dynamic CIFS mounts. These rules apply even to read-only mounts:
+
+- **No overlap with `QUICKSAND_HOME`**: you cannot mount `QUICKSAND_HOME` (default `~/.quicksand`), a directory inside it, or a directory that contains it. To share your entire home directory, set `QUICKSAND_HOME` to a directory outside the mount before launching Quicksand.
+- **No contradictory nested permissions**: mounting a parent directory writable (`readonly=False`) alongside a read-only (`readonly=True`) child (or mounting the same host directory both writable and read-only) is rejected. Mounting a read-only parent alongside a writable child is allowed.
+
 ## Getting files out without mounts
 
 If you just need to read a small file from the guest, `execute()` works:

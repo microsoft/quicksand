@@ -41,12 +41,13 @@ asyncio.run(main())
 ## Features
 
 - **Zero-Docker OCI booting**: Pulls OCI images over HTTPS, merges layers in Python, and builds an ext4 rootfs via `quicksand-kernel`
-- **PyPI image packages (`pypi://`)**: Boot published image wheels on demand, cached under `~/.quicksand/cache/pypi/`
+- **PyPI image packages (`pypi://`)**: Boot installed or cached image wheels, or download them on demand
+- **Pull policies**: `PullPolicy.Missing` (default) prefers local builds and cached images under `QUICKSAND_HOME` (default `~/.quicksand`). Pass `pull=PullPolicy.Always` to check the remote source or `pull=PullPolicy.Never` to require a local copy
 - **Real VM isolation**: Hypervisor-level isolation on Linux (KVM), macOS (HVF), and Windows (WHPX)
 - **Streaming commands**: Incremental stdin/stdout with backpressure, EOF, and cancellation, plus direct argv execution for shell-less/distroless images
 - **Guest users**: Create and delete OS accounts inside one VM and run commands per user
-- **Save and checkpoint**: Save VM disk state to a directory or checkpoint/revert running sandboxes
-- **File sharing**: Mount host directories at boot or at runtime.
+- **Save and checkpoint**: Resume a named disk save with `Sandbox.load("my-env")` or a directory with `Sandbox.load("./my-env")`. Use checkpoints to revert a running VM
+- **File sharing**: Mount host directories at boot or at runtime. Host paths must not overlap `QUICKSAND_HOME`, even for read-only mounts
 - **Networking**: Default-deny firewall (`NetworkPolicy`), live rule updates, and bidirectional port forwarding
 - **Performance optimizations**: `io_uring` disk AIO on Linux and IOThreads across all platforms
 

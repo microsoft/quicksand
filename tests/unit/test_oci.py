@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import httpx
 import pytest
-from quicksand_core._types import FilePatterns
+from quicksand_core._types import FilePatterns, PullPolicy
 from quicksand_core.qemu.image_resolver import ImageResolver
 from quicksand_core.qemu.oci import (
     _OciRegistryClient,
@@ -356,9 +356,11 @@ class TestOciRegistryClientAndPull:
                 "docker://reg.example/org/app:v1",
                 arch="arm64",
                 cache_root=cache_root,
+                policy=PullPolicy.Missing,
                 http_client=mock_client,
                 scheme="https",
             )
+            assert manifest_requests == 1
             assert mkfs_calls == 1
             mkfs_calls_after_first = mkfs_calls
             assert seen_cdn_auth_headers == [None]
@@ -381,6 +383,7 @@ class TestOciRegistryClientAndPull:
             )
             assert image_dir2 == image_dir
             assert mkfs_calls == mkfs_calls_after_first
+            assert manifest_requests == 2
 
             # Digest-pinned pull hits cache with ZERO HTTP requests!
             def fail_handler(request: httpx.Request) -> httpx.Response:
@@ -396,6 +399,43 @@ class TestOciRegistryClientAndPull:
             )
             assert image_dir3 == image_dir
 
+            index_digest = f"sha256:{hashlib.sha256(index_bytes).hexdigest()}"
+            for policy in (PullPolicy.Missing, PullPolicy.Never):
+                for ref in ("oci://reg.example/org/app:v1", f"reg.example/org/app@{index_digest}"):
+                    assert (
+                        pull_oci_image(
+                            ref,
+                            arch="arm64",
+                            policy=policy,
+                            cache_root=cache_root,
+                            http_client=offline_client,
+                        )
+                        == image_dir
+                    )
+            for ref in ("reg.example/org/app:v1", "reg.example/org/app:absent"):
+                with pytest.raises(RuntimeError, match=r"linux/amd64 .*pull=never"):
+                    pull_oci_image(
+                        ref,
+                        arch="amd64",
+                        policy=PullPolicy.Never,
+                        cache_root=cache_root,
+                        http_client=offline_client,
+                    )
+
+            # A mandatory refresh checks the tag without rebuilding an unchanged disk.
+            assert (
+                pull_oci_image(
+                    "reg.example/org/app:v1",
+                    arch="arm64",
+                    policy=PullPolicy.Always,
+                    cache_root=cache_root,
+                    http_client=mock_client,
+                )
+                == image_dir
+            )
+            assert manifest_requests == 3
+            assert mkfs_calls == 1
+
             # Tag pull when registry is unreachable falls back to cached tag pointer!
             def network_error(request: httpx.Request) -> httpx.Response:
                 raise httpx.ConnectError("offline", request=request)
@@ -409,6 +449,15 @@ class TestOciRegistryClientAndPull:
                 scheme="https",
             )
             assert image_dir4 == image_dir
+            for ref in ("reg.example/org/app:v1", f"reg.example/org/app@{arm_digest}"):
+                with pytest.raises(RuntimeError, match="Failed to fetch OCI manifest"):
+                    pull_oci_image(
+                        ref,
+                        arch="arm64",
+                        policy=PullPolicy.Always,
+                        cache_root=cache_root,
+                        http_client=err_client,
+                    )
 
             # HTTP 403/404 denials do NOT silently fall back to the cached tag pointer.
             def denied_handler(request: httpx.Request) -> httpx.Response:
@@ -632,7 +681,9 @@ class TestOciRegistryClientAndPull:
             ),
         ):
             resolved = ImageResolver().resolve("docker://alpine:3.23", arch="arm64")
-        mock_pull.assert_called_once_with("docker://alpine:3.23", arch="arm64")
+        mock_pull.assert_called_once_with(
+            "docker://alpine:3.23", arch="arm64", policy=PullPolicy.Missing, cancel_event=None
+        )
         assert resolved.local_dir == fake_dir
         assert resolved.chain == [fake_dir / FilePatterns.LOCAL_IMAGE_QCOW2]
 

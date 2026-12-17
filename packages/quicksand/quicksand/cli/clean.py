@@ -4,8 +4,7 @@ Programmatic API::
 
     from quicksand.cli.clean import clean
 
-    clean()                # remove local .quicksand/
-    clean(global_=True)    # also remove ~/.quicksand/
+    clean()                # remove managed images, saves and caches
 """
 
 from __future__ import annotations
@@ -15,8 +14,8 @@ import os
 import shutil
 from pathlib import Path
 
-LOCAL_DIR = Path.cwd() / ".quicksand"
-GLOBAL_DIR = Path.home() / ".quicksand"
+from quicksand_core._paths import raw_quicksand_home
+from quicksand_core._types import FilePatterns
 
 
 def _dir_size(path: Path) -> int:
@@ -60,22 +59,40 @@ def _remove(path: Path) -> None:
     print(f"  Removed {path} ({_fmt_size(size)})")
 
 
+def _check_store_dirs(*paths: Path) -> None:
+    for path in paths:
+        if _is_symlink_or_junction(path):
+            raise ValueError(f"Refusing to clean through symlinked store directory: {path}")
+
+
 def clean(*, global_: bool = False) -> None:
-    """Remove quicksand data directories.
+    """Remove managed images, saves and caches under ``QUICKSAND_HOME``.
 
     Args:
-        global_: If True, also remove ``~/.quicksand/``.
+        global_: Accepted for backwards compatibility; only the managed store
+            is cleaned.
 
     Examples::
 
         from quicksand.cli.clean import clean
 
         clean()
-        clean(global_=True)
     """
-    _remove(LOCAL_DIR)
-    if global_:
-        _remove(GLOBAL_DIR)
+    from quicksand_core.qemu.image_resolver import _is_save_dir, is_local_image_dir
+
+    root = raw_quicksand_home()
+    images = root / FilePatterns.LOCAL_IMAGES_DIR
+    saves = root / FilePatterns.SAVES_DIR
+    cache = root / "cache"
+    _check_store_dirs(root, images, saves, cache, cache / "oci", cache / "pypi")
+    # QUICKSAND_HOME can point at an existing user directory, not just ~/.quicksand.
+    for base, is_managed in ((images, is_local_image_dir), (saves, _is_save_dir)):
+        if base.is_dir():
+            for entry in base.iterdir():
+                if not entry.name.startswith(".") and is_managed(entry):
+                    _remove_named(entry, base)
+    _remove(cache / "oci")
+    _remove(cache / "pypi")
 
 
 def _validate_clean_name(name: str) -> str:
@@ -97,8 +114,6 @@ def _validate_clean_name(name: str) -> str:
 
 def _is_managed_entry(entry: Path, sub: str) -> bool:
     """True when *entry* is a symlink or a valid quicksand image/save directory."""
-    from quicksand_core._types import FilePatterns
-
     if entry.is_symlink():
         return True
     if not entry.is_dir():
@@ -149,7 +164,7 @@ def _remove_named(entry: Path, base: Path) -> None:
                     continue
             if not still_referenced:
                 size = _dir_size(owned_gen)
-                shutil.rmtree(owned_gen, ignore_errors=True)
+                shutil.rmtree(owned_gen)
                 print(f"  Removed {entry} ({_fmt_size(size)})")
                 return
         print(f"  Removed symlink {entry}")
@@ -158,39 +173,28 @@ def _remove_named(entry: Path, base: Path) -> None:
 
 
 def clean_named(name: str, *, global_: bool = False, all_: bool = False) -> bool:
-    """Remove the local image or save called *name*.
+    """Remove the local image or save called *name* under ``QUICKSAND_HOME``.
 
-    Searches the workspace ``.quicksand/`` and ``~/.quicksand/`` (or only
-    ``~/.quicksand/`` when *global_* is True) under both ``images/`` and
-    ``sandboxes/``. If multiple targets match and *all_* is False, raises
-    ``ValueError`` listing the matching paths rather than silently deleting
-    more than one copy. Returns True if anything was removed.
+    Searches ``images/`` and ``sandboxes/`` under ``$QUICKSAND_HOME`` (default
+    ``~/.quicksand/``). If both an image and a save match and *all_* is False,
+    raises ``ValueError`` listing the matching paths rather than silently
+    deleting both. Returns True if anything was removed.
     """
-    from quicksand_core._types import FilePatterns
-
     _validate_clean_name(name)
 
-    roots = (GLOBAL_DIR,) if global_ else (LOCAL_DIR, GLOBAL_DIR)
+    root = raw_quicksand_home()
+    stores = (root / FilePatterns.LOCAL_IMAGES_DIR, root / FilePatterns.SAVES_DIR)
+    _check_store_dirs(root, *stores)
     matches: list[tuple[Path, Path]] = []
-    seen: set[Path] = set()
-    for root in roots:
-        if _is_symlink_or_junction(root):
-            raise ValueError(f"Refusing to clean through symlinked store directory: {root}")
-        for sub in (FilePatterns.LOCAL_IMAGES_DIR, FilePatterns.SAVES_DIR):
-            parent = root / sub
-            if _is_symlink_or_junction(parent):
-                raise ValueError(f"Refusing to clean through symlinked store directory: {parent}")
-            if not parent.is_dir():
-                continue
-            base = parent.resolve()
-            entry = base / name
-            if entry.parent != base or entry in seen:
-                continue
-            if _is_managed_entry(entry, sub) and (
-                _is_symlink_or_junction(entry) or entry.resolve().parent == base
-            ):
-                matches.append((entry, base))
-                seen.add(entry)
+    for parent in stores:
+        if not parent.is_dir():
+            continue
+        base = parent.resolve()
+        entry = base / name
+        if _is_managed_entry(entry, parent.name) and (
+            _is_symlink_or_junction(entry) or entry.resolve().parent == base
+        ):
+            matches.append((entry, base))
 
     if not matches:
         return False
@@ -198,7 +202,7 @@ def clean_named(name: str, *, global_: bool = False, all_: bool = False) -> bool
         listed = "\n".join(f"  - {entry}" for entry, _ in matches)
         raise ValueError(
             f"Multiple images/saves named {name!r} found:\n{listed}\n"
-            f"Pass --all to remove all of them, or --global to target ~/.quicksand/ only."
+            f"Pass --all to remove all of them."
         )
     for entry, base in matches:
         _remove_named(entry, base)
@@ -209,7 +213,11 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     """Register the clean subcommand."""
     parser = subparsers.add_parser(
         "clean",
-        help="Remove quicksand data directories, or one image/save by name",
+        help="Remove managed images, saves and caches, or one image/save by name",
+        description=(
+            "Without a name, remove managed images, saves and image caches under "
+            "QUICKSAND_HOME (default ~/.quicksand). Explicit workspaces are not searched."
+        ),
     )
     parser.add_argument(
         "name",
@@ -221,7 +229,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         "--global",
         dest="global_",
         action="store_true",
-        help="Also remove ~/.quicksand/ (or limit NAME lookup to ~/.quicksand/)",
+        help="Accepted for compatibility; only QUICKSAND_HOME is cleaned",
     )
     parser.add_argument(
         "--all",
@@ -233,19 +241,13 @@ def register(subparsers: argparse._SubParsersAction) -> None:
 
 def cmd(args: argparse.Namespace) -> int:
     """Clean quicksand data directories."""
-    if args.name is not None:
-        try:
-            removed = clean_named(
-                args.name,
-                global_=getattr(args, "global_", False),
-                all_=getattr(args, "all_", False),
-            )
-        except ValueError as e:
-            print(f"Error: {e}")
-            return 1
-        if not removed:
+    try:
+        if args.name is None:
+            clean(global_=args.global_)
+        elif not clean_named(args.name, global_=args.global_, all_=args.all_):
             print(f"No local image or save named '{args.name}' found.")
             return 1
-        return 0
-    clean(global_=args.global_)
+    except (OSError, ValueError) as e:
+        print(f"Error: {e}")
+        return 1
     return 0

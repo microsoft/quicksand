@@ -63,24 +63,51 @@ or `--egress pypi.org` before the image to allow it.
 
 ### Caching and startup speed
 
-On first launch, Quicksand pulls the matching `linux/amd64` or `linux/arm64` variant and caches it under `~/.quicksand/cache/oci/`. Subsequent launches reuse the cache. For `python:3.12-slim`, a cold launch takes ~1.8s and warm boots take ~0.6s with hardware acceleration.
+Quicksand stores local builds, cached images and named saves under `QUICKSAND_HOME` (default `~/.quicksand`). It never searches the working directory for an image or save by name.
+
+A local build is an image registered with [`quicksand dev build-image`](#build-from-a-local-dockerfile). Neither `quicksand run` nor `quicksand pull` searches the Docker daemon's image store.
+
+On the first registry pull, Quicksand downloads the matching `linux/amd64` or `linux/arm64` variant and caches it under `$QUICKSAND_HOME/cache/oci/`. For `python:3.12-slim`, a cold launch takes ~1.8s and warm boots take ~0.6s with hardware acceleration.
+
+### Pull policies
+
+| `Sandbox(pull=...)` | `quicksand run` | Behavior |
+|---|---|---|
+| `PullPolicy.Missing` (default) | `--pull=missing` | Prefer a matching local build, then a cached image. Pull only if missing. |
+| `PullPolicy.Always` | `--pull=always` | Skip named builds and check the registry or package index. Reuse the disk if unchanged. A failed refresh stops the launch. |
+| `PullPolicy.Never` | `--pull=never` | Use only a local build, installed package or cached image. Fail without contacting the registry or index if none matches. |
+
+```python
+from quicksand import PullPolicy, Sandbox
+
+async with Sandbox(image="python:3.12-slim", pull=PullPolicy.Always) as sb:
+    result = await sb.execute("python3 --version")
+```
+
+```bash
+quicksand run --pull=never python:3.12-slim python3 --version
+```
+
+For `pypi://` references without an explicit index, the default and `never` policies prefer a matching installed image package before checking the wheel cache. Explicit filesystem paths and [saved sandboxes](05-save-and-rollback.md) always use local files, regardless of the policy.
 
 ### Supported references
 
 | Reference | Source |
 |-----------|--------|
+| `alpine` | Local build named `alpine`, otherwise Docker Hub `library/alpine:latest` |
 | `alpine:3.23` | Docker Hub `library/alpine:3.23` |
 | `python:3.12-slim` | Docker Hub `library/python:3.12-slim` |
 | `ghcr.io/org/app:v1` | GitHub Container Registry |
 | `mcr.microsoft.com/dotnet/runtime:8.0` | Microsoft Container Registry |
-| `alpine@sha256:...` | Digest-pinned (zero network calls once cached for platform digests) |
-| `oci://alpine` / `docker://alpine` | Docker Hub, skipping local images named `alpine` |
-| `pypi://quicksand-alpine` | PyPI image package, cached in `~/.quicksand/cache/pypi/` |
+| `alpine@sha256:...` | Digest-pinned OCI image |
+| `oci://alpine` / `docker://alpine` | OCI reference that bypasses a same-named local build but still uses the OCI cache |
+| `./my-app` | Explicit path to a local image or save directory |
+| `pypi://quicksand-alpine` | PyPI image package, cached in `$QUICKSAND_HOME/cache/pypi/` |
 | `pypi://quicksand-alpine==0.11.1` | Version-pinned PyPI image package |
 | `pypi://my-index.example.com/simple/my-img==1.0.0` | Custom PEP 503 index (HTTPS by default; HTTP for loopback) |
 
 ::: tip Offline and deterministic runs
-Pinning a manifest digest (`alpine@sha256:...`) skips registry checks once the image is cached for that platform. This also works for a multi-arch index digest once its platform-specific mapping is cached. Tags check the registry and fall back to the last cached digest on network errors. Version-pinned `pypi://...==x.y.z` refs also boot offline once cached.
+Pin a manifest digest (`alpine@sha256:...`) or PyPI version (`pypi://quicksand-alpine==0.11.1`) to select a specific image. Pre-pull it for the target architecture, then use `--pull=never` to require a local copy.
 :::
 
 ### Private registries
@@ -102,7 +129,7 @@ Container images do not need a shell, init system, `sudo`, or guest utilities:
 
 ### Pre-pulling from the CLI or Python
 
-Pre-pull and cache OCI or PyPI images ahead of time without booting them:
+Pre-pull and cache OCI or PyPI images ahead of time without booting them. Unlike a default launch, `quicksand pull` checks the remote source for tags and unpinned packages. It does not replace same-named local builds. Use `--force` to rebuild a cached OCI disk or download a PyPI wheel again even if the remote image is unchanged.
 
 ```bash
 quicksand pull python:3.12-slim
@@ -122,7 +149,9 @@ image_dir = pull_oci_image("python:3.12-slim")
 pypi_dir = pull_pypi_image("pypi://quicksand-alpine")
 ```
 
-Both helpers are synchronous. To cancel a pull, pass a `threading.Event` as
+Both helpers are synchronous and default to the behavior of `quicksand pull`. Pass `policy=PullPolicy.Missing`, `policy=PullPolicy.Always`, or `policy=PullPolicy.Never` to control use of the cache for that source. These helpers do not look up named builds or installed packages.
+
+To cancel a pull, pass a `threading.Event` as
 `cancel_event=` and set it from another thread. When the pull observes the
 request, it raises `quicksand_core.qemu.oci.PullCancelledError`, a subclass of
 `RuntimeError`.
@@ -145,7 +174,7 @@ quicksand dev build-image ./Dockerfile --name my-app
 quicksand dev build-image my-local-image:latest --name my-app
 ```
 
-Boot it by name from Python or the CLI:
+Boot the local build by name from Python or the CLI:
 
 ```python
 async with Sandbox(image="my-app") as sb:
@@ -156,7 +185,9 @@ async with Sandbox(image="my-app") as sb:
 quicksand run my-app
 ```
 
-Local images are stored in `~/.quicksand/images/<name>/` (or `<workspace>/.quicksand/images/<name>/` with `--workspace`). List or remove them with `quicksand list` and `quicksand clean <name>`.
+Local builds are stored in `$QUICKSAND_HOME/images/<name>/`. List them with `quicksand list`. `quicksand clean <name>` removes a named build or save. If both match, use `quicksand clean --all <name>` to remove both. With no name, `quicksand clean` removes managed images, saves and image caches.
+
+If you pass `--workspace`, launch the result by its explicit path instead, for example `quicksand run ./project/.quicksand/images/my-app`.
 
 ## Distributing Images with Your Python Package
 

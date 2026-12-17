@@ -82,6 +82,8 @@ uvx quick-sandbox run -v .:/work -w /work -e MODE=ci python:3.12-slim python3 -m
 uvx quick-sandbox run alpine:3.23
 ```
 
+The default [pull policy](docs/user-guide/docker-images.md#pull-policies) (`--pull=missing`) checks Quicksand's local builds and cache under `QUICKSAND_HOME` (default `~/.quicksand`), not the working directory. Before the image, pass `--pull=always` to check the remote source or `--pull=never` to require a local copy.
+
 Distroless and `scratch` images without `/bin/sh` work too by passing an argument list to `execute()`:
 
 ```python
@@ -113,7 +115,7 @@ async with UbuntuSandbox(network=NetworkPolicy.public()) as sb:
 
 ### Mount host directories
 
-Share host directories into the VM at boot or on the fly.
+Share host directories into the VM at boot or on the fly. Even read-only mounts must not overlap `QUICKSAND_HOME`. See [mount validation rules](docs/user-guide/04-file-exchange.md#mount-validation-rules).
 
 ```python
 from quicksand import Mount, UbuntuSandbox
@@ -188,7 +190,7 @@ async with UbuntuSandbox() as sb:
 
 ### Save and load
 
-Save the VM's disk changes to a directory. Load them later on any machine with the same backing image.
+Named saves live in `$QUICKSAND_HOME/sandboxes/`. Resume them with `Sandbox.load()` on a machine with the same backing image. A bare `image=` name selects an image, never a save.
 
 ```python
 from quicksand import NetworkPolicy, Sandbox, UbuntuSandbox
@@ -198,9 +200,11 @@ async with UbuntuSandbox(network=NetworkPolicy.public()) as sb:
     await sb.save("my-env")  # VM keeps running
 
 # Load later
-async with Sandbox(image="my-env") as sb:
+async with Sandbox.load("my-env") as sb:
     await sb.execute("python3 -c 'import numpy; print(numpy.__version__)'")
 ```
+
+For a [save at an explicit path](docs/user-guide/05-save-and-rollback.md), use `Sandbox.load("./my-env")`, `Sandbox(image="./my-env")`, or `quicksand run ./my-env`.
 
 ### Checkpoint and revert
 
@@ -234,9 +238,13 @@ Or pass the GHCR image directly to `Sandbox(image="ghcr.io/microsoft/quicksand/u
 Here are the main `Sandbox` configuration options:
 
 ```python
+from quicksand import Forward, Guest, Host, Mount, NetworkPolicy, PullPolicy, Sandbox
+
 Sandbox(
-    # OCI ref, pypi:// package, local image, or save name
+    # OCI ref, pypi:// package, local build name, or explicit image/save path
     image="python:3.12-slim",
+    # Use PullPolicy.Always to check the source or PullPolicy.Never to disable pulls
+    pull=PullPolicy.Missing,
     # Guest RAM (default: "512M")
     memory="2G",
     # Virtual CPU cores (default: 1)

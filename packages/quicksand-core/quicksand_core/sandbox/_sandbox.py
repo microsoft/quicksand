@@ -5,23 +5,26 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Unpack
+from typing import TYPE_CHECKING, Any, Self, Unpack
 
 from .._types import (
     BootTiming,
     ExecuteResult,
     ImageConfig,
+    PullPolicy,
     QuicksandGuestAgentMethod,
     ResolvedAccelerator,
     ResolvedImage,
     SandboxConfig,
     SandboxConfigParams,
     Timeouts,
+    _SandboxConfigKwargs,
 )
 from ..qemu import OverlayManager, VMProcessManager
 from ._checkpoints import _CheckpointMixin
@@ -139,16 +142,24 @@ class Sandbox(
 ):
     """Manages a single VM sandbox.
 
-    ``image`` accepts an OCI reference (``"python:3.12-slim"``,
+    ``image`` accepts an OCI reference (``"python:3.12-slim"``, ``"ubuntu"``,
     ``"ghcr.io/org/app:v1"``, ``"docker://..."``, ``"oci://..."``), a PyPI image
-    package (``"pypi://quicksand-alpine"``), a local built image name, or a save
-    name/path.
+    package (``"pypi://quicksand-alpine"``), a locally built image name, or
+    an explicit path to an image or save directory.
+
+    By default, a bare name prefers a build in ``$QUICKSAND_HOME/images/``
+    before OCI. Names never select saves or search the working directory.
+    ``QUICKSAND_HOME`` defaults to ``~/.quicksand``.
+
+    ``pull=PullPolicy.Missing`` pulls only when a local copy is unavailable.
+    ``PullPolicy.Always`` skips named builds and checks the remote source;
+    ``PullPolicy.Never`` requires a local copy. Explicit paths are always local.
 
     Start modes:
 
     - Ephemeral (default): ``Sandbox(image="python:3.12-slim")``
     - Auto-save on stop: ``Sandbox(image="python:3.12-slim", save="my-env")``
-    - Resume from save: ``Sandbox(image="my-save")`` (add ``save="next"`` to fork)
+    - Resume from save: ``Sandbox.load("my-save")`` (add ``save="next"`` to fork)
 
     Manual save (VM keeps running)::
 
@@ -158,7 +169,7 @@ class Sandbox(
             await sb.execute("echo hello > /tmp/message")
             await sb.save("my-save")
 
-        async with Sandbox(image="my-save") as sb:
+        async with Sandbox.load("my-save") as sb:
             result = await sb.execute("cat /tmp/message")
     """
 
@@ -166,14 +177,16 @@ class Sandbox(
         self,
         *,
         image: str,
+        pull: PullPolicy = PullPolicy.Missing,
         progress_callback: Callable[[str, int, int], None] | None = None,
         save: str | None = None,
         workspace: str | Path | None = None,
-        **kwargs: Unpack[SandboxConfigParams],
+        **kwargs: Unpack[_SandboxConfigKwargs],
     ):
-        self.config = SandboxConfig.model_validate({"image": image, **kwargs})
+        self.config = SandboxConfig.model_validate({"image": image, "pull": pull, **kwargs})
         self._progress_callback = progress_callback
         self._save_name = save
+        self._save_source: str | Path | None = None
         self._workspace = Path(workspace) if workspace else None
         self._is_running = False
 
@@ -189,6 +202,7 @@ class Sandbox(
         self._smb_server: Any = None
         self._netstack: Any = None
         self._launch_cancelled = threading.Event()
+        self._mount_lock = asyncio.Lock()
         self._boot_mounts: list = []
         self._dynamic_mounts: list = []
         self._mount_cleanup_errors: list[tuple[str, Exception]] = []
@@ -215,6 +229,42 @@ class Sandbox(
         self._inline_cleanup_done: asyncio.Event | None = None
         self._inline_cleanup_loop: asyncio.AbstractEventLoop | None = None
         self._inline_cleanup_thread_done: threading.Event | None = None
+
+    @classmethod
+    def load(
+        cls,
+        source: str | Path,
+        *,
+        workspace: str | Path | None = None,
+        progress_callback: Callable[[str, int, int], None] | None = None,
+        save: str | None = None,
+        **kwargs: Unpack[SandboxConfigParams],
+    ) -> Self:
+        """Create a Sandbox configured to resume from a saved state.
+
+        Restore uses the recorded backing disk without pulling. Pass runtime
+        settings such as ``mounts`` and ``network`` for the new sandbox.
+
+        Args:
+            source: Save name under ``$QUICKSAND_HOME/sandboxes/`` (or
+                ``workspace``), or an explicit directory path such as
+                ``"./my-env"``. A ``Path`` is always a filesystem path.
+            workspace: Optional parent directory containing named saves (and
+                named auto-saves). Explicit paths ignore this setting.
+            progress_callback: Optional progress callback during boot.
+            save: Optional name or explicit path to save to on stop.
+            **kwargs: Optional :class:`SandboxConfig` settings (``memory``,
+                ``cpus``, ``mounts``, ``network``, ``port_forwards``, etc.).
+        """
+        sb = cls(
+            image=os.fspath(source),
+            progress_callback=progress_callback,
+            save=save,
+            workspace=workspace,
+            **kwargs,
+        )
+        sb._save_source = source
+        return sb
 
     def _finish_boot_task(self, task: asyncio.Task[None]) -> bool:
         """Clear boot ownership only if *task* is still the active boot."""
@@ -818,12 +868,14 @@ class Sandbox(
     async def stop(self) -> None:
         """Stop the sandbox VM.
 
-        If ``save`` was provided at construction, saves to
-        ``<workspace>/<save>/`` before stopping. If ``start()`` is currently in
-        progress (including crash-recovery cleanup), cancels the sandbox-owned
-        boot task and waits for teardown to finish so ``stop()`` remains
-        idempotent without cancelling or waiting on the caller task of
-        ``start()``.
+        If ``save`` was provided at construction, save to the explicit path
+        or place the named save in ``workspace`` (default
+        ``$QUICKSAND_HOME/sandboxes/``) before stopping.
+
+        If ``start()`` is in progress (including crash-recovery cleanup),
+        ``stop()`` cancels the sandbox-owned boot task and waits for teardown
+        to finish. It remains idempotent without cancelling or waiting on
+        the caller task of ``start()``.
         """
         if self._starting:
             boot_task = self._boot_task

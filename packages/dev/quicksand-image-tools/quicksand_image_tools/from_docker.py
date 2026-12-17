@@ -3,11 +3,11 @@
 The entry point is :func:`build_image_from_docker`. Given a Docker reference
 (``python:3.12``) or a Dockerfile whose ``FROM`` can be anything, it:
 
-1. Pulls the reference, or builds the Dockerfile to a local tag.
+1. Uses a matching local Docker image, pulls it if missing, or builds the Dockerfile.
 2. Exports the container root filesystem unmodified to a compressed qcow2 disk.
-3. Writes it into the local image store at ``.quicksand/images/<name>/`` with
-   a ``manifest.json`` pointing at ``quicksand-kernel``, where
-   :class:`quicksand_core.qemu.image_resolver.ImageResolver` finds it by name.
+3. Writes it with a ``manifest.json`` pointing at ``quicksand-kernel``.
+   By default, Quicksand finds the build by name in ``$QUICKSAND_HOME/images/``.
+   Builds in an explicit workspace must be launched by path.
 
 Rebuilds are skipped when the source image ID matches the stored manifest.
 """
@@ -92,10 +92,10 @@ def build_image_from_docker(
     Args:
         source: A Docker image reference (``python:3.12``,
             ``ghcr.io/org/img:tag``) or a path to a Dockerfile.
-        name: Name to store the image under. Launch it afterwards with
-            ``Sandbox(image=name)`` or ``quicksand run name``.
+        name: Name to store the image under. With the default store, launch
+            it with ``Sandbox(image=name)`` or ``quicksand run <name>``.
         workspace: Store the image under ``<workspace>/.quicksand/images/``
-            instead of the global ``~/.quicksand/images/``.
+            instead of ``$QUICKSAND_HOME/images/``. Boot it by explicit path.
         platform: Docker platform (``linux/amd64`` or ``linux/arm64``).
             If omitted, use the architecture of the image Docker resolves.
         rebuild: Pull and rebuild even if the stored image matches the

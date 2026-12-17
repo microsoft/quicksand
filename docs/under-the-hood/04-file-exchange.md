@@ -2,6 +2,8 @@
 
 Companion to [File Exchange](../user-guide/04-file-exchange.md).
 
+Quicksand resolves host paths and applies the [mount validation rules](../user-guide/04-file-exchange.md#mount-validation-rules) before passing those same paths to the SMB server or QEMU's 9p device.
+
 ## CIFS mounts (default)
 
 ```python
@@ -34,10 +36,11 @@ handle = await sb.mount("/host/project", "/mnt/project")
 
 Hot-mounts reuse the same `quicksand-net` (`10.0.2.100:445`) and SMB server wiring established at boot:
 
-1. Registers a new share name in the running SMB server
-2. Sends a native `mount` RPC to the guest via the agent
+1. Checks the resolved host path against `QUICKSAND_HOME` and active mounts.
+2. Registers a new share name in the running SMB server.
+3. Sends a native `mount` RPC to the guest via the agent.
 
-No QEMU restart or new flags needed.
+Quicksand serializes these steps so concurrent mounts see the same permissions as sequential mounts. No QEMU restart or new flags are needed.
 
 ## 9p mounts (macOS / Linux)
 

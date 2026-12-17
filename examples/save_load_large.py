@@ -1,7 +1,7 @@
 """Save/load stress test with large file writes.
 
-Installs Chromium in a sandbox, saves the state, then loads it in a new
-sandbox and verifies the installation survived.
+Installs a large package, saves to an explicit directory, then uses
+Sandbox.load(path) to verify the installation in a new sandbox.
 
 This exercises the block flush path: without flushing QEMU's write cache
 before the snapshot pivot, large recent writes can be lost in the save.
@@ -106,14 +106,14 @@ async def main():
 
         print(f"Saving to {SAVE_PATH}...")
         await sb.save(str(SAVE_PATH))
-        print(f"Save complete ({SAVE_PATH.stat().st_size / 1024 / 1024:.1f} MB)")
+        print("Save complete")
 
     # --- Phase 2: Load and verify ---
     print("\n=== Phase 2: Load saved environment and verify ===")
-    async with Sandbox(
-        image=str(SAVE_PATH),
-        memory=sandbox_kwargs.get("memory"),
-        cpus=sandbox_kwargs.get("cpus"),
+    async with Sandbox.load(
+        SAVE_PATH,
+        memory=sandbox_kwargs["memory"],
+        cpus=sandbox_kwargs.get("cpus", 1),
     ) as sb:
         result = await sb.execute(version_cmd)
         version = result.stdout.strip()

@@ -39,6 +39,7 @@ from quicksand_core import (
     OciImageRef,
     PlatformConfig,
     PortForwardsController,
+    PullPolicy,
     PypiImageRef,
     RuleAction,
     RuntimeInfo,
@@ -61,6 +62,7 @@ from quicksand_core import (
     parse_pypi_ref,
     pull_oci_image,
     pull_pypi_image,
+    quicksand_home,
 )
 
 
@@ -197,6 +199,7 @@ __all__ = [  # noqa: RUF022
     "Sandbox",
     "SandboxConfig",
     "SandboxConfigParams",
+    "PullPolicy",
     "SandboxUser",
     "Mount",
     "MountHandle",
@@ -210,6 +213,8 @@ __all__ = [  # noqa: RUF022
     "BootTiming",
     # Save
     "SaveManifest",
+    # Paths
+    "quicksand_home",
     # Dockerless OCI images
     "OciImageNotFoundError",
     "OciImageRef",

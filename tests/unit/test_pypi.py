@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from quicksand_core._types import FilePatterns, ResolvedImage
+from quicksand_core._types import FilePatterns, PullPolicy, ResolvedImage
 from quicksand_core.qemu.image_resolver import ImageResolver
 from quicksand_core.qemu.pypi import (
     is_pypi_ref,
@@ -208,6 +208,27 @@ class TestPullPypiImage:
         )
         assert cached_dir == image_dir
 
+        with httpx.Client(transport=httpx.MockTransport(fail_handler)) as no_network:
+            for policy in (PullPolicy.Missing, PullPolicy.Never):
+                assert (
+                    pull_pypi_image(
+                        "pypi://quicksand-alpine",
+                        arch="arm64",
+                        cache_root=cache_root,
+                        policy=policy,
+                        http_client=no_network,
+                    )
+                    == image_dir
+                )
+            with pytest.raises(RuntimeError, match="pull=never"):
+                pull_pypi_image(
+                    "pypi://quicksand-alpine==0.12.0",
+                    arch="arm64",
+                    cache_root=cache_root,
+                    policy=PullPolicy.Never,
+                    http_client=no_network,
+                )
+
         # Unpinned offline fallback uses latest-arm64.json pointer
         def offline_handler(request: httpx.Request) -> httpx.Response:
             raise httpx.ConnectError("offline", request=request)
@@ -220,6 +241,15 @@ class TestPullPypiImage:
             http_client=httpx.Client(transport=httpx.MockTransport(offline_handler)),
         )
         assert offline_dir == image_dir
+        with pytest.raises(RuntimeError, match="Failed to query package index"):
+            pull_pypi_image(
+                "pypi://quicksand-alpine",
+                arch="arm64",
+                cache_root=cache_root,
+                policy=PullPolicy.Always,
+                index_urls=indexes,
+                http_client=httpx.Client(transport=httpx.MockTransport(offline_handler)),
+            )
 
     def test_rejects_corrupt_wheel_and_zip_traversal(self, tmp_path: Path) -> None:
         bad_whl, _ = _make_image_wheel(tmp_path / "pkg-1.0.0-py3-none-any.whl", arch="arm64")
@@ -506,7 +536,7 @@ class TestImageResolverPypi:
         # Unpinned or matching pin uses installed entry point directly (no pull)
         r1 = ImageResolver().resolve("pypi://quicksand-alpine")
         assert r1.chain == [installed_disk]
-        r2 = ImageResolver().resolve("pypi://quicksand-alpine==0.11.1")
+        r2 = ImageResolver().resolve("pypi://quicksand-alpine==0.11.1", pull=PullPolicy.Never)
         assert r2.chain == [installed_disk]
         assert pulled == []
 
@@ -514,6 +544,10 @@ class TestImageResolverPypi:
         r3 = ImageResolver().resolve("pypi://quicksand-alpine==0.10.0")
         assert r3.chain == [tmp_path / "pulled" / FilePatterns.LOCAL_IMAGE_QCOW2]
         assert pulled == ["pypi://quicksand-alpine==0.10.0"]
+
+        refreshed = ImageResolver().resolve("pypi://quicksand-alpine", pull=PullPolicy.Always)
+        assert refreshed.chain == r3.chain
+        assert pulled[-1] == "pypi://quicksand-alpine"
 
     def test_installed_stub_does_not_trigger_auto_install(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -652,7 +686,7 @@ class TestImageResolverPypi:
             )
             (save_dir / "manifest.json").write_text(manifest.model_dump_json(), encoding="utf-8")
 
-            resolved = ImageResolver().resolve(str(save_dir))
+            resolved = ImageResolver().resolve_save(str(save_dir))
             assert resolved.is_save is True
             assert resolved.chain == [disk, overlay]
             assert resolved.kernel == kernel
@@ -758,7 +792,7 @@ class TestImageResolverPypi:
 
         # Restore finds the exact matching 0.11.1 disk in the PyPI cache offline,
         # preserving package source + pinned PyPI ref (portable across cache paths).
-        restored = ImageResolver().resolve(str(save_dir))
+        restored = ImageResolver().resolve_save(str(save_dir))
         assert restored.is_save is True
         assert restored.chain == [cached_disk, overlay]
         assert restored.source == "package"
@@ -778,7 +812,7 @@ class TestImageResolverPypi:
             "quicksand_core.qemu.image_resolver.entry_points",
             lambda group="": [ep_corrupt] if group == "quicksand.images" else [],
         )
-        restored_corrupt = ImageResolver().resolve(str(save_dir))
+        restored_corrupt = ImageResolver().resolve_save(str(save_dir))
         assert restored_corrupt.chain == [cached_disk, overlay]
         assert restored_corrupt.source == "package"
 
@@ -808,7 +842,7 @@ class TestImageResolverPypi:
         )
         cached_disk.unlink()
         with pytest.raises(RuntimeError, match="does not match"):
-            ImageResolver().resolve(str(save_dir))
+            ImageResolver().resolve_save(str(save_dir))
 
     def test_bare_distribution_name_ignored_when_multiple_entry_points(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1109,7 +1143,7 @@ class TestImageResolverPypi:
         )
         (save_dir / "manifest.json").write_text(save_manifest.model_dump_json(), encoding="utf-8")
 
-        restored = ImageResolver().resolve(str(save_dir))
+        restored = ImageResolver().resolve_save(str(save_dir))
         assert restored.is_save is True
         assert restored.name == "pypi://corp.example.com/simple/quicksand-alpine==0.11.1"
         assert restored.chain == [corp_dir / FilePatterns.LOCAL_IMAGE_QCOW2, overlay]
@@ -1161,6 +1195,14 @@ class TestImageResolverPypi:
             (pkg_dir / "latest-arm64.json").write_text(pointer_payload, encoding="utf-8")
             client = httpx.Client(transport=httpx.MockTransport(_offline), follow_redirects=False)
             try:
+                with pytest.raises(RuntimeError, match="pull=never"):
+                    pull_pypi_image(
+                        "pypi://quicksand-alpine",
+                        arch="arm64",
+                        cache_root=cache_root,
+                        policy=PullPolicy.Never,
+                        http_client=client,
+                    )
                 with pytest.raises(RuntimeError, match="Failed to query package index"):
                     pull_pypi_image(
                         "pypi://quicksand-alpine",
@@ -1535,7 +1577,7 @@ class TestImageResolverPypi:
         )
         (save_dir / "manifest.json").write_text(save_manifest.model_dump_json(), encoding="utf-8")
 
-        restored = ImageResolver().resolve(str(save_dir))
+        restored = ImageResolver().resolve_save(str(save_dir))
         assert restored.is_save is True
         assert restored.source == "package"
         assert restored.name == "ubuntu-desktop"
@@ -1563,7 +1605,7 @@ class TestImageResolverPypi:
                 "quicksand_core.qemu.image_resolver.entry_points",
                 lambda group="", _ep=broken_ep: [_ep] if group == "quicksand.images" else [],
             )
-            restored_over_broken = ImageResolver().resolve(str(save_dir))
+            restored_over_broken = ImageResolver().resolve_save(str(save_dir))
             assert restored_over_broken.chain == [
                 cached_dir / FilePatterns.LOCAL_IMAGE_QCOW2,
                 overlay,
@@ -1579,7 +1621,7 @@ class TestImageResolverPypi:
         )
         (save_dir / "manifest.json").write_text(bad_manifest.model_dump_json(), encoding="utf-8")
         with pytest.raises(RuntimeError, match="does not match the base disk"):
-            ImageResolver().resolve(str(save_dir))
+            ImageResolver().resolve_save(str(save_dir))
 
     def test_pull_pypi_aborts_stalled_http_read_on_cancel(self, tmp_path: Path) -> None:
         import socket

@@ -44,7 +44,7 @@ flowchart LR
 - `parse_oci_ref()` accepts schemeless, `oci://`, and `docker://` refs and normalizes them with Docker rules (`alpine:3.23` -> `registry-1.docker.io/library/alpine:3.23`), so all three share one cache key.
 - Requests OCI image indexes (`application/vnd.oci.image.index.v1+json`) and Docker manifest lists (`application/vnd.docker.distribution.manifest.list.v2+json`), selecting the matching `linux/amd64` or `linux/arm64` manifest.
 - Handles `WWW-Authenticate: Bearer` token exchange automatically, including optional basic auth from `~/.docker/config.json` (or `$DOCKER_CONFIG/config.json`).
-- Verifies every downloaded config and layer blob against its declared SHA-256 digest before moving it atomically into `~/.quicksand/cache/oci/blobs/sha256/`.
+- Verifies every downloaded config and layer blob against its declared SHA-256 digest before moving it atomically into `$QUICKSAND_HOME/cache/oci/blobs/sha256/`.
 
 ### 2. Pure-Python layer merge
 
@@ -72,7 +72,7 @@ Because this runs under native hardware acceleration (`HVF`/`KVM`/`WHPX`), forma
 ### 4. Content-addressed OCI cache
 
 ```
-~/.quicksand/cache/oci/
+$QUICKSAND_HOME/cache/oci/
 ├── blobs/sha256/<hex>              # Shared compressed layer & config blobs
 ├── images/v2/<manifest-digest>/    # Built pristine image directory (converter v2)
 │   ├── image.qcow2
@@ -81,29 +81,29 @@ Because this runs under native hardware acceleration (`HVF`/`KVM`/`WHPX`), forma
 └── tags/v2/<hash>.json             # Resolved digest keyed by reference and architecture
 ```
 
-- Digest-pinned refs (`@sha256:...`) hit `images/v2/<digest>/` directly with zero network calls (using the cached platform-manifest pointer for multi-arch index digests).
-- Tag refs check the manifest digest with the registry and fall back to the recorded digest in `tags/` on network errors (also checking legacy `images/<digest>/` from older converter versions while leaving legacy disks untouched for existing saves).
+- The default `missing` policy checks `images/v2/<digest>/` directly for pinned platform digests. Tags and multi-arch index digests use `tags/v2/` to find the platform-specific disk. A complete hit avoids registry requests.
+- `never` stops on a cache miss. `always` asks the registry for the manifest, reusing the disk if the digest is unchanged. It does not fall back to an older disk on failure.
+- Standalone `quicksand pull` still refreshes tags, with an offline fallback on network errors. `--force` rebuilds the disk even if the digest is unchanged.
 
 ## PyPI Image Cache (`pypi://`)
 
 Implemented in `packages/quicksand-core/quicksand_core/qemu/pypi.py`. For `pypi://[<host>[/<index-path>]/]<package>[==<version>]`, Quicksand:
 
-1. For default-index refs (`pypi://<package>[==<version>]`), uses a matching installed `quicksand.images` entry point if present.
-2. Otherwise queries the PEP 503 index — either the inline custom index URL (`https://<host>/<index-path>/`, or `http://` for loopback hosts `localhost`, `127.0.0.1`, `::1`), `QUICKSAND_PYPI_INDEX_URL` when set, or default PyPI + the Quicksand index — preferring platform wheels over `any` stubs.
+1. Unless `pull=PullPolicy.Always`, checks for a matching installed `quicksand.images` entry point for default-index refs, then a cached wheel for the package, version, architecture and index. `PullPolicy.Never` stops on a miss.
+2. When a pull is needed, queries the PEP 503 index — either the inline custom index URL (`https://<host>/<index-path>/`, or `http://` for loopback hosts `localhost`, `127.0.0.1`, `::1`), `QUICKSAND_PYPI_INDEX_URL` when set, or default PyPI + the Quicksand index — preferring platform wheels over `any` stubs.
 3. Checks the wheel `#sha256=` and manifest `image_sha256` when provided, and rejects qcow2 files with a backing file.
-4. Extracts to `~/.quicksand/cache/pypi/<package>/<version>/<arch>/` (or `~/.quicksand/cache/pypi/_indexes/<hash>/<package>/<version>/<arch>/` for inline custom indexes so they never collide with PyPI). The virtualenv is never touched.
+4. Extracts to `$QUICKSAND_HOME/cache/pypi/<package>/<version>/<arch>/` (or `$QUICKSAND_HOME/cache/pypi/_indexes/<hash>/<package>/<version>/<arch>/` for inline custom indexes so they never collide with PyPI). The virtualenv is never touched.
 
 ## Image Resolution Order
 
-When `Sandbox(image=...)` resolves an image in `packages/quicksand-core/quicksand_core/qemu/image_resolver.py`, it checks sources in this order:
+`QUICKSAND_HOME` defaults to `~/.quicksand`. The resolver never searches the working directory for a name.
 
-| Priority | Form / Location | Description |
-|----------|----------------|-------------|
-| 0a | `docker://...` or `oci://...` | Pulls/reuses OCI image via `pull_oci_image()` under `~/.quicksand/cache/oci/` (bypasses local stores) |
-| 0b | `pypi://[<index>/]<pkg>[==<ver>]` | Uses installed `quicksand.images` entry point for matching default-index refs (zero network), otherwise caches wheel via `pull_pypi_image()` under `~/.quicksand/cache/pypi/` |
-| 1 | Existing path on disk | Save or local image directory. Explicit paths never fall back to OCI. |
-| 2 | `$CWD/.quicksand/sandboxes/<name>/` | Workspace-local saved sandbox |
-| 3 | `~/.quicksand/sandboxes/<name>/` | Global saved sandbox |
-| 4 | `$CWD/.quicksand/images/<name>/` | Workspace-local built image |
-| 5 | `~/.quicksand/images/<name>/` | Global built image (`quicksand dev build-image`) |
-| 6 | Schemeless OCI ref | Registry pull (`python:3.12-slim`, `ghcr.io/microsoft/quicksand/agent`, bare `alpine` -> `library/alpine:latest`). Bare names never intercept installed `quicksand.images` entry points. |
+| `Sandbox(image=...)` | Resolution |
+|---|---|
+| Explicit path (`./`, `../`, `~/`, absolute) | Local image or save directory only. |
+| `pypi://[<index>/]<pkg>[==<ver>]` | PyPI image package, as described above. |
+| `docker://...` or `oci://...` | OCI cache and registry, bypassing named builds. |
+| Bare name (`alpine`) | `$QUICKSAND_HOME/images/alpine/` unless `pull=PullPolicy.Always`, then OCI (`library/alpine:latest`) if no local build was selected. |
+| Tagged, digest-pinned or qualified OCI reference | OCI cache and registry, according to the pull policy. |
+
+`Sandbox.load(name)` looks in `$QUICKSAND_HOME/sandboxes/` unless a `workspace` is specified. Restoring a save uses its recorded backing image, not a new pull.

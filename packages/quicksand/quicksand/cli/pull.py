@@ -11,6 +11,11 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     parser = subparsers.add_parser(
         "pull",
         help="Pull and cache an OCI or PyPI VM image",
+        description=(
+            "Cache an image under $QUICKSAND_HOME/cache/ without booting it. "
+            "Check the registry for tags or the index for unpinned packages. "
+            "Named local builds are not changed."
+        ),
     )
     parser.add_argument(
         "image",
@@ -27,7 +32,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Re-download even if the image is already cached",
+        help="Rebuild the OCI disk or download the PyPI wheel again even if unchanged",
     )
 
 

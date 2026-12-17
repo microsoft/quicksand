@@ -116,11 +116,8 @@ async def test_native_resize_grows_root_filesystem(pristine_alpine):
         assert kib > 2_500_000, f"root fs is only {kib} KiB; resize did not happen"
 
 
-async def test_native_sync_lets_save_work(pristine_alpine, workspace, tmp_path, monkeypatch):
+async def test_native_sync_lets_save_work(pristine_alpine, tmp_path):
     """save() runs sync and fstrim through the agent on a pristine image."""
-    # A save names its parent image; the resolver finds local images in the
-    # current directory's store, so reload from the workspace that holds it.
-    monkeypatch.chdir(workspace)
     async with Sandbox(image=str(pristine_alpine), memory="512M") as sb:
         await sb.execute("echo persisted > /root/marker")
         await sb.save("native-save", workspace=tmp_path)

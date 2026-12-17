@@ -365,6 +365,12 @@ class TestQuicksandDevCli:
         out = capsys.readouterr().out
         assert "quicksand run py312" in out
 
+        args = parser.parse_args(
+            ["dev", "build-image", "python:3.12", "--name", "py312", "--workspace", str(tmp_path)]
+        )
+        assert dev.cmd(args) == 0
+        assert f"quicksand run {(tmp_path / 'py312').as_posix()}" in capsys.readouterr().out
+
     def test_scaffold_routes_to_image_tools(self, tmp_path, monkeypatch):
         import argparse
 

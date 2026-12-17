@@ -19,7 +19,9 @@ import contextlib
 import logging
 import os
 
+from .._paths import validate_mounts
 from .._types import (
+    Mount,
     MountHandle,
     MountOptions,
     NetworkConstants,
@@ -45,7 +47,11 @@ class MountController:
         guest: str,
         readonly: bool = False,
     ) -> _ScopedMutation[MountHandle, MountHandle]:
-        """Mount a host directory into the running sandbox (``await`` or ``async with``)."""
+        """Mount a host directory via CIFS (``await`` or ``async with``).
+
+        Raises ``ValueError`` if the resolved host path overlaps ``QUICKSAND_HOME``
+        or conflicts with an active mount's permissions. See :class:`Mount`.
+        """
 
         async def _apply(_scoped: bool) -> tuple[MountHandle, MountHandle]:
             handle = await self._mixin._mount_dynamic(host, guest, readonly=readonly)
@@ -77,6 +83,8 @@ class _MountMixin(_SandboxProtocol):
     mounts via ``sb.mounts`` (and ``sb.mount()`` / ``sb.unmount()``) on a
     running sandbox.
     """
+
+    _boot_mounts_initialized = False
 
     @property
     def mounts(self) -> MountController:
@@ -176,9 +184,12 @@ class _MountMixin(_SandboxProtocol):
     async def _mount_shares(self) -> None:
         """Mount boot-time shares (from config.mounts) using CIFS or 9p."""
         if not self.config.mounts:
+            self._boot_mounts_initialized = True
             return
 
-        cifs_mounts = [m for m in self.config.mounts if m.type == "cifs"]
+        mounts = list(self.config.mounts)
+        hosts = validate_mounts(mounts)
+        cifs_mounts = [m for m in mounts if m.type == "cifs"]
 
         if cifs_mounts and not self.config.network_enabled:
             raise ValueError(
@@ -196,15 +207,15 @@ class _MountMixin(_SandboxProtocol):
         p9_idx = 0
 
         try:
-            for mount in self.config.mounts:
+            for mount, host in zip(mounts, hosts, strict=True):
                 if mount.type == "cifs":
                     assert server is not None
-                    share_name = server.add_share(mount.host, mount.readonly)
+                    share_name = server.add_share(host, mount.readonly)
                     await self._mount_cifs_share(share_name, mount.guest, mount.readonly)
                     mounted_cifs.append((share_name, mount.guest))
                     boot_handles.append(
                         MountHandle(
-                            host=os.fspath(mount.host),
+                            host=host,
                             guest=mount.guest,
                             readonly=mount.readonly,
                             _share_name=share_name,
@@ -216,7 +227,7 @@ class _MountMixin(_SandboxProtocol):
                     mounted_9p.append(mount.guest)
                     boot_handles.append(
                         MountHandle(
-                            host=os.fspath(mount.host),
+                            host=host,
                             guest=mount.guest,
                             readonly=mount.readonly,
                             _share_name="",
@@ -238,6 +249,7 @@ class _MountMixin(_SandboxProtocol):
 
         if hasattr(self, "_boot_mounts"):
             self._boot_mounts.extend(boot_handles)
+        self._boot_mounts_initialized = True
 
     # ------------------------------------------------------------------
     # Dynamic mount API
@@ -256,24 +268,27 @@ class _MountMixin(_SandboxProtocol):
                 "network=False disables the VM network interface."
             )
 
-        host_str = os.fspath(host)
-        server = self._ensure_smb_server()
-        share_name = server.add_share(host_str, readonly)
+        # Keep validation and registration together across the guest mount request.
+        async with self._mount_lock:
+            boot = self._boot_mounts if self._boot_mounts_initialized else self.config.mounts
+            candidate = Mount(os.fspath(host), guest, readonly)
+            host_str = validate_mounts([*boot, *self._dynamic_mounts, candidate])[-1]
+            server = self._ensure_smb_server()
+            share_name = server.add_share(host_str, readonly)
+            try:
+                await self._mount_cifs_share(share_name, guest, readonly)
+            except BaseException:
+                server.remove_share(share_name)
+                raise
 
-        try:
-            await self._mount_cifs_share(share_name, guest, readonly)
-        except Exception:
-            server.remove_share(share_name)
-            raise
-
-        handle = MountHandle(
-            host=host_str,
-            guest=guest,
-            readonly=readonly,
-            _share_name=share_name,
-        )
-        self._dynamic_mounts.append(handle)
-        return handle
+            handle = MountHandle(
+                host=host_str,
+                guest=guest,
+                readonly=readonly,
+                _share_name=share_name,
+            )
+            self._dynamic_mounts.append(handle)
+            return handle
 
     async def mount(
         self, host: str | os.PathLike[str], guest: str, readonly: bool = False
@@ -282,6 +297,7 @@ class _MountMixin(_SandboxProtocol):
 
         Equivalent to ``await sb.mounts.mount(host, guest, readonly=readonly)``.
         Prefer ``sb.mounts.mount(...)`` when using ``async with`` for scoped cleanup.
+        The same host path and permission rules as :class:`Mount` apply.
         """
         return await self._mount_dynamic(host, guest, readonly=readonly)
 
@@ -346,6 +362,7 @@ class _MountMixin(_SandboxProtocol):
         boot_mounts: list[MountHandle] | None = getattr(self, "_boot_mounts", None)
         if boot_mounts is not None:
             boot_mounts.clear()
+        self._boot_mounts_initialized = False
 
         # Stop SMB server off-loop so worker thread joins cannot stall the
         # asyncio event loop for other sandboxes or timers. Use a shielded

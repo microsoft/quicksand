@@ -1,21 +1,9 @@
-"""Image resolution — unified lookup for OCI refs, PyPI packages, local images, and saves.
+"""Image resolution — lookup for OCI refs, PyPI packages, local images, and saves.
 
-Resolution order for string image references:
-
-0. Explicit scheme:
-   - ``docker://...`` or ``oci://...`` — pull directly from an OCI registry via
-     :mod:`quicksand_core.qemu.oci` into ``~/.quicksand/cache/oci/``
-   - ``pypi://<package>[==<version>]`` — use the installed ``quicksand.images``
-     entry point when matching, otherwise download and cache the wheel via
-     :mod:`quicksand_core.qemu.pypi` into ``~/.quicksand/cache/pypi/``
-1. Explicit filesystem path (file or directory on disk) — load as save or local image
-2. ``$CWD/.quicksand/sandboxes/{name}/`` — local save
-3. ``~/.quicksand/sandboxes/{name}/`` — global save
-4. ``$CWD/.quicksand/images/{name}/`` — local image (built from Docker)
-5. ``~/.quicksand/images/{name}/`` — global image (built from Docker)
-6. Schemeless OCI registry fallback (e.g. ``python:3.12-slim``,
-   ``ghcr.io/org/app:v1``, or bare ``alpine`` -> Docker Hub ``library/alpine:latest``)
-7. Error
+By default, bare names prefer builds under ``$QUICKSAND_HOME/images`` before OCI.
+Explicit ``docker://``, ``oci://`` and ``pypi://`` references select their
+own source. Only explicit paths are checked for image or save directories.
+Named saves are loaded separately via :meth:`Sandbox.load`.
 """
 
 from __future__ import annotations
@@ -28,7 +16,15 @@ import threading
 from importlib.metadata import EntryPoint, entry_points
 from pathlib import Path
 
-from .._types import FilePatterns, ImageConfig, LocalImageManifest, ResolvedImage, SaveManifest
+from .._paths import is_filesystem_path, quicksand_images_dir, save_path
+from .._types import (
+    FilePatterns,
+    ImageConfig,
+    LocalImageManifest,
+    PullPolicy,
+    ResolvedImage,
+    SaveManifest,
+)
 from ..host.arch import Architecture, _detect_architecture
 
 logger = logging.getLogger("quicksand.image")
@@ -43,6 +39,16 @@ LOCAL_IMAGE_VERSION = 1
 
 # Manifest ``kernel`` value for images that boot with the quicksand-kernel package.
 QUICKSAND_KERNEL = "quicksand-kernel"
+
+
+class ImageNotCachedError(RuntimeError):
+    """The requested image is missing and the pull policy forbids downloading it."""
+
+    def __init__(self, ref: str, arch: str) -> None:
+        super().__init__(
+            f"Image {ref!r} is not available locally for linux/{arch} (pull=never). "
+            f"Run 'quicksand pull {ref} --arch {arch}' first."
+        )
 
 
 def _get_quicksand_kernel(
@@ -380,12 +386,10 @@ def resolve_packaged_image(
 
 
 def local_images_root(workspace: Path | None = None) -> Path:
-    """Return the image store directory for *workspace* (``<ws>/.quicksand/images``).
-
-    Defaults to the global store under the home directory.
-    """
-    base = Path(workspace) if workspace is not None else Path.home()
-    return base / ".quicksand" / FilePatterns.LOCAL_IMAGES_DIR
+    """Return the image store directory for *workspace*, or ``$QUICKSAND_HOME/images``."""
+    if workspace is not None:
+        return Path(workspace).expanduser() / ".quicksand" / FilePatterns.LOCAL_IMAGES_DIR
+    return quicksand_images_dir()
 
 
 def _stat_identity(path: Path) -> tuple[int, int, int, int]:
@@ -474,10 +478,8 @@ def _validate_standalone_qcow2_header(header: bytes, qcow2: Path) -> None:
 def _validate_standalone_qcow2(qcow2: Path) -> None:
     """Reject qcow2 images that reference an external backing file or data file.
 
-    A local image in a workspace (e.g. a cloned repository's ``.quicksand/images/``)
-    must be a standalone disk. Allowing arbitrary ``backing_file`` or external
-    ``data_file`` headers would let QEMU read arbitrary host files as guest disk
-    blocks.
+    Managed builds, cached images and explicitly selected local images must
+    all use standalone disks.
     """
     with qcow2.open("rb") as fh:
         header = fh.read(_QCOW2_HEADER_PREFIX_SIZE)
@@ -523,26 +525,11 @@ def _verify_manifest_digests(candidate: ResolvedImage, manifest: SaveManifest) -
     return err
 
 
-def _is_filesystem_path(image: str) -> bool:
-    """True when *image* is unambiguously a local filesystem path (never an OCI ref)."""
-    if not image:
-        return False
-    if image in (".", ".."):
-        return True
-    if image.startswith(("./", "../", "/", "~", ".\\", "..\\", "\\")):
-        return True
-    if "\\" in image:
-        return True
-    if len(image) >= 3 and image[0].isalpha() and image[1] == ":" and image[2] in ("/", "\\"):
-        return True
-    return Path(image).is_absolute()
-
-
 def _is_bare_store_name(image: str) -> bool:
-    """True when *image* can match a single-segment save, local image, or entry point."""
+    """True when *image* can match a single named build."""
     return (
         bool(image)
-        and not _is_filesystem_path(image)
+        and not is_filesystem_path(image)
         and "/" not in image
         and ":" not in image
         and "@" not in image
@@ -550,12 +537,8 @@ def _is_bare_store_name(image: str) -> bool:
 
 
 def local_image_search_dirs() -> list[Path]:
-    """Image store directories in lookup order: workspace-local, then global."""
-    cwd_root = local_images_root(Path.cwd())
-    home_root = local_images_root()
-    if cwd_root.resolve() == home_root.resolve():
-        return [home_root]
-    return [cwd_root, home_root]
+    """Return image store directories searched by name (``$QUICKSAND_HOME/images`` only)."""
+    return [quicksand_images_dir()]
 
 
 def is_local_image_dir(path: Path) -> bool:
@@ -567,8 +550,19 @@ def is_local_image_dir(path: Path) -> bool:
     )
 
 
+def _is_save_dir(path: Path) -> bool:
+    """True if *path* holds a saved sandbox directory."""
+    return (
+        path.is_dir()
+        and (path / FilePatterns.MANIFEST).exists()
+        and (path / FilePatterns.OVERLAYS_DIR).is_dir()
+    )
+
+
 def find_local_image_dir(name: str) -> Path | None:
-    """Find a local image named *name* in the workspace or global store."""
+    """Find a local image named *name* in ``$QUICKSAND_HOME/images``."""
+    if not _is_bare_store_name(name) or name.startswith("."):
+        return None
     for root in local_image_search_dirs():
         candidate = root / name
         if is_local_image_dir(candidate):
@@ -577,10 +571,10 @@ def find_local_image_dir(name: str) -> Path | None:
 
 
 def list_local_images() -> list[tuple[Path, LocalImageManifest]]:
-    """List every local image in the workspace and global stores.
+    """List every local image in ``$QUICKSAND_HOME/images``.
 
-    Returns ``(directory, manifest)`` pairs, workspace entries first.
-    Directories whose manifest cannot be parsed are skipped.
+    Returns ``(directory, manifest)`` pairs. Directories whose manifest cannot
+    be parsed are skipped.
     """
     found: list[tuple[Path, LocalImageManifest]] = []
     for root in local_image_search_dirs():
@@ -620,6 +614,7 @@ class ImageResolver:
         image: str,
         *,
         arch: str | None = None,
+        pull: PullPolicy = PullPolicy.Missing,
         cancel_event: threading.Event | None = None,
     ) -> ResolvedImage:
         """Resolve an image reference to concrete paths.
@@ -627,39 +622,28 @@ class ImageResolver:
         Args:
             image: OCI reference (``"python:3.12-slim"``, ``"ghcr.io/org/app:v1"``,
                 ``"alpine"``, ``"docker://..."``, ``"oci://..."``), PyPI image
-                package (``"pypi://quicksand-alpine"``), local image name,
-                save name, or filesystem path.
+                package (``"pypi://quicksand-alpine"``), local build name,
+                or explicit path to an image or save.
             arch: Force a specific image architecture (e.g. ``"amd64"``).
                   When set, the sandbox will use TCG emulation if the host
                   architecture differs.
+            pull: When to fetch a remote image. ``Always`` bypasses named
+                builds and installed image packages. Explicit paths ignore
+                the policy. Use :meth:`resolve_save` for named saves.
             cancel_event: Optional event checked during remote pulls so callers
                 (e.g. ``Sandbox.start()``) can abort cold downloads promptly.
         """
         from .oci import OciImageNotFoundError, is_oci_ref, parse_oci_ref, pull_oci_image
         from .pypi import is_pypi_ref, parse_pypi_ref, pull_pypi_image
 
-        # 0a. Explicit OCI scheme (docker:// or oci://) — always pulls from the
-        #     registry, bypassing local saves, local images, and packages.
-        if is_oci_ref(image):
-            logger.info("Resolving OCI image without Docker: %s", image)
-            cached_dir = (
-                pull_oci_image(image, arch=arch, cancel_event=cancel_event)
-                if cancel_event is not None
-                else pull_oci_image(image, arch=arch)
-            )
-            return self._resolve_local_image(cached_dir, arch=arch)
-
-        # 0b. Explicit PyPI scheme (pypi://[<index>/]<pkg>[==<ver>]) — uses the
-        #     installed package when matching a default-index ref, otherwise
-        #     downloads and caches the wheel without mutating the active Python
-        #     environment.
+        pull = PullPolicy(pull)
         if is_pypi_ref(image):
             parsed_pypi = parse_pypi_ref(image)
             installed = (
                 self._resolve_installed_pypi_package(
                     parsed_pypi.package, version=parsed_pypi.version, arch=arch
                 )
-                if parsed_pypi.index_url is None
+                if pull != PullPolicy.Always and parsed_pypi.index_url is None
                 else None
             )
             if installed is not None:
@@ -670,11 +654,7 @@ class ImageResolver:
                         installed = dataclasses.replace(installed, guest_arch=image_arch)
                 return installed
             logger.info("Resolving PyPI image wheel: %s", image)
-            cached_dir = (
-                pull_pypi_image(image, arch=arch, cancel_event=cancel_event)
-                if cancel_event is not None
-                else pull_pypi_image(image, arch=arch)
-            )
+            cached_dir = pull_pypi_image(image, arch=arch, policy=pull, cancel_event=cancel_event)
             resolved_cached = self._resolve_local_image(cached_dir, arch=arch)
             cached_ver = parsed_pypi.version
             if cached_ver is None:
@@ -695,80 +675,85 @@ class ImageResolver:
                 local_dir=None,
             )
 
-        # 1. Explicit filesystem path (save or local image) always takes
-        #    priority over named stores, and unambiguous filesystem paths never
-        #    fall through to named stores or OCI registries.
-        explicit = Path(image)
-        if explicit.is_file() and explicit.name.endswith((".tar.gz", ".tar")):
-            raise RuntimeError(
-                f"Tar save files are no longer supported: {explicit}\n"
-                f"Extract the archive first: tar xzf {explicit}"
-            )
-        if explicit.is_dir():
-            if (explicit / FilePatterns.MANIFEST).exists() and (
-                explicit / FilePatterns.OVERLAYS_DIR
-            ).is_dir():
-                logger.info("Found save directory: %s", explicit)
-                return self._resolve_save(explicit)
+        if is_filesystem_path(image):
+            explicit = Path(image).expanduser()
+            if _is_save_dir(explicit) or explicit.is_file():
+                return self.resolve_save(explicit)
             if is_local_image_dir(explicit):
                 logger.info("Found local image directory: %s", explicit)
                 return self._resolve_local_image(explicit, arch=arch)
+            raise RuntimeError(
+                f"Local image directory not found: '{image}'\n"
+                f"Expected {FilePatterns.MANIFEST} and either "
+                f"{FilePatterns.LOCAL_IMAGE_QCOW2} or {FilePatterns.OVERLAYS_DIR}/."
+            )
 
-        if _is_bare_store_name(image):
-            # 2-3. Named saves: workspace store, global store
-            save_dir = self._find_save_dir(image)
-            if save_dir is not None:
-                return self._resolve_save(save_dir)
-
-            # 4-5. Named local images: workspace store, global store
-            image_dir = self._find_local_image_dir(image)
+        if pull != PullPolicy.Always:
+            image_dir = find_local_image_dir(image)
             if image_dir is not None:
                 return self._resolve_local_image(image_dir, arch=arch)
 
-        # 6. Schemeless OCI fallback (e.g. "python:3.12-slim", "ghcr.io/org/app:v1",
-        #    or bare "alpine" -> Docker Hub library/alpine:latest). Explicit
-        #    filesystem paths and invalid OCI refs never hit the network.
-        if not _is_filesystem_path(image):
-            try:
-                parsed_oci = parse_oci_ref(image)
-            except ValueError:
-                parsed_oci = None
-            if parsed_oci is not None:
-                logger.info("Resolving OCI image without Docker: %s", image)
-                try:
-                    cached_dir = (
-                        pull_oci_image(image, arch=arch, cancel_event=cancel_event)
-                        if cancel_event is not None
-                        else pull_oci_image(image, arch=arch)
-                    )
-                except OciImageNotFoundError as exc:
-                    auth_hint = (
-                        " (HTTP 401; if this is a private registry image, configure credentials "
-                        "in ~/.docker/config.json)"
-                        if exc.status_code == 401
-                        else ""
-                    )
-                    raise RuntimeError(
-                        f"Image not found: '{image}'\n"
-                        f"Not a save, a local image, or an OCI registry image "
-                        f"({parsed_oci.registry}/{parsed_oci.repository}:"
-                        f"{parsed_oci.reference}){auth_hint}.\n"
-                        f"For bundled PyPI images, use 'pypi://quicksand-alpine' or "
-                        f"AlpineSandbox().\n"
-                        f"Or build one from a Dockerfile with:\n"
-                        f"  quicksand dev build-image <Dockerfile> --name {image}"
-                    ) from exc
-                return self._resolve_local_image(cached_dir, arch=arch)
+        try:
+            parsed_oci = parse_oci_ref(image)
+        except ValueError as exc:
+            if is_oci_ref(image):
+                raise
+            raise RuntimeError(
+                f"Image not found: {image!r}. Pass an OCI reference, a pypi:// package, "
+                "a locally built image name, or an explicit path to an image or save."
+            ) from exc
 
-        # 7. Fail
-        raise RuntimeError(
-            f"Image not found: '{image}'\n"
-            f"Not a save or a local image.\n"
-            f"Pass an OCI reference (e.g. python:3.12-slim or ghcr.io/org/app:v1),\n"
-            f"a PyPI image package (e.g. pypi://quicksand-alpine),\n"
-            f"or build one from a Dockerfile with:\n"
-            f"  quicksand dev build-image <Dockerfile> --name {image}"
-        )
+        logger.info("Resolving OCI image without Docker: %s", image)
+        try:
+            cached_dir = pull_oci_image(image, arch=arch, policy=pull, cancel_event=cancel_event)
+        except OciImageNotFoundError as exc:
+            if is_oci_ref(image):
+                raise
+            auth_hint = (
+                " (HTTP 401; if this is a private registry image, configure credentials "
+                "in ~/.docker/config.json)"
+                if exc.status_code == 401
+                else ""
+            )
+            raise RuntimeError(
+                f"Image not found: {image!r}\n"
+                f"Not found in OCI registry ({parsed_oci.registry}/{parsed_oci.repository}:"
+                f"{parsed_oci.reference}){auth_hint}.\n"
+                "For bundled PyPI images, use 'pypi://quicksand-alpine' or AlpineSandbox().\n"
+                "For saved sandboxes, use Sandbox.load(name) or an explicit path.\n"
+                "To build a local image: quicksand dev build-image <Dockerfile> --name <name>"
+            ) from exc
+        return self._resolve_local_image(cached_dir, arch=arch)
+
+    def resolve_save(
+        self,
+        source: str | Path,
+        *,
+        workspace: Path | None = None,
+    ) -> ResolvedImage:
+        """Resolve a saved sandbox by store name or explicit filesystem path.
+
+        Named saves are resolved under ``workspace/<name>/`` when *workspace*
+        is given, otherwise under ``$QUICKSAND_HOME/sandboxes/<name>/``.
+        Explicit paths, including ``Path`` objects, bypass both locations.
+        The backing disk must already be available locally.
+        """
+        save_dir = save_path(source, workspace)
+
+        if save_dir.is_file() and save_dir.name.endswith((".tar.gz", ".tar")):
+            raise RuntimeError(
+                f"Tar save files are no longer supported: {save_dir}\n"
+                f"Extract the archive first: tar xzf {save_dir}"
+            )
+        if not save_dir.exists():
+            raise FileNotFoundError(f"Save not found: {save_dir}")
+        if not _is_save_dir(save_dir):
+            raise ValueError(
+                f"Not a valid save directory: {save_dir} "
+                f"(expected {FilePatterns.MANIFEST} and {FilePatterns.OVERLAYS_DIR}/)"
+            )
+        logger.info("Found save directory: %s", save_dir)
+        return self._resolve_save(save_dir)
 
     # =================================================================
     # Public: save validation
@@ -906,11 +891,11 @@ class ImageResolver:
         if mismatch is not None:
             raise RuntimeError(mismatch)
 
-        if manifest.base_sha256 is None and manifest.base_source != "local":
+        if manifest.base_sha256 is None:
             raise RuntimeError(
-                f"Save was created with an older pre-digest '{parent_name}' image package "
+                f"Save is missing a base_sha256 digest for '{parent_name}' "
                 f"and cannot be safely attached to '{parent_name}' ({parent_resolved.chain[0]}).\n"
-                "Restore this save using the original package versions that created it."
+                "Restore this save using the original image version that created it."
             )
 
         # Merge: parent's base disk + this save's overlays
@@ -945,8 +930,8 @@ class ImageResolver:
     ]:
         """Resolve a save's parent base image honoring ``base_source`` and ``base_path``.
 
-        Evaluates candidates lazily in priority order (workspace local store,
-        global local store, explicit ``base_path``, then package when allowed),
+        Evaluates candidates lazily in priority order (managed image store,
+        explicit ``base_path``, then package when allowed),
         hashing each candidate at most once and returning immediately on the
         first candidate whose digest matches.
         """
@@ -1142,22 +1127,14 @@ class ImageResolver:
             return None
 
         tried_dirs: set[Path] = set()
-        for store_root in local_image_search_dirs():
-            local_dir = store_root / parent_name
-            if not is_local_image_dir(local_dir):
-                continue
-            try:
-                resolved_local = local_dir.resolve()
-            except OSError:
-                resolved_local = local_dir
-            if resolved_local in tried_dirs:
-                continue
-            tried_dirs.add(resolved_local)
-            matched = _try_candidate(lambda d=local_dir: self._resolve_local_image(d, arch=arch))
+        local_dir = find_local_image_dir(parent_name)
+        if local_dir is not None:
+            tried_dirs.add(local_dir.resolve())
+            matched = _try_candidate(lambda: self._resolve_local_image(local_dir, arch=arch))
             if matched is not None:
                 return matched[0], matched[1], None
 
-        if manifest.base_path:
+        if manifest.base_path and Path(manifest.base_path).is_absolute():
             explicit_path = Path(manifest.base_path)
             try:
                 resolved_explicit = explicit_path.resolve()
@@ -1184,20 +1161,6 @@ class ImageResolver:
     # =================================================================
     # Internal: local image resolution
     # =================================================================
-
-    @staticmethod
-    def _find_local_image_dir(image: str) -> Path | None:
-        """Check the explicit path, then the workspace and global image stores."""
-        explicit = Path(image)
-        if is_local_image_dir(explicit):
-            logger.info("Found local image directory: %s", explicit)
-            return explicit
-        if not _is_bare_store_name(image):
-            return None
-        found = find_local_image_dir(image)
-        if found is not None:
-            logger.info("Found local image: %s", found)
-        return found
 
     @staticmethod
     def _resolve_local_image(image_dir: Path, *, arch: str | None = None) -> ResolvedImage:
@@ -1342,8 +1305,7 @@ class ImageResolver:
                 logger.info("Resolved base image via entry point: %s", ep.name)
                 return result
             except Exception as exc:
-                # Preserve any error from a matching installed entry point rather than
-                # falling through silently to an unrelated OCI registry image in Step 7.
+                # Preserve the provider error if no other matching entry point succeeds.
                 last_error = exc
                 logger.debug("Entry point %s raised %s: %s", ep.name, type(exc).__name__, exc)
                 continue
@@ -1405,42 +1367,6 @@ class ImageResolver:
         if image_dir is not None:
             return cls._resolve_local_image(image_dir, arch=arch)
         return cls._resolve_package_by_name(name, arch=arch)
-
-    # =================================================================
-    # Internal: utilities
-    # =================================================================
-
-    @staticmethod
-    def _find_save_dir(image: str) -> Path | None:
-        """Check filesystem locations for a save matching the image name.
-
-        Checks in order: explicit path, local saves, global saves. A save
-        directory holds a manifest and an ``overlays/`` subdirectory, which
-        distinguishes it from a local image directory.
-        Tar files are not supported — raises an error if encountered.
-        """
-        candidates = [
-            Path(image),  # 1. Explicit path
-            Path.cwd() / ".quicksand" / FilePatterns.SAVES_DIR / image,  # 2. Local save
-            Path.home() / ".quicksand" / FilePatterns.SAVES_DIR / image,  # 3. Global save
-        ]
-        for candidate in candidates:
-            if candidate.is_file():
-                if candidate.name.endswith((".tar.gz", ".tar")):
-                    raise RuntimeError(
-                        f"Tar save files are no longer supported: {candidate}\n"
-                        f"Extract the archive first: tar xzf {candidate}"
-                    )
-                # Not a tar — skip (not a save directory)
-                continue
-            if (
-                candidate.is_dir()
-                and (candidate / FilePatterns.MANIFEST).exists()
-                and (candidate / FilePatterns.OVERLAYS_DIR).is_dir()
-            ):
-                logger.info("Found save directory: %s", candidate)
-                return candidate
-        return None
 
 
 def _load_manifest(save_dir: Path) -> SaveManifest:

@@ -1,4 +1,4 @@
-"""List installed quicksand extras."""
+"""List installed quicksand extras and managed local builds."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     """Register the list subcommand."""
     parser = subparsers.add_parser(
         "list",
-        help="List installed quicksand extras",
+        help="List installed quicksand extras and managed local builds",
     )
     parser.add_argument(
         "--all",
@@ -37,7 +37,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
 
 
 def cmd(args: argparse.Namespace) -> int:
-    """Print installed quicksand extras."""
+    """Print installed quicksand extras and builds under ``$QUICKSAND_HOME/images/``."""
     try:
         qs_ver = version("quick-sandbox")
     except PackageNotFoundError:

@@ -55,6 +55,7 @@ class _SandboxProtocol(Protocol):
     _smb_server: SMBServer | None
     _netstack: HostNetStack | None
     _launch_cancelled: threading.Event
+    _mount_lock: asyncio.Lock
     _boot_mounts: list[MountHandle]
     _dynamic_mounts: list[MountHandle]
     _mount_cleanup_errors: list[tuple[str, Exception]]
@@ -62,6 +63,7 @@ class _SandboxProtocol(Protocol):
     _overlay_manager: OverlayManager | None
     _runtime_info: RuntimeInfo | None
     _save_name: str | None
+    _save_source: str | Path | None
     _workspace: Path | None
     _agent_client: AgentClient | None
     _agent_port: int | None

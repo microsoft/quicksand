@@ -5,7 +5,7 @@ Usage::
     import asyncio
     from quicksand.benchmark import benchmark
 
-    result = asyncio.run(benchmark("ubuntu", iterations=5))
+    result = asyncio.run(benchmark("oci://ubuntu", iterations=5))
     print(result)
 """
 
@@ -108,9 +108,10 @@ async def benchmark(
     """Measure boot time over *iterations* runs.
 
     Args:
-        image: Image reference to benchmark (e.g. ``"pypi://quicksand-ubuntu"``
-            for the bundled Ubuntu wheel, or ``"ubuntu"`` for the Docker Hub
-            OCI image).
+        image: Image reference to benchmark using the default sandbox pull
+            policy. Use ``"pypi://quicksand-ubuntu"`` for the Ubuntu wheel or
+            ``"oci://ubuntu"`` for Docker Hub even if a local build is named
+            ``"ubuntu"``.
         iterations: Number of boot cycles.
         mounts: Optional list of :class:`Mount` specs to include during boot.
 
@@ -204,7 +205,7 @@ def _parse_mount(value: str) -> Mount:
 
 def register_args(parser: argparse.ArgumentParser) -> None:
     """Add benchmark arguments to a parser."""
-    parser.add_argument("image", help="Image to benchmark (e.g. ubuntu)")
+    parser.add_argument("image", help="Image to benchmark (e.g. oci://ubuntu)")
     parser.add_argument(
         "-n", "--iterations", type=int, default=5, help="Number of boot iterations (default: 5)"
     )
@@ -213,7 +214,7 @@ def register_args(parser: argparse.ArgumentParser) -> None:
         "--mount",
         action="append",
         metavar="HOST:GUEST[:TYPE]",
-        help="Mount host directory into sandbox during boot (repeatable)",
+        help="Mount a host directory at boot (repeatable). It must not overlap QUICKSAND_HOME.",
     )
     parser.add_argument(
         "--json", action="store_true", dest="json_output", help="Output results as JSON"

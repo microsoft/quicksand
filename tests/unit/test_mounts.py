@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -33,6 +34,7 @@ class _MockSandbox(_MountMixin):
             network=NetworkPolicy.deny_all() if network is None else network,
         )
         self._smb_server = None
+        self._mount_lock = asyncio.Lock()
         self._boot_mounts: list[MountHandle] = []
         self._dynamic_mounts: list[MountHandle] = []
         self._qmp_checkpoints: list[str] = []
@@ -549,3 +551,213 @@ class TestSpecialCharsInPath:
 
         assert calls[0][0] == QuicksandGuestAgentMethod.MOUNT
         assert calls[0][1]["target"] == path
+
+
+class TestMountValidation:
+    """Tests for QUICKSAND_HOME overlap and contradictory mount permission checks."""
+
+    def test_rejects_mounts_overlapping_quicksand_home(self, tmp_path, monkeypatch):
+        home_dir = tmp_path / "userhome"
+        qs_home = home_dir / ".quicksand"
+        child_dir = qs_home / "cache" / "oci"
+        child_dir.mkdir(parents=True)
+        outside = tmp_path / "project"
+        outside.mkdir()
+        link_to_cache = outside / "sneaky"
+        link_to_cache.symlink_to(child_dir, target_is_directory=True)
+
+        monkeypatch.delenv("QUICKSAND_HOME", raising=False)
+        monkeypatch.setattr("pathlib.Path.home", classmethod(lambda cls: home_dir))
+
+        for host_path, readonly in [
+            (qs_home, False),
+            (qs_home, True),
+            (child_dir, False),
+            (child_dir, True),
+            (home_dir, False),
+            (home_dir, True),
+            (link_to_cache, False),
+        ]:
+            m = Mount(host=str(host_path), guest="/mnt/x", readonly=readonly)
+            with pytest.raises(ValueError) as exc_info:
+                SandboxConfig(image="ubuntu", mounts=[m])
+            msg = str(exc_info.value)
+            assert str(host_path) in msg
+            assert "/mnt/x" in msg
+            assert str(qs_home.resolve()) in msg
+            assert "QUICKSAND_HOME=" in msg
+
+        # Moving QUICKSAND_HOME elsewhere allows mounting home_dir while rejecting the new home.
+        alt_home = tmp_path / "alt-qs"
+        alt_home.mkdir()
+        monkeypatch.setenv("QUICKSAND_HOME", str(alt_home))
+
+        cfg = SandboxConfig(image="ubuntu", mounts=[Mount(host=str(home_dir), guest="/mnt/home")])
+        assert len(cfg.mounts) == 1
+
+        with pytest.raises(ValueError, match="QUICKSAND_HOME="):
+            SandboxConfig(image="ubuntu", mounts=[Mount(host=str(alt_home), guest="/mnt/alt")])
+
+    def test_rejects_contradictory_mount_permissions_and_allows_ro_parent_rw_child(
+        self, tmp_path, monkeypatch
+    ):
+        qs_home = tmp_path / "qs-home"
+        qs_home.mkdir()
+        monkeypatch.setenv("QUICKSAND_HOME", str(qs_home))
+
+        parent = tmp_path / "repo"
+        child = parent / "secrets"
+        sibling = tmp_path / "other"
+        child.mkdir(parents=True)
+        sibling.mkdir()
+
+        # Parent rw + child ro -> contradictory, must reject (regardless of ordering).
+        with pytest.raises(ValueError, match="Contradictory mount permissions"):
+            SandboxConfig(
+                image="ubuntu",
+                mounts=[
+                    Mount(host=str(parent), guest="/mnt/repo", readonly=False),
+                    Mount(host=str(child), guest="/mnt/secrets", readonly=True),
+                ],
+            )
+        with pytest.raises(ValueError, match="Contradictory mount permissions"):
+            SandboxConfig(
+                image="ubuntu",
+                mounts=[
+                    Mount(host=str(child), guest="/mnt/secrets", readonly=True),
+                    Mount(host=str(parent), guest="/mnt/repo", readonly=False),
+                ],
+            )
+
+        # Same host path mounted both rw and ro -> contradictory, must reject.
+        with pytest.raises(ValueError, match="Contradictory mount permissions"):
+            SandboxConfig(
+                image="ubuntu",
+                mounts=[
+                    Mount(host=str(parent), guest="/mnt/a", readonly=False),
+                    Mount(host=str(parent), guest="/mnt/b", readonly=True),
+                ],
+            )
+
+        # Parent ro + child rw -> legal.
+        cfg = SandboxConfig(
+            image="ubuntu",
+            mounts=[
+                Mount(host=str(parent), guest="/mnt/repo", readonly=True),
+                Mount(host=str(child), guest="/mnt/out", readonly=False),
+            ],
+        )
+        assert len(cfg.mounts) == 2
+
+        # Sibling mounts with mixed permissions -> legal.
+        cfg2 = SandboxConfig(
+            image="ubuntu",
+            mounts=[
+                Mount(host=str(parent), guest="/mnt/repo", readonly=False),
+                Mount(host=str(sibling), guest="/mnt/other", readonly=True),
+            ],
+        )
+        assert len(cfg2.mounts) == 2
+
+    @pytest.mark.asyncio
+    @patch("quicksand_core.sandbox._mounts.create_smb_server")
+    @patch("quicksand_core.sandbox._mounts.asyncio.sleep", new_callable=AsyncMock)
+    async def test_dynamic_mount_validation_and_post_unmount_recheck(
+        self, mock_sleep, mock_create_server, tmp_path, monkeypatch
+    ):
+        qs_home = tmp_path / "qs-home"
+        qs_home.mkdir()
+        monkeypatch.setenv("QUICKSAND_HOME", str(qs_home))
+
+        parent = tmp_path / "workspace"
+        child = parent / "sub"
+        child.mkdir(parents=True)
+
+        mock_server = MagicMock()
+        share_counter = 0
+
+        def add_share(host, readonly):
+            nonlocal share_counter
+            share_counter += 1
+            return f"QUICKSAND{share_counter}"
+
+        mock_server.add_share.side_effect = add_share
+        mock_server.credentials = ("guest", "")
+        mock_server.supports_byte_range_locks = False
+        mock_create_server.return_value = mock_server
+
+        sb = _MockSandbox(
+            mounts=[Mount(host=str(parent), guest="/mnt/ws", readonly=False)],
+        )
+        await sb._mount_shares()
+
+        # Dynamic mount overlapping QUICKSAND_HOME -> rejected before touching SMB server.
+        with pytest.raises(ValueError, match="QUICKSAND_HOME="):
+            await sb.mount(str(qs_home), "/mnt/qs")
+
+        # Dynamic ro child while rw parent is active -> rejected.
+        with pytest.raises(ValueError, match="Contradictory mount permissions"):
+            await sb.mount(str(child), "/mnt/sub", readonly=True)
+
+        # Unmounting the rw parent clears the conflict; ro child can then be mounted,
+        # and adding a dynamic rw parent on top of the active ro child is rejected.
+        await sb.unmount(sb._boot_mounts[0])
+        child_handle = await sb.mount(str(child), "/mnt/sub", readonly=True)
+        with pytest.raises(ValueError, match="Contradictory mount permissions"):
+            await sb.mount(str(parent), "/mnt/ws", readonly=False)
+
+        # Adding an ro parent while an rw child is active is legal.
+        await sb.unmount(child_handle)
+        await sb.mount(str(child), "/mnt/sub", readonly=False)
+        ro_parent_handle = await sb.mount(str(parent), "/mnt/ws", readonly=True)
+        assert ro_parent_handle.readonly is True
+
+    @pytest.mark.asyncio
+    async def test_concurrent_mounts_cannot_register_conflicting_shares(
+        self, tmp_path, monkeypatch
+    ):
+        async def mount_share(*args):
+            await asyncio.sleep(0)
+
+        sb = _MockSandbox()
+        server = MagicMock()
+        sb._smb_server = server
+        monkeypatch.setattr(sb, "_mount_cifs_share", mount_share)
+        first, second = await asyncio.gather(
+            sb.mount(tmp_path, "/mnt/work"),
+            sb.mount(tmp_path / "sub", "/mnt/sub", readonly=True),
+            return_exceptions=True,
+        )
+        assert isinstance(first, MountHandle)
+        assert isinstance(second, ValueError) and "Contradictory mount permissions" in str(second)
+        server.add_share.assert_called_once_with(str(tmp_path.resolve()), False)
+
+    @pytest.mark.asyncio
+    async def test_dynamic_share_keeps_the_validated_symlink_target(self, tmp_path):
+        work = tmp_path / "work"
+        work.mkdir()
+        alias = tmp_path / "alias"
+        alias.symlink_to(work, target_is_directory=True)
+        sb = _MockSandbox()
+        server = MagicMock()
+        server.credentials = ("guest", "")
+        sb._smb_server = server
+        await sb.mount(alias, "/mnt/work")
+        server.add_share.assert_called_once_with(str(work.resolve()), False)
+        alias.unlink()
+        with pytest.raises(ValueError, match="Contradictory mount permissions"):
+            await sb.mount(work / "sub", "/mnt/sub", readonly=True)
+
+    def test_9p_builder_rejects_overlapping_or_contradictory_mounts(self, tmp_path, monkeypatch):
+        from quicksand_core.qemu.platform import PlatformConfig
+
+        qs_home = tmp_path / "qs-home"
+        qs_home.mkdir()
+        monkeypatch.setenv("QUICKSAND_HOME", str(qs_home))
+
+        cfg = SandboxConfig(image="ubuntu", mounts=[])
+        # Simulate mutated config bypassing SandboxConfig.__post_init__.
+        cfg.mounts.append(Mount(host=str(qs_home), guest="/mnt/qs", type="9p"))
+        platform = PlatformConfig()
+        with pytest.raises(ValueError, match="QUICKSAND_HOME="):
+            platform._build_9p_args(cfg)

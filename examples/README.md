@@ -48,10 +48,10 @@ export OPENAI_API_KEY="sk-..."
 | `accelerator_config.py` | Hardware acceleration options | qemu + ubuntu |
 | `mounts.py` | Boot-time and hot mounts | qemu + ubuntu |
 | `checkpoint_revert.py` | In-session snapshots with revert | qemu + ubuntu |
-| `save.py` | Save and reload sandbox state | qemu + ubuntu |
-| `save_load_large.py` | Save/load stress test with large packages | qemu + alpine (or GHCR ubuntu-desktop with `--desktop`) |
+| `save.py` | Create a named save under `QUICKSAND_HOME` and resume it with `Sandbox.load()` | qemu + ubuntu |
+| `save_load_large.py` | Save large packages to an explicit directory and restore by path | qemu + alpine (or GHCR ubuntu-desktop with `--desktop`) |
 | `error_handling.py` | Exit codes, stderr, timeouts | qemu + ubuntu |
-| `custom_image.py` | Use a custom image from Dockerfile | qemu + dev (Docker) |
+| `custom_image.py` | Run a local `build-image` result with `PullPolicy.Never` | qemu + dev (Docker) |
 | `gui_input.py` | Desktop GUI automation (keyboard, mouse) | qemu (pulls `ghcr.io/microsoft/quicksand/ubuntu-desktop`) |
 | `ai_agent.py` | Sandboxed AI agent using the OpenAI Responses API | qemu + `openai` (`OPENAI_API_KEY`, pulls `python:3.12-slim`) |
 

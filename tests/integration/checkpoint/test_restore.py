@@ -17,14 +17,14 @@ class TestSaveLoad:
 
     @skip_no_qemu
     @pytest.mark.asyncio
-    async def test_save_load_cycle(self, real_image, real_kernel, tmp_dir):
+    async def test_save_load_cycle(self, real_image, real_kernel, tmp_dir, monkeypatch):
         """Test full save and load cycle."""
+        monkeypatch.setenv("QUICKSAND_HOME", str(tmp_dir))
         async with Sandbox(image="pypi://quicksand-ubuntu") as sb:
             await sb.execute("echo 'save test' > /root/marker.txt")
-            await sb.save("my-save", workspace=tmp_dir)
+            await sb.save("my-save")
 
-        loaded = Sandbox(image=str(tmp_dir / "my-save"))
-        async with loaded:
+        async with Sandbox.load("my-save") as loaded:
             result = await loaded.execute("cat /root/marker.txt")
             assert result.exit_code == 0
             assert "save test" in result.stdout
@@ -121,8 +121,8 @@ class TestSaveLoad:
             await sb.save("reusable", workspace=tmp_dir)
 
         # Load, write more, save again to the same name
-        loaded = Sandbox(
-            image=str(tmp_dir / "reusable"),
+        loaded = Sandbox.load(
+            "reusable",
             save="reusable",
             workspace=tmp_dir,
         )

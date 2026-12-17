@@ -7,7 +7,7 @@ Saving uses QMP blockdev-snapshot-sync:
      overlay; the old overlay is left frozen and consistent.
   4. Write the frozen overlay chain to a save directory.
 
-QMP is always started alongside QEMU, so save() is always non-destructive.
+Saving leaves the VM running and replaces any previous save at the destination.
 """
 
 from __future__ import annotations
@@ -131,11 +131,14 @@ class _SaveMixin(_SandboxProtocol):
 
         The sandbox keeps running after the save (hot save via QMP). Only disk
         state is saved — no RAM state is included. Load the save with
-        ``Sandbox(image="save-name")`` on a machine with the same backing image.
+        ``Sandbox.load("save-name")`` on a machine with the same backing image.
 
         Args:
-            name: Save name (e.g. "my-env"). Written to ``<workspace>/<name>/``.
-            workspace: Parent directory for saves. Defaults to ``$CWD/.quicksand/sandboxes/``.
+            name: Single name without a leading dot (e.g. ``"my-env"``) or
+                explicit path (e.g. ``"./my-env"``). Saving replaces the
+                destination directory.
+            workspace: Parent directory for named saves in this call. Defaults
+                to ``$QUICKSAND_HOME/sandboxes/``. Ignored for explicit paths.
             compress: Compress overlay qcow2 files to reduce save size.
                 Slower but produces smaller saves for distribution.
             delete_checkpoints: If True, delete all active in-session checkpoint
@@ -146,6 +149,7 @@ class _SaveMixin(_SandboxProtocol):
             SaveManifest with details about the saved state.
 
         Raises:
+            ValueError: If the save name or destination is invalid.
             RuntimeError: If sandbox is not running, has active checkpoint snapshots
                 (when delete_checkpoints=False), or save fails.
         """
@@ -184,6 +188,7 @@ class _SaveMixin(_SandboxProtocol):
         assert self._overlay_path is not None
         assert self._temp_dir is not None
         assert self._image is not None
+        writer = SaveWriter(name, workspace=workspace)
 
         # Verify the backing disk QEMU booted from is still intact before
         # touching guest state or pivoting the overlay.
@@ -292,7 +297,6 @@ class _SaveMixin(_SandboxProtocol):
 
         manifest = draft_manifest.model_copy(update={"base_sha256": base_sha256})
 
-        writer = SaveWriter(name, workspace=workspace)
         qemu_img = self._overlay_manager._qemu_img if compress else None
         return writer.write(
             overlay_chain=chain,
@@ -304,10 +308,11 @@ class _SaveMixin(_SandboxProtocol):
 
     @staticmethod
     def validate_save(path: str | Path) -> SaveManifest:
-        """Validate a save without loading it.
+        """Check a save's manifest and overlays without resolving its backing disk.
 
         Args:
-            path: Path to the save directory.
+            path: Directory path, not a managed name. For a named save, pass
+                ``quicksand_home() / "sandboxes" / name``.
 
         Returns:
             SaveManifest if valid.
@@ -318,7 +323,7 @@ class _SaveMixin(_SandboxProtocol):
         """
         from ..qemu.image_resolver import ImageResolver
 
-        save_path = Path(path)
+        save_path = Path(path).expanduser()
         if not save_path.exists():
             raise FileNotFoundError(f"Save not found: {save_path}")
 

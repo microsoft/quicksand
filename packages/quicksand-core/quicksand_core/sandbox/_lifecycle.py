@@ -150,14 +150,21 @@ class _LifecycleMixin(_SandboxProtocol):
         return get_platform_config()
 
     def _resolve_image(self) -> None:
-        """Resolve config.image to concrete paths using ImageResolver."""
+        """Resolve config.image (or a Sandbox.load() save source) using ImageResolver."""
         from ..qemu.image_resolver import ImageResolver
 
-        self._image = ImageResolver().resolve(
-            self.config.image,
-            arch=self.config.arch,
-            cancel_event=self._launch_cancelled,
-        )
+        if self._save_source is not None:
+            self._image = ImageResolver().resolve_save(
+                self._save_source,
+                workspace=self._workspace,
+            )
+        else:
+            self._image = ImageResolver().resolve(
+                self.config.image,
+                pull=self.config.pull,
+                arch=self.config.arch,
+                cancel_event=self._launch_cancelled,
+            )
 
     def _detect_accelerator(self) -> None:
         """Resolve config.accel to a concrete Accelerator and adjust boot timeout."""

@@ -5,8 +5,8 @@ by querying PEP 503 simple indexes (PyPI and the Quicksand index by default, or
 an explicit custom index URL), downloading the matching wheel for the target
 guest architecture, verifying SHA-256 and standalone qcow2 integrity, and
 extracting ``image.qcow2`` + ``manifest.json`` into
-``~/.quicksand/cache/pypi/<package>/<version>/<arch>/`` (or
-``~/.quicksand/cache/pypi/_indexes/<hash>/<package>/<version>/<arch>/`` for
+``$QUICKSAND_HOME/cache/pypi/<package>/<version>/<arch>/`` (or
+``$QUICKSAND_HOME/cache/pypi/_indexes/<hash>/<package>/<version>/<arch>/`` for
 inline custom indexes).
 """
 
@@ -37,9 +37,15 @@ from typing import Any
 import httpx
 
 from .._index import PYPI_INDEX_URL, QUICKSAND_INDEX_URL
-from .._types import FilePatterns, ImageConfig, LocalImageManifest
+from .._paths import quicksand_pypi_cache_dir
+from .._types import FilePatterns, ImageConfig, LocalImageManifest, PullPolicy
 from ..host.arch import Architecture, _detect_architecture
-from .image_resolver import LOCAL_IMAGE_VERSION, QUICKSAND_KERNEL, _validate_standalone_qcow2
+from .image_resolver import (
+    LOCAL_IMAGE_VERSION,
+    QUICKSAND_KERNEL,
+    ImageNotCachedError,
+    _validate_standalone_qcow2,
+)
 from .oci import _cancellable_http, _check_cancelled
 
 logger = logging.getLogger("quicksand.pypi")
@@ -80,8 +86,8 @@ def is_pypi_ref(image: str) -> bool:
 
 
 def default_pypi_cache_dir() -> Path:
-    """Return the default PyPI image cache root (``~/.quicksand/cache/pypi``)."""
-    return Path.home() / ".quicksand" / "cache" / "pypi"
+    """Return the default PyPI image cache root (``$QUICKSAND_HOME/cache/pypi``)."""
+    return quicksand_pypi_cache_dir()
 
 
 def _normalize_package_name(name: str) -> str:
@@ -543,7 +549,8 @@ def find_cached_pypi_dirs(
     ptr = _latest_pointer_path(root, norm_pkg, target_arch, index_url=index_url)
     if ptr.is_file():
         try:
-            pinned = json.loads(ptr.read_text(encoding="utf-8")).get("version")
+            data = json.loads(ptr.read_text(encoding="utf-8"))
+            pinned = data.get("version") if isinstance(data, dict) else None
             if isinstance(pinned, str) and pinned:
                 candidate = _safe_cached_dir(
                     root, norm_pkg, pinned, target_arch, index_url=index_url
@@ -888,6 +895,7 @@ def pull_pypi_image(
     arch: str | None = None,
     cache_root: Path | None = None,
     force: bool = False,
+    policy: PullPolicy | None = None,
     index_urls: Sequence[str] | None = None,
     http_client: httpx.Client | None = None,
     cancel_event: threading.Event | None = None,
@@ -895,14 +903,18 @@ def pull_pypi_image(
     """Download and cache a ``pypi://[<host>[/<index-path>]/]<package>[==<version>]`` image wheel.
 
     Returns a standard local image directory containing ``image.qcow2`` and
-    ``manifest.json`` under ``~/.quicksand/cache/pypi/``. Does not mutate the
+    ``manifest.json`` under ``$QUICKSAND_HOME/cache/pypi/``. Does not mutate the
     active Python environment.
 
     Args:
         ref: PyPI image reference, optionally including an index and version.
         arch: Target guest architecture. Defaults to the host architecture.
         cache_root: Override the image cache directory.
-        force: Download and extract the wheel even if already cached.
+        force: Download and extract the wheel even if already cached. Cannot
+            be combined with ``PullPolicy.Never``.
+        policy: Apply :class:`PullPolicy` to the wheel cache and index only,
+            without checking installed packages. With no policy, refresh
+            unpinned versions and allow an offline cache fallback.
         index_urls: Package indexes to query instead of the defaults. Cannot
             be combined with an index in ``ref``.
         http_client: Optional caller-owned ``httpx.Client``.
@@ -911,6 +923,11 @@ def pull_pypi_image(
             when it observes the request.
     """
     _check_cancelled(cancel_event)
+    if policy is not None:
+        policy = PullPolicy(policy)
+    if force and policy == PullPolicy.Never:
+        raise ValueError("Cannot force a pull with pull=never")
+    require_index = force or policy == PullPolicy.Always
     parsed = parse_pypi_ref(ref)
     if parsed.index_url is not None and index_urls is not None:
         raise ValueError(
@@ -919,17 +936,21 @@ def pull_pypi_image(
         )
     target_arch = _normalize_target_arch(arch)
     root = Path(cache_root) if cache_root is not None else default_pypi_cache_dir()
-    _mkdir_private(root, parents=True, exist_ok=True)
-
-    # Fast path: pinned version already cached -> zero network calls.
-    if not force and parsed.version is not None:
-        direct_dir = _safe_cached_dir(
-            root, parsed.package, parsed.version, target_arch, index_url=parsed.index_url
+    if not require_index and (parsed.version is not None or policy is not None):
+        cached = find_cached_pypi_dirs(
+            parsed.package,
+            version=parsed.version,
+            arch=target_arch,
+            cache_dir=root,
+            index_url=parsed.index_url,
         )
-        if _is_cached_pypi_dir_ready(direct_dir, expected_arch=target_arch):
-            logger.debug("Using cached PyPI image: %s", direct_dir)
-            return direct_dir
+        if cached:
+            logger.debug("Using cached PyPI image: %s", cached[0])
+            return cached[0]
+    if policy == PullPolicy.Never:
+        raise ImageNotCachedError(ref, target_arch)
 
+    _mkdir_private(root, parents=True, exist_ok=True)
     latest_ptr = _latest_pointer_path(root, parsed.package, target_arch, index_url=parsed.index_url)
     if index_urls is not None:
         indexes = list(index_urls)
@@ -988,7 +1009,7 @@ def pull_pypi_image(
                     resp.close()
 
         def _fallback_or_raise_transport_error() -> Path:
-            if not force and parsed.version is None and latest_ptr.is_file():
+            if not require_index and parsed.version is None and latest_ptr.is_file():
                 try:
                     ptr_data = json.loads(latest_ptr.read_text(encoding="utf-8"))
                     saved_ver = ptr_data.get("version") if isinstance(ptr_data, dict) else None

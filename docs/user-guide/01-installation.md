@@ -31,7 +31,7 @@ dependencies = [
 
 ## Pre-pulling images without extras
 
-Pre-pull any OCI or PyPI image into the local cache (`~/.quicksand/cache/`) without installing extra Python packages:
+Pre-pull any OCI or PyPI image into the local cache (`$QUICKSAND_HOME/cache/`, default `~/.quicksand/cache/`) without installing extra Python packages:
 
 ```bash
 quicksand pull python:3.12-slim
@@ -39,18 +39,18 @@ quicksand pull pypi://quicksand-alpine
 quicksand pull ghcr.io/microsoft/quicksand/ubuntu-desktop
 ```
 
-`quicksand pull` caches the image without installing a Python package. Use `Sandbox` with the same reference:
+`quicksand pull` caches the image without installing a Python package. Use `Sandbox` with the same reference and `PullPolicy.Never` to require a local copy:
 
 ```python
-from quicksand import Sandbox
+from quicksand import PullPolicy, Sandbox
 
-# Boot any OCI registry image without Docker
-async with Sandbox(image="python:3.12-slim") as sb:
+# Boot the pre-pulled image without Docker or a registry request
+async with Sandbox(image="python:3.12-slim", pull=PullPolicy.Never) as sb:
     result = await sb.execute("python3 --version")
     print(result.stdout)
 
 # Or use the PyPI image without the alpine extra
-async with Sandbox(image="pypi://quicksand-alpine") as sb:
+async with Sandbox(image="pypi://quicksand-alpine", pull=PullPolicy.Never) as sb:
     result = await sb.execute("echo hello")
     print(result.stdout)
 ```
@@ -99,7 +99,7 @@ If this prints a Linux kernel version, everything is working.
 - **Python 3.11+**
 - **macOS, Linux, or Windows.** Hardware acceleration is auto-detected (HVF on macOS, KVM on Linux, WHPX on Windows). Software emulation (TCG) is used as a fallback but is much slower.
 - **No root privileges required.** Runs as a normal user process with no administrator or `sudo` rights.
-- **No Docker required for running images.** Container images from OCI registries run directly without Docker installed. Docker is only needed to *build* custom Dockerfiles locally with `quicksand dev build-image`.
+- **No Docker required for running images.** Container images from OCI registries run directly without Docker installed. `quicksand dev build-image` requires Docker to build a Dockerfile or export an image from the local Docker daemon.
 - **Windows ARM64:** Use native ARM64 Python rather than emulated x86_64 Python so hardware acceleration and the matching ARM64 runtime are selected.
 - **Older Linux distributions:** The bundled QEMU requires glibc 2.38 or newer. On older distributions, install system QEMU **7.2 or newer** (required for `-netdev stream` networking, including the default `NetworkPolicy.deny_all()`; older system QEMU builds only work with `network=False`).
 

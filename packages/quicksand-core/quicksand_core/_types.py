@@ -61,7 +61,13 @@ virtio-9p device configured at QEMU startup (permanent, no network required)."""
 
 @dataclass
 class Mount:
-    """Specification for mounting a host directory into the guest."""
+    """Share a host directory with the guest via CIFS or boot-time 9p.
+
+    After resolving symlinks, ``host`` must not equal, contain, or be inside
+    ``QUICKSAND_HOME`` (default ``~/.quicksand``), even when read-only.
+    A writable host mount cannot cover a read-only mount of the same directory
+    or a child. A read-only parent with a writable child is allowed.
+    """
 
     host: str | Path
     guest: str
@@ -1373,7 +1379,7 @@ class FilePatterns:
     OVERLAYS_DIR = "overlays"
     MANIFEST = "manifest.json"
     CONSOLE_LOG = "console.log"
-    # Local image store: ``.quicksand/images/<name>/`` holds a base disk built
+    # Local image store: ``$QUICKSAND_HOME/images/<name>/`` holds a base disk built
     # from a Docker image or Dockerfile (see ``quicksand dev build-image``).
     LOCAL_IMAGES_DIR = "images"
     SAVES_DIR = "sandboxes"
@@ -1476,6 +1482,7 @@ class EnvironmentVariables:
     """Environment variable names used by quicksand."""
 
     QEMU_MODULE_DIR = "QEMU_MODULE_DIR"
+    QUICKSAND_HOME = "QUICKSAND_HOME"
 
 
 # =============================================================================
@@ -1550,7 +1557,7 @@ class ExecuteResult:
 
 @dataclass(frozen=True)
 class MountHandle:
-    """Opaque handle returned by Sandbox.mount()."""
+    """An active mount. ``host`` is the resolved host path used for the share."""
 
     host: str
     guest: str
@@ -1702,18 +1709,38 @@ class BootTiming:
 # =============================================================================
 
 
+class PullPolicy(StrEnum):
+    """When to fetch an image before starting a sandbox.
+
+    - ``Missing`` (default): use a matching local build, installed image
+      package or cached image before pulling.
+    - ``Always``: skip named builds and installed packages, check the registry
+      or index, and reuse the cached disk if unchanged. Refresh errors propagate.
+    - ``Never``: require a local copy without contacting the registry or index.
+
+    Explicit paths and saved sandboxes are always local. This policy does not
+    control guest networking.
+    """
+
+    Missing = "missing"
+    Always = "always"
+    Never = "never"
+
+
 class SandboxConfig(BaseModel):
     """Frozen configuration for a sandbox VM.
 
-    ``image`` is resolved at start time: an OCI reference (``"python:3.12-slim"``,
-    ``"docker://..."``, ``"oci://..."``), a PyPI image package
-    (``"pypi://quicksand-alpine"``), a local built image name (``"my-app"``),
-    a save name (``"my-save"``), or a filesystem path.
+    At start time, a bare ``image`` name prefers a managed build before OCI
+    unless ``pull=PullPolicy.Always``. Explicit ``oci://`` and ``docker://``
+    references bypass named builds. ``pypi://`` selects an image package.
+    Use an explicit path for an image or save directory, or :meth:`Sandbox.load`
+    for a named save.
     """
 
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     image: str
+    pull: PullPolicy = PullPolicy.Missing
     arch: str | None = None
     memory: str = "512M"
     cpus: int = 1
@@ -1792,6 +1819,14 @@ class SandboxConfig(BaseModel):
         return [f for f in self.port_forwards if not f.host_to_guest]
 
     @model_validator(mode="after")
+    def _validate_mounts(self) -> SandboxConfig:
+        if self.mounts:
+            from ._paths import validate_mounts
+
+            validate_mounts(self.mounts)
+        return self
+
+    @model_validator(mode="after")
     def _validate_port_forwards(self) -> SandboxConfig:
         if not self.network_enabled:
             if any(m.type == "cifs" for m in self.mounts):
@@ -1858,13 +1893,8 @@ class SandboxConfig(BaseModel):
         return parse_memory_size(self.memory)
 
 
-class SandboxConfigParams(TypedDict, total=False):
-    """TypedDict mirror of :class:`SandboxConfig` for ``Unpack``-based kwargs.
-
-    ``image`` is intentionally excluded — it is exposed as an explicit
-    parameter on ``Sandbox.__init__`` and its subclasses so they can give it
-    a class-specific default. Kept in sync by the assertion below.
-    """
+class _SandboxConfigKwargs(TypedDict, total=False):
+    """Configuration options not already explicit in ``Sandbox.__init__``."""
 
     arch: str | None
     memory: str
@@ -1878,6 +1908,12 @@ class SandboxConfigParams(TypedDict, total=False):
     disk_size: str | None
     enable_display: bool
     host_dns_proxy: bool | None
+
+
+class SandboxConfigParams(_SandboxConfigKwargs, total=False):
+    """Configuration forwarded by subclasses that supply their own ``image``."""
+
+    pull: PullPolicy
 
 
 _td_keys = set(SandboxConfigParams.__annotations__) | {"image"}
@@ -1907,6 +1943,7 @@ class SaveManifest(BaseModel):
     ``config`` is a ``SandboxConfig`` with ``image`` set to the canonical
     base image name and ``mounts`` cleared. The save directory's
     ``overlays/`` subdirectory is the canonical source for the overlay chain.
+    Restore requires ``base_sha256`` and a matching local backing disk.
     """
 
     version: int
@@ -1968,8 +2005,9 @@ class LocalImageManifest(BaseModel):
 
     A local image is a standalone ext4 rootfs disk (``image.qcow2``) built from
     a Docker image, Dockerfile, or OCI registry ref and booted with
-    ``quicksand-kernel``. It lives under ``.quicksand/images/<name>/`` and
-    resolves by bare ``name`` before falling back to OCI registries.
+    ``quicksand-kernel``. Only builds under ``$QUICKSAND_HOME/images/<name>/``
+    are selected by bare name. Cached registry images are selected by OCI
+    reference and explicit workspace builds by filesystem path.
 
     ``source`` is the Docker reference or Dockerfile path the image was built
     from. ``digest`` is the source image ID, used to skip rebuilds when the

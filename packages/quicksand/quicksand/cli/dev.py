@@ -32,8 +32,8 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         help="Build a pristine sandbox image from a Docker image or Dockerfile (requires Docker)",
         description=(
             "Export any Docker image or Dockerfile as an unmodified rootfs under "
-            ".quicksand/images/<name>/ booted with quicksand-kernel. Launch it with "
-            "`quicksand run <name>` or Sandbox(image=<name>)."
+            "$QUICKSAND_HOME/images/<name>/ booted with quicksand-kernel. Launch it with "
+            "`quicksand run <name>` or Sandbox(image='<name>')."
         ),
     )
     build_parser.add_argument(
@@ -60,7 +60,8 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         "--workspace",
         type=Path,
         default=None,
-        help="Store under <workspace>/.quicksand/images/ instead of ~/.quicksand/images/",
+        help="Store under <workspace>/.quicksand/images/ instead of $QUICKSAND_HOME/images/. "
+        "Launch by explicit path, not by name.",
     )
 
     parser.set_defaults(_dev_parser=parser)
@@ -106,8 +107,9 @@ def _cmd_build_image(args: argparse.Namespace) -> int:
 
     print(f"Built image '{args.name}' at {image_dir}")
     print("Launch it with:")
-    print(f"  quicksand run {args.name}")
-    print(f'  Sandbox(image="{args.name}")')
+    ref = image_dir.absolute().as_posix() if args.workspace is not None else args.name
+    print(f"  quicksand run {ref}")
+    print(f'  Sandbox(image="{ref}")')
     return 0
 
 

@@ -8,7 +8,7 @@ name. Requires Docker and the dev extra:
     pip install 'quick-sandbox[dev]'
 
 Build once (exports the container filesystem into a pristine ext4 qcow2 booted
-with quicksand-kernel, stored under ~/.quicksand/images/py312/):
+with quicksand-kernel, stored under $QUICKSAND_HOME/images/py312/):
 
     quicksand dev build-image python:3.12 --name py312
 
@@ -16,23 +16,23 @@ Note: if you don't need a custom Dockerfile, you can also pass
 ``image="docker://python:3.12"`` directly to ``Sandbox()`` with zero Docker
 required (only ``quick-sandbox``).
 
-Or from a Dockerfile whose FROM can be anything:
+Or build your own Dockerfile that includes Python and pip:
 
-    quicksand dev build-image ./Dockerfile --name my-tool
+    quicksand dev build-image ./Dockerfile --name py312
 
 Then run this script.
 """
 
 import asyncio
 
-from quicksand import NetworkPolicy, Sandbox
+from quicksand import NetworkPolicy, PullPolicy, Sandbox
 
 
 async def main():
-    # "py312" resolves to ~/.quicksand/images/py312/ built by the command above.
-    # Allow public internet egress for the install step so pip can reach PyPI.
+    # Require a local image, but allow the guest to reach PyPI for the install.
     async with Sandbox(
         image="py312",
+        pull=PullPolicy.Never,
         memory="2G",
         cpus=4,
         network=NetworkPolicy.public(),
@@ -40,13 +40,13 @@ async def main():
         result = await sb.execute("python --version")
         print(f"Python version: {result.stdout.strip()}")
 
-        # The image is a full VM: install more, then save it as a new image.
+        # Save the changes without modifying the local build.
         install = await sb.execute("pip install --quiet requests")
         if install.exit_code != 0:
             raise RuntimeError(f"pip install failed: {install.stderr}")
         await sb.save("py312-requests")
 
-    async with Sandbox(image="py312-requests") as sb:
+    async with Sandbox.load("py312-requests") as sb:
         result = await sb.execute("python -c 'import requests; print(requests.__version__)'")
         print(f"requests version: {result.stdout.strip()}")
 

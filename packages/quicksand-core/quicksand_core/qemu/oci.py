@@ -42,16 +42,18 @@ from typing import Any
 
 import httpx
 
+from .._paths import is_filesystem_path, quicksand_oci_cache_dir
 from .._types import (
     NO_WINDOW_CREATIONFLAGS,
     EnvironmentVariables,
     FilePatterns,
     ImageConfig,
     LocalImageManifest,
+    PullPolicy,
 )
 from ..host.arch import Architecture, _detect_architecture
 from ..host.os_ import Accelerator
-from .image_resolver import LOCAL_IMAGE_VERSION, QUICKSAND_KERNEL
+from .image_resolver import LOCAL_IMAGE_VERSION, QUICKSAND_KERNEL, ImageNotCachedError
 from .platform import get_platform_config_for_arch, get_runtime
 
 logger = logging.getLogger("quicksand.oci")
@@ -183,8 +185,8 @@ def is_oci_ref(image: str) -> bool:
 
 
 def default_oci_cache_dir() -> Path:
-    """Return the default OCI cache root (``~/.quicksand/cache/oci``)."""
-    return Path.home() / ".quicksand" / "cache" / "oci"
+    """Return the default OCI cache root (``$QUICKSAND_HOME/cache/oci``)."""
+    return quicksand_oci_cache_dir()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -250,12 +252,7 @@ def parse_oci_ref(ref: str) -> OciImageRef:
         raise ValueError(f"Unsupported scheme in OCI image reference: {ref!r}")
     if any(ch.isspace() for ch in body):
         raise ValueError(f"Whitespace is not allowed in OCI image reference: {ref!r}")
-    if (
-        body in (".", "..")
-        or body.startswith(("./", "../", "/", "~", "\\"))
-        or "\\" in body
-        or (len(body) >= 3 and body[0].isalpha() and body[1] == ":" and body[2] in ("/", "\\"))
-    ):
+    if is_filesystem_path(body):
         raise ValueError(f"Filesystem path is not an OCI image reference: {ref!r}")
 
     digest: str | None = None
@@ -2492,7 +2489,7 @@ def _is_cached_image_ready(
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return data.get("arch") == expected_arch
+    return isinstance(data, dict) and data.get("arch") == expected_arch
 
 
 def pull_oci_image(
@@ -2501,6 +2498,7 @@ def pull_oci_image(
     arch: str | None = None,
     cache_root: Path | None = None,
     force: bool = False,
+    policy: PullPolicy | None = None,
     http_client: httpx.Client | None = None,
     scheme: str | None = None,
     cancel_event: threading.Event | None = None,
@@ -2509,8 +2507,7 @@ def pull_oci_image(
 
     The returned directory is a standard Quicksand local image directory
     (``manifest.json`` + ``image.qcow2``) cached under
-    ``~/.quicksand/cache/oci/images/v2/<digest>/``. Tags are checked against
-    the registry on subsequent pulls. Cached digest pins skip that check.
+    ``$QUICKSAND_HOME/cache/oci/images/v2/<digest>/``.
 
     Args:
         ref: OCI image reference, either schemeless (``"alpine:3.23"``,
@@ -2518,8 +2515,12 @@ def pull_oci_image(
         arch: Target guest architecture (``"amd64"`` or ``"arm64"``). Defaults
             to the host architecture.
         cache_root: Override cache directory (defaults to
-            ``~/.quicksand/cache/oci``).
-        force: Rebuild even if the resolved digest is already cached.
+            ``$QUICKSAND_HOME/cache/oci``).
+        force: Rebuild even if the resolved digest is already cached. Cannot
+            be combined with ``PullPolicy.Never``.
+        policy: Apply :class:`PullPolicy` to the OCI cache and registry only,
+            without checking named builds. With no policy, refresh tags,
+            reuse cached digest pins and allow an offline cache fallback.
         http_client: Optional custom :class:`httpx.Client` (used in tests).
         scheme: Optional URL scheme override (``"http"`` or ``"https"``).
         cancel_event: Set this ``threading.Event`` from another thread to
@@ -2527,10 +2528,14 @@ def pull_oci_image(
             when it observes the request.
     """
     _check_cancelled(cancel_event)
+    if policy is not None:
+        policy = PullPolicy(policy)
+    if force and policy == PullPolicy.Never:
+        raise ValueError("Cannot force a pull with pull=never")
+    require_registry = force or policy == PullPolicy.Always
     parsed = parse_oci_ref(ref)
     target_arch = _normalize_target_arch(arch)
     root = Path(cache_root) if cache_root is not None else default_oci_cache_dir()
-    _mkdir_private(root, parents=True, exist_ok=True)
     blobs_dir = root / "blobs"
     pointer_key = (
         f"{OCI_REF_PREFIX}{parsed.registry}/{parsed.repository}@{parsed.digest}"
@@ -2549,27 +2554,25 @@ def pull_oci_image(
             (_legacy_tag_pointer_path(root, parsed.canonical, target_arch), parsed.canonical, True)
         )
 
-    # Fast path: digest-pinned reference already cached -> zero network calls.
-    # Handles both direct platform-manifest digests and immutable multi-arch
-    # OCI index digests via their version-scoped v2 platform-manifest pointer.
-    if not force and parsed.digest is not None:
-        direct_dir = _image_cache_dir(root, parsed.digest)
-        if _is_cached_image_ready(direct_dir, expected_arch=target_arch):
-            logger.debug("Using cached digest-pinned OCI image: %s", direct_dir)
-            return direct_dir
+    # Tags and multi-arch index digests both point to a platform-specific disk.
+    if not require_registry and (parsed.digest is not None or policy is not None):
+        if parsed.digest is not None:
+            direct_dir = _image_cache_dir(root, parsed.digest)
+            if _is_cached_image_ready(direct_dir, expected_arch=target_arch):
+                logger.debug("Using cached digest-pinned OCI image: %s", direct_dir)
+                return direct_dir
         cached_digest = _read_tag_pointer(
             tag_ptr, expected_ref=pointer_key, expected_arch=target_arch
         )
         if cached_digest is not None:
             indexed_dir = _image_cache_dir(root, cached_digest)
             if _is_cached_image_ready(indexed_dir, expected_arch=target_arch):
-                logger.debug(
-                    "Using cached digest-pinned OCI index image: %s -> %s",
-                    parsed.digest,
-                    indexed_dir,
-                )
+                logger.debug("Using cached OCI image: %s -> %s", ref, indexed_dir)
                 return indexed_dir
+    if policy == PullPolicy.Never:
+        raise ImageNotCachedError(ref, target_arch)
 
+    _mkdir_private(root, parents=True, exist_ok=True)
     resolved_index_digests: list[str] = []
     depth_cutoff_hit: list[bool] = [False]
 
@@ -2638,7 +2641,7 @@ def pull_oci_image(
         except httpx.TransportError as e:
             # Offline resilience: only on transport/network errors, reuse a
             # previously resolved cached image (v2 or legacy v1) if complete.
-            if not force:
+            if not require_registry:
                 fallback_cached = _find_fallback_cached_image()
                 if fallback_cached is not None:
                     logger.warning(
@@ -2650,7 +2653,7 @@ def pull_oci_image(
                     return fallback_cached
             raise RuntimeError(f"Failed to fetch OCI manifest for {ref}: {e}") from e
         except _OciAuthError as e:
-            if not force and parsed.digest is not None:
+            if not require_registry and parsed.digest is not None:
                 fallback_cached = _find_fallback_cached_image()
                 if fallback_cached is not None:
                     logger.warning(
@@ -2667,7 +2670,7 @@ def pull_oci_image(
             # the registry GC'd the manifest (404), rejected expired creds (401/403),
             # or is transiently unavailable (429/5xx).
             if (
-                not force
+                not require_registry
                 and parsed.digest is not None
                 and (status in {401, 403, 404, 429} or status >= 500)
             ):
@@ -2712,7 +2715,7 @@ def pull_oci_image(
         # resolved manifest_digest already has a complete legacy v1 disk on disk,
         # preserve it on transient/404/auth blob download failures too.
         def _legacy_fallback_for_blob_error(exc: Exception) -> Path | None:
-            if force:
+            if require_registry:
                 return None
             if isinstance(exc, httpx.HTTPStatusError):
                 code = exc.response.status_code

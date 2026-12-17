@@ -36,6 +36,7 @@ from quicksand_core import (
     Host,
     Ingress,
     NetworkPolicy,
+    PullPolicy,
 )
 
 
@@ -299,7 +300,17 @@ def test_parse_env():
         _parse_env([""], host)
 
 
-def test_cmd_async_one_shot_execution_streams_output_and_exit_code(monkeypatch, capsys):
+@pytest.mark.parametrize(
+    ("options", "image", "policy"),
+    [
+        ([], "python:3.12-slim", PullPolicy.Missing),
+        (["--pull=always"], "ubuntu", PullPolicy.Always),
+        (["--pull", "never"], "./my-snap", PullPolicy.Never),
+    ],
+)
+def test_cmd_async_one_shot_execution_streams_output_and_exit_code(
+    monkeypatch, capsys, options, image, policy
+):
     calls: list[dict[str, object]] = []
 
     class FakeSandbox:
@@ -374,7 +385,8 @@ def test_cmd_async_one_shot_execution_streams_output_and_exit_code(monkeypatch, 
             "agent",
             "-o",
             "snap",
-            "python:3.12-slim",
+            *options,
+            image,
             "python3",
             "-c",
             "print(1)",
@@ -400,6 +412,18 @@ def test_cmd_async_one_shot_execution_streams_output_and_exit_code(monkeypatch, 
         }
     ]
     assert created[0].started and created[0].stopped and created[0].saved == "snap"
+    assert created[0].kwargs["image"] == image
+    assert created[0].kwargs["pull"] is policy
+
+
+def test_run_never_reports_missing_image_without_traceback(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("QUICKSAND_HOME", str(tmp_path))
+    assert main(["run", "--pull=never", "--arch", "amd64", "ubuntu:24.04", "true"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "pull=never" in captured.err
+    assert "quicksand pull ubuntu:24.04 --arch amd64" in captured.err
+    assert "Traceback" not in captured.err
 
 
 def test_cmd_async_one_shot_shows_unstreamed_agent_error(monkeypatch, capsys):

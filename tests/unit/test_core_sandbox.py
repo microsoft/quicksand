@@ -1379,7 +1379,7 @@ class TestPlatformFixes:
         entered = threading.Event()
         seen_event: list[threading.Event | None] = []
 
-        def _blocking_resolve(_image, *, arch, cancel_event=None):
+        def _blocking_resolve(_image, *, arch, pull, cancel_event=None):
             seen_event.append(cancel_event)
             entered.set()
             assert cancel_event is not None

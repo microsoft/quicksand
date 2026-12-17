@@ -8,13 +8,14 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from .._paths import save_path
 from .._types import NO_WINDOW_CREATIONFLAGS, FilePatterns, SaveManifest
 from .image_resolver import SAVE_VERSION
 
 logger = logging.getLogger("quicksand.save")
 
-SAVES_DIR = ".quicksand/sandboxes"
-"""Default directory for saves, relative to cwd."""
+SAVES_DIR = FilePatterns.SAVES_DIR
+"""Subdirectory under ``QUICKSAND_HOME`` for named saves."""
 
 __all__ = ["SAVES_DIR", "SAVE_VERSION", "SaveWriter"]
 
@@ -22,18 +23,20 @@ __all__ = ["SAVES_DIR", "SAVE_VERSION", "SaveWriter"]
 class SaveWriter:
     """Writes sandbox saves to disk.
 
-    Centralizes path construction, atomic writes, and overwrite semantics.
-    Saves are always written as directories under ``<workspace>/<name>/``.
+    Named saves are written under ``<workspace>/<name>/``. Explicit paths
+    select the destination directory directly, ignoring ``workspace``.
 
     Args:
-        name: Save name (e.g. "my-env").
-        workspace: Parent directory for saves. Defaults to ``$CWD/.quicksand/sandboxes/``.
+        name: Save name (e.g. "my-env") or explicit output path.
+        workspace: Parent directory for saves. Defaults to ``$QUICKSAND_HOME/sandboxes/``.
     """
 
     def __init__(self, name: str, workspace: Path | None = None):
-        self.name = name
-        self.workspace = workspace or (Path.cwd() / SAVES_DIR)
-        self.path = self.workspace / name
+        self.path = save_path(name, workspace)
+        if not self.path.name or self.path.name == ".." or name.rstrip("/\\") == "~":
+            raise ValueError(f"Invalid save destination: {name!r}. Specify a save directory name.")
+        self.name = self.path.name
+        self.workspace = self.path.parent
 
     def write(
         self,
@@ -46,7 +49,7 @@ class SaveWriter:
     ) -> SaveManifest:
         """Write a save directory.
 
-        If a save already exists at this path, it is replaced atomically.
+        The completed save replaces any existing directory at this path.
         The manifest is pre-built by the caller; SaveWriter copies overlay
         files and serializes the manifest to disk.
 

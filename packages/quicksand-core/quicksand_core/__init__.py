@@ -9,6 +9,7 @@ import logging
 
 # Re-export _types as types for external use (internal code uses _types to avoid shadowing stdlib)
 from . import _types as types
+from ._paths import quicksand_home
 from ._types import (
     LAN,
     PUBLIC,
@@ -30,6 +31,7 @@ from ._types import (
     NetworkProtocol,
     NetworkRule,
     NetworkTarget,
+    PullPolicy,
     QuicksandGuestAgentMethod,
     ResolvedImage,
     RuleAction,
@@ -94,6 +96,7 @@ __all__ = [  # noqa: RUF022
     "Sandbox",
     "SandboxConfig",
     "SandboxConfigParams",
+    "PullPolicy",
     "Mount",
     "MountHandle",
     "MountType",
@@ -106,6 +109,8 @@ __all__ = [  # noqa: RUF022
     "BootTiming",
     # Save
     "SaveManifest",
+    # Paths
+    "quicksand_home",
     # Dockerless OCI images
     "OciImageNotFoundError",
     "OciImageRef",

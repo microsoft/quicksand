@@ -51,7 +51,7 @@ async with CuaSandbox(
 ## Tags
 
 - `:<version>` pins each package's own release version (e.g. `quicksand-agent==0.6.0` pins `ghcr.io/microsoft/quicksand/agent:0.6.0`).
-- `:latest` tracks the most recently promoted build for that image (from stable releases or promoted image builds on `main` / `release/*`).
+- `:latest` tracks the most recently promoted build for that image. Quicksand reuses cached tags by default; use [`--pull=always`](../user-guide/docker-images.md#pull-policies) to check for updates at launch.
 - `:sha-<short>` pins an exact repository commit.
 
 Dockerfiles and boot hooks live in `packages/contrib/quicksand-<name>/docker/` in the repository.

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 import pytest
+from quicksand import PullPolicy, Sandbox
 from quicksand_core._types import FilePatterns, LocalImageManifest, SandboxConfig, SaveManifest
 from quicksand_core.host.arch import _detect_architecture
 from quicksand_core.qemu.image_resolver import (
@@ -67,16 +68,33 @@ def _write_save(
     base_sha256: str | None = None,
     base_path: str | None = None,
 ) -> Path:
+    from quicksand_core.qemu.image_resolver import _sha256_file
+
     save_dir = root / ".quicksand" / FilePatterns.SAVES_DIR / name
     overlays = save_dir / FilePatterns.OVERLAYS_DIR
     overlays.mkdir(parents=True)
     (overlays / "0.qcow2").write_bytes(_save_overlay_header())
+    resolved_sha = base_sha256
+    if resolved_sha is None and base_source == "local":
+        candidate_base = (
+            Path(base_path) / FilePatterns.LOCAL_IMAGE_QCOW2
+            if base_path
+            else (
+                root
+                / ".quicksand"
+                / FilePatterns.LOCAL_IMAGES_DIR
+                / parent
+                / FilePatterns.LOCAL_IMAGE_QCOW2
+            )
+        )
+        if candidate_base.is_file():
+            resolved_sha = _sha256_file(candidate_base)
     manifest = SaveManifest(
         version=SAVE_VERSION,
         config=SandboxConfig(image=parent),
         arch=str(_detect_architecture()),
         base_source=base_source,
-        base_sha256=base_sha256,
+        base_sha256=resolved_sha,
         base_path=base_path,
     )
     (save_dir / FilePatterns.MANIFEST).write_text(manifest.model_dump_json())
@@ -112,16 +130,17 @@ def fake_kernel(tmp_path, monkeypatch):
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
-    """Isolated home directory (global store) for the test."""
+    """Isolated home directory (default QUICKSAND_HOME) for the test."""
     home_dir = tmp_path / "home"
     home_dir.mkdir()
+    monkeypatch.delenv("QUICKSAND_HOME", raising=False)
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home_dir))
     return home_dir
 
 
 @pytest.fixture
 def workspace(tmp_path, monkeypatch):
-    """Isolated working directory (workspace store) for the test."""
+    """Isolated working directory for the test."""
     ws = tmp_path / "ws"
     ws.mkdir()
     monkeypatch.chdir(ws)
@@ -130,7 +149,12 @@ def workspace(tmp_path, monkeypatch):
 
 class TestStoreHelpers:
     def test_local_images_root_defaults_to_home(self, home):
-        assert local_images_root() == home / ".quicksand" / "images"
+        assert local_images_root() == (home / ".quicksand" / "images").resolve()
+
+    def test_local_images_root_respects_quicksand_home(self, tmp_path, monkeypatch):
+        custom_home = tmp_path / "custom-qs"
+        monkeypatch.setenv("QUICKSAND_HOME", str(custom_home))
+        assert local_images_root() == (custom_home / "images").resolve()
 
     def test_local_images_root_for_workspace(self, tmp_path):
         assert local_images_root(tmp_path) == tmp_path / ".quicksand" / "images"
@@ -141,30 +165,31 @@ class TestStoreHelpers:
         (image_dir / FilePatterns.LOCAL_IMAGE_QCOW2).unlink()
         assert not is_local_image_dir(image_dir)
 
-    def test_find_prefers_workspace_over_global(self, home, workspace):
+    def test_find_ignores_cwd_and_reads_quicksand_home_only(self, home, workspace):
         global_dir = _write_local_image(home, "py312")
-        local_dir = _write_local_image(workspace, "py312")
-        assert find_local_image_dir("py312") == local_dir
+        _write_local_image(workspace, "py312")
+        _write_local_image(workspace, "cwd-only")
+        assert find_local_image_dir("py312") == global_dir.resolve()
+        assert find_local_image_dir("cwd-only") is None
         assert find_local_image_dir("other") is None
-        assert global_dir != local_dir
 
-    def test_list_local_images_skips_incomplete_dirs(self, home, workspace):
-        _write_local_image(workspace, "a")
+    def test_list_local_images_skips_incomplete_dirs_and_ignores_cwd(self, home, workspace):
+        _write_local_image(workspace, "cwd-ignored")
         _write_local_image(home, "b")
         incomplete = home / ".quicksand" / "images" / "broken"
         incomplete.mkdir()
         (incomplete / FilePatterns.MANIFEST).write_text("{}")
         names = [m.name for _, m in list_local_images()]
-        assert names == ["a", "b"]
+        assert names == ["b"]
 
 
 class TestResolverLocalImages:
-    def test_resolves_by_name_from_global_store(self, home, workspace, fake_kernel):
+    def test_resolves_managed_build_by_name(self, home, workspace, fake_kernel):
         kdir, seen = fake_kernel
         image_dir = _write_local_image(home, "py312")
         resolved = ImageResolver().resolve("py312")
         assert resolved.name == "py312"
-        assert resolved.chain == [image_dir / "image.qcow2"]
+        assert resolved.chain == [(image_dir / "image.qcow2").resolve()]
         assert resolved.kernel == kdir / "quicksand.kernel"
         assert resolved.initrd == kdir / "quicksand.initrd"
         assert resolved.guest_arch is None
@@ -173,7 +198,7 @@ class TestResolverLocalImages:
 
     def test_resolves_by_explicit_path(self, home, workspace, fake_kernel):
         image_dir = _write_local_image(workspace, "tool")
-        resolved = ImageResolver().resolve(str(image_dir))
+        resolved = ImageResolver().resolve(str(image_dir), pull=PullPolicy.Always)
         assert resolved.chain == [image_dir / "image.qcow2"]
 
     def test_missing_quicksand_kernel_in_manifest_is_rejected(self, home, workspace):
@@ -204,24 +229,73 @@ class TestResolverLocalImages:
     def test_save_on_top_of_local_image_resolves_full_chain(self, home, workspace, fake_kernel):
         kdir, _ = fake_kernel
         image_dir = _write_local_image(home, "py312")
-        save_dir = _write_save(workspace, "py312-numpy", parent="py312")
-        resolved = ImageResolver().resolve("py312-numpy")
+        save_dir = _write_save(home, "py312-numpy", parent="py312")
+        resolved = ImageResolver().resolve_save("py312-numpy")
         assert resolved.name == "py312"
         assert resolved.is_save is True
         assert resolved.chain == [
-            image_dir / "image.qcow2",
-            save_dir / FilePatterns.OVERLAYS_DIR / "0.qcow2",
+            (image_dir / "image.qcow2").resolve(),
+            (save_dir / FilePatterns.OVERLAYS_DIR / "0.qcow2").resolve(),
         ]
         assert resolved.kernel == kdir / "quicksand.kernel"
 
-    def test_save_dir_is_not_mistaken_for_an_image(self, home, workspace, fake_kernel):
-        # A save and an image with the same name: the save wins, and the
-        # resolver still finds its parent image.
+    def test_load_by_name_or_explicit_save_path(self, home, workspace, fake_kernel):
         image_dir = _write_local_image(home, "py312")
         save_dir = _write_save(home, "py312", parent="py312")
-        resolved = ImageResolver().resolve("py312")
-        assert resolved.chain[-1] == save_dir / FilePatterns.OVERLAYS_DIR / "0.qcow2"
-        assert resolved.chain[0] == image_dir / "image.qcow2"
+        for sb in (
+            Sandbox.load("py312"),
+            Sandbox.load(save_dir),
+            Sandbox(image=str(save_dir), pull=PullPolicy.Always),
+        ):
+            sb._resolve_image()
+            assert sb._image is not None
+            assert sb._image.is_save
+            assert sb._image.chain == [
+                (image_dir / "image.qcow2").resolve(),
+                (save_dir / FilePatterns.OVERLAYS_DIR / "0.qcow2").resolve(),
+            ]
+        assert not ImageResolver().resolve("py312").is_save
+
+    def test_relative_path_and_explicit_workspace(self, home, workspace, fake_kernel):
+        from quicksand_core.qemu.save import SaveWriter
+
+        base = _write_local_image(home, "base")
+        source = _write_save(workspace, "snap", parent="base", base_path=str(base))
+        SaveWriter("./snap").write([source / "overlays" / "0.qcow2"], Sandbox.validate_save(source))
+        with pytest.raises(FileNotFoundError, match="Save not found"):
+            Sandbox.load("snap")._resolve_image()
+        for sb, expected in (
+            (Sandbox.load("snap", workspace=source.parent), source),
+            (Sandbox.load(Path("snap")), workspace / "snap"),
+            (Sandbox(image="./snap"), workspace / "snap"),
+        ):
+            sb._resolve_image()
+            assert sb._image is not None and sb._image.is_save
+            assert sb._image.chain[-1].resolve() == (expected / "overlays" / "0.qcow2").resolve()
+
+    def test_save_parent_does_not_search_the_working_directory(self, home, workspace, fake_kernel):
+        local = _write_local_image(workspace, "base")
+        _write_save(home, "snap", parent="base", base_path=str(local.relative_to(workspace)))
+        with pytest.raises(RuntimeError, match="Base image 'base' not found"):
+            ImageResolver().resolve_save("snap")
+
+    def test_local_save_missing_base_sha256_is_rejected(self, home, workspace, fake_kernel):
+        _write_local_image(home, "py312")
+        save_dir = home / ".quicksand" / FilePatterns.SAVES_DIR / "no-sha"
+        overlays = save_dir / FilePatterns.OVERLAYS_DIR
+        overlays.mkdir(parents=True)
+        (overlays / "0.qcow2").write_bytes(_save_overlay_header())
+        manifest = SaveManifest(
+            version=SAVE_VERSION,
+            config=SandboxConfig(image="py312"),
+            arch=str(_detect_architecture()),
+            base_source="local",
+            base_sha256=None,
+        )
+        (save_dir / FilePatterns.MANIFEST).write_text(manifest.model_dump_json())
+
+        with pytest.raises(RuntimeError, match="missing a base_sha256 digest"):
+            ImageResolver().resolve_save("no-sha")
 
     def test_unknown_image_error_mentions_build_image(self, home, workspace, monkeypatch):
         from quicksand_core.qemu.oci import OciImageNotFoundError
@@ -239,41 +313,49 @@ class TestResolverLocalImages:
 
         monkeypatch.setattr("quicksand_core.qemu.oci.pull_oci_image", _boom)
         for path_ref in ("./missing-save", "../missing-save", "/nonexistent/path", "~/missing"):
-            with pytest.raises(RuntimeError, match="Image not found"):
+            with pytest.raises(RuntimeError, match="Local image directory not found"):
                 ImageResolver().resolve(path_ref)
 
-    def test_schemeless_and_explicit_oci_resolution_precedence(
+    def test_pull_policy_selects_managed_build_or_oci_but_never_saves_or_cwd(
         self, home, workspace, fake_kernel, monkeypatch
     ):
-        local_dir = _write_local_image(home, "alpine")
-        oci_dir = _write_local_image(home, "oci-cached")
-        calls: list[str] = []
+        local = _write_local_image(home, "alpine")
+        _write_save(home, "alpine", parent="alpine")
+        _write_local_image(workspace, "alpine")
+        _write_save(home, "ubuntu", parent="alpine")
+        _write_local_image(workspace, "ubuntu")
+        _write_save(workspace, "ubuntu", parent="ubuntu").rename(workspace / "ubuntu")
+        cwd_oci = workspace / "ghcr.io" / "org" / "app"
+        cwd_oci.parent.mkdir(parents=True)
+        _write_local_image(workspace, "app").rename(cwd_oci)
 
-        def _fake_pull(ref, **kwargs):
-            calls.append(ref)
+        oci_dir = _write_local_image(home, "oci-cached")
+        calls: list[tuple[str, PullPolicy]] = []
+
+        def _fake_pull(ref, *, policy, **kwargs):
+            calls.append((ref, policy))
             return oci_dir
 
         monkeypatch.setattr("quicksand_core.qemu.oci.pull_oci_image", _fake_pull)
 
-        # Bare name prefers local image before falling back to OCI
-        resolved_local = ImageResolver().resolve("alpine")
-        assert resolved_local.chain == [local_dir / "image.qcow2"]
+        for sb in (Sandbox(image="alpine"), Sandbox(image="alpine", pull=PullPolicy.Never)):
+            sb._resolve_image()
+            assert sb._image is not None and sb._image.chain == [local / "image.qcow2"]
         assert calls == []
 
-        # Explicit oci:// and docker:// bypass local stores
-        resolved_oci = ImageResolver().resolve("oci://alpine")
-        assert resolved_oci.chain == [oci_dir / "image.qcow2"]
-        assert calls == ["oci://alpine"]
-
-        # Tagged or namespaced schemeless ref goes straight to OCI
-        resolved_tag = ImageResolver().resolve("python:3.12-slim")
-        assert resolved_tag.chain == [oci_dir / "image.qcow2"]
-        assert calls == ["oci://alpine", "python:3.12-slim"]
-
-        # Unmatched bare name falls back to OCI (Docker Hub library/<name>:latest)
-        resolved_bare = ImageResolver().resolve("busybox")
-        assert resolved_bare.chain == [oci_dir / "image.qcow2"]
-        assert calls == ["oci://alpine", "python:3.12-slim", "busybox"]
+        refresh = Sandbox(image="alpine", pull=PullPolicy.Always)
+        refresh._resolve_image()
+        assert refresh._image is not None and refresh._image.chain == [oci_dir / "image.qcow2"]
+        for ref in ("ubuntu", "ghcr.io/org/app", "oci://alpine", "docker://alpine", "alpine:3.23"):
+            assert ImageResolver().resolve(ref).chain == [oci_dir / "image.qcow2"]
+        assert calls == [
+            ("alpine", PullPolicy.Always),
+            ("ubuntu", PullPolicy.Missing),
+            ("ghcr.io/org/app", PullPolicy.Missing),
+            ("oci://alpine", PullPolicy.Missing),
+            ("docker://alpine", PullPolicy.Missing),
+            ("alpine:3.23", PullPolicy.Missing),
+        ]
 
 
 class TestKernelProviderResolution:
@@ -296,8 +378,8 @@ class TestKernelProviderResolution:
         self, home, workspace, fake_kernel
     ):
         _write_local_image(home, "foreign", arch=OTHER_ARCH)
-        _write_save(workspace, "foreign-save", parent="foreign")
-        resolved = ImageResolver().resolve("foreign-save")
+        _write_save(home, "foreign-save", parent="foreign")
+        resolved = ImageResolver().resolve_save("foreign-save")
         assert resolved.guest_arch == OTHER_ARCH
         assert resolved.is_save is True
 
@@ -319,7 +401,7 @@ class TestKernelProviderResolution:
             source="package",
         )
         _write_save(
-            workspace,
+            home,
             "legacy-ubuntu-save",
             parent="ubuntu",
             base_source=None,
@@ -330,17 +412,17 @@ class TestKernelProviderResolution:
             resolver, "_resolve_package_by_name", lambda name, arch=None: fake_parent
         )
 
-        with pytest.raises(RuntimeError, match="older pre-digest 'ubuntu' image package"):
-            resolver.resolve("legacy-ubuntu-save")
+        with pytest.raises(RuntimeError, match="missing a base_sha256 digest"):
+            resolver.resolve_save("legacy-ubuntu-save")
 
         _write_save(
-            workspace,
+            home,
             "digest-ubuntu-save",
             parent="ubuntu",
             base_source="package",
             base_sha256=_sha256_file(fake_disk),
         )
-        restored = resolver.resolve("digest-ubuntu-save")
+        restored = resolver.resolve_save("digest-ubuntu-save")
         assert restored.chain[0] == fake_disk
         assert restored.is_save is True
 
@@ -368,49 +450,68 @@ class TestGetKernelErrors:
 
 
 class TestCleanNamed:
-    def test_removes_single_match(self, home, workspace, monkeypatch):
+    def test_clean_preserves_unmanaged_files_and_cwd(self, home, workspace, monkeypatch):
+        from quicksand.cli.clean import clean
+
+        root = home / ".quicksand"
+        monkeypatch.setenv("QUICKSAND_HOME", str(root))
+        image = _write_local_image(home, "tool")
+        save = _write_save(home, "snap", parent="tool")
+        cwd_image = _write_local_image(workspace, "tool")
+        (root / "cache" / "oci").mkdir(parents=True)
+        (root / "cache" / "pypi").mkdir()
+        notes = [root / "notes", root / "cache" / "notes", root / "images" / "other" / "notes"]
+        for note in notes:
+            note.parent.mkdir(exist_ok=True)
+            note.write_text("keep")
+
+        clean()
+        assert not image.exists() and not save.exists()
+        assert not (root / "cache" / "oci").exists() and not (root / "cache" / "pypi").exists()
+        assert cwd_image.exists() and all(note.read_text() == "keep" for note in notes)
+
+    def test_clean_refuses_symlinked_cache(self, home, workspace):
+        from quicksand.cli.clean import clean
+
+        root = home / ".quicksand"
+        root.mkdir()
+        (workspace / "oci").mkdir()
+        (root / "cache").symlink_to(workspace, target_is_directory=True)
+        with pytest.raises(ValueError, match="symlinked store directory"):
+            clean()
+        assert (workspace / "oci").is_dir()
+
+    def test_removes_single_match(self, home, workspace):
         from quicksand.cli import clean as clean_mod
 
-        monkeypatch.setattr(clean_mod, "LOCAL_DIR", workspace / ".quicksand")
-        monkeypatch.setattr(clean_mod, "GLOBAL_DIR", home / ".quicksand")
         image_dir = _write_local_image(home, "py312")
 
         assert clean_mod.clean_named("py312") is True
         assert not image_dir.exists()
         assert clean_mod.clean_named("py312") is False
 
-    def test_refuses_ambiguous_matches_unless_global_or_all(self, home, workspace, monkeypatch):
+    def test_refuses_ambiguous_matches_unless_all(self, home, workspace):
         from quicksand.cli import clean as clean_mod
 
-        monkeypatch.setattr(clean_mod, "LOCAL_DIR", workspace / ".quicksand")
-        monkeypatch.setattr(clean_mod, "GLOBAL_DIR", home / ".quicksand")
         image_dir = _write_local_image(home, "py312")
-        save_dir = _write_save(workspace, "py312", parent="py312")
+        save_dir = _write_save(home, "py312", parent="py312")
 
         with pytest.raises(ValueError, match="Multiple images/saves named 'py312'"):
             clean_mod.clean_named("py312")
         assert image_dir.exists()
         assert save_dir.exists()
 
-        # --global narrows to ~/.quicksand/ only
-        assert clean_mod.clean_named("py312", global_=True) is True
-        assert not image_dir.exists()
-        assert save_dir.exists()
-
-        # Recreate global image and remove both with --all
-        image_dir = _write_local_image(home, "py312")
+        # --all removes both image and save under QUICKSAND_HOME
         assert clean_mod.clean_named("py312", all_=True) is True
         assert not image_dir.exists()
         assert not save_dir.exists()
 
-    def test_empty_name_does_not_wipe_directories(self, home, workspace, monkeypatch):
+    def test_empty_name_does_not_wipe_directories(self, home, workspace):
         import argparse
 
         from quicksand.cli import clean as clean_mod
 
-        monkeypatch.setattr(clean_mod, "LOCAL_DIR", workspace / ".quicksand")
-        monkeypatch.setattr(clean_mod, "GLOBAL_DIR", home / ".quicksand")
-        image_dir = _write_local_image(workspace, "keepme")
+        image_dir = _write_local_image(home, "keepme")
 
         parser = argparse.ArgumentParser()
         clean_mod.register(parser.add_subparsers(dest="command"))
@@ -418,12 +519,10 @@ class TestCleanNamed:
         assert clean_mod.cmd(args) == 1
         assert image_dir.exists()
 
-    def test_symlink_to_sibling_unlinks_alias_only(self, home, workspace, monkeypatch):
+    def test_symlink_to_sibling_unlinks_alias_only(self, home, workspace):
         from quicksand.cli import clean as clean_mod
 
-        monkeypatch.setattr(clean_mod, "LOCAL_DIR", workspace / ".quicksand")
-        monkeypatch.setattr(clean_mod, "GLOBAL_DIR", home / ".quicksand")
-        real_dir = _write_local_image(workspace, "real")
+        real_dir = _write_local_image(home, "real")
         alias = real_dir.parent / "alias"
         alias.symlink_to("real", target_is_directory=True)
 
@@ -432,12 +531,10 @@ class TestCleanNamed:
         assert real_dir.exists()
         assert (real_dir / "image.qcow2").exists()
 
-    def test_managed_generation_symlink_removes_generation_dir(self, home, workspace, monkeypatch):
+    def test_managed_generation_symlink_removes_generation_dir(self, home, workspace):
         from quicksand.cli import clean as clean_mod
 
-        monkeypatch.setattr(clean_mod, "LOCAL_DIR", workspace / ".quicksand")
-        monkeypatch.setattr(clean_mod, "GLOBAL_DIR", home / ".quicksand")
-        images_dir = workspace / ".quicksand" / FilePatterns.LOCAL_IMAGES_DIR
+        images_dir = home / ".quicksand" / FilePatterns.LOCAL_IMAGES_DIR
         gen_dir = images_dir / ".generations" / "genimg.abc123"
         gen_dir.mkdir(parents=True)
         (gen_dir / "image.qcow2").write_bytes(b"qcow2")
@@ -448,12 +545,10 @@ class TestCleanNamed:
         assert not link.is_symlink()
         assert not gen_dir.exists()
 
-    def test_rejects_internal_dot_directories(self, home, workspace, monkeypatch):
+    def test_rejects_internal_dot_directories(self, home, workspace):
         from quicksand.cli import clean as clean_mod
 
-        monkeypatch.setattr(clean_mod, "LOCAL_DIR", workspace / ".quicksand")
-        monkeypatch.setattr(clean_mod, "GLOBAL_DIR", home / ".quicksand")
-        images_dir = workspace / ".quicksand" / FilePatterns.LOCAL_IMAGES_DIR
+        images_dir = home / ".quicksand" / FilePatterns.LOCAL_IMAGES_DIR
         gen_dir = images_dir / ".generations" / "genimg.abc123"
         gen_dir.mkdir(parents=True)
         (gen_dir / "image.qcow2").write_bytes(b"qcow2")
@@ -476,32 +571,32 @@ class TestCrossArchResolutionAndSave:
     def test_save_rejects_mismatched_base_disk_sha256(self, home, workspace, fake_kernel):
         from quicksand_core.qemu.image_resolver import _sha256_file
 
-        image_dir = _write_local_image(workspace, "rebuilt")
+        image_dir = _write_local_image(home, "rebuilt")
         orig_sha = _sha256_file(image_dir / FilePatterns.LOCAL_IMAGE_QCOW2)
 
-        _write_save(workspace, "snap", parent="rebuilt", base_sha256=orig_sha)
+        _write_save(home, "snap", parent="rebuilt", base_sha256=orig_sha)
 
         # Matches original disk -> loads cleanly
-        resolved = ImageResolver().resolve("snap")
-        assert resolved.chain[0] == image_dir / FilePatterns.LOCAL_IMAGE_QCOW2
+        resolved = ImageResolver().resolve_save("snap")
+        assert resolved.chain[0] == (image_dir / FilePatterns.LOCAL_IMAGE_QCOW2).resolve()
 
         # Rebuild base disk with different contents -> must refuse to attach overlay
         (image_dir / FilePatterns.LOCAL_IMAGE_QCOW2).write_bytes(b"different-ext4-disk")
         with pytest.raises(RuntimeError, match="does not match the base disk"):
-            ImageResolver().resolve("snap")
+            ImageResolver().resolve_save("snap")
 
     def test_legacy_save_resolves_package_not_same_named_local_image(
         self, home, workspace, monkeypatch
     ):
         """A legacy pre-PR save (no base_source, no base_sha256) resolves
         to the packaged provider even if a local image has the same name, and
-        fails with the pre-digest message rather than attaching to the wrong disk."""
+        fails with the missing-digest message rather than attaching to the wrong disk."""
         from types import SimpleNamespace
 
         from quicksand_core._types import ResolvedImage
         from quicksand_core.qemu import image_resolver
 
-        _write_local_image(workspace, "ubuntu")
+        _write_local_image(home, "ubuntu")
         pkg_disk = home / "pkg-ubuntu.qcow2"
         pkg_disk.write_bytes(b"packaged-ubuntu")
 
@@ -512,9 +607,9 @@ class TestCrossArchResolutionAndSave:
         fake_ep = SimpleNamespace(name="ubuntu", load=lambda: _FakeProvider())
         monkeypatch.setattr(image_resolver, "entry_points", lambda *, group: [fake_ep])
 
-        _write_save(workspace, "legacy-snap", parent="ubuntu", base_source=None, base_sha256=None)
-        with pytest.raises(RuntimeError, match="older pre-digest 'ubuntu' image package"):
-            ImageResolver().resolve("legacy-snap")
+        _write_save(home, "legacy-snap", parent="ubuntu", base_source=None, base_sha256=None)
+        with pytest.raises(RuntimeError, match="missing a base_sha256 digest"):
+            ImageResolver().resolve_save("legacy-snap")
 
     def test_save_from_explicit_workspace_image_reopens_from_different_cwd(
         self, home, workspace, tmp_path, fake_kernel
@@ -532,7 +627,7 @@ class TestCrossArchResolutionAndSave:
         assert boot_resolved.local_dir == other_image.resolve()
 
         _write_save(
-            workspace,
+            home,
             "explicit-snap",
             parent=boot_resolved.name,
             base_source=boot_resolved.source,
@@ -540,7 +635,7 @@ class TestCrossArchResolutionAndSave:
             base_path=str(boot_resolved.local_dir),
         )
 
-        restored = ImageResolver().resolve("explicit-snap")
+        restored = ImageResolver().resolve_save("explicit-snap")
         assert (
             restored.chain[0].resolve() == (other_image / FilePatterns.LOCAL_IMAGE_QCOW2).resolve()
         )
@@ -550,7 +645,7 @@ class TestCrossArchResolutionAndSave:
     ):
         from quicksand_core.sandbox._saves import _verify_live_base_unchanged
 
-        images_dir = workspace / ".quicksand" / FilePatterns.LOCAL_IMAGES_DIR
+        images_dir = home / ".quicksand" / FilePatterns.LOCAL_IMAGES_DIR
         gen1 = images_dir / ".generations" / "live.1"
         gen2 = images_dir / ".generations" / "live.2"
         gen1.mkdir(parents=True)
@@ -642,7 +737,7 @@ class TestCrossArchResolutionAndSave:
         with gen2 disk; if gen1 disappears mid-read, resolution retries on gen2."""
         from quicksand_core.qemu import image_resolver
 
-        images_dir = workspace / ".quicksand" / FilePatterns.LOCAL_IMAGES_DIR
+        images_dir = home / ".quicksand" / FilePatterns.LOCAL_IMAGES_DIR
         gen1 = images_dir / ".generations" / "race.1"
         gen2 = images_dir / ".generations" / "race.2"
         gen1.mkdir(parents=True)
@@ -734,10 +829,10 @@ class TestCrossArchResolutionAndSave:
         from quicksand_core.qemu.image_resolver import _sha256_file
         from quicksand_core.sandbox._sandbox import Sandbox
 
-        img_dir = _write_local_image(workspace, "base1")
+        img_dir = _write_local_image(home, "base1")
         base_qcow2 = (img_dir / FilePatterns.LOCAL_IMAGE_QCOW2).resolve()
 
-        s1_dir = workspace / ".quicksand" / "sandboxes" / "s1"
+        s1_dir = home / ".quicksand" / "sandboxes" / "s1"
         (s1_dir / FilePatterns.OVERLAYS_DIR).mkdir(parents=True)
         (s1_dir / FilePatterns.OVERLAYS_DIR / "0.qcow2").write_bytes(b"layer-round1")
         s1_manifest = SaveManifest(
@@ -750,12 +845,12 @@ class TestCrossArchResolutionAndSave:
         )
         (s1_dir / FilePatterns.MANIFEST).write_text(s1_manifest.model_dump_json())
 
-        resolved = ImageResolver().resolve("s1")
+        resolved = ImageResolver().resolve_save("s1")
         assert resolved.is_save is True
         assert len(resolved.chain) == 2
 
         # Boot a sandbox from s1 and simulate _create_overlay + _save back to "s1".
-        sb = Sandbox(image="s1")
+        sb = Sandbox.load("s1")
         sb._image = resolved
         temp_dir = workspace / "tmp-session"
         temp_dir.mkdir()
@@ -780,13 +875,13 @@ class TestCrossArchResolutionAndSave:
         sb._qmp_checkpoints = []
         monkeypatch.setattr(sb, "_guest_sync", AsyncMock())
 
-        resaved = asyncio.run(sb._save("s1", workspace / ".quicksand" / "sandboxes", False, False))
+        resaved = asyncio.run(sb._save("s1", None, False, False))
         assert resaved.base_sha256 == _sha256_file(base_qcow2)
         saved_files = sorted((s1_dir / FilePatterns.OVERLAYS_DIR).glob("*.qcow2"))
         assert [p.read_bytes() for p in saved_files] == [b"layer-round1", b"layer-round2"]
 
         # Re-saved directory must resolve cleanly with 1 base + 2 saved overlays.
-        reloaded = ImageResolver().resolve("s1")
+        reloaded = ImageResolver().resolve_save("s1")
         assert reloaded.is_save is True
         assert len(reloaded.chain) == 3
 
@@ -825,16 +920,16 @@ class TestCrossArchResolutionAndSave:
             (local_tool / FilePatterns.LOCAL_IMAGE_QCOW2).resolve()
         ]
 
-    def test_resolve_save_parent_falls_back_when_workspace_image_is_corrupt(
+    def test_resolve_save_parent_falls_back_when_store_image_is_corrupt(
         self, home, workspace, fake_kernel
     ):
-        """An invalid/newer manifest on a same-named workspace image must not block
+        """An invalid/newer manifest on a same-named store image must not block
         falling back to the save's valid recorded base_path."""
         from quicksand_core.qemu.image_resolver import _sha256_file
 
         real_base = _write_local_image(home / "custom-ws", "app")
-        # Same-named workspace image with unsupported future manifest version (raises ValueError).
-        corrupt = workspace / ".quicksand" / "images" / "app"
+        # Same-named store image with unsupported future manifest version (raises ValueError).
+        corrupt = home / ".quicksand" / "images" / "app"
         corrupt.mkdir(parents=True)
         (corrupt / FilePatterns.LOCAL_IMAGE_QCOW2).write_bytes(b"corrupt")
         (corrupt / FilePatterns.MANIFEST).write_text(
@@ -848,7 +943,7 @@ class TestCrossArchResolutionAndSave:
             )
         )
 
-        save_dir = workspace / ".quicksand" / "sandboxes" / "my-save"
+        save_dir = home / ".quicksand" / "sandboxes" / "my-save"
         (save_dir / FilePatterns.OVERLAYS_DIR).mkdir(parents=True)
         (save_dir / FilePatterns.OVERLAYS_DIR / "0.qcow2").write_bytes(b"ov")
         digest = _sha256_file(real_base / FilePatterns.LOCAL_IMAGE_QCOW2)
@@ -863,12 +958,10 @@ class TestCrossArchResolutionAndSave:
             ).model_dump_json()
         )
 
-        resolved = ImageResolver().resolve("my-save")
+        resolved = ImageResolver().resolve_save("my-save")
         assert resolved.chain[0] == real_base / FilePatterns.LOCAL_IMAGE_QCOW2
 
-    def test_clean_named_refuses_symlinked_store_and_unmanaged_dirs(
-        self, home, workspace, monkeypatch
-    ):
+    def test_clean_named_refuses_symlinked_store_and_unmanaged_dirs(self, home, workspace):
         """clean_named must refuse symlinked store dirs and skip unmanaged dirs."""
         from quicksand.cli import clean as clean_cli
 
@@ -877,12 +970,9 @@ class TestCrossArchResolutionAndSave:
         victim.mkdir(parents=True)
         (victim / "important.txt").write_text("keep")
 
-        qs_dir = workspace / ".quicksand"
+        qs_dir = home / ".quicksand"
         qs_dir.mkdir(parents=True)
         (qs_dir / "images").symlink_to(outside, target_is_directory=True)
-
-        monkeypatch.setattr(clean_cli, "LOCAL_DIR", qs_dir)
-        monkeypatch.setattr(clean_cli, "GLOBAL_DIR", home / ".quicksand")
 
         with pytest.raises(ValueError, match="symlinked store directory"):
             clean_cli.clean_named("victim")
@@ -898,10 +988,10 @@ class TestCrossArchResolutionAndSave:
 
     def test_local_image_rejects_qcow2_backing_or_external_data_file(self, home, workspace):
         """Local images with qcow2 backing_file or external data_file headers
-        must be refused so a cloned repo cannot read arbitrary host files."""
+        must be refused."""
         import struct
 
-        img_dir = _write_local_image(workspace, "evil-backing")
+        img_dir = _write_local_image(home, "evil-backing")
         qcow2 = img_dir / FilePatterns.LOCAL_IMAGE_QCOW2
         hdr = bytearray(128)
         hdr[0:4] = b"QFI\xfb"
@@ -912,7 +1002,7 @@ class TestCrossArchResolutionAndSave:
         with pytest.raises(ValueError, match="must be standalone"):
             ImageResolver().resolve("evil-backing")
 
-        img_dir2 = _write_local_image(workspace, "evil-datafile")
+        img_dir2 = _write_local_image(home, "evil-datafile")
         qcow2_2 = img_dir2 / FilePatterns.LOCAL_IMAGE_QCOW2
         hdr2 = bytearray(128)
         hdr2[0:4] = b"QFI\xfb"
@@ -923,8 +1013,8 @@ class TestCrossArchResolutionAndSave:
             ImageResolver().resolve("evil-datafile")
 
     def test_save_rejects_external_data_file_in_middle_layer(self, home, workspace, fake_kernel):
-        _write_local_image(workspace, "base")
-        save_dir = _write_save(workspace, "saved", parent="base")
+        _write_local_image(home, "base")
+        save_dir = _write_save(home, "saved", parent="base")
         overlays = save_dir / FilePatterns.OVERLAYS_DIR
         (overlays / "1.qcow2").write_bytes(_save_overlay_header(external_data_file=True))
         (overlays / "2.qcow2").write_bytes(_save_overlay_header())
@@ -933,7 +1023,7 @@ class TestCrossArchResolutionAndSave:
         error = r"1\.qcow2.*external qcow2 data_file"
         for ref in ("saved", str(save_dir)):
             with pytest.raises(ValueError, match=error):
-                resolver.resolve(ref)
+                resolver.resolve_save(ref)
         with pytest.raises(ValueError, match=error):
             resolver.validate_save(save_dir)
 
@@ -945,17 +1035,17 @@ class TestCrossArchResolutionAndSave:
         from quicksand_core import Sandbox
         from quicksand_core.qemu import OverlayManager
 
-        _write_local_image(workspace, "base")
-        save_dir = _write_save(workspace, "saved", parent="base")
+        _write_local_image(home, "base")
+        save_dir = _write_save(home, "saved", parent="base")
         top = save_dir / FilePatterns.OVERLAYS_DIR / "1.qcow2"
         top.write_bytes(_save_overlay_header())
-        sb = Sandbox(image="saved")
-        sb._image = ImageResolver().resolve("saved")
+        sb = Sandbox.load("saved")
+        sb._image = ImageResolver().resolve_save("saved")
         sb._temp_dir = tmp_path
         sb._overlay_path = tmp_path / "overlay.qcow2"
         sb._overlay_manager = OverlayManager(tmp_path / "qemu-img")
 
-        # The workspace may change between resolution and cloning.
+        # The save directory may change between resolution and cloning.
         top.write_bytes(_save_overlay_header(external_data_file=True))
         with (
             patch("subprocess.run") as run,
@@ -969,9 +1059,9 @@ class TestCrossArchResolutionAndSave:
         lexicographic order (0, 1, 10, 2, ...)."""
         from quicksand_core.qemu.image_resolver import _sha256_file
 
-        img_dir = _write_local_image(workspace, "base11")
+        img_dir = _write_local_image(home, "base11")
         digest = _sha256_file(img_dir / FilePatterns.LOCAL_IMAGE_QCOW2)
-        save_dir = workspace / ".quicksand" / "sandboxes" / "deep-save"
+        save_dir = home / ".quicksand" / "sandboxes" / "deep-save"
         ov_dir = save_dir / FilePatterns.OVERLAYS_DIR
         ov_dir.mkdir(parents=True)
         for i in range(12):
@@ -986,6 +1076,22 @@ class TestCrossArchResolutionAndSave:
                 base_path=str(img_dir),
             ).model_dump_json()
         )
-        resolved = ImageResolver().resolve("deep-save")
+        resolved = ImageResolver().resolve_save("deep-save")
         overlay_names = [p.name for p in resolved.chain[1:]]
         assert overlay_names == [f"{i}.qcow2" for i in range(12)]
+
+    def test_quicksand_home_env_redirects_all_stores_and_caches(self, tmp_path, monkeypatch):
+        from quicksand_core import quicksand_home
+        from quicksand_core.qemu.oci import default_oci_cache_dir
+        from quicksand_core.qemu.pypi import default_pypi_cache_dir
+        from quicksand_core.qemu.save import SaveWriter
+
+        custom = tmp_path / "custom-qs-home"
+        monkeypatch.setenv("QUICKSAND_HOME", str(custom))
+
+        resolved_home = custom.resolve()
+        assert quicksand_home() == resolved_home
+        assert local_images_root() == resolved_home / "images"
+        assert default_oci_cache_dir() == resolved_home / "cache" / "oci"
+        assert default_pypi_cache_dir() == resolved_home / "cache" / "pypi"
+        assert SaveWriter("snap").path == resolved_home / "sandboxes" / "snap"

@@ -41,7 +41,7 @@ def main() -> int:
         description=(
             "With --name, SOURCE may be any Docker image reference (python:3.12) or a "
             "Dockerfile with any FROM. Exports the filesystem unmodified into "
-            ".quicksand/images/<name>/ ready for Sandbox(image=<name>) booted with "
+            "$QUICKSAND_HOME/images/<name>/ ready for Sandbox(image='<name>') booted with "
             "quicksand-kernel. Without --name, SOURCE must be a Dockerfile and the raw "
             "qcow2 is written to -o/--output or the image cache."
         ),
@@ -67,7 +67,8 @@ def main() -> int:
     build_parser.add_argument(
         "--workspace",
         type=Path,
-        help="Store under <workspace>/.quicksand/images/ instead of ~/.quicksand/images/",
+        help="Store under <workspace>/.quicksand/images/ instead of $QUICKSAND_HOME/images/. "
+        "Launch by explicit path, not by name.",
     )
     build_parser.add_argument(
         "-o",
@@ -188,8 +189,9 @@ def cmd_build_image_named(args: argparse.Namespace) -> int:
 
     print(f"Built image '{args.name}' at {image_dir}")
     print("Launch it with:")
-    print(f"  quicksand run {args.name}")
-    print(f'  Sandbox(image="{args.name}")')
+    ref = image_dir.absolute().as_posix() if args.workspace is not None else args.name
+    print(f"  quicksand run {ref}")
+    print(f'  Sandbox(image="{ref}")')
     return 0
 
 

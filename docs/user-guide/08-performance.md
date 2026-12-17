@@ -15,7 +15,7 @@ Measured with `quicksand benchmark <image> -n 5` on macOS ARM64 (Apple M3 Max, H
 | `ghcr.io/microsoft/quicksand/agent` (warm) | 0.91s | 0.92s |
 | `ghcr.io/microsoft/quicksand/cua` (warm) | 0.85s | 1.01s |
 
-For OCI registry images, the first launch downloads and prepares the image in `~/.quicksand/cache/oci/`, and subsequent launches boot from cache:
+With the default [pull policy](docker-images.md#pull-policies), the first launch of an OCI image downloads and prepares it in `$QUICKSAND_HOME/cache/oci/` (default `~/.quicksand/cache/oci/`). Subsequent launches boot from cache without checking the registry:
 
 - `python:3.12-slim`: **~1.8s cold** (first pull + boot), **~0.6s warm** (cached).
 
@@ -75,8 +75,8 @@ Plus ~50-100MB of overhead for the QEMU process itself. Multiple sandboxes run c
 ## Tips
 
 - **Use the smallest image that works.** Alpine (~8 MB) boots faster than Ubuntu (~48 MB).
-- **Pin digests for reproducible OCI launches.** Using a manifest digest (`python:3.12-slim@sha256:...`) skips registry metadata checks on warm boots.
-- **Use `save()` to avoid repeated setup.** Install packages once, save, and resume from the save.
+- **Pin digests for reproducible OCI launches.** A manifest digest (`python@sha256:...`) selects the same image even after a tag moves. Use `PullPolicy.Never` to prevent registry requests.
+- **Use `save()` to avoid repeated setup.** Install packages once, call `await sb.save("my-env")`, and resume with `Sandbox.load("my-env")`.
 - **Avoid TCG for CPU-heavy workloads.** If you're in CI, ensure KVM is available (`/dev/kvm`).
 - **Use `disk_size` sparingly.** Expanding the disk adds time to boot.
 - **Concurrent sandboxes share base images.** Running 10 Ubuntu sandboxes doesn't use 10x the disk space, because each sandbox only stores its own changes.

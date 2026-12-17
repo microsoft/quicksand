@@ -18,6 +18,8 @@ async with UbuntuSandbox() as sb:  # NetworkPolicy.deny_all() by default
 
 > **`NetworkPolicy.deny_all()` vs `network=False`:** `deny_all()` keeps the virtual NIC (CIFS mounts, `port_forwards`, and live `sb.network` updates work), whereas `network=False` removes the NIC completely (9p mounts only); bare `NetworkPolicy()` is rejected.
 
+Guest network settings do not control image downloads on the host. To require a local image, use [`pull=PullPolicy.Never`](docker-images.md#pull-policies) or `quicksand run --pull=never`.
+
 ## Presets and CLI
 
 All presets block cloud metadata (IMDS) and host loopback; see [Under the Hood](../under-the-hood/07-network-and-isolation.md) for Fake-IP DNS, NAT64, and protocol details.
@@ -107,7 +109,8 @@ See [Under the Hood](../under-the-hood/07-network-and-isolation.md) for concurre
 ```python
 async with UbuntuSandbox(network=NetworkPolicy.public(), save="with-deps") as sb:
     await sb.execute("apt-get update && apt-get install -y python3")
-async with Sandbox(image="with-deps") as sb:  # default NetworkPolicy.deny_all()
+
+async with Sandbox.load("with-deps") as sb:  # default NetworkPolicy.deny_all()
     async with sb.mounts.mount("/host/code", "/mnt/code"):
         await sb.execute("python3 /mnt/code/main.py")
 ```

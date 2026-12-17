@@ -351,9 +351,15 @@ class PlatformConfig:
         The mount tag is ``pb9p{i}`` where i is the 0-based index among 9p
         mounts only. The same tag is used in the guest ``mount -t 9p`` command.
         """
-        plan9_mounts = [m for m in config.mounts if m.type == "9p"]
-        if not plan9_mounts:
+        if not any(m.type == "9p" for m in config.mounts):
             return []
+
+        from .._paths import validate_mounts
+
+        hosts = validate_mounts(config.mounts)
+        plan9_mounts = (
+            (m, host) for m, host in zip(config.mounts, hosts, strict=True) if m.type == "9p"
+        )
 
         if self.os.os_type is OS.WINDOWS:
             raise ValueError(
@@ -367,13 +373,14 @@ class PlatformConfig:
         device_type = "virtio-9p-device" if use_mmio else "virtio-9p-pci"
 
         cmd: list[str] = []
-        for i, mount in enumerate(plan9_mounts):
+        for i, (mount, host) in enumerate(plan9_mounts):
             tag = f"pb9p{i}"
             ro = ",readonly=on" if mount.readonly else ""
+            path = host.replace(",", ",,")
             cmd.extend(
                 [
                     "-fsdev",
-                    f"local,id=pb_fs_{i},path={mount.host},security_model=none{ro}",
+                    f"local,id=pb_fs_{i},path={path},security_model=none{ro}",
                     "-device",
                     f"{device_type},id=pb_9p_{i},fsdev=pb_fs_{i},mount_tag={tag}",
                 ]

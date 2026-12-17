@@ -2,7 +2,7 @@
 
 This package provides development tools for building custom VM images from Dockerfiles and scaffolding publishable image packages for the [quicksand](https://github.com/microsoft/quicksand) agent harness.
 
-> **Just want to boot an existing registry image?** You don't need this package or Docker. Install `quick-sandbox` and pass `Sandbox(image="python:3.12-slim")`. Use `quicksand-image-tools` to build a local `Dockerfile` or author a PyPI image package.
+> **Just want to boot an existing registry image?** You don't need this package or Docker. Install `quick-sandbox` and pass `Sandbox(image="python:3.12-slim")`. Use `quicksand-image-tools` to export an unpublished Docker image, build a local `Dockerfile`, or author a PyPI image package.
 
 ## Installation
 
@@ -14,7 +14,7 @@ Image-building commands require Docker (ext4/qcow2 conversion runs inside Docker
 
 ## Build from a Docker image or Dockerfile
 
-The simplest way to get a custom image is to start from any Docker image or Dockerfile. The tool pulls the image (or builds your Dockerfile), exports its root filesystem unmodified to a qcow2 disk, and stores it under `~/.quicksand/images/<name>/` to boot with the shared `quicksand-kernel` package.
+The simplest way to get a custom image is to start from any Docker image or Dockerfile. The tool exports its root filesystem unmodified to a qcow2 disk under `$QUICKSAND_HOME/images/<name>/` (default `~/.quicksand/images/<name>/`) to boot with the shared `quicksand-kernel` package.
 
 ```bash
 # From a Docker tag
@@ -26,7 +26,7 @@ quicksand dev build-image ./Dockerfile --name my-tool
 
 `quicksand-image-tools build-image SOURCE --name NAME` is the same command on this package's own CLI.
 
-Launch the result by name. Everything downstream (saves, checkpoints, mounts, port forwards) works unchanged.
+Launch the result by name. By default, a named build takes precedence over a same-named OCI image. Use `oci://py312` to bypass the build but allow the OCI cache, or `quicksand run --pull=always py312` to check the registry.
 
 ```python
 from quicksand import Sandbox
@@ -47,7 +47,7 @@ Options:
 |------|---------|
 | `--platform linux/amd64` | Select a platform instead of using the architecture Docker resolves. Booting a foreign-arch image requires matching target-arch `quicksand-kernel` artifacts (or copying the resolved directory with `cp -rL` to a matching host). |
 | `--rebuild` | Pull and rebuild even when the cached image ID matches (for example, when a tag has moved). Saves from an earlier build are rejected on restore rather than attached to the new disk. |
-| `--workspace DIR` | Store under `DIR/.quicksand/images/` instead of `~/.quicksand/images/`. Images in `$CWD/.quicksand/images/` take precedence over global ones. |
+| `--workspace DIR` | Store under `DIR/.quicksand/images/` instead of `$QUICKSAND_HOME/images/`. Launch by explicit path, e.g. `quicksand run ./project/.quicksand/images/py312`. |
 
 Any container image works, including Alpine, Ubuntu, Debian, distroless, and `scratch`:
 
@@ -59,7 +59,7 @@ Any container image works, including Alpine, Ubuntu, Debian, distroless, and `sc
 Each stored image is a directory:
 
 ```
-~/.quicksand/images/py312/
+$QUICKSAND_HOME/images/py312/
 ├── manifest.json     # name, source, Docker image ID, architecture, config, kernel provider
 └── image.qcow2       # root filesystem
 ```
@@ -123,7 +123,7 @@ Build a local pristine image from a Docker reference or Dockerfile path.
 
 - `source`: Docker image reference (`python:3.12`) or path to a Dockerfile
 - `name`: Name to store the image under
-- `workspace`: Parent directory for the store (default: home directory)
+- `workspace`: Optional directory for an explicit `.quicksand/images/` store instead of the managed store
 - `platform`: Docker platform such as `linux/amd64`
 - `rebuild`: Force a pull and rebuild
 - `log`: Optional logger for progress output
@@ -160,7 +160,7 @@ Returns the `Path` to the Rust guest-agent and `quicksand-init` crate (`quicksan
 
 ## How It Works
 
-- **Export**: Pulls the Docker image (or builds your Dockerfile), exports its container filesystem unmodified, and converts it to a `qcow2` disk.
+- **Export**: Uses a matching image from the local Docker daemon, pulls it if missing, or builds your Dockerfile. It converts the unmodified container filesystem to a `qcow2` disk.
 - **Manifest**: Named exports (`quicksand dev build-image --name ...` / `build_image_from_docker()`) write a local-store `manifest.json` with Docker config (`ENV`, `WORKDIR`, `USER`, `ENTRYPOINT`, `CMD`) and `kernel: "quicksand-kernel"`. Raw `build_image()` writes a manifest only when `manifest_path=` is passed (recording `arch` and OCI `config`).
 - **Boot**: `quicksand-kernel` supplies the Linux kernel, `quicksand-init`, guest agent, and on-demand modules outside the root disk.
 
