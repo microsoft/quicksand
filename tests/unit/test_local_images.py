@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import struct
 from pathlib import Path
 from typing import Literal
 
@@ -21,6 +22,15 @@ from quicksand_core.qemu.image_resolver import (
 
 HOST_ARCH = _detect_architecture().image_arch
 OTHER_ARCH = "amd64" if HOST_ARCH == "arm64" else "arm64"
+
+
+def _save_overlay_header(*, external_data_file: bool = False) -> bytes:
+    header = bytearray(128)
+    struct.pack_into(">4sIQI", header, 0, b"QFI\xfb", 3, 104, 12)
+    header[104:116] = b"base-0.qcow2"
+    if external_data_file:
+        struct.pack_into(">Q", header, 72, 1 << 2)  # incompatible_features
+    return bytes(header)
 
 
 def _write_local_image(
@@ -60,7 +70,7 @@ def _write_save(
     save_dir = root / ".quicksand" / FilePatterns.SAVES_DIR / name
     overlays = save_dir / FilePatterns.OVERLAYS_DIR
     overlays.mkdir(parents=True)
-    (overlays / "0.qcow2").write_bytes(b"overlay")
+    (overlays / "0.qcow2").write_bytes(_save_overlay_header())
     manifest = SaveManifest(
         version=SAVE_VERSION,
         config=SandboxConfig(image=parent),
@@ -911,6 +921,48 @@ class TestCrossArchResolutionAndSave:
         qcow2_2.write_bytes(bytes(hdr2))
         with pytest.raises(ValueError, match="external qcow2 data_file"):
             ImageResolver().resolve("evil-datafile")
+
+    def test_save_rejects_external_data_file_in_middle_layer(self, home, workspace, fake_kernel):
+        _write_local_image(workspace, "base")
+        save_dir = _write_save(workspace, "saved", parent="base")
+        overlays = save_dir / FilePatterns.OVERLAYS_DIR
+        (overlays / "1.qcow2").write_bytes(_save_overlay_header(external_data_file=True))
+        (overlays / "2.qcow2").write_bytes(_save_overlay_header())
+
+        resolver = ImageResolver()
+        error = r"1\.qcow2.*external qcow2 data_file"
+        for ref in ("saved", str(save_dir)):
+            with pytest.raises(ValueError, match=error):
+                resolver.resolve(ref)
+        with pytest.raises(ValueError, match=error):
+            resolver.validate_save(save_dir)
+
+    def test_restore_rechecks_private_copies_before_qemu_img(
+        self, home, workspace, fake_kernel, tmp_path
+    ):
+        from unittest.mock import patch
+
+        from quicksand_core import Sandbox
+        from quicksand_core.qemu import OverlayManager
+
+        _write_local_image(workspace, "base")
+        save_dir = _write_save(workspace, "saved", parent="base")
+        top = save_dir / FilePatterns.OVERLAYS_DIR / "1.qcow2"
+        top.write_bytes(_save_overlay_header())
+        sb = Sandbox(image="saved")
+        sb._image = ImageResolver().resolve("saved")
+        sb._temp_dir = tmp_path
+        sb._overlay_path = tmp_path / "overlay.qcow2"
+        sb._overlay_manager = OverlayManager(tmp_path / "qemu-img")
+
+        # The workspace may change between resolution and cloning.
+        top.write_bytes(_save_overlay_header(external_data_file=True))
+        with (
+            patch("subprocess.run") as run,
+            pytest.raises(ValueError, match=r"restored-1\.qcow2.*external qcow2 data_file"),
+        ):
+            sb._create_overlay()
+        run.assert_not_called()
 
     def test_save_overlays_sorted_numerically_past_10_layers(self, home, workspace, fake_kernel):
         """Saves with 11+ layers must restore in numeric order (0..10), not

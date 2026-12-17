@@ -115,7 +115,7 @@ def _verify_packaged_image_sha256(
     if cache_key in _VERIFIED_PACKAGED_DIGESTS:
         return expected_sha, stat_id
     with image_path.open("rb") as f:
-        header = f.read(80)
+        header = f.read(_QCOW2_HEADER_PREFIX_SIZE)
         _validate_standalone_qcow2_header(header, image_path)
         f.seek(0)
         actual_sha = hashlib.file_digest(f, "sha256").hexdigest()
@@ -441,27 +441,34 @@ def _verify_manifest_digests_with_stats(
 
 
 _QCOW2_MAGIC = b"QFI\xfb"
+_QCOW2_HEADER_PREFIX_SIZE = 80  # Through incompatible_features in qcow2 v3.
+
+
+def _qcow2_has_external_data_file(header: bytes) -> bool:
+    if len(header) < _QCOW2_HEADER_PREFIX_SIZE or header[:4] != _QCOW2_MAGIC:
+        return False
+    version = struct.unpack_from(">I", header, 4)[0]
+    if version < 3:
+        return False
+    incompat_features = struct.unpack_from(">Q", header, 72)[0]
+    return bool(incompat_features & (1 << 2))
 
 
 def _validate_standalone_qcow2_header(header: bytes, qcow2: Path) -> None:
     """Validate an already-read qcow2 header has no external backing/data file."""
     if len(header) < 72 or header[:4] != _QCOW2_MAGIC:
         return
-    version = struct.unpack(">I", header[4:8])[0]
     backing_offset, backing_size = struct.unpack(">QI", header[8:20])
     if backing_offset != 0 or backing_size != 0:
         raise ValueError(
             f"Local image disk {qcow2} must be standalone: qcow2 backing_file "
             "headers are not permitted in local images."
         )
-    if version >= 3 and len(header) >= 80:
-        incompat_features = struct.unpack(">Q", header[72:80])[0]
-        # Bit 2 (0x4) in qcow2 v3 incompatible_features is external data_file.
-        if incompat_features & (1 << 2):
-            raise ValueError(
-                f"Local image disk {qcow2} uses an external qcow2 data_file, "
-                "which is not permitted in local images."
-            )
+    if _qcow2_has_external_data_file(header):
+        raise ValueError(
+            f"Local image disk {qcow2} uses an external qcow2 data_file, "
+            "which is not permitted in local images."
+        )
 
 
 def _validate_standalone_qcow2(qcow2: Path) -> None:
@@ -473,12 +480,23 @@ def _validate_standalone_qcow2(qcow2: Path) -> None:
     blocks.
     """
     with qcow2.open("rb") as fh:
-        header = fh.read(80)
+        header = fh.read(_QCOW2_HEADER_PREFIX_SIZE)
     _validate_standalone_qcow2_header(header, qcow2)
 
 
+def _validate_save_overlay_headers(overlays: list[Path]) -> None:
+    """Check each overlay's qcow2 features while allowing backing paths for rebase."""
+    for overlay in overlays:
+        if not overlay.is_file():
+            raise ValueError(f"Save overlay {overlay} must be a regular file.")
+        with overlay.open("rb") as fh:
+            header = fh.read(_QCOW2_HEADER_PREFIX_SIZE)
+        if _qcow2_has_external_data_file(header):
+            raise ValueError(f"Save overlay {overlay} uses an external qcow2 data_file.")
+
+
 def _sorted_save_overlays(overlays_dir: Path) -> list[Path]:
-    """Return save overlays in numeric layer order (``0.qcow2``, ``1.qcow2``, ..., ``10.qcow2``)."""
+    """Validate save overlays and return them in numeric layer order."""
     entries: list[tuple[int, Path]] = []
     seen_indices: set[int] = set()
     for path in overlays_dir.glob("*.qcow2"):
@@ -494,7 +512,9 @@ def _sorted_save_overlays(overlays_dir: Path) -> list[Path]:
         seen_indices.add(idx)
         entries.append((idx, path))
     entries.sort(key=lambda item: item[0])
-    return [path for _, path in entries]
+    overlays = [path for _, path in entries]
+    _validate_save_overlay_headers(overlays)
+    return overlays
 
 
 def _verify_manifest_digests(candidate: ResolvedImage, manifest: SaveManifest) -> str | None:
@@ -755,7 +775,7 @@ class ImageResolver:
     # =================================================================
 
     def validate_save(self, path: Path) -> SaveManifest:
-        """Validate save structure: manifest version and overlays directory.
+        """Validate the save manifest version, overlay filenames and qcow2 references.
 
         Args:
             path: Path to the save directory.

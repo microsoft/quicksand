@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 from .._types import NO_WINDOW_CREATIONFLAGS
+from .image_resolver import _validate_save_overlay_headers
 
 logger = logging.getLogger("quicksand.overlay")
 
@@ -107,7 +108,7 @@ class OverlayManager:
         Returns None if the overlay has no backing file.
         """
         result = subprocess.run(
-            [str(self._qemu_img), "info", "--output=json", str(overlay_path)],
+            [str(self._qemu_img), "info", "-f", "qcow2", "--output=json", str(overlay_path)],
             check=True,
             capture_output=True,
             text=True,
@@ -143,8 +144,7 @@ class OverlayManager:
     def _prepare_restored_chain(self, chain: list[Path], base_image: Path) -> None:
         """Fix backing file references in a restored overlay chain.
 
-        After extraction from a tar, the overlays' internal backing paths
-        point to the original temp directory (now deleted). This method
+        Saved overlays can point to the original temp directory. This method
         updates each overlay to reference the correct file using
         ``qemu-img rebase -u`` (metadata-only, instant).
 
@@ -152,6 +152,8 @@ class OverlayManager:
             chain: Overlay paths in bottom-to-top order.
             base_image: Current path to the base qcow2 image.
         """
+        # Recheck the private copies before even `qemu-img info` opens any layer.
+        _validate_save_overlay_headers(chain)
         for i, overlay in enumerate(chain):
             if i == 0:
                 expected_backing = str(base_image.absolute())
@@ -176,6 +178,8 @@ class OverlayManager:
                 [
                     str(self._qemu_img),
                     "rebase",
+                    "-f",
+                    "qcow2",
                     "-u",
                     "-b",
                     expected_backing,

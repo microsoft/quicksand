@@ -102,6 +102,8 @@ manifest = Sandbox.validate_save(".quicksand/sandboxes/my-env")
 print(manifest.version, manifest.config.image)
 ```
 
+Validation and restore both check every disk layer in the save. If a layer fails validation, the error identifies the affected file.
+
 ## Checkpoint vs save
 
 | | Checkpoint | Save |

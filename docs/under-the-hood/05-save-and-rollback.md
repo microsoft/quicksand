@@ -92,7 +92,9 @@ After pivot:
 
 **Step 3: Write to save directory (Save Format v8)**
 
-The frozen overlay chain is copied bottom-to-top to `.quicksand/sandboxes/dev-env/overlays/` (`0.qcow2`, `1.qcow2`, ...) alongside a `manifest.json` (`version: 8`, `config`, `arch`, `base_sha256`, `base_source`, `base_path`; legacy v7 manifests migrate automatically on load). On restore, Quicksand verifies `base_sha256` and fixes backing paths via `qemu-img rebase -u`.
+The frozen overlay chain is copied bottom-to-top to `.quicksand/sandboxes/dev-env/overlays/` (`0.qcow2`, `1.qcow2`, ...) alongside a `manifest.json` (`version: 8`, `config`, `arch`, `base_sha256`, `base_source`, `base_path`; legacy v7 manifests migrate automatically on load).
+
+On restore, Quicksand checks each overlay and verifies `base_sha256` when present. It then validates private copies of the overlays and updates stale backing paths with `qemu-img rebase -u` without modifying the original save.
 
 ## Checkpoints vs saves at the QEMU level
 
