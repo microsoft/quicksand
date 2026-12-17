@@ -4,6 +4,12 @@ All notable changes to the quicksand project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [quick-sandbox v0.16.3, quicksand-core v0.17.3] - 2026-12-17
+
+### Fixed
+- **quicksand-core:** Fixed inconsistent disk validation when restoring saved sandboxes.
+- **quick-sandbox:** Requires `quicksand-core>=0.17.3,<0.18.0` so upgrades include the restore fix.
+
 ## [quick-sandbox v0.16.2, quicksand-core v0.17.2, quicksand-kernel v0.2.2, quicksand-image-tools v0.9.2] - 2026-12-16
 
 ### Added
